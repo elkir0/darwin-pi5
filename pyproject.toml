@@ -27,7 +27,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = [
-    "clang-format==23.1.5",
+    "clang-format==23.1.8",
     "mkdocs-material>=9.5",
     "mypy>=1.11",
     "pre-commit>=3.7",
