@@ -12,14 +12,17 @@ permissions:
 jobs:
   lint-test:
     name: lint + tests
-    runs-on: ubuntu-latest
+    # a Mac: the kernel's host tests want Apple's clang, and the image tools diskutil
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Install
-        run: pip install -e ".[dev]"
+        run: |
+          brew install shellcheck
+          pip install -e ".[dev]"
       - name: Check
         run: ./scripts/check.sh
 
