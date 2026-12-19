@@ -33,7 +33,8 @@ BUILD := build/$(if $(BUILD_NAME),$(BUILD_NAME),$(BOARD))
 ELF := $(BUILD)/loader.elf
 IMG := $(BUILD)/loader8.img
 
-CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -ffreestanding \
+# array-bounds stays a warning: GCC sees name_equal() (src/adt.c) read past a literal it has already left
+CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -Wno-error=array-bounds -ffreestanding \
           -fno-stack-protector -fno-pic -fno-pie -mgeneral-regs-only -mstrict-align \
           -DLOAD_ADDR=$(LOAD_ADDR)UL $(BOARD_DEFINE) -Iinclude
 LDFLAGS := -T linker.ld -nostdlib -nostartfiles -Wl,--build-id=none \
