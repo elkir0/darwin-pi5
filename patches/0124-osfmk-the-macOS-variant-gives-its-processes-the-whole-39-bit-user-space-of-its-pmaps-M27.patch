@@ -1,0 +1,85 @@
+From 7bba940098a427d7a3a696157bb19cb59f3d9255 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 17:41:38 -0400
+Subject: [PATCH] osfmk: the macOS variant gives its processes the whole 39-bit
+ user space of its pmaps (M27)
+
+The macOS variant is a kernel of the embedded platform that runs macOS's
+userland.  xnu-12377 limits an iPhoneOS-platform process to 36 bits
+(MACH_VM_MAX_ADDRESS_RAW 0x0000000FC0000000) and to a default of about 15
+GiB (ARM64_MAX_OFFSET_DEVICE_LARGE), unless EXTENDED_USER_VA_SUPPORT, and the
+`arm64_maxoffset` boot argument cannot go past the 36 bits.  macOS 27's
+libmalloc reserves its pointer ranges with a fixed mach_vm_map() of 24 GiB at
+0x7180000000 plus a random multiple of 32 MiB, up to 0x7ffe000000
+(_xzm_main_malloc_zone_init_range_groups), and traps with "BUG IN LIBMALLOC:
+pointer range initial reservation failed" when it cannot: launchd stopped
+there, in libSystem's initializer, before its main (m27-a4).
+
+BCM2712's user pmaps end at 39 bits (its board header asks for a sub-page L1
+table, __ARM64_PMAP_SUBPAGE_L1__, T0SZ 25).  In the macOS variant
+(DARWIN_TV_KEXT_ABI_MACOSX) every process gets all of that space:
+
+  - the kernel's MACH_VM_MAX_ADDRESS_RAW is 0x0000007FFFE00000, 2 MiB short
+    of 512 GiB, as macOS stops 2 MiB short of 128 TiB;
+  - arm64_pmap_max_offset_default is MACH_VM_MAX_ADDRESS, so every process
+    gets the whole space, as XNU_TARGET_OS_OSX does (and the embedded
+    user ranges of vm_map_range_configure() stay off, as with the boot
+    argument).
+
+A first version gave 47 bits to the vm_map while the pmaps kept 39: the
+kernel then panicked mapping 0x600001754000, where macOS's nano allocator
+and data range live (m27-b6); with a full L1 table (T0SZ 17, as Apple's
+VMAPPLE.h) the boot stopped on "thread_invoke: preemption_level 1" right
+after launchd's first lines (m27-b7), not followed further.  With the vm_map
+and the pmap agreeing at 39 bits, a fixed mapping at 96 TiB fails as it
+should and libmalloc goes on without its nano zone.
+
+The user-visible MACH_VM_MAX_ADDRESS of the exported headers does not change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/arm/pmap/pmap.c     |  3 ++-
+ osfmk/mach/arm/vm_param.h | 12 +++++++++++-
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index eaaa7da..06cf6f2 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -516,7 +516,8 @@ _Static_assert((ARM64_MAX_OFFSET_DEVICE_LARGE > ARM64_MIN_MAX_ADDRESS) && (ARM64
+ _Static_assert((ARM64_MAX_OFFSET_DEVICE_SMALL > ARM64_MIN_MAX_ADDRESS) && (ARM64_MAX_OFFSET_DEVICE_SMALL <= MACH_VM_MAX_ADDRESS),
+     "Small device address space size outside allowable range");
+ 
+-#  ifdef XNU_TARGET_OS_OSX
++#  if defined(XNU_TARGET_OS_OSX) || defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* DarwinTV: the macOS variant's processes get the whole user space, as on macOS. */
+ SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = MACH_VM_MAX_ADDRESS;
+ #  else
+ SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = 0x0;
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index 8d11b54..b8a9f35 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -147,7 +147,17 @@ extern int PAGE_SHIFT_CONST;
+ #if defined(XNU_PLATFORM_iPhoneOS) && EXTENDED_USER_VA_SUPPORT
+ #undef MACH_VM_MAX_ADDRESS_RAW
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+-#endif /* defined(XNU_PLATFORM_iPhoneOS) && EXTENDED_USER_VA_SUPPORT */
++#elif defined(XNU_PLATFORM_iPhoneOS) && defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV: the macOS kext-ABI variant runs macOS's userland on a kernel of the
++ * embedded platform, whose user pmaps end at 39 bits (BCM2712's sub-page L1,
++ * T0SZ 25).  Its processes get all of it, 2 MiB short of 512 GiB, as macOS
++ * stops 2 MiB short of 128 TiB: macOS 27's libmalloc maps its pointer ranges
++ * at a fixed 455 GiB and up, to 0x7FFE000000.
++ */
++#undef MACH_VM_MAX_ADDRESS_RAW
++#define MACH_VM_MAX_ADDRESS_RAW 0x0000007FFFE00000ULL
++#endif /* defined(XNU_PLATFORM_iPhoneOS) && (EXTENDED_USER_VA_SUPPORT || DARWIN_TV_KEXT_ABI_MACOSX) */
+ /* threshold for allocations to be placed in the large file range */
+ #define VM_LARGE_FILE_THRESHOLD (1ULL << 30)
+ #define MACH_VM_JUMBO_ADDRESS ((mach_vm_offset_t) 0x0000000FC0000000ULL)
+-- 
+2.52.0
+

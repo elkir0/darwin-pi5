@@ -1,0 +1,4 @@
+# Dependencies of the HIL bench tools only. Kept out of pyproject.toml on
+# purpose: the bench is optional and these are not project dependencies.
+python-kasa>=0.10
+Pillow>=10

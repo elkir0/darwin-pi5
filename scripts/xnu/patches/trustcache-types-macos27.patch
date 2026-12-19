@@ -1,0 +1,75 @@
+--- a/Types.h
++++ b/Types.h
+@@ -235,6 +235,31 @@
+ #define kLibTrustCacheHasCryptex1GenericSupplemental 1
+ #define kLibTrustCacheHasMobileAssetBrainEphemeral 1
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV (ADR 0023): the layout macOS 27.2.1's AppleMobileFileIntegrity uses, deduced from
++ * its code (Q173); Apple has not published these headers since xnu-8796.  TrustCache_t is
++ * 0x20 bytes there: next@0x00 (ldar/stlr/casl on [x19], _addLinkAtHead), type@0x08 (strb
++ * w20,[x19,#0x8], _trustCacheLoadModuleRange), flags@0x09 (ldrb w8,[x19,#0x9],
++ * _searchChainForUUID; bit 0 makes the chain walks skip the node), moduleSize@0x10 and
++ * module@0x18 (stp x20,x21,[x19,#0x10] in _trustCacheConstructInvalid, ldr x0,[x19,#0x18] in
++ * _searchChainForUUID); the node is copied as 0x20 bytes (stp q0,q1,[x19]).
++ */
++typedef struct _TrustCache {
++    /* Linked list linkage for the trust cache (singly linked) */
++    struct _TrustCache *next;
++
++    /* The type of this trust cache */
++    TCType_t type;
++
++    /* Flags; bit 0 marks a node the chain walks skip */
++    uint8_t flags;
++
++    /* The trust cache module itself */
++    size_t moduleSize;
++    const TrustCacheModuleBase_t *module;
++} TrustCache_t;
++#else
+ typedef struct _TrustCache {
+     /* Linked list linkage for the trust cache */
+     struct _TrustCache *next;
+@@ -249,6 +274,7 @@
+     size_t moduleSize;
+     const TrustCacheModuleBase_t *module;
+ } TrustCache_t;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ typedef uint8_t TCQueryType_t;
+ enum {
+@@ -302,11 +328,32 @@
+  * structure are mutable, making it a good place to store the linked list head.
+  */
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV (ADR 0023): the layout macOS 27.2.1's AppleMobileFileIntegrity uses, deduced from
++ * its code (Q173); Apple has not published these headers since xnu-8796.
++ * _searchRuntimeForUUID and _queryRuntime walk four chain heads: rt+0x10, rt+0x18,
++ * mutableRT+0x00 and mutableRT+0x08 (ldr x8,[x0,#0x20]; add x9,x8,#0x8; stp x8,x9,[sp,#0x18]),
++ * and _trustCacheLoadModuleRange links a loadable node at mutableRT+0x00 (_addLinkAtHead,
++ * casl on [x0]).  The mutable runtime therefore holds two heads; with the xnu-8796 layout
++ * (one head, 8 bytes) the kernel's trust_cache_rt_lock landed at +0x08 and was read as a
++ * head (0x33000000, m27-g3-14).
++ */
++/* Data structure expected to be stored within mutable memory */
++typedef struct _TrustCacheMutableRuntime {
++    /* Loadable trust caches on the system (linked at head by _addLinkAtHead) */
++    TrustCache_t *loadableTCHead;
++
++    /* Second chain head, walked by the searches and queries too; empty (NULL) here */
++    TrustCache_t *supplementalTCHead;
++} TrustCacheMutableRuntime_t;
++#else
+ /* Data structure expected to be stored within mutable memory */
+ typedef struct _TrustCacheMutableRuntime {
+     /* Loadable trust caches on the system */
+     TrustCache_t *loadableTCHead;
+ } TrustCacheMutableRuntime_t;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /* Data structure expected to be stored within immutable memory */
+ typedef struct _TrustCacheRuntime {

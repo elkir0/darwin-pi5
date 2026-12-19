@@ -1,0 +1,454 @@
+From d67ccac2da55b5ab48808a228628f42103a84e9b Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 17 Dec 2026 17:37:05 -0400
+Subject: [PATCH 170/170] iokit, config: a kernel C API so a kext can use the
+ USB disk as a block device
+
+New in darwin-pi5, on top of the ported DarwinTV USB stack (0160-0167).
+Compiled only under DARWIN_TV_KEXT_ABI_MACOSX, the kernel variant at the
+macOS kext ABI; the default (tvOS) build is unchanged.
+
+iokit/Kernel/arm/DtvXHCI.cpp, extern "C", exported to kexts through
+config/Private.arm64.darwintv.exports (read by that build alone):
+
+  int dtv_usb_disk_count(void);
+  int dtv_usb_disk_geometry(uint32_t unit, uint64_t *block_count,
+                            uint32_t *block_size, char *vendor_product, size_t len);
+  int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks,
+                      void *kbuf);
+  int dtv_usb_disk_flush(uint32_t unit);
+
+lba and nblocks are in native blocks of the block size geometry()
+reports; kbuf is a kernel VA holding nblocks * block_size bytes.  All
+four return 0 or an errno; rw and flush may block and are serialized on
+the controller's mutex.  When unit 0 becomes ready the kernel calls
+IOService::publishResource("DtvUSBDisk"), so a kext matching IOResources
+with IOResourceMatch=DtvUSBDisk starts; on this route the bsd dtv_disk
+hookup of 0164 does not claim the disk, leaving it to the kext and
+Apple's IOStorageFamily/APFS.
+
+iokit/Kernel/arm/dtv_usb_msd.c/.h: the BOT/SCSI core gains the write
+path behind the same guard -- bot_command_dir() with a Data-Out stage
+(STALL on Bulk OUT cleared per BOT 6.7.2), SCSI WRITE(10)/WRITE(16) via
+dtv_usb_msd_write512(), and SYNCHRONIZE CACHE(10) via dtv_usb_msd_flush().
+The tvOS route stays read-only, as DarwinTV's was.
+
+config/Private.arm64.darwintv.exports: the four _dtv_usb_disk_* names.
+
+Signed-off-by: x <x@x>
+---
+ config/Private.arm64.darwintv.exports |  11 ++
+ iokit/Kernel/arm/DtvXHCI.cpp          | 123 +++++++++++++++++++++
+ iokit/Kernel/arm/dtv_usb_msd.c        | 147 +++++++++++++++++++++++---
+ iokit/Kernel/arm/dtv_usb_msd.h        |  15 +++
+ 4 files changed, 284 insertions(+), 12 deletions(-)
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 455bdfc..08f0dad 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -488,3 +488,14 @@ _xts_decrypt
+ _xts_done
+ _xts_encrypt
+ _xts_start
++
++# The kernel C API that lets a kext use the USB mass storage disk as a block device on the
++# macOS route (iokit/Kernel/arm/DtvXHCI.cpp, compiled under DARWIN_TV_KEXT_ABI_MACOSX) --
++# the number of ready LUNs, the geometry, a synchronous block read/write and a flush.
++# When unit 0 becomes ready the kernel publishes the resource DtvUSBDisk, which a kext
++# matches on IOResources with IOResourceMatch=DtvUSBDisk.  (No colon in these comment
++# lines -- generate_linker_exports.sh splits any line that contains one.)
++_dtv_usb_disk_count
++_dtv_usb_disk_geometry
++_dtv_usb_disk_rw
++_dtv_usb_disk_flush
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index 32aa3c4..7b36695 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -44,6 +44,9 @@
+ #include <pexpert/pexpert.h>
+ #include <stdarg.h>
+ #include <string.h>
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <sys/errno.h>
++#endif
+ 
+ #include "dtv_dwc3.h"
+ #include "dtv_pcie_brcm.h"
+@@ -413,6 +416,14 @@ static void dtv_xhci_try_init_msd_locked(uint32_t idx)
+ 	__asm__ volatile("dmb ishst" ::: "memory");
+ 	dtv_msd_ready = true;
+ 	thread_wakeup((event_t)&dtv_msd_wait_event);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * On the macOS kext ABI route the disk is owned by a kext, not by the bsd hookup: publish
++	 * the resource a kext matching IOResources with IOResourceMatch=DtvUSBDisk waits for.
++	 */
++	IOService::publishResource("DtvUSBDisk");
++	IOLog("dtv xhci[%u]: DtvUSBDisk published for a kext (macOS kext ABI)\n", (unsigned)idx);
++#endif
+ }
+ 
+ /* C API consumed by bsd/dev/dtv_usb_disk.c. */
+@@ -500,6 +511,118 @@ int dtv_xhci_usb_disk_read(void *buffer, uint64_t first_block, uint32_t block_co
+ 
+ } /* extern "C" */
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* --------------------------------------------------------------------------
++ * Kernel C API for a kext to use the USB disk as a block device.
++ *
++ * Compiled only for the kernel variant at the macOS kext ABI and exported to kexts through
++ * config/Private.arm64.darwintv.exports (read by that build alone).  On the tvOS route the
++ * bsd hookup of patch 0164 owns the disk and none of this exists.
++ *
++ *   int dtv_usb_disk_count(void);
++ *   int dtv_usb_disk_geometry(uint32_t unit, uint64_t *block_count, uint32_t *block_size,
++ *                             char *vendor_product, size_t len);
++ *   int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks,
++ *                       void *kbuf);
++ *   int dtv_usb_disk_flush(uint32_t unit);
++ *
++ * lba and nblocks are in native blocks of the block size dtv_usb_disk_geometry() reports;
++ * kbuf is a kernel virtual address holding nblocks * block_size bytes.  All four return 0,
++ * or an errno (ENODEV when no disk is ready, EINVAL on a bad argument or range); rw and
++ * flush may block and are serialized internally on the controller's mutex.
++ * -------------------------------------------------------------------------- */
++extern "C" {
++
++int dtv_usb_disk_count(void);
++int dtv_usb_disk_geometry(uint32_t unit, uint64_t *block_count, uint32_t *block_size,
++			  char *vendor_product, size_t len);
++int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks, void *kbuf);
++int dtv_usb_disk_flush(uint32_t unit);
++
++int dtv_usb_disk_count(void)
++{
++	return dtv_msd_ready ? 1 : 0;
++}
++
++int dtv_usb_disk_geometry(uint32_t unit, uint64_t *block_count, uint32_t *block_size,
++			  char *vendor_product, size_t len)
++{
++	if (unit != 0u || !dtv_msd_ready) {
++		return ENODEV;
++	}
++	__asm__ volatile("dmb ishld" ::: "memory");
++	if (block_count != NULL) {
++		*block_count = dtv_msd_state.block_count;
++	}
++	if (block_size != NULL) {
++		*block_size = dtv_msd_state.block_size;
++	}
++	if (vendor_product != NULL && len > 0) {
++		snprintf(vendor_product, len, "%s %s",
++			 dtv_msd_state.vendor[0] ? dtv_msd_state.vendor : "USB",
++			 dtv_msd_state.product[0] ? dtv_msd_state.product : "Disk");
++	}
++	return 0;
++}
++
++int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks, void *kbuf)
++{
++	lck_mtx_t *mtx;
++	uint32_t ratio;
++	int rc;
++
++	if (unit != 0u || !dtv_msd_ready) {
++		return ENODEV;
++	}
++	if (nblocks == 0u) {
++		return 0;
++	}
++	if (kbuf == NULL) {
++		return EINVAL;
++	}
++	mtx = dtv_xhci_lock_for(dtv_msd_hc_idx);
++	lck_mtx_lock(mtx);
++	if (!dtv_msd_ready || !dtv_xhci_states[dtv_msd_hc_idx].msd_present) {
++		lck_mtx_unlock(mtx);
++		return ENODEV;
++	}
++	/* The core works in 512-byte sectors; the API speaks in native blocks. */
++	ratio = dtv_msd_state.block_size / DTV_MSD_SECTOR_512;
++	if (lba > dtv_msd_state.block_count || (uint64_t)nblocks > dtv_msd_state.block_count - lba) {
++		lck_mtx_unlock(mtx);
++		return EINVAL;
++	}
++	if (is_write) {
++		rc = dtv_usb_msd_write512(&dtv_msd_state, lba * ratio, nblocks * ratio, kbuf);
++	} else {
++		rc = dtv_usb_msd_read512(&dtv_msd_state, lba * ratio, nblocks * ratio, kbuf);
++	}
++	lck_mtx_unlock(mtx);
++	return rc == DTV_MSD_OK ? 0 : -rc;
++}
++
++int dtv_usb_disk_flush(uint32_t unit)
++{
++	lck_mtx_t *mtx;
++	int rc;
++
++	if (unit != 0u || !dtv_msd_ready) {
++		return ENODEV;
++	}
++	mtx = dtv_xhci_lock_for(dtv_msd_hc_idx);
++	lck_mtx_lock(mtx);
++	if (!dtv_msd_ready || !dtv_xhci_states[dtv_msd_hc_idx].msd_present) {
++		lck_mtx_unlock(mtx);
++		return ENODEV;
++	}
++	rc = dtv_usb_msd_flush(&dtv_msd_state);
++	lck_mtx_unlock(mtx);
++	return rc == DTV_MSD_OK ? 0 : -rc;
++}
++
++} /* extern "C" */
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ /* --------------------------------------------------------------------------
+  * Read-only dump of one RP1 DWC3 + xHCI block (before any write)
+  * -------------------------------------------------------------------------- */
+diff --git a/iokit/Kernel/arm/dtv_usb_msd.c b/iokit/Kernel/arm/dtv_usb_msd.c
+index 2d9f603..be1605b 100644
+--- a/iokit/Kernel/arm/dtv_usb_msd.c
++++ b/iokit/Kernel/arm/dtv_usb_msd.c
+@@ -88,8 +88,8 @@ static void do_bot_reset(struct dtv_usb_msd *m)
+  * CSW IN with STALL recovery per B/§6.7.2.  Returns DTV_MSD_OK, DTV_MSD_ECHECK (CSW status 1), or
+  * a negative transport error.
+  */
+-static int bot_command(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_len, uint32_t in_len,
+-		       uint32_t *transferred_out)
++static int bot_command_dir(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_len,
++			   uint32_t data_len, bool data_in, uint32_t *transferred_out)
+ {
+ 	uint8_t *cbw = (uint8_t *)m->cbw_va;
+ 	const uint8_t *csw = (const uint8_t *)m->cbw_va;
+@@ -103,7 +103,7 @@ static int bot_command(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_le
+ 	uint8_t status;
+ 	int rc;
+ 
+-	if (cdb_len == 0u || cdb_len > 16u || in_len > m->data_len) {
++	if (cdb_len == 0u || cdb_len > 16u || data_len > m->data_len) {
+ 		return DTV_MSD_EINVAL;
+ 	}
+ 	m->tag++;
+@@ -116,8 +116,9 @@ static int bot_command(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_le
+ 	memset(cbw, 0, DTV_MSD_CBW_LEN);
+ 	put_le32(cbw + 0, DTV_MSD_CBW_SIG);
+ 	put_le32(cbw + 4, tag);
+-	put_le32(cbw + 8, in_len);
+-	cbw[12] = in_len > 0u ? DTV_MSD_CBW_FLAG_IN : DTV_MSD_CBW_FLAG_OUT;
++	put_le32(cbw + 8, data_len);
++	cbw[12] = data_len > 0u ? (data_in ? DTV_MSD_CBW_FLAG_IN : DTV_MSD_CBW_FLAG_OUT)
++			: DTV_MSD_CBW_FLAG_OUT;
+ 	cbw[13] = m->lun & 0x0fu;
+ 	cbw[14] = cdb_len;
+ 	memcpy(cbw + 15, cdb, cdb_len);
+@@ -137,14 +138,18 @@ static int bot_command(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_le
+ 		return DTV_MSD_EIO;
+ 	}
+ 
+-	/* 2. Optional Data-In stage (B/§6.7.2). */
+-	if (in_len > 0u) {
+-		rc = m->ops->bulk_xfer(m->ctx, true, m->data_bus, in_len, &data_got,
++	/* 2. Optional Data stage (B/§6.7.2): In for reads, Out for writes. */
++	if (data_len > 0u) {
++		if (!data_in) {
++			/* The caller has put the data in data_va: send it to the device. */
++			m->ops->dma_to_device(m->ctx, m->data_va, data_len);
++		}
++		rc = m->ops->bulk_xfer(m->ctx, data_in, m->data_bus, data_len, &data_got,
+ 				       DTV_MSD_XFER_US);
+ 		if (rc == DTV_MSD_ESTALL) {
+-			/* B/§6.7.2: host clears Bulk-In STALL, then attempts CSW read. */
++			/* B/§6.7.2: host clears the STALL on the data endpoint, then attempts the CSW. */
+ 			m->stall_recoveries++;
+-			rc = m->ops->clear_halt(m->ctx, true);
++			rc = m->ops->clear_halt(m->ctx, data_in);
+ 			if (rc != DTV_MSD_OK) {
+ 				do_bot_reset(m);
+ 				return rc;
+@@ -153,7 +158,7 @@ static int bot_command(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_le
+ 		} else if (rc != DTV_MSD_OK) {
+ 			do_bot_reset(m);
+ 			return rc;
+-		} else if (data_got > 0u) {
++		} else if (data_got > 0u && data_in) {
+ 			m->ops->dma_from_device(m->ctx, m->data_va, data_got);
+ 		}
+ 	}
+@@ -204,13 +209,19 @@ static int bot_command(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_le
+ 
+ 	m->cmds_ok++;
+ 	if (transferred_out != NULL) {
+-		uint32_t expected = residue <= in_len ? in_len - residue : 0u;
++		uint32_t expected = residue <= data_len ? data_len - residue : 0u;
+ 
+ 		*transferred_out = expected < data_got ? expected : data_got;
+ 	}
+ 	return DTV_MSD_OK;
+ }
+ 
++static int bot_command(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_len, uint32_t in_len,
++		       uint32_t *transferred_out)
++{
++	return bot_command_dir(m, cdb, cdb_len, in_len, true, transferred_out);
++}
++
+ static int scsi_request_sense(struct dtv_usb_msd *m, uint8_t *key, uint8_t *asc, uint8_t *ascq)
+ {
+ 	uint8_t cdb[6] = {DTV_SCSI_REQUEST_SENSE, 0, 0, 0, 18u, 0};
+@@ -518,3 +529,115 @@ int dtv_usb_msd_read512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, voi
+ 	}
+ 	return DTV_MSD_OK;
+ }
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The write path, compiled only for the kernel variant at the macOS kext ABI: a kext owns the
++ * disk there through the dtv_usb_disk_* API, and the tvOS route stays read-only.
++ */
++
++static int scsi_write_native(struct dtv_usb_msd *m, uint64_t dev_lba, uint32_t dev_count)
++{
++	uint32_t bytes = dev_count * m->block_size;
++	int rc;
++
++	/* The data is already in m->data_va (dtv_usb_msd_write512 copied it there). */
++	if (m->use_read16 || dev_lba > 0xffffffffULL || dev_count > 0xffffu ||
++	    dev_lba + dev_count > 0x100000000ULL) {
++		uint8_t cdb16[16];
++
++		memset(cdb16, 0, sizeof(cdb16));
++		cdb16[0] = DTV_SCSI_WRITE_16;
++		put_be64(cdb16 + 2, dev_lba);
++		put_be32(cdb16 + 10, dev_count);
++		rc = bot_command_dir(m, cdb16, sizeof(cdb16), bytes, false, NULL);
++	} else {
++		uint8_t cdb10[10];
++
++		memset(cdb10, 0, sizeof(cdb10));
++		cdb10[0] = DTV_SCSI_WRITE_10;
++		put_be32(cdb10 + 2, (uint32_t)dev_lba);
++		put_be16(cdb10 + 7, (uint16_t)dev_count);
++		rc = bot_command_dir(m, cdb10, sizeof(cdb10), bytes, false, NULL);
++	}
++	if (rc == DTV_MSD_ECHECK) {
++		uint8_t key = 0;
++		uint8_t asc = 0;
++		uint8_t ascq = 0;
++
++		if (scsi_request_sense(m, &key, &asc, &ascq) == DTV_MSD_OK) {
++			m->ops->log(m->ctx,
++				    "dtv msd: write LBA %llu+%u failed: sense 0x%x %02x/%02x\n",
++				    (unsigned long long)dev_lba, dev_count, (unsigned int)key,
++				    (unsigned int)asc, (unsigned int)ascq);
++		}
++		return DTV_MSD_EIO;
++	}
++	return rc;
++}
++
++int dtv_usb_msd_write512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, const void *src)
++{
++	const uint8_t *in = (const uint8_t *)src;
++	uint32_t ratio;
++	uint32_t max_dev_blks;
++	uint32_t done = 0;
++
++	if (m == NULL || !m->ready) {
++		return DTV_MSD_ENODEVICE;
++	}
++	if (count == 0u) {
++		return DTV_MSD_OK;
++	}
++	if (src == NULL || lba > m->blocks_512 || (uint64_t)count > m->blocks_512 - lba) {
++		return DTV_MSD_EINVAL;
++	}
++
++	ratio = m->block_size / DTV_MSD_SECTOR_512;
++	max_dev_blks = m->data_len / m->block_size;
++	if (max_dev_blks == 0u) {
++		return DTV_MSD_EIO;
++	}
++	if (max_dev_blks > 0xffffu) {
++		max_dev_blks = 0xffffu;
++	}
++
++	while (done < count) {
++		uint64_t cur512 = lba + done;
++		uint64_t dev_lba = cur512 / ratio;
++		uint32_t sub_off = (uint32_t)(cur512 % ratio);
++		uint32_t rem512 = count - done;
++		uint32_t need_dev = (sub_off + rem512 + ratio - 1u) / ratio;
++		uint32_t take_dev = need_dev > max_dev_blks ? max_dev_blks : need_dev;
++		uint32_t avail512 = take_dev * ratio - sub_off;
++		uint32_t copy512 = rem512 < avail512 ? rem512 : avail512;
++		int rc;
++
++		memcpy(m->data_va, in + (size_t)done * DTV_MSD_SECTOR_512,
++		       (size_t)copy512 * DTV_MSD_SECTOR_512);
++		rc = scsi_write_native(m, dev_lba, take_dev);
++		if (rc != DTV_MSD_OK) {
++			return rc;
++		}
++		done += copy512;
++	}
++	return DTV_MSD_OK;
++}
++
++int dtv_usb_msd_flush(struct dtv_usb_msd *m)
++{
++	uint8_t cdb[10];
++	int rc;
++
++	if (m == NULL || !m->ready) {
++		return DTV_MSD_ENODEVICE;
++	}
++	memset(cdb, 0, sizeof(cdb));
++	cdb[0] = DTV_SCSI_SYNCHRONIZE_CACHE_10;
++	rc = bot_command(m, cdb, sizeof(cdb), 0u, NULL);
++	if (rc == DTV_MSD_ECHECK) {
++		return DTV_MSD_EIO;
++	}
++	return rc;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/dtv_usb_msd.h b/iokit/Kernel/arm/dtv_usb_msd.h
+index 8bb263c..56e2e34 100644
+--- a/iokit/Kernel/arm/dtv_usb_msd.h
++++ b/iokit/Kernel/arm/dtv_usb_msd.h
+@@ -52,6 +52,9 @@ extern "C" {
+ #define DTV_SCSI_READ_16 0x88u
+ #define DTV_SCSI_SERVICE_ACTION_IN_16 0x9eu
+ #define DTV_SCSI_SAI_READ_CAPACITY_16 0x10u
++#define DTV_SCSI_WRITE_10 0x2au
++#define DTV_SCSI_WRITE_16 0x8au
++#define DTV_SCSI_SYNCHRONIZE_CACHE_10 0x35u
+ 
+ /* Minimum caller-provided DMA buffer sizes. */
+ #define DTV_MSD_CBW_BUF_MIN 64u
+@@ -121,6 +124,18 @@ int dtv_usb_msd_init(struct dtv_usb_msd *m, const struct dtv_usb_msd_ops *ops, v
+  */
+ int dtv_usb_msd_read512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, void *dst);
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * Write `count` 512-byte sectors starting at 512-byte LBA `lba` from `src` (SBC WRITE(10)/
++ * WRITE(16), Data-Out stage).  Only compiled for the kernel variant at the macOS kext ABI,
++ * where a kext owns the disk through the dtv_usb_disk_* API; the tvOS route stays read-only.
++ */
++int dtv_usb_msd_write512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, const void *src);
++
++/* SCSI SYNCHRONIZE CACHE (10) (SPC-4): flush the device's volatile write cache to the medium. */
++int dtv_usb_msd_flush(struct dtv_usb_msd *m);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ #if defined(__cplusplus)
+ }
+ #endif
+-- 
+2.52.0
+

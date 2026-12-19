@@ -1,0 +1,2326 @@
+/*
+ * DtvMobileFramebuffer: our display on the macOS route, a subclass of Apple's
+ * IOMobileFramebufferLegacy (ADR 0018 point 2, built and prelinked per ADR 0020).
+ *
+ * Apple's com.apple.iokit.IOMobileGraphicsFamily (macOS 27.2.1's collection,
+ * kc-vma2-27.2.1.bin) owns the user client, the swap queue and the notifications that
+ * WindowServer talks to; a display is a subclass that supplies the pure virtuals,
+ * AppleParavirtDisplay (com.apple.driver.AppleParavirtGPUIOGPUFamily) being the model.  The
+ * parent's declaration is generated into build/kexts/gen/IOMobileFramebufferLegacy.h by
+ * tools/kexthdr at build time and is never committed; the slot numbers below are the ones
+ * that header carries (C++ convention, slot 0 = first word of the vtable), read in
+ * kc-vma2-27.2.1.bin: IOMobileFramebufferLegacy has 483 slots there, its own from 275.
+ *
+ * This branch targets macOS 27.2.1's collection only; the macOS 13.5 kext (slot numbers and
+ * offsets read in kc-vma2.bin) is frozen under the tag macos-13.5-frozen.
+ *
+ * The class adds no data member: the generated parent is padded to Apple's exact 0x1de0
+ * bytes, so the state of the single display lives in the file-static below.
+ *
+ * The log strings keep at least one constant in __TEXT: ld -kext -segaddr asserts when
+ * __TEXT is empty (ADR 0020).
+ */
+#include "IOMobileFramebufferLegacy.h"
+
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMapTypes.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOLib.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <mach/mach_time.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+#include <sys/proc.h>
+#include <kern/clock.h>
+
+/* --- Apple types we call, declared minimally -------------------------------------------
+ * No exported header declares IOSurface, and the family's non-virtual helpers are not in
+ * the generated header, so they are declared here with Apple's mangled symbol as the asm
+ * label (the same technique the generated header uses for the vtable slots): the placer
+ * of tools/prelink binds the reference by that name, and every symbol below is N_EXT in
+ * kc-vma2-27.2.1.bin.  Field offsets are the ones read in kc-vma2-27.2.1.bin; the method
+ * each one was read in is named next to it (the 13.5 study, the lab notes (not published),
+ * gives the meaning of each field and AppleParavirtDisplay's implementation of each slot). */
+
+class IOSurface {
+public:
+	/* com.apple.iokit.IOSurface, all N_EXT in kc-vma2-27.2.1.bin.  The four size getters
+	 * load a 64-bit field in 27 (13.5 loaded 32 bits), so they return size_t here; the
+	 * mangled names do not encode the return type and are the same as 13.5's. */
+	size_t getWidth() const __asm__("__ZNK9IOSurface8getWidthEv");             /* +0x58 */
+	size_t getHeight() const __asm__("__ZNK9IOSurface9getHeightEv");           /* +0x60 */
+	size_t getBytesPerRow() const __asm__("__ZNK9IOSurface14getBytesPerRowEv"); /* +0x68 */
+	uint32_t getPixelFormat() const __asm__("__ZNK9IOSurface14getPixelFormatEv"); /* +0x80 */
+	size_t getBaseOffset() const __asm__("__ZNK9IOSurface13getBaseOffsetEv");   /* +0x78 */
+	uint32_t getSurfaceID() const __asm__("__ZNK9IOSurface12getSurfaceIDEv"); /* +0x10 */
+	/* The lock/unlock seeds, read through the signed pointer at +0x178: the lock seed at
+	 * +0xc of that object, the unlock seed at +0x10 (kc-vma2-27.2.1.bin).  They bump on
+	 * every lockSurface()/unlockSurface(), so a surface nobody locked since the last
+	 * present is unchanged. */
+	uint32_t getLockSeed() const __asm__("__ZNK9IOSurface11getLockSeedEv");
+	uint32_t getUnlockSeed() const __asm__("__ZNK9IOSurface13getUnlockSeedEv");
+	IOMemoryDescriptor *getMemoryDescriptor() const
+	    __asm__("__ZNK9IOSurface19getMemoryDescriptorEv");                 /* +0x30, not retained */
+	bool isTiled() __asm__("__ZN9IOSurface7isTiledEv");
+	uint32_t getPlaneCount() const __asm__("__ZNK9IOSurface13getPlaneCountEv");
+	IOReturn prepare() __asm__("__ZN9IOSurface7prepareEv");
+	IOReturn complete() __asm__("__ZN9IOSurface8completeEv");
+};
+
+/* The swap request: accessed by offset only (kc-vma2-27.2.1.bin). */
+struct IOMFBSwapIORequest;
+
+/* IOMobileFramebufferLegacy::SwapInfoBlob, 0x30 bytes, unchanged in 27 (the 6-entry ring of
+ * AppleParavirtDisplay::notify_swap_done_gated has a 0x30 stride, kc-vma2-27.2.1.bin):
+ * { u32 id; u64 presentation_time; u64 0; u64 requested_time; u64 flags; u64 0 }, the five
+ * u64 fields at +8. */
+struct DtvSwapInfoBlob {
+	uint32_t id;
+	uint32_t pad;
+	uint64_t fields[5];
+};
+static_assert(sizeof(DtvSwapInfoBlob) == 0x30,
+    "DtvSwapInfoBlob is not the 0x30 bytes of IOMobileFramebufferLegacy::SwapInfoBlob");
+
+/* Field offsets of IOMobileFramebufferLegacy (kc-vma2-27.2.1.bin). */
+enum {
+	/* IOMFBSwapIORequest* in flight, NULL = none: AppleParavirtDisplay::clean_queue_gated
+	 * and ::swap_begin_gated, cleared by IOMobileFramebufferLegacy::swap_complete_gated(bool)
+	 * (13.5: 0x1320). */
+	kFB_CurrentSwap   = 0x1a40,
+	/* The swap queue, a TAILQ head (tqh_first, tqh_last): AppleParavirtDisplay::
+	 * swap_begin_gated's TAILQ_REMOVE; swap_complete_gated(bool) wakes &tqh_first
+	 * (13.5: 0x1328 / 0x1330). */
+	kFB_QueueFirst    = 0x1a48,
+	kFB_QueueLast     = 0x1a50,
+	/* The list of submitted swaps that wait for their client's signal before they are
+	 * finalized, a TAILQ head on the same link as the swap queue: swap_queue_finalize_gated
+	 * (0xfffffe00094dcb14) looks the request up there by ID, then queue_move_entry_gated
+	 * (0xfffffe00094e275c) moves it to kFB_QueueFirst, at the tail, or at the head when the
+	 * request's byte +0x634 has bit 0 set.  Read only, by dtvswapexact's measure. */
+	kFB_PendingFirst  = 0x1a58,
+	/* u32, the ID of the last swap swap_complete_gated(bool) completed (0xfffffe00094d8bac,
+	 * stored when the swap's intent is 0 or 0xf).  swap_wait_gated (0xfffffe00094d94c4) reads it
+	 * only in mode 0, when the swap waited for is the last completed one.  Read only. */
+	kFB_LastCompleted = 0x1bfc,
+	/* u32 display width / height: read by IOMobileFramebufferLegacy::display_width(),
+	 * display_height() and get_display_size() (the inline copies in
+	 * com.apple.driver.AppleParavirtGPUIOGPUFamily) and by swap_submit; written by the
+	 * block of AppleParavirtDisplay::set_digital_out_mode (13.5: 0x1468 / 0x146c). */
+	kFB_DisplayWidth  = 0x1bf0,
+	kFB_DisplayHeight = 0x1bf4,
+};
+/* Other fields named in comments below (kc-vma2-27.2.1.bin): the digital-out (hot-plug)
+ * state at 0x1dc0, written by IOMobileFramebufferLegacy::set_hotPlug_state_gated (the gated
+ * half of hotPlug_notify) and read by get_digital_out_state_gated (13.5: 0x1630); the
+ * provider as an AppleARMIODevice at 0x1b80, set by OSDynamicCast in
+ * IOMobileFramebufferLegacy::start (13.5: 0x13f8); the IOCommandGate at 0x1b48. */
+
+/* Field offsets of IOMFBSwapIORequest (kc-vma2-27.2.1.bin). */
+enum {
+	/* u64 requested presentation time and u32 flags, copied into the swap-info blob by
+	 * AppleParavirtDisplay::notify_swap_done_gated (13.5: 0x2c8 / 0x308). */
+	kSwap_RequestedTime = 0x390,
+	kSwap_Flags         = 0x3d0,
+	/* u32 swap ID, passed to notify_swap_done_gated by swap_complete_gated(bool), compared by
+	 * swap_wait_gated and swap_queue_finalize_gated (13.5: 0x30c); read by dtvswapexact only. */
+	kSwap_ID            = 0x3d4,
+	/* u32 layer mask, bit i = layer i carries a surface: AppleParavirtDisplay::
+	 * program_hardware_gated, IOMobileFramebufferLegacy::swap_complete_gated(bool)
+	 * (13.5: 0x310). */
+	kSwap_LayerMask     = 0x3d8,
+	/* u32 intent: AppleParavirtDisplay::swap_begin_gated programs when (v | 8) == 8,
+	 * notify_swap_done_gated refuses a non-zero one (13.5: 0x324). */
+	kSwap_Intent        = 0x3ec,
+	/* Layer i IOSurface* at 0xb80 + 8*i, retained, 4 layers: AppleParavirtDisplay::
+	 * program_hardware_gated (layer 0 at 0xb80, the cursor layer 1 at 0xb88),
+	 * swap_complete_gated(bool) (13.5: 0xa00). */
+	kSwap_Surface0      = 0xb80,
+	/* The cursor plane, layer 1: its IOSurface* at kSwap_Surface0 + 8, and where the surface's
+	 * pixel (0, 0) goes on the panel, two unaligned s32 at +0x61 / +0x65 (layer 1's destination
+	 * origin; the layers' destination rectangles are at +0x51 + 16 * i): AppleParavirtDisplay::
+	 * program_hardware_gated(bool) tests bit 1 of the layer mask, loads ldur w2, [x8, #0x61] and
+	 * ldur w3, [x8, #0x65] and calls program_hardware_cursor_gated(IOSurface*, int, int) with
+	 * layer 1's surface; a NULL surface hides the cursor (kc-vma2-27.2.1.bin, 0xfffffe00086ab134,
+	 * the same offsets yzddMr6's port reads in 27.0.1).  Read by dtvfbcursor only. */
+	kSwap_Surface1      = 0xb88,
+	kSwap_Layer1X       = 0x61,
+	kSwap_Layer1Y       = 0x65,
+	/* TAILQ link on the swap queue (tqe_next, tqe_prev): AppleParavirtDisplay::
+	 * swap_begin_gated's TAILQ_REMOVE (13.5: 0xad8 / 0xae0). */
+	kSwap_TqeNext       = 0xd38,
+	kSwap_TqePrev       = 0xd40,
+};
+
+/* Field offsets of IOMFBNotifyRequest, unchanged in 27 (AppleParavirtDisplay::
+ * set_notify_tag_mask_gated and ::do_swap_info_notify_gated, IOMobileFramebufferLegacy::
+ * add_notification_gated, kc-vma2-27.2.1.bin). */
+enum {
+	kNotify_AsyncReference = 0x18, /* OSAsyncReference64 for sendAsyncResult64WithOptions */
+	kNotify_TagMask        = 0x78, /* u32 */
+	kNotify_LastPresent    = 0x80, /* u64, the last presentation time sent */
+};
+
+/* Non-virtual members of the family the swap engine calls (N_EXT in
+ * com.apple.iokit.IOMobileGraphicsFamily, kc-vma2-27.2.1.bin); the generated header carries
+ * only the virtual slots, so these are declared as free functions with Apple's mangled name. */
+extern "C" {
+void dtv_update_swap_info_state_gated(IOMobileFramebufferLegacy *self, IOMFBSwapIORequest *req,
+    uint32_t state) __asm__(
+    "__ZN25IOMobileFramebufferLegacy28update_swap_info_state_gatedEP18IOMFBSwapIORequest24IOMFBSwapCompletionState");
+void dtv_swap_info_notify_dispatch_gated(IOMobileFramebufferLegacy *self, DtvSwapInfoBlob *blob)
+    __asm__("__ZN25IOMobileFramebufferLegacy31swap_info_notify_dispatch_gatedEPNS_12SwapInfoBlobE");
+/* IOUserClient::sendAsyncResult64WithOptions is a protected static member, so it is
+ * declared here as a free function with the kernel-exported symbol (nm on
+ * kernel.variant-0130.unstripped): reference, result, args, numArgs, options. */
+IOReturn dtv_send_async_result64_with_options(void *reference, IOReturn result,
+    io_user_reference_t *args, uint32_t numArgs, uint32_t options) __asm__(
+    "__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
+/* IOMobileFramebufferLegacy::add_notification and ::hotPlug_notify, called by their
+ * exported names (N_EXT in kc-vma2-27.2.1.bin): a qualified virtual call would reference the
+ * parent's vtable symbol instead of the method. */
+uint64_t dtv_iomfb_add_notification(IOMobileFramebufferLegacy *self, uint64_t type, uint64_t req,
+    uint64_t args) __asm__(
+    "__ZN25IOMobileFramebufferLegacy16add_notificationE22IOMFB_NotificationTypeP18IOMFBNotifyRequestP22IOMFBNotifyRequestArgs");
+uint64_t dtv_iomfb_hotPlug_notify(IOMobileFramebufferLegacy *self, uint64_t state) __asm__(
+    "__ZN25IOMobileFramebufferLegacy14hotPlug_notifyEy");
+/* IOMobileFramebufferLegacy::default_current_absolute_time(), which the inline
+ * get_current_absolute_time() of AppleParavirtDisplay tail-calls (kc-vma2-27.2.1.bin); it is
+ * mach_continuous_time() in 27, as in 13.5. */
+uint64_t dtv_iomfb_default_current_absolute_time(void) __asm__(
+    "__ZN25IOMobileFramebufferLegacy29default_current_absolute_timeEv");
+}
+
+class DtvMobileFramebuffer;
+/* The retire timer's action (on the family's work loop) and the layer 0 present. */
+void dtvRetireAction(OSObject *owner, IOTimerEventSource *sender);
+void dtvPresent(IOSurface *surface);
+/* Announce the one 1280x800 mode and the display attributes (called from start_hardware). */
+void dtvAnnounceDisplayMode(DtvMobileFramebuffer *display);
+/* The swap engine's pieces shared by both forms of swap_begin_gated, and dtvswapexact's. */
+bool dtvCleanQueue(DtvMobileFramebuffer *self);
+uint8_t *dtvTakeHead(DtvMobileFramebuffer *self);
+uint64_t dtvSwapBeginExact(DtvMobileFramebuffer *self);
+void dtvSwapNoteTaken(DtvMobileFramebuffer *self, const uint8_t *req);
+void dtvSwapComplete(DtvMobileFramebuffer *self, const char *how);
+/* dtvfbcursor: take layer 1's state from a swap, and put the cursor back on the console. */
+bool dtvCursorNote(const uint8_t *req, uint32_t layerMask);
+void dtvCursorShow(bool frameCopied, bool cursorChanged);
+
+/* --- The IOAV element classes (com.apple.iokit.IOAVFamily), declared minimally -----------
+ * No exported header declares them.  The enum names are [unknown] (L9b); only the values
+ * matter.  Every function called below is N_EXT in kc-vma2-27.2.1.bin with the same mangled
+ * name as in 13.5; declaring them as non-virtual members of our own declaration makes each
+ * call a direct reference to Apple's mangled symbol (the placer binds it by name).  The
+ * hidden layout fields, unchanged in 27: IOAVElement ID at +0x10 (u64) and Score at +0x18
+ * (u32) (AppleParavirtDisplay's createColorElementWithDepthAndEDR and
+ * createTimingElementWithDimensionsAndRate write both; createDisplayAttributes reads the
+ * timing ID at +0x10 back for set_digital_out_mode); IOAVVideoTimingData is still 0x50
+ * bytes with width +0x08, height +0x28 and refresh 16.16 at +0x38, each required non-zero
+ * (IOAVVideoTimingElement::initWithData, identical in 13.5 and 27). */
+
+enum IOAVStandardType : int;
+enum IOAVVideoPixelEncoding : int;
+enum IOAVVideoColorDynamicRange : int;
+enum IOAVVideoColorEOTF : int;
+enum IOAVVideoColorimetry : int;
+enum IOAVVideoTimingStandard : int;
+struct IOAVVideoTimingData;
+class OSSet;
+
+class IOAVVideoColorElement : public OSObject {
+public:
+	static IOAVVideoColorElement *withCapabilities(IOAVStandardType, unsigned int,
+	    IOAVVideoPixelEncoding, IOAVVideoColorDynamicRange, IOAVVideoColorEOTF,
+	    IOAVVideoColorimetry, bool, const OSDictionary *, const OSDictionary *,
+	    const OSDictionary *, const OSSet *);
+	OSDictionary *copyProperties() const;
+};
+
+class IOAVVideoTimingElement : public OSObject {
+public:
+	static IOAVVideoTimingElement *withData(const IOAVVideoTimingData *, IOAVStandardType,
+	    IOAVVideoTimingStandard);
+	void setColorElements(OSArray *);
+	OSDictionary *copyProperties() const;
+};
+
+namespace {
+
+/* The boot console's geometry, read in start() from the platform expert: what the loader
+ * handed XNU in boot_args.Video (PE_current_console), under QEMU the simple-framebuffer
+ * node of the tree the guest is given. */
+PE_Video gConsoleVideo;
+bool gHaveConsole;
+
+/* The console frame mapped once in start_hardware() (the descriptor is kept retained
+ * under the map), and the 16 ms retire timer of the swap engine. */
+IOMemoryDescriptor *gConsoleDesc;
+IOMemoryMap *gConsoleMap;
+IOTimerEventSource *gRetireTimer;
+
+/* The two power states registered with registerPowerDriver(), as APD does: off, on. */
+IOPMPowerState gDtvPowerStates[2] = {
+	{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn,
+	    0, 0, 0, 0, 0, 0, 0, 0 },
+};
+
+/* Present counters: the first presents are logged, then one line every 60, never every
+ * frame; a pixel format we do not convert is logged once. */
+uint32_t gPresents;
+uint32_t gSwapsTaken; /* swaps taken off the queue by swap_begin_gated (diagnostic) */
+bool gUnknownFormatLogged;
+
+/* dtvswapexact=N, read once in start_hardware (night lot A).  0, the default: the engine as it
+ * was, no line more.  1: AppleParavirtDisplay's completion — a swap that presents nothing on
+ * layer 0 completes at once and the next one is taken in the same call, the retire tick
+ * completes only the swap it presented — and the measure below.  2: the engine as it was, with
+ * the measure.  The measure's lines start "DtvMobileFramebuffer: swapexact" and are limited per
+ * kind (dtvSwapLogDue).  Any other value is taken as 0. */
+enum {
+	kSwapExactComplete = 1u,
+	kSwapExactMeasure  = 2u,
+};
+uint32_t gSwapExact;
+uint8_t *gPresentedSwap;      /* the swap presented and waiting for its retire tick, or NULL */
+uint32_t gPresentedID;
+uint64_t gPresentedAt;        /* mach_absolute_time() of its present */
+uint32_t gSwapBeginDepth;     /* re-entry guard of the exact swap_begin_gated loop */
+uint32_t gLastCompletedSeen;  /* kFB_LastCompleted after our last swap_complete_gated */
+bool gHaveLastCompleted;
+uint32_t gWaitingID;          /* an older swap still waiting for its signal, 0 = none */
+uint64_t gWaitingSince;
+bool gBacklog;                /* two swaps or more were queued at the last take */
+/* Per kind: how many times it happened, for dtvSwapLogDue. */
+uint32_t gLogOvertake, gLogWaiting, gLogWaited, gLogBacklog, gLogBackward, gLogLateRetire,
+    gLogRetireOther, gLogRetireGone, gLogReentry, gLogImmediate;
+
+/* dtvfbcursor=1, read once in start_hardware (lot A, m27-mu-54): a hardware cursor plane.  We
+ * publish CursorPlane = 1 as AppleParavirtDisplay does, a swap that carries only the cursor
+ * completes at once (the dtvswapexact=1 loop), and the cursor image macOS hands us on layer 1
+ * is blended at macOS's position onto the console frame, over the layer 0 copy; a cursor
+ * change without a new layer 0 frame restores the pixels the cursor covered (save-under) and
+ * blends it again, without recopying the frame.  Nothing else is drawn. */
+bool gFbCursor;
+enum { kCursorMax = 256 }; /* the largest cursor image kept, in pixels per side */
+uint32_t *gCursorPixels;    /* kCursorMax x kCursorMax, premultiplied BGRA words */
+uint32_t *gCursorSave;      /* the console pixels under the drawn cursor */
+uint32_t gCursorW, gCursorH;
+int32_t gCursorX, gCursorY;
+bool gCursorVisible, gHaveCursorImage;
+IOSurface *gCursorSurface; /* compared only, never dereferenced outside a swap */
+uint32_t gCursorSurfaceID, gCursorLockSeed, gCursorUnlockSeed;
+bool gCursorSaveValid;
+uint32_t gCursorSaveX, gCursorSaveY, gCursorSaveW, gCursorSaveH;
+uint32_t gCursorMoves, gLogCursorImage, gLogCursorHide, gLogCursorMoves, gLogCursorEarly;
+bool gCursorFormatLogged;
+bool gPresentCopied; /* the last dtvPresent rewrote the console frame (the cursor is gone) */
+uint32_t gCompletedLogged; /* completed swaps logged by dtvSwapComplete, at most 20 */
+
+/* Q168: the last surface actually copied, with its ID, its lock/unlock seeds and the sum
+ * of the 1024 sampled pixels — a present carrying all of them again is unchanged, so its
+ * copy is skipped (gSkipped counts them).  The all-black state of the last measured
+ * present, to log every black <-> non-black transition. */
+uint32_t gSkipped;
+IOSurface *gLastSurface;
+uint32_t gLastSurfaceID;
+uint32_t gLastLockSeed;
+uint32_t gLastUnlockSeed;
+uint32_t gLastSampleSum;
+bool gHaveBlackState;
+bool gLastAllBlack;
+
+/* Q168: the last accessibility color matrix taken through slot 343 (swap_set_color_matrix),
+ * kept as a display with no hardware matrix keeps it; the first one received is logged
+ * once (gAccessibilityMatrixLogged), not on every call. */
+bool gAccessibilityMatrixLogged;
+uint64_t gAccessibilityMatrix[3][3];
+uint64_t gAccessibilityFunction;
+uint32_t gAccessibilityLayer;
+
+/* The IOAV element objects of the one announced mode, kept retained for the display's
+ * lifetime as APD keeps them in its fields (L9b). */
+IOAVVideoColorElement *gColorElement;
+IOAVVideoTimingElement *gTimingElement;
+OSArray *gColorObjs;
+
+/* The EDID of our panel, published as IODisplayEDID with dtvfbuuid=2 (night lot A, Q182): an
+ * EDID 1.4 base block, ours to choose, matching what the display service already announces —
+ * vendor "DTV", product 1, serial 1, week 1 of 2026, digital 8 bits per colour, 29 x 18 cm,
+ * gamma 2.2, sRGB primaries and default colour space, and one detailed timing, 1280x800 with
+ * CVT reduced blanking (71.00 MHz, 1440 x 823 total, 59.91 Hz, hsync +, vsync -), then the name
+ * "DarwinTV".  No extension block. */
+constexpr uint8_t kDtvEdid[128] = {
+	/* 0x00 header */
+	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+	/* 0x08 vendor "DTV" (5-bit letters, big-endian), product 1, serial 1 */
+	0x12, 0x96, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+	/* 0x10 week 1, year 2026 (1990 + 36), version 1.4 */
+	0x01, 0x24, 0x01, 0x04,
+	/* 0x14 digital 8 bpc, 29 x 18 cm, gamma 2.2, features: sRGB default, preferred timing
+	 * native */
+	0xa0, 0x1d, 0x12, 0x78, 0x06,
+	/* 0x19 chromaticity: R 0.64/0.33, G 0.30/0.60, B 0.15/0.06, W 0.3127/0.329 (10 bits) */
+	0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54,
+	/* 0x23 no established timings; 0x26 eight unused standard timings */
+	0x00, 0x00, 0x00,
+	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+	/* 0x36 detailed timing: 7100 x 10 kHz; 1280 + 160 blank; 800 + 23 blank; h front 48, sync
+	 * 32; v front 3, sync 6; 290 x 180 mm; digital separate sync, h+, v- */
+	0xbc, 0x1b, 0x00, 0xa0, 0x50, 0x20, 0x17, 0x30, 0x30, 0x20, 0x36, 0x00,
+	0x22, 0xb4, 0x10, 0x00, 0x00, 0x1a,
+	/* 0x48 display product name "DarwinTV" */
+	0x00, 0x00, 0x00, 0xfc, 0x00, 'D', 'a', 'r', 'w', 'i', 'n', 'T', 'V', 0x0a, 0x20, 0x20,
+	0x20, 0x20,
+	/* 0x5a, 0x6c two dummy descriptors */
+	0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00,
+	/* 0x7e no extension, 0x7f checksum */
+	0x00, 0x38,
+};
+
+constexpr unsigned
+dtvByteSum(const uint8_t *bytes, unsigned count)
+{
+	return count == 0 ? 0u : bytes[0] + dtvByteSum(bytes + 1, count - 1);
+}
+static_assert((dtvByteSum(kDtvEdid, sizeof(kDtvEdid)) & 0xffu) == 0,
+    "the EDID's 128 bytes must sum to 0 modulo 256");
+
+/* Small property helpers for the dictionaries announced on the display service. */
+void
+dtvDictSetString(OSDictionary *dict, const char *key, const char *value)
+{
+	OSString *s = OSString::withCString(value);
+	if (s != nullptr) {
+		dict->setObject(key, s);
+		s->release();
+	}
+}
+
+void
+dtvDictSetNumber(OSDictionary *dict, const char *key, uint64_t value, unsigned int bits)
+{
+	OSNumber *n = OSNumber::withNumber(value, bits);
+	if (n != nullptr) {
+		dict->setObject(key, n);
+		n->release();
+	}
+}
+
+void
+dtvDictSetBool(OSDictionary *dict, const char *key, bool value)
+{
+	dict->setObject(key, value ? kOSBooleanTrue : kOSBooleanFalse);
+}
+
+void
+dtvSetNumberProp(IORegistryEntry *entry, const char *key, uint64_t value, unsigned int bits)
+{
+	OSNumber *n = OSNumber::withNumber(value, bits);
+	if (n != nullptr) {
+		entry->setProperty(key, n);
+		n->release();
+	}
+}
+
+/* Call counters of the slots the brief logs the first calls of. */
+uint32_t gPureCalls[9];
+uint32_t gSlotCalls[15];
+enum {
+	kPure318, kPure320, kPure361, kPure362, kPure428, kPure429, kPure462, kPure463, kPure470
+};
+enum {
+	kSlot272, kSlot288, kSlot291, kSlot294, kSlot315, kSlot363, kSlot364, kSlot365, kSlot409,
+	kSlot410, kSlot411, kSlot417, kSlot472, kSlot473, kSlot474
+};
+
+bool
+noteCall(uint32_t *counter, uint32_t limit)
+{
+	return (*counter)++ < limit;
+}
+
+/* dtvswapexact's rate limit: the first 8 events of a kind, then the 16th, 32nd, 64th... */
+bool
+dtvSwapLogDue(uint32_t *counter)
+{
+	uint32_t n = ++*counter;
+	return n <= 8 || (n & (n - 1)) == 0;
+}
+
+/* Wrap-safe order of two swap IDs (the family's counter wraps from UINT32_MAX to 1). */
+bool
+dtvSwapBefore(uint32_t a, uint32_t b)
+{
+	return (int32_t)(a - b) < 0;
+}
+
+uint32_t
+dtvSwapID(const uint8_t *req)
+{
+	return *(const uint32_t *)(req + kSwap_ID);
+}
+
+uint64_t
+dtvMsSince(uint64_t then)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - then, &ns);
+	return ns / 1000000;
+}
+
+/* A TAILQ of swap requests (head at self + head, link at kSwap_TqeNext): how many entries
+ * (at most 64 are walked), and the oldest ID among those older than `than` (0 when none). */
+uint32_t
+dtvSwapListOlder(const uint8_t *self, uint32_t head, uint32_t than, uint32_t *older,
+    uint32_t *oldest)
+{
+	uint32_t count = 0;
+	*older = 0;
+	*oldest = 0;
+	for (const uint8_t *it = *(uint8_t *const *)(self + head); it != nullptr && count < 64;
+	    it = *(uint8_t *const *)(it + kSwap_TqeNext)) {
+		uint32_t id = dtvSwapID(it);
+		count++;
+		if (dtvSwapBefore(id, than)) {
+			if (*older == 0 || dtvSwapBefore(id, *oldest)) {
+				*oldest = id;
+			}
+			(*older)++;
+		}
+	}
+	return count;
+}
+
+/* Whether a TAILQ of swap requests holds the swap `id` (at most 64 entries are walked). */
+bool
+dtvSwapListHas(const uint8_t *self, uint32_t head, uint32_t id)
+{
+	uint32_t count = 0;
+	for (const uint8_t *it = *(uint8_t *const *)(self + head); it != nullptr && count < 64;
+	    it = *(uint8_t *const *)(it + kSwap_TqeNext), count++) {
+		if (dtvSwapID(it) == id) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The first 8 calls of a pure slot: the slot, Apple's name for it (kc-vma2-27.2.1.bin) and
+ * the raw arguments the generic signature received in x1..x7. */
+void
+logPureCall(uint32_t index, unsigned slot, const char *appleName, uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	if (noteCall(&gPureCalls[index], 8)) {
+		IOLog("DtvMobileFramebuffer: pure slot %u %s args %llx %llx %llx %llx %llx %llx %llx\n",
+		    slot, appleName, (unsigned long long)a1, (unsigned long long)a2,
+		    (unsigned long long)a3, (unsigned long long)a4, (unsigned long long)a5,
+		    (unsigned long long)a6, (unsigned long long)a7);
+	}
+}
+
+/* The first 4 calls of an overridden non-pure slot. */
+void
+logSlotCall(uint32_t index, unsigned slot, const char *appleName, uint64_t a1, uint64_t a2)
+{
+	if (noteCall(&gSlotCalls[index], 4)) {
+		IOLog("DtvMobileFramebuffer: slot %u %s args %llx %llx\n",
+		    slot, appleName, (unsigned long long)a1, (unsigned long long)a2);
+	}
+}
+
+} /* anonymous namespace */
+
+/* One of the slots whose Apple implementation is a *local* symbol (kc-vma2-27.2.1.bin): the
+ * placer of tools/prelink binds only the kernel's exports and the closure's external symbols,
+ * so a reference by name to such a local method is refused.  In 27 these are the inline
+ * virtuals of Apple's IOMobileFramebuffer.h / IOMobileFramebufferLegacy.h: every kext that
+ * emits the vtable carries its own local copy (IOMobileGraphicsFamily one, AppleParavirtDisplay
+ * another, with the same code except slot 357, which APD's copy reaches through
+ * default_current_absolute_time(), and slot 419, which APD overrides).  90 slots of the
+ * generated header are local; five of them (272, 288, 363, 364, 365) have their own body
+ * below, the 85 others are this stub: it logs its first 8 calls with the slot, Apple's name
+ * and the raw arguments, and returns AppleParavirtDisplay's answer. */
+#define DTV_LOCAL_SLOT(N) \
+	uint64_t __kexthdr_slot_##N(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, \
+	    uint64_t) APPLE_KEXT_OVERRIDE;
+
+#define DTV_LOCAL_SLOT_RET(N, NAME, RET) \
+uint64_t \
+DtvMobileFramebuffer::__kexthdr_slot_##N(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, \
+    uint64_t a5, uint64_t a6, uint64_t a7) \
+{ \
+	static uint32_t calls; \
+	if (calls++ < 8) { \
+		IOLog("DtvMobileFramebuffer: slot %u %s args %llx %llx %llx %llx %llx %llx %llx\n", \
+		    N, NAME, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, \
+		    (unsigned long long)a4, (unsigned long long)a5, (unsigned long long)a6, \
+		    (unsigned long long)a7); \
+	} \
+	(void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; \
+	return (RET); \
+}
+/* AppleParavirtDisplay's own answer for each of these slots (its copy of the inline,
+ * kc-vma2-27.2.1.bin): "this" where the body is a bare ret, which leaves x0 (this) in the
+ * return register (the family reads some of them as booleans); kIOReturnUnsupported where
+ * the body answers it without touching any buffer, so WindowServer does not parse zero bytes
+ * as data. */
+#define DTV_LOCAL_SLOT_IMPL(N, NAME) DTV_LOCAL_SLOT_RET(N, NAME, 0)
+#define DTV_APD_RET ((uint64_t)(uintptr_t)this)
+#define DTV_UNSUPPORTED ((uint64_t)0xe00002c7)
+
+class DtvMobileFramebuffer : public IOMobileFramebufferLegacy
+{
+	OSDeclareDefaultStructors(DtvMobileFramebuffer);
+
+public:
+	/* The ten slots of the IOService range Apple's IOMobileFramebufferLegacy overrides
+	 * (kc-vma2-27.2.1.bin, the root_overrides of the generated header, the same ten as in
+	 * 13.5): tools/kexthdr check wants each of them ours.  Each override calls the parent's:
+	 * under -fapple-kext a qualified virtual call loads the slot from Apple's
+	 * IOMobileFramebufferLegacy vtable (__ZTV25IOMobileFramebufferLegacy), so it reaches
+	 * Apple's method, as the qualified calls of the parent's placeholders below do. */
+	void free() APPLE_KEXT_OVERRIDE;
+	bool init(OSDictionary *properties) APPLE_KEXT_OVERRIDE;
+	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+	void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
+	IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
+	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
+	IOWorkLoop *getWorkLoop() const APPLE_KEXT_OVERRIDE;
+	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+	IOReturn setPowerState(unsigned long powerStateOrdinal,
+	    IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+
+	/* The non-pure slots with a body of ours (kc-vma2-27.2.1.bin); the names are the
+	 * generated header's.  272, 288 and 363-365 are local inlines (see DTV_LOCAL_SLOT);
+	 * the others are exported methods AppleParavirtDisplay overrides, plus 315. */
+	uint64_t __kexthdr_slot_272(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* IOMobileFramebuffer::has_multiple_dcp(bool*, bool*) */
+	uint64_t __kexthdr_slot_288(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* wait_for_start_complete() */
+	uint64_t __kexthdr_slot_291(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* set_digital_out_mode(unsigned, unsigned) */
+	uint64_t __kexthdr_slot_294(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* get_dot_pitch(unsigned*) */
+	uint64_t __kexthdr_slot_315(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* add_notification(type, IOMFBNotifyRequest*, args*) */
+	uint64_t __kexthdr_slot_343(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* swap_set_color_matrix(IOMFBColorFixedMatrix*, IOMFBColorMatrixFunction, unsigned) */
+	uint64_t __kexthdr_slot_363(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* display_width() const */
+	uint64_t __kexthdr_slot_364(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* display_height() const */
+	uint64_t __kexthdr_slot_365(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* get_display_size(unsigned*, unsigned*) const */
+	uint64_t __kexthdr_slot_409(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* start_hardware() */
+	uint64_t __kexthdr_slot_410(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* stop_hardware_gated() */
+	uint64_t __kexthdr_slot_411(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* swap_begin_gated() */
+	uint64_t __kexthdr_slot_417(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* verify_swap(IOMFBSwapIORequest*) */
+	uint64_t __kexthdr_slot_472(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* swap_layer_map(IOMFBSwapIORequest*, unsigned) */
+	uint64_t __kexthdr_slot_473(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* surface_layer_map(DisplayedData*, unsigned, IOSurface*) */
+	uint64_t __kexthdr_slot_474(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t) APPLE_KEXT_OVERRIDE; /* surface_layer_unmap(DisplayedData*, unsigned) */
+
+	/* The nine pure slots of IOMobileFramebufferLegacy (kc-vma2-27.2.1.bin); a subclass must
+	 * implement every one of them.  13.5's 315, 317, 347, 348, 399, 400, 428, 429 and 435. */
+	uint64_t __kexthdr_pure_318_set_notify_tag_mask_gated(uint64_t, uint64_t, uint64_t,
+	    uint64_t, uint64_t, uint64_t, uint64_t) APPLE_KEXT_OVERRIDE;
+	uint64_t __kexthdr_pure_320_supported_frame_info(uint64_t, uint64_t, uint64_t,
+	    uint64_t, uint64_t, uint64_t, uint64_t) APPLE_KEXT_OVERRIDE;
+	uint64_t __kexthdr_pure_361_factory_portal(uint64_t, uint64_t, uint64_t,
+	    uint64_t, uint64_t, uint64_t, uint64_t) APPLE_KEXT_OVERRIDE;
+	uint64_t __kexthdr_pure_362_executeFactoryConfigurations_gated(uint64_t, uint64_t,
+	    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) APPLE_KEXT_OVERRIDE;
+	uint64_t __kexthdr_pure_428_set_frame_info_notification_state_gated(uint64_t, uint64_t,
+	    uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) APPLE_KEXT_OVERRIDE;
+	uint64_t __kexthdr_pure_429_do_swap_info_notify_gated(uint64_t, uint64_t, uint64_t,
+	    uint64_t, uint64_t, uint64_t, uint64_t) APPLE_KEXT_OVERRIDE;
+	uint64_t __kexthdr_pure_462_notify_swap_done_gated(uint64_t, uint64_t, uint64_t,
+	    uint64_t, uint64_t, uint64_t, uint64_t) APPLE_KEXT_OVERRIDE;
+	uint64_t __kexthdr_pure_463_notify_crc_ready_gated(uint64_t, uint64_t, uint64_t,
+	    uint64_t, uint64_t, uint64_t, uint64_t) APPLE_KEXT_OVERRIDE;
+	uint64_t __kexthdr_pure_470_are_timings_enabled(uint64_t, uint64_t, uint64_t, uint64_t,
+	    uint64_t, uint64_t, uint64_t) APPLE_KEXT_OVERRIDE;
+
+	/* The other 85 slots whose Apple implementation is local (see the macros above): the
+	 * placer cannot bind them by name, so they are ours.  Apple's names, kc-vma2-27.2.1.bin;
+	 * IOMobileFramebuffer:: or IOMobileFramebufferLegacy:: as the generated header says. */
+	DTV_LOCAL_SLOT(273); /* IOMobileFramebuffer::get_dcp_rolename(char*, unsigned) */
+	DTV_LOCAL_SLOT(274); /* IOMobileFramebuffer::supports_write_debug_info() */
+	DTV_LOCAL_SLOT(319); /* IOMobileFramebuffer::resend_notify_tag_mask_gated() */
+	DTV_LOCAL_SLOT(326); /* swap_cancel_all_get_current(unsigned*) */
+	DTV_LOCAL_SLOT(327); /* swap_get_current(unsigned*) */
+	DTV_LOCAL_SLOT(332); /* set_block(...) */
+	DTV_LOCAL_SLOT(333); /* get_block(...) const */
+	DTV_LOCAL_SLOT(334); /* abort_block(task*, unsigned) const */
+	DTV_LOCAL_SLOT(335); /* get_buf_block(...) */
+	DTV_LOCAL_SLOT(336); /* start_task(task*, unsigned, IOMFBBigBlock*) */
+	DTV_LOCAL_SLOT(337); /* abort_task(task*, unsigned) */
+	DTV_LOCAL_SLOT(338); /* check_task_status(task*, unsigned, IOMFBBigBlock*) */
+	DTV_LOCAL_SLOT(339); /* get_block_size(task*, unsigned, unsigned*) */
+	DTV_LOCAL_SLOT(340); /* create_gain_map(...) */
+	DTV_LOCAL_SLOT(341); /* IOMobileFramebuffer::set_gain_map_cap_buffer(...) */
+	DTV_LOCAL_SLOT(342); /* IOMobileFramebuffer::create_lpr_metadata(...) */
+	DTV_LOCAL_SLOT(357); /* get_current_absolute_time() const */
+	DTV_LOCAL_SLOT(358); /* IOMobileFramebuffer::get_lpr_frame_timestamp() */
+	DTV_LOCAL_SLOT(366); /* get_link_quality() */
+	DTV_LOCAL_SLOT(367); /* IOMobileFramebuffer::protection_bits() */
+	DTV_LOCAL_SLOT(368); /* IOMobileFramebuffer::check_drm(IOSurface*) */
+	DTV_LOCAL_SLOT(369); /* IOMobileFramebuffer::global_index() const */
+	DTV_LOCAL_SLOT(370); /* IOMobileFramebuffer::get_second_external_state() */
+	DTV_LOCAL_SLOT(371); /* IOMobileFramebuffer::get_clamshell_state(bool) */
+	DTV_LOCAL_SLOT(372); /* IOMobileFramebuffer::set_clamshell_state(unsigned) */
+	DTV_LOCAL_SLOT(373); /* IOMobileFramebuffer::get_ap_shared_disp_state() */
+	DTV_LOCAL_SLOT(374); /* IOMobileFramebuffer::get_ap_soft_power_state() */
+	DTV_LOCAL_SLOT(375); /* IOMobileFramebuffer::set_power_on_pending() */
+	DTV_LOCAL_SLOT(376); /* IOMobileFramebuffer::is_power_on_pending() */
+	DTV_LOCAL_SLOT(377); /* IOMobileFramebuffer::ap_power_debug_trace(...) */
+	DTV_LOCAL_SLOT(378); /* IOMobileFramebuffer::get_ap_power_debug_trace(...) const */
+	DTV_LOCAL_SLOT(379); /* initIOAVHandlerInternalDisplay() */
+	DTV_LOCAL_SLOT(380); /* getDisplayedDataAP() const */
+	DTV_LOCAL_SLOT(381); /* is_dual_pipe_config() */
+	DTV_LOCAL_SLOT(385); /* need_swap_notify() */
+	DTV_LOCAL_SLOT(386); /* getTiledDisplayInfo(IOMFB_TiledDisplayInfo*) */
+	DTV_LOCAL_SLOT(387); /* flush_rtps() const */
+	DTV_LOCAL_SLOT(388); /* aot_enabled() */
+	DTV_LOCAL_SLOT(389); /* vmaod_enabled() */
+	DTV_LOCAL_SLOT(390); /* in_sleep_media(bool) */
+	DTV_LOCAL_SLOT(391); /* on_swap_queued() */
+	DTV_LOCAL_SLOT(392); /* delete_gain_map(unsigned) */
+	DTV_LOCAL_SLOT(393); /* flush_cached_state() */
+	DTV_LOCAL_SLOT(394); /* set_corner_temps_gated(int const*) */
+	DTV_LOCAL_SLOT(395); /* set_postblend_scale_gated(int) */
+	DTV_LOCAL_SLOT(396); /* set_color_filter_scale_gated(int) */
+	DTV_LOCAL_SLOT(397); /* set_brightness_gated(int) */
+	DTV_LOCAL_SLOT(398); /* set_thermal_throttle_cap_gated(unsigned) */
+	DTV_LOCAL_SLOT(399); /* update_bic_gated() */
+	DTV_LOCAL_SLOT(400); /* update_lac_gated() */
+	DTV_LOCAL_SLOT(401); /* reset_lah_gated() */
+	DTV_LOCAL_SLOT(402); /* reset_vsh_comp() */
+	DTV_LOCAL_SLOT(403); /* test_control_gated(unsigned long long const*, unsigned) */
+	DTV_LOCAL_SLOT(404); /* disable_calibration_gated(bool) */
+	DTV_LOCAL_SLOT(405); /* absolute_time_to_ns(unsigned long long, unsigned long long*) const */
+	DTV_LOCAL_SLOT(406); /* ns_to_absolute_time(unsigned long long, unsigned long long*) const */
+	DTV_LOCAL_SLOT(407); /* presentation_time_feedback(double) */
+	DTV_LOCAL_SLOT(415); /* swap_begin_async_gated() */
+	DTV_LOCAL_SLOT(419); /* do_power_state_change_gated() */
+	DTV_LOCAL_SLOT(424); /* system_will_sleep() */
+	DTV_LOCAL_SLOT(426); /* printDisplayRegs() */
+	DTV_LOCAL_SLOT(430); /* do_crc_notify(SwapInfoBlob*) */
+	DTV_LOCAL_SLOT(441); /* isEdgeAlphaEnabled_gated(__VideoDestEdgeAlpha const*) const */
+	DTV_LOCAL_SLOT(442); /* recordQoSStats(IOMFBSwapInfo*) */
+	DTV_LOCAL_SLOT(443); /* computeCanPowerGateDCS(IOMFBSwapIORequest*) */
+	DTV_LOCAL_SLOT(445); /* isReplaying() const */
+	DTV_LOCAL_SLOT(446); /* idlePowerGatingSequenceStartedOrEnded_gated() */
+	DTV_LOCAL_SLOT(448); /* display_edr_factor_changed(float) */
+	DTV_LOCAL_SLOT(449); /* set_adaptive_sync_params(unsigned, unsigned, bool) */
+	DTV_LOCAL_SLOT(450); /* set_external_genlock_gated(bool, unsigned) */
+	DTV_LOCAL_SLOT(451); /* set_temperature_compensation_state_gated(bool) */
+	DTV_LOCAL_SLOT(452); /* set_daemon_state_gated(bool) */
+	DTV_LOCAL_SLOT(453); /* set_od_threshold_gated(int) */
+	DTV_LOCAL_SLOT(454); /* set_vsh_phase_gated(IOMFB_VSH_Phase_Type, u64, IOMFB_VSH_Forced_Event_Type) */
+	DTV_LOCAL_SLOT(455); /* reset_core_analytics_data_gated(IOMFBCoreAnalyticsDataType) */
+	DTV_LOCAL_SLOT(456); /* set_aot_1Hz_optimization_features_gated(...) */
+	DTV_LOCAL_SLOT(457); /* is_ready_to_notify_power_on() const */
+	DTV_LOCAL_SLOT(461); /* finfo_support_io_shared_queue() */
+	DTV_LOCAL_SLOT(466); /* keep_swaps_on_disconnect() */
+	DTV_LOCAL_SLOT(467); /* computeAndVerifyFinalSubtitleRegions_gated(IOMFBSwapIORequest*) */
+	DTV_LOCAL_SLOT(475); /* handle_slp_media_brightness_update() */
+	DTV_LOCAL_SLOT(476); /* trigger_fdr_loader() */
+	DTV_LOCAL_SLOT(477); /* set_profile() */
+	DTV_LOCAL_SLOT(478); /* prepare_dcp_power_change(bool) */
+	DTV_LOCAL_SLOT(480); /* trigger_pswap_dependent_thread() */
+};
+
+OSDefineMetaClassAndStructors(DtvMobileFramebuffer, IOMobileFramebufferLegacy);
+
+/* --- the ten root slots ---------------------------------------------------------------- */
+
+void
+DtvMobileFramebuffer::free()
+{
+	IOMobileFramebufferLegacy::free();
+}
+
+bool
+DtvMobileFramebuffer::init(OSDictionary *properties)
+{
+	return IOMobileFramebufferLegacy::init(properties);
+}
+
+IOReturn
+DtvMobileFramebuffer::setProperties(OSObject *properties)
+{
+	return IOMobileFramebufferLegacy::setProperties(properties);
+}
+
+void
+DtvMobileFramebuffer::systemWillShutdown(IOOptionBits specifier)
+{
+	IOMobileFramebufferLegacy::systemWillShutdown(specifier);
+}
+
+IOService *
+DtvMobileFramebuffer::probe(IOService *provider, SInt32 *score)
+{
+	return IOMobileFramebufferLegacy::probe(provider, score);
+}
+
+bool
+DtvMobileFramebuffer::start(IOService *provider)
+{
+	IOLog("DtvMobileFramebuffer: start\n");
+	PE_Video video = {};
+	/* The boot console's geometry (PE_Video: v_width, v_height, v_rowBytes, v_baseAddr,
+	 * v_depth), as XNU's own console takes it. */
+	IOReturn consoleResult = IOService::getPlatform()->getConsoleInfo(&video);
+	if (consoleResult == kIOReturnSuccess) {
+		gConsoleVideo = video;
+		gHaveConsole = true;
+	}
+	IOLog("DtvMobileFramebuffer: console %lu x %lu, rowBytes %lu, base %#lx, depth %lu "
+	    "(getConsoleInfo %#x)\n", video.v_width, video.v_height, video.v_rowBytes,
+	    video.v_baseAddr, video.v_depth, consoleResult);
+	bool started = IOMobileFramebufferLegacy::start(provider);
+	IOLog("DtvMobileFramebuffer: IOMobileFramebufferLegacy::start %d\n", started);
+	return started;
+}
+
+void
+DtvMobileFramebuffer::stop(IOService *provider)
+{
+	IOMobileFramebufferLegacy::stop(provider);
+}
+
+IOWorkLoop *
+DtvMobileFramebuffer::getWorkLoop() const
+{
+	return IOMobileFramebufferLegacy::getWorkLoop();
+}
+
+IOReturn
+DtvMobileFramebuffer::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+    IOUserClient **handler)
+{
+	char processName[256];
+	proc_selfname(processName, sizeof(processName));
+	IOLog("DtvMobileFramebuffer: newUserClient type %u pid %d (%s)\n",
+	    type, proc_selfpid(), processName);
+	IOReturn result = IOMobileFramebufferLegacy::newUserClient(owningTask, securityID, type,
+	    handler);
+	IOLog("DtvMobileFramebuffer: newUserClient type %u -> %#x\n", type, result);
+	return result;
+}
+
+IOReturn
+DtvMobileFramebuffer::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+	return IOMobileFramebufferLegacy::setPowerState(powerStateOrdinal, whatDevice);
+}
+
+/* --- the non-pure slots with a body of ours ---------------------------------------------- */
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_272(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 272, IOMobileFramebuffer::has_multiple_dcp(bool*, bool*) (kc-vma2-27.2.1.bin; the
+	 * inline is a bare ret, 13.5's slot 272): we answer "no" in both. */
+	logSlotCall(kSlot272, 272, "has_multiple_dcp", a1, a2);
+	if (a1) {
+		*(bool *)a1 = false;
+	}
+	if (a2) {
+		*(bool *)a2 = false;
+	}
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_288(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 288, IOMobileFramebufferLegacy::wait_for_start_complete() (kc-vma2-27.2.1.bin,
+	 * the inline answers 0; 13.5's slot 286) */
+	logSlotCall(kSlot288, 288, "wait_for_start_complete", a1, a2);
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_291(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 291, IOMobileFramebufferLegacy::set_digital_out_mode(timing, color)
+	 * (kc-vma2-27.2.1.bin; 13.5's slot 289): the base answers kIOReturnUnsupported (L9b).
+	 * We announce exactly one mode in start_hardware (timing ID 0, colour ID 0), so accept
+	 * (0, 0) and refuse the rest as APD does with an unknown ID (0xe00002bc).  APD 27's
+	 * createDisplayAttributes calls this slot with the IDs it gave its own elements; the IDs
+	 * are only keys, so ours stay 0. */
+	logSlotCall(kSlot291, 291, "set_digital_out_mode", a1, a2);
+	if (a1 == 0 && a2 == 0) {
+		return 0;
+	}
+	return 0xe00002bc;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_294(uint64_t a1, uint64_t, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 294, IOMobileFramebufferLegacy::get_dot_pitch(unsigned*) (kc-vma2-27.2.1.bin;
+	 * 13.5's slot 292) */
+	logSlotCall(kSlot294, 294, "get_dot_pitch", a1, 0);
+	if (a1) {
+		/* 1280 pixels over an 11.3-inch panel (L9b): 1280 / 11.3 = 113. */
+		*(unsigned *)a1 = 113;
+	}
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_315(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 315, IOMobileFramebufferLegacy::add_notification(type, req, args)
+	 * (kc-vma2-27.2.1.bin; 13.5's slot 312): the base registers the request; registering a
+	 * type-0 notification does not replay the hot-plug state (L9b section 3; 27's
+	 * add_notification_gated has no type-0 case either), so replay it here so a late client
+	 * gets it. */
+	logSlotCall(kSlot315, 315, "add_notification", a1, a2);
+	uint64_t result = dtv_iomfb_add_notification(this, a1, a2, a3);
+	if (a1 == 0 && result == 0) {
+		/* IOMobileFramebufferLegacy::hotPlug_notify(1), by its exported name. */
+		dtv_iomfb_hotPlug_notify(this, 1);
+	}
+	return result;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_343(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 343, IOMobileFramebufferLegacy::swap_set_color_matrix(IOMFBColorFixedMatrix*,
+	 * IOMFBColorMatrixFunction, unsigned) (kc-vma2-27.2.1.bin): the base answers
+	 * kIOReturnUnsupported unconditionally, and that is what WindowServer retries at
+	 * ~50 Hz once the session is open — "IOMFB was not able to set accessibility matrix",
+	 * 41 967 lines of m27-mu-33.harvest/log.txt from 18:28.  The user client's
+	 * s_swap_set_color_matrix (selector 0x45) calls this slot with the matrix pointer
+	 * (request+8, or NULL when the request's first byte has bit 0 set), the function and
+	 * the layer read at +0x80/+0x84 of the 0x88-byte request.  AppleParavirtDisplay
+	 * overrides this slot and answers kIOReturnSuccess after handing the matrix to the
+	 * host GPU (kc-vma2-27.2.1.bin); a display with no hardware matrix keeps the matrix
+	 * and answers success as well.  We keep the last matrix and answer kIOReturnSuccess;
+	 * one IOLog on the first matrix received. */
+	if (a1 != 0) {
+		if (!gAccessibilityMatrixLogged) {
+			gAccessibilityMatrixLogged = true;
+			IOLog("DtvMobileFramebuffer: slot 343 swap_set_color_matrix: first matrix %p "
+			    "function %#llx layer %u, kept (no hardware matrix)\n",
+			    (void *)a1, (unsigned long long)a2, (unsigned)a3);
+		}
+		memcpy(gAccessibilityMatrix, (const void *)a1, sizeof(gAccessibilityMatrix));
+		gAccessibilityFunction = a2;
+		gAccessibilityLayer = (uint32_t)a3;
+	}
+	return 0; /* kIOReturnSuccess, as AppleParavirtDisplay answers */
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_363(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 363, IOMobileFramebufferLegacy::display_width() const (kc-vma2-27.2.1.bin, the
+	 * inline reads kFB_DisplayWidth; 13.5's slot 349) */
+	logSlotCall(kSlot363, 363, "display_width", a1, a2);
+	return gHaveConsole ? gConsoleVideo.v_width : 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_364(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 364, IOMobileFramebufferLegacy::display_height() const (kc-vma2-27.2.1.bin, the
+	 * inline reads kFB_DisplayHeight; 13.5's slot 350) */
+	logSlotCall(kSlot364, 364, "display_height", a1, a2);
+	return gHaveConsole ? gConsoleVideo.v_height : 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_365(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 365, IOMobileFramebufferLegacy::get_display_size(unsigned*, unsigned*) const
+	 * (kc-vma2-27.2.1.bin, the inline stores both fields, NULL-checked; 13.5's slot 351) */
+	logSlotCall(kSlot365, 365, "get_display_size", a1, a2);
+	if (a1) {
+		*(unsigned *)a1 = gHaveConsole ? (unsigned)gConsoleVideo.v_width : 0;
+	}
+	if (a2) {
+		*(unsigned *)a2 = gHaveConsole ? (unsigned)gConsoleVideo.v_height : 0;
+	}
+	return 0;
+}
+
+/* Announce one 1280x800 60 Hz mode on the display service, as AppleParavirtDisplay's
+ * createDisplayAttributes() does (L9b section 4; in 27 the same keys, set as properties
+ * before hotPlug_notify(1)): the properties are set on the service itself with setProperty,
+ * so they exist when WindowServer matches.  Called at the end of start_hardware, before
+ * registerService(). */
+void
+dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
+{
+	/* DisplayAttributes, APD's keys with our values (L9b): product, sRGB chromaticity in
+	 * 16.16 fixed point, size in cm (29x18, a 13.3-inch 16:10 panel), native format and
+	 * precise aspect ratio 1280*65536/800 = 104857. */
+	OSDictionary *attrs = OSDictionary::withCapacity(12);
+	if (attrs != nullptr) {
+		OSDictionary *product = OSDictionary::withCapacity(6);
+		if (product != nullptr) {
+			dtvDictSetString(product, "ManufacturerID", "DTV");
+			/* A non-zero product and serial (ours to choose, not a hardware
+			 * fact): with 0/0 WindowServer named the display "Unknown" and
+			 * MenuBarAgent refused every Control Center item with "Unknown
+			 * Display ID" (desk lot D, m27-mu-37).
+			 * dtvfbpid=1 (night lot A, Q182): the ProductID of a built-in panel in the
+			 * form SkyLight 27.x decodes — a 64-bit number whose low byte is 'A' and
+			 * whose next bytes are the ASCII decimal digits, little-endian; a plain
+			 * number falls back to "Using Gestalt Model ID" (yzddMr6's OnePlus Pad
+			 * port, NativeGopDisplay.cpp and board-header.py, BSD-2-Clause-Patent:
+			 * the idea, the code is ours).  "A1" keeps our product number 1. */
+			uint32_t fbpid = 0;
+			if (PE_parse_boot_argn("dtvfbpid", &fbpid, sizeof(fbpid)) && fbpid == 1) {
+				static const uint8_t pid[] = { 'A', '1' };
+				uint64_t packed = 0;
+				for (unsigned i = 0; i < sizeof(pid); i++) {
+					packed |= (uint64_t)pid[i] << (8 * i);
+				}
+				dtvDictSetNumber(product, "ProductID", packed, 64);
+				IOLog("DtvMobileFramebuffer: ProductAttributes ProductID %#llx (\"A1\", "
+				    "64 bits, dtvfbpid=1)\n", (unsigned long long)packed);
+			} else {
+				dtvDictSetNumber(product, "ProductID", 1, 32);
+			}
+			dtvDictSetNumber(product, "SerialNumber", 1, 32);
+			dtvDictSetString(product, "ProductName", "DarwinTV Display");
+			dtvDictSetNumber(product, "WeekOfManufacture", 1, 32);
+			dtvDictSetNumber(product, "YearOfManufacture", 2026, 32);
+			attrs->setObject("ProductAttributes", product);
+			product->release();
+		}
+		OSDictionary *chroma = OSDictionary::withCapacity(4);
+		if (chroma != nullptr) {
+			static const struct {
+				const char *key;
+				uint32_t x, y, gamma;
+			} points[4] = {
+				{ "Red", 41943, 21626, 13932 }, /* 0.64, 0.33, 0.2126 */
+				{ "Green", 19660, 39321, 46871 }, /* 0.30, 0.60, 0.7152 */
+				{ "Blue", 9830, 3932, 4731 }, /* 0.15, 0.06, 0.0722 */
+				{ "DefaultWhitePoint", 20493, 21561, 65536 }, /* 0.3127, 0.329, 1.0 */
+			};
+			for (unsigned i = 0; i < 4; i++) {
+				OSDictionary *p = OSDictionary::withCapacity(3);
+				if (p != nullptr) {
+					dtvDictSetNumber(p, "X", points[i].x, 32);
+					dtvDictSetNumber(p, "Y", points[i].y, 32);
+					dtvDictSetNumber(p, "Gamma", points[i].gamma, 32);
+					chroma->setObject(points[i].key, p);
+					p->release();
+				}
+			}
+			attrs->setObject("Chromaticity", chroma);
+			chroma->release();
+		}
+		dtvDictSetBool(attrs, "SupportsStandby", true);
+		dtvDictSetBool(attrs, "DefaultColorSpaceIsSRGB", true);
+		dtvDictSetNumber(attrs, "ContinuousFrequencySupport", 3, 32);
+		dtvDictSetNumber(attrs, "MaxHorizontalImageSize", 29, 32);
+		dtvDictSetNumber(attrs, "MaxVerticalImageSize", 18, 32);
+		dtvDictSetNumber(attrs, "NativeFormatHorizontalPixels", 1280, 32);
+		dtvDictSetNumber(attrs, "NativeFormatVerticalPixels", 800, 32);
+		dtvDictSetNumber(attrs, "PreciseAspectRatio", 104857, 32);
+		self->setProperty("DisplayAttributes", attrs);
+		attrs->release();
+	}
+	/* Transport. */
+	OSDictionary *transport = OSDictionary::withCapacity(2);
+	if (transport != nullptr) {
+		dtvDictSetString(transport, "Upstream", "Other");
+		dtvDictSetString(transport, "Downstream", "Other");
+		self->setProperty("Transport", transport);
+		transport->release();
+	}
+	/* The colour element: standard type 2, 8 bits per component, RGB encoding 0, SDR, EOTF 0,
+	 * no DSC, as APD's 8-bit element (createColorElementWithDepthAndEDR, kc-vma2-27.2.1.bin),
+	 * ID 0, Score 1 (L9b).  Colorimetry stays 0xa ("sRGB", matching DefaultColorSpaceIsSRGB):
+	 * APD 27 passes 0x10 ("Default RGB") where APD 13.5 passed 0xa, but the enum is not
+	 * renumbered (IOAVVideoColorimetryString's table is the same in both collections), so 0xa
+	 * keeps its 13.5 meaning. */
+	IOAVVideoColorElement *c = IOAVVideoColorElement::withCapabilities(
+	    (IOAVStandardType)2, 8, (IOAVVideoPixelEncoding)0, (IOAVVideoColorDynamicRange)0,
+	    (IOAVVideoColorEOTF)0, (IOAVVideoColorimetry)0xa, false, nullptr, nullptr, nullptr,
+	    nullptr);
+	if (c == nullptr) {
+		IOLog("DtvMobileFramebuffer: IOAVVideoColorElement::withCapabilities failed\n");
+		return;
+	}
+	*(uint64_t *)((uint8_t *)c + 0x10) = 0; /* IOAVElement ID */
+	*(uint32_t *)((uint8_t *)c + 0x18) = 1; /* Score */
+	gColorElement = c;
+	gColorObjs = OSArray::withCapacity(1);
+	if (gColorObjs != nullptr) {
+		gColorObjs->setObject(0, c);
+	}
+	OSDictionary *cprops = c->copyProperties();
+	OSArray *colorElements = OSArray::withCapacity(1);
+	if (colorElements != nullptr) {
+		if (cprops != nullptr) {
+			colorElements->setObject(0, cprops);
+			cprops->release();
+		}
+		self->setProperty("ColorElements", colorElements);
+		colorElements->release();
+	} else if (cprops != nullptr) {
+		cprops->release();
+	}
+	/* The timing element: one mode, 1280x800 @ 60 Hz, standard type 2, timing standard 4, as
+	 * APD's createTimingElementWithDimensionsAndRate (kc-vma2-27.2.1.bin).  The 0x50-byte
+	 * timing data is zeroed (0x60 here); width +0x08, height +0x28, refresh 16.16 +0x38, and,
+	 * new in APD 27 (APD 13.5 left it 0), height x refresh at +0x18 (the line rate, in the
+	 * refresh's 16.16 unit: 800 x 60 << 16 fits in 32 bits). */
+	uint8_t data[0x60] = {};
+	*(uint32_t *)(data + 0x08) = 1280;
+	*(uint32_t *)(data + 0x18) = 800u * (60u << 16);
+	*(uint32_t *)(data + 0x28) = 800;
+	*(uint32_t *)(data + 0x38) = 60u << 16;
+	IOAVVideoTimingElement *t = IOAVVideoTimingElement::withData(
+	    (const IOAVVideoTimingData *)data, (IOAVStandardType)2, (IOAVVideoTimingStandard)4);
+	if (t == nullptr) {
+		IOLog("DtvMobileFramebuffer: IOAVVideoTimingElement::withData failed\n");
+		return;
+	}
+	*(uint64_t *)((uint8_t *)t + 0x10) = 0; /* ID */
+	*(uint32_t *)((uint8_t *)t + 0x18) = 1; /* Score */
+	t->setColorElements(gColorObjs); /* must come before copyProperties (L9b) */
+	gTimingElement = t;
+	OSDictionary *tprops = t->copyProperties();
+	OSArray *timingElements = OSArray::withCapacity(1);
+	if (timingElements != nullptr) {
+		if (tprops != nullptr) {
+			timingElements->setObject(0, tprops);
+			tprops->release();
+		}
+		self->setProperty("TimingElements", timingElements);
+		timingElements->release();
+	} else if (tprops != nullptr) {
+		tprops->release();
+	}
+	/* The mode properties: DisplayWidth / DisplayHeight 32-bit, DPTimingModeId 64-bit. */
+	dtvSetNumberProp(self, "DisplayWidth", 1280, 32);
+	dtvSetNumberProp(self, "DisplayHeight", 800, 32);
+	dtvSetNumberProp(self, "DPTimingModeId", 0, 64);
+	IOLog("DtvMobileFramebuffer: announced mode 1280x800@60 (ColorElements, TimingElements, "
+	    "DisplayAttributes, Transport set)\n");
+	/* The display's identity, with dtvfbuuid=1 (desk lot D, m27-mu-40).  WindowServer asks the
+	 * framebuffer for IOMFBUUID when it opens it and, when the property is absent, CoreAnimation
+	 * gives the display a uuid of its own (8859EB0C-36F6-F4E0-AFA3-E966A6EEC245 in every boot from
+	 * m27-mu-28 to m27-mu-40, whatever ProductAttributes say), which MenuBarAgent then refuses
+	 * with "Unknown Display ID" for every Control Center item.  Publishing it here gives every
+	 * consumer one identity.  The value is ours and must never change: a persisted per-display
+	 * layout is keyed by it. */
+	uint32_t fbuuid = 0;
+	bool haveFbuuid = PE_parse_boot_argn("dtvfbuuid", &fbuuid, sizeof(fbuuid));
+	if (haveFbuuid && fbuuid == 2) {
+		/* dtvfbuuid=2 (night lot A, Q182): the same identity as a 36-character string, the
+		 * form Cam396's ProjectMalum publishes (malum-kext/iomfb_pi5.cpp, MIT, Cam396), with
+		 * the 128-byte EDID of our panel beside it (dtvfbuuid=1's 16-byte data disabled the
+		 * panel in m27-mu-48). */
+		self->setProperty("IOMFBUUID", "D77D15B0-0001-4000-8000-000000000001");
+		OSData *edid = OSData::withBytes(kDtvEdid, sizeof(kDtvEdid));
+		if (edid != nullptr) {
+			self->setProperty("IODisplayEDID", edid);
+			edid->release();
+		}
+		IOLog("DtvMobileFramebuffer: display identity IOMFBUUID D77D15B0-0001-4000-8000-000000000001"
+		    " (36-character string) and IODisplayEDID (128 bytes, DTV product 1, 1280x800, "
+		    "checksum %#x) (dtvfbuuid=2)\n", kDtvEdid[127]);
+	} else if (haveFbuuid && fbuuid != 0) {
+		static const uint8_t identity[16] = {
+			0xd7, 0x7d, 0x15, 0xb0, 0x00, 0x01, 0x40, 0x00,
+			0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, /* d77d15b0-0001-4000-8000-000000000001 */
+		};
+		OSData *uuid = OSData::withBytes(identity, sizeof(identity));
+		if (uuid != nullptr) {
+			self->setProperty("IOMFBUUID", uuid);
+			uuid->release();
+		}
+		IOLog("DtvMobileFramebuffer: display identity IOMFBUUID d77d15b0-0001-4000-8000-000000000001"
+		    " (16 bytes, dtvfbuuid=1)\n");
+	}
+	/* The container CoreBrightness matches a display by, the same value as a string, apart
+	 * (dtvfbcontainer=1): with both properties m27-mu-44/45 had the panel disabled
+	 * ("Display 1 setEnabled:0") and a 1920x1080 virtual display instead (desk-d §10). */
+	uint32_t fbcontainer = 0;
+	if (PE_parse_boot_argn("dtvfbcontainer", &fbcontainer, sizeof(fbcontainer)) && fbcontainer != 0) {
+		self->setProperty("DisplayContainerID", "D77D15B0-0001-4000-8000-000000000001");
+		IOLog("DtvMobileFramebuffer: DisplayContainerID D77D15B0-0001-4000-8000-000000000001 set"
+		    " (dtvfbcontainer=1)\n");
+	}
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_409(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 409, IOMobileFramebufferLegacy::start_hardware() (kc-vma2-27.2.1.bin; 13.5's slot
+	 * 381): IOMobileFramebufferLegacy::start() still fails ("start_hardware failed") unless
+	 * it returns true.  Ours maps the boot console's frame once and starts the swap engine's
+	 * retire timer, then joins the power tree like AppleParavirtDisplay::start_hardware's
+	 * gated block (27: setupSharedState, the 16 ms timer, PMinit, joinPMtree through
+	 * this+0x1b80, registerPowerDriver with two states). */
+	logSlotCall(kSlot409, 409, "start_hardware", a1, a2);
+	/* The console under QEMU is guest RAM reached through getConsoleInfo() (m5-v22e:
+	 * 1280x800, v_rowBytes 5120, 32 bpp); v_baseAddr reads 0x2bf000001 there, so mask the
+	 * low bits before using it as a physical address (the frame is page aligned). */
+	PE_Video video = {};
+	IOReturn consoleResult = IOService::getPlatform()->getConsoleInfo(&video);
+	if (consoleResult == kIOReturnSuccess) {
+		gConsoleVideo = video;
+		gHaveConsole = true;
+	}
+	IOPhysicalAddress frameBase = (IOPhysicalAddress)(video.v_baseAddr & ~0xfffULL);
+	IOByteCount frameLength = (IOByteCount)video.v_rowBytes * (IOByteCount)video.v_height;
+	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(frameBase, frameLength,
+	    kIODirectionInOut);
+	if (desc != nullptr) {
+		gConsoleMap = desc->map(); /* the frame, mapped once */
+		if (gConsoleMap != nullptr) {
+			gConsoleDesc = desc; /* the map keeps the descriptor alive under it */
+		} else {
+			desc->release();
+		}
+	}
+	IOLog("DtvMobileFramebuffer: start_hardware console %lu x %lu rowBytes %lu base %#lx, map "
+	    "%p length %llu (getConsoleInfo %#x)\n", video.v_width, video.v_height,
+	    video.v_rowBytes, (unsigned long)frameBase,
+	    gConsoleMap != nullptr ? (void *)gConsoleMap->getAddress() : nullptr,
+	    gConsoleMap != nullptr ? (unsigned long long)gConsoleMap->getSize() : 0,
+	    consoleResult);
+	/* The console geometry where the base reads it (APD's set_digital_out_mode block writes
+	 * these, kc-vma2-27.2.1.bin; the family's swap_submit reads them too). */
+	*(uint32_t *)((uint8_t *)this + kFB_DisplayWidth) = (uint32_t)video.v_width;
+	*(uint32_t *)((uint8_t *)this + kFB_DisplayHeight) = (uint32_t)video.v_height;
+	/* dtvswapexact (night lot A), off by default: 1 aligns the completion on APD's, 2 only
+	 * measures; any other value leaves the engine as it was. */
+	uint32_t swapExact = 0;
+	if (PE_parse_boot_argn("dtvswapexact", &swapExact, sizeof(swapExact))
+	    && (swapExact == kSwapExactComplete || swapExact == kSwapExactMeasure)) {
+		gSwapExact = swapExact;
+		IOLog("DtvMobileFramebuffer: dtvswapexact=%u: %s; \"swapexact\" lines measure the "
+		    "swap queue\n", swapExact, swapExact == kSwapExactComplete
+		    ? "a swap that presents nothing on layer 0 completes at once, as AppleParavirtDisplay's"
+		    : "the swap engine as it was");
+	}
+	/* dtvfbcursor=1 (lot A, m27-mu-54), off by default: a hardware cursor plane on layer 1.
+	 * CursorPlane = 1 (32-bit) is what AppleParavirtDisplay publishes and what QuartzCore reads
+	 * for its hardware cursor; the two buffers are the cursor image and its save-under. */
+	uint32_t fbcursor = 0;
+	if (PE_parse_boot_argn("dtvfbcursor", &fbcursor, sizeof(fbcursor)) && fbcursor == 1
+	    && gCursorPixels == nullptr) {
+		size_t bytes = (size_t)kCursorMax * kCursorMax * sizeof(uint32_t);
+		gCursorPixels = (uint32_t *)IOMalloc(bytes);
+		gCursorSave = (uint32_t *)IOMalloc(bytes);
+		if (gCursorPixels != nullptr && gCursorSave != nullptr) {
+			gFbCursor = true;
+			dtvSetNumberProp(this, "CursorPlane", 1, 32);
+		} else {
+			if (gCursorPixels != nullptr) {
+				IOFree(gCursorPixels, bytes);
+			}
+			if (gCursorSave != nullptr) {
+				IOFree(gCursorSave, bytes);
+			}
+			gCursorPixels = nullptr;
+			gCursorSave = nullptr;
+		}
+		IOLog("DtvMobileFramebuffer: dtvfbcursor=1: %s\n", gFbCursor
+		    ? "cursor plane on layer 1 (CursorPlane 1), cursor-only swaps complete at once, the "
+		      "cursor image is blended at macOS's position over the console frame"
+		    : "no memory for the cursor buffers, cursor plane off");
+	}
+	/* The retire timer of the swap engine: 16 ms on the family's work loop, the classic
+	 * timerEventSource(OSObject*, Action) form (APD's choice is the block form). */
+	gRetireTimer = IOTimerEventSource::timerEventSource(this, &dtvRetireAction);
+	if (gRetireTimer != nullptr) {
+		getWorkLoop()->addEventSource(gRetireTimer);
+		gRetireTimer->enable();
+	}
+	/* Power, as APD's start_hardware: PMinit, join the tree and register the two states.
+	 * APD joins through its AppleARMIODevice (this+0x1b80 in 27, 0x13f8 in 13.5), NULL for
+	 * us, so we join through our provider, the accelerator. */
+	PMinit();
+	IOService *provider = getProvider();
+	if (provider != nullptr) {
+		provider->joinPMtree(this);
+	}
+	registerPowerDriver(this, gDtvPowerStates, 2);
+	/* Announce the one 1280x800 mode (DisplayAttributes, Transport, ColorElements,
+	 * TimingElements, DisplayWidth/Height, DPTimingModeId) and hot-plug the display, as
+	 * APD's createDisplayAttributes() then hotPlug_notify(1) (slot 382) do: this runs before
+	 * registerService(), so the properties exist when WindowServer matches, and
+	 * hotPlug_notify writes this+0x1dc0 = 1, which get_digital_out_state (292) returns. */
+	dtvAnnounceDisplayMode(this);
+	dtv_iomfb_hotPlug_notify(this, 1); /* IOMobileFramebufferLegacy::hotPlug_notify(1) */
+	return 1;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_410(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 410, IOMobileFramebufferLegacy::stop_hardware_gated() (kc-vma2-27.2.1.bin; 13.5's
+	 * slot 382) */
+	logSlotCall(kSlot410, 410, "stop_hardware_gated", a1, a2);
+	if (gRetireTimer != nullptr) {
+		gRetireTimer->cancelTimeout();
+		gRetireTimer->disable();
+		getWorkLoop()->removeEventSource(gRetireTimer);
+		gRetireTimer->release();
+		gRetireTimer = nullptr;
+	}
+	gPresentedSwap = nullptr;
+	if (gConsoleMap != nullptr) {
+		gConsoleMap->release();
+		gConsoleMap = nullptr;
+	}
+	if (gConsoleDesc != nullptr) {
+		gConsoleDesc->release();
+		gConsoleDesc = nullptr;
+	}
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_411(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 411, IOMobileFramebufferLegacy::swap_begin_gated() (kc-vma2-27.2.1.bin; 13.5's
+	 * slot 383): the base is empty, the subclass takes the queue head and presents.
+	 * AppleParavirtDisplay's structure (unchanged in 27: clean_queue_gated, then
+	 * update_swap_info_state_gated(req, 2), TAILQ_REMOVE, the intent test, then
+	 * program_hardware_gated or dropSwap_gated) with the host GPU + fence interrupt replaced
+	 * by our CPU copy + the 16 ms retire timer (section 5).  Always on the family's work
+	 * loop. */
+	logSlotCall(kSlot411, 411, "swap_begin_gated", a1, a2);
+	if (gSwapExact == kSwapExactComplete || gFbCursor) {
+		/* dtvfbcursor=1 takes the same loop: a cursor-only swap completes at once, as on
+		 * AppleParavirtDisplay, whose cursor path submits no frame. */
+		return dtvSwapBeginExact(this);
+	}
+	uint8_t *self = (uint8_t *)this;
+	/* One swap in flight: APD's clean_queue_gated() refuses while kFB_CurrentSwap is set.
+	 * The retire timer armed for it stays armed: it completes that swap, then calls us again
+	 * for the next one.  The family calls us from swap_queue_finalize_gated for every swap
+	 * WindowServer queues; cancelling the timer here left the swap in flight for ever
+	 * whenever the next one was queued within 16 ms, the current swap stayed set and
+	 * SkyLight's watchdog found the display "stuck after 10 s of unreadiness" (m5-v24k,
+	 * m5-v24m). */
+	if (*(void **)(self + kFB_CurrentSwap) != nullptr) {
+		return 0;
+	}
+	if (!dtvCleanQueue(this)) {
+		return 0;
+	}
+	uint8_t *req = dtvTakeHead(this);
+	if (req == nullptr) {
+		return 0;
+	}
+	if (gSwapExact != 0) {
+		dtvSwapNoteTaken(this, req);
+	}
+	/* The intent test: APD programs when (v | 8) == 8, otherwise drops the swap (which
+	 * completes it and clears the current swap), then takes the next one. */
+	uint32_t intent = *(uint32_t *)(req + kSwap_Intent);
+	if ((intent | 8) != 8) {
+		/* dropSwap_gated(req, false), slot 434 */
+		IOMobileFramebufferLegacy::__kexthdr_slot_434((uint64_t)req, 0, 0, 0, 0, 0, 0);
+		return __kexthdr_slot_411(0, 0, 0, 0, 0, 0, 0);
+	}
+	/* Present layer 0 into the console frame. */
+	uint32_t layerMask = *(uint32_t *)(req + kSwap_LayerMask);
+	IOSurface *surface = *(IOSurface **)(req + kSwap_Surface0);
+	if ((layerMask & 1) != 0 && surface != nullptr) {
+		dtvPresent(surface);
+	}
+	if (gSwapExact != 0) {
+		gPresentedSwap = req; /* the swap the retire tick will complete, for the measure */
+		gPresentedID = dtvSwapID(req);
+		gPresentedAt = mach_absolute_time();
+	}
+	/* Arm the retire timer: one swap per 16 ms, which also paces WindowServer like a
+	 * 60 Hz vsync. */
+	if (gRetireTimer != nullptr) {
+		gRetireTimer->setTimeoutMS(16);
+	}
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_417(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 417, IOMobileFramebufferLegacy::verify_swap(IOMFBSwapIORequest*)
+	 * (kc-vma2-27.2.1.bin; 13.5's slot 389): the base returns false, so a subclass that does
+	 * not override it has every swap aborted (m5-v22e).  We accept every swap, as APD 27. */
+	logSlotCall(kSlot417, 417, "verify_swap", a1, a2);
+	return 1;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_472(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 472, IOMobileFramebufferLegacy::swap_layer_map(req, layer) (kc-vma2-27.2.1.bin;
+	 * 13.5's slot 437): the base maps the layer's surface for DMA; we read the surface
+	 * through its own memory descriptor in present() instead, so no mapping here (APD 27
+	 * answers 0 too). */
+	logSlotCall(kSlot472, 472, "swap_layer_map", a1, a2);
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_473(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 473, IOMobileFramebufferLegacy::surface_layer_map(DisplayedData*, unsigned,
+	 * IOSurface*) (kc-vma2-27.2.1.bin; 13.5's slot 438): no DMA mapping, as
+	 * AppleParavirtDisplay. */
+	logSlotCall(kSlot473, 473, "surface_layer_map", a1, a2);
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_slot_474(uint64_t a1, uint64_t a2, uint64_t, uint64_t,
+    uint64_t, uint64_t, uint64_t)
+{
+	/* slot 474, IOMobileFramebufferLegacy::surface_layer_unmap(DisplayedData*, unsigned)
+	 * (kc-vma2-27.2.1.bin; 13.5's slot 439): nothing to unmap, as AppleParavirtDisplay. */
+	logSlotCall(kSlot474, 474, "surface_layer_unmap", a1, a2);
+	return 0;
+}
+
+/* --- the retire timer and the present ---------------------------------------------------- */
+
+/* The retire timer's action, on the family's work loop (section 5): retire the swap in
+ * flight, then take the next one. */
+void
+dtvRetireAction(OSObject *owner, IOTimerEventSource * /*sender*/)
+{
+	DtvMobileFramebuffer *self = static_cast<DtvMobileFramebuffer *>(owner);
+	uint8_t *bytes = (uint8_t *)self;
+	uint8_t *cur = *(uint8_t **)(bytes + kFB_CurrentSwap);
+	if (gSwapExact != 0) {
+		/* dtvswapexact's checks of the tick: the swap in the slot is the one taken for it,
+		 * and how late the tick came (16 ms asked; the family's work loop under TCG). */
+		if (cur != nullptr && (cur != gPresentedSwap || dtvSwapID(cur) != gPresentedID)) {
+			if (dtvSwapLogDue(&gLogRetireOther)) {
+				IOLog("DtvMobileFramebuffer: swapexact retire: the current swap %u is not the "
+				    "swap %u taken for this tick; completed all the same (event %u)\n",
+				    dtvSwapID(cur), gPresentedID, gLogRetireOther);
+			}
+		} else if (cur != nullptr) {
+			uint64_t ms = dtvMsSince(gPresentedAt);
+			if (ms >= 250 && dtvSwapLogDue(&gLogLateRetire)) {
+				IOLog("DtvMobileFramebuffer: swapexact swap %u retired %llu ms after it was "
+				    "taken (16 ms asked) (event %u)\n", gPresentedID, (unsigned long long)ms,
+				    gLogLateRetire);
+			}
+		} else if (gPresentedSwap != nullptr && dtvSwapLogDue(&gLogRetireGone)) {
+			IOLog("DtvMobileFramebuffer: swapexact retire: swap %u left the slot before its "
+			    "tick (dropped or aborted by the family) (event %u)\n", gPresentedID,
+			    gLogRetireGone);
+		}
+		gPresentedSwap = nullptr;
+	}
+	if (cur != nullptr) {
+		dtvSwapComplete(self, "at its retire tick");
+	}
+	self->__kexthdr_slot_411(0, 0, 0, 0, 0, 0, 0);
+}
+
+/* --- the swap queue, shared by both forms of swap_begin_gated ----------------------------- */
+
+/* The four drops of the family, as APD's clean_queue_gated() calls them, through the parent's
+ * slots (we do not override them): dropObsoleteSwaps_gated (433) first, a non-zero return
+ * refuses; then dropNoOpSwaps_gated (435), dropAbortedSwaps_gated(false) (431, a bool argument
+ * new in 27, APD passes false) and dropDummySwaps_gated (436).  False when there is nothing to
+ * take. */
+bool
+dtvCleanQueue(DtvMobileFramebuffer *self)
+{
+	uint8_t *bytes = (uint8_t *)self;
+	if (*(void **)(bytes + kFB_QueueFirst) == nullptr) {
+		return false;
+	}
+	if (self->IOMobileFramebufferLegacy::__kexthdr_slot_433(0, 0, 0, 0, 0, 0, 0) != 0) {
+		return false;
+	}
+	self->IOMobileFramebufferLegacy::__kexthdr_slot_435(0, 0, 0, 0, 0, 0, 0);
+	self->IOMobileFramebufferLegacy::__kexthdr_slot_431(0 /* false */, 0, 0, 0, 0, 0, 0);
+	self->IOMobileFramebufferLegacy::__kexthdr_slot_436(0, 0, 0, 0, 0, 0, 0);
+	return true;
+}
+
+/* Take the queue's head as the current swap, as APD's swap_begin_gated: set kFB_CurrentSwap,
+ * update_swap_info_state_gated(req, 2), TAILQ_REMOVE; NULL when the queue is empty. */
+uint8_t *
+dtvTakeHead(DtvMobileFramebuffer *self)
+{
+	uint8_t *bytes = (uint8_t *)self;
+	uint8_t *req = *(uint8_t **)(bytes + kFB_QueueFirst);
+	if (req == nullptr) {
+		return nullptr;
+	}
+	*(void **)(bytes + kFB_CurrentSwap) = req;
+	dtv_update_swap_info_state_gated(self, (IOMFBSwapIORequest *)req, 2);
+	/* TAILQ_REMOVE (BSD <sys/queue.h>) with the link at req + kSwap_TqeNext / kSwap_TqePrev
+	 * and the head at this + kFB_QueueFirst / kFB_QueueLast: tqe_prev and tqh_last are the
+	 * ADDRESS of the previous next pointer (&tqh_first for the first element), not the
+	 * previous element.  (APD 27 uses the checked form, which panics on a corrupt link.) */
+	uint8_t *next = *(uint8_t **)(req + kSwap_TqeNext);
+	uint8_t **prevp = *(uint8_t ***)(req + kSwap_TqePrev);
+	if (next != nullptr) {
+		*(uint8_t ***)(next + kSwap_TqePrev) = prevp;
+	} else {
+		*(uint8_t ***)(bytes + kFB_QueueLast) = prevp;
+	}
+	if (prevp != nullptr) {
+		*prevp = next;
+	}
+	*(uint8_t **)(req + kSwap_TqeNext) = nullptr;
+	*(uint8_t ***)(req + kSwap_TqePrev) = nullptr;
+	uint32_t taken = ++gSwapsTaken;
+	if (taken <= 24 || taken % 60 == 0) {
+		IOLog("DtvMobileFramebuffer: swap #%u intent %#x layers %#x surface0 %s\n", taken,
+		    *(uint32_t *)(req + kSwap_Intent), *(uint32_t *)(req + kSwap_LayerMask),
+		    *(void **)(req + kSwap_Surface0) != nullptr ? "yes" : "no");
+	}
+	return req;
+}
+
+/* IOMobileFramebufferLegacy::swap_complete_gated() (slot 416, not overridden), which is
+ * swap_complete_gated(true) in 27: notifies (notify_swap_done_gated, slot 462), releases the
+ * request and its surfaces, records its ID at kFB_LastCompleted, clears the current swap and
+ * wakes the queue's sleepers.  dtvswapexact: one line when the last completed ID goes back,
+ * i.e. a swap completed after a newer one (OnePlus 8521b563's question; harmless here, as
+ * swap_wait_gated answers by looking the swap up, see the night lot A report). */
+void
+dtvSwapComplete(DtvMobileFramebuffer *self, const char *how)
+{
+	/* dtvswapexact or dtvfbcursor: one line for each of the first 20 completed swaps, with
+	 * what the swap carried and how it completed (m27-mu-56 showed no swap after #2). */
+	if (gSwapExact != 0 || gFbCursor) {
+		const uint8_t *cur = *(uint8_t *const *)((const uint8_t *)self + kFB_CurrentSwap);
+		if (cur != nullptr && gCompletedLogged < 20) {
+			gCompletedLogged++;
+			uint32_t mask = *(const uint32_t *)(cur + kSwap_LayerMask);
+			bool frame = (mask & 1) != 0 && *(IOSurface *const *)(cur + kSwap_Surface0) != nullptr;
+			bool cursor = (mask & 2) != 0;
+			IOLog("DtvMobileFramebuffer: swap %u (layers %#x, %s) completed %s (%u of the first 20)\n",
+			    dtvSwapID(cur), mask, frame ? (cursor ? "frame + cursor" : "frame")
+			    : (cursor ? "cursor only" : "nothing on layers 0-1"), how, gCompletedLogged);
+		}
+	}
+	self->IOMobileFramebufferLegacy::__kexthdr_slot_416(0, 0, 0, 0, 0, 0, 0);
+	if (gSwapExact == 0) {
+		return;
+	}
+	uint32_t last = *(const uint32_t *)((const uint8_t *)self + kFB_LastCompleted);
+	if (gHaveLastCompleted && dtvSwapBefore(last, gLastCompletedSeen)
+	    && dtvSwapLogDue(&gLogBackward)) {
+		IOLog("DtvMobileFramebuffer: swapexact completion went back from swap %u to swap %u: "
+		    "a newer swap completed first (event %u)\n", gLastCompletedSeen, last, gLogBackward);
+	}
+	gLastCompletedSeen = last;
+	gHaveLastCompleted = true;
+}
+
+/* dtvswapexact's measure of a swap just taken (both values): queued swaps older than it (the
+ * family inserts some swaps at the head, queue_move_entry_gated), the backlog left behind it,
+ * and an older swap still waiting for its client's signal in kFB_PendingFirst — how long it
+ * waits is measured from the first take that saw it (a lower bound) to its own take, or to the
+ * take that finds it gone.  One line per state change, limited by dtvSwapLogDue. */
+void
+dtvSwapNoteTaken(DtvMobileFramebuffer *self, const uint8_t *req)
+{
+	const uint8_t *bytes = (const uint8_t *)self;
+	uint32_t id = dtvSwapID(req);
+	uint32_t layers = *(const uint32_t *)(req + kSwap_LayerMask);
+	uint32_t older = 0;
+	uint32_t oldest = 0;
+	uint32_t queued = dtvSwapListOlder(bytes, kFB_QueueFirst, id, &older, &oldest);
+	if (older != 0 && dtvSwapLogDue(&gLogOvertake)) {
+		IOLog("DtvMobileFramebuffer: swapexact swap %u (layers %#x) taken ahead of %u older "
+		    "queued swap(s), the oldest %u (event %u)\n", id, layers, older, oldest, gLogOvertake);
+	}
+	bool backlog = queued != 0;
+	if (backlog != gBacklog) {
+		gBacklog = backlog;
+		if (dtvSwapLogDue(&gLogBacklog)) {
+			IOLog("DtvMobileFramebuffer: swapexact backlog %s: %u swap(s) still queued after "
+			    "taking swap %u (event %u)\n", backlog ? "on" : "off", queued, id, gLogBacklog);
+		}
+	}
+	if (gWaitingID != 0) {
+		bool pendingStill = dtvSwapListHas(bytes, kFB_PendingFirst, gWaitingID)
+		    || dtvSwapListHas(bytes, kFB_QueueFirst, gWaitingID);
+		if (id == gWaitingID || !pendingStill) {
+			if (dtvSwapLogDue(&gLogWaited)) {
+				IOLog("DtvMobileFramebuffer: swapexact swap %u waited at least %llu ms for its "
+				    "signal behind newer swaps, then was %s (event %u)\n", gWaitingID,
+				    (unsigned long long)dtvMsSince(gWaitingSince),
+				    id == gWaitingID ? "taken" : "dropped or aborted", gLogWaited);
+			}
+			gWaitingID = 0;
+		}
+	}
+	uint32_t pendingOlder = 0;
+	uint32_t pendingOldest = 0;
+	uint32_t pending = dtvSwapListOlder(bytes, kFB_PendingFirst, id, &pendingOlder,
+	    &pendingOldest);
+	if (gWaitingID == 0 && pendingOlder != 0) {
+		gWaitingID = pendingOldest;
+		gWaitingSince = mach_absolute_time();
+		if (dtvSwapLogDue(&gLogWaiting)) {
+			IOLog("DtvMobileFramebuffer: swapexact swap %u (layers %#x) taken while the older "
+			    "swap %u still waits for its signal (%u submitted, unsignalled) (event %u)\n", id,
+			    layers, pendingOldest, pending, gLogWaiting);
+		}
+	}
+}
+
+/* dtvswapexact=1: swap_begin_gated as AppleParavirtDisplay's (L9a study, unchanged in 27):
+ * while the queue gives a swap, take it; a swap whose intent refuses it is dropped; a swap with
+ * a layer 0 surface is presented and keeps the slot until the 16 ms retire tick; a swap that
+ * presents nothing on layer 0 (a cursor-only swap) completes at once — APD's
+ * program_hardware_gated submits nothing for it and calls swap_complete_gated straight away —
+ * and the next one is taken in the same call.  The loop is bounded; a call that comes back
+ * into it (from inside swap_complete_gated) returns, and the outer loop goes on. */
+uint64_t
+dtvSwapBeginExact(DtvMobileFramebuffer *self)
+{
+	uint8_t *bytes = (uint8_t *)self;
+	if (gSwapBeginDepth != 0) {
+		if (dtvSwapLogDue(&gLogReentry)) {
+			IOLog("DtvMobileFramebuffer: swapexact swap_begin_gated re-entered from its own "
+			    "loop; the loop takes the next swap (event %u)\n", gLogReentry);
+		}
+		return 0;
+	}
+	gSwapBeginDepth++;
+	for (uint32_t round = 0; round < 32; round++) {
+		uint8_t *cur = *(uint8_t **)(bytes + kFB_CurrentSwap);
+		uint8_t *head = *(uint8_t **)(bytes + kFB_QueueFirst);
+		if (cur != nullptr && gFbCursor && cur == gPresentedSwap && head != nullptr
+		    && (*(uint32_t *)(head + kSwap_LayerMask) & 1) == 0) {
+			/* dtvfbcursor: a cursor-only swap waits behind the frame in the slot, whose
+			 * pixels are already on the console (dtvPresent copies at take): that frame
+			 * completes now instead of at its tick, which under TCG comes seconds late,
+			 * so the cursor swap is not held. */
+			if (dtvSwapLogDue(&gLogCursorEarly)) {
+				IOLog("DtvMobileFramebuffer: cursor swap %u waits behind presented swap %u: "
+				    "that one completes early (event %u)\n", dtvSwapID(head), dtvSwapID(cur),
+				    gLogCursorEarly);
+			}
+			gPresentedSwap = nullptr;
+			dtvSwapComplete(self, "early (a cursor swap waits behind it)");
+			continue;
+		}
+		if (cur != nullptr || !dtvCleanQueue(self)) {
+			break;
+		}
+		uint8_t *req = dtvTakeHead(self);
+		if (req == nullptr) {
+			break;
+		}
+		dtvSwapNoteTaken(self, req);
+		if ((*(uint32_t *)(req + kSwap_Intent) | 8) != 8) {
+			/* dropSwap_gated(req, false), slot 434: completes it and clears the slot */
+			self->IOMobileFramebufferLegacy::__kexthdr_slot_434((uint64_t)req, 0, 0, 0, 0, 0, 0);
+			continue;
+		}
+		uint32_t layerMask = *(uint32_t *)(req + kSwap_LayerMask);
+		IOSurface *surface = *(IOSurface **)(req + kSwap_Surface0);
+		bool cursorChanged = gFbCursor && dtvCursorNote(req, layerMask);
+		if ((layerMask & 1) != 0 && surface != nullptr) {
+			dtvPresent(surface);
+			if (gFbCursor) {
+				dtvCursorShow(gPresentCopied, cursorChanged);
+			}
+			gPresentedSwap = req;
+			gPresentedID = dtvSwapID(req);
+			gPresentedAt = mach_absolute_time();
+			if (gRetireTimer != nullptr) {
+				gRetireTimer->setTimeoutMS(16);
+			}
+			break;
+		}
+		if (cursorChanged) {
+			dtvCursorShow(false, true); /* the cursor moved or changed: no frame recopied */
+		}
+		if (dtvSwapLogDue(&gLogImmediate)) {
+			IOLog("DtvMobileFramebuffer: swapexact swap %u (layers %#x) presents nothing on "
+			    "layer 0: completed at once (event %u)\n", dtvSwapID(req), layerMask,
+			    gLogImmediate);
+		}
+		dtvSwapComplete(self, "at once (nothing on layer 0)");
+	}
+	/* Swaps left queued with the slot free (the bound, or dropObsoleteSwaps_gated refusing):
+	 * the tick comes back for them.  A presented swap's tick is never re-armed here, which
+	 * would push its completion back (m5-v24k). */
+	if (*(void **)(bytes + kFB_CurrentSwap) == nullptr && *(void **)(bytes + kFB_QueueFirst) != nullptr
+	    && gRetireTimer != nullptr) {
+		gRetireTimer->setTimeoutMS(16);
+	}
+	gSwapBeginDepth--;
+	return 0;
+}
+
+/* Copy layer 0's IOSurface into the console frame (section 5).  Q168: every logged
+ * present also measures the surface — its ID, its lock/unlock seeds and the non-black
+ * pixels of a 32x32 grid sampled over the copied zone — and a present whose surface,
+ * seeds and sampled pixels are those of the last copy skips the copy. */
+void
+dtvPresent(IOSurface *surface)
+{
+	gPresentCopied = false; /* set below once the console frame has been rewritten */
+	/* Reject tiled or multi-plane surfaces. */
+	if (surface->isTiled() || surface->getPlaneCount() > 1) {
+		return;
+	}
+	uint32_t format = surface->getPixelFormat();
+	size_t surfaceWidth = surface->getWidth();
+	size_t surfaceHeight = surface->getHeight();
+	size_t surfaceBytesPerRow = surface->getBytesPerRow();
+	size_t surfaceBaseOffset = surface->getBaseOffset();
+	uint32_t surfaceID = surface->getSurfaceID();
+	uint32_t lockSeed = surface->getLockSeed();
+	uint32_t unlockSeed = surface->getUnlockSeed();
+	uint32_t count = ++gPresents;
+	if (!gHaveConsole || gConsoleMap == nullptr) {
+		return;
+	}
+	uint64_t copyWidth = surfaceWidth < gConsoleVideo.v_width ? surfaceWidth
+	                                                          : gConsoleVideo.v_width;
+	uint64_t copyHeight = surfaceHeight < gConsoleVideo.v_height ? surfaceHeight
+	                                                             : gConsoleVideo.v_height;
+	if (copyWidth == 0 || copyHeight == 0) {
+		return;
+	}
+	uint64_t bytesPerRow = surfaceBytesPerRow;
+	uint64_t baseOffset = surfaceBaseOffset;
+	/* Wire the surface for CPU access around a read-only map of its memory descriptor. */
+	surface->prepare();
+	IOMemoryDescriptor *desc = surface->getMemoryDescriptor();
+	IOMemoryMap *map = desc != nullptr ? desc->map(kIOMapReadOnly) : nullptr;
+	if (map == nullptr) {
+		surface->complete();
+		return;
+	}
+	uint64_t mapLength = map->getSize();
+	if (baseOffset + (copyHeight - 1) * bytesPerRow + 4 * copyWidth > mapLength) {
+		IOLog("DtvMobileFramebuffer: present #%u out of bounds: %llu + %llu*%llu + %llu > "
+		    "%llu\n", count, (unsigned long long)baseOffset,
+		    (unsigned long long)(copyHeight - 1), (unsigned long long)bytesPerRow,
+		    (unsigned long long)(4 * copyWidth), (unsigned long long)mapLength);
+		map->release();
+		surface->complete();
+		return;
+	}
+	const uint8_t *src = (const uint8_t *)map->getAddress() + baseOffset;
+	uint8_t *dst = (uint8_t *)gConsoleMap->getAddress();
+	uint64_t dstRowBytes = gConsoleVideo.v_rowBytes;
+	/* Q168 measure: 1024 pixels on a regular 32x32 grid of the copied zone; a pixel is
+	 * non-black when its RGB is not zero, alpha ignored ('l10r' keeps its alpha in the
+	 * top two bits).  The first non-black pixel is the sample, the sum of the 1024 words
+	 * joins the unchanged test below. */
+	uint32_t rgbMask = format == 0x6c313072u /* 'l10r' */ ? 0x3fffffffu : 0x00ffffffu;
+	uint32_t nonblack = 0;
+	uint32_t sample = 0;
+	bool haveSample = false;
+	uint32_t sampleSum = 0;
+	for (uint64_t gy = 0; gy < 32; gy++) {
+		uint64_t y = gy * copyHeight / 32;
+		for (uint64_t gx = 0; gx < 32; gx++) {
+			uint64_t x = gx * copyWidth / 32;
+			uint32_t p = *(const uint32_t *)(src + y * bytesPerRow + 4 * x);
+			if ((p & rgbMask) != 0) {
+				nonblack++;
+				if (!haveSample) {
+					haveSample = true;
+					if (format == 0x6c313072u) {
+						sample = (((p >> 22) & 0xffu) << 16)
+						    | (((p >> 12) & 0xffu) << 8) | ((p >> 2) & 0xffu);
+					} else {
+						sample = p & 0x00ffffffu;
+					}
+				}
+			}
+			sampleSum = sampleSum * 31u + p;
+		}
+	}
+	bool allBlack = nonblack == 0;
+	/* The usual cadence, plus every present whose content flips between all black and
+	 * not all black. */
+	if (count <= 8 || count % 60 == 0 || (gHaveBlackState && allBlack != gLastAllBlack)) {
+		IOLog("DtvMobileFramebuffer: present #%u surface %u seed %u/%u format %#x %llux%llu "
+		    "bytesPerRow %llu offset %llu nonblack %u/1024 sample 0x%06x skipped %u\n",
+		    count, surfaceID, lockSeed, unlockSeed, format,
+		    (unsigned long long)surfaceWidth, (unsigned long long)surfaceHeight,
+		    (unsigned long long)surfaceBytesPerRow, (unsigned long long)surfaceBaseOffset,
+		    nonblack, sample, gSkipped);
+	}
+	gLastAllBlack = allBlack;
+	gHaveBlackState = true;
+	/* Q168: skip the copy when this present is the last copied one — same surface
+	 * pointer and ID, same lock/unlock seeds, same 1024 sampled pixels. */
+	if (surface == gLastSurface && surfaceID == gLastSurfaceID && lockSeed == gLastLockSeed
+	    && unlockSeed == gLastUnlockSeed && sampleSum == gLastSampleSum) {
+		gSkipped++;
+		map->release();
+		surface->complete();
+		return;
+	}
+	gLastSurface = surface;
+	gLastSurfaceID = surfaceID;
+	gLastLockSeed = lockSeed;
+	gLastUnlockSeed = unlockSeed;
+	gLastSampleSum = sampleSum;
+	if (format == 0x42475241u /* 'BGRA' */) {
+		/* BGRA bytes are the console's XRGB8888 little-endian word: memcpy per row. */
+		for (uint64_t row = 0; row < copyHeight; row++) {
+			memcpy(dst + row * dstRowBytes, src + row * bytesPerRow, (size_t)copyWidth * 4);
+		}
+		gPresentCopied = true;
+	} else if (format == 0x6c313072u /* 'l10r', ARGB2101010 LE */) {
+		/* To XRGB8888: r bits 20-29, g bits 10-19, b bits 0-9, each >> 2. */
+		for (uint64_t row = 0; row < copyHeight; row++) {
+			const uint32_t *s = (const uint32_t *)(src + row * bytesPerRow);
+			uint32_t *d = (uint32_t *)(dst + row * dstRowBytes);
+			for (uint64_t x = 0; x < copyWidth; x++) {
+				uint32_t p = s[x];
+				uint32_t r = (p >> 20) & 0x3ff;
+				uint32_t g = (p >> 10) & 0x3ff;
+				uint32_t b = p & 0x3ff;
+				d[x] = ((r >> 2) << 16) | ((g >> 2) << 8) | (b >> 2);
+			}
+		}
+		gPresentCopied = true;
+	} else {
+		if (!gUnknownFormatLogged) {
+			gUnknownFormatLogged = true;
+			IOLog("DtvMobileFramebuffer: present format %#x not converted, skipped\n", format);
+		}
+	}
+	map->release();
+	surface->complete();
+}
+
+/* --- dtvfbcursor: the cursor plane -------------------------------------------------------- */
+
+/* Copy the cursor image of layer 1's surface into gCursorPixels (premultiplied BGRA, at most
+ * kCursorMax per side), the way dtvPresent reads layer 0: wired around a read-only map of the
+ * surface's own memory descriptor.  False when the surface cannot be read. */
+bool
+dtvCursorReadImage(IOSurface *surface)
+{
+	if (surface->isTiled() || surface->getPlaneCount() > 1) {
+		return false;
+	}
+	uint32_t format = surface->getPixelFormat();
+	if (format != 0x42475241u /* 'BGRA' */) {
+		if (!gCursorFormatLogged) {
+			gCursorFormatLogged = true;
+			IOLog("DtvMobileFramebuffer: cursor surface format %#x not drawn (BGRA only)\n",
+			    format);
+		}
+		return false;
+	}
+	size_t width = surface->getWidth();
+	size_t height = surface->getHeight();
+	size_t bytesPerRow = surface->getBytesPerRow();
+	size_t baseOffset = surface->getBaseOffset();
+	uint32_t w = width < kCursorMax ? (uint32_t)width : (uint32_t)kCursorMax;
+	uint32_t h = height < kCursorMax ? (uint32_t)height : (uint32_t)kCursorMax;
+	if (w == 0 || h == 0) {
+		return false;
+	}
+	surface->prepare();
+	IOMemoryDescriptor *desc = surface->getMemoryDescriptor();
+	IOMemoryMap *map = desc != nullptr ? desc->map(kIOMapReadOnly) : nullptr;
+	if (map == nullptr) {
+		surface->complete();
+		return false;
+	}
+	bool ok = baseOffset + (uint64_t)(h - 1) * bytesPerRow + 4ull * w <= map->getSize();
+	if (ok) {
+		const uint8_t *src = (const uint8_t *)map->getAddress() + baseOffset;
+		for (uint32_t row = 0; row < h; row++) {
+			memcpy(gCursorPixels + (size_t)row * kCursorMax, src + (size_t)row * bytesPerRow,
+			    (size_t)w * 4);
+		}
+		gCursorW = w;
+		gCursorH = h;
+	}
+	map->release();
+	surface->complete();
+	if (ok && dtvSwapLogDue(&gLogCursorImage)) {
+		IOLog("DtvMobileFramebuffer: cursor surface %u set %llux%llu (drawn %ux%u) bytesPerRow "
+		    "%llu (event %u)\n", surface->getSurfaceID(), (unsigned long long)width,
+		    (unsigned long long)height, w, h, (unsigned long long)bytesPerRow, gLogCursorImage);
+	}
+	return ok;
+}
+
+/* Layer 1 of a swap, the cursor plane: a surface shows the cursor (its image is read again
+ * only when the surface, its ID or its lock/unlock seeds changed), at the origin macOS gives;
+ * no surface hides it.  A swap whose mask leaves bit 1 clear does not touch the cursor.  True
+ * when what is on screen must change. */
+bool
+dtvCursorNote(const uint8_t *req, uint32_t layerMask)
+{
+	if ((layerMask & 2) == 0 || gCursorPixels == nullptr) {
+		return false;
+	}
+	IOSurface *surface = *(IOSurface *const *)(req + kSwap_Surface1);
+	if (surface == nullptr) {
+		bool was = gCursorVisible;
+		gCursorVisible = false;
+		if (was && dtvSwapLogDue(&gLogCursorHide)) {
+			IOLog("DtvMobileFramebuffer: cursor hidden (layer 1 without a surface) (event %u)\n",
+			    gLogCursorHide);
+		}
+		return was;
+	}
+	int32_t x = 0;
+	int32_t y = 0;
+	memcpy(&x, req + kSwap_Layer1X, sizeof(x));
+	memcpy(&y, req + kSwap_Layer1Y, sizeof(y));
+	uint32_t id = surface->getSurfaceID();
+	uint32_t lockSeed = surface->getLockSeed();
+	uint32_t unlockSeed = surface->getUnlockSeed();
+	bool imageChanged = !gHaveCursorImage || surface != gCursorSurface || id != gCursorSurfaceID
+	    || lockSeed != gCursorLockSeed || unlockSeed != gCursorUnlockSeed;
+	if (imageChanged) {
+		gHaveCursorImage = dtvCursorReadImage(surface);
+		gCursorSurface = surface;
+		gCursorSurfaceID = id;
+		gCursorLockSeed = lockSeed;
+		gCursorUnlockSeed = unlockSeed;
+	}
+	bool moved = x != gCursorX || y != gCursorY;
+	if (moved) {
+		gCursorMoves++;
+		if (dtvSwapLogDue(&gLogCursorMoves)) {
+			IOLog("DtvMobileFramebuffer: cursor at (%d, %d), %u position update(s)\n", x, y,
+			    gCursorMoves);
+		}
+	}
+	bool was = gCursorVisible;
+	gCursorX = x;
+	gCursorY = y;
+	gCursorVisible = gHaveCursorImage;
+	return imageChanged || moved || was != gCursorVisible;
+}
+
+/* Put back the console pixels the drawn cursor covered. */
+void
+dtvCursorErase(void)
+{
+	if (!gCursorSaveValid || gConsoleMap == nullptr) {
+		gCursorSaveValid = false;
+		return;
+	}
+	uint8_t *dst = (uint8_t *)gConsoleMap->getAddress();
+	uint64_t rowBytes = gConsoleVideo.v_rowBytes;
+	for (uint32_t row = 0; row < gCursorSaveH; row++) {
+		/* One aligned 32-bit store per pixel through a volatile pointer, never memcpy: the
+		 * console is mapped as device memory, where memcpy's wide accesses at a pixel offset
+		 * that is not 16-byte aligned take an alignment fault (m27-mu-56: "Unaligned kernel
+		 * data abort", esr 0x96000021, in memcpy called from the save-under copy). */
+		volatile uint32_t *d = (volatile uint32_t *)(dst + (uint64_t)(gCursorSaveY + row) * rowBytes)
+		    + gCursorSaveX;
+		const uint32_t *s = gCursorSave + (size_t)row * kCursorMax;
+		for (uint32_t col = 0; col < gCursorSaveW; col++) {
+			d[col] = s[col];
+		}
+	}
+	gCursorSaveValid = false;
+}
+
+/* Blend the cursor image over the console at macOS's position, clipped to the frame, keeping
+ * the pixels it covers: premultiplied source over, d = s + d * (255 - a) / 255 per channel. */
+void
+dtvCursorDraw(void)
+{
+	if (!gCursorVisible || !gHaveCursorImage || gConsoleMap == nullptr || !gHaveConsole) {
+		return;
+	}
+	int64_t x0 = gCursorX < 0 ? 0 : gCursorX;
+	int64_t y0 = gCursorY < 0 ? 0 : gCursorY;
+	int64_t x1 = (int64_t)gCursorX + gCursorW;
+	int64_t y1 = (int64_t)gCursorY + gCursorH;
+	if (x1 > (int64_t)gConsoleVideo.v_width) {
+		x1 = (int64_t)gConsoleVideo.v_width;
+	}
+	if (y1 > (int64_t)gConsoleVideo.v_height) {
+		y1 = (int64_t)gConsoleVideo.v_height;
+	}
+	if (x0 >= x1 || y0 >= y1) {
+		return;
+	}
+	uint8_t *dst = (uint8_t *)gConsoleMap->getAddress();
+	uint64_t rowBytes = gConsoleVideo.v_rowBytes;
+	gCursorSaveX = (uint32_t)x0;
+	gCursorSaveY = (uint32_t)y0;
+	gCursorSaveW = (uint32_t)(x1 - x0);
+	gCursorSaveH = (uint32_t)(y1 - y0);
+	for (uint32_t row = 0; row < gCursorSaveH; row++) {
+		/* Device memory: aligned 32-bit loads and stores only (see dtvCursorErase). */
+		volatile uint32_t *d = (volatile uint32_t *)(dst + (uint64_t)(y0 + row) * rowBytes) + x0;
+		const uint32_t *s = gCursorPixels + (size_t)(y0 + row - gCursorY) * kCursorMax
+		    + (x0 - gCursorX);
+		uint32_t *save = gCursorSave + (size_t)row * kCursorMax;
+		for (uint32_t col = 0; col < gCursorSaveW; col++) {
+			uint32_t q = d[col];
+			save[col] = q;
+			uint32_t p = s[col];
+			uint32_t a = p >> 24;
+			if (a == 0) {
+				continue;
+			}
+			if (a == 255) {
+				d[col] = p & 0x00ffffffu;
+				continue;
+			}
+			uint32_t out = 0;
+			for (unsigned shift = 0; shift < 24; shift += 8) {
+				uint32_t c = ((p >> shift) & 0xffu) + (((q >> shift) & 0xffu) * (255u - a)) / 255u;
+				out |= (c > 255u ? 255u : c) << shift;
+			}
+			d[col] = out;
+		}
+	}
+	gCursorSaveValid = true;
+}
+
+/* After a swap: a rewritten frame has no cursor on it any more (draw it again over the new
+ * pixels); a cursor change on an unchanged frame puts the old pixels back first. */
+void
+dtvCursorShow(bool frameCopied, bool cursorChanged)
+{
+	if (frameCopied) {
+		gCursorSaveValid = false;
+		dtvCursorDraw();
+	} else if (cursorChanged) {
+		dtvCursorErase();
+		dtvCursorDraw();
+	}
+}
+
+/* --- the nine pure slots ------------------------------------------------------------------ */
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_pure_318_set_notify_tag_mask_gated(uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	/* slot 318, AppleParavirtDisplay::set_notify_tag_mask_gated(IOMFB_NotificationType,
+	 * IOMFBNotifyRequest*, unsigned) (kc-vma2-27.2.1.bin, the same body as 13.5's slot 315):
+	 * for type 3 (frame info) it stores the tag mask at request + 0x78 and answers 0,
+	 * otherwise kIOReturnBadArgument.  do_swap_info_notify_gated (429) sends one argument per
+	 * set bit of that mask; with the mask left 0 only two arguments went out, IOKit then
+	 * calls the client's callback with the two values in place of (args, count), and
+	 * IOMobileFramebuffer's FrameInfoNotifyFunc dereferenced a null "args" (m5-v22q). */
+	logPureCall(kPure318, 318, "set_notify_tag_mask_gated", a1, a2, a3, a4, a5, a6, a7);
+	if ((uint32_t)a1 != 3) {
+		return 0xe00002c2; /* kIOReturnBadArgument */
+	}
+	if (a2 != 0) {
+		*(uint32_t *)((uint8_t *)a2 + kNotify_TagMask) = (uint32_t)a3;
+	}
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_pure_320_supported_frame_info(uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	/* slot 320, AppleParavirtDisplay::supported_frame_info(unsigned index, unsigned* count,
+	 * char (*)[64] name, unsigned* extra) (kc-vma2-27.2.1.bin; 13.5's slot 317).  27 adds the
+	 * fourth argument, an out value IOMobileFramebufferUserClient::supported_frame_info
+	 * copies to user space and keeps.  The design change of 27: APD 13.5 named five frame-info
+	 * fields ("Presentation_time", "Presentation_delta", "Requested_presentation", "Flags",
+	 * "CA_mode"); APD 27 answers kIOReturnUnsupported for every index without touching an
+	 * output, and the family's inline finfo_support_io_shared_queue() (461) answers true, which
+	 * makes add_notification_gated register a frame-info (type 3) request without its async
+	 * reference.  Frame-info notifications are therefore off on Apple's 27 paravirtual
+	 * display, and ours follows it: offering the five names would invite WindowServer to
+	 * subscribe to notifications that cannot reach it. */
+	logPureCall(kPure320, 320, "supported_frame_info", a1, a2, a3, a4, a5, a6, a7);
+	return 0xe00002c7; /* kIOReturnUnsupported, as APD 27 answers */
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_pure_361_factory_portal(uint64_t a1, uint64_t a2, uint64_t a3,
+    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	/* slot 361, AppleParavirtDisplay::factory_portal(void*, task*) (kc-vma2-27.2.1.bin;
+	 * 13.5's slot 347) */
+	logPureCall(kPure361, 361, "factory_portal", a1, a2, a3, a4, a5, a6, a7);
+	/* kIOReturnUnsupported, as AppleParavirtDisplay answers (kc-vma2-27.2.1.bin) */
+	return 0xe00002c7;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_pure_362_executeFactoryConfigurations_gated(uint64_t a1,
+    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	/* slot 362, AppleParavirtDisplay::executeFactoryConfigurations_gated()
+	 * (kc-vma2-27.2.1.bin; 13.5's slot 348) */
+	logPureCall(kPure362, 362, "executeFactoryConfigurations_gated", a1, a2, a3, a4, a5, a6, a7);
+	/* kIOReturnUnsupported, as AppleParavirtDisplay answers (kc-vma2-27.2.1.bin) */
+	return 0xe00002c7;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_pure_428_set_frame_info_notification_state_gated(uint64_t a1,
+    uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	/* slot 428, AppleParavirtDisplay::set_frame_info_notification_state_gated(
+	 * IOMFBNotifyRequest*, bool) (kc-vma2-27.2.1.bin, a bare ret; 13.5's slot 399) */
+	logPureCall(kPure428, 428, "set_frame_info_notification_state_gated", a1, a2, a3, a4, a5,
+	    a6, a7);
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_pure_429_do_swap_info_notify_gated(uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	/* slot 429, AppleParavirtDisplay::do_swap_info_notify_gated(IOMFBNotifyRequest*,
+	 * SwapInfoBlob const*) (kc-vma2-27.2.1.bin, the same body as 13.5's slot 400): args[0] is
+	 * the request's tag mask (+0x78), args[1] the blob's swap ID, then one argument per set
+	 * bit 0..4 of the mask over the blob's five u64 fields (bit 1 sends field 0 minus the
+	 * request's last presentation time at +0x80); when mask bit 31 is set each value is split
+	 * into two 32-bit arguments; at most 12.  The request's last presentation time is then
+	 * updated to field 0 and the result is sent through the reference at +0x18 with CanDrop.
+	 * (A frame-info request registered without an async reference, see slot 320, has a null
+	 * reply port there, and sendAsyncResult64WithOptions does nothing for it.) */
+	logPureCall(kPure429, 429, "do_swap_info_notify_gated", a1, a2, a3, a4, a5, a6, a7);
+	uint8_t *nreq = (uint8_t *)a1;
+	const DtvSwapInfoBlob *blob = (const DtvSwapInfoBlob *)a2;
+	if (nreq == nullptr || blob == nullptr) {
+		return 0;
+	}
+	uint32_t mask = *(uint32_t *)(nreq + kNotify_TagMask);
+	const uint64_t *fields = blob->fields;
+	io_user_reference_t args[12];
+	uint32_t n = 0;
+	args[n++] = mask;
+	args[n++] = blob->id;
+	for (uint32_t i = 0; i < 5 && n < 12; i++) {
+		if (((mask >> i) & 1) != 0) {
+			uint64_t v = (i == 1) ? fields[0] - *(uint64_t *)(nreq + kNotify_LastPresent)
+			                      : fields[i];
+			if ((mask & 0x80000000u) != 0) {
+				args[n++] = (uint32_t)v;
+				if (n < 12) {
+					args[n++] = (uint32_t)(v >> 32);
+				}
+			} else {
+				args[n++] = v;
+			}
+		}
+	}
+	*(uint64_t *)(nreq + kNotify_LastPresent) = fields[0];
+	dtv_send_async_result64_with_options(nreq + kNotify_AsyncReference, 0, args, n,
+	    1 /* CanDrop */);
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_pure_462_notify_swap_done_gated(uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	/* slot 462, AppleParavirtDisplay::notify_swap_done_gated(unsigned, SwapInfoBlob*,
+	 * unsigned*, unsigned) (kc-vma2-27.2.1.bin, the same body as 13.5's slot 428): refuses
+	 * (kIOReturnUnsupported) when the swap in flight has a non-zero intent, else builds the
+	 * 0x30-byte blob { id, presentation_time, 0, requested_time (req + 0x390), flags (u32 at
+	 * req + 0x3d0), 0 } and calls swap_info_notify_dispatch_gated(), returning 0.  APD carries
+	 * this[0x108] (its last VBL, which it never updates) as the presentation time and keeps a
+	 * 6-entry ring (this + 0x1de8, indices at 0x1de0 / 0x1de4, in the base's tail padding);
+	 * we carry mach_absolute_time() and dispatch one blob straight away. */
+	logPureCall(kPure462, 462, "notify_swap_done_gated", a1, a2, a3, a4, a5, a6, a7);
+	uint8_t *self = (uint8_t *)this;
+	uint8_t *cur = *(uint8_t **)(self + kFB_CurrentSwap);
+	if (cur != nullptr && *(uint32_t *)(cur + kSwap_Intent) != 0) {
+		return 0xe00002c7; /* kIOReturnUnsupported, as APD refuses */
+	}
+	DtvSwapInfoBlob blob = {};
+	blob.id = (uint32_t)a1;
+	blob.fields[0] = mach_absolute_time(); /* presentation time */
+	blob.fields[1] = 0;
+	blob.fields[2] = cur != nullptr ? *(uint64_t *)(cur + kSwap_RequestedTime) : 0;
+	blob.fields[3] = cur != nullptr ? *(uint32_t *)(cur + kSwap_Flags) : 0;
+	blob.fields[4] = 0;
+	dtv_swap_info_notify_dispatch_gated(this, &blob);
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_pure_463_notify_crc_ready_gated(uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	/* slot 463, AppleParavirtDisplay::notify_crc_ready_gated(unsigned) (kc-vma2-27.2.1.bin, a
+	 * bare ret; 13.5's slot 429) */
+	logPureCall(kPure463, 463, "notify_crc_ready_gated", a1, a2, a3, a4, a5, a6, a7);
+	return 0;
+}
+
+uint64_t
+DtvMobileFramebuffer::__kexthdr_pure_470_are_timings_enabled(uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	/* slot 470, AppleParavirtDisplay::are_timings_enabled() const (kc-vma2-27.2.1.bin, answers
+	 * false; 13.5's slot 435, an unnamed local function there that answered 0 as well) */
+	logPureCall(kPure470, 470, "are_timings_enabled", a1, a2, a3, a4, a5, a6, a7);
+	return 0;
+}
+
+/* --- the slots local to Apple's kext (the macros above) -----------------------------------
+ * AppleParavirtDisplay's answers, read in its copies of the inlines (kc-vma2-27.2.1.bin). */
+
+DTV_LOCAL_SLOT_RET(273, "get_dcp_rolename", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(274, "supports_write_debug_info", 1);
+DTV_LOCAL_SLOT_IMPL(319, "resend_notify_tag_mask_gated");
+DTV_LOCAL_SLOT_RET(326, "swap_cancel_all_get_current", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(327, "swap_get_current", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(332, "set_block", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(333, "get_block", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(334, "abort_block", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(335, "get_buf_block", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(336, "start_task", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(337, "abort_task", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(338, "check_task_status", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(339, "get_block_size", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(340, "create_gain_map", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(341, "set_gain_map_cap_buffer", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(342, "create_lpr_metadata", DTV_UNSUPPORTED);
+/* get_current_absolute_time: APD's copy tail-calls default_current_absolute_time()
+ * (mach_continuous_time); the family reads it as its clock (swap_queue, swap_wait_gated,
+ * the swap expiration timer). */
+DTV_LOCAL_SLOT_RET(357, "get_current_absolute_time", dtv_iomfb_default_current_absolute_time());
+DTV_LOCAL_SLOT_IMPL(358, "get_lpr_frame_timestamp");
+DTV_LOCAL_SLOT_RET(366, "get_link_quality", 0x80000000);
+DTV_LOCAL_SLOT_RET(367, "protection_bits", 7);
+DTV_LOCAL_SLOT_RET(368, "check_drm", 1);
+DTV_LOCAL_SLOT_RET(369, "global_index", 0x11);
+DTV_LOCAL_SLOT_IMPL(370, "get_second_external_state");
+DTV_LOCAL_SLOT_IMPL(371, "get_clamshell_state");
+DTV_LOCAL_SLOT_IMPL(372, "set_clamshell_state");
+DTV_LOCAL_SLOT_IMPL(373, "get_ap_shared_disp_state");
+DTV_LOCAL_SLOT_IMPL(374, "get_ap_soft_power_state");
+DTV_LOCAL_SLOT_IMPL(375, "set_power_on_pending");
+DTV_LOCAL_SLOT_IMPL(376, "is_power_on_pending");
+DTV_LOCAL_SLOT_RET(377, "ap_power_debug_trace", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(378, "get_ap_power_debug_trace", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_IMPL(379, "initIOAVHandlerInternalDisplay");
+/* getDisplayedDataAP() const, new in 27: the inline answers this + 0x1498, a structure inside
+ * the base object (the family dereferences the result). */
+DTV_LOCAL_SLOT_RET(380, "getDisplayedDataAP", (uint64_t)(uintptr_t)this + 0x1498);
+DTV_LOCAL_SLOT_IMPL(381, "is_dual_pipe_config");
+DTV_LOCAL_SLOT_RET(385, "need_swap_notify", DTV_APD_RET);
+DTV_LOCAL_SLOT_IMPL(386, "getTiledDisplayInfo");
+DTV_LOCAL_SLOT_RET(387, "flush_rtps", 1);
+DTV_LOCAL_SLOT_IMPL(388, "aot_enabled");
+DTV_LOCAL_SLOT_IMPL(389, "vmaod_enabled");
+DTV_LOCAL_SLOT_IMPL(390, "in_sleep_media");
+DTV_LOCAL_SLOT_RET(391, "on_swap_queued", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(392, "delete_gain_map", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(393, "flush_cached_state", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(394, "set_corner_temps_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(395, "set_postblend_scale_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(396, "set_color_filter_scale_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(397, "set_brightness_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(398, "set_thermal_throttle_cap_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(399, "update_bic_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(400, "update_lac_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(401, "reset_lah_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(402, "reset_vsh_comp", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(403, "test_control_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(404, "disable_calibration_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(405, "absolute_time_to_ns", (absolutetime_to_nanoseconds(a1, (uint64_t *)a2), (uint64_t)0));
+DTV_LOCAL_SLOT_RET(406, "ns_to_absolute_time", (nanoseconds_to_absolutetime(a1, (uint64_t *)a2), (uint64_t)0));
+DTV_LOCAL_SLOT_RET(407, "presentation_time_feedback", DTV_APD_RET);
+/* swap_begin_async_gated: the inline tail-calls swap_begin_gated() (411), ours too (the
+ * 13.5 stub answered 0; nothing in the 27 family calls this slot through the vtable). */
+DTV_LOCAL_SLOT_RET(415, "swap_begin_async_gated", __kexthdr_slot_411(0, 0, 0, 0, 0, 0, 0));
+/* do_power_state_change_gated: APD overrides it with its host-GPU power path; the base's
+ * inline answers 0, and so do we. */
+DTV_LOCAL_SLOT_IMPL(419, "do_power_state_change_gated");
+DTV_LOCAL_SLOT_IMPL(424, "system_will_sleep");
+DTV_LOCAL_SLOT_RET(426, "printDisplayRegs", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(430, "do_crc_notify", DTV_APD_RET);
+DTV_LOCAL_SLOT_IMPL(441, "isEdgeAlphaEnabled_gated");
+DTV_LOCAL_SLOT_RET(442, "recordQoSStats", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(443, "computeCanPowerGateDCS", DTV_APD_RET);
+DTV_LOCAL_SLOT_IMPL(445, "isReplaying");
+DTV_LOCAL_SLOT_IMPL(446, "idlePowerGatingSequenceStartedOrEnded_gated");
+DTV_LOCAL_SLOT_RET(448, "display_edr_factor_changed", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(449, "set_adaptive_sync_params", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(450, "set_external_genlock_gated", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(451, "set_temperature_compensation_state_gated", DTV_APD_RET);
+DTV_LOCAL_SLOT_IMPL(452, "set_daemon_state_gated");
+DTV_LOCAL_SLOT_RET(453, "set_od_threshold_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(454, "set_vsh_phase_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(455, "reset_core_analytics_data_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(456, "set_aot_1Hz_optimization_features_gated", DTV_UNSUPPORTED);
+DTV_LOCAL_SLOT_RET(457, "is_ready_to_notify_power_on", 1);
+/* finfo_support_io_shared_queue: true, as the inline (see slot 320 for what it changes). */
+DTV_LOCAL_SLOT_RET(461, "finfo_support_io_shared_queue", 1);
+DTV_LOCAL_SLOT_IMPL(466, "keep_swaps_on_disconnect");
+DTV_LOCAL_SLOT_RET(467, "computeAndVerifyFinalSubtitleRegions_gated", 1);
+DTV_LOCAL_SLOT_IMPL(475, "handle_slp_media_brightness_update");
+DTV_LOCAL_SLOT_RET(476, "trigger_fdr_loader", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(477, "set_profile", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(478, "prepare_dcp_power_change", DTV_APD_RET);
+DTV_LOCAL_SLOT_RET(480, "trigger_pswap_dependent_thread", DTV_APD_RET);
+
+#undef DTV_LOCAL_SLOT
+#undef DTV_LOCAL_SLOT_RET
+#undef DTV_LOCAL_SLOT_IMPL
+#undef DTV_APD_RET
+#undef DTV_UNSUPPORTED

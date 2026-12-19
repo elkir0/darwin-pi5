@@ -1,0 +1,814 @@
+From e4f39fe27ffb2167b46801bad139ebda5c675abb Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:45:05 -0400
+Subject: [PATCH] iokit: DtvV3D imports an IOSurface as a BO, so the GPU
+ renders in place
+
+Mesa's v3d imports the window server's render targets through
+drmPrimeFDToHandle(), the ID of the IOSurface standing where Linux puts
+a dmabuf. The driver had no import: libdrm of DarwinTV answered ENOTSUP,
+Mesa logged "Failed to get v3d handle for dmabuf N", and the Metal
+device of DarwinTV copied each surface into a texture of its own and
+back around every draw, 8 MB each way for a frame of 1920x1080.
+
+Selector 8, DTV_V3D_SEL_IMPORT_SURFACE (version 2 of the interface):
+the pages of the surface's memory mapped in the GPU as a BO of the
+caller, the surface retained until FREE_BO or the close of the
+connection; a second import of the same surface by the same connection
+returns the same handle, as Linux has one GEM handle per dmabuf. A
+client maps it at the surface's own cache mode, never a second mode for
+the same pages. The pages of a user-made surface stay cacheable for the
+CPU, so SUBMIT_CL now reads bo_handles: for each imported surface it
+names, the data cache is cleaned and invalidated to the point of
+coherency (flush_dcache64 by physical address, DC CIVAC) before the job
+starts and again after it ends. The panel's surface, physical memory
+mapped write-combined everywhere, is imported without maintenance.
+
+The page walk of CREATE_BO is shared with the import. An old libdrm
+never calls the selector; a new one on a kernel of version 1 gets an
+error and the copy goes on as before.
+
+Written by a subagent of Claude (Opus 5.5) from a brief of Claude,
+reviewed. Under QEMU (no V3D: softpipe) nothing regresses
+(logs/qemu_20261208-s1b-import.log in DarwinTV); on the Pi 5
+(logs/uart_20261208-192107.log): backboardd imports its two targets,
+no surface is copied any more, the boot screen is on HDMI, and the
+window server swaps 56 times a second where it swapped 28; no abort in
+720 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvV3D.cpp    | 484 ++++++++++++++++++++++++++++++---
+ iokit/Kernel/arm/dtv_v3d_abi.h |  36 ++-
+ 2 files changed, 472 insertions(+), 48 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index ab1e18a..643ed87 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -13,7 +13,10 @@
+  *     IOBufferMemoryDescriptor, and the loader's framebuffer as a fixed,
+  *     never-freed BO handle;
+  *   - exposes BOs to userspace via IOUserClient::clientMemoryForType()
+- *     with kIOMapWriteCombineCache, and serializes synchronous CL submissions.
++ *     with kIOMapWriteCombineCache, and serializes synchronous CL submissions;
++ *   - imports an IOSurface (DtvSurface) as a BO mapped in the GPU, so that
++ *     the GPU renders into the surface in place, and cleans and invalidates
++ *     the CPU data cache over its pages around each submission that names it.
+  *
+  * Sources:
+  *   - iokit/Kernel/arm/dtv_v3d_abi.h (contract with tools/gpu/dtvdrm)
+@@ -36,27 +39,38 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/system.h>
+ #include <kern/clock.h>
++#include <libkern/OSAtomic.h>
+ #include <pexpert/arm/protos.h>
+ #include <pexpert/pexpert.h>
+ #include <stdarg.h>
+ #include <string.h>
++#include <sys/proc.h>
+ 
++#include "DtvSurface.h"
+ #include "dtv_v3d_hw.h"
+ 
+ #define DTV_V3D_MAX_BOS             1024u
+ #define DTV_V3D_FB_HANDLE           1u
+ #define DTV_V3D_FIRST_CLIENT_HANDLE 2u
+ #define DTV_V3D_MAX_BO_BYTES        (256ULL << 20)
++#define DTV_V3D_LOG_IMPORTS         32      /* import lines, and refusal lines, a boot */
++#define DTV_V3D_LOG_SUBMITS_EVERY   1000u   /* a line of totals every so many submissions */
+ 
+ class DtvV3DUserClient;
+ 
+ struct dtv_v3d_bo {
+ 	IOMemoryDescriptor *memory;
+ 	DtvV3DUserClient   *owner;
++	DtvSurface         *surface;     /* an imported surface, retained; else NULL */
+ 	uint32_t            gpu_offset;
+ 	uint32_t            npages;
+ 	uint64_t            size;
++	IOOptionBits        map_cache;   /* the cache mode of client mappings */
++	uint32_t            surface_id;  /* an imported surface: its ID */
++	uint32_t            flush_seq;   /* the last cache maintenance pass that saw it */
+ 	bool                is_fb;
++	bool                is_import;
++	bool                cpu_cached;  /* RAM the CPU may cache: flushed around submissions */
+ 	bool                in_use;
+ };
+ 
+@@ -247,6 +261,115 @@ dtv_v3d_status_to_ioreturn(int rc)
+ 	}
+ }
+ 
++/*
++ * The 4 KiB page frames of the first size4k bytes of md, in order, into
++ * pfns[npages]. Each physical segment must start and end on a 4 KiB boundary
++ * and lie below DTV_V3D_PTE_PFN_LIMIT. Returns false when one does not.
++ */
++static bool
++dtv_v3d_collect_pfns(IOMemoryDescriptor *md, uint64_t size4k, uint32_t *pfns,
++    uint32_t npages)
++{
++	uint32_t page_idx = 0;
++	IOByteCount off = 0;
++
++	while (off < size4k) {
++		IOByteCount seg_len = 0;
++		addr64_t phys = md->getPhysicalSegment(off, &seg_len, kIOMemoryMapperNone);
++		if (phys == 0 || seg_len == 0 || (phys & (DTV_V3D_PAGE_SIZE - 1u)) != 0) {
++			return false;
++		}
++		IOByteCount remain = (IOByteCount)(size4k - off);
++		if (seg_len > remain) {
++			seg_len = remain;
++		}
++		if ((seg_len & (DTV_V3D_PAGE_SIZE - 1u)) != 0) {
++			return false;
++		}
++		uint32_t seg_pages = (uint32_t)(seg_len >> DTV_V3D_PAGE_SHIFT);
++		uint64_t base_pfn = phys >> DTV_V3D_PAGE_SHIFT;
++		if (base_pfn + seg_pages > DTV_V3D_PTE_PFN_LIMIT) {
++			return false;
++		}
++		for (uint32_t i = 0; i < seg_pages && page_idx < npages; i++) {
++			pfns[page_idx++] = (uint32_t)(base_pfn + i);
++		}
++		off += seg_len;
++	}
++	return page_idx == npages;
++}
++
++/*
++ * Clean and invalidate the data cache to the point of coherency over the
++ * first size bytes of md, by physical address; returns the bytes done.
++ *
++ * flush_dcache64(phys = TRUE) (osfmk/arm/caches.c, flush_dcache(): BCM2712
++ * is not __ARM_COHERENT_IO__) reaches each page through the kernel's
++ * physical aperture (phystokv_range()) and issues DC CIVAC by virtual
++ * address, which the Cortex-A76 broadcasts to every core of the inner
++ * shareable domain: a dirty line in any core reaches memory, and no core
++ * keeps a copy. The pages must be RAM the VM manages (the pages of an
++ * IOBufferMemoryDescriptor): phystokv_range() panics outside the aperture.
++ */
++static uint64_t
++dtv_v3d_flush_memory(IOMemoryDescriptor *md, uint64_t size)
++{
++	uint64_t done = 0;
++	IOByteCount off = 0;
++	IOByteCount len = md->getLength();
++
++	if (size < len) {
++		len = (IOByteCount)size;
++	}
++	while (off < len) {
++		IOByteCount seg_len = 0;
++		addr64_t phys = md->getPhysicalSegment(off, &seg_len, kIOMemoryMapperNone);
++		if (phys == 0 || seg_len == 0) {
++			break;
++		}
++		if (seg_len > len - off) {
++			seg_len = len - off;
++		}
++		if (seg_len > DTV_V3D_MAX_BO_BYTES) {
++			seg_len = DTV_V3D_MAX_BO_BYTES;
++		}
++		flush_dcache64(phys, (unsigned)seg_len, TRUE);
++		done += seg_len;
++		off += seg_len;
++	}
++	return done;
++}
++
++/* Import lines and refusal lines already logged this boot. */
++static volatile SInt32 dtv_v3d_import_logged;
++static volatile SInt32 dtv_v3d_refusal_logged;
++
++/* Whether one more line of a kind may be logged; the last one says so. */
++static bool
++dtv_v3d_may_log(volatile SInt32 *logged, bool *last)
++{
++	if (*logged >= DTV_V3D_LOG_IMPORTS) {
++		return false;
++	}
++	SInt32 n = OSIncrementAtomic(logged);
++	*last = n == DTV_V3D_LOG_IMPORTS - 1;
++	return n < DTV_V3D_LOG_IMPORTS;
++}
++
++static void
++dtv_v3d_log_refusal(uint32_t surface_id, const char *why)
++{
++	char name[24];
++	bool last = false;
++
++	if (!dtv_v3d_may_log(&dtv_v3d_refusal_logged, &last)) {
++		return;
++	}
++	proc_selfname(name, (int)sizeof(name));
++	IOLog("dtv gpu: import of surface %u by %s refused: %s%s\n", surface_id, name, why,
++	    last ? " (then quiet)" : "");
++}
++
+ /* --------------------------------------------------------------------------
+  * DtvV3D service
+  * -------------------------------------------------------------------------- */
+@@ -259,8 +382,16 @@ class DtvV3D : public IOService
+ 	IOLock            *fJobLock;
+ 	bool               fHasFb;
+ 	struct dtv_v3d_fb  fFbInfo;
++	uint32_t           fFlushSeq;           /* the last cache maintenance pass (fBoLock) */
++	uint64_t           fSubmits;            /* submissions (fJobLock) */
++	uint64_t           fImportSubmits;      /* of them, those naming an imported surface */
++	uint64_t           fFlushedBytes;       /* bytes cleaned and invalidated for them */
+ 
+ 	void setupFramebuffer(void);
++	bool findImportLocked(DtvV3DUserClient *client, DtvSurface *surface,
++	    struct dtv_v3d_import_surface *req);
++	uint64_t flushImports(DtvV3DUserClient *client, const uint32_t *handles,
++	    uint32_t count, uint32_t *importsOut);
+ 
+       public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -268,13 +399,14 @@ class DtvV3D : public IOService
+ 
+ 	IOReturn getParam(struct drm_v3d_get_param *param);
+ 	IOReturn createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args);
++	IOReturn importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *req);
+ 	IOReturn freeBO(DtvV3DUserClient *client, uint32_t handle);
+ 	IOReturn getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args);
+-	IOReturn submitCL(const struct drm_v3d_submit_cl *args);
++	IOReturn submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args);
+ 	IOReturn waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args);
+ 	IOReturn openFB(struct dtv_v3d_fb *out);
+ 	IOReturn retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
+-	    IOMemoryDescriptor **memOut);
++	    IOMemoryDescriptor **memOut, IOOptionBits *cacheOut);
+ 	void releaseClientBOs(DtvV3DUserClient *client);
+ };
+ 
+@@ -348,6 +480,7 @@ DtvV3D::setupFramebuffer(void)
+ 		slot->gpu_offset = gpu_offset;
+ 		slot->npages = npages;
+ 		slot->size = fb_size;
++		slot->map_cache = kIOMapWriteCombineCache;
+ 		slot->is_fb = true;
+ 		slot->in_use = true;
+ 
+@@ -406,6 +539,10 @@ DtvV3D::start(IOService *provider)
+ 	bzero(dtv_v3d_bo_table, sizeof(dtv_v3d_bo_table));
+ 	fHasFb = false;
+ 	bzero(&fFbInfo, sizeof(fFbInfo));
++	fFlushSeq = 0;
++	fSubmits = 0;
++	fImportSubmits = 0;
++	fFlushedBytes = 0;
+ 
+ 	bzero(&bases, sizeof(bases));
+ 	bases.hub = (uintptr_t)pe_arm_io_map(DTV_V3D_PHYS_HUB, DTV_V3D_SIZE_HUB);
+@@ -439,9 +576,9 @@ void
+ DtvV3D::free(void)
+ {
+ 	for (uint32_t i = 0; i < DTV_V3D_MAX_BOS; i++) {
+-		if (dtv_v3d_bo_table[i].in_use && dtv_v3d_bo_table[i].memory != NULL) {
+-			dtv_v3d_bo_table[i].memory->release();
+-			dtv_v3d_bo_table[i].memory = NULL;
++		if (dtv_v3d_bo_table[i].in_use) {
++			OSSafeReleaseNULL(dtv_v3d_bo_table[i].memory);
++			OSSafeReleaseNULL(dtv_v3d_bo_table[i].surface);
+ 			dtv_v3d_bo_table[i].in_use = false;
+ 		}
+ 	}
+@@ -470,8 +607,6 @@ DtvV3D::createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
+ 	uint32_t npages;
+ 	IOBufferMemoryDescriptor *md;
+ 	uint32_t *pfns;
+-	uint32_t page_idx = 0;
+-	IOByteCount off = 0;
+ 	uint32_t handle = 0;
+ 	uint32_t gpu_offset = 0;
+ 	int rc;
+@@ -509,37 +644,7 @@ DtvV3D::createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
+ 		return kIOReturnNoMemory;
+ 	}
+ 
+-	while (off < size4k) {
+-		IOByteCount seg_len = 0;
+-		addr64_t phys = md->getPhysicalSegment(off, &seg_len, kIOMemoryMapperNone);
+-		if (phys == 0 || seg_len == 0 || (phys & (DTV_V3D_PAGE_SIZE - 1u)) != 0) {
+-			IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
+-			md->release();
+-			return kIOReturnNoMemory;
+-		}
+-		IOByteCount remain = (IOByteCount)(size4k - off);
+-		if (seg_len > remain) {
+-			seg_len = remain;
+-		}
+-		if ((seg_len & (DTV_V3D_PAGE_SIZE - 1u)) != 0) {
+-			IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
+-			md->release();
+-			return kIOReturnNoMemory;
+-		}
+-		uint32_t seg_pages = (uint32_t)(seg_len >> DTV_V3D_PAGE_SHIFT);
+-		uint64_t base_pfn = phys >> DTV_V3D_PAGE_SHIFT;
+-		if (base_pfn + seg_pages > DTV_V3D_PTE_PFN_LIMIT) {
+-			IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
+-			md->release();
+-			return kIOReturnNoMemory;
+-		}
+-		for (uint32_t i = 0; i < seg_pages && page_idx < npages; i++) {
+-			pfns[page_idx++] = (uint32_t)(base_pfn + i);
+-		}
+-		off += seg_len;
+-	}
+-
+-	if (page_idx != npages) {
++	if (!dtv_v3d_collect_pfns(md, size4k, pfns, npages)) {
+ 		IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
+ 		md->release();
+ 		return kIOReturnNoMemory;
+@@ -567,6 +672,7 @@ DtvV3D::createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
+ 		slot->gpu_offset = gpu_offset;
+ 		slot->npages = npages;
+ 		slot->size = size4k;
++		slot->map_cache = kIOMapWriteCombineCache;
+ 		slot->is_fb = false;
+ 		slot->in_use = true;
+ 	}
+@@ -584,10 +690,170 @@ DtvV3D::createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
+ 	return kIOReturnSuccess;
+ }
+ 
++/* The import of surface by client, if it holds one: its handle, offset and size in req. */
++bool
++DtvV3D::findImportLocked(DtvV3DUserClient *client, DtvSurface *surface,
++    struct dtv_v3d_import_surface *req)
++{
++	for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
++		struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
++		if (slot->in_use && slot->is_import && slot->owner == client &&
++		    slot->surface == surface) {
++			req->handle = h;
++			req->offset = slot->gpu_offset;
++			req->size = slot->size;
++			return true;
++		}
++	}
++	return false;
++}
++
++/*
++ * An IOSurface as a BO of client: its pages mapped in the GPU, at the cache
++ * mode of the surface for client mappings. The slot holds the surface (and
++ * so its memory) until FREE_BO or the close of the connection.
++ */
++IOReturn
++DtvV3D::importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *req)
++{
++	DtvSurface *surface;
++	IOMemoryDescriptor *md;
++	uint32_t width, height;
++	uint64_t size4k;
++	uint32_t npages;
++	uint32_t *pfns;
++	uint32_t handle = 0;
++	uint32_t gpu_offset = 0;
++	bool existing;
++	int rc = DTV_V3D_OK;
++
++	if (req->pad != 0) {
++		dtv_v3d_log_refusal(req->surface_id, "pad is not zero");
++		return kIOReturnBadArgument;
++	}
++	surface = dtv_surface_copy(req->surface_id);
++	if (surface == NULL) {
++		dtv_v3d_log_refusal(req->surface_id, "no such surface");
++		return kIOReturnNotFound;
++	}
++	md = surface->memory;
++	width = surface->width;
++	height = surface->height;
++	if (md == NULL) {
++		surface->release();
++		dtv_v3d_log_refusal(req->surface_id, "the surface has no memory");
++		return kIOReturnNotFound;
++	}
++
++	/* One handle per surface and connection, as Linux has one GEM handle per dmabuf. */
++	IOLockLock(fBoLock);
++	existing = findImportLocked(client, surface, req);
++	IOLockUnlock(fBoLock);
++	if (existing) {
++		surface->release();
++		return kIOReturnSuccess;
++	}
++
++	size4k = ((uint64_t)md->getLength() + (DTV_V3D_PAGE_SIZE - 1u)) &
++	    ~(uint64_t)(DTV_V3D_PAGE_SIZE - 1u);
++	if (size4k == 0 || size4k > DTV_V3D_MAX_BO_BYTES) {
++		surface->release();
++		dtv_v3d_log_refusal(req->surface_id, "size out of range");
++		return kIOReturnNoMemory;
++	}
++	npages = (uint32_t)(size4k >> DTV_V3D_PAGE_SHIFT);
++
++	pfns = (uint32_t *)IOMallocData((vm_size_t)npages * sizeof(uint32_t));
++	if (pfns == NULL) {
++		surface->release();
++		dtv_v3d_log_refusal(req->surface_id, "no memory for the page list");
++		return kIOReturnNoMemory;
++	}
++	if (!dtv_v3d_collect_pfns(md, size4k, pfns, npages)) {
++		IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++		surface->release();
++		dtv_v3d_log_refusal(req->surface_id,
++		    "a page is not 4 KiB aligned or out of the GPU's reach");
++		return kIOReturnNoMemory;
++	}
++
++	IOLockLock(fBoLock);
++	/* Another thread of the client may have imported it meanwhile. */
++	existing = findImportLocked(client, surface, req);
++	if (!existing) {
++		for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
++			if (!dtv_v3d_bo_table[h].in_use) {
++				handle = h;
++				break;
++			}
++		}
++	}
++	if (handle != 0) {
++		rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, pfns, npages, &gpu_offset);
++		if (rc == DTV_V3D_OK) {
++			struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[handle];
++			md->retain();
++			slot->memory = md;
++			slot->owner = client;
++			slot->surface = surface;        /* the reference of dtv_surface_copy() */
++			slot->gpu_offset = gpu_offset;
++			slot->npages = npages;
++			slot->size = size4k;
++			slot->map_cache = surface->mapCache;
++			slot->surface_id = req->surface_id;
++			slot->flush_seq = 0;
++			slot->is_fb = false;
++			slot->is_import = true;
++			/*
++			 * The pages of a buffer are RAM the CPU caches (the kernel's own
++			 * mapping of an IOBufferMemoryDescriptor is cacheable, whatever the
++			 * cache mode of client mappings), inside the physical aperture.
++			 * Other memory (the panel) is mapped write-combined everywhere and
++			 * may lie outside the aperture: no maintenance.
++			 */
++			slot->cpu_cached = OSDynamicCast(IOBufferMemoryDescriptor, md) != NULL;
++			slot->in_use = true;
++		}
++	}
++	IOLockUnlock(fBoLock);
++
++	IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++
++	if (existing) {
++		surface->release();
++		return kIOReturnSuccess;
++	}
++	if (handle == 0) {
++		surface->release();
++		dtv_v3d_log_refusal(req->surface_id, "no free BO handle");
++		return kIOReturnNoMemory;
++	}
++	if (rc != DTV_V3D_OK) {
++		surface->release();
++		dtv_v3d_log_refusal(req->surface_id, "the GPU mapping failed");
++		return dtv_v3d_status_to_ioreturn(rc);
++	}
++
++	req->handle = handle;
++	req->offset = gpu_offset;
++	req->size = size4k;
++
++	bool last = false;
++	if (dtv_v3d_may_log(&dtv_v3d_import_logged, &last)) {
++		char name[24];
++		proc_selfname(name, (int)sizeof(name));
++		IOLog("dtv gpu: import surface %u (%ux%u, %llu bytes) as BO %u at 0x%08x by %s%s\n",
++		    req->surface_id, width, height, (unsigned long long)size4k, handle,
++		    gpu_offset, name, last ? " (then quiet)" : "");
++	}
++	return kIOReturnSuccess;
++}
++
+ IOReturn
+ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ {
+ 	IOMemoryDescriptor *to_release = NULL;
++	DtvSurface *surface = NULL;
+ 	IOReturn ret = kIOReturnSuccess;
+ 
+ 	if (handle == 0 || handle >= DTV_V3D_MAX_BOS) {
+@@ -606,6 +872,7 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ 	} else {
+ 		(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state, slot->gpu_offset, slot->npages);
+ 		to_release = slot->memory;
++		surface = slot->surface;
+ 		bzero(slot, sizeof(*slot));
+ 	}
+ 	IOLockUnlock(fBoLock);
+@@ -613,6 +880,7 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ 	if (to_release != NULL) {
+ 		to_release->release();
+ 	}
++	OSSafeReleaseNULL(surface);
+ 	return ret;
+ }
+ 
+@@ -636,14 +904,118 @@ DtvV3D::getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args
+ 	return ret;
+ }
+ 
++/*
++ * One cache maintenance pass: clean and invalidate the data cache over every
++ * imported surface of client among handles[count], each once. Other handles
++ * are left alone. Returns the bytes done; *importsOut, the imports seen.
++ */
++uint64_t
++DtvV3D::flushImports(DtvV3DUserClient *client, const uint32_t *handles, uint32_t count,
++    uint32_t *importsOut)
++{
++	uint64_t done = 0;
++	uint32_t imports = 0;
++
++	IOLockLock(fBoLock);
++	if (++fFlushSeq == 0) {
++		/* The stamp wrapped: no slot may keep one that looks current. */
++		for (uint32_t h = 0; h < DTV_V3D_MAX_BOS; h++) {
++			dtv_v3d_bo_table[h].flush_seq = 0;
++		}
++		fFlushSeq = 1;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t h = handles[i];
++		if (h == 0 || h >= DTV_V3D_MAX_BOS) {
++			continue;
++		}
++		struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
++		if (!slot->in_use || !slot->is_import || slot->owner != client ||
++		    slot->flush_seq == fFlushSeq) {
++			continue;
++		}
++		slot->flush_seq = fFlushSeq;
++		imports++;
++		if (slot->cpu_cached) {
++			done += dtv_v3d_flush_memory(slot->memory, slot->size);
++		}
++	}
++	IOLockUnlock(fBoLock);
++
++	*importsOut = imports;
++	return done;
++}
++
++/*
++ * A synchronous submission. The imported surfaces it names in bo_handles
++ * are cleaned and invalidated before the GPU starts (the CPU's dirty lines
++ * reach memory before the GPU reads it) and again once it has stopped,
++ * whether it finished or timed out (no line fetched meanwhile survives the
++ * GPU's writes).
++ */
+ IOReturn
+-DtvV3D::submitCL(const struct drm_v3d_submit_cl *args)
++DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ {
++	uint32_t count = args->bo_handle_count;
++	uint32_t *handles = NULL;
++	vm_size_t handles_size = 0;
++	uint32_t imports = 0;
++	uint32_t imports_after = 0;
++	uint64_t flushed = 0;
++	uint64_t submits, import_submits, total_flushed;
++	bool first_import = false;
+ 	int rc;
+ 
++	if (count > DTV_V3D_MAX_BOS) {
++		return kIOReturnBadArgument;
++	}
++	if (count > 0) {
++		handles_size = (vm_size_t)count * sizeof(uint32_t);
++		handles = (uint32_t *)IOMallocData(handles_size);
++		if (handles == NULL) {
++			return kIOReturnNoMemory;
++		}
++		if (args->bo_handles == 0 ||
++		    copyin((user_addr_t)args->bo_handles, handles, handles_size) != 0) {
++			IOFreeData(handles, handles_size);
++			return kIOReturnBadArgument;
++		}
++	}
++
+ 	IOLockLock(fJobLock);
++	if (count > 0) {
++		flushed = flushImports(client, handles, count, &imports);
++	}
+ 	rc = dtv_v3d_hw_submit_cl(&dtv_v3d_hw_state, args);
++	if (imports > 0) {
++		flushed += flushImports(client, handles, count, &imports_after);
++	}
++	fSubmits++;
++	if (imports > 0) {
++		fImportSubmits++;
++		fFlushedBytes += flushed;
++		first_import = fImportSubmits == 1;
++	}
++	submits = fSubmits;
++	import_submits = fImportSubmits;
++	total_flushed = fFlushedBytes;
+ 	IOLockUnlock(fJobLock);
++
++	if (handles != NULL) {
++		IOFreeData(handles, handles_size);
++	}
++
++	if (first_import) {
++		IOLog("dtv gpu: first submission naming an imported surface: %u imported BOs, "
++		    "%llu bytes cleaned and invalidated (%d)\n", imports,
++		    (unsigned long long)flushed, rc);
++	}
++	if (submits % DTV_V3D_LOG_SUBMITS_EVERY == 0) {
++		IOLog("dtv gpu: %llu submissions, %llu naming imported surfaces, "
++		    "%llu bytes of their caches cleaned and invalidated\n",
++		    (unsigned long long)submits, (unsigned long long)import_submits,
++		    (unsigned long long)total_flushed);
++	}
+ 	return dtv_v3d_status_to_ioreturn(rc);
+ }
+ 
+@@ -680,9 +1052,14 @@ DtvV3D::openFB(struct dtv_v3d_fb *out)
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * The memory of a BO for a client mapping, retained, and the cache mode of
++ * that mapping: write-combined for the BOs of the GPU, the surface's own for
++ * an imported surface (never a second cache mode for the same pages).
++ */
+ IOReturn
+ DtvV3D::retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
+-    IOMemoryDescriptor **memOut)
++    IOMemoryDescriptor **memOut, IOOptionBits *cacheOut)
+ {
+ 	IOReturn ret = kIOReturnNotFound;
+ 
+@@ -696,6 +1073,7 @@ DtvV3D::retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
+ 	    (slot->is_fb || slot->owner == client)) {
+ 		slot->memory->retain();
+ 		*memOut = slot->memory;
++		*cacheOut = slot->map_cache;
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(fBoLock);
+@@ -711,6 +1089,7 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 
+ 	for (;;) {
+ 		IOMemoryDescriptor *to_release = NULL;
++		DtvSurface *surface = NULL;
+ 
+ 		IOLockLock(fBoLock);
+ 		for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
+@@ -719,6 +1098,7 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 				(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state,
+ 				    slot->gpu_offset, slot->npages);
+ 				to_release = slot->memory;
++				surface = slot->surface;
+ 				bzero(slot, sizeof(*slot));
+ 				break;
+ 			}
+@@ -729,6 +1109,7 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 			break;
+ 		}
+ 		to_release->release();
++		OSSafeReleaseNULL(surface);
+ 	}
+ }
+ 
+@@ -849,9 +1230,10 @@ DtvV3DUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
+ 		return kIOReturnBadArgument;
+ 	}
+ 
+-	IOReturn ret = fService->retainBOMemory(this, (uint32_t)type, memory);
++	IOOptionBits cache = kIOMapWriteCombineCache;
++	IOReturn ret = fService->retainBOMemory(this, (uint32_t)type, memory, &cache);
+ 	if (ret == kIOReturnSuccess) {
+-		*options = kIOMapWriteCombineCache;
++		*options = cache;
+ 	}
+ 	return ret;
+ }
+@@ -932,7 +1314,7 @@ DtvV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 			return ret;
+ 		}
+ 		args->scalarOutputCount = 0;
+-		return fService->submitCL(&req);
++		return fService->submitCL(this, &req);
+ 	}
+ 
+ 	case DTV_V3D_SEL_WAIT_BO: {
+@@ -963,6 +1345,20 @@ DtvV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 		return dtv_v3d_copy_out(args, &fb, sizeof(fb));
+ 	}
+ 
++	case DTV_V3D_SEL_IMPORT_SURFACE: {
++		struct dtv_v3d_import_surface req;
++		IOReturn ret = dtv_v3d_copy_in(args, &req, sizeof(req));
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		ret = fService->importSurface(this, &req);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 0;
++		return dtv_v3d_copy_out(args, &req, sizeof(req));
++	}
++
+ 	default:
+ 		return kIOReturnUnsupported;
+ 	}
+diff --git a/iokit/Kernel/arm/dtv_v3d_abi.h b/iokit/Kernel/arm/dtv_v3d_abi.h
+index 720678c..1d6f3d5 100644
+--- a/iokit/Kernel/arm/dtv_v3d_abi.h
++++ b/iokit/Kernel/arm/dtv_v3d_abi.h
+@@ -24,7 +24,11 @@
+  *     IOConnectMapMemory64(connection, handle, mach_task_self(), ...): the
+  *     memory type of the mapping is the handle of the BO;
+  *   - the framebuffer the loader hands over (the one on HDMI) can be opened
+- *     as a BO, so that the GPU draws straight into what the screen shows.
++ *     as a BO, so that the GPU draws straight into what the screen shows;
++ *   - an IOSurface can be imported as a BO (DTV_V3D_SEL_IMPORT_SURFACE, the
++ *     stand-in for a dmabuf), so that the GPU renders into the surface in
++ *     place; its pages stay cached for the CPU, so the kernel cleans and
++ *     invalidates them around each submission that names the BO.
+  *
+  * SPDX-License-Identifier: MIT
+  */
+@@ -41,7 +45,7 @@
+ #define DTV_V3D_CONNECT_TYPE 0u
+ 
+ /* The version of this interface, returned by DTV_V3D_SEL_VERSION. */
+-#define DTV_V3D_ABI_VERSION 1u
++#define DTV_V3D_ABI_VERSION 2u
+ 
+ /*
+  * The selectors of DtvV3DUserClient::externalMethod(). "in" and "out" are the
+@@ -61,8 +65,14 @@ enum dtv_v3d_selector {
+ 	/* in and out: struct drm_v3d_get_bo_offset. */
+ 	DTV_V3D_SEL_GET_BO_OFFSET = 4,
+ 	/* in: struct drm_v3d_submit_cl. Synchronous: returns when the render is
+-	 * done; kIOReturnTimeout after DTV_V3D_SUBMIT_TIMEOUT_MS. The fields
+-	 * bo_handles and bo_handle_count are ignored (every BO stays mapped). */
++	 * done; kIOReturnTimeout after DTV_V3D_SUBMIT_TIMEOUT_MS. Every BO stays
++	 * mapped whether the submission names it or not. bo_handles (a pointer
++	 * in the caller, to bo_handle_count handles of uint32_t, at most 1024)
++	 * names the BOs whose CPU caches are kept coherent: for each imported
++	 * surface among them (DTV_V3D_SEL_IMPORT_SURFACE), the data cache is
++	 * cleaned and invalidated before the job starts and again after it
++	 * ends. Other handles are ignored; a pointer that cannot be read is
++	 * kIOReturnBadArgument. */
+ 	DTV_V3D_SEL_SUBMIT_CL = 5,
+ 	/* in and out: struct drm_v3d_wait_bo. Returns at once (submissions are
+ 	 * synchronous). */
+@@ -70,6 +80,15 @@ enum dtv_v3d_selector {
+ 	/* out: struct dtv_v3d_fb. The framebuffer of the loader as a BO; the
+ 	 * same handle is returned to every caller, and it is never freed. */
+ 	DTV_V3D_SEL_OPEN_FB = 7,
++	/* in and out: struct dtv_v3d_import_surface (since version 2). The
++	 * memory of an IOSurface as a BO of the caller, mapped in the GPU until
++	 * DTV_V3D_SEL_FREE_BO or the close of the connection, which keep the
++	 * surface alive until then. A second import of the same surface by the
++	 * same connection returns the same handle (one handle per surface, as
++	 * Linux gives one GEM handle per dmabuf). kIOReturnNotFound when no
++	 * surface has that ID; a kernel of version 1 answers
++	 * kIOReturnUnsupported. */
++	DTV_V3D_SEL_IMPORT_SURFACE = 8,
+ 	DTV_V3D_SEL_COUNT
+ };
+ 
+@@ -87,6 +106,15 @@ struct dtv_v3d_fb {
+ 	uint64_t size;   /* bytes of the BO: stride * height, rounded up to 4 KiB */
+ };
+ 
++/* An IOSurface imported as a BO (DTV_V3D_SEL_IMPORT_SURFACE). */
++struct dtv_v3d_import_surface {
++	uint32_t surface_id; /* in: the IOSurface ID */
++	uint32_t handle;     /* out: a BO handle, valid for every selector */
++	uint32_t offset;     /* out: its address in the GPU address space */
++	uint32_t pad;        /* zero */
++	uint64_t size;       /* out: bytes of the BO: the surface's memory, rounded up to 4 KiB */
++};
++
+ /* 'BGRA' as an OSType (the IOSurface format of the display, `fmt 0x42475241` in
+  * its log): 32 bits a pixel, blue in the first byte of memory, alpha last. */
+ #define DTV_V3D_FORMAT_BGRA8888 0x42475241u
+-- 
+2.52.0
+

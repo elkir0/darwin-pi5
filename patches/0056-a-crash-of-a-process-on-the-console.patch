@@ -1,0 +1,313 @@
+From 7a47c3745d94eb4c21b46466c383eb7d4579c94e Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:51:41 -0400
+Subject: [PATCH] bsd: a crash of a process on the console, with dtvcrash=1
+
+Upstream: ios-sweet 0043, "sweet-console-crash-log", 0044,
+"sweet-crash-log-reason", 0051, "sweet-crash-heap-strings" and 0053,
+"sweet-crash-scan-springboard" (dipa-studio/ios-sweet, at 45263be),
+MIT, Copyright (c) 2026 dipa-studio: osfmk/kern/exception.c and
+bsd/kern/kern_exit.c.
+
+The serial line is the only witness of a boot of tvOS on these boards:
+the root is read-only, so no crash report is written, and corpses stop
+after a few ("Too many corpses being created").  With dtvcrash=1, a
+process that dies of a signal that dumps core prints, on the thread
+that crashes: the signal and the codes of the exception, the slide of
+the shared cache and the address of the Mach-O header of its binary (a
+frame of the cache reads pc - slide, one of the binary pc - mh +
+0x100000000), its registers, a frame-pointer backtrace, and the message
+of its exit reason when there is one.  For the processes named by
+dtvcrashscan (comma separated; none by default), an abort and a trap
+also print the text runs found in the heap: the reason of an uncaught
+NSException is among them, since the abort only carries its type, and
+so is the message an assertion logs before its brk (os_log only).
+
+For BCM2712 and tvOS: the code is that of ios-sweet under the names of
+this tree, and off by default (dtvcrash=1): on these roots, daemons
+crash in loops (locationd 49 times in one boot of QEMU) and the serial
+line must stay readable.  ios-sweet scans the heap of backboardd by
+default; here nothing is scanned unless dtvcrashscan names the process.
+The reason of the exit is printed where the proc is known
+(kern_exit.c), behind the same boot argument.
+
+Under QEMU (virt machine), 2026-12-07, with dtvcrash=1
+dtvcrashscan=backboardd on the root tvos-root-display-d1: 284 reports
+in one boot of 421 s (locationd 103, watchdogd 41, contextstored 41,
+assistantd 39, com.apple.datamigrator 17, backboardd 17, mediaserverd
+16, lsd 4, lockdownd 3, triald 2, logd 1), 19308 lines on the serial
+line.  The 17 of backboardd carry the same backtrace (abort in
+libsystem_c, called from libobjc through libc++abi, on a queue of
+libdispatch) and the text of its heap holds: "*** Terminating app due
+to uncaught exception 'NSInvalidArgumentException', reason: '*** -[NSURL
+initFileURLWithPath:]: nil string parameter'".  Read in BaseBoard
+(+0x61310, +0x4292c): the shared system container of the process,
+which containermanagerd does not give (17 times "exited due to exit(0)"
+in "a dirty state", twenty-one seconds after each start).  Without the
+boot argument, no line.
+The scan on a trap is ios-sweet 0053.  Under QEMU (virt machine),
+2026-12-07, on the root read-write (0057), the kernel of 0058: backboardd
+dies 31 times by SIGTRAP in 421 s, each time at FrontBoardServices
++0x4bf54, and its heap holds (log qemu_20261207-s3d-d7-a.log, 2427):
+"FBSDisplayMode cannot be configured as requested : <FBSDisplayMode:
+0x10104b6e0; infxinf@0x (1920x1080/0) 60Hz p3 SDR>".  With
+/chosen/display-scale = 1: no line of backboardd.
+On the board: pending.
+
+Built on xnu-12377.121.6: xnu-12377 declares the shared region's
+interface in <vm/vm_shared_region_xnu.h> and vm_map_region_recurse_64()
+in <vm/vm_map_internal.h>; exception.c includes those two.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/kern/kern_exit.c   |  33 ++++++++
+ osfmk/kern/exception.c | 182 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 215 insertions(+)
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b5633e4..065468b 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2005,6 +2005,22 @@ proc_handle_critical_exit(proc_t p, int rv)
+ 		prefix_str = prefix_str_buf;
+ 	}
+ 
++#if defined(BCM2712)
++	/*
++	 * The crash line of dtvcrash=1 is printed further on, in
++	 * proc_prepareexit(), which a critical process never reaches: say here
++	 * where it stopped, before the panic.
++	 */
++	if (p == current_proc()) {
++		extern void dtv_crash_log(const char *, int, int, uint64_t, uint64_t);
++		struct uthread *dtv_ut = current_uthread();
++
++		dtv_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
++		    ((uint64_t)dtv_ut->uu_exception << 32) | (uint32_t)dtv_ut->uu_code,
++		    dtv_ut->uu_subcode);
++	}
++#endif /* BCM2712 */
++
+ 	proc_crash_coredump(p);
+ 
+ 	sync(p, (void *)NULL, (int *)NULL);
+@@ -2084,6 +2100,23 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		subcode = ut->uu_subcode;
+ 		etype = ut->uu_exception;
+ 
++#if defined(BCM2712)
++		/* On the console with dtvcrash=1 (osfmk/kern/exception.c). */
++		extern boolean_t dtv_crash_enabled(void);
++		extern void dtv_crash_log(const char *, int, int, uint64_t, uint64_t);
++		if (p == current_proc() && dtv_crash_enabled()) {
++			dtv_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
++			    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
++			/* The message of an abort_with_payload (os_crash, _objc_fatal, ...). */
++			if (PROC_HAS_EXITREASON(p)) {
++				char *desc = exit_reason_get_string_desc(p->p_exit_reason);
++				printf("dtv crash: %s reason ns %u code 0x%llx: %s\n", p->p_comm,
++				    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++				    desc != NULL ? desc : "(none)");
++			}
++		}
++#endif /* BCM2712 */
++
+ 		/* Defualt to EXC_CRASH if the exception is not an EXC_RESOURCE or EXC_GUARD */
+ 		if (etype != EXC_RESOURCE && etype != EXC_GUARD) {
+ 			etype = EXC_CRASH;
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 29d7dbe..5d734ee 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -960,6 +960,188 @@ exception_triage(
+ 	return exception_triage_thread(exception, code, codeCnt, thread);
+ }
+ 
++#if defined(BCM2712)
++#include <vm/vm_shared_region_xnu.h>
++#include <vm/vm_map_internal.h>
++#include <arm/thread.h>
++#include <kern/kalloc.h>
++#include <libkern/copyio.h>
++
++/*
++ * A crash of a process on the console, when the boot argument dtvcrash is 1.
++ * The serial line is the only witness of a boot of tvOS on these boards: the
++ * root is read-only, so no crash report is written, and corpses stop after a
++ * few.  Called from proc_prepareexit (bsd/kern/kern_exit.c) on the thread
++ * that crashes: the signal and the codes of the exception, the slide of the
++ * shared cache and the address of the Mach-O header of the main binary (a
++ * frame of the cache reads pc - slide; one of the binary, pc - mh +
++ * 0x100000000), the registers of the thread and a frame-pointer backtrace.
++ * For the processes named by dtvcrashscan (comma separated; none by
++ * default), the printable text runs of the heap are printed on an abort and
++ * on a trap: the reason of an uncaught NSException is among them, since the
++ * abort only carries its type; so is the message an assertion logs before
++ * its brk, since that one goes to os_log only.
++ *
++ * ios-sweet 0043 sweet-console-crash-log, 0051 sweet-crash-heap-strings and
++ * 0053 sweet-crash-scan-springboard
++ * (MIT, Copyright (c) 2026 dipa-studio): osfmk/kern/exception.c,
++ * sweet_crash_log() and sweet_crash_strings().  For this tree: off unless
++ * dtvcrash=1 (on these roots, other daemons crash in loops) and no heap is
++ * scanned unless dtvcrashscan names the process.
++ */
++boolean_t dtv_crash_enabled(void);
++void dtv_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
++
++boolean_t
++dtv_crash_enabled(void)
++{
++	int on = 0;
++
++	return PE_parse_boot_argn("dtvcrash", &on, sizeof(on)) && on != 0;
++}
++
++static void dtv_crash_strings(const char *name);
++
++void
++dtv_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode)
++{
++	if (!dtv_crash_enabled()) {
++		return;
++	}
++	thread_t thread = current_thread();
++	task_t task = current_task();
++	arm_saved_state_t *ss = find_user_regs(thread);
++	uint64_t slide = 0;
++	uint64_t mh = task->mach_header_vm_address;
++
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	printf("dtv crash: %s[%d] sig %d code 0x%llx sub 0x%llx slide 0x%llx mh 0x%llx\n",
++	    name, pid, sig, code, subcode, slide, mh);
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	uint64_t fp = get_saved_state_fp(ss);
++	printf("dtv crash: %s pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx far 0x%llx\n", name,
++	    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), fp,
++	    (uint64_t)saved_state64(ss)->far);
++
++	char line[200];
++	int n = snprintf(line, sizeof(line), "dtv crash: %s bt", name);
++	for (int i = 0; i < 12 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	printf("%s\n", line);
++
++	if (sig == 6 || sig == 5) {    /* SIGABRT or SIGTRAP */
++		dtv_crash_strings(name);
++	}
++}
++
++/*
++ * The printable text runs of the heap of the process (at least 24
++ * characters with two spaces, in the regions it reads and writes), as
++ * "dtv crash: STR text", at most 700 lines over 96 MiB.
++ */
++static void
++dtv_crash_strings(const char *name)
++{
++	char names[128];
++	char *buf;
++	vm_map_t map = current_map();
++	vm_map_offset_t addr = 0;
++	uint64_t scanned = 0;
++	int lines = 0;
++	char last[96] = "";
++
++	if (!PE_parse_boot_argn("dtvcrashscan", names, sizeof(names))) {
++		return;
++	}
++	size_t n = strlen(name);
++	bool wanted = false;
++	for (const char *t = names; *t != '\0';) {
++		const char *end = strchr(t, ',');
++		size_t len = (end != NULL) ? (size_t)(end - t) : strlen(t);
++		if (n > 0 && len == n && strncmp(t, name, n) == 0) {
++			wanted = true;
++			break;
++		}
++		if (end == NULL) {
++			break;
++		}
++		t = end + 1;
++	}
++	if (!wanted) {
++		return;
++	}
++	buf = (char *)kalloc_data(65536, Z_WAITOK);
++	if (buf == NULL) {
++		return;
++	}
++	printf("dtv crash: STR scan of the heap of %s\n", name);
++	while (lines < 700 && scanned < (96ull << 20)) {
++		vm_map_size_t size = 0;
++		natural_t depth = 0;
++		vm_region_submap_info_data_64_t info;
++		mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
++
++		if (vm_map_region_recurse_64(map, &addr, &size, &depth,
++		    (vm_region_submap_info_64_t)&info, &count) != KERN_SUCCESS) {
++			break;
++		}
++		vm_map_offset_t base = addr;
++		addr += size;
++		if (info.is_submap || (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) !=
++		    (VM_PROT_READ | VM_PROT_WRITE) || info.user_tag < 1 || info.user_tag > 11) {
++			continue;
++		}
++		for (vm_map_offset_t off = 0; off < size && lines < 700; off += 65536) {
++			size_t len = (size - off) < 65536 ? (size_t)(size - off) : 65536;
++			if (copyin((user_addr_t)(base + off), buf, len) != 0) {
++				continue;
++			}
++			scanned += len;
++			size_t start = 0;
++			int spaces = 0;
++			for (size_t i = 0; i <= len; i++) {
++				bool ok = i < len && ((unsigned char)buf[i] >= 0x20 && (unsigned char)buf[i] < 0x7f);
++				if (ok) {
++					spaces += buf[i] == ' ';
++					continue;
++				}
++				size_t run = i - start;
++				if (run >= 24 && spaces >= 2) {
++					char text[160];
++					size_t m = run < sizeof(text) - 1 ? run : sizeof(text) - 1;
++					memcpy(text, buf + start, m);
++					text[m] = 0;
++					if (strncmp(text, last, sizeof(last) - 1) != 0) {
++						printf("dtv crash: STR %s\n", text);
++						lines++;
++						strlcpy(last, text, sizeof(last));
++					}
++				}
++				start = i + 1;
++				spaces = 0;
++			}
++		}
++	}
++	printf("dtv crash: STR done: %llu KiB scanned, %d strings\n", scanned >> 10, lines);
++	kfree_data(buf, 65536);
++}
++#endif /* BCM2712 */
++
+ kern_return_t
+ bsd_exception(
+ 	exception_type_t        exception,
+-- 
+2.52.0
+

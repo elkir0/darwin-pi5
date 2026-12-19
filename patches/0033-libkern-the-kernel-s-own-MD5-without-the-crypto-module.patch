@@ -1,0 +1,399 @@
+From a931c0aa8de33482a624440bc221990acc8b0535 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:43:16 -0400
+Subject: [PATCH] libkern: the kernel's own MD5 without the crypto module
+
+MD5Init(), MD5Update() and MD5Final() go through the crypto module's
+table, as the SHA-256 of patch 0026 did, and the kernel image has no
+other MD5.  The first root mount of a FAT volume on BCM2712 ends in
+
+  Kernel data abort, far 0x20
+  MD5Init+0x30, from msdosfs_generate_volume_uuid+0x48
+
+far 0x20 is ccmd5_di, the fifth pointer of the NULL table.
+
+Without a table the three now compute the digest with the MD5 of
+libkern/crypto/md5.c: the compression function of corecrypto's
+ccmd5_ltc.c, as tools/tests/perf_index/md5.c of this tree carries it,
+with its block read a byte at a time, and the context of
+<libkern/crypto/md5.h> as RFC 1321 defines it.  The result is the same
+on the same context, so the caller sees no difference; with a table
+the module is asked, as before.  MD5Final() clears the context, as the
+one of RFC 1321 does; the module's leaves it.
+
+Checked on the host, the file compiled freestanding: the seven vectors
+of RFC 1321; 181,502 digests of one buffer taken in two calls at every
+split, and a byte at a time, all equal to the digest of one call; and
+13 lengths from 0 to 600 bytes, equal to the md5(1) of macOS.
+
+What it changes, said: nothing that stood on the crypto module's MD5
+stands weaker.  In this kernel the digest gives an msdosfs volume its
+UUID (patch 0034) and feeds the transforms of ah_core.c.  MD5 is no
+signature here, and was none with the module either.
+
+Under QEMU (virt machine, rd=md0 on the bare RAM disk of tools/init)
+the boot is the one of patch 0032: process 1 at 0.39 s.  Nothing calls
+MD5 before the FAT root of patch 0034.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ libkern/conf/files                       |   1 +
+ libkern/crypto/corecrypto_md5.c          |  54 ++++--
+ libkern/crypto/md5.c                     | 227 +++++++++++++++++++++++
+ libkern/libkern/crypto/crypto_internal.h |  10 +
+ 4 files changed, 279 insertions(+), 13 deletions(-)
+ create mode 100644 libkern/crypto/md5.c
+
+diff --git a/libkern/conf/files b/libkern/conf/files
+index c4684c2..c6fad3a 100644
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -95,6 +95,7 @@ libkern/crypto/register_crypto.c		optional crypto
+ libkern/crypto/corecrypto_sha2.c		standard
+ libkern/crypto/corecrypto_sha1.c		optional crypto
+ libkern/crypto/corecrypto_md5.c			optional crypto
++libkern/crypto/md5.c				optional crypto
+ libkern/crypto/corecrypto_des.c			optional crypto
+ libkern/crypto/corecrypto_aes.c			optional crypto
+ libkern/crypto/corecrypto_aesxts.c		optional crypto
+diff --git a/libkern/crypto/corecrypto_md5.c b/libkern/crypto/corecrypto_md5.c
+index 242dcdb..663e588 100644
+--- a/libkern/crypto/corecrypto_md5.c
++++ b/libkern/crypto/corecrypto_md5.c
+@@ -3,6 +3,13 @@
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
+ 
++/*
++ * MD5Init(), MD5Update() and MD5Final() go through the crypto module's
++ * table.  A kernel that boots without kexts has no table (g_crypto_funcs is
++ * NULL), and the MD5 of libkern/crypto/md5.c stands in: on the same context,
++ * so that the caller sees no difference.  The kernel image has no other MD5.
++ */
++
+ static uint64_t
+ getCount(MD5_CTX *ctx)
+ {
+@@ -40,31 +47,52 @@ MD5ToDi(const struct ccdigest_info *di, MD5_CTX *md5_ctx, struct ccdigest_ctx *d
+ void
+ MD5Init(MD5_CTX *ctx)
+ {
+-	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
+-	ccdigest_di_decl(di, di_ctx);
++	if (g_crypto_funcs == NULL) {
++		md5_init(ctx);
++		return;
++	}
++
++	{
++		const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
++		ccdigest_di_decl(di, di_ctx);
+ 
+-	g_crypto_funcs->ccdigest_init_fn(di, di_ctx);
++		g_crypto_funcs->ccdigest_init_fn(di, di_ctx);
+ 
+-	DiToMD5(di, di_ctx, ctx);
++		DiToMD5(di, di_ctx, ctx);
++	}
+ }
+ 
+ void
+ MD5Update(MD5_CTX *ctx, const void *data, unsigned int len)
+ {
+-	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
+-	ccdigest_di_decl(di, di_ctx);
++	if (g_crypto_funcs == NULL) {
++		md5_update(ctx, data, len);
++		return;
++	}
+ 
+-	MD5ToDi(di, ctx, di_ctx);
+-	g_crypto_funcs->ccdigest_update_fn(di, di_ctx, len, data);
+-	DiToMD5(di, di_ctx, ctx);
++	{
++		const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
++		ccdigest_di_decl(di, di_ctx);
++
++		MD5ToDi(di, ctx, di_ctx);
++		g_crypto_funcs->ccdigest_update_fn(di, di_ctx, len, data);
++		DiToMD5(di, di_ctx, ctx);
++	}
+ }
+ 
+ void
+ MD5Final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx)
+ {
+-	const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
+-	ccdigest_di_decl(di, di_ctx);
++	if (g_crypto_funcs == NULL) {
++		md5_final(digest, ctx);
++		return;
++	}
++
++	{
++		const struct ccdigest_info *di = g_crypto_funcs->ccmd5_di;
++		ccdigest_di_decl(di, di_ctx);
+ 
+-	MD5ToDi(di, ctx, di_ctx);
+-	ccdigest_final(di, di_ctx, digest);
++		MD5ToDi(di, ctx, di_ctx);
++		ccdigest_final(di, di_ctx, digest);
++	}
+ }
+diff --git a/libkern/crypto/md5.c b/libkern/crypto/md5.c
+new file mode 100644
+index 0000000..72e6277
+--- /dev/null
++++ b/libkern/crypto/md5.c
+@@ -0,0 +1,227 @@
++/*
++ * MD5 for a kernel without the crypto module.
++ *
++ * The compression function is the one of corecrypto's ccmd5_ltc.c, as
++ * tools/tests/perf_index/md5.c carries it:
++ *
++ *	Copyright 2010,2011 Apple Inc. All rights reserved.
++ *
++ * Its block is read here a byte at a time, so that neither the alignment nor
++ * the byte order of the caller's buffer matters.
++ *
++ * The context is the one of <libkern/crypto/md5.h>, as RFC 1321 defines it:
++ * the state (ABCD), the count of bits in count[0] (the high half) and
++ * count[1], and the bytes not compressed yet in buffer[].
++ * libkern/crypto/corecrypto_md5.c calls these when no crypto module has
++ * registered its table.
++ */
++
++#include <libkern/libkern.h>
++#include <libkern/crypto/crypto_internal.h>
++
++#define MD5_BLOCK_SIZE  64
++
++#define F(x, y, z)      (z ^ (x & (y ^ z)))
++#define G(x, y, z)      (y ^ (z & (y ^ x)))
++#define H(x, y, z)      (x ^ y ^ z)
++#define I(x, y, z)      (y ^ (x | (~z)))
++
++#define ROTATE_LEFT(x, n)       (((x) << (n)) | ((x) >> (32 - (n))))
++
++/*
++ * One round: a is the word replaced, M a word of the block, n a rotation
++ * and t a constant, both of RFC 1321.
++ */
++#define STEP(f, a, b, c, d, M, n, t) \
++	a = ROTATE_LEFT(a + f(b, c, d) + (M) + (t), n) + b;
++
++static uint32_t
++load32le(const unsigned char *p)
++{
++	return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static void
++store32le(unsigned char *p, uint32_t x)
++{
++	p[0] = (unsigned char)(x);
++	p[1] = (unsigned char)(x >> 8);
++	p[2] = (unsigned char)(x >> 16);
++	p[3] = (unsigned char)(x >> 24);
++}
++
++/*
++ * Compress one block of MD5_BLOCK_SIZE bytes into the state.
++ */
++static void
++md5_compress(uint32_t state[4], const unsigned char *block)
++{
++	uint32_t W[16];
++	uint32_t a, b, c, d;
++	unsigned int i;
++
++	for (i = 0; i < 16; i++) {
++		W[i] = load32le(&block[4 * i]);
++	}
++
++	a = state[0];
++	b = state[1];
++	c = state[2];
++	d = state[3];
++
++	/* Round 1 */
++	STEP(F, a, b, c, d, W[0], 7, 0xd76aa478);
++	STEP(F, d, a, b, c, W[1], 12, 0xe8c7b756);
++	STEP(F, c, d, a, b, W[2], 17, 0x242070db);
++	STEP(F, b, c, d, a, W[3], 22, 0xc1bdceee);
++	STEP(F, a, b, c, d, W[4], 7, 0xf57c0faf);
++	STEP(F, d, a, b, c, W[5], 12, 0x4787c62a);
++	STEP(F, c, d, a, b, W[6], 17, 0xa8304613);
++	STEP(F, b, c, d, a, W[7], 22, 0xfd469501);
++	STEP(F, a, b, c, d, W[8], 7, 0x698098d8);
++	STEP(F, d, a, b, c, W[9], 12, 0x8b44f7af);
++	STEP(F, c, d, a, b, W[10], 17, 0xffff5bb1);
++	STEP(F, b, c, d, a, W[11], 22, 0x895cd7be);
++	STEP(F, a, b, c, d, W[12], 7, 0x6b901122);
++	STEP(F, d, a, b, c, W[13], 12, 0xfd987193);
++	STEP(F, c, d, a, b, W[14], 17, 0xa679438e);
++	STEP(F, b, c, d, a, W[15], 22, 0x49b40821);
++
++	/* Round 2 */
++	STEP(G, a, b, c, d, W[1], 5, 0xf61e2562);
++	STEP(G, d, a, b, c, W[6], 9, 0xc040b340);
++	STEP(G, c, d, a, b, W[11], 14, 0x265e5a51);
++	STEP(G, b, c, d, a, W[0], 20, 0xe9b6c7aa);
++	STEP(G, a, b, c, d, W[5], 5, 0xd62f105d);
++	STEP(G, d, a, b, c, W[10], 9, 0x02441453);
++	STEP(G, c, d, a, b, W[15], 14, 0xd8a1e681);
++	STEP(G, b, c, d, a, W[4], 20, 0xe7d3fbc8);
++	STEP(G, a, b, c, d, W[9], 5, 0x21e1cde6);
++	STEP(G, d, a, b, c, W[14], 9, 0xc33707d6);
++	STEP(G, c, d, a, b, W[3], 14, 0xf4d50d87);
++	STEP(G, b, c, d, a, W[8], 20, 0x455a14ed);
++	STEP(G, a, b, c, d, W[13], 5, 0xa9e3e905);
++	STEP(G, d, a, b, c, W[2], 9, 0xfcefa3f8);
++	STEP(G, c, d, a, b, W[7], 14, 0x676f02d9);
++	STEP(G, b, c, d, a, W[12], 20, 0x8d2a4c8a);
++
++	/* Round 3 */
++	STEP(H, a, b, c, d, W[5], 4, 0xfffa3942);
++	STEP(H, d, a, b, c, W[8], 11, 0x8771f681);
++	STEP(H, c, d, a, b, W[11], 16, 0x6d9d6122);
++	STEP(H, b, c, d, a, W[14], 23, 0xfde5380c);
++	STEP(H, a, b, c, d, W[1], 4, 0xa4beea44);
++	STEP(H, d, a, b, c, W[4], 11, 0x4bdecfa9);
++	STEP(H, c, d, a, b, W[7], 16, 0xf6bb4b60);
++	STEP(H, b, c, d, a, W[10], 23, 0xbebfbc70);
++	STEP(H, a, b, c, d, W[13], 4, 0x289b7ec6);
++	STEP(H, d, a, b, c, W[0], 11, 0xeaa127fa);
++	STEP(H, c, d, a, b, W[3], 16, 0xd4ef3085);
++	STEP(H, b, c, d, a, W[6], 23, 0x04881d05);
++	STEP(H, a, b, c, d, W[9], 4, 0xd9d4d039);
++	STEP(H, d, a, b, c, W[12], 11, 0xe6db99e5);
++	STEP(H, c, d, a, b, W[15], 16, 0x1fa27cf8);
++	STEP(H, b, c, d, a, W[2], 23, 0xc4ac5665);
++
++	/* Round 4 */
++	STEP(I, a, b, c, d, W[0], 6, 0xf4292244);
++	STEP(I, d, a, b, c, W[7], 10, 0x432aff97);
++	STEP(I, c, d, a, b, W[14], 15, 0xab9423a7);
++	STEP(I, b, c, d, a, W[5], 21, 0xfc93a039);
++	STEP(I, a, b, c, d, W[12], 6, 0x655b59c3);
++	STEP(I, d, a, b, c, W[3], 10, 0x8f0ccc92);
++	STEP(I, c, d, a, b, W[10], 15, 0xffeff47d);
++	STEP(I, b, c, d, a, W[1], 21, 0x85845dd1);
++	STEP(I, a, b, c, d, W[8], 6, 0x6fa87e4f);
++	STEP(I, d, a, b, c, W[15], 10, 0xfe2ce6e0);
++	STEP(I, c, d, a, b, W[6], 15, 0xa3014314);
++	STEP(I, b, c, d, a, W[13], 21, 0x4e0811a1);
++	STEP(I, a, b, c, d, W[4], 6, 0xf7537e82);
++	STEP(I, d, a, b, c, W[11], 10, 0xbd3af235);
++	STEP(I, c, d, a, b, W[2], 15, 0x2ad7d2bb);
++	STEP(I, b, c, d, a, W[9], 21, 0xeb86d391);
++
++	state[0] += a;
++	state[1] += b;
++	state[2] += c;
++	state[3] += d;
++}
++
++void
++md5_init(MD5_CTX *ctx)
++{
++	ctx->count[0] = 0;
++	ctx->count[1] = 0;
++
++	/* Magic initialization constants (RFC 1321, 3.3). */
++	ctx->state[0] = 0x67452301;
++	ctx->state[1] = 0xefcdab89;
++	ctx->state[2] = 0x98badcfe;
++	ctx->state[3] = 0x10325476;
++}
++
++void
++md5_update(MD5_CTX *ctx, const void *data, unsigned int len)
++{
++	const unsigned char *input = data;
++	uint64_t bits;
++	unsigned int index;
++	unsigned int partLen;
++
++	/* The number of bytes of the buffer in use: the count modulo 64. */
++	bits = ((uint64_t)ctx->count[0] << 32) | ctx->count[1];
++	index = (unsigned int)((bits >> 3) & (MD5_BLOCK_SIZE - 1));
++
++	bits += (uint64_t)len << 3;
++	ctx->count[0] = (uint32_t)(bits >> 32);
++	ctx->count[1] = (uint32_t)bits;
++
++	/* Enough to fill the buffer: compress it, with the caller's bytes. */
++	if ((uint64_t)index + len >= MD5_BLOCK_SIZE) {
++		partLen = MD5_BLOCK_SIZE - index;
++		memcpy(&ctx->buffer[index], input, partLen);
++		md5_compress(ctx->state, ctx->buffer);
++
++		input += partLen;
++		len -= partLen;
++		index = 0;
++
++		/* Whole blocks of what is left. */
++		while (len >= MD5_BLOCK_SIZE) {
++			md5_compress(ctx->state, input);
++			input += MD5_BLOCK_SIZE;
++			len -= MD5_BLOCK_SIZE;
++		}
++	}
++
++	/* What is left waits for more. */
++	memcpy(&ctx->buffer[index], input, len);
++}
++
++void
++md5_final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx)
++{
++	static const unsigned char padding[MD5_BLOCK_SIZE] = { 0x80 };
++	unsigned char bits[8];
++	unsigned int index;
++	unsigned int padLen;
++	unsigned int i;
++
++	/* The count of bits, the low half first, each least significant byte
++	 * first (RFC 1321, A.4). */
++	store32le(&bits[0], ctx->count[1]);
++	store32le(&bits[4], ctx->count[0]);
++
++	/* A 1 bit, zeros up to 56 bytes modulo 64, then the count. */
++	index = (unsigned int)((ctx->count[1] >> 3) & (MD5_BLOCK_SIZE - 1));
++	padLen = (index < 56) ? (56 - index) : (120 - index);
++	md5_update(ctx, padding, padLen);
++	md5_update(ctx, bits, sizeof(bits));
++
++	for (i = 0; i < 4; i++) {
++		store32le(&digest[4 * i], ctx->state[i]);
++	}
++
++	/* The context is not reused after a digest. */
++	bzero(ctx, sizeof(*ctx));
++}
+diff --git a/libkern/libkern/crypto/crypto_internal.h b/libkern/libkern/crypto/crypto_internal.h
+index 7bb21ab..d1a63e9 100644
+--- a/libkern/libkern/crypto/crypto_internal.h
++++ b/libkern/libkern/crypto/crypto_internal.h
+@@ -37,6 +37,16 @@ __BEGIN_DECLS
+ 
+ extern crypto_functions_t g_crypto_funcs;
+ 
++/*
++ * MD5 on the legacy context (<libkern/crypto/md5.h>) for a kernel without
++ * the crypto module: libkern/crypto/md5.c, behind MD5Init() and the others
++ * when g_crypto_funcs is NULL.
++ */
++#include <libkern/crypto/md5.h>
++extern void md5_init(MD5_CTX *ctx);
++extern void md5_update(MD5_CTX *ctx, const void *data, unsigned int len);
++extern void md5_final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx);
++
+ __END_DECLS
+ 
+ #endif /*_CRYPTO_CRYPTO_INTERNAL_H_*/
+-- 
+2.52.0
+

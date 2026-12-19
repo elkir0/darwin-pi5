@@ -1,0 +1,56 @@
+From 308f4b79e0d30f0af03775853122125cea4ec4af Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 07:21:14 -0400
+Subject: [PATCH] osfmk, arm64: read LDRAA/LDRAB's key and sign bits in the EL0
+ fallback (M2)
+
+The EL0 fallback of patch 0084 recognised two encodings of the
+LDRAA/LDRAB space, 0xF8200400 and 0xF8E00400, under the mask
+0xFFE00C00: LDRAA with a positive offset and LDRAB with a negative one.
+The mask keeps bit 23 and bit 22, so the other two forms -- LDRAA
+negative and LDRAB positive -- never reached the decoder.
+
+Both forms load eight bytes from Xn + simm9*8 with bit 23 as the key
+(0 = A, 1 = B) and bit 22 as the sign of the offset; ldrab is not a
+byte load.  Against the host assembler:
+
+  ldraa x0, [x1]       0xF8200420   ldraa x0, [x1, #-8]   0xF87FF420
+  ldrab x0, [x1, #8]   0xF8A01420   ldrab x0, [x1, #-8]   0xF8FFF420
+
+The family mask is therefore 0xFF200C00 against 0xF8200400.  A census
+of the 13.5 dyld shared cache, with the corrected classifier, finds
+7,687 words of the family in its 6,585 instruction sections: 7,673 with
+a negative offset and 14 positive, where the old mask saw 6.
+
+tools/pacstrip/rewrite.py carries the same fix, with the four encodings
+as tests.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm64/sleh.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 8229eab..9eee89b 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1206,8 +1206,14 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 		/* blraa/blrab/blraaz/blrabz -> blr Xn */
+ 		ss->lr = pc + 4;
+ 		new_pc = ss->x[rn];
+-	} else if ((instr & 0xFFE00C00) == 0xF8200400 || (instr & 0xFFE00C00) == 0xF8E00400) {
+-		/* ldraa/ldrab -> an 8-byte load at Xn + simm*8 (keys disabled) */
++	} else if ((instr & 0xFF200C00) == 0xF8200400) {
++		/*
++		 * ldraa/ldrab -> an 8-byte load at Xn + simm*8 (keys disabled).
++		 * The family is bits 31-24 = 0xF8, bit 21 = 1 and bits 11-10 = 01;
++		 * bit 23 is the key (0 = A, 1 = B) and bit 22 the sign of the
++		 * offset, so neither may be part of the mask.  Both forms load
++		 * eight bytes; ldrab is not a byte load.
++		 */
+ 		int64_t imm9 = (int64_t)(instr >> 12) & 0x1FF;
+ 		if (imm9 >= 0x100) {
+ 			imm9 -= 0x200;
+-- 
+2.52.0
+

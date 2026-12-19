@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# macOS stand-in for aarch64-linux-gnu-gcc, for freestanding AArch64 code only
+# (the DarwinTV loader): LLVM clang + lld from the Android NDK, a complete LLVM
+# toolchain that is already on the machine, without any Homebrew install.
+#
+#   make loader BOARD=pi5 CROSS_COMPILE="$PWD/hil_tools/cross/bin/aarch64-linux-gnu-"
+set -euo pipefail
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ndk.sh"
+bin="$(ndk_bin)"
+
+target=(--target=aarch64-none-elf)
+link=(--ld-path="$bin/ld.lld")
+args=()
+for arg in "$@"; do
+	case "$arg" in
+	# GNU-ld-only switch that upstream passes for its warning; lld rejects it.
+	-Wl,--no-warn-rwx-segments) ;;
+	*) args+=("$arg") ;;
+	esac
+done
+for arg in "$@"; do
+	# --ld-path is a link-only flag: with -Werror clang rejects it on -c.
+	[ "$arg" = "-c" ] && exec "$bin/clang" "${target[@]}" "${args[@]}"
+done
+exec "$bin/clang" "${target[@]}" "${link[@]}" "${args[@]}"

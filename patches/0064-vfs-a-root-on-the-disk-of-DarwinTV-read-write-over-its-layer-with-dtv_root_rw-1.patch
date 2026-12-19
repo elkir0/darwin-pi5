@@ -1,0 +1,184 @@
+From c799fe03d1286287e1f764bf49ea286878e03a2b Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 19:41:01 -0400
+Subject: [PATCH] vfs: a root on the disk of DarwinTV read-write over its
+ layer, with dtv_root_rw=1
+
+On the board the root is the card, read by the disk of DarwinTV (0049,
+0050).  With dtv_cow=1 that disk keeps what is written to it in memory
+(the previous patch), and nothing reaches the card; but the kernel
+still mounted that root read-only: dtv_root_rw=1 (0057) knew a RAM disk
+alone (bsd_rooted_ramdisk()).  On a block device it is launchd that
+makes the root writable, by its boot tasks (fsck, mount -P 1), which a
+RAM root does not have ("Restore environment starting"); and under
+SECURE_KERNEL mount(2) refuses an update of "/" read-write
+(bsd/vfs/vfs_syscalls.c, __mac_mount).  Only the mount of the kernel
+can make that root read-write.
+
+dtv_root_rw() says what is mounted read-write: nothing, a RAM disk, or
+the disk of DarwinTV with its layer, whole or sliced
+(dtv_disk_writable_in_memory(rootdev), bsd/dev/dtv_disk.c: rd=disk0,
+or rd=disk0s2).  Both boot arguments are needed: dtv_cow=1 makes the
+layer, dtv_root_rw=1 mounts over it.  A disk without the layer is left
+alone: its root is read-only, as before.
+
+When no file system takes the root read-write (the lines above say
+why), the root is mounted again, read-only, rather than left to the
+loop of bsd_init() ("cannot mount root"): the console says "dtv root:
+the root of the disk of DarwinTV could not be mounted read-write
+(error %d): read-only, as without dtv_cow=1".
+
+No code of a reference: the function of 0057 is extended (0057 is from
+ios-sweet 0031, MIT, its first hunk).
+
+Under QEMU (virt machine), 2026-12-07, 900 s, with dtv_cow=1
+dtv_root_rw=1 on the disk route (log qemu_20261207-s4k-b.log): line 112
+"hfs: mounted TVOS on device b(2, 0)", line 113 "dtv root: the disk of
+DarwinTV over what is written kept in memory, mounted read-write
+(dtv_cow=1, dtv_root_rw=1)".  The root answers read-write to userland:
+"Read-only file system" 0 times, where the root read-only of the kernel
+through 0062 had it 3 times in its first two seconds (the sockets of
+mDNSResponder, of lockdown and of racoon that launchd could not bind:
+qemu_20261207-s4q-c2-disk-restore.log, lines 284, 298, 304), and the
+daemons that died of it die no more in 900 s.  The reports of crashes
+by name, that kernel then and this one now: tccd 110 and 0, locationd
+107 and 0, dmd 82 and 0, assistantd 80 and 0, backboardd 36 and 0,
+com.apple.datamigrator 36 and 0, mediaserverd 36 and 0, lsd 9 and 0,
+lockdownd 3 and 0; watchdogd 86 and 85, logd 2 and 2; stages not
+reached before bring their deaths: accountsd 104, mobileactivationd 82,
+installcoordinationd 79, cloudd 39, profiled 1.  backboardd opens the
+display (line 2412) and presents (16 lines "dtv fb: swap", from line
+3565); migrationpluginwrapper is spawned (line 2534), which it never
+was; datamigrator, spawned at 00:00:26 (line 1879), still runs at the
+end, where it died 36 times before.  The frame at the end is black,
+2073600 pixels of one colour: as while the migration runs (Q77).  On
+the board: pending.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/vfs/vfs_subr.c | 62 ++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 51 insertions(+), 11 deletions(-)
+
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 15bb757..a250c32 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1194,25 +1194,45 @@ vfs_rootmountalloc(const char *fstypename, const char *devname, mount_t *mpp)
+ 
+ extern bool bsd_rooted_ramdisk(void);
+ 
++/* Whether a device is the disk of DarwinTV with what is written kept in memory (bsd/dev/dtv_disk.c). */
++extern bool dtv_disk_writable_in_memory(dev_t device);
++
++/* What dtv_root_rw=1 mounts read-write: nothing, a RAM disk, the disk over its layer. */
++#define DTV_ROOT_RW_NONE        0
++#define DTV_ROOT_RW_RAMDISK     1
++#define DTV_ROOT_RW_DISK        2
++
+ /*
+- * With dtv_root_rw=1, a root on a RAM disk is mounted read-write.
++ * With dtv_root_rw=1, a root on a RAM disk is mounted read-write, and so
++ * is a root on the disk of DarwinTV when what is written to it is kept in
++ * memory (dtv_cow=1, bsd/dev/dtv_cow.c): rd=disk0, or a slice, rd=disk0s2.
+  *
+  * The kernel keeps the root read-only (vfs_rootmountalloc_internal), and
+  * on a block device launchd makes it writable itself: its boot tasks run
+  * fsck, then mount -P 1.  With a root on a RAM disk launchd runs none of
+  * them ("Restore environment starting"), and under SECURE_KERNEL mount(2)
+- * refuses an update of "/" read-write; the root stays as the kernel
+- * mounted it.  But tvOS writes under /private/var from its first daemons
+- * on: the containers of containermanagerd, the preferences, the store of
+- * logd.  What a RAM disk receives stays in the RAM of the guest.
++ * refuses an update of "/" read-write (bsd/vfs/vfs_syscalls.c, the mount
++ * of "/"): the root stays as the kernel mounted it.  But tvOS writes under
++ * /private/var from its first daemons on: the containers of
++ * containermanagerd, the preferences, the store of logd.  What a RAM disk
++ * receives stays in the RAM of the guest; what the disk receives stays in
++ * the RAM of the board, and nothing reaches the card.
++ *
++ * A disk without the layer is left alone: its root is mounted read-only,
++ * as before.
+  */
+-static bool
++static int
+ dtv_root_rw(void)
+ {
+ 	int on = 0;
+ 
+-	return PE_parse_boot_argn("dtv_root_rw", &on, sizeof(on)) && on != 0 &&
+-	       bsd_rooted_ramdisk();
++	if (!PE_parse_boot_argn("dtv_root_rw", &on, sizeof(on)) || on == 0) {
++		return DTV_ROOT_RW_NONE;
++	}
++	if (bsd_rooted_ramdisk()) {
++		return DTV_ROOT_RW_RAMDISK;
++	}
++	return dtv_disk_writable_in_memory(rootdev) ? DTV_ROOT_RW_DISK : DTV_ROOT_RW_NONE;
+ }
+ #endif /* BCM2712 */
+ 
+@@ -1239,7 +1259,7 @@ vfs_mountroot(void)
+ 	mount_t mp;
+ 	vnode_t bdevvp_rootvp;
+ #if defined(BCM2712)
+-	bool root_rw = dtv_root_rw();      /* the root of a RAM disk, read-write */
++	int root_rw = dtv_root_rw();       /* read-write: a RAM disk, the disk of DarwinTV over its layer, nothing */
+ #endif /* BCM2712 */
+ 
+ 	/*
+@@ -1272,6 +1292,9 @@ vfs_mountroot(void)
+ 	 */
+ 	bdevvp_rootvp = rootvp;
+ 
++#if defined(BCM2712)
++again:
++#endif /* BCM2712 */
+ 	for (vfsp = vfsconf; vfsp; vfsp = vfsp->vfc_next) {
+ 		if (vfsp->vfc_mountroot == NULL
+ 		    && !ISSET(vfsp->vfc_vfsflags, VFC_VFSCANMOUNTROOT)) {
+@@ -1281,7 +1304,7 @@ vfs_mountroot(void)
+ 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
+ 		mp->mnt_devvp = rootvp;
+ #if defined(BCM2712)
+-		if (root_rw) {
++		if (root_rw != DTV_ROOT_RW_NONE) {
+ 			mp->mnt_flag &= ~MNT_RDONLY;
+ 		}
+ #endif /* BCM2712 */
+@@ -1314,8 +1337,11 @@ vfs_mountroot(void)
+ 			mount_list_add(mp);
+ 
+ #if defined(BCM2712)
+-			if (root_rw) {
++			if (root_rw == DTV_ROOT_RW_RAMDISK) {
+ 				printf("dtv root: a RAM disk, mounted read-write (dtv_root_rw=1)\n");
++			} else if (root_rw == DTV_ROOT_RW_DISK) {
++				printf("dtv root: the disk of DarwinTV over what is written kept in "
++				    "memory, mounted read-write (dtv_cow=1, dtv_root_rw=1)\n");
+ 			}
+ #endif /* BCM2712 */
+ 
+@@ -1428,6 +1454,20 @@ fail:
+ 			printf("%s_mountroot failed: %d\n", vfsp->vfc_name, error);
+ 		}
+ 	}
++#if defined(BCM2712)
++	if (root_rw == DTV_ROOT_RW_DISK) {
++		/*
++		 * DarwinTV: no file system took the root of the disk read-write
++		 * (the lines above say why).  It is mounted as without the layer,
++		 * read-write given up, rather than asked again and again by
++		 * bsd_init() ("cannot mount root").
++		 */
++		printf("dtv root: the root of the disk of DarwinTV could not be mounted read-write "
++		    "(error %d): read-only, as without dtv_cow=1\n", error);
++		root_rw = DTV_ROOT_RW_NONE;
++		goto again;
++	}
++#endif /* BCM2712 */
+ 	KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error ? error : ENODEV, 4);
+ 	return ENODEV;
+ }
+-- 
+2.52.0
+

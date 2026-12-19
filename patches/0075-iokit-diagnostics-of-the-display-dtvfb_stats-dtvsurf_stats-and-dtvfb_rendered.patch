@@ -1,0 +1,137 @@
+From 859a9800828d71f7155aa8e1caca198689ad924f Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:17:05 -0400
+Subject: [PATCH] iokit: diagnostics of the display, dtvfb_stats, dtvsurf_stats
+ and dtvfb_rendered
+
+Three boot arguments, off by default, that tell what the frames hold
+when the screen stays black:
+
+- dtvfb_stats=N: the display logs the words of the layer it presents
+  (how many are not zero, how many have alpha, their OR and AND, the
+  first non-zero one) at the first eight presents, then every Nth, and
+  counts the swaps begun, ended and cancelled, logged every thousand.
+- dtvsurf_stats=N: the same count of the words of a surface at its
+  first three unlocks for writing, then every Nth.
+- dtvfb_rendered=1: the display shows the surface backboardd last
+  unlocked for writing, whatever the swaps name.
+
+Under QEMU they said where the black frame of the first setup came
+from: the surfaces backboardd wrote held the frame, the surface the
+swaps named held nothing, and 13,987 swaps of 14,000 were cancelled
+(logs/qemu_20261208-sf-a-stats.log in DarwinTV); dtvfb_rendered=1 put
+the boot screen on the framebuffer (boot sf-b), which led to the
+scaler of the previous patch. dtvfb_stats has been on in every boot of
+gate G2b since (logs/uart_20261208-165646.log on the Pi 5).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvSurface.cpp | 52 +++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/DtvSurface.h   |  8 +++++
+ 2 files changed, 60 insertions(+)
+
+diff --git a/iokit/Kernel/arm/DtvSurface.cpp b/iokit/Kernel/arm/DtvSurface.cpp
+index 78b3298..dad055f 100644
+--- a/iokit/Kernel/arm/DtvSurface.cpp
++++ b/iokit/Kernel/arm/DtvSurface.cpp
+@@ -48,6 +48,7 @@
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
++#include <pexpert/pexpert.h>
+ 
+ enum {
+ 	kDtvSurfaceCreate             = 0,
+@@ -868,6 +869,35 @@ DtvSurfaceUserClient::trapLock(void *id, __unused void *options, void *seedOut,
+ 	return ret;
+ }
+ 
++void
++dtv_surface_log_words(const char *what, uintptr_t base, uint32_t bytesPerRow, int32_t w, int32_t h)
++{
++	uint64_t nonzero = 0, alpha = 0;
++	uint32_t orv = 0, andv = 0xffffffffu, first = 0;
++	int32_t fx = -1, fy = -1;
++
++	for (int32_t y = 0; y < h; y++) {
++		const uint32_t *row = (const uint32_t *)(base + (uint64_t)y * bytesPerRow);
++		for (int32_t x = 0; x < w; x++) {
++			uint32_t v = row[x];
++			orv |= v;
++			andv &= v;
++			alpha += (v >> 24) != 0;
++			if (v != 0 && nonzero++ == 0) {
++				first = v;
++				fx = x;
++				fy = y;
++			}
++		}
++	}
++	IOLog("dtv stats: %s %dx%d: %llu nonzero, %llu with alpha, or 0x%08x and 0x%08x, first 0x%08x at %d,%d\n",
++	    what, w, h, nonzero, alpha, orv, andv, first, fx, fy);
++}
++
++/* dtvsurf_stats=N: the words of a surface at its first three unlocks for writing, then every Nth. */
++static uint32_t dtv_surface_stats_every = (uint32_t)-1;
++static uint16_t dtv_surface_unlocks[DTV_SURFACE_MAX_ID];
++
+ IOReturn
+ DtvSurfaceUserClient::trapUnlock(void *id, void *options, void *seedOut,
+     void *, void *, void *)
+@@ -876,12 +906,34 @@ DtvSurfaceUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (dtv_surface_stats_every == (uint32_t)-1 &&
++	    !PE_parse_boot_argn("dtvsurf_stats", &dtv_surface_stats_every, sizeof(dtv_surface_stats_every))) {
++		dtv_surface_stats_every = 0;
++	}
++	if (dtv_surface_stats_every != 0 && !((uintptr_t)options & kIOSurfaceLockReadOnly) &&
++	    s->id < DTV_SURFACE_MAX_ID && s->bytesPerElement == 4 && s->planeCount == 0) {
++		uint32_t n = ++dtv_surface_unlocks[s->id];
++		uintptr_t base = s->kernelAddress();
++		if (base != 0 && (n <= 3 || n % dtv_surface_stats_every == 0)) {
++			char what[64];
++			snprintf(what, sizeof(what), "%s unlock %u of surface %u", fName, n, s->id);
++			dtv_surface_log_words(what, base + s->offset, s->bytesPerRow,
++			    (int32_t)s->width, (int32_t)s->height);
++		}
++	}
++	if (!((uintptr_t)options & kIOSurfaceLockReadOnly) && strcmp(fName, "backboardd") == 0) {
++		dtv_surface_rendered_id = s->id;
++		OSIncrementAtomic((volatile SInt32 *)&dtv_surface_rendered_seq);
++	}
+ 	IOReturn ret = dtv_surface_seed_out(s, seedOut,
+ 	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
+ 	s->release();
+ 	return ret;
+ }
+ 
++volatile uint32_t dtv_surface_rendered_id;
++volatile uint32_t dtv_surface_rendered_seq;
++
+ IOReturn
+ DtvSurfaceUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
+ {
+diff --git a/iokit/Kernel/arm/DtvSurface.h b/iokit/Kernel/arm/DtvSurface.h
+index e091fb8..49be2e1 100644
+--- a/iokit/Kernel/arm/DtvSurface.h
++++ b/iokit/Kernel/arm/DtvSurface.h
+@@ -64,5 +64,13 @@ DtvSurface *dtv_surface_create_physical(uint64_t phys, uint32_t width,
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t dtv_surface_port_in_task(DtvSurface *surface, task_t task);
+ 
++/* A diagnostic (dtvfb_rendered=1): the surface backboardd last unlocked for writing, and a count. */
++extern volatile uint32_t dtv_surface_rendered_id;
++extern volatile uint32_t dtv_surface_rendered_seq;
++
++/* A diagnostic: logs what the w x h words of 32 bits at base hold (dtvfb_stats, dtvsurf_stats). */
++void dtv_surface_log_words(const char *what, uintptr_t base, uint32_t bytesPerRow,
++    int32_t w, int32_t h);
++
+ #endif /* BCM2712 */
+ #endif /* _DTV_SURFACE_H */
+-- 
+2.52.0
+

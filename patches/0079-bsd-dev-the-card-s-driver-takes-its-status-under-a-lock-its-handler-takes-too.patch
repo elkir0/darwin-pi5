@@ -1,0 +1,94 @@
+From e2487b179f9f9055c05fc056b3d7ddd57dc14bc2 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:47:12 -0400
+Subject: [PATCH] bsd/dev: the card's driver takes its status under a lock its
+ handler takes too
+
+dtv_sdhci_take_status() reads the bits the handler of the interrupt
+latched and stores them back without the ones it takes, under
+ml_set_interrupts_enabled(false). With one CPU that kept the handler
+out. With several, the handler runs on the CPU the shared interrupts go
+to while the transfer runs on another, and a bit latched between the
+load and the store is lost. On the Pi 5 with four CPUs: "CMD18: no
+transfer complete in one second" ten times, the controller reset each
+time, the root unreadable, and launchd dead of a SIGBUS at boot +175 s
+(logs/uart_20261208-221402.log in DarwinTV).
+
+A spin lock (LCK_SPIN_DECLARE) is taken by the handler, whose
+interrupts are masked already, and by the bus's mask() after it masks
+the interrupts of its CPU, released by unmask(): the take of the status
+and the handler exclude each other on any CPU. With one CPU the lock is
+never contended. With it, the Pi 5 runs 600 s on four CPUs with no error
+of the card (logs/uart_20261208-222653.log).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/dev/dtv_sdhci_bcm2712.c | 25 ++++++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/dtv_sdhci_bcm2712.c b/bsd/dev/dtv_sdhci_bcm2712.c
+index e3036c8..322f63b 100644
+--- a/bsd/dev/dtv_sdhci_bcm2712.c
++++ b/bsd/dev/dtv_sdhci_bcm2712.c
+@@ -74,6 +74,7 @@
+ 
+ #include <kern/clock.h>
+ #include <kern/sched_prim.h>
++#include <kern/locks.h>
+ 
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
+@@ -213,17 +214,34 @@ dtv_sdhci_bcm2712_sleep(void * context, unsigned int microseconds)
+ 	}
+ }
+ 
++/*
++ * What keeps the handler of the interrupt and a wait that takes the status
++ * (dtv_sdhci_take_status()) from running at once.  With one CPU, masking the
++ * interrupts of the CPU was enough: the handler could not run meanwhile.
++ * With several, the handler runs on the CPU the shared interrupts go to (the
++ * boot CPU) while the wait runs on another, and a bit the handler latched
++ * between the wait's read of the latched bits and its store was lost: on the
++ * Pi 5 with cpus=4, "CMD18: no transfer complete in one second" over and
++ * over, then the root unreadable (logs/uart_20261208-221402.log in DarwinTV).
++ * The interrupts of this CPU are masked, then the lock is taken; the handler
++ * takes the same lock, its interrupts being masked already.
++ */
++static LCK_GRP_DECLARE(dtv_sdhci_bcm2712_lock_group, "dtv_sdhci");
++static LCK_SPIN_DECLARE(dtv_sdhci_bcm2712_status_lock, &dtv_sdhci_bcm2712_lock_group);
++
+ static bool
+ dtv_sdhci_bcm2712_mask(void * context __unused)
+ {
+ 	boolean_t        was_enabled = ml_set_interrupts_enabled(false);
+ 
++	lck_spin_lock(&dtv_sdhci_bcm2712_status_lock);
+ 	return was_enabled;
+ }
+ 
+ static void
+ dtv_sdhci_bcm2712_unmask(void * context __unused, bool was_enabled)
+ {
++	lck_spin_unlock(&dtv_sdhci_bcm2712_status_lock);
+ 	(void)ml_set_interrupts_enabled(was_enabled);
+ }
+ 
+@@ -298,8 +316,13 @@ dtv_sdhci_bcm2712_interrupt(void * target __unused, void * refCon, void * nub __
+     int source __unused)
+ {
+ 	struct dtv_sdhci_bcm2712 * controller = refCon;
++	bool            found;
++
++	lck_spin_lock(&dtv_sdhci_bcm2712_status_lock);
++	found = dtv_sdhci_interrupt(&controller->card);
++	lck_spin_unlock(&dtv_sdhci_bcm2712_status_lock);
+ 
+-	if (dtv_sdhci_interrupt(&controller->card)) {
++	if (found) {
+ 		controller->empty = 0;
+ 	} else {
+ 		(void)atomic_fetch_add_explicit(&controller->foreign, 1, memory_order_relaxed);
+-- 
+2.52.0
+

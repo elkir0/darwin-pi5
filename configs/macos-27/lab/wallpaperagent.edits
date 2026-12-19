@@ -1,0 +1,7 @@
+# Lab workaround of Q168 (boot tag wallpaperagent=RUNATLOAD-LAB), not a fix: the agent that draws the desktop picture
+# on macOS 27 (com.apple.wallpaper.agent, Aqua only) is on demand (RunAtLoad false; the Dock logs "Bypassing wallpaper
+# window creation in the Dock", m27-b84, 06:58:30), and in a boot of 1500 s nothing asks for it: launched at 19 minutes
+# in m27-b79 and m27-b80, right after the display was put to sleep, never in m27-b83 and m27-b84 where the display
+# stays awake. With RunAtLoad true launchd starts it when the session of uid 501 is loaded, as the session's other
+# agents are. Read by tools.rootimage.plistedit (scripts/mkroot-macos.sh --plist-edit).
+set /System/Library/LaunchAgents/com.apple.wallpaper.plist RunAtLoad bool true

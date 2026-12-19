@@ -1,0 +1,156 @@
+From a53764a8c570b27aab9e476afe8f690d0c3f0fd9 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 151/157] security: under dtv_permissive, the rootless check of
+ class KernelExtensionManagement answers trusted for a path under
+ /Library/GPUBundles (ADR 0019)
+
+Metal of macOS 27.2.1 finds its plug-in through the IOAccelerator's
+MetalPluginName, looks for <name>.bundle in /Library/GPUBundles and then
+in /System/Library/Extensions, and keeps it only if
+rootless_check_trusted_class(path, "KernelExtensionManagement") answers
+trusted (__mac_syscall("Sandbox", 2), served by mac_dtv_rootless.c).
+The answer was "not trusted", silently: Metal never tried our ad-hoc
+signed DtvMetal.bundle, which cannot carry SF_RESTRICTED under SIP
+(m27-mu-08, m27-mu-09).
+
+Under dtv_permissive_on() only, that one class is answered trusted when
+the vnode's path is under /Library/GPUBundles/ (or its Data-volume
+path); every other class and path keeps the SF_RESTRICTED answer of
+ADR 0017. The kernel prints "dtv: rootless KernelExtensionManagement
+answered trusted for /Library/GPUBundles (ADR 0019)"; the row is in
+docs/security-debt.md. Under DARWIN_TV_KEXT_ABI_MACOSX.
+
+Measured: WindowServer loads DtvMetal and compiles CoreAnimation's
+pipelines (m27-mu-12, m27-mu-13).
+
+Signed-off-by: x <x@x>
+---
+ security/mac_dtv_rootless.c | 77 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 75 insertions(+), 2 deletions(-)
+
+diff --git a/security/mac_dtv_rootless.c b/security/mac_dtv_rootless.c
+index 9bbfe01..be1a0fa 100644
+--- a/security/mac_dtv_rootless.c
++++ b/security/mac_dtv_rootless.c
+@@ -32,6 +32,15 @@
+  *
+  * Switch: the boot-argument dtv_rootless_sf=0 turns the answer off (the call then succeeds and
+  * writes nothing, as the stub did before), so one kernel measures both.  The first call prints one line.
++ *
++ * The class of rootless_check_trusted_class() arrives in the same argument, as the NUL-terminated
++ * string at offset 56 (storage_class): Metal 27.2.1 asks "KernelExtensionManagement" for
++ * /Library/GPUBundles/<MetalPluginName>.bundle before loading it (mission-apfs m4c, Q1-Q4).
++ *
++ * DarwinTV (ADR 0019): under dtv_permissive=1 only, that one class is answered "trusted" when the
++ * vnode's resolved path is under /Library/GPUBundles/ — our ad-hoc signed DtvMetal.bundle there
++ * cannot carry SF_RESTRICTED under SIP.  Everything else (other classes, other paths, the profile
++ * off) keeps the SF_RESTRICTED answer of ADR 0017 above.
+  */
+ 
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -57,6 +66,10 @@ int dtv_rootless_syscall(proc_t p, int call, user_addr_t uarg);
+ #define DTV_ROOTLESS_BY_FD       0xf0
+ #define DTV_ROOTLESS_OPERATION   "file-write-data"
+ #define DTV_ROOTLESS_FLAGS       0x20000005ULL
++#define DTV_ROOTLESS_CLASS_KEXT_MGMT "KernelExtensionManagement"
++
++/* osfmk/kern/dtv_permissive.c (ADR 0019) */
++extern int dtv_permissive_on(void);
+ 
+ struct dtv_rootless_arg {
+ 	user_addr_t result;
+@@ -72,6 +85,7 @@ struct dtv_rootless_arg {
+ 
+ static int dtv_rootless_state = -1;    /* -1 unread, 0 off, 1 on */
+ static int dtv_rootless_announced;
++static int dtv_rootless_gpubundles_announced;
+ 
+ static bool
+ dtv_rootless_enabled(void)
+@@ -102,6 +116,40 @@ dtv_rootless_vnode_restricted(vnode_t vp, vfs_context_t ctx, uint64_t *trusted)
+ 	return 0;
+ }
+ 
++/*
++ * Whether the storage class of the argument (the string at offset 56) is the given one.
++ */
++static bool
++dtv_rootless_class_is(uint64_t storage_class, const char *want)
++{
++	char cls[64];
++	size_t done;
++
++	if (storage_class == 0) {
++		return false;
++	}
++	if (copyinstr((user_addr_t)storage_class, cls, sizeof(cls), &done) != 0) {
++		return false;
++	}
++	return strcmp(cls, want) == 0;
++}
++
++/*
++ * Whether a resolved path is under /Library/GPUBundles/.  vn_getpath() follows the firmlinks
++ * (build_path without BUILDPATH_NO_FIRMLINK), so a file of Data reached through the firmlink
++ * /Library resolves to /Library/GPUBundles/...; the /System/Volumes/Data/... spelling of the
++ * same directory is accepted too.
++ */
++static bool
++dtv_rootless_path_is_gpu_bundle(const char *path)
++{
++	static const char firmlink_prefix[] = "/Library/GPUBundles/";
++	static const char data_prefix[] = "/System/Volumes/Data/Library/GPUBundles/";
++
++	return strncmp(path, firmlink_prefix, sizeof(firmlink_prefix) - 1) == 0 ||
++	    strncmp(path, data_prefix, sizeof(data_prefix) - 1) == 0;
++}
++
+ int
+ dtv_rootless_syscall(proc_t p __unused, int call, user_addr_t uarg)
+ {
+@@ -145,14 +193,39 @@ dtv_rootless_syscall(proc_t p __unused, int call, user_addr_t uarg)
+ 		if (error) {
+ 			return error;
+ 		}
+-		error = dtv_rootless_vnode_restricted(vp, ctx, &trusted);
+-		vnode_put(vp);
+ 	} else if (arg.type == DTV_ROOTLESS_BY_FD) {
+ 		error = file_vnode((int)arg.subject, &vp);
+ 		if (error) {
+ 			return error;
+ 		}
++	}
++	/*
++	 * DarwinTV (ADR 0019): under dtv_permissive=1 only, the class KernelExtensionManagement
++	 * is answered "trusted" for a path under /Library/GPUBundles/ (Metal 27.2.1 asks it of
++	 * /Library/GPUBundles/<MetalPluginName>.bundle, m4c Q1-Q4).  The first answer prints one
++	 * line.  Any other class, any other path, or the profile off: the SF_RESTRICTED answer of
++	 * ADR 0017, unchanged.
++	 */
++	if (dtv_permissive_on() &&
++	    dtv_rootless_class_is(arg.storage_class, DTV_ROOTLESS_CLASS_KEXT_MGMT)) {
++		char *rpath = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_ZERO);
++		int rlen = MAXPATHLEN;
++
++		if (vn_getpath(vp, rpath, &rlen) == 0 &&
++		    dtv_rootless_path_is_gpu_bundle(rpath)) {
++			trusted = 1;
++			if (OSCompareAndSwap(0, 1, &dtv_rootless_gpubundles_announced)) {
++				printf("dtv: rootless KernelExtensionManagement answered trusted for /Library/GPUBundles (ADR 0019)\n");
++			}
++		}
++		zfree(ZV_NAMEI, rpath);
++	}
++	if (trusted == 0) {
+ 		error = dtv_rootless_vnode_restricted(vp, ctx, &trusted);
++	}
++	if (arg.type == DTV_ROOTLESS_BY_PATH) {
++		vnode_put(vp);
++	} else {
+ 		file_drop((int)arg.subject);
+ 	}
+ 	if (error) {
+-- 
+2.52.0
+

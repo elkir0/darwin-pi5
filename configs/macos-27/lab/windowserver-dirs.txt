@@ -1,0 +1,11 @@
+# Lab directories of WindowServer's set-up (boot tag user-folder=LAB-WINDOWSERVER), with windowserver-owners.tsv.
+# The per-user folder of uid 88 (_windowserver; its name is computed from the compatibility UUID
+# FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000058) and iconservicesd's store under /Library/Caches.
+/Library/Caches/com.apple.iconservices.store
+/private/var/folders
+/private/var/folders/zz
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/0
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/C
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/T
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/X

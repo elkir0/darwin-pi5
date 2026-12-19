@@ -1,0 +1,132 @@
+From 3f17d3b70a3ebcb9871a1541d1e72956f058d6b3 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:46:40 -0400
+Subject: [PATCH] vfs: a root on a RAM disk read-write, with dtv_root_rw=1
+
+Upstream: ios-sweet 0031, "sweet-read-write-root" (dipa-studio/ios-sweet,
+xnu/patches/0031-sweet-read-write-root.patch, at 45263be), MIT,
+Copyright (c) 2026 dipa-studio: bsd/vfs/vfs_subr.c, its first hunk (the
+boot argument rootrw=1 clears MNT_RDONLY before the mount of the root).
+
+The kernel keeps the root read-only (vfs_rootmountalloc_internal).  On a
+block device launchd makes it writable itself: its boot tasks run fsck,
+then mount -P 1.  With a root on a RAM disk launchd runs none of them
+("Restore environment starting"), and under SECURE_KERNEL mount(2)
+refuses an update of "/" read-write (bsd/vfs/vfs_syscalls.c): the root
+stays as the kernel mounted it, and the daemons of tvOS fail on
+"Read-only file system" from the first second.  backboardd dies of it
+indirectly: its shared system container is not given (the report of the
+display, phase 1a).
+
+With dtv_root_rw=1, the root is mounted read-write when it is a RAM
+disk (rd=md0: bsd_rooted_ramdisk(), which is no longer static).  What
+the guest writes stays in the RAM of the guest: nothing reaches an
+image.
+
+For BCM2712 and tvOS: the second hunk of upstream (its HFS told to take
+a dirty volume that has no journal) is not ported: it changed the HFS
+that ios-sweet builds in, and the root of DarwinTV is a journaled image,
+that the HFS of Apple mounts read-write as it is.  A root on a block
+device is not touched: there launchd runs its boot tasks.
+
+Under QEMU (virt machine), 2026-12-07, with dtv_root_rw=1 on a RAM root
+(rd=md0, an image of 2500 MiB made by a plain user): line 106 "hfs:
+mounted TVOS on device b(1, 0)", line 107 "dtv root: a RAM disk, mounted
+read-write (dtv_root_rw=1)", line 119 "Restore environment starting" (log
+qemu_20261207-s3d-d6-a.log).  "Read-only file system": 3 times in the
+boot of the kernel of 0056 on the root read-only
+(qemu_20261207-s3d-d5-b.log), 0 times here.  Read back from the RAM file
+of the guest at the end of the boot: 64 MiB of the 2500 differ from the
+image; 210 files were written in its first 87 seconds, among them
+/private/var/db/com.apple.xpc.launchd/disabled.plist,
+/private/var/db/diagnostics/.migrated and logd.0.log,
+/private/var/logs/lockdownd.log, seven crash reports of ReportCrash under
+/private/var/mobile/Library/Logs/CrashReporter, and the containers of
+containermanagerd (the system container com.apple.backboardd among them).
+On the board: pending.
+
+Rebased onto xnu-12377.121.6: xnu-12377 already declares
+bsd_rooted_ramdisk() non-static in bsd_init.c, so only the vfs_subr.c half
+is carried.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/vfs/vfs_subr.c | 41 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 5b038ca..15bb757 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1189,6 +1189,33 @@ vfs_rootmountalloc(const char *fstypename, const char *devname, mount_t *mpp)
+ 	return ENOMEM;
+ }
+ 
++#if defined(BCM2712)
++#include <pexpert/pexpert.h>
++
++extern bool bsd_rooted_ramdisk(void);
++
++/*
++ * With dtv_root_rw=1, a root on a RAM disk is mounted read-write.
++ *
++ * The kernel keeps the root read-only (vfs_rootmountalloc_internal), and
++ * on a block device launchd makes it writable itself: its boot tasks run
++ * fsck, then mount -P 1.  With a root on a RAM disk launchd runs none of
++ * them ("Restore environment starting"), and under SECURE_KERNEL mount(2)
++ * refuses an update of "/" read-write; the root stays as the kernel
++ * mounted it.  But tvOS writes under /private/var from its first daemons
++ * on: the containers of containermanagerd, the preferences, the store of
++ * logd.  What a RAM disk receives stays in the RAM of the guest.
++ */
++static bool
++dtv_root_rw(void)
++{
++	int on = 0;
++
++	return PE_parse_boot_argn("dtv_root_rw", &on, sizeof(on)) && on != 0 &&
++	       bsd_rooted_ramdisk();
++}
++#endif /* BCM2712 */
++
+ #define DBG_MOUNTROOT (FSDBG_CODE(DBG_MOUNT, 0))
+ 
+ /*
+@@ -1211,6 +1238,9 @@ vfs_mountroot(void)
+ 	int     error;
+ 	mount_t mp;
+ 	vnode_t bdevvp_rootvp;
++#if defined(BCM2712)
++	bool root_rw = dtv_root_rw();      /* the root of a RAM disk, read-write */
++#endif /* BCM2712 */
+ 
+ 	/*
+ 	 * Reset any prior "unmounting everything" state.  This handles the
+@@ -1250,6 +1280,11 @@ vfs_mountroot(void)
+ 
+ 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
+ 		mp->mnt_devvp = rootvp;
++#if defined(BCM2712)
++		if (root_rw) {
++			mp->mnt_flag &= ~MNT_RDONLY;
++		}
++#endif /* BCM2712 */
+ 
+ 		if (vfsp->vfc_mountroot) {
+ 			error = (*vfsp->vfc_mountroot)(mp, rootvp, ctx);
+@@ -1278,6 +1313,12 @@ vfs_mountroot(void)
+ 
+ 			mount_list_add(mp);
+ 
++#if defined(BCM2712)
++			if (root_rw) {
++				printf("dtv root: a RAM disk, mounted read-write (dtv_root_rw=1)\n");
++			}
++#endif /* BCM2712 */
++
+ 			/*
+ 			 *   cache the IO attributes for the underlying physical media...
+ 			 *   an error return indicates the underlying driver doesn't
+-- 
+2.52.0
+

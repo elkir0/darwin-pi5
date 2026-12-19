@@ -1,0 +1,68 @@
+From 9a3769b1d279a066cc9d44ba668b3c9534f30ed3 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 11 Dec 2026 23:11:48 -0400
+Subject: [PATCH] bsd: dtvexit=<names> prints where a named process called
+ exit() (M5)
+
+A daemon that exits with a status leaves no crash report, and a daemon
+started by launchd writes its messages to os_log, which nothing on the
+serial line shows. With dtvexit=<name>[,<name>...] and dtvcrash=1, a
+named process that calls exit() with a status other than 0 prints
+"dtv exit: name[pid] exit(N)" and the frames of the calling thread, in
+the format of the dtvcrash lines (sig 0). It found WindowServer's
+exit(1) in main under macOS 13.5. Diagnostic only, off without the
+boot-argument.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+Signed-off-by: x <x@x>
+---
+ bsd/kern/kern_exit.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 1137905..cd26a21 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2069,6 +2069,38 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	 */
+ 	{
+ 		extern boolean_t dtv_crash_enabled(void);
++		extern void dtv_crash_log(const char *, int, int, uint64_t, uint64_t);
++		/*
++		 * dtvexit=<name>[,<name>...]: a named process that calls exit() with a status other
++		 * than 0 prints its status and the frames of the thread that called it (the "dtv
++		 * crash" lines with sig 0), since a daemon that exits leaves no crash report either.
++		 */
++		static char dtv_exit_names[128];
++		static int dtv_exit_read;
++		if (!dtv_exit_read) {
++			dtv_exit_read = 1;
++			if (!PE_parse_boot_argn("dtvexit", dtv_exit_names, sizeof(dtv_exit_names))) {
++				dtv_exit_names[0] = '\0';
++			}
++		}
++		if (dtv_exit_names[0] != '\0' && WIFEXITED(rv) && WEXITSTATUS(rv) != 0 &&
++		    p == current_proc()) {
++			size_t n = strnlen(p->p_comm, sizeof(p->p_comm));
++			const char *c = dtv_exit_names;
++			while (*c != '\0') {
++				const char *e = c;
++				while (*e != '\0' && *e != ',') {
++					e++;
++				}
++				if ((size_t)(e - c) == n && strncmp(c, p->p_comm, n) == 0) {
++					printf("dtv exit: %s[%d] exit(%d)\n", p->p_comm, proc_getpid(p),
++					    WEXITSTATUS(rv));
++					dtv_crash_log(p->p_comm, proc_getpid(p), 0, 0, 0);
++					break;
++				}
++				c = (*e == ',') ? e + 1 : e;
++			}
++		}
+ 		if (WIFSIGNALED(rv) && WTERMSIG(rv) == SIGKILL && dtv_crash_enabled()) {
+ 			char *desc = PROC_HAS_EXITREASON(p) ?
+ 			    exit_reason_get_string_desc(p->p_exit_reason) : NULL;
+-- 
+2.52.0
+

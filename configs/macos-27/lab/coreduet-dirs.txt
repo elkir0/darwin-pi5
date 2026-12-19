@@ -1,0 +1,11 @@
+# Lab directories of CoreDuet's store (boot tag coreduet=DIR-LAB), with coreduet-owners.tsv.
+# contextstored aborts every minute of the boot (17 times in m27-b75, Q79 already on the 13.5 route): its main
+# calls +[_CDPaths knowledgeDirectory], which answered nil in our root, and
+# +[_CDCoreDataContextPersisting persistenceWithDirectory:nil] ends in "-[NSURL initFileURLWithPath:]: nil
+# string parameter".  The root has no /var/db/CoreDuet, a Mac has: the hypothesis of the next boot is that the
+# method answers its path once the directory is there.  The directories are this Mac's (ls -ldn, 2026-12-15);
+# the store's files are the daemon's.
+/private/var/db/CoreDuet
+/private/var/db/CoreDuet/Caches
+/private/var/db/CoreDuet/People
+/private/var/db/DuetActivityScheduler

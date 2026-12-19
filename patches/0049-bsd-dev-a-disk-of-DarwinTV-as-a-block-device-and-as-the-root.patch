@@ -1,0 +1,1079 @@
+From 6d5e6f3b0b5b05d553e3d19264e03e6e03024165 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:31:48 -0400
+Subject: [PATCH] bsd/dev: a disk of DarwinTV as a block device and as the root
+
+Gate G1c needs the whole dyld cache of tvOS (1.59 GiB), and a RAM disk
+carries at most a root without it: the root has to come from the card.
+This kernel links no storage family of Apple's (no IOMedia, none of
+their partition schemes), so no device could give BSD a root but the
+memory device md0.  A disk of our own is declared from BSD, as md is
+(bsd/dev/memdev.c), over a host behind one interface, and rd= names it.
+
+bsd/dev/dtv_disk.h: struct dtv_disk_host.  A host says whether it
+serves the boot (probe()), resets the controller and identifies the
+medium, saying on the console what it found (identify()), and reads
+whole blocks into kernel memory (read()).  It has no operation to
+write with.
+
+bsd/dev/dtv_disk.c: the medium is disk0, in blocks of 512 bytes.
+/dev/disk0 and /dev/rdisk0 are the whole card; /dev/disk0s1 to s4 and
+/dev/rdisk0s1 to s4 are the primary entries of its master boot record
+(the signature 0x55AA at byte 510; four entries of 16 bytes from byte
+446: byte 4 the type, bytes 8 to 11 the first sector and 12 to 15 the
+count, little-endian; an extended entry is not followed).  The minor
+number is the unit, or the unit with the slice above it.  The ioctls
+are those that spec_open() and HFS+ ask of a block device: block size,
+block count, what the device is and is not.
+
+Read-only, in the three places a write could enter: at open (EROFS), in
+the character device, and in the strategy, before any of it can reach a
+host.  No command that writes, erases or locks a card exists below.
+
+The strategy receives two kinds of buffer.  Those of the buffer cache
+are clusters, which buf_map() maps for the host.  Those of physio(), a
+read of /dev/rdisk*, carry the address of the calling process with
+B_PHYS (bsd/kern/kern_physio.c, physio()), and buf_map() returns that
+address as it is (bsd/vfs/vfs_bio.c, buf_map_range_internal()).  The
+first boot under QEMU wrote through it: "Kernel data abort" in the copy
+of the host.  A host reads into kernel memory only, now: such a
+transfer goes through a bounce buffer of 64 KiB of the disk, and
+copyout() carries each piece to the process.  A read that runs past the
+end of the device gives what there is.
+
+The root.  IOFindBSDRoot() (iokit/bsddev/IOKitBSDInit.cpp) calls
+dtv_disk_boot() before it looks at a memory device.  The disk of the
+host that serves the boot is attached there whatever rd= names, so that
+the devices exist from then on and the host has said what it found.
+rd=disk0 or rd=disk0s2 is the root device.  A rd= that names the disk
+and cannot be answered stops the kernel: the root asked for cannot be
+mounted, and nothing else should be mounted in its place.
+
+Two checks wanted the root to be one that is authenticated.  The first
+needed no change: IOSecureBSDRoot() (iokit/bsddev/IOKitBSDInit.cpp)
+asks the platform expert for SecureRootName, and the platform expert of
+the BCM2712 answers none: the root is left alone there.
+
+The second is in bsd_init(): after the mount, FSIOC_KERNEL_ROOTAUTH had
+to answer 0 on the root vnode, or the kernel panicked "rootvp not
+authenticated after mounting".  The HFS+ of apple-oss-distributions
+(627.100.6) does not answer that ioctl.  When the root is on a device
+of the disk of DarwinTV (dtv_disk_device(rootdev)), the error is printed
+and the kernel goes on; for any other root the panic stays.
+
+The hook of IOFindBSDRoot() and the shape of a disk declared from BSD
+are those of the internal UFS root of ios-sweet 0028,
+sweet-ufs-root-device; the non-fatal root authentication is that of
+ios-sweet 0029, sweet-unsealed-root-volume.  Both of
+dipa-studio/ios-sweet at 45263be, MIT, Copyright (c) 2026 dipa-studio.
+Written again here for a partitioned medium behind an interface.
+
+bsd/dev/dtv_disk_mock.c: the host of a machine where no controller is
+modelled (QEMU models neither the SDHCI of the BCM2712 nor RP1).  An
+image of a card is laid in RAM behind the payload as the firmware lays
+a root, /chosen/memory-map/RAMDisk names it, and the boot argument
+dtvdisk=ramdisk asks for it.  A block is a copy: what this host
+exercises is everything above a host.  The host of the board, the SDHCI
+of the BCM2712, comes in the next patch.
+
+Under QEMU 11.1.0 (-M virt,gic-version=2, cortex-a76, 4 GiB), with an
+MBR image of 717 MiB whose second entry is the HFS+ root of gate G1b,
+and "rd=disk0s2 dtvdisk=ramdisk": the entries of the table on the
+console; "the root device is disk0s2: b(2, 512), 1261568 blocks of 512
+bytes"; "hfs: mounted TVOS on device b(2, 512)"; "the root file system
+is not authenticated (error 25): continuing unsealed"; launchd "hello"
+at 1.7 s to 4.8 s of the clock of the guest (the host swaps); and the
+boot tasks of launchd reading /dev/rdisk0s2 through the bounce buffer.
+The same kernel with rd=md0 boots the RAM root of gate G1b as before for
+90 s: "hfs: mounted TVOS on device b(1, 0)", launchd in its restore
+environment, no line of dtv_disk (the host of QEMU is not asked without
+dtvdisk=).
+
+Not tested under QEMU, because nothing there answers: the block device
+over the controller of the board.  That is test M2 on the board, after
+the host of the next patch has identified the card (M1): the lines of
+the table on the UART, /dev/disk0s2 there, HFS+ mounted from it, launchd
+"hello" (M3).
+
+Left alone: DMA, transfers of several blocks and the high-speed mode
+(M4).  And the boot after "hello": a root on a block device is not a
+restore environment for launchd, which runs its boot tasks, and its
+mount-phase-1 (/sbin/mount -P 1) stops the kernel 0.3 s later on a boot
+of today, on /chosen that has no boot-manifest-hash and on an update of
+/ that the kernel refuses read-write (bsd/vfs/vfs_syscalls.c,
+__mac_mount(), SECURE_KERNEL).  That is the userland's to settle, not
+the disk's.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/conf/files                |   2 +
+ bsd/dev/dtv_disk.c            | 661 ++++++++++++++++++++++++++++++++++
+ bsd/dev/dtv_disk.h            | 104 ++++++
+ bsd/dev/dtv_disk_mock.c       |  99 +++++
+ bsd/kern/bsd_init.c           |  17 +
+ iokit/bsddev/IOKitBSDInit.cpp |  16 +
+ 6 files changed, 899 insertions(+)
+ create mode 100644 bsd/dev/dtv_disk.c
+ create mode 100644 bsd/dev/dtv_disk.h
+ create mode 100644 bsd/dev/dtv_disk_mock.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 0c4bd72..15fcfc1 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -103,6 +103,8 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/dtv_disk.c			standard
++bsd/dev/dtv_disk_mock.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/dtv_disk.c b/bsd/dev/dtv_disk.c
+new file mode 100644
+index 0000000..974294b
+--- /dev/null
++++ b/bsd/dev/dtv_disk.c
+@@ -0,0 +1,661 @@
++/*
++ * A disk of DarwinTV as a block device of BSD, and as the root: what every
++ * host shares (bsd/dev/dtv_disk.h).
++ *
++ * The devices.  The medium is disk0.  Its whole surface is /dev/disk0 and
++ * /dev/rdisk0; each primary entry of its master boot record is a slice,
++ * /dev/disk0s1 to /dev/disk0s4 and their character devices rdisk0s1 to
++ * rdisk0s4.  Blocks are 512 bytes, the block of an SD card.  The kernel
++ * links none of Apple's storage families (no IOMedia, none of their
++ * partition schemes), so the table is read here and the devices are
++ * declared here, as the memory device md is (bsd/dev/memdev.c).
++ *
++ * The master boot record, as fdisk and diskutil write it: the first sector
++ * ends with the bytes 0x55, 0xAA; four entries of 16 bytes begin at byte
++ * 446; in an entry, byte 4 is the type, bytes 8 to 11 the first sector and
++ * bytes 12 to 15 the count of sectors, both little-endian of 32 bits.  An
++ * extended partition (types 0x05 and 0x0f) is not followed: the cards of
++ * this project have primary entries only.
++ *
++ * The root.  The boot argument rd=disk0s2 names the second slice as the root
++ * device.  XNU takes its root from a service of IOKit that publishes a BSD
++ * name (IOFindBSDRoot(), iokit/bsddev/IOKitBSDInit.cpp), and this kernel
++ * has none that is a disk: only a RAM disk could give a device a root.
++ * dtv_disk_boot() is now called there before the memory device is looked
++ * at.  It attaches the disk of the host that serves the boot, whatever the
++ * root is, so that the host says on the console what it found and the
++ * devices exist from then on; and when rd= names the disk, it is the root.
++ * What follows the mount is in bsd/kern/bsd_init.c: the root of a device
++ * of Apple's is authenticated by its file system, and one of ours is not.
++ *
++ * Read-only.  A write is refused at open (EROFS), in the character device
++ * and in the block strategy, before any of it reaches a host.
++ *
++ * The hook of IOFindBSDRoot() and the shape of a disk declared from BSD are
++ * those of the internal UFS root of ios-sweet 0028, sweet-ufs-root-device
++ * (MIT, Copyright (c) 2026 dipa-studio): bsd/dev/sweet_ufs.c.  Here the
++ * medium is partitioned, the controller is behind the interface of the
++ * header, and the device is one of a boot argument, not of the board.
++ */
++
++#include <sys/param.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++#include <sys/uio.h>
++
++#include <mach/vm_param.h>
++
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++
++#include <libkern/libkern.h>
++
++#include <miscfs/devfs/devfs.h>
++
++#include "dtv_disk.h"
++
++/*
++ * The hosts that may serve a boot, in the order they are asked.  Each says
++ * once whether it serves the boot that is running.
++ */
++extern struct dtv_disk_host dtv_disk_mock_host;
++
++static struct dtv_disk_host * const dtv_disk_hosts[] = {
++	&dtv_disk_mock_host,
++};
++
++/*
++ * The blocks a transfer to the memory of a process is cut into: each piece
++ * is read into the bounce buffer, then copied to the process.
++ */
++#define DTV_DISK_BOUNCE_BLOCKS  128u
++
++/* One slice: an entry of the table.  A count of 0 is an empty entry. */
++struct dtv_disk_slice {
++	uint64_t        first_block;
++	uint64_t        block_count;
++	uint8_t         type;
++};
++
++static struct {
++	struct dtv_disk_host * host;        /* the host that serves this boot */
++	struct dtv_disk_slice slices[DTV_DISK_MAX_SLICES];
++	void *          bounce;             /* kernel memory, DTV_DISK_BOUNCE_BLOCKS blocks; NULL without raw reads */
++	int             bmajor;             /* the block devices, -1 without a disk */
++	int             cmajor;             /* the character devices */
++	bool            asked;              /* the hosts have been asked */
++	bool            ready;              /* the disk exists */
++	uint64_t        reads;              /* blocks read through the strategy */
++	uint64_t        errors;             /* requests that failed */
++} dtv_disk = {
++	.bmajor = -1,
++	.cmajor = -1,
++};
++
++static LCK_GRP_DECLARE(dtv_disk_grp, "dtv_disk");
++
++/* Held across a transfer: one runs at a time, whatever thread asked. */
++static LCK_MTX_DECLARE(dtv_disk_lock, &dtv_disk_grp);
++
++/* The names of the types a card of this project, or a neighbouring system, has. */
++static const char * const dtv_disk_type_names[] = {
++	[0x00] = "empty",
++	[0x01] = "FAT12",
++	[0x04] = "FAT16",
++	[0x05] = "extended (CHS)",
++	[0x06] = "FAT16",
++	[0x07] = "NTFS, exFAT or HPFS",
++	[0x0b] = "FAT32 (CHS)",
++	[0x0c] = "FAT32 (LBA)",
++	[0x0e] = "FAT16 (LBA)",
++	[0x0f] = "extended (LBA)",
++	[0x82] = "Linux swap",
++	[0x83] = "Linux",
++	[0x8e] = "Linux LVM",
++	[0xa5] = "FreeBSD",
++	[0xa8] = "Darwin UFS",
++	[0xab] = "Darwin boot",
++	[0xaf] = "Apple HFS, HFS+",
++	[0xee] = "GPT protective",
++	[0xef] = "EFI system",
++	[0xfd] = "Linux RAID",
++};
++
++static const char *
++dtv_disk_type_name(uint8_t type)
++{
++	if (type < sizeof(dtv_disk_type_names) / sizeof(dtv_disk_type_names[0]) &&
++	    dtv_disk_type_names[type] != NULL) {
++		return dtv_disk_type_names[type];
++	}
++	return "unknown";
++}
++
++/* A little-endian count of 32 bits in the table. */
++static uint64_t
++dtv_disk_le32(const uint8_t * bytes)
++{
++	return (uint64_t)bytes[0] | ((uint64_t)bytes[1] << 8) |
++	       ((uint64_t)bytes[2] << 16) | ((uint64_t)bytes[3] << 24);
++}
++
++/*
++ * The first block and the count of the blocks of `device`: 0, or an errno
++ * when no such device exists.
++ */
++static int
++dtv_disk_extent(dev_t device, uint64_t * first_block, uint64_t * block_count)
++{
++	unsigned int    unit = (unsigned int)minor(device) & DTV_DISK_UNIT_MASK;
++	unsigned int    slice = ((unsigned int)minor(device) & DTV_DISK_SLICE_MASK) >>
++	    DTV_DISK_SLICE_SHIFT;
++	const struct dtv_disk_slice * entry;
++
++	if (!dtv_disk.ready || unit != 0 || slice > DTV_DISK_MAX_SLICES) {
++		return ENXIO;
++	}
++	if (slice == 0) {
++		entry = NULL;
++	} else {
++		entry = &dtv_disk.slices[slice - 1];
++		if (entry->block_count == 0) {
++			return ENXIO;
++		}
++	}
++	if (first_block != NULL) {
++		*first_block = (entry != NULL) ? entry->first_block : 0;
++	}
++	if (block_count != NULL) {
++		*block_count = (entry != NULL) ? entry->block_count : dtv_disk.host->block_count;
++	}
++	return 0;
++}
++
++static int
++dtv_disk_open(dev_t dev, int flags, __unused int devtype, __unused struct proc * p)
++{
++	if (dtv_disk_extent(dev, NULL, NULL) != 0) {
++		return ENXIO;
++	}
++	if (flags & FWRITE) {
++		return EROFS;
++	}
++	return 0;
++}
++
++static int
++dtv_disk_close(__unused dev_t dev, __unused int flags, __unused int devtype,
++    __unused struct proc * p)
++{
++	return 0;
++}
++
++/*
++ * A transfer of the block device, and of the character device through
++ * physio().  The block number and the count are in blocks of 512 bytes,
++ * the size d_psize() gives.  A read that begins at the end of the device
++ * is the end of the file; one that runs past it gives what there is; one
++ * that begins past it, or that is not whole blocks, is an error.
++ *
++ * Where the blocks go.  A buffer of the buffer cache is mapped by
++ * buf_map() and the host reads into it.  physio() gives the request the
++ * buffer of the caller (B_PHYS, bsd/kern/kern_physio.c), which vslock() has
++ * wired: an address in the memory of the process.  buf_map() returns it as
++ * it is, and the kernel does not write through it: that is an access of the
++ * memory of a process without its checks.  The blocks are read into the
++ * bounce buffer, pieces of DTV_DISK_BOUNCE_BLOCKS, and copyout() carries
++ * each piece to the process.  The uio of physio() may be that of the kernel
++ * (the address is then in kernel memory): it is read to directly.
++ */
++static void
++dtv_disk_strategy(buf_t bp)
++{
++	int             error = 0;
++	caddr_t         vaddr = NULL;
++	bool            mapped = false;       /* buf_map() mapped the buffer */
++	bool            bounce = false;       /* the buffer is in the memory of a process */
++	uint64_t        first_block;
++	uint64_t        block_count;
++	uint64_t        offset;
++	uint64_t        bytes;
++	daddr64_t       blkno = buf_blkno(bp);
++	uint32_t        asked = buf_count(bp);  /* the whole request */
++	uint32_t        count = asked;          /* its part that is on the device */
++	uint32_t        left = asked;
++
++	buf_setresid(bp, asked);
++
++	if (dtv_disk_extent(buf_device(bp), &first_block, &block_count) != 0) {
++		error = ENXIO;
++		goto done;
++	}
++	if (!(buf_flags(bp) & B_READ)) {
++		error = EROFS;
++		goto done;
++	}
++	if (blkno < 0 || (asked & (DTV_DISK_BLOCK_SIZE - 1)) != 0) {
++		error = EINVAL;
++		goto done;
++	}
++	bytes = block_count * DTV_DISK_BLOCK_SIZE;
++	offset = (uint64_t)blkno * DTV_DISK_BLOCK_SIZE;
++	if (offset > bytes) {
++		error = EINVAL;
++		goto done;
++	}
++	if (offset == bytes || asked == 0) {
++		goto done;
++	}
++	count = (asked <= bytes - offset) ? asked : (uint32_t)(bytes - offset);
++	left = count;
++
++	if ((buf_flags(bp) & B_PHYS) != 0 && !VM_KERNEL_ADDRESS(buf_dataptr(bp))) {
++		if (dtv_disk.bounce == NULL) {
++			error = EIO;
++			goto done;
++		}
++		vaddr = (caddr_t)(uintptr_t)buf_dataptr(bp);
++		bounce = true;
++	} else if (buf_map(bp, &vaddr) == 0) {
++		mapped = true;
++	} else {
++		error = EIO;
++		goto done;
++	}
++
++	first_block += (uint64_t)blkno;
++	lck_mtx_lock(&dtv_disk_lock);
++	while (left > 0) {
++		struct dtv_disk_host * host = dtv_disk.host;
++		uint32_t        blocks = left / DTV_DISK_BLOCK_SIZE;
++		uint32_t        bytes_read;
++
++		if (bounce && blocks > DTV_DISK_BOUNCE_BLOCKS) {
++			blocks = DTV_DISK_BOUNCE_BLOCKS;
++		}
++		if (host->max_read_blocks != 0 && blocks > host->max_read_blocks) {
++			blocks = host->max_read_blocks;
++		}
++		bytes_read = blocks * DTV_DISK_BLOCK_SIZE;
++		error = host->read(host, bounce ? dtv_disk.bounce : (void *)vaddr,
++		    first_block, blocks);
++		if (error == 0 && bounce) {
++			error = copyout(dtv_disk.bounce, (user_addr_t)(uintptr_t)vaddr, bytes_read);
++		}
++		if (error != 0) {
++			dtv_disk.errors++;
++			break;
++		}
++		vaddr += bytes_read;
++		first_block += blocks;
++		left -= bytes_read;
++		buf_setresid(bp, (asked - count) + left);
++	}
++	dtv_disk.reads += (count - left) / DTV_DISK_BLOCK_SIZE;
++	lck_mtx_unlock(&dtv_disk_lock);
++	if (mapped) {
++		buf_unmap(bp);
++	}
++
++done:
++	if (error != 0) {
++		buf_setresid(bp, asked);
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++/* What XNU takes for the block size of a block device (spec_vnops.c, set_blocksize()). */
++static int
++dtv_disk_psize(dev_t dev)
++{
++	return (dtv_disk_extent(dev, NULL, NULL) == 0) ? (int)DTV_DISK_BLOCK_SIZE : -1;
++}
++
++static int
++dtv_disk_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc * p)
++{
++	uint32_t        word = 0;
++	uint64_t        quad = 0;
++	uint64_t        block_count;
++	uint32_t        most;
++	int             error;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		word = DTV_DISK_BLOCK_SIZE;
++		goto word;
++	case DKIOCSETBLOCKSIZE:
++		/* The device has one block size; spec_open() sets 512 and sets it back. */
++		bcopy(data, &word, sizeof(word));
++		return (word == DTV_DISK_BLOCK_SIZE) ? 0 : EINVAL;
++	case DKIOCISWRITABLE:
++	case DKIOCISVIRTUAL:
++		goto word;
++	case DKIOCISSOLIDSTATE:
++		word = 1;
++		goto word;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		quad = 1;
++		goto quad;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++	case DKIOCGETMAXBYTECOUNTWRITE:
++		goto quad;
++	default:
++		break;
++	}
++
++	/* The ioctls that speak of the device that was opened. */
++	error = dtv_disk_extent(dev, NULL, &block_count);
++	if (error != 0) {
++		return error;
++	}
++	switch (cmd) {
++	case DKIOCGETBLOCKCOUNT:
++		quad = block_count;
++		goto quad;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		most = dtv_disk.host->max_read_blocks;
++		quad = (most != 0) ? most : 256;
++		goto quad;
++	default:
++		return ENOTTY;
++	}
++
++word:
++	bcopy(&word, data, sizeof(word));
++	return 0;
++
++quad:
++	bcopy(&quad, data, sizeof(quad));
++	return 0;
++}
++
++static int
++dtv_disk_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc * p)
++{
++	return dtv_disk_ioctl(dev, cmd, data, flag, p);
++}
++
++static int
++dtv_disk_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc * p)
++{
++	return dtv_disk_ioctl(dev, cmd, data, flag, p);
++}
++
++static int
++dtv_disk_cread(dev_t dev, struct uio * uio, __unused int ioflag)
++{
++	if (dtv_disk_extent(dev, NULL, NULL) != 0) {
++		return ENXIO;
++	}
++	return physio(dtv_disk_strategy, NULL, dev, B_READ, minphys, uio,
++	    (int)DTV_DISK_BLOCK_SIZE);
++}
++
++static int
++dtv_disk_cwrite(__unused dev_t dev, __unused struct uio * uio, __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw dtv_disk_bdevsw = {
++	.d_open     = dtv_disk_open,
++	.d_close    = dtv_disk_close,
++	.d_strategy = dtv_disk_strategy,
++	.d_ioctl    = dtv_disk_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = dtv_disk_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw dtv_disk_cdevsw = {
++	.d_open       = dtv_disk_open,
++	.d_close      = dtv_disk_close,
++	.d_read       = dtv_disk_cread,
++	.d_write      = dtv_disk_cwrite,
++	.d_ioctl      = dtv_disk_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++/*
++ * The table of the medium: block 0.  The entries that hold a slice are
++ * kept, each on one line of the console.
++ */
++static int
++dtv_disk_read_table(struct dtv_disk_host * host)
++{
++	/* Aligned on four bytes: a host moves words. */
++	static uint32_t sector[DTV_DISK_BLOCK_SIZE / sizeof(uint32_t)];
++	const uint8_t * bytes = (const uint8_t *)sector;
++	int             error;
++	unsigned int    i;
++
++	error = host->read(host, sector, 0, 1);
++	if (error != 0) {
++		printf("dtv_disk: disk0: block 0 could not be read: error %d\n", error);
++		return error;
++	}
++	if (bytes[510] != 0x55 || bytes[511] != 0xaa) {
++		printf("dtv_disk: disk0: no master boot record (bytes 510 and 511: 0x%02x, 0x%02x): "
++		    "the whole medium is disk0, without a slice\n", bytes[510], bytes[511]);
++		return 0;
++	}
++	printf("dtv_disk: disk0: master boot record: signature 0x55aa at byte 510\n");
++	for (i = 0; i < DTV_DISK_MAX_SLICES; i++) {
++		const uint8_t * entry = bytes + 446 + 16 * i;
++		uint64_t        first = dtv_disk_le32(entry + 8);
++		uint64_t        count = dtv_disk_le32(entry + 12);
++		uint8_t         type = entry[4];
++
++		if (type == 0x00 || count == 0) {
++			continue;
++		}
++		printf("dtv_disk: disk0: entry %u: type 0x%02x (%s), first block %llu, %llu blocks (%llu MiB)%s\n",
++		    i + 1, type, dtv_disk_type_name(type), first, count,
++		    count * DTV_DISK_BLOCK_SIZE >> 20,
++		    (type == 0x05 || type == 0x0f) ? ", extended: not followed" : "");
++		if (type == 0x05 || type == 0x0f) {
++			continue;
++		}
++		if (first > host->block_count || count > host->block_count - first) {
++			printf("dtv_disk: disk0: entry %u: beyond the end of the medium: no slice\n", i + 1);
++			continue;
++		}
++		dtv_disk.slices[i].first_block = first;
++		dtv_disk.slices[i].block_count = count;
++		dtv_disk.slices[i].type = type;
++	}
++	return 0;
++}
++
++/*
++ * Ask the hosts, identify the medium of the one that serves this boot, read
++ * its table and make the devices.  Once per boot: 0 when the disk exists,
++ * then and after, ENODEV when no host serves the boot, another errno when
++ * one does and the disk could not be made.
++ */
++static int
++dtv_disk_attach(void)
++{
++	struct dtv_disk_host *   host = NULL;
++	int                     error = ENODEV;
++	unsigned int            i;
++
++	if (dtv_disk.asked) {
++		return dtv_disk.ready ? 0 : ENXIO;
++	}
++	dtv_disk.asked = true;
++
++	for (i = 0; i < sizeof(dtv_disk_hosts) / sizeof(dtv_disk_hosts[0]); i++) {
++		error = dtv_disk_hosts[i]->probe();
++		if (error == 0) {
++			host = dtv_disk_hosts[i];
++			break;
++		}
++		if (error != ENODEV) {
++			printf("dtv_disk: host %s cannot serve this boot: error %d\n",
++			    dtv_disk_hosts[i]->name, error);
++		}
++	}
++	if (host == NULL) {
++		return ENODEV;
++	}
++
++	lck_mtx_lock(&dtv_disk_lock);
++	error = host->identify(host);
++	if (error == 0 && host->block_count == 0) {
++		error = ENXIO;
++	}
++	if (error == 0) {
++		error = dtv_disk_read_table(host);
++	}
++	lck_mtx_unlock(&dtv_disk_lock);
++	if (error != 0) {
++		printf("dtv_disk: host %s: the medium cannot be read: error %d\n", host->name, error);
++		return error;
++	}
++	dtv_disk.host = host;
++	printf("dtv_disk: disk0: %llu blocks of 512 bytes (%llu MiB), read-only, host %s\n",
++	    host->block_count, host->block_count * DTV_DISK_BLOCK_SIZE >> 20, host->name);
++
++	/* The raw devices read to a process through this buffer; without it they fail. */
++	dtv_disk.bounce = kalloc_data(DTV_DISK_BOUNCE_BLOCKS * DTV_DISK_BLOCK_SIZE,
++	    Z_WAITOK | Z_ZERO);
++	if (dtv_disk.bounce == NULL) {
++		printf("dtv_disk: disk0: no memory for the buffer of the raw devices: "
++		    "the raw devices will not read\n");
++	}
++
++	dtv_disk.bmajor = bdevsw_add(-1, &dtv_disk_bdevsw);
++	if (dtv_disk.bmajor < 0) {
++		printf("dtv_disk: no block device number is left\n");
++		return ENXIO;
++	}
++	dtv_disk.cmajor = cdevsw_add_with_bdev(-1, &dtv_disk_cdevsw, dtv_disk.bmajor);
++	if (dtv_disk.cmajor < 0) {
++		printf("dtv_disk: no character device number is left\n");
++		return ENXIO;
++	}
++
++	error = 0;
++	if (devfs_make_node(makedev(dtv_disk.bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR,
++	    0640, "disk%u", 0) == NULL ||
++	    devfs_make_node(makedev(dtv_disk.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR,
++	    0640, "rdisk%u", 0) == NULL) {
++		error = ENXIO;
++	}
++	for (i = 0; i < DTV_DISK_MAX_SLICES; i++) {
++		int minor_number = (int)((i + 1) << DTV_DISK_SLICE_SHIFT);
++
++		if (dtv_disk.slices[i].block_count == 0) {
++			continue;
++		}
++		if (devfs_make_node(makedev(dtv_disk.bmajor, minor_number), DEVFS_BLOCK, UID_ROOT,
++		    GID_OPERATOR, 0640, "disk%us%u", 0, i + 1) == NULL ||
++		    devfs_make_node(makedev(dtv_disk.cmajor, minor_number), DEVFS_CHAR, UID_ROOT,
++		    GID_OPERATOR, 0640, "rdisk%us%u", 0, i + 1) == NULL) {
++			error = ENXIO;
++		}
++	}
++	if (error != 0) {
++		printf("dtv_disk: disk0: a device node could not be made\n");
++		return error;
++	}
++	dtv_disk.ready = true;
++	return 0;
++}
++
++/*
++ * "disk0" or "disk0s2": the unit and the slice of a name of the disk.
++ */
++static bool
++dtv_disk_parse(const char * name, unsigned int * unit, unsigned int * slice)
++{
++	const char *    p;
++	unsigned int    number[2] = { 0, 0 };
++	unsigned int    part;
++
++	if (strncmp(name, "disk", 4) != 0) {
++		return false;
++	}
++	p = name + 4;
++	for (part = 0; part < 2; part++) {
++		unsigned int digits = 0;
++
++		while (*p >= '0' && *p <= '9') {
++			if (++digits > 3) {
++				return false;
++			}
++			number[part] = number[part] * 10 + (unsigned int)(*p - '0');
++			p++;
++		}
++		if (digits == 0 || number[part] > 255) {
++			return false;
++		}
++		if (*p != 's') {
++			break;
++		}
++		p++;
++	}
++	if (*p != '\0') {
++		return false;
++	}
++	*unit = number[0];
++	*slice = (part == 0) ? 0 : number[1];
++	return true;
++}
++
++bool
++dtv_disk_boot(const char * rd, dev_t * root, char * rootName, unsigned int rootNameSize)
++{
++	unsigned int    unit;
++	unsigned int    slice;
++	uint64_t        block_count;
++	int             error;
++
++	if (!dtv_disk_parse(rd, &unit, &slice)) {
++		/* Not our disk: it is attached all the same, so that it exists. */
++		(void)dtv_disk_attach();
++		return false;
++	}
++
++	error = dtv_disk_attach();
++	if (error != 0) {
++		panic("dtv_disk: rd=%s: the disk of DarwinTV could not be made (error %d)", rd, error);
++	}
++	if (unit != 0 || slice > DTV_DISK_MAX_SLICES ||
++	    dtv_disk_extent(makedev(dtv_disk.bmajor, slice << DTV_DISK_SLICE_SHIFT), NULL, NULL) != 0) {
++		panic("dtv_disk: rd=%s: no such slice on disk0 (the table is above)", rd);
++	}
++
++	*root = makedev(dtv_disk.bmajor, slice << DTV_DISK_SLICE_SHIFT);
++	strlcpy(rootName, rd, rootNameSize);
++	error = dtv_disk_extent(*root, NULL, &block_count);
++	printf("dtv_disk: the root device is %s: b(%d, %d), %llu blocks of 512 bytes\n", rd,
++	    dtv_disk.bmajor, slice << DTV_DISK_SLICE_SHIFT, (error == 0) ? block_count : 0);
++	return true;
++}
++
++bool
++dtv_disk_device(dev_t device)
++{
++	return dtv_disk.ready && major(device) == dtv_disk.bmajor;
++}
+diff --git a/bsd/dev/dtv_disk.h b/bsd/dev/dtv_disk.h
+new file mode 100644
+index 0000000..34d1afe
+--- /dev/null
++++ b/bsd/dev/dtv_disk.h
+@@ -0,0 +1,104 @@
++/*
++ * A disk of DarwinTV: a block device of BSD over a host of the board.
++ *
++ * bsd/dev/dtv_disk.c is what every host shares: the device nodes, the
++ * partition table of the medium, the reads and the root device.  A host is
++ * what the medium is behind: the SDHCI controller of the BCM2712
++ * (bsd/dev/dtv_sdhci_bcm2712.c) or, on a machine where none of the hardware
++ * is modelled, an image in RAM (bsd/dev/dtv_disk_mock.c).
++ *
++ * Read-only.  Nothing here writes a medium: a write is refused in the device
++ * switch tables, before it can reach a host, and a host has no operation to
++ * write with.
++ */
++
++#ifndef _BSD_DEV_DTV_DISK_H
++#define _BSD_DEV_DTV_DISK_H
++
++#include <sys/cdefs.h>
++#include <sys/types.h>
++
++#include <stdbool.h>
++#include <stdint.h>
++
++__BEGIN_DECLS
++
++/* The block of every disk of DarwinTV: 512 bytes, the block of an SD card. */
++#define DTV_DISK_BLOCK_SIZE     512u
++
++/* The primary entries of a master boot record. */
++#define DTV_DISK_MAX_SLICES     4u
++
++/*
++ * The minor number of a device: the unit in the low byte, the slice above
++ * it.  Slice 0 is the whole medium; slice n is the nth entry of the table.
++ */
++#define DTV_DISK_UNIT_MASK      0x000000ffu
++#define DTV_DISK_SLICE_SHIFT    8
++#define DTV_DISK_SLICE_MASK     0x0000ff00u
++
++struct dtv_disk_host {
++	/* What the log calls it: "sdhci-bcm2712", "mock". */
++	const char *      name;
++
++	/*
++	 * Says whether this host serves the boot that is running: 0 when it
++	 * does; ENODEV when the machine or the boot arguments name none (the
++	 * next host is asked, nothing is printed); another errno when it is
++	 * named and cannot be used (the reason is printed).  Called once.
++	 */
++	int     (*probe)(void);
++
++	/*
++	 * Resets the host and identifies the medium: 0, or an errno after
++	 * which the medium cannot be read.  It says on the console what it
++	 * found, and leaves the size of the medium in block_count.
++	 */
++	int     (*identify)(struct dtv_disk_host * host);
++
++	/*
++	 * Reads block_count blocks of DTV_DISK_BLOCK_SIZE bytes from
++	 * first_block of the medium into buffer, kernel memory aligned on
++	 * four bytes: 0, or an errno.  One transfer runs at a time: the
++	 * caller holds the lock of the disk.
++	 */
++	int     (*read)(struct dtv_disk_host * host, void * buffer,
++	    uint64_t first_block, uint32_t block_count);
++
++	/*
++	 * The most blocks read() takes at once; identify() sets it.  The disk
++	 * cuts a larger request into pieces of that size.  0: any count.
++	 */
++	uint32_t        max_read_blocks;
++
++	/* The size of the medium, in blocks; identify() sets it. */
++	uint64_t        block_count;
++};
++
++/*
++ * Called by IOFindBSDRoot() (iokit/bsddev/IOKitBSDInit.cpp), once per
++ * attempt to find the root, before it looks at a memory device.
++ *
++ * The disk of the host that serves the boot is attached here, whatever the
++ * root device is: its devices exist from then on (/dev/disk0, /dev/rdisk0,
++ * /dev/disk0s1...), and the host has said on the console what it found.  A
++ * host that fails does not stop the boot: the reason is printed and the
++ * kernel goes on looking for its root elsewhere.
++ *
++ * When `rd` names that disk ("disk0", "disk0s2"), the device is written to
++ * `*root` and its name to `rootName`, and true is returned: the caller has
++ * its root.  A name the disk cannot answer stops the kernel: the root asked
++ * for cannot be mounted, and nothing else should be mounted in its place.
++ *
++ * Returns false when `rd` names something else, or when no host serves the
++ * boot.
++ */
++bool    dtv_disk_boot(const char * rd, dev_t * root, char * rootName,
++    unsigned int rootNameSize);
++
++/* Whether `device` is a device of the disk of DarwinTV (a slice or the whole). */
++bool    dtv_disk_device(dev_t device);
++
++__END_DECLS
++
++#endif /* ! _BSD_DEV_DTV_DISK_H */
+diff --git a/bsd/dev/dtv_disk_mock.c b/bsd/dev/dtv_disk_mock.c
+new file mode 100644
+index 0000000..31eb0af
+--- /dev/null
++++ b/bsd/dev/dtv_disk_mock.c
+@@ -0,0 +1,99 @@
++/*
++ * The host of a disk where no controller is modelled: the image of a disk in
++ * the RAM disk that the loader declares.
++ *
++ * QEMU models neither the SDHCI controller of the BCM2712 nor RP1.  Under
++ * QEMU, the disk of DarwinTV (bsd/dev/dtv_disk.c) has this host: an image
++ * of the card, a master boot record and its partitions, laid in the RAM of
++ * the guest behind the payload as a root image is (bootloader/src/boot.c)
++ * and named by /chosen/memory-map/RAMDisk, which the loader withholds from
++ * the memory of the kernel.  The boot argument dtvdisk=ramdisk asks for it.
++ *
++ * The image is not reserved a second time.  The RAM disk that XNU makes of
++ * it (md0, iokit/bsddev/IOKitBSDInit.cpp) is left alone, and rd= names the
++ * disk (rd=disk0s2), not md0.  A block of the disk is read from memory: the
++ * path above the host, and nothing of the controller, is what this host
++ * exercises.
++ */
++
++#include <sys/param.h>
++#include <sys/errno.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++
++#include <machine/machine_routines.h>
++
++#include "dtv_disk.h"
++
++/* The kernel address of the image. */
++static vm_offset_t   dtv_disk_mock_image;
++
++static int
++dtv_disk_mock_probe(void)
++{
++	char            argument[16] = { 0 };
++	DTEntry         node;
++	void const *    property;
++	unsigned int    size;
++
++	if (!PE_parse_boot_argn("dtvdisk", argument, sizeof(argument)) ||
++	    strncmp(argument, "ramdisk", sizeof(argument)) != 0) {
++		return ENODEV;
++	}
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "RAMDisk", &property, &size) != kSuccess ||
++	    size < 2 * sizeof(uintptr_t)) {
++		printf("dtv_disk: mock: dtvdisk=ramdisk, and the device tree names no RAM disk "
++		    "(/chosen/memory-map/RAMDisk)\n");
++		return ENXIO;
++	}
++	return 0;
++}
++
++static int
++dtv_disk_mock_identify(struct dtv_disk_host * host)
++{
++	DTEntry                 node;
++	void const *            property;
++	unsigned int            size;
++	uintptr_t const *       range;
++
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "RAMDisk", &property, &size) != kSuccess ||
++	    size < 2 * sizeof(uintptr_t)) {
++		return ENXIO;
++	}
++	range = (uintptr_t const *)property;
++	dtv_disk_mock_image = ml_static_ptovirt((vm_offset_t)range[0]);
++	host->block_count = range[1] / DTV_DISK_BLOCK_SIZE;
++	host->max_read_blocks = 0;
++	if (dtv_disk_mock_image == 0 || host->block_count == 0) {
++		return ENXIO;
++	}
++	printf("dtv_disk: mock: the RAM disk at 0x%llx is the image of the disk: 0x%llx bytes\n",
++	    (uint64_t)range[0], (uint64_t)range[1]);
++	return 0;
++}
++
++static int
++dtv_disk_mock_read(struct dtv_disk_host * host, void * buffer, uint64_t first_block,
++    uint32_t block_count)
++{
++	size_t          bytes = (size_t)block_count * DTV_DISK_BLOCK_SIZE;
++
++	if (first_block > host->block_count || block_count > host->block_count - first_block) {
++		return EINVAL;
++	}
++	bcopy((void *)(dtv_disk_mock_image + first_block * DTV_DISK_BLOCK_SIZE), buffer, bytes);
++	return 0;
++}
++
++struct dtv_disk_host dtv_disk_mock_host = {
++	.name           = "mock",
++	.probe          = dtv_disk_mock_probe,
++	.identify       = dtv_disk_mock_identify,
++	.read           = dtv_disk_mock_read,
++};
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ffe7ce0..2a045f4 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -339,6 +339,9 @@ static boolean_t bsdmgroot_bootable(void);
+ 
+ bool bsd_rooted_ramdisk(void);
+ 
++/* Whether a device is the disk of DarwinTV (bsd/dev/dtv_disk.c). */
++extern bool dtv_disk_device(dev_t device);
++
+ #if SYSV_SHM
+ extern void sysv_shm_lock_init(void);
+ #endif
+@@ -947,6 +950,20 @@ bsd_init(void)
+ 		if (require_rootauth) {
+ 			/* enforce sealedness */
+ 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
++			if (autherr && dtv_disk_device(rootdev)) {
++				/*
++				 * DarwinTV: the root is on a disk of ours (bsd/dev/dtv_disk.c).
++				 * There is no chain of trust to extend: the kernel itself is
++				 * booted unsigned, nothing of Image4 runs on it, and Apple's
++				 * HFS+ does not answer this ioctl.  Report it instead of
++				 * panicking.  The idea and the wording are those of ios-sweet
++				 * 0029, sweet-unsealed-root-volume (MIT, Copyright (c) 2026
++				 * dipa-studio); here only a disk of ours is excused.
++				 */
++				printf("dtv_disk: the root file system is not authenticated (error %d): "
++				    "continuing unsealed\n", autherr);
++				autherr = 0;
++			}
+ 			if (autherr) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index cac6107..abbf884 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -795,6 +795,22 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		}
+ 	}
+ 
++//
++//	DarwinTV: a disk of the board as the root (bsd/dev/dtv_disk.c).  The disk
++//	of the host that serves this boot is attached here, whatever rd= names,
++//	and rd=disk0 or rd=disk0s2 is its whole surface or one of its slices.
++//	The mechanism is that of the internal UFS root of ios-sweet 0028,
++//	sweet-ufs-root-device (MIT, Copyright (c) 2026 dipa-studio).
++//
++	{
++		extern bool dtv_disk_boot(const char * rd, dev_t * root, char * rootName,
++		    unsigned int rootNameSize);
++
++		if (dtv_disk_boot(rdBootVar, root, rootName, rootNameSize)) {
++			goto iofrootx;                                                                  /* Join common exit... */
++		}
++	}
++
+ //
+ //	Now check if we are trying to root on a memory device
+ //
+-- 
+2.52.0
+

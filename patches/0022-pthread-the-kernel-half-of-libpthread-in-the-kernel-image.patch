@@ -1,0 +1,143 @@
+From 27ff5e302aa8ae2c7f3914633c19ae613c734ea8 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:49:14 -0400
+Subject: [PATCH] pthread: the kernel half of libpthread in the kernel image
+
+pthread in this release is two halves.  One is in the kernel: the
+syscalls of bsdthread and psynch and the workqueue call through the
+function table that bsd/pthread/pthread_shims.c holds.  The other is
+pthread.kext, built from libpthread (kern/kern_init.c,
+kern/kern_support.c and kern/kern_synch.c of Apple's published
+project); its start function pthread_start() hands that table to
+pthread_kext_register().  A kernel that boots without kexts never gets
+it, and bsd_init() stops at its first use:
+
+  panic(cpu 0 caller 0xfffffff007591130): pthread kernel extension
+  not loaded (function table is NULL). @pthread_shims.c:318
+
+BCM2837 and BCM2712, the boards of this release that have no kexts,
+get the same half in the kernel image.  bsd/pthread/pthread_static.c
+does what the kext loader would: a start-up item calls pthread_start(),
+the MODULE_START of the kext's own build settings, once.  The three
+sources are built into libpthread_kern.a, which
+makedefs/MakeInc.def links into the kernel for those two boards.
+
+The archive is built outside this tree, by scripts/xnu/deps.sh of the
+DarwinTV project: libpthread at libpthread-514.100.2 (Apple Public
+Source License 2.0), the defines of the kext's target, and the
+kernel's private headers as the Kernel framework's frames show them.
+The three objects are linked into one that keeps a single global
+symbol, pthread_start.  The kernel image has its own _pthread_kern
+(pthread_shims.c) and current_uthread() (bsd/kern/kern_proc.c); the
+kext has them on its side of the kext boundary.
+
+_pthread_init() still runs from pthread_init() in bsd_init(), as on
+Apple's boards.  Nothing changes in libpthread or in the shims.  On
+the other boards the new file compiles to nothing.
+
+The item is of EARLY_BOOT, before machine_lockdown().  This release
+seals nothing: pthread_functions is a plain pointer in
+bsd/pthread/pthread_shims.c.  xnu-12377 declares it
+SECURITY_READONLY_LATE, and machine_lockdown() runs before bsd_init(),
+so the order is the one that release needs as well.
+
+Under QEMU (virt machine, gic-version=2) the kernel gets past
+pthread_init(): bsd_init() prints its copyright and initialises MAC,
+the buffers and the link layer, and stops further on, in tcp_init()
+(data abort at tcp_subr.c:536, g_crypto_funcs is NULL), which has
+nothing to do with pthread.
+
+What this does not give: process creation is not exercised yet.  No
+process is created before load_init_program(), which needs a root
+device.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/conf/files               |  1 +
+ bsd/pthread/pthread_static.c | 44 ++++++++++++++++++++++++++++++++++++
+ makedefs/MakeInc.def         |  6 +++++
+ 3 files changed, 51 insertions(+)
+ create mode 100644 bsd/pthread/pthread_static.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 60d8aa6..ed5e6ae 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -380,6 +380,7 @@ bsd/security/audit/audit_syscalls.c		standard
+ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
++bsd/pthread/pthread_static.c		standard
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+diff --git a/bsd/pthread/pthread_static.c b/bsd/pthread/pthread_static.c
+new file mode 100644
+index 0000000..9c3a29f
+--- /dev/null
++++ b/bsd/pthread/pthread_static.c
+@@ -0,0 +1,44 @@
++/*
++ * The kernel half of libpthread in the kernel image, for the boards that
++ * boot without kexts.
++ *
++ * Apple ships that half as pthread.kext.  The kext loader runs its start
++ * function, pthread_start(), which hands the function table of
++ * libpthread's kern/kern_init.c to pthread_kext_register(): the shims of
++ * bsd/pthread/pthread_shims.c, and the workqueue through them, call nothing
++ * else.  A kernel that loads no kext has no one to do it: bsd_init() reaches
++ * pthread_init() and panics with "pthread kernel extension not loaded
++ * (function table is NULL)".
++ *
++ * Here the same three sources are built into libpthread_kern.a and linked
++ * into the kernel, and this file does what the loader would have: it calls
++ * pthread_start() once, before bsd_init().  _pthread_init() itself still
++ * runs from bsd_init(), as on Apple's boards.
++ *
++ * EARLY_BOOT is earlier than this release needs, where nothing seals the
++ * table.  xnu-12377, one generation ahead, declares it
++ * SECURITY_READONLY_LATE, and machine_lockdown() runs before bsd_init():
++ * this order serves both.
++ */
++
++#include <mach/kmod.h>
++#include <kern/debug.h>
++#include <kern/startup.h>
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2837) || defined(BCM2712)
++
++extern kern_return_t pthread_start(kmod_info_t *info, void *data);
++
++__startup_func
++static void
++pthread_static_start(void)
++{
++	kern_return_t result = pthread_start(NULL, NULL);
++	if (result != KERN_SUCCESS) {
++		panic("pthread kernel component failed to start: %d", result);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, pthread_static_start);
++
++#endif /* BCM2837 || BCM2712 */
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 431bcbf..6c9f0d7 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -1162,6 +1162,12 @@ LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel
+ ifneq ($(CURRENT_MACHINE_CONFIG),NONE)
+         LDFLAGS_KERNEL_ONLY += -rdynamic -Wl,-force_load,$(KDKROOT)/System/Library/KernelSupport/lib$(CURRENT_MACHINE_CONFIG).os.$(CURRENT_KERNEL_CONFIG).a
+ endif
++# The boards that boot without kexts carry the kernel half of libpthread in
++# the kernel image (bsd/pthread/pthread_static.c).  libpthread_kern.a is built
++# from the sources of pthread.kext, Apple's published libpthread.
++ifneq ($(filter BCM2837 BCM2712,$(CURRENT_MACHINE_CONFIG)),)
++	LD_KERNEL_ARCHIVES += -lpthread_kern
++endif
+ 
+ #
+ # Derive SPTM/TXM and Exclaves enablement from the EDM properties.
+-- 
+2.52.0
+

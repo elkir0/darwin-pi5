@@ -1,0 +1,41 @@
+# LaunchAgents a macOS 27 root carries, one plist per line (tools.rootimage.closure --seed-plist each):
+# the 13.5 route's open session (m5-v25q to m5-v25u) and the per-user agents macOS 27 adds to it.
+/System/Library/LaunchAgents/com.apple.Dock.plist
+/System/Library/LaunchAgents/com.apple.Finder.plist
+/System/Library/LaunchAgents/com.apple.SystemUIServer.plist
+/System/Library/LaunchAgents/com.apple.cfprefsd.xpc.agent.plist
+/System/Library/LaunchAgents/com.apple.containermanagerd.plist
+/System/Library/LaunchAgents/com.apple.controlcenter.plist
+/System/Library/LaunchAgents/com.apple.coreservices.sharedfilelistd.plist
+/System/Library/LaunchAgents/com.apple.coreservices.uiagent.plist
+/System/Library/LaunchAgents/com.apple.distnoted.xpc.agent.plist
+/System/Library/LaunchAgents/com.apple.iconservices.iconservicesagent.plist
+/System/Library/LaunchAgents/com.apple.lsd.plist
+/System/Library/LaunchAgents/com.apple.pboard.plist
+/System/Library/LaunchAgents/com.apple.secinitd.plist
+/System/Library/LaunchAgents/com.apple.trustd.agent.plist
+/System/Library/LaunchAgents/com.apple.UserEventAgent-Aqua.plist
+/System/Library/LaunchAgents/com.apple.UserEventAgent-LoginWindow.plist
+/System/Library/LaunchAgents/com.apple.WindowManager.plist
+/System/Library/LaunchAgents/com.apple.notificationcenterui.plist
+/System/Library/LaunchAgents/com.apple.usernoted.plist
+/System/Library/LaunchAgents/com.apple.talagent.plist
+# the agent that draws the desktop picture on macOS 27 (com.apple.wallpaper.agent, Aqua only): macOS 13.5 had
+# none, its Dock drew it (Q127); without the seed the closure carries no file of WallpaperAgent.app
+/System/Library/LaunchAgents/com.apple.wallpaper.plist
+# the plug-in kit's daemon, which launches the app extensions (ExtensionKit's among them): without it launchd
+# answers "failed lookup: name = com.apple.pluginkit.pkd" to loginwindow and Finder (m27-b78). It is not what
+# kills WallpaperAgent (that is containermanagerd's answer 149, Q164). Its program is /usr/libexec/pkd; the
+# plist is in LaunchAgents and LimitLoadToSessionType keeps the daemon to the sessions of a user
+/System/Library/LaunchAgents/com.apple.pluginkit.pkd.plist
+# the services the session's agents ask for and launchd answers "No such process" (m27-b85, Q168): App Intents' linkd
+# (com.apple.linkd.autoShortcut, asked by WallpaperAgent ten minutes before its crash on the discovery service),
+# useractivityd (com.apple.coreservices.lsbestappsuggestionmanager.xpc, the Dock), dmd (com.apple.dmd.policy, the
+# Dock and Finder), FileProvider (com.apple.FileProvider: Finder's "received an error when listing providers,
+# attempting again" 69 times in twelve minutes) and the user agent of fontd (com.apple.fonts, the Dock and
+# ControlCenter). Their plists are in LaunchAgents on the volume; a Mac loads them with the session
+/System/Library/LaunchAgents/com.apple.linkd.plist
+/System/Library/LaunchAgents/com.apple.coreservices.useractivityd.plist
+/System/Library/LaunchAgents/com.apple.dmd.agent.plist
+/System/Library/LaunchAgents/com.apple.FileProvider.plist
+/System/Library/LaunchAgents/com.apple.fontd.useragent.plist

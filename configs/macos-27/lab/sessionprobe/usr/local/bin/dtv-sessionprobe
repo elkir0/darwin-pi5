@@ -1,0 +1,204 @@
+#!/bin/sh
+# dtv-sessionprobe: a lab probe of the macOS 27 root (configs/macos-27/lab, read-only): what runs, whether the
+# session of uid 501 exists, and how the memory holds, several times during the boot.
+#
+# Each pass is appended to /private/var/tmp/dtv-session.txt (never overwritten; scripts/harvest-boot.sh reads
+# /private/var/tmp after the boot) between `dtv session: begin <n> <epoch>` and `dtv session: end <n> <epoch>`:
+# date, the kernel's boot time and load (sysctl kern.boottime vm.loadavg: what uptime reads after its resolver),
+# the whole table of ps (with the state of each process), what is left of the RAM root (df -k /), the first 40
+# lines of `launchctl print gui/501` (its
+# error line as long as the domain does not exist: that is the information too), then a line per watched process,
+# read from the ps of the pass: `name pid=... uid=... etime=... state=...` or `name absent`. After the end of
+# the pass, for the file only, the measures that may not answer: vm_stat, the memory size and the swap use, what the kernel says of the CPU's instruction
+# set (hw.optional.arm.FEAT_SHA3, FEAT_SHA512, hw.cpusubtype), memory_pressure and uptime last (its resolver's
+# request to configd never came back in m27-b66, Q147). They come after the pass because `sysctl hw.memsize
+# vm.swapusage` never returned from m27-b70 to m27-b74: the pass went on polling it, no summary was written and
+# no second pass came (Q156). The measures get DTV_SESSION_MEASURE_LIMIT seconds (5) before their kill, the images
+# of opendirectoryd 60 (DTV_SESSION_ODIMAGES=0 does without them).
+#
+# The console a daemon gets early in the boot swallows its output for three to four minutes (m27-b40), as
+# dtv-logread met it: the file comes first, written as the pass goes, so that a pass cut short tells where it
+# stopped; then the pass goes to the console, each line tagged `dtv session <n>: ` (the file keeps its lines
+# untagged).
+#
+# DTV_SESSION_ODIMAGES=0 does without the images of opendirectoryd (the daemon's plist sets it since m27-b84): from
+# m27-b78 to m27-b83 the file of every boot ends at "measure 1: od_images" and no second pass came, so the table
+# of ps never showed a session.
+#
+# DTV_SESSION_DELAY seconds before the first pass (120), one pass every DTV_SESSION_INTERVAL seconds (120), at
+# most DTV_SESSION_MAX passes in the file (40). A command that fails leaves its error in the pass and the loop
+# goes on: nothing ends the loop but the boot. A command still running DTV_SESSION_LIMIT seconds after it
+# started (30) is killed and said so in the pass: /usr/bin/uptime never returned in m27-b66, and the passes
+# after the first never came. DTV_SESSION_OUT and DTV_SESSION_CONSOLE name the file and the console, for a run
+# on the bench's Mac. Every program run here is listed in lab/paths.txt.
+
+interval=${DTV_SESSION_INTERVAL:-120}
+case $interval in ''|*[!0-9]*) interval=120 ;; esac
+delay=${DTV_SESSION_DELAY:-120}
+case $delay in ''|*[!0-9]*) delay=120 ;; esac
+max=${DTV_SESSION_MAX:-40}
+case $max in ''|*[!0-9]*) max=40 ;; esac
+limit=${DTV_SESSION_LIMIT:-30}
+case $limit in ''|*[!0-9]*) limit=30 ;; esac
+# the limit of the measures after the pass, which are not waited for long
+measure_limit=${DTV_SESSION_MEASURE_LIMIT:-5}
+case $measure_limit in ''|*[!0-9]*) measure_limit=5 ;; esac
+# 1: the images mapped in opendirectoryd are written after the first pass
+odimages=${DTV_SESSION_ODIMAGES:-1}
+case $odimages in ''|*[!0-1]*) odimages=1 ;; esac
+out=${DTV_SESSION_OUT:-/private/var/tmp/dtv-session.txt}
+console=${DTV_SESSION_CONSOLE:-/dev/console}
+capture=${TMPDIR:-/tmp}/dtv-session.capture
+# the processes the summary follows; the name of a process is the last component of what ps prints for comm
+watched="WindowServer loginwindow Dock Finder SystemUIServer ControlCenter WallpaperAgent \
+pboard launchd lsd SecurityAgent authorizationhost"
+
+pass=
+after=
+keep=
+text=
+status=0
+ps_text=
+ps_status=0
+
+# line STRING: a line appended to the file and, until the pass has gone to the console ($after empty), kept
+# for it. A file that cannot be written gets one error from the shell per pass ($keep is cleared for the rest
+# of the pass).
+line() {
+    [ -n "$after" ] || pass="$pass$1
+"
+    [ -z "$keep" ] || printf '%s\n' "$1" >>"$out" || keep=
+}
+
+# run COMMAND...: the command's output and error, as lines of the pass; $status is its exit status, 137 for a
+# command killed at the limit. The loop asks the shell once a second whether the command still lives (a tick
+# costs seconds under the load of these boots: 150 of them for one command in m27-b70 to m27-b74), and never
+# waits for a command past the limit: one stuck in a kernel wait would take no signal.
+run() {
+    status=0
+    : >"$capture"
+    "$@" >"$capture" 2>&1 &
+    pid=$!
+    ticks=0
+    while kill -0 "$pid" 2>/dev/null && [ "$ticks" -lt "$limit" ]; do
+        /bin/sleep 1
+        ticks=$((ticks + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -9 "$pid" 2>/dev/null
+        status=137
+        line "hung: $* killed after $limit s"
+        # not waited for: a command stuck in a kernel wait takes no signal, and the wait would never return
+    else
+        wait "$pid" || status=$?
+    fi
+    text=$(cat "$capture" 2>/dev/null)
+    line "$text"
+}
+
+# measure COMMAND...: run, with a line first that names the command: in m27-b75 nothing followed "measures 1",
+# and the file could not say which measure never answered nor whether the one before it was killed
+measure() {
+    line "dtv session: measure $n: $*"
+    run "$@"
+}
+
+# the images mapped in opendirectoryd, the executable regions first, then the files it has open that are not
+# frameworks of the cache: a frame of the backtrace of its crash of the login (m27-b70 to m27-b74) sits in an image
+# that is neither the dyld cache nor the executable, and neither the crash line nor the samples name it
+od_images() {
+    odpid=$(/usr/bin/pgrep -x opendirectoryd | /usr/bin/sed -n '1p')
+    if [ -z "$odpid" ]; then
+        echo "opendirectoryd: absent"
+    else
+        echo "opendirectoryd: pid $odpid"
+        /usr/bin/vmmap "$odpid" 2>&1 | /usr/bin/grep -E 'r-x' | /usr/bin/sed -n '1,120p'
+        /usr/sbin/lsof -p "$odpid" 2>&1 |
+            /usr/bin/grep -v -E '/System/Library/(PrivateFrameworks|Frameworks)/|dyld_shared_cache' | /usr/bin/sed -n '1,80p'
+    fi
+}
+
+# the head of the session domain of uid 501: launchctl's error line while the domain does not exist
+session_domain() {
+    /bin/launchctl print gui/501 2>&1 | /usr/bin/sed -n '1,40p'
+}
+
+# the line per watched process, read from the ps table of the pass ($ps_text): `name pid=... uid=... etime=...
+# state=...` for each process found, `name absent` for the others (the state is ps's: U is a wait no signal
+# ends, as `sysctl hw.memsize vm.swapusage` in m27-b70 to m27-b74)
+summary() {
+    found=
+    while read -r pid _ uid etime state comm; do
+        name=${comm##*/}
+        for w in $watched; do
+            # ps prints a program's path, or only p_comm when it cannot read a process's arguments: that is
+            # cut at 16 characters (MAXCOMLEN), and authorizationhost is then authorizationhos
+            if [ "$name" = "$w" ] || { [ "${#name}" -eq 16 ] && [ "${w#"$name"}" != "$w" ]; }; then
+                found="$found
+$w $pid $uid $etime $state"
+            fi
+        done
+    done <<EOF
+$ps_text
+EOF
+    [ "$ps_status" -eq 0 ] || line "ps exited $ps_status: the summary is read from what it printed"
+    for w in $watched; do
+        hit=
+        while read -r wname wpid wuid wetime wstate; do
+            [ "$wname" = "$w" ] || continue
+            line "$w pid=$wpid uid=$wuid etime=$wetime state=$wstate"
+            hit=1
+        done <<EOF
+$found
+EOF
+        [ -n "$hit" ] || line "$w absent"
+    done
+}
+
+/bin/sleep "$delay"
+# the passes already in the file count, so that a pass keeps its number if the daemon starts again
+n=$(/usr/bin/grep -c '^dtv session: begin ' "$out" 2>/dev/null) || n=0
+
+while :; do
+    if [ "$n" -lt "$max" ]; then
+        n=$((n + 1))
+        keep=1
+        pass=
+        line "dtv session: begin $n $(/bin/date +%s)"
+        run /bin/date
+        # what uptime reads from the kernel, read without it: its resolver's request to configd never
+        # came back in m27-b66 (Q147), so uptime runs last, under the limit
+        run /usr/sbin/sysctl kern.boottime vm.loadavg
+        run /bin/ps -axo pid,ppid,uid,etime,state,comm
+        ps_text=$text
+        ps_status=$status
+        # what is left of the RAM root: it holds 367 MiB free at its mount (m27-b80, m27-b83), and the end of a
+        # boot that opens a session is to be read against it
+        run /bin/df -k /
+        run session_domain
+        summary
+        line "dtv session: end $n $(/bin/date +%s)"
+        # then the console, every line tagged, so that the probe's lines can be taken out of the serial log
+        printf '%s' "$pass" | /usr/bin/sed "s/^/dtv session $n: /" >"$console" 2>&1
+        # the measures that may not answer, for the file only, after the pass
+        after=1
+        limit=$measure_limit
+        line "dtv session: measures $n $(/bin/date +%s)"
+        if [ "$odimages" = 1 ] && [ "$n" -eq 1 ]; then
+            limit=60
+            measure od_images
+            limit=$measure_limit
+        fi
+        measure /usr/bin/vm_stat
+        measure /usr/sbin/sysctl hw.memsize vm.swapusage
+        measure /usr/sbin/sysctl hw.optional.arm.FEAT_SHA3 hw.optional.arm.FEAT_SHA512 hw.cpusubtype
+        measure /usr/bin/memory_pressure
+        measure /usr/bin/uptime
+        line "dtv session: measured $n $(/bin/date +%s)"
+        after=
+        limit=${DTV_SESSION_LIMIT:-30}
+    fi
+    # what the guest writes reaches the disk before QEMU stops
+    /bin/sync
+    /bin/sleep "$interval"
+done

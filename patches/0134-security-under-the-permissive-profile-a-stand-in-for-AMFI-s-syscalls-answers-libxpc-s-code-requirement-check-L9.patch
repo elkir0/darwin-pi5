@@ -1,0 +1,170 @@
+From 7afb77506e5cf9bde600976f065ee04b32d91941 Mon Sep 17 00:00:00 2001
+From: x <x>
+Date: Tue, 15 Dec 2026 06:39:25 -0400
+Subject: [PATCH] security: under the permissive profile, a stand-in for AMFI's
+ syscalls answers libxpc's code requirement check (L9)
+
+macOS loads a MAC policy named "AMFI" from its own kext; this kernel
+loads AppleMobileFileIntegrity without calling its start, so the policy is
+not registered and every __mac_syscall("AMFI", ...) fails with ENOPOLICY.
+libxpc checks a code-signing requirement for the peer of a connection with
+call 102 (the code, the text of the requirement and a 0x404-byte result
+whose first word is an error code), takes the peer for a match when the
+call answers 0 and the code is 0, and asserts that the two agree: with no
+one to answer, the result stays as the caller zeroed it and the assertion
+kills the process. Dock sets a requirement on its peers from its own code:
+it aborted 17 times in m27-b77, with analyticsd (15) and AirPlayXPChelper
+(16), and the session of uid 501 had no desktop.
+
+In the macOS variant only, security/mac_dtv_amfi.c registers a policy of
+that name at early boot. Without dtv_permissive=1 every call answers
+ENOPOLICY, as before. Under the profile call 102 answers 0 and writes the
+error code 0 (every code matches every requirement: nothing is checked),
+call 103 (a NULL argument) answers 0, every other call ENOPOLICY; the
+first use prints "dtv: AMFI (code requirement answered match) permissive
+(ADR 0019)" and each call number is printed once with the process's name.
+docs/security-debt.md carries the row.
+
+Signed-off-by: x <x>
+---
+ security/conf/files     |   1 +
+ security/mac_dtv_amfi.c | 115 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 116 insertions(+)
+ create mode 100644 security/mac_dtv_amfi.c
+
+diff --git a/security/conf/files b/security/conf/files
+index 58c1b8f..d6c072c 100644
+--- a/security/conf/files
++++ b/security/conf/files
+@@ -12,6 +12,7 @@ security/mac_base.c					standard
+ security/mac_data.c					optional config_macf
+ security/mac_dtv_rootless.c				optional config_macf
+ security/mac_dtv_quarantine.c				optional config_macf
++security/mac_dtv_amfi.c					optional config_macf
+ security/mac_label.c					optional config_macf
+ security/mac_necp.c					optional config_macf
+ security/mac_process.c					optional config_macf
+diff --git a/security/mac_dtv_amfi.c b/security/mac_dtv_amfi.c
+new file mode 100644
+index 0000000..4173bb8
+--- /dev/null
++++ b/security/mac_dtv_amfi.c
+@@ -0,0 +1,115 @@
++/*
++ * A stand-in for the syscalls of macOS's "AMFI" MAC policy, in the macOS kext ABI variant and only
++ * under the permissive development profile of ADR 0019 (dtv_permissive=1).
++ *
++ * libxpc checks a code-signing requirement for the peer of a connection with
++ * __mac_syscall("AMFI", 102, &args), where args carries the code to check (32 bytes), the text of
++ * the requirement and the 0x404 bytes of a result whose first word is an error code
++ * (libxpc+0x471a0 of macOS 27.2.1). It takes the peer for a match when the call answers 0 and the
++ * code is 0 (AICMR_MATCH), and asserts that the two agree (libxpc+0x3c504). This kernel loads
++ * AppleMobileFileIntegrity without calling its start, so no policy named "AMFI" is registered and
++ * __mac_syscall finds no one to answer: ENOPOLICY, the result left as the caller zeroed it, and
++ * the assertion kills the process. Dock sets a requirement on its peers from its own code: it
++ * aborted 17 times in m27-b77, with analyticsd (15) and AirPlayXPChelper (16), and the session of
++ * uid 501 had no desktop.
++ *
++ * Under the profile: call 102 answers 0 with the error code 0 (every code matches every
++ * requirement), call 103 (a NULL argument) answers 0 and does nothing, every other call ENOPOLICY
++ * as before. Nothing is checked: the relaxation is a row of docs/security-debt.md. Without
++ * dtv_permissive=1 every call answers ENOPOLICY, as with no policy at all.
++ *
++ * Empty outside the variant; modelled on the stand-in for "Quarantine" of patch 0115
++ * (security/mac_dtv_quarantine.c).
++ */
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/errno.h>
++#include <kern/startup.h>
++#include <security/mac_internal.h>
++#include <security/mac_policy.h>
++
++/* osfmk/kern/dtv_permissive.c */
++extern int dtv_permissive_on(void);
++
++/* The argument of call 102, as libxpc builds it. */
++struct dtv_amfi_match_args {
++	uint8_t     code[32];       /* the code the requirement is checked against */
++	user_addr_t constraint;     /* the text of the requirement */
++	uint32_t    constraint_len;
++	uint32_t    reserved1;
++	user_addr_t result;         /* match_result: its error code, then a message */
++	uint32_t    result_len;
++	uint32_t    reserved2;
++};
++
++#define DTV_AMFI_CALL_MATCH    102    /* check a code against a requirement */
++#define DTV_AMFI_CALL_RELEASE  103    /* called with a NULL argument after the check */
++
++static int dtv_amfi_announced;
++static uint64_t dtv_amfi_seen[4];           /* the calls 0-255 already printed */
++
++static int
++dtv_amfi_syscall(struct proc *p, int call, user_addr_t arg)
++{
++	struct dtv_amfi_match_args args;
++	uint32_t match = 0;                      /* AICMR_MATCH */
++
++	if (!dtv_permissive_on()) {
++		return ENOPOLICY;
++	}
++	if (!dtv_amfi_announced) {
++		dtv_amfi_announced = 1;
++		printf("dtv: AMFI (code requirement answered match) permissive (ADR 0019)\n");
++	}
++	if (call >= 0 && call < 256 && !(dtv_amfi_seen[call / 64] & (1ULL << (call % 64)))) {
++		char name[32];
++
++		dtv_amfi_seen[call / 64] |= 1ULL << (call % 64);
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("dtv amfi: %s call %d\n", name, call);
++	}
++	switch (call) {
++	case DTV_AMFI_CALL_MATCH:
++		if (copyin(arg, &args, sizeof(args)) != 0) {
++			return EFAULT;
++		}
++		if (args.result == 0 || args.result_len < sizeof(match)) {
++			return 0;              /* the caller keeps the zeros it wrote */
++		}
++		return copyout(&match, args.result, sizeof(match)) == 0 ? 0 : EFAULT;
++	case DTV_AMFI_CALL_RELEASE:
++		return 0;
++	default:
++		return ENOPOLICY;
++	}
++}
++
++static const struct mac_policy_ops dtv_amfi_mac_ops = {
++	.mpo_policy_syscall = dtv_amfi_syscall,
++};
++
++/* Neither const nor static, for the reason of amfi_policy_conf (bsd/kern/amfi_static.c). */
++struct mac_policy_conf dtv_amfi_conf = {
++	.mpc_name = "AMFI",
++	.mpc_fullname = "DarwinTV: a stand-in for AMFI's syscalls under ADR 0019",
++	.mpc_ops = &dtv_amfi_mac_ops,
++};
++
++/* Before machine_lockdown(), like the "Quarantine" policy. */
++__startup_func
++static void
++dtv_amfi_policy_start(void)
++{
++	mac_policy_handle_t handle;
++	int error = mac_policy_register(&dtv_amfi_conf, &handle, NULL);
++
++	printf("dtv amfi: policy %s (%d)\n", error ? "NOT registered" : "registered", error);
++}
++
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, dtv_amfi_policy_start);
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-- 
+2.52.0
+

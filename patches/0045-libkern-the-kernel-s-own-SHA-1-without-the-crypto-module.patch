@@ -1,0 +1,346 @@
+From 9feb136d718cafd83e8a0e72f27dc1ea20c9f575 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:45:42 -0400
+Subject: [PATCH] libkern: the kernel's own SHA-1 without the crypto module
+
+SHA1Init(), SHA1Update() and SHA1Final() go through the crypto module's
+table, as the SHA-256 of patch 0026 and the MD5 of patch 0033 did.  The
+first interface Apple's launchd configures under QEMU ends in
+
+  Kernel data abort, far 0x28
+  SHA1Init (corecrypto_sha1.c:43), from in6_nigroup (in6_ifattach.c:650)
+
+far 0x28 is ccsha1_di, the sixth pointer of the NULL table.
+
+Without a table the three now compute the digest with the SHA-1 of
+libkern/crypto/sha1.c, written for this project from FIPS 180-4 (the
+secure hash standard), on the context of <libkern/crypto/sha1.h>.  The
+kernel image carries no other SHA-1, and none is taken from another
+project.  The result is the same on the same context, so the caller sees
+no difference; with a table the module is asked, as before.
+SHA1Final() clears the context, as the MD5 of patch 0033 does.
+
+The entry points are named dtv_sha1_*: <libkern/crypto/sha1.h> defines
+sha1_init(), sha1_loop() and sha1_result() as macros on the three of the
+module's interface.
+
+Checked on the host, the file compiled as it is: the vectors of FIPS
+180-4 (the empty message, "abc", the 56-byte and the 112-byte messages,
+and a million of the letter a); 16,720 digests equal to CommonCrypto's,
+of which 16,496 in two calls at every split, and every one also a byte
+at a time.
+
+What it changes, said: nothing that stood on the module's SHA-1 stands
+weaker.  In this kernel SHA-1 gives the node addresses of IPv6 their
+group (in6_nigroup), and feeds the key of MPTCP and the hash of
+IOPlatformExpert.  SHA-1 is no signature here, and was none with the
+module either.
+
+Under QEMU (virt machine), on the pruned copy of the system volume of
+tvOS 16.6 as the root: Apple's launchd completes its early boot ("Early
+boot complete. Continuing system boot."), enters bootstrap mode and
+leaves it without a daemon started.  It refuses the 636 job plists of
+the volume, one line each: "Caller specified a plist with bad
+ownership/permissions".  The kernel no longer stops.  The owners are
+the next patch of the series.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ libkern/conf/files                       |   1 +
+ libkern/crypto/corecrypto_sha1.c         |  55 ++++++--
+ libkern/crypto/sha1.c                    | 166 +++++++++++++++++++++++
+ libkern/libkern/crypto/crypto_internal.h |  10 ++
+ 4 files changed, 219 insertions(+), 13 deletions(-)
+ create mode 100644 libkern/crypto/sha1.c
+
+diff --git a/libkern/conf/files b/libkern/conf/files
+index c6fad3a..634d61b 100644
+--- a/libkern/conf/files
++++ b/libkern/conf/files
+@@ -96,6 +96,7 @@ libkern/crypto/corecrypto_sha2.c		standard
+ libkern/crypto/corecrypto_sha1.c		optional crypto
+ libkern/crypto/corecrypto_md5.c			optional crypto
+ libkern/crypto/md5.c				optional crypto
++libkern/crypto/sha1.c				optional crypto
+ libkern/crypto/corecrypto_des.c			optional crypto
+ libkern/crypto/corecrypto_aes.c			optional crypto
+ libkern/crypto/corecrypto_aesxts.c		optional crypto
+diff --git a/libkern/crypto/corecrypto_sha1.c b/libkern/crypto/corecrypto_sha1.c
+index 5fd982b..e05d322 100644
+--- a/libkern/crypto/corecrypto_sha1.c
++++ b/libkern/crypto/corecrypto_sha1.c
+@@ -37,36 +37,65 @@ SHA1ToDi(const struct ccdigest_info *di, SHA1_CTX *sha1_ctx, struct ccdigest_ctx
+ 	memcpy(ccdigest_state_ccn(di, di_ctx), sha1_ctx->h.b8, di->state_size);
+ }
+ 
++/*
++ * SHA1Init(), SHA1Update() and SHA1Final() go through the crypto module's
++ * table.  A kernel that boots without kexts has no table (g_crypto_funcs is
++ * NULL), and the SHA-1 of libkern/crypto/sha1.c stands in: on the same
++ * context, so that the caller sees no difference.  The kernel image has no
++ * other SHA-1.
++ */
++
+ void
+ SHA1Init(SHA1_CTX *ctx)
+ {
+-	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
+-	ccdigest_di_decl(di, di_ctx);
++	if (g_crypto_funcs == NULL) {
++		dtv_sha1_init(ctx);
++		return;
++	}
++
++	{
++		const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
++		ccdigest_di_decl(di, di_ctx);
+ 
+-	g_crypto_funcs->ccdigest_init_fn(di, di_ctx);
++		g_crypto_funcs->ccdigest_init_fn(di, di_ctx);
+ 
+-	DiToSHA1(di, di_ctx, ctx);
++		DiToSHA1(di, di_ctx, ctx);
++	}
+ }
+ 
+ void
+ SHA1Update(SHA1_CTX *ctx, const void *data, size_t len)
+ {
+-	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
+-	ccdigest_di_decl(di, di_ctx);
++	if (g_crypto_funcs == NULL) {
++		dtv_sha1_update(ctx, data, len);
++		return;
++	}
++
++	{
++		const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
++		ccdigest_di_decl(di, di_ctx);
+ 
+-	SHA1ToDi(di, ctx, di_ctx);
+-	g_crypto_funcs->ccdigest_update_fn(di, di_ctx, len, data);
+-	DiToSHA1(di, di_ctx, ctx);
++		SHA1ToDi(di, ctx, di_ctx);
++		g_crypto_funcs->ccdigest_update_fn(di, di_ctx, len, data);
++		DiToSHA1(di, di_ctx, ctx);
++	}
+ }
+ 
+ void
+ SHA1Final(void *digest, SHA1_CTX *ctx)
+ {
+-	const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
+-	ccdigest_di_decl(di, di_ctx);
++	if (g_crypto_funcs == NULL) {
++		dtv_sha1_final(digest, ctx);
++		return;
++	}
++
++	{
++		const struct ccdigest_info *di = g_crypto_funcs->ccsha1_di;
++		ccdigest_di_decl(di, di_ctx);
+ 
+-	SHA1ToDi(di, ctx, di_ctx);
+-	ccdigest_final(di, di_ctx, digest);
++		SHA1ToDi(di, ctx, di_ctx);
++		ccdigest_final(di, di_ctx, digest);
++	}
+ }
+ 
+ /* This is not publicised in header, but exported in libkern.exports */
+diff --git a/libkern/crypto/sha1.c b/libkern/crypto/sha1.c
+new file mode 100644
+index 0000000..09a9951
+--- /dev/null
++++ b/libkern/crypto/sha1.c
+@@ -0,0 +1,166 @@
++/*
++ * SHA-1 for a kernel without the crypto module.
++ *
++ * Written for DarwinTV from the algorithm of FIPS 180-4 (the secure hash
++ * standard), its sections 6.1 and 6.2: the kernel image carries no other
++ * SHA-1.  The block is read here a byte at a time, so that neither the
++ * alignment nor the byte order of the caller's buffer matters.
++ *
++ * The context is the one of <libkern/crypto/sha1.h>, as the crypto
++ * module's glue leaves it: the state (ABCDE) in h.b32[], the count of bytes
++ * hashed in c.b64[0], and the bytes not compressed yet in m.b8[].
++ * libkern/crypto/corecrypto_sha1.c calls these when no crypto module has
++ * registered its table.
++ */
++
++#include <libkern/libkern.h>
++#include <libkern/crypto/crypto_internal.h>
++
++#define SHA1_BLOCK_SIZE 64
++
++#define ROTATE_LEFT(x, n)       (((x) << (n)) | ((x) >> (32 - (n))))
++
++static uint32_t
++load32be(const unsigned char *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) |
++	       (uint32_t)p[3];
++}
++
++static void
++store32be(unsigned char *p, uint32_t x)
++{
++	p[0] = (unsigned char)(x >> 24);
++	p[1] = (unsigned char)(x >> 16);
++	p[2] = (unsigned char)(x >> 8);
++	p[3] = (unsigned char)(x);
++}
++
++/*
++ * Compress one block of SHA1_BLOCK_SIZE bytes into the state: the eighty
++ * rounds of FIPS 180-4, 6.1.2, on the schedule of its 6.1.1 (the sixteen
++ * words of the block, then each word the first one rotated one bit left).
++ */
++static void
++sha1_compress(uint32_t state[5], const unsigned char *block)
++{
++	uint32_t W[80];
++	uint32_t a, b, c, d, e, t;
++	unsigned int i;
++
++	for (i = 0; i < 16; i++) {
++		W[i] = load32be(block + 4 * i);
++	}
++	for (i = 16; i < 80; i++) {
++		W[i] = ROTATE_LEFT(W[i - 3] ^ W[i - 8] ^ W[i - 14] ^ W[i - 16], 1);
++	}
++
++	a = state[0];
++	b = state[1];
++	c = state[2];
++	d = state[3];
++	e = state[4];
++
++	for (i = 0; i < 80; i++) {
++		if (i < 20) {
++			/* Ch(b, c, d), K = 0x5a827999 */
++			t = ROTATE_LEFT(a, 5) + ((b & c) ^ (~b & d)) + e + 0x5a827999 + W[i];
++		} else if (i < 40) {
++			/* Parity(b, c, d), K = 0x6ed9eba1 */
++			t = ROTATE_LEFT(a, 5) + (b ^ c ^ d) + e + 0x6ed9eba1 + W[i];
++		} else if (i < 60) {
++			/* Maj(b, c, d), K = 0x8f1bbcdc */
++			t = ROTATE_LEFT(a, 5) + ((b & c) ^ (b & d) ^ (c & d)) + e + 0x8f1bbcdc +
++			    W[i];
++		} else {
++			/* Parity(b, c, d), K = 0xca62c1d6 */
++			t = ROTATE_LEFT(a, 5) + (b ^ c ^ d) + e + 0xca62c1d6 + W[i];
++		}
++		e = d;
++		d = c;
++		c = ROTATE_LEFT(b, 30);
++		b = a;
++		a = t;
++	}
++
++	state[0] += a;
++	state[1] += b;
++	state[2] += c;
++	state[3] += d;
++	state[4] += e;
++}
++
++void
++dtv_sha1_init(SHA1_CTX *ctx)
++{
++	ctx->c.b64[0] = 0;
++
++	/* The initial hash value, H(0) (FIPS 180-4, 5.3.1). */
++	ctx->h.b32[0] = 0x67452301;
++	ctx->h.b32[1] = 0xefcdab89;
++	ctx->h.b32[2] = 0x98badcfe;
++	ctx->h.b32[3] = 0x10325476;
++	ctx->h.b32[4] = 0xc3d2e1f0;
++}
++
++void
++dtv_sha1_update(SHA1_CTX *ctx, const void *data, size_t len)
++{
++	const unsigned char *input = data;
++	size_t index;
++
++	/* The number of bytes of the buffer in use: the count modulo 64. */
++	index = (size_t)(ctx->c.b64[0] % SHA1_BLOCK_SIZE);
++	ctx->c.b64[0] += len;
++
++	/* Enough to fill the buffer: compress it, with the caller's bytes. */
++	if (index + len >= SHA1_BLOCK_SIZE) {
++		size_t partLen = SHA1_BLOCK_SIZE - index;
++
++		memcpy(&ctx->m.b8[index], input, partLen);
++		sha1_compress(ctx->h.b32, ctx->m.b8);
++
++		input += partLen;
++		len -= partLen;
++		index = 0;
++
++		/* Whole blocks of what is left. */
++		while (len >= SHA1_BLOCK_SIZE) {
++			sha1_compress(ctx->h.b32, input);
++			input += SHA1_BLOCK_SIZE;
++			len -= SHA1_BLOCK_SIZE;
++		}
++	}
++
++	/* What is left waits for more. */
++	memcpy(&ctx->m.b8[index], input, len);
++}
++
++void
++dtv_sha1_final(unsigned char digest[SHA_DIGEST_LENGTH], SHA1_CTX *ctx)
++{
++	static const unsigned char padding[SHA1_BLOCK_SIZE] = { 0x80 };
++	unsigned char bits[8];
++	size_t index;
++	size_t padLen;
++	unsigned int i;
++	uint64_t count = ctx->c.b64[0];
++
++	/* The count of bits, most significant byte first (FIPS 180-4, 5.1.1). */
++	for (i = 0; i < 8; i++) {
++		bits[i] = (unsigned char)((count << 3) >> (56 - 8 * i));
++	}
++
++	/* A 1 bit, zeros up to 56 bytes modulo 64, then the count. */
++	index = (size_t)(count % SHA1_BLOCK_SIZE);
++	padLen = (index < 56) ? (56 - index) : (120 - index);
++	dtv_sha1_update(ctx, padding, padLen);
++	dtv_sha1_update(ctx, bits, sizeof(bits));
++
++	for (i = 0; i < 5; i++) {
++		store32be(&digest[4 * i], ctx->h.b32[i]);
++	}
++
++	/* The context is not reused after a digest. */
++	bzero(ctx, sizeof(*ctx));
++}
+diff --git a/libkern/libkern/crypto/crypto_internal.h b/libkern/libkern/crypto/crypto_internal.h
+index d1a63e9..ec7b4ce 100644
+--- a/libkern/libkern/crypto/crypto_internal.h
++++ b/libkern/libkern/crypto/crypto_internal.h
+@@ -47,6 +47,16 @@ extern void md5_init(MD5_CTX *ctx);
+ extern void md5_update(MD5_CTX *ctx, const void *data, unsigned int len);
+ extern void md5_final(unsigned char digest[MD5_DIGEST_LENGTH], MD5_CTX *ctx);
+ 
++/*
++ * SHA-1 on the legacy context (<libkern/crypto/sha1.h>) for a kernel without
++ * the crypto module: libkern/crypto/sha1.c, behind SHA1Init() and the
++ * others when g_crypto_funcs is NULL.
++ */
++#include <libkern/crypto/sha1.h>
++extern void dtv_sha1_init(SHA1_CTX *ctx);
++extern void dtv_sha1_update(SHA1_CTX *ctx, const void *data, size_t len);
++extern void dtv_sha1_final(unsigned char digest[SHA_DIGEST_LENGTH], SHA1_CTX *ctx);
++
+ __END_DECLS
+ 
+ #endif /*_CRYPTO_CRYPTO_INTERNAL_H_*/
+-- 
+2.52.0
+

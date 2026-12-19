@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "darwin-pi5"
+version = "0.0.1"
+description = "macOS userland on a Raspberry Pi 5, via a from-source XNU port"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT AND APSL-2.0" }
+authors = [{ name = "darwin-pi5 contributors" }]
+keywords = ["xnu", "darwin", "macos", "raspberry-pi-5", "bcm2712", "arm64"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apple Public Source License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Operating System Kernels",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "clang-format==23.1.5",
+    "mkdocs-material>=9.5",
+    "mypy>=1.11",
+    "pre-commit>=3.7",
+    "pytest>=8",
+    "ruff==0.17.3",
+    "shellcheck-py>=0.10.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["tools"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_configs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true

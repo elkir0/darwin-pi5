@@ -1,0 +1,282 @@
+From 10873395e1ebde7f97668e36a7e9c27a0cb8606f Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 150/157] kern: the trust cache runtime and its lock are
+ created early, before machine_lockdown(), and its interface checks and static
+ cache load wait in bsdinit_task() for Apple's AMFI, with bit 4 of
+ dtvapplesec= (ADR 0023)
+
+trust_cache_runtime_init() clears the runtime, which is
+SECURITY_READ_ONLY_LATE, initialises its lock, and panics when the
+img4 or AMFI interface is missing. With bit 8 Apple's AMFI registers its
+interface only in its IOService start, after IOBSD: run at the bit-4
+point of kernel_bootstrap_thread() the checks panicked ("amfi interface
+not available @kern_trustcache.c:589", m27-g3-13); run late, the
+clearing would write storage that lockdown has made read-only, and the
+query paths would take a lock not yet initialised.
+
+The function is split. trust_cache_runtime_early_init() runs in the
+bit-4 block of kernel_bootstrap_thread(), before lockdown: it clears the
+runtime through trustCacheInitializeRuntime() (an inline of the KDK's
+TrustCache/API.h that touches neither interface) and initialises the
+lock. trust_cache_runtime_check_interfaces() keeps the original panics.
+dtv_trust_cache_late_init() runs them, then load_static_trust_cache(),
+from bsdinit_task() after the wait for Apple's AMFI. Until then the
+query paths answer KERN_NOT_FOUND instead of dereferencing a NULL amfi.
+The layout of AMFI 27.2.1's TrustCache_t (0x20 bytes) is the patched
+KDK header that scripts/xnu/deps.sh lays in the repository. Under
+DARWIN_TV_KEXT_ABI_MACOSX.
+
+Measured: "attempting to load 1 external trust cache modules", "loaded
+external trust cache module: 0", "dtv: the trust cache runtime is up,
+before launchd" (m27-g3-19 to m27-g3-22).
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/bsd_init.c        |  7 ++-
+ bsd/kern/kern_trustcache.c | 96 ++++++++++++++++++++++++++++++++++++++
+ osfmk/kern/startup.c       | 60 +++++++++++++++++++++---
+ 3 files changed, 155 insertions(+), 8 deletions(-)
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index b3d828c..df25d92 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1185,14 +1185,16 @@ bsdinit_task(void)
+ 	 * DarwinTV (ADR 0023): with bit 8 of dtvapplesec=, __PLK_DATA_CONST and __DATA_CONST stayed
+ 	 * writable past machine_lockdown() for Apple's AMFI start (osfmk/arm64/arm_vm_init.c).
+ 	 * Wait, at most 30 s, for Apple's AMFI policy to register -- its IOService start runs on
+-	 * the IOKit configuration thread and may still be running.  Then make both segments
+-	 * read-only again, before launchd.  The policy list is read the
++	 * the IOKit configuration thread and may still be running.  Then bring the trust cache
++	 * runtime up (bit 4, osfmk/kern/startup.c), which also needs Apple's AMFI interface, and
++	 * make both segments read-only again, all before launchd.  The policy list is read the
+ 	 * way the framework itself reads it.  The match is on the full name as well as the short
+ 	 * one: our own stand-in for AMFI's syscalls also registers a policy named "AMFI"
+ 	 * (security/mac_dtv_amfi.c), with a "DarwinTV: ..." full name, so the short name alone
+ 	 * would not prove Apple's.
+ 	 */
+ 	{
++		extern void dtv_trust_cache_late_init(void);
+ 		extern void dtv_static_data_lockdown(void);
+ 
+ 		if (dtv_applesec_on(DTV_APPLESEC_AMFI)) {
+@@ -1216,6 +1218,7 @@ bsdinit_task(void)
+ 			    amfi_registered ? "yes" : "no", amfi_registered ? waited_ms : 30000u);
+ #endif /* CONFIG_MACF */
+ 		}
++		dtv_trust_cache_late_init();
+ 		if (dtv_applesec_on(DTV_APPLESEC_AMFI)) {
+ 			dtv_static_data_lockdown();
+ 		}
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index 4b1e8a9..b80998e 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -603,6 +603,80 @@ trust_cache_runtime_init(void)
+ 	lck_rw_init(&trust_cache_rt_lock, &trust_cache_lck_grp, 0);
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* osfmk/kern/startup.c, in kernel_bootstrap_thread() with bit 4 of dtvapplesec= */
++extern void trust_cache_runtime_early_init(void);
++/* osfmk/kern/startup.c, in dtv_trust_cache_late_init() just before load_static_trust_cache() */
++extern void trust_cache_runtime_check_interfaces(void);
++
++/*
++ * DarwinTV (ADR 0023): the part of trust_cache_runtime_init() that needs no interface, split
++ * out so that it can run early, in kernel_bootstrap_thread() with bit 4 of dtvapplesec= (before
++ * machine_lockdown(), while trust_cache_rt_storage is still writable).
++ * trustCacheInitializeRuntime() is a static inline of <TrustCache/API.h>: it memsets both
++ * structures, sets runtime->mutableRT and the image4 runtime passed as a parameter
++ * (IMG4_RUNTIME_DEFAULT, a static of the kernel, not the img4if interface), so it touches
++ * neither the AMFI nor the Image4 interface.  With the runtime and its lock initialized from
++ * the start, the queries Apple's AMFI makes from its IOService start (after IOBSD) take an
++ * initialized lock and walk an empty runtime, answering "not found", instead of blocking that
++ * thread on an uninitialized lock (m27-g3-16: disk0s2 never attached, "Failed to mount root
++ * device").
++ */
++void
++trust_cache_runtime_early_init(void)
++{
++	bool allow_second_static_cache = false;
++	bool allow_engineering_caches = false;
++	bool allow_legacy_caches = false;
++
++#if CONFIG_SECOND_STATIC_TRUST_CACHE
++	allow_second_static_cache = true;
++#endif
++
++#if TRUST_CACHE_INCLUDE_INTERNAL_CODE
++	allow_engineering_caches = true;
++#endif
++
++#ifdef XNU_PLATFORM_BridgeOS
++	allow_legacy_caches = true;
++#endif
++
++	trustCacheInitializeRuntime(
++	    trust_cache_rt,
++	    trust_cache_mut_rt,
++	    allow_second_static_cache,
++	    allow_engineering_caches,
++	    allow_legacy_caches,
++	    IMG4_RUNTIME_DEFAULT);
++
++	/* Initialize the read-write lock */
++	lck_rw_init(&trust_cache_rt_lock, &trust_cache_lck_grp, 0);
++}
++
++/*
++ * DarwinTV (ADR 0023): the interface checks of trust_cache_runtime_init(), to run late, in
++ * dtv_trust_cache_late_init() (osfmk/kern/startup.c) just before load_static_trust_cache(): by
++ * then Apple's AMFI has registered its interface in its IOService start.  The panics are the
++ * original ones; without bit 8 of dtvapplesec= the "stale" panic is the expected, measured
++ * behaviour (m27-g3-12).
++ */
++void
++trust_cache_runtime_check_interfaces(void)
++{
++	/* Image4 interface needs to be available */
++	if (img4if == NULL) {
++		panic("image4 interface not available");
++	}
++
++	/* AMFI interface needs to be available */
++	if (amfi == NULL) {
++		panic("amfi interface not available");
++	} else if (amfi->TrustCache.version < 2) {
++		panic("amfi interface is stale: %u", amfi->TrustCache.version);
++	}
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ static kern_return_t
+ xnu_unload_trust_cache(__unused uuid_t uuid)
+ {
+@@ -742,6 +816,17 @@ xnu_query_trust_cache(
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): with bit 8 of dtvapplesec=, Apple's AMFI registers its interface
++	 * only in its IOService start, after IOBSD; until then amfi is NULL, and the query
++	 * answers "not found" instead of dereferencing it.
++	 */
++	if (amfi == NULL) {
++		return KERN_NOT_FOUND;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ 	/* Lock the runtime as shared */
+ 	lck_rw_lock_shared(&trust_cache_rt_lock);
+ 
+@@ -773,6 +858,17 @@ xnu_check_trust_cache_runtime_for_uuid(
+ {
+ 	kern_return_t ret = KERN_DENIED;
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): with bit 8 of dtvapplesec=, Apple's AMFI registers its interface
++	 * only in its IOService start, after IOBSD; until then amfi is NULL, and the check
++	 * answers "not found" instead of dereferencing it.
++	 */
++	if (amfi == NULL) {
++		return KERN_NOT_FOUND;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ 	/* Lock the runtime as shared */
+ 	lck_rw_lock_shared(&trust_cache_rt_lock);
+ 
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 8451dbc..6396455 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -196,6 +196,13 @@ extern void sdt_early_init(void);
+ /* osfmk/kern/dtv_permissive.c (ADR 0023): bit 4 of dtvapplesec= asks for the trust cache runtime */
+ #define DTV_APPLESEC_TRUSTCACHE 0x4u
+ extern int dtv_applesec_on(unsigned int bit);
++extern unsigned int dtv_applesec(void);
++
++/* bsd/kern/bsd_init.c, in bsdinit_task() between the AMFI wait and dtv_static_data_lockdown() */
++extern void dtv_trust_cache_late_init(void);
++/* bsd/kern/kern_trustcache.c (ADR 0023): the interface-free part of trust_cache_runtime_init(), and its checks */
++extern void trust_cache_runtime_early_init(void);
++extern void trust_cache_runtime_check_interfaces(void);
+ #endif
+ 
+ // libkern/OSKextLib.cpp
+@@ -881,14 +888,20 @@ kernel_bootstrap_thread(void)
+ 	/*
+ 	 * DarwinTV (ADR 0023): on the macOS route the boot may bring the runtime up after all, with
+ 	 * bit 4 of dtvapplesec= -- the runtime asks for AppleImage4's interface (bit 2), and the
+-	 * static trust cache comes from the loader through /chosen/memory-map/TrustCache.  Without
+-	 * the bit the board keeps its behaviour: no runtime, no trust cache, no panic.
++	 * static trust cache comes from the loader through /chosen/memory-map/TrustCache.  With the
++	 * bit, the runtime is initialized here, before machine_lockdown() (trust_cache_rt_storage is
++	 * read-only late): an empty runtime with mutableRT set, and the lock initialized
++	 * (trust_cache_runtime_early_init(), bsd/kern/kern_trustcache.c), so that the queries Apple's
++	 * AMFI makes from its IOService start (after IOBSD) walk an empty runtime instead of taking
++	 * an uninitialized lock (m27-g3-16).  What still needs Apple's AMFI interface -- the interface
++	 * checks and the static trust cache load -- waits until before launchd,
++	 * dtv_trust_cache_late_init() (m27-g3-13 panicked on "amfi interface not available").
++	 * Without the bit the board keeps its behaviour: no runtime, no trust cache, no panic.
+ 	 */
+ 	if (dtv_applesec_on(DTV_APPLESEC_TRUSTCACHE)) {
+-		kernel_bootstrap_log("trust_cache_init");
+-
+-		trust_cache_runtime_init();
+-		load_static_trust_cache();
++		printf("dtv: the trust cache runtime waits for Apple's AMFI, until before launchd (dtvapplesec=0x%x, ADR 0023)\n",
++		    dtv_applesec());
++		trust_cache_runtime_early_init();
+ 	}
+ #endif
+ 
+@@ -976,6 +989,41 @@ kernel_bootstrap_thread(void)
+ 	/*NOTREACHED*/
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV (ADR 0023): finish bringing the trust cache runtime up just before launchd, with
++ * bit 4 of dtvapplesec=.  Called from bsdinit_task() (bsd/kern/bsd_init.c), after the wait for
++ * Apple's AMFI policy.  The runtime itself was initialized early, in kernel_bootstrap_thread()
++ * (trust_cache_runtime_early_init()); what is left needs the interfaces: the checks of
++ * trust_cache_runtime_init() (trust_cache_runtime_check_interfaces(),
++ * bsd/kern/kern_trustcache.c) -- Apple's AppleMobileFileIntegrity registers its interface only in
++ * its IOService start, after IOBSD -- and load_static_trust_cache(), which loads the modules of
++ * /chosen/memory-map/TrustCache through that interface.  The region is still intact at that
++ * point: arm_vm_prot_init() folds it into segEXTRADATA, below segLOWEST, mapped RNX and never
++ * freed by arm_vm_prot_finalize(); neither function is __startup_func, so their code is still
++ * mapped.  Once only.  Without bit 8 the wait does not run and Apple's AMFI never registers its
++ * interface: the call still happens, and the "amfi interface is stale" panic of the checks is
++ * then the expected, measured behaviour (m27-g3-12).
++ */
++void
++dtv_trust_cache_late_init(void)
++{
++	static int dtv_trust_cache_late_done;
++
++	if (dtv_trust_cache_late_done || !dtv_applesec_on(DTV_APPLESEC_TRUSTCACHE)) {
++		return;
++	}
++	dtv_trust_cache_late_done = 1;
++
++	printf("dtv: the trust cache runtime starts now, before launchd (dtvapplesec=0x%x, ADR 0023)\n",
++	    dtv_applesec());
++	trust_cache_runtime_check_interfaces();
++	load_static_trust_cache();
++	printf("dtv: the trust cache runtime is up, before launchd (dtvapplesec=0x%x, ADR 0023)\n",
++	    dtv_applesec());
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ /*
+  *	secondary_cpu_main:
+  *
+-- 
+2.52.0
+

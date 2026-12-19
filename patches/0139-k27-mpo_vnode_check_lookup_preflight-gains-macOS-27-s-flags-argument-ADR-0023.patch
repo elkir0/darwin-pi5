@@ -1,0 +1,69 @@
+From 46d6c6bf55ae2160b2ec28d847c58ac876160c0d Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 18:30:45 -0400
+Subject: [PATCH 139/143] k27: mpo_vnode_check_lookup_preflight gains macOS
+ 27's flags argument (ADR 0023)
+
+Port of the OnePlus Pad 2 Pro port's patch 33/40, "k27:
+mpo_vnode_check_lookup_preflight gains macOS 27's flags"
+(yzddmr6/onepluspad-2pro-macos 5c7882b,
+kernel/patches/xnu-12377.121.6/droidvm, APSL-2.0), as it is.
+
+macOS 27's Sandbox implements the lookup preflight hook with one more
+argument, the lookup flags (it reads bits 0-4), before the PAC type
+discriminator. The kernel passes 0, as upstream does.
+
+Assisted-by: Mistral Vibe (Mistral Large 4), reviewed by Claude
+Signed-off-by: x <x@x>
+---
+ security/mac_policy.h | 7 ++++++-
+ security/mac_vfs.c    | 2 +-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/security/mac_policy.h b/security/mac_policy.h
+index d1115d9..fea8a5c 100644
+--- a/security/mac_policy.h
++++ b/security/mac_policy.h
+@@ -4441,6 +4441,8 @@ typedef int mpo_vnode_check_listextattr_t(
+  *  @param dlabel Policy label for dvp
+  *  @param path Path being looked up
+  *  @param pathlen Length of path in bytes
++ *  @param flags Lookup flags (macOS 27 adds this argument; bits 0-4 are read
++ *  by its Sandbox)
+  *
+  *  Determine whether the subject identified by the credential can perform
+  *  a lookup of the passed path relative to the passed directory vnode.
+@@ -4452,13 +4454,16 @@ typedef int mpo_vnode_check_listextattr_t(
+  *  @note The path may contain untrusted input.  If approved, lookup proceeds
+  *  on the path; if a component is found to be a symlink then this hook is
+  *  called again with the updated path.
++ *
++ *  Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0033-k27-mpo_vnode_check_lookup_preflight-gains-macOS-27-.patch (APSL-2.0)
+  */
+ typedef int mpo_vnode_check_lookup_preflight_t(
+ 	kauth_cred_t cred,
+ 	struct vnode *dvp,
+ 	struct label *dlabel,
+ 	const char *path,
+-	size_t pathlen
++	size_t pathlen,
++	int flags       /* k27: macOS 27 adds this (lookup flags, bits 0-4 read by its Sandbox); the PAC type discriminator follows it */
+ 	);
+ 
+ /**
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index a2655d1..a1d8557 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -1602,7 +1602,7 @@ mac_vnode_check_lookup_preflight(vfs_context_t ctx, struct vnode *dvp,
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(50, dvp);
+-	MAC_CHECK(vnode_check_lookup_preflight, cred, dvp, mac_vnode_label(dvp), path, pathlen);
++	MAC_CHECK(vnode_check_lookup_preflight, cred, dvp, mac_vnode_label(dvp), path, pathlen, 0); /* k27: macOS 27's flags argument, passed 0; Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0033-k27-mpo_vnode_check_lookup_preflight-gains-macOS-27-.patch (APSL-2.0) */
+ 	VFS_KERNEL_DEBUG_END1(50, dvp);
+ 	return error;
+ }
+-- 
+2.52.0
+

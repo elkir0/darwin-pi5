@@ -1,0 +1,46 @@
+# The fonts of a Latin desktop (guest paths, read from Apple's system volume by the closure's --include-file).
+# The closure follows code, not data, and the root held no font at all until m27-b86: without fontd the session
+# went on (a look-up that answers "No such process" is a failure CoreText absorbs), but once the user agent of
+# fontd is launched (m27-b86) fontd answers an error to each request and CoreText ends Finder on
+# "*** -[__NSDictionaryM __setObject:forKey:]: object cannot be nil (key: NSLocalizedFailureReason)" in
+# -[NSFont bestMatchingFontForCharacters:length:attributes:actualCoveredLength:] (four SIGABRT, relaunches by
+# launchd); iconservicesagent fails a precondition of RenderBox before each of its aborts on this root.
+# The volume's /System/Library/Fonts weighs 564 MiB (129 in Supplemental). The root of the lab is a RAM disk,
+# wired whole: 10.5 GiB of the 12.96 GiB of the guest in m27-b86, 9% free. The list therefore keeps the system
+# font, the Latin families and the fallback fonts (33 files, 48 MiB) and leaves out the files above 12 MiB
+# (Apple Color Emoji, 183 MiB; the two STHeiti; AppleSDGothicNeo; the Hiragino of Japan; DecoTypeNastaleeqUrdu;
+# AquaKana), the fonts of the other scripts and Supplemental. On a root that is not in RAM the tree
+# /System/Library/Fonts/ is the whole of it (the Pi 5's root, on its card).
+/System/Library/Fonts/SFNS.ttf
+/System/Library/Fonts/SFNSItalic.ttf
+/System/Library/Fonts/SFNSRounded.ttf
+/System/Library/Fonts/SFNSMono.ttf
+/System/Library/Fonts/SFNSMonoItalic.ttf
+/System/Library/Fonts/SFCompact.ttf
+/System/Library/Fonts/SFCompactItalic.ttf
+/System/Library/Fonts/SFCompactRounded.ttf
+/System/Library/Fonts/SFCamera.ttf
+/System/Library/Fonts/Helvetica.ttc
+/System/Library/Fonts/HelveticaNeue.ttc
+/System/Library/Fonts/LucidaGrande.ttc
+/System/Library/Fonts/Geneva.ttf
+/System/Library/Fonts/Monaco.ttf
+/System/Library/Fonts/Menlo.ttc
+/System/Library/Fonts/Courier.ttc
+/System/Library/Fonts/Times.ttc
+/System/Library/Fonts/NewYork.ttf
+/System/Library/Fonts/NewYorkItalic.ttf
+/System/Library/Fonts/Avenir.ttc
+/System/Library/Fonts/Avenir Next.ttc
+/System/Library/Fonts/Avenir Next Condensed.ttc
+/System/Library/Fonts/Palatino.ttc
+/System/Library/Fonts/Optima.ttc
+/System/Library/Fonts/MarkerFelt.ttc
+/System/Library/Fonts/Noteworthy.ttc
+/System/Library/Fonts/ADTNumeric.ttc
+/System/Library/Fonts/Apple Symbols.ttf
+/System/Library/Fonts/CJKSymbolsFallback.ttc
+/System/Library/Fonts/Symbol.ttf
+/System/Library/Fonts/ZapfDingbats.ttf
+/System/Library/Fonts/LastResort.otf
+/System/Library/Fonts/Keyboard.ttf

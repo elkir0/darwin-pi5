@@ -1,0 +1,45 @@
+darwin-pi5
+Copyright (c) 2026 DarwinTV contributors and darwin-pi5 contributors
+
+darwin-pi5 was imported on 2026-12-11 from DarwinTV, whose code it carries under
+the same licences. It is an independent research project. It is not affiliated with or
+endorsed by Apple Inc., Raspberry Pi Ltd., or the authors of the projects it
+references. "Apple", "Apple TV", "tvOS", "macOS", "Mac", "Darwin", "XNU", "iPhone" and
+"Raspberry Pi" are named only to describe what the code works with.
+
+Licensing
+---------
+This repository holds work under several licences. REUSE.toml maps every file.
+
+- The original code and documentation: MIT (LICENSE).
+- The kernel patches, patches/*.patch: APSL-2.0 (LICENSE.APSL), because they modify
+  Apple's XNU. Those ported from MIT or BSD-2-Clause-Patent projects keep their
+  upstream notice; patches/README.md has the table.
+- tools/gpu/metal/: APSL-2.0 for the files imported from HakiOS, as their headers
+  say; MIT for the others.
+- tools/gpu/air/: MIT, imported from HakiOS.
+- tools/gpu/mesa-patches/: MIT, as the Mesa files they modify.
+
+The texts and the origins are in THIRD_PARTY_LICENSES.md.
+
+No Apple firmware, IPSW, kernelcache, device tree, userland, keys, certificates,
+or activation material is distributed in this repository. You supply your own
+from your own devices.
+
+References and prior art
+------------------------
+- apple-oss-distributions/xnu (APSL-2.0)
+- tansanrao/xnu and tansanrao/xnu-on-pi (research references)
+- dipa-studio/ios-sweet (MIT): kernel patches ported, listed in patches/README.md
+- UniXNU/XnuPrelink (BSD-2-Clause-Patent): patches 0037 and 0038
+- yzddmr6/onepluspad-2pro-macos (APSL-2.0 patches): patches 0137 to 0140
+- Cam396/ProjectMalum (MIT): code and fixes credited in the files that use them,
+  Mesa patches 0011 to 0014 among them
+- oosexgang/hakios-xnu-kernel (MIT + APSL-2.0): tools/gpu/air/ (MIT) and
+  tools/gpu/metal/ (APSL-2.0; its air_metal.h MIT) are imported from it and patch
+  0071 is ported from it (APSL-2.0), with HakiOS's notices kept
+- Mesa (MIT): fetched and patched by tools/gpu/mesa-patches/; patch 0069 carries
+  a subset of its v3d_drm.h, the Linux DRM uapi header (MIT, Copyright Broadcom)
+- apple-oss-distributions/msdosfs (APSL-2.0): patch 0034 carries its kernel
+  sources with Apple's notices and the BSD notices of TooLs GmbH and Paul Popelka
+- Raspberry Pi documentation and the Raspberry Pi Linux device trees

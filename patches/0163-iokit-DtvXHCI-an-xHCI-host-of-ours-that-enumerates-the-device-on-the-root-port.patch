@@ -1,0 +1,2383 @@
+From c05c85de63b93cc898a0aff2a00fb41d6f7260a1 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 17 Dec 2026 17:28:22 -0400
+Subject: [PATCH 163/170] iokit: DtvXHCI, an xHCI host of ours that enumerates
+ the device on the root port
+
+Ported from DarwinTV patch 0103, written for xnu-8796, with the keyboard
+feed dropped: no hid/ include, no dtv_hid_keyboard_event, no ops->key
+callback.  DarwinTV 0102's DtvHIDKeyboard service is not ported either.
+
+- dtv_xhci.c/.h: the controller-agnostic core, kept: reset and start
+  (DCBAA and scratchpad buffers, a command ring, one event ring segment,
+  interrupter 0), port reset when not enabled, Enable Slot, Address
+  Device, the device and configuration descriptors, and dtv_xhci_poll().
+  What changed against DarwinTV 0103: dtv_xhci_attach_keyboard() is now
+  dtv_xhci_attach_device(), a probe that enumerates the first connected
+  root port, logs the device (vid:pid, speed, interface class) and gives
+  the slot back, so a class driver can address the device itself; a HID
+  interface is logged as not driven in this kernel; the boot-report
+  machinery (find_boot_keyboard, boot_report_diff, the interrupt ring and
+  the report buffer) is gone, and dtv_xhci_parse_config() walks the
+  configuration descriptor in its place.
+- dtv_pcie_ecam.c/.h: find a function by class code on bus 0 of an ECAM,
+  size and assign its BAR0 in a window, enable memory space and bus
+  master.
+- DtvXHCI.cpp: a service on IOResources; off with dtvxhci=0, and off when
+  the device tree has no pci-host-ecam-generic node (the Pi 5 today).  It
+  reads the node's four 64-bit properties (ecam-base, ecam-size,
+  mem32-base, mem32-size -- the schema tools/adt writes, kept exactly),
+  maps bus 0 of the ECAM, finds class 0x0C0330, assigns BAR0 in the mem32
+  window, and polls the core every 8 ms from a kernel thread.  DMA memory
+  is physically contiguous and write-combined; kIOMapInhibitCache maps
+  Device memory, where the core's memset() of its rings faults (DC ZVA).
+
+The personality is added in iokit/KernelConfigTables.cpp and the sources
+in iokit/conf/files.arm64.
+
+Signed-off-by: x <x@x>
+---
+ iokit/Kernel/arm/DtvXHCI.cpp     |  438 ++++++++++++
+ iokit/Kernel/arm/dtv_pcie_ecam.c |  182 +++++
+ iokit/Kernel/arm/dtv_pcie_ecam.h |  130 ++++
+ iokit/Kernel/arm/dtv_xhci.c      | 1138 ++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_xhci.h      |  382 ++++++++++
+ iokit/KernelConfigTables.cpp     |    5 +
+ iokit/conf/files.arm64           |    3 +
+ 7 files changed, 2278 insertions(+)
+ create mode 100644 iokit/Kernel/arm/DtvXHCI.cpp
+ create mode 100644 iokit/Kernel/arm/dtv_pcie_ecam.c
+ create mode 100644 iokit/Kernel/arm/dtv_pcie_ecam.h
+ create mode 100644 iokit/Kernel/arm/dtv_xhci.c
+ create mode 100644 iokit/Kernel/arm/dtv_xhci.h
+
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+new file mode 100644
+index 0000000..babace8
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -0,0 +1,438 @@
++/*
++ * Built-in xHCI host service (DtvXHCI) for the BCM2712 kernel in darwin-pi5:
++ * the kernel glue that runs the controller-agnostic xHCI core of
++ * iokit/Kernel/arm/dtv_xhci.c on the PCIe host of the QEMU `virt` machine.
++ *
++ * What this file does, on IOResources (its personality, its own
++ * IOMatchCategory, is in iokit/KernelConfigTables.cpp, BCM2712 only):
++ *   - off when the boot argument dtvxhci=0 says so; off too when the
++ *     device tree has no `pci-host-ecam-generic` node (the Raspberry Pi
++ *     5's tree has none);
++ *   - otherwise reads the node's four 64-bit properties (ecam-base,
++ *     ecam-size, mem32-base, mem32-size), maps bus 0 of the ECAM (1 MiB,
++ *     E/§7.2.2) with pe_arm_io_map(), and lets dtv_pcie_ecam.c find the
++ *     xHCI controller (class 0x0C0330), size, assign and enable its BAR0
++ *     in the mem32 window (no firmware assigns BARs on the bench; bus
++ *     address = physical address there);
++ *   - maps BAR0 and starts one kernel thread that runs the core with
++ *     irq=false: it polls.  start() never blocks on USB.
++ *
++ * The thread: dtv_xhci_start(), then, while no device is enumerated,
++ * dtv_xhci_attach_device() with a 500 ms sleep between failures (the
++ * reason logged once per distinct error), and dtv_xhci_poll() every 8 ms
++ * while one is.  A failed start is fatal: the thread logs and ends.  The
++ * core drives no device class here: a HID device is logged and left alone,
++ * the mass storage disk of patch 0164 claims its own slot.  Ported from
++ * DarwinTV patch 0103, whose keyboard feed (hid/dtv_hid.h,
++ * dtv_hid_keyboard_event) is not ported.
++ *
++ * DMA memory: physically contiguous, non-cacheable IOBufferMemoryDescriptor
++ * allocations, kept in a fixed table of 64 so dma_free can release them (the
++ * core allocates fewer).  Write-combined (Normal non-cacheable), not
++ * kIOMapInhibitCache: that one maps Device memory, where the memset() the
++ * core zeroes its rings and contexts with faults (DC ZVA, as DtvV3D notes)
++ * and so would any unaligned access.  The memory is not cached, so
++ * dma_to_device/dma_from_device are a dsb sy.
++ *
++ * Log, prefix "dtv xhci: " (the core logs under it too): the controller
++ * found (bus/dev/fn, VID:PID, BAR0 address and size), the thread started,
++ * the device enumerated and gone.
++ *
++ * QEMU `virt` only, until the Pi 5's PCIe host exists in a tree: the ECAM
++ * at 0x40_1000_0000, the window 0x1000_0000 + 0x2eff_0000, the xHCI
++ * (1b36:000d) at 00.2 behind the default NIC at 00.1, dma-coherent.
++ *
++ * Polling only: no interrupt is taken (the node's `interrupts` property is
++ * not read).
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712)
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOService.h>
++#include <IOKit/system.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <pexpert/arm/protos.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <stdarg.h>
++#include <string.h>
++
++#include "dtv_pcie_ecam.h"
++#include "dtv_xhci.h"
++
++#define DTV_XHCI_ECAM_BUS0_BYTES 0x100000u /* 1 MiB per bus (E/§7.2.2) */
++#define DTV_XHCI_DMA_MAX 64u		   /* the core allocates fewer than 64 buffers */
++#define DTV_XHCI_POLL_MS 8u		   /* dtv_xhci_poll() every 8 ms */
++#define DTV_XHCI_RETRY_MS 500u		   /* between two dtv_xhci_attach_device() */
++
++/* Singleton state, in static storage as DtvV3D keeps its hardware state. */
++static struct dtv_xhci dtv_xhci_state;
++static uintptr_t dtv_xhci_mmio; /* the BAR0 mapping, set before the thread starts */
++static volatile bool dtv_xhci_stop_flag;
++
++/* One DMA allocation: its descriptor, kept so dma_free can release it. */
++struct dtv_xhci_dma_slot {
++	IOBufferMemoryDescriptor *md;
++	void *va;
++	size_t size;
++	bool used;
++};
++static struct dtv_xhci_dma_slot dtv_xhci_dma_table[DTV_XHCI_DMA_MAX];
++
++/* --------------------------------------------------------------------------
++ * PCIe configuration space through the ECAM, in start()
++ * -------------------------------------------------------------------------- */
++
++static uint32_t dtv_xhci_pcie_rd32(void *ctx, uint32_t off)
++{
++	uint32_t val = *(volatile uint32_t *)((uintptr_t)ctx + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++static void dtv_xhci_pcie_wr32(void *ctx, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)((uintptr_t)ctx + off) = val;
++}
++
++static const struct dtv_pcie_ops dtv_xhci_pcie_ops = {
++    dtv_xhci_pcie_rd32,
++    dtv_xhci_pcie_wr32,
++};
++
++/* --------------------------------------------------------------------------
++ * xHCI core ops callbacks for XNU arm64
++ * -------------------------------------------------------------------------- */
++
++static uint32_t dtv_xhci_kern_rd32(void *ctx __unused, uint32_t off)
++{
++	uint32_t val = *(volatile uint32_t *)(dtv_xhci_mmio + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++static void dtv_xhci_kern_wr32(void *ctx __unused, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(dtv_xhci_mmio + off) = val;
++}
++
++static void *dtv_xhci_kern_dma_alloc(void *ctx __unused, size_t size, size_t align, uint64_t *bus)
++{
++	IOBufferMemoryDescriptor *md = NULL;
++	IOByteCount seg_len = 0;
++	addr64_t phys;
++	void *va;
++	size_t alloc_size;
++	vm_offset_t req_align;
++	uint32_t i;
++
++	if (size == 0 || bus == NULL) {
++		return NULL;
++	}
++
++	/* Non-cacheable, physically contiguous, as DtvV3D allocates for the GPU. */
++	alloc_size = (size + page_size - 1) & ~(size_t)(page_size - 1);
++	req_align = align > page_size ? (vm_offset_t)align : page_size;
++	md = IOBufferMemoryDescriptor::inTaskWithOptions(
++	    kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous |
++		kIOMemoryMapperNone | kIOMapWriteCombineCache,
++	    (vm_size_t)alloc_size, req_align);
++	if (md == NULL) {
++		return NULL;
++	}
++	phys = md->getPhysicalSegment(0, &seg_len, kIOMemoryMapperNone);
++	va = md->getBytesNoCopy();
++	if (phys == 0 || va == NULL || seg_len < size || (align > 1 && (phys & (align - 1)) != 0)) {
++		md->release();
++		return NULL;
++	}
++	for (i = 0; i < DTV_XHCI_DMA_MAX; i++) {
++		if (!dtv_xhci_dma_table[i].used) {
++			break;
++		}
++	}
++	if (i == DTV_XHCI_DMA_MAX) {
++		md->release();
++		return NULL;
++	}
++
++	/* Zeroed by words: the size is a multiple of four and the memory is not cached. */
++	volatile uint32_t *w = (volatile uint32_t *)va;
++	for (size_t j = 0; j < alloc_size / sizeof(uint32_t); j++) {
++		w[j] = 0;
++	}
++
++	dtv_xhci_dma_table[i].md = md;
++	dtv_xhci_dma_table[i].va = va;
++	dtv_xhci_dma_table[i].size = size;
++	dtv_xhci_dma_table[i].used = true;
++	*bus = phys;
++	return va;
++}
++
++static void dtv_xhci_kern_dma_free(void *ctx __unused, void *va, size_t size __unused)
++{
++	uint32_t i;
++
++	if (va == NULL) {
++		return;
++	}
++	for (i = 0; i < DTV_XHCI_DMA_MAX; i++) {
++		if (dtv_xhci_dma_table[i].used && dtv_xhci_dma_table[i].va == va) {
++			dtv_xhci_dma_table[i].md->release();
++			dtv_xhci_dma_table[i].md = NULL;
++			dtv_xhci_dma_table[i].va = NULL;
++			dtv_xhci_dma_table[i].size = 0;
++			dtv_xhci_dma_table[i].used = false;
++			return;
++		}
++	}
++}
++
++static void dtv_xhci_kern_dma_to_device(void *ctx __unused, const void *va __unused,
++					size_t len __unused)
++{
++	/* The DMA memory is not cached: the dsb sy orders the CPU's writes for the device. */
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void dtv_xhci_kern_dma_from_device(void *ctx __unused, const void *va __unused,
++					  size_t len __unused)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void dtv_xhci_kern_delay_us(void *ctx __unused, uint32_t us)
++{
++	if (us >= 1000u) {
++		IOSleep(us / 1000u);
++		us %= 1000u;
++	}
++	if (us > 0u) {
++		IODelay(us);
++	}
++}
++
++static uint64_t dtv_xhci_kern_now_us(void *ctx __unused)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000ULL;
++}
++
++static void __attribute__((format(printf, 2, 3))) dtv_xhci_kern_log(void *ctx __unused,
++								    const char *fmt, ...)
++{
++	va_list ap;
++	va_start(ap, fmt);
++	IOLogv(fmt, ap);
++	va_end(ap);
++}
++
++static const struct dtv_xhci_ops dtv_xhci_kern_ops = {
++    dtv_xhci_kern_rd32,	    dtv_xhci_kern_wr32,		 dtv_xhci_kern_dma_alloc,
++    dtv_xhci_kern_dma_free, dtv_xhci_kern_dma_to_device, dtv_xhci_kern_dma_from_device,
++    dtv_xhci_kern_delay_us, dtv_xhci_kern_now_us,	 dtv_xhci_kern_log,
++};
++
++/* --------------------------------------------------------------------------
++ * The thread: start the core, then attach and poll
++ * -------------------------------------------------------------------------- */
++
++static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
++{
++	int rc;
++	int last_err = 0;
++	bool was_present = false;
++
++	rc = dtv_xhci_start(&dtv_xhci_state, &dtv_xhci_kern_ops, NULL, false);
++	if (rc != DTV_XHCI_OK) {
++		IOLog("dtv xhci: start failed (%d), the thread ends\n", rc);
++		return;
++	}
++	IOLog("dtv xhci: thread started, polling\n");
++
++	while (!dtv_xhci_stop_flag) {
++		if (!dtv_xhci_state.device_present) {
++			rc = dtv_xhci_attach_device(&dtv_xhci_state);
++			if (rc == DTV_XHCI_OK) {
++				last_err = 0;
++			} else {
++				/* The reason once per distinct error, not at every retry. */
++				if (rc != last_err) {
++					last_err = rc;
++					IOLog("dtv xhci: no device yet (%d), retrying every %u "
++					      "ms\n",
++					      rc, (unsigned)DTV_XHCI_RETRY_MS);
++				}
++				IOSleep(DTV_XHCI_RETRY_MS);
++			}
++		} else {
++			was_present = true;
++			rc = dtv_xhci_poll(&dtv_xhci_state);
++			if (rc < 0 && rc != last_err) {
++				last_err = rc;
++				IOLog("dtv xhci: poll error %d\n", rc);
++			}
++			if (was_present && !dtv_xhci_state.device_present) {
++				was_present = false;
++				last_err = 0;
++				IOLog("dtv xhci: device gone\n");
++			}
++			IOSleep(DTV_XHCI_POLL_MS);
++		}
++	}
++
++	dtv_xhci_stop(&dtv_xhci_state);
++	IOLog("dtv xhci: thread ends\n");
++}
++
++/* --------------------------------------------------------------------------
++ * DtvXHCI service
++ * -------------------------------------------------------------------------- */
++
++/* One 64-bit property of the pcie node, as the ADT wrote it (tools/adt/adt.py). */
++static bool dtv_xhci_dt_u64(DTEntry node, const char *name, uint64_t *out)
++{
++	void const *prop = NULL;
++	unsigned int size = 0;
++
++	if (SecureDTGetProperty(node, name, &prop, &size) != kSuccess || prop == NULL ||
++	    size < sizeof(uint64_t)) {
++		return false;
++	}
++	memcpy(out, prop, sizeof(uint64_t));
++	return true;
++}
++
++class DtvXHCI : public IOService
++{
++	OSDeclareDefaultStructors(DtvXHCI);
++
++      public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DtvXHCI, IOService);
++
++bool DtvXHCI::start(IOService *provider)
++{
++	static bool logged_off = false;
++	DTEntry node = NULL;
++	uint64_t ecam_base = 0, ecam_size = 0, mem32_base = 0, mem32_size = 0;
++	uint64_t bar0_addr = 0;
++	struct dtv_pcie_func fn;
++	struct dtv_pcie_bar bar;
++	uint32_t enable = 1;
++	vm_offset_t ecam;
++	vm_offset_t mmio;
++	kern_return_t kr;
++	thread_t thread;
++	int rc;
++
++	if (!IOService::start(provider)) {
++		return false;
++	}
++
++	PE_parse_boot_argn("dtvxhci", &enable, sizeof(enable));
++	if (enable == 0) {
++		if (!logged_off) {
++			logged_off = true;
++			IOLog("dtv xhci: off (dtvxhci=0)\n");
++		}
++		return false;
++	}
++
++	/* The QEMU `virt` tree has the node; the Raspberry Pi 5's does not. */
++	if (SecureDTFindEntry("compatible", "pci-host-ecam-generic", &node) != kSuccess) {
++		IOLog("dtv xhci: no pcie node, off\n");
++		return false;
++	}
++	if (!dtv_xhci_dt_u64(node, "ecam-base", &ecam_base) ||
++	    !dtv_xhci_dt_u64(node, "ecam-size", &ecam_size) ||
++	    !dtv_xhci_dt_u64(node, "mem32-base", &mem32_base) ||
++	    !dtv_xhci_dt_u64(node, "mem32-size", &mem32_size)) {
++		IOLog("dtv xhci: the pcie node gives no ecam or mem32 window, off\n");
++		return false;
++	}
++	if (ecam_size < DTV_XHCI_ECAM_BUS0_BYTES || mem32_size == 0) {
++		IOLog("dtv xhci: the pcie node gives a window this glue cannot use "
++		      "(ecam 0x%llx + 0x%llx, mem32 0x%llx + 0x%llx), off\n",
++		      (unsigned long long)ecam_base, (unsigned long long)ecam_size,
++		      (unsigned long long)mem32_base, (unsigned long long)mem32_size);
++		return false;
++	}
++
++	/* Bus 0 of the ECAM only: 1 MiB (E/§7.2.2). */
++	ecam = pe_arm_io_map((vm_offset_t)ecam_base, DTV_XHCI_ECAM_BUS0_BYTES);
++	if (ecam == 0) {
++		IOLog("dtv xhci: the ECAM at 0x%llx could not be mapped\n",
++		      (unsigned long long)ecam_base);
++		return false;
++	}
++
++	rc = dtv_pcie_find_class(&dtv_xhci_pcie_ops, (void *)ecam, DTV_PCIE_CLASS_XHCI, &fn);
++	if (rc != DTV_PCIE_OK) {
++		IOLog("dtv xhci: no xHCI controller (class 0x%06x) on bus 0, off\n",
++		      (unsigned)DTV_PCIE_CLASS_XHCI);
++		return false;
++	}
++	rc = dtv_pcie_bar0_size(&dtv_xhci_pcie_ops, (void *)ecam, &fn, &bar);
++	if (rc != DTV_PCIE_OK) {
++		IOLog("dtv xhci: BAR0 of %u:%02u.%u cannot be sized (%d), off\n", (unsigned)fn.bus,
++		      (unsigned)fn.dev, (unsigned)fn.fn, rc);
++		return false;
++	}
++	/* No firmware assigns the BARs on the bench: assign BAR0 in the mem32 window. */
++	rc = dtv_pcie_bar0_assign(&dtv_xhci_pcie_ops, (void *)ecam, &fn, &bar, mem32_base,
++				  mem32_size, &bar0_addr);
++	if (rc != DTV_PCIE_OK) {
++		IOLog("dtv xhci: BAR0 of %u:%02u.%u does not fit the window (%d), off\n",
++		      (unsigned)fn.bus, (unsigned)fn.dev, (unsigned)fn.fn, rc);
++		return false;
++	}
++	dtv_pcie_enable(&dtv_xhci_pcie_ops, (void *)ecam, &fn);
++
++	/* Bus address = physical address on the bench: map BAR0 where it was assigned. */
++	mmio = pe_arm_io_map((vm_offset_t)bar0_addr, (vm_size_t)round_page(bar.size));
++	if (mmio == 0) {
++		IOLog("dtv xhci: BAR0 at 0x%llx could not be mapped\n",
++		      (unsigned long long)bar0_addr);
++		return false;
++	}
++	dtv_xhci_mmio = mmio;
++
++	IOLog("dtv xhci: controller at %u:%02u.%u, %04x:%04x, BAR0 0x%llx (%llu bytes)\n",
++	      (unsigned)fn.bus, (unsigned)fn.dev, (unsigned)fn.fn, (unsigned)fn.vendor,
++	      (unsigned)fn.device, (unsigned long long)bar0_addr, (unsigned long long)bar.size);
++
++	kr = kernel_thread_start(dtv_xhci_thread, NULL, &thread);
++	if (kr != KERN_SUCCESS) {
++		IOLog("dtv xhci: cannot start the thread (%d)\n", (int)kr);
++		return false;
++	}
++	thread_set_thread_name(thread, "dtv_xhci");
++	thread_deallocate(thread);
++
++	setName("DtvXHCI");
++	registerService();
++	return true;
++}
++
++void DtvXHCI::free(void)
++{
++	/* The thread sees the flag within one retry, stops the core and ends. */
++	dtv_xhci_stop_flag = true;
++	IOService::free();
++}
++
++#endif /* BCM2712 */
+diff --git a/iokit/Kernel/arm/dtv_pcie_ecam.c b/iokit/Kernel/arm/dtv_pcie_ecam.c
+new file mode 100644
+index 0000000..1d7f4ff
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_pcie_ecam.c
+@@ -0,0 +1,182 @@
++/*
++ * PCIe configuration space through ECAM, for DarwinTV.
++ *
++ * See dtv_pcie_ecam.h for the ops contract and the sources (P/ is the PCI Local Bus
++ * Specification 3.0, E/ the PCI Express Base Specification, B/ the PCI-to-PCI Bridge
++ * Architecture Specification 1.2).
++ */
++
++#include "dtv_pcie_ecam.h"
++
++static inline uint32_t cfg_rd(const struct dtv_pcie_ops *ops, void *ctx,
++			      const struct dtv_pcie_func *fn, uint32_t reg)
++{
++	return ops->rd32(ctx, DTV_PCIE_ECAM_OFFSET(fn->bus, fn->dev, fn->fn, reg));
++}
++
++static inline void cfg_wr(const struct dtv_pcie_ops *ops, void *ctx, const struct dtv_pcie_func *fn,
++			  uint32_t reg, uint32_t val)
++{
++	ops->wr32(ctx, DTV_PCIE_ECAM_OFFSET(fn->bus, fn->dev, fn->fn, reg), val);
++}
++
++/*
++ * The command register, as a 32-bit write of the dword it shares with the status register:
++ * the status half written 0, for its error bits are RW1C (P/§6.2.3) and a 1 written back would
++ * clear them.
++ */
++static inline uint32_t command_of(const struct dtv_pcie_ops *ops, void *ctx,
++				  const struct dtv_pcie_func *fn)
++{
++	return cfg_rd(ops, ctx, fn, DTV_PCIE_COMMAND) & 0xffffu;
++}
++
++static inline void set_command(const struct dtv_pcie_ops *ops, void *ctx,
++			       const struct dtv_pcie_func *fn, uint32_t command)
++{
++	cfg_wr(ops, ctx, fn, DTV_PCIE_COMMAND, command & 0xffffu);
++}
++
++int dtv_pcie_find_class(const struct dtv_pcie_ops *ops, void *ctx, uint32_t class_code,
++			struct dtv_pcie_func *out)
++{
++	struct dtv_pcie_func f;
++	uint32_t dev;
++
++	if (ops == NULL || out == NULL) {
++		return DTV_PCIE_ENODEV;
++	}
++	for (dev = 0; dev < 32u; dev++) {
++		uint32_t fns = 1u;
++		uint32_t fn;
++
++		for (fn = 0; fn < fns; fn++) {
++			uint32_t id;
++			uint32_t header;
++
++			f.bus = 0;
++			f.dev = (uint8_t)dev;
++			f.fn = (uint8_t)fn;
++			id = cfg_rd(ops, ctx, &f, DTV_PCIE_ID);
++			if ((id & 0xffffu) == DTV_PCIE_VENDOR_NONE) {
++				continue;
++			}
++			header = (cfg_rd(ops, ctx, &f, DTV_PCIE_HEADER) >> 16) & 0xffu;
++			if (fn == 0u && (header & DTV_PCIE_HEADER_MULTIFN) != 0u) {
++				fns = 8u; /* P/§6.2.1: only then are functions 1 to 7 decoded */
++			}
++			if ((cfg_rd(ops, ctx, &f, DTV_PCIE_CLASS) >> 8) !=
++			    (class_code & 0xffffffu)) {
++				continue;
++			}
++			f.vendor = (uint16_t)(id & 0xffffu);
++			f.device = (uint16_t)(id >> 16);
++			f.class_code = class_code & 0xffffffu;
++			f.header_type = (uint8_t)(header & DTV_PCIE_HEADER_TYPE_MASK);
++			f.int_pin =
++			    (uint8_t)((cfg_rd(ops, ctx, &f, DTV_PCIE_INTERRUPT) >> 8) & 0xffu);
++			*out = f;
++			return DTV_PCIE_OK;
++		}
++	}
++	return DTV_PCIE_ENODEV;
++}
++
++int dtv_pcie_bar0_size(const struct dtv_pcie_ops *ops, void *ctx, const struct dtv_pcie_func *fn,
++		       struct dtv_pcie_bar *bar)
++{
++	uint32_t command, lo, mlo, hi = 0, mhi = 0xffffffffu;
++	uint64_t mask;
++	bool is64;
++
++	if (ops == NULL || fn == NULL || bar == NULL || fn->header_type > 1u) {
++		return DTV_PCIE_EINVAL; /* BAR0 is in type 0 and type 1 headers only */
++	}
++	command = command_of(ops, ctx, fn);
++	set_command(ops, ctx, fn, command & ~(DTV_PCIE_CMD_MEMORY | DTV_PCIE_CMD_IO));
++	lo = cfg_rd(ops, ctx, fn, DTV_PCIE_BAR0);
++	if ((lo & DTV_PCIE_BAR_IO) != 0u ||
++	    (lo & DTV_PCIE_BAR_TYPE_MASK) == DTV_PCIE_BAR_TYPE_MASK) {
++		set_command(ops, ctx, fn, command);
++		return DTV_PCIE_EINVAL; /* an I/O BAR, or the reserved type 3 */
++	}
++	is64 = (lo & DTV_PCIE_BAR_TYPE_MASK) == DTV_PCIE_BAR_TYPE_64;
++	cfg_wr(ops, ctx, fn, DTV_PCIE_BAR0, 0xffffffffu);
++	mlo = cfg_rd(ops, ctx, fn, DTV_PCIE_BAR0);
++	cfg_wr(ops, ctx, fn, DTV_PCIE_BAR0, lo);
++	if (is64) {
++		hi = cfg_rd(ops, ctx, fn, DTV_PCIE_BAR1);
++		cfg_wr(ops, ctx, fn, DTV_PCIE_BAR1, 0xffffffffu);
++		mhi = cfg_rd(ops, ctx, fn, DTV_PCIE_BAR1);
++		cfg_wr(ops, ctx, fn, DTV_PCIE_BAR1, hi);
++	}
++	set_command(ops, ctx, fn, command);
++	/* The bits that stay 0 when all ones are written give the size (P/§6.2.5.1); a 32-bit
++	 * BAR is read as if its upper half were all ones. */
++	mask = ((uint64_t)mhi << 32) | (mlo & DTV_PCIE_BAR_MEM_MASK);
++	if ((mlo & DTV_PCIE_BAR_MEM_MASK) == 0u && (!is64 || mhi == 0u)) {
++		return DTV_PCIE_EINVAL; /* nothing decoded: no BAR0 */
++	}
++	bar->size = ~mask + 1u;
++	bar->is64 = is64;
++	bar->prefetchable = (lo & DTV_PCIE_BAR_PREFETCH) != 0u;
++	if ((bar->size & (bar->size - 1u)) != 0u) {
++		return DTV_PCIE_EINVAL; /* not a power of two: not a BAR */
++	}
++	return DTV_PCIE_OK;
++}
++
++int dtv_pcie_bar0_assign(const struct dtv_pcie_ops *ops, void *ctx, const struct dtv_pcie_func *fn,
++			 const struct dtv_pcie_bar *bar, uint64_t window_base, uint64_t window_size,
++			 uint64_t *addr)
++{
++	uint64_t start, end;
++	uint32_t command;
++
++	if (ops == NULL || fn == NULL || bar == NULL || addr == NULL || bar->size == 0u ||
++	    (bar->size & (bar->size - 1u)) != 0u) {
++		return DTV_PCIE_EINVAL;
++	}
++	if (window_base + window_size < window_base ||
++	    window_base + (bar->size - 1u) < window_base) {
++		return DTV_PCIE_ENOSPC; /* the window or the alignment wraps past 2^64 */
++	}
++	start = (window_base + (bar->size - 1u)) & ~(bar->size - 1u);
++	end = window_base + window_size;
++	if (start > end || end - start < bar->size) {
++		return DTV_PCIE_ENOSPC;
++	}
++	if (!bar->is64 && start + bar->size > 0x100000000ull) {
++		return DTV_PCIE_ENOSPC;
++	}
++	command = command_of(ops, ctx, fn);
++	set_command(ops, ctx, fn, command & ~DTV_PCIE_CMD_MEMORY);
++	cfg_wr(ops, ctx, fn, DTV_PCIE_BAR0, (uint32_t)(start & DTV_PCIE_BAR_MEM_MASK));
++	if (bar->is64) {
++		cfg_wr(ops, ctx, fn, DTV_PCIE_BAR1, (uint32_t)(start >> 32));
++	}
++	set_command(ops, ctx, fn, command);
++	*addr = start;
++	return DTV_PCIE_OK;
++}
++
++void dtv_pcie_enable(const struct dtv_pcie_ops *ops, void *ctx, const struct dtv_pcie_func *fn)
++{
++	uint32_t command;
++
++	if (ops == NULL || fn == NULL) {
++		return;
++	}
++	command = command_of(ops, ctx, fn);
++	command |= DTV_PCIE_CMD_MEMORY | DTV_PCIE_CMD_MASTER;
++	command &= ~DTV_PCIE_CMD_INTX_DISABLE;
++	set_command(ops, ctx, fn, command);
++}
++
++int dtv_pcie_intx_index(uint32_t dev, uint32_t pin)
++{
++	if (pin < 1u || pin > 4u) {
++		return DTV_PCIE_EINVAL;
++	}
++	return (int)((dev + pin - 1u) % 4u);
++}
+diff --git a/iokit/Kernel/arm/dtv_pcie_ecam.h b/iokit/Kernel/arm/dtv_pcie_ecam.h
+new file mode 100644
+index 0000000..b07d394
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_pcie_ecam.h
+@@ -0,0 +1,130 @@
++/*
++ * PCIe configuration space through ECAM, for DarwinTV: find a function by class code on bus 0,
++ * size and assign its BAR0, enable it, and swizzle its INTx pin.
++ *
++ * It knows nothing of where the ECAM window is mapped: every configuration access goes through
++ * struct dtv_pcie_ops, 32 bits wide, at the ECAM offset of the function and register, so the
++ * same file is built in the kernel and on the host against a fake bus
++ * (tests/dtv_pcie_ecam_host.c).  It allocates nothing and keeps no state.
++ *
++ * Sources, cited by section below:
++ *   P/   PCI Local Bus Specification, Revision 3.0, PCI-SIG, 2004 (the type 0 header, the
++ *        command register, base address registers).
++ *   E/   PCI Express Base Specification, Revision 3.0, PCI-SIG, 2010 (ECAM, section 7.2.2).
++ *   B/   PCI-to-PCI Bridge Architecture Specification, Revision 1.2, PCI-SIG, 2003 (the INTx
++ *        swizzle, section 9.1).
++ *   Q/   QEMU 11.1's `-M virt` on the bench, dumped on 2026-12-13: pci-host-ecam-generic, bus 0
++ *        holding the host bridge 1b36:0008 at 00.0 and virtio-net 1af4:1000 at 00.1, so that
++ *        `-device qemu-xhci` (1b36:000d, class 0x0C0330, a 64-bit BAR0) lands at 00.2.
++ */
++
++#ifndef DTV_PCIE_ECAM_H
++#define DTV_PCIE_ECAM_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/* clang-format off: the register tables stay aligned */
++/* Return codes: 0, or the negative of a Darwin errno (bsd/sys/errno.h). */
++#define DTV_PCIE_OK 0
++#define DTV_PCIE_ENODEV (-19) /* no function of that class */
++#define DTV_PCIE_EINVAL (-22) /* a BAR0 this helper does not assign: I/O, reserved type, absent */
++#define DTV_PCIE_ENOSPC (-28) /* the BAR does not fit in the window */
++
++/* E/§7.2.2: 1 MiB per bus, 32 KiB per device, 4 KiB per function. */
++#define DTV_PCIE_ECAM_OFFSET(bus, dev, fn, reg)                                                    \
++	(((uint32_t)(bus) << 20) | ((uint32_t)(dev) << 15) | ((uint32_t)(fn) << 12) |              \
++	 (uint32_t)(reg))
++
++/* The configuration header (P/§6.1, Figure 6-1). */
++#define DTV_PCIE_ID 0x00u      /* vendor 15:0, device 31:16 */
++#define DTV_PCIE_COMMAND 0x04u /* command 15:0, status 31:16 */
++#define DTV_PCIE_CLASS 0x08u   /* revision 7:0, class code 31:8 */
++#define DTV_PCIE_HEADER 0x0cu  /* header type 23:16 */
++#define DTV_PCIE_BAR0 0x10u
++#define DTV_PCIE_BAR1 0x14u
++#define DTV_PCIE_INTERRUPT 0x3cu /* interrupt line 7:0, interrupt pin 15:8 */
++
++#define DTV_PCIE_VENDOR_NONE 0xffffu  /* P/§6.2.1: what an absent function reads */
++#define DTV_PCIE_HEADER_MULTIFN 0x80u /* P/§6.2.1: header type bit 7 */
++#define DTV_PCIE_HEADER_TYPE_MASK 0x7fu
++#define DTV_PCIE_CMD_IO (1u << 0) /* P/§6.2.2 */
++#define DTV_PCIE_CMD_MEMORY (1u << 1)
++#define DTV_PCIE_CMD_MASTER (1u << 2)
++#define DTV_PCIE_CMD_INTX_DISABLE (1u << 10)
++#define DTV_PCIE_BAR_IO (1u << 0) /* P/§6.2.5.1 */
++#define DTV_PCIE_BAR_TYPE_MASK (3u << 1)
++#define DTV_PCIE_BAR_TYPE_32 (0u << 1)
++#define DTV_PCIE_BAR_TYPE_1M (1u << 1) /* below 1 MiB: taken as 32-bit */
++#define DTV_PCIE_BAR_TYPE_64 (2u << 1)
++#define DTV_PCIE_BAR_PREFETCH (1u << 3)
++#define DTV_PCIE_BAR_MEM_MASK 0xfffffff0u
++
++/* The class code of an xHCI controller (Q/, and the xHCI specification 1.2, §5.2.1). */
++#define DTV_PCIE_CLASS_XHCI 0x0c0330u
++/* clang-format on */
++
++struct dtv_pcie_ops {
++	uint32_t (*rd32)(void *ctx, uint32_t off); /* off: DTV_PCIE_ECAM_OFFSET */
++	void (*wr32)(void *ctx, uint32_t off, uint32_t val);
++};
++
++struct dtv_pcie_func {
++	uint8_t bus;
++	uint8_t dev;
++	uint8_t fn;
++	uint8_t header_type; /* bits 6:0 of the header type */
++	uint16_t vendor;
++	uint16_t device;
++	uint32_t class_code; /* 24 bits: base class, subclass, programming interface */
++	uint8_t int_pin;     /* 0 none, 1 INTA .. 4 INTD */
++};
++
++struct dtv_pcie_bar {
++	uint64_t size;
++	bool is64;
++	bool prefetchable;
++};
++
++/*
++ * Find the first function on bus 0 whose class code is class_code: devices 0 to 31, functions
++ * 1 to 7 only where the header type says multi-function.  DTV_PCIE_OK or DTV_PCIE_ENODEV.
++ */
++int dtv_pcie_find_class(const struct dtv_pcie_ops *ops, void *ctx, uint32_t class_code,
++			struct dtv_pcie_func *out);
++
++/*
++ * Size BAR0 (P/§6.2.5.1): memory decode off while all ones are written and read back, the
++ * BAR and the command register restored after.  A 64-bit BAR is sized with BAR1.
++ */
++int dtv_pcie_bar0_size(const struct dtv_pcie_ops *ops, void *ctx, const struct dtv_pcie_func *fn,
++		       struct dtv_pcie_bar *bar);
++
++/*
++ * Assign BAR0 at the first address of [window_base, window_base + window_size) aligned to its
++ * size, both halves of a 64-bit BAR written, memory decode off meanwhile.  The address is the
++ * bus address; DTV_PCIE_ENOSPC when it does not fit (or is above 4 GiB for a 32-bit BAR).
++ */
++int dtv_pcie_bar0_assign(const struct dtv_pcie_ops *ops, void *ctx, const struct dtv_pcie_func *fn,
++			 const struct dtv_pcie_bar *bar, uint64_t window_base, uint64_t window_size,
++			 uint64_t *addr);
++
++/* Memory space and bus master on, INTx Disable cleared; the status bits left alone. */
++void dtv_pcie_enable(const struct dtv_pcie_ops *ops, void *ctx, const struct dtv_pcie_func *fn);
++
++/*
++ * The line a pin of a device on bus 0 reaches (B/§9.1): (dev + pin - 1) mod 4, 0 for INTA of
++ * the host's lines.  DTV_PCIE_EINVAL for a pin other than 1..4.
++ */
++int dtv_pcie_intx_index(uint32_t dev, uint32_t pin);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_PCIE_ECAM_H */
+diff --git a/iokit/Kernel/arm/dtv_xhci.c b/iokit/Kernel/arm/dtv_xhci.c
+new file mode 100644
+index 0000000..5711627
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_xhci.c
+@@ -0,0 +1,1138 @@
++/*
++ * A controller-agnostic xHCI driver core for one USB device, in darwin-pi5.
++ *
++ * See dtv_xhci.h for the ops contract, the register map and the sources (X/ is the xHCI
++ * specification 1.2, U/ USB 2.0).  Ported from DarwinTV patch 0103, which drove one HID boot
++ * keyboard; the keyboard feed is not ported, the enumeration is.
++ */
++
++#include "dtv_xhci.h"
++
++#include <string.h>
++
++#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__)
++#error "dtv_xhci: the xHCI data structures are little-endian, and this core writes them as such"
++#endif
++
++/* clang-format off: the table stays aligned */
++/* Bounds of the waits, in microseconds. */
++#define DTV_XHCI_HALT_US 16000u	       /* X/§5.4.1: halted within 16 ms of R/S cleared */
++#define DTV_XHCI_RESET_US 1000000u     /* a bound of ours for HCRST, then for CNR */
++#define DTV_XHCI_CMD_US 5000000u       /* a bound of ours for one command */
++#define DTV_XHCI_CTRL_US 5000000u      /* U/§9.2.6.4: a standard request completes in 5 s */
++#define DTV_XHCI_PORT_RESET_US 500000u /* a bound of ours; U/§7.1.7.5: TDRSTR is 50 ms */
++#define DTV_XHCI_RECOVERY_US 10000u    /* U/§9.2.6.2: TRSTRCY, 10 ms after a port reset */
++#define DTV_XHCI_POWER_US 20000u       /* a bound of ours between port power and connect */
++#define DTV_XHCI_STEP_US 100u	       /* the delay between two polls of a wait */
++
++#define DTV_XHCI_TRB_BYTES 16u
++#define DTV_XHCI_ALL_ONES 0xffffffffu
++/* clang-format on */
++
++/* ---- Registers ------------------------------------------------------------------------- */
++
++static inline uint32_t lo32(uint64_t v)
++{
++	return (uint32_t)(v & 0xffffffffu);
++}
++
++static inline uint32_t hi32(uint64_t v)
++{
++	return (uint32_t)(v >> 32);
++}
++
++static inline uint32_t rd(const struct dtv_xhci *x, uint32_t off)
++{
++	return x->ops->rd32(x->ctx, off);
++}
++
++static inline void wr(const struct dtv_xhci *x, uint32_t off, uint32_t val)
++{
++	x->ops->wr32(x->ctx, off, val);
++}
++
++static inline uint32_t op_rd(const struct dtv_xhci *x, uint32_t off)
++{
++	return rd(x, x->op + off);
++}
++
++static inline void op_wr(const struct dtv_xhci *x, uint32_t off, uint32_t val)
++{
++	wr(x, x->op + off, val);
++}
++
++static inline uint32_t ir_rd(const struct dtv_xhci *x, uint32_t off)
++{
++	return rd(x, x->rt + DTV_XHCI_IR0 + off);
++}
++
++static inline void ir_wr(const struct dtv_xhci *x, uint32_t off, uint32_t val)
++{
++	wr(x, x->rt + DTV_XHCI_IR0 + off, val);
++}
++
++/* A doorbell (X/§5.6): the host controller's is 0 with target 0; a slot's names a DCI. */
++static inline void doorbell(const struct dtv_xhci *x, uint32_t slot, uint32_t target)
++{
++	wr(x, x->db + 4u * slot, target);
++}
++
++static inline uint64_t now_us(const struct dtv_xhci *x)
++{
++	return x->ops->now_us(x->ctx);
++}
++
++/*
++ * Wait until (register & mask) == want.  Bounded twice: by the clock, and by the number of
++ * polls that delays of DTV_XHCI_STEP_US fit in the bound, should the clock not move.
++ */
++static int wait_reg(const struct dtv_xhci *x, uint32_t off, uint32_t mask, uint32_t want,
++		    uint32_t timeout_us)
++{
++	uint64_t start = now_us(x);
++	uint32_t polls = timeout_us / DTV_XHCI_STEP_US + 1u;
++	uint32_t i;
++
++	for (i = 0;; i++) {
++		uint32_t v = rd(x, off);
++
++		if (v == DTV_XHCI_ALL_ONES) {
++			return DTV_XHCI_ENODEV; /* the controller is gone from the bus */
++		}
++		if ((v & mask) == want) {
++			return DTV_XHCI_OK;
++		}
++		if (i >= polls || now_us(x) - start >= timeout_us) {
++			return DTV_XHCI_ETIMEDOUT;
++		}
++		x->ops->delay_us(x->ctx, DTV_XHCI_STEP_US);
++	}
++}
++
++/* ---- DMA memory ------------------------------------------------------------------------ */
++
++/*
++ * The alignment of an allocation: its size rounded up to a power of two, at least 64 bytes.
++ * A structure of at most 4 KiB so aligned crosses neither a 4 KiB page nor a 64 KiB boundary,
++ * which covers every rule of X/Table 6-1 for the structures of this core.
++ */
++static size_t natural_align(size_t size)
++{
++	size_t align = 64u;
++
++	while (align < size) {
++		align <<= 1;
++	}
++	return align;
++}
++
++static int dma_get(struct dtv_xhci *x, struct dtv_xhci_dma *d, size_t size, size_t align)
++{
++	uint64_t bus = 0;
++	void *va = x->ops->dma_alloc(x->ctx, size, align, &bus);
++
++	if (va == NULL) {
++		return DTV_XHCI_ENOMEM;
++	}
++	/* Without AC64 the controller reaches only the low 4 GiB (X/§5.3.6). */
++	if ((bus & (align - 1u)) != 0u || (!x->ac64 && ((bus + size - 1u) >> 32) != 0u)) {
++		x->ops->dma_free(x->ctx, va, size);
++		return DTV_XHCI_ENOMEM;
++	}
++	d->va = va;
++	d->bus = bus;
++	d->size = size;
++	return DTV_XHCI_OK;
++}
++
++static void dma_put(struct dtv_xhci *x, struct dtv_xhci_dma *d)
++{
++	if (d->va != NULL) {
++		x->ops->dma_free(x->ctx, d->va, d->size);
++	}
++	memset(d, 0, sizeof(*d));
++}
++
++static inline void to_device(const struct dtv_xhci *x, const void *va, size_t len)
++{
++	x->ops->dma_to_device(x->ctx, va, len);
++}
++
++static inline void from_device(const struct dtv_xhci *x, const void *va, size_t len)
++{
++	x->ops->dma_from_device(x->ctx, va, len);
++}
++
++/* ---- Rings ----------------------------------------------------------------------------- */
++
++static inline uint32_t *trb_at(const struct dtv_xhci_ring *r, uint32_t index)
++{
++	return (uint32_t *)r->mem.va + 4u * index;
++}
++
++/* Empty a producer ring and write its Link TRB, not yet the controller's (X/§4.9.2.1). */
++static void ring_reset(struct dtv_xhci *x, struct dtv_xhci_ring *r)
++{
++	uint32_t *link;
++
++	memset(r->mem.va, 0, r->mem.size);
++	link = trb_at(r, r->ntrbs - 1u);
++	link[0] = lo32(r->mem.bus);
++	link[1] = hi32(r->mem.bus);
++	link[2] = 0;
++	link[3] = DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_LINK) | DTV_XHCI_TRB_TC;
++	r->enq = 0;
++	r->cycle = 1;
++	to_device(x, r->mem.va, r->mem.size);
++}
++
++/*
++ * Write one TRB at the enqueue pointer, its cycle bit last, and return its bus address.  When
++ * the next TRB is the Link TRB, hand the Link TRB over and toggle the producer cycle state
++ * (X/§4.9.2.2).  None of the TRBs of this core is chained, so the Link TRB's CH stays 0.
++ */
++static uint64_t ring_push(struct dtv_xhci *x, struct dtv_xhci_ring *r, uint32_t d0, uint32_t d1,
++			  uint32_t d2, uint32_t d3)
++{
++	uint32_t *t = trb_at(r, r->enq);
++	uint64_t bus = r->mem.bus + (uint64_t)DTV_XHCI_TRB_BYTES * r->enq;
++
++	t[0] = d0;
++	t[1] = d1;
++	t[2] = d2;
++	to_device(x, t, DTV_XHCI_TRB_BYTES);
++	t[3] = (d3 & ~DTV_XHCI_TRB_CYCLE) | r->cycle;
++	to_device(x, t, DTV_XHCI_TRB_BYTES);
++	r->enq++;
++	if (r->enq == r->ntrbs - 1u) {
++		uint32_t *link = trb_at(r, r->enq);
++
++		link[3] = (link[3] & ~DTV_XHCI_TRB_CYCLE) | r->cycle;
++		to_device(x, link, DTV_XHCI_TRB_BYTES);
++		r->cycle ^= 1u;
++		r->enq = 0;
++	}
++	return bus;
++}
++
++/* ---- Contexts -------------------------------------------------------------------------- */
++
++/* Context `index` of a context array: 32 or 64 bytes each, as CSZ says (X/§6.2.1). */
++static inline uint32_t *ctx_at(const struct dtv_xhci *x, const struct dtv_xhci_dma *d,
++			       uint32_t index)
++{
++	return (uint32_t *)d->va + (x->ctx_size / 4u) * index;
++}
++
++/* In an Input Context, the Input Control Context is context 0, then the Slot Context, then
++ * the endpoint contexts by DCI (X/§6.2.5). */
++static inline uint32_t *in_slot(const struct dtv_xhci *x)
++{
++	return ctx_at(x, &x->in_ctx, 1u);
++}
++
++static inline uint32_t *in_ep(const struct dtv_xhci *x, uint32_t dci)
++{
++	return ctx_at(x, &x->in_ctx, dci + 1u);
++}
++
++static void fill_slot(const struct dtv_xhci *x, uint32_t *s, uint32_t entries)
++{
++	s[0] = DTV_XHCI_SLOT_SPEED(x->speed) | DTV_XHCI_SLOT_ENTRIES(entries);
++	s[1] = DTV_XHCI_SLOT_PORT(x->port);
++	s[2] = 0; /* interrupter 0; no TT: the device is on a root port */
++	s[3] = 0;
++}
++
++/* The default control endpoint (X/§4.3.3, X/§6.2.3): CErr 3, average TRB length 8. */
++static void fill_ep0(const struct dtv_xhci *x, uint32_t *e, uint32_t mps)
++{
++	e[0] = 0;
++	e[1] = DTV_XHCI_EP_CERR(3u) | DTV_XHCI_EP_TYPE(DTV_XHCI_EP_TYPE_CONTROL) |
++	       DTV_XHCI_EP_MPS(mps);
++	e[2] = lo32(x->ep0.mem.bus) | DTV_XHCI_EP_DCS;
++	e[3] = hi32(x->ep0.mem.bus);
++	e[4] = DTV_XHCI_EP_AVG_TRB(8u);
++}
++
++/* The first max packet size of the default control endpoint, by speed (X/§4.3.3, U/§5.5.3). */
++static uint32_t ep0_mps_of_speed(uint32_t speed)
++{
++	switch (speed) {
++	case DTV_XHCI_SPEED_HIGH:
++		return 64u;
++	case DTV_XHCI_SPEED_SUPER:
++	case DTV_XHCI_SPEED_SUPER_PLUS:
++		return 512u;
++	default:
++		return 8u;
++	}
++}
++
++/* Whether bMaxPacketSize0 is one a device of that speed may give (U/§9.6.1, U/§5.5.3). */
++static bool ep0_mps_valid(uint32_t speed, uint32_t mps)
++{
++	switch (speed) {
++	case DTV_XHCI_SPEED_LOW:
++		return mps == 8u;
++	case DTV_XHCI_SPEED_FULL:
++		return mps == 8u || mps == 16u || mps == 32u || mps == 64u;
++	case DTV_XHCI_SPEED_HIGH:
++		return mps == 64u;
++	default:
++		return mps == 512u;
++	}
++}
++
++static const char *speed_name(uint32_t speed)
++{
++	switch (speed) {
++	case DTV_XHCI_SPEED_FULL:
++		return "full-speed";
++	case DTV_XHCI_SPEED_LOW:
++		return "low-speed";
++	case DTV_XHCI_SPEED_HIGH:
++		return "high-speed";
++	case DTV_XHCI_SPEED_SUPER:
++		return "SuperSpeed";
++	default:
++		return "SuperSpeedPlus";
++	}
++}
++
++/* ---- Pure functions -------------------------------------------------------------------- */
++
++uint32_t dtv_xhci_ep_interval(uint32_t speed, uint8_t binterval)
++{
++	uint32_t interval = 0;
++
++	if (speed == DTV_XHCI_SPEED_FULL || speed == DTV_XHCI_SPEED_LOW) {
++		/* bInterval is in frames of 1 ms, eight periods of 125 us. */
++		uint32_t periods = (binterval == 0u ? 1u : (uint32_t)binterval) * 8u;
++
++		while ((2u << interval) <= periods) {
++			interval++;
++		}
++		if (interval < 3u) {
++			interval = 3u;
++		}
++		if (interval > 10u) {
++			interval = 10u;
++		}
++		return interval;
++	}
++	/* High speed and SuperSpeed: 2^(bInterval-1) microframes, bInterval 1..16. */
++	if (binterval > 16u) {
++		return 15u;
++	}
++	return binterval == 0u ? 0u : (uint32_t)binterval - 1u;
++}
++
++static void dcbaa_set(struct dtv_xhci *x, uint32_t slot, uint64_t bus)
++{
++	uint32_t *e = (uint32_t *)x->dcbaa.va + 2u * slot;
++
++	e[0] = lo32(bus);
++	e[1] = hi32(bus);
++	to_device(x, e, 8u);
++}
++
++static void on_command(struct dtv_xhci *x, uint64_t trb, uint32_t cc, uint32_t slot)
++{
++	if (!x->cmd_pending || trb != x->cmd_trb) {
++		return;
++	}
++	x->cmd_pending = false;
++	x->cmd_done = true;
++	x->cmd_cc = cc;
++	x->cmd_slot = slot;
++	if (x->cmd_async_slot != 0u) {
++		dcbaa_set(x, x->cmd_async_slot, 0);
++		x->cmd_async_slot = 0;
++	}
++}
++
++static void on_control(struct dtv_xhci *x, uint64_t trb, uint32_t cc, uint32_t residual)
++{
++	if (!x->ctl_pending) {
++		return;
++	}
++	if (cc == DTV_XHCI_CC_SHORT_PACKET && trb == x->ctl_data_trb) {
++		/* A short data stage; the controller goes on to the status stage (X/§4.10.1.1). */
++		x->ctl_residual = residual;
++		return;
++	}
++	if (cc != DTV_XHCI_CC_SUCCESS && cc != DTV_XHCI_CC_SHORT_PACKET) {
++		x->ctl_cc = cc;
++		x->ctl_done = true;
++		x->ctl_pending = false;
++		return;
++	}
++	if (trb == x->ctl_status_trb) {
++		x->ctl_done = true;
++		x->ctl_pending = false;
++	}
++}
++
++
++
++
++static void on_port(struct dtv_xhci *x, uint32_t port)
++{
++	uint32_t sc;
++	uint32_t change;
++
++	if (port == 0u || port > x->max_ports) {
++		return;
++	}
++	x->port_events++;
++	x->port_changed[(port - 1u) / 32u] |= 1u << ((port - 1u) % 32u);
++	sc = op_rd(x, DTV_XHCI_PORTSC(port));
++	change = sc & DTV_XHCI_PORTSC_CHANGE;
++	if (change != 0u) {
++		/* Acknowledge the changes read, and only them (X/§4.19.2). */
++		op_wr(x, DTV_XHCI_PORTSC(port), (sc & DTV_XHCI_PORTSC_PRESERVE) | change);
++	}
++	if (port == x->attach_port && (sc & DTV_XHCI_PORTSC_CCS) == 0u) {
++		x->attach_lost = true;
++	}
++	if (x->device_present && port == x->port &&
++	    (sc & (DTV_XHCI_PORTSC_CCS | DTV_XHCI_PORTSC_PED)) !=
++		(DTV_XHCI_PORTSC_CCS | DTV_XHCI_PORTSC_PED)) {
++		x->device_present = false;
++		x->ops->log(x->ctx, "dtv xhci: port %u: device gone\n", port);
++	}
++}
++
++static void handle_event(struct dtv_xhci *x, const uint32_t ev[4])
++{
++	uint64_t ptr = (uint64_t)ev[0] | ((uint64_t)ev[1] << 32);
++	uint32_t cc = DTV_XHCI_EVT_CC(ev[2]);
++	uint32_t slot = DTV_XHCI_TRB_GET_SLOT(ev[3]);
++
++	switch (DTV_XHCI_TRB_GET_TYPE(ev[3])) {
++	case DTV_XHCI_TRB_COMMAND_EVT: /* X/§6.4.2.2 */
++		on_command(x, ptr, cc, slot);
++		break;
++	case DTV_XHCI_TRB_TRANSFER_EVT: /* X/§6.4.2.1 */
++		if (slot == 0u || slot != x->slot) {
++			break;
++		}
++		if (DTV_XHCI_TRB_GET_EP(ev[3]) == 1u) {
++			on_control(x, ptr, cc, DTV_XHCI_EVT_LEN(ev[2]));
++		}
++		break;
++	case DTV_XHCI_TRB_PORT_EVT: /* X/§6.4.2.3: Port ID in 31:24 of the first word */
++		on_port(x, ev[0] >> 24);
++		break;
++	default:
++		break;
++	}
++}
++
++/* Take the event at the dequeue pointer when its cycle bit says it is ours (X/§4.9.4). */
++static bool event_take(struct dtv_xhci *x, uint32_t ev[4])
++{
++	const uint32_t *t = (const uint32_t *)x->event.va + 4u * x->event_deq;
++
++	from_device(x, t, DTV_XHCI_TRB_BYTES);
++	if ((t[3] & DTV_XHCI_TRB_CYCLE) != x->event_cycle) {
++		return false;
++	}
++	from_device(x, t, DTV_XHCI_TRB_BYTES);
++	ev[0] = t[0];
++	ev[1] = t[1];
++	ev[2] = t[2];
++	ev[3] = t[3];
++	x->event_deq++;
++	if (x->event_deq == DTV_XHCI_EVENT_TRBS) {
++		x->event_deq = 0;
++		x->event_cycle ^= 1u;
++	}
++	return true;
++}
++
++/*
++ * Handle at most one ring of events, then tell the controller how far software went: ERDP,
++ * with EHB written 1 to clear it (X/§5.5.2.3.3).
++ */
++static int drain(struct dtv_xhci *x)
++{
++	uint32_t ev[4];
++	int n = 0;
++
++	while (n < (int)DTV_XHCI_EVENT_TRBS && event_take(x, ev)) {
++		handle_event(x, ev);
++		n++;
++	}
++	if (n > 0) {
++		uint64_t erdp = x->event.bus + (uint64_t)DTV_XHCI_TRB_BYTES * x->event_deq;
++
++		ir_wr(x, DTV_XHCI_ERDP_LO, lo32(erdp) | DTV_XHCI_ERDP_EHB);
++		ir_wr(x, DTV_XHCI_ERDP_HI, hi32(erdp));
++	}
++	return n;
++}
++
++/*
++ * Handle events until *flag is true, within timeout_us; bounded by the clock and by the
++ * number of polls, as wait_reg.  The port dtv_xhci_attach_device works on losing its device
++ * ends the wait at once.
++ */
++static int wait_flag(struct dtv_xhci *x, const bool *flag, uint32_t timeout_us)
++{
++	uint64_t start = now_us(x);
++	uint32_t polls = timeout_us / DTV_XHCI_STEP_US + 1u;
++	uint32_t i;
++
++	for (i = 0;; i++) {
++		(void)drain(x);
++		if (*flag) {
++			return DTV_XHCI_OK;
++		}
++		if (x->attach_lost) {
++			return DTV_XHCI_ENODEVICE;
++		}
++		if (i >= polls || now_us(x) - start >= timeout_us) {
++			return DTV_XHCI_ETIMEDOUT;
++		}
++		x->ops->delay_us(x->ctx, DTV_XHCI_STEP_US);
++	}
++}
++
++/* ---- Commands and control transfers ---------------------------------------------------- */
++
++/* Issue one command and wait for its completion (X/§4.6). */
++static int command(struct dtv_xhci *x, uint64_t param, uint32_t control, uint32_t *slot,
++		   const char *what)
++{
++	int rc;
++
++	if (x->cmd_pending) {
++		rc = wait_flag(x, &x->cmd_done, DTV_XHCI_CMD_US);
++		if (rc != DTV_XHCI_OK) {
++			return rc;
++		}
++	}
++	x->cmd_done = false;
++	x->cmd_async_slot = 0;
++	x->cmd_trb = ring_push(x, &x->cmd, lo32(param), hi32(param), 0, control);
++	x->cmd_pending = true;
++	doorbell(x, 0, 0);
++	rc = wait_flag(x, &x->cmd_done, DTV_XHCI_CMD_US);
++	if (rc == DTV_XHCI_ETIMEDOUT) {
++		x->ops->log(x->ctx, "dtv xhci: %s: no completion\n", what);
++	}
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	if (slot != NULL) {
++		*slot = x->cmd_slot;
++	}
++	if (x->cmd_cc != DTV_XHCI_CC_SUCCESS) {
++		x->ops->log(x->ctx, "dtv xhci: %s: completion code %u\n", what, x->cmd_cc);
++		return DTV_XHCI_EIO;
++	}
++	return DTV_XHCI_OK;
++}
++
++/*
++ * One control transfer on the default control endpoint (X/§4.11.2.2): a Setup Stage TRB with
++ * the request as immediate data, a Data Stage TRB into the control buffer when wLength is not
++ * zero, a Status Stage TRB in the other direction (IN when there is no data stage).
++ */
++static int control(struct dtv_xhci *x, uint8_t type, uint8_t request, uint16_t value,
++		   uint16_t index, uint16_t length, uint32_t *actual)
++{
++	bool in = (type & 0x80u) != 0u;
++	uint32_t trt =
++	    length == 0u ? DTV_XHCI_TRT_NO_DATA : (in ? DTV_XHCI_TRT_IN : DTV_XHCI_TRT_OUT);
++	uint32_t got;
++	int rc;
++
++	if (length > DTV_XHCI_CTRL_BUF) {
++		return DTV_XHCI_EIO;
++	}
++	x->ctl_done = false;
++	x->ctl_cc = DTV_XHCI_CC_SUCCESS;
++	x->ctl_residual = 0;
++	x->ctl_data_trb = 0;
++	(void)ring_push(
++	    x, &x->ep0, (uint32_t)type | ((uint32_t)request << 8) | ((uint32_t)value << 16),
++	    (uint32_t)index | ((uint32_t)length << 16), 8u,
++	    DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_SETUP) | DTV_XHCI_TRB_IDT | DTV_XHCI_TRB_TRT(trt));
++	if (length != 0u) {
++		x->ctl_data_trb =
++		    ring_push(x, &x->ep0, lo32(x->ctrl.bus), hi32(x->ctrl.bus), length,
++			      DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_DATA) | DTV_XHCI_TRB_ISP |
++				  (in ? DTV_XHCI_TRB_DIR_IN : 0u));
++	}
++	x->ctl_status_trb = ring_push(x, &x->ep0, 0, 0, 0,
++				      DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_STATUS) | DTV_XHCI_TRB_IOC |
++					  ((length != 0u && in) ? 0u : DTV_XHCI_TRB_DIR_IN));
++	x->ctl_pending = true;
++	doorbell(x, x->slot, 1u);
++	rc = wait_flag(x, &x->ctl_done, DTV_XHCI_CTRL_US);
++	x->ctl_pending = false;
++	if (rc == DTV_XHCI_ETIMEDOUT) {
++		x->ops->log(x->ctx, "dtv xhci: request %02x/%02x: no completion\n", type, request);
++	}
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	if (x->ctl_cc != DTV_XHCI_CC_SUCCESS && x->ctl_cc != DTV_XHCI_CC_SHORT_PACKET) {
++		x->ops->log(x->ctx, "dtv xhci: request %02x/%02x: completion code %u\n", type,
++			    request, x->ctl_cc);
++		return DTV_XHCI_EIO;
++	}
++	got = x->ctl_residual <= length ? length - x->ctl_residual : 0u;
++	if (in && got != 0u) {
++		from_device(x, x->ctrl.va, got);
++	}
++	if (actual != NULL) {
++		*actual = got;
++	}
++	return DTV_XHCI_OK;
++}
++
++/* GET_DESCRIPTOR (U/§9.4.3) into the control buffer. */
++static int get_descriptor(struct dtv_xhci *x, uint8_t type, uint16_t length, uint32_t *actual)
++{
++	return control(x, 0x80u, DTV_USB_REQ_GET_DESCRIPTOR, (uint16_t)((uint32_t)type << 8), 0,
++		       length, actual);
++}
++
++/* ---- Start and stop -------------------------------------------------------------------- */
++
++/* Clear Run/Stop and wait for HCHalted (X/§5.4.1). */
++static int halt(struct dtv_xhci *x)
++{
++	uint32_t sts = op_rd(x, DTV_XHCI_USBSTS);
++
++	if (sts == DTV_XHCI_ALL_ONES) {
++		return DTV_XHCI_ENODEV;
++	}
++	if ((sts & DTV_XHCI_STS_HCH) != 0u) {
++		return DTV_XHCI_OK;
++	}
++	op_wr(x, DTV_XHCI_USBCMD,
++	      op_rd(x, DTV_XHCI_USBCMD) & ~(DTV_XHCI_CMD_RS | DTV_XHCI_CMD_INTE));
++	return wait_reg(x, x->op + DTV_XHCI_USBSTS, DTV_XHCI_STS_HCH, DTV_XHCI_STS_HCH,
++			DTV_XHCI_HALT_US);
++}
++
++static void free_all(struct dtv_xhci *x)
++{
++	dma_put(x, &x->ctrl);
++	dma_put(x, &x->ep0.mem);
++	dma_put(x, &x->out_ctx);
++	dma_put(x, &x->in_ctx);
++	dma_put(x, &x->cmd.mem);
++	dma_put(x, &x->erst);
++	dma_put(x, &x->event);
++	dma_put(x, &x->sp_bufs);
++	dma_put(x, &x->sp_array);
++	dma_put(x, &x->dcbaa);
++}
++
++static int alloc_all(struct dtv_xhci *x)
++{
++	size_t size;
++	int rc;
++
++	size = 8u * ((size_t)x->max_slots + 1u);
++	rc = dma_get(x, &x->dcbaa, size, natural_align(size));
++	if (rc == DTV_XHCI_OK && x->scratchpads != 0u) {
++		/* X/§4.20: an array of pointers in DCBAA[0], each to a buffer of PAGESIZE. */
++		size = 8u * (size_t)x->scratchpads;
++		rc = dma_get(x, &x->sp_array, size, natural_align(size));
++		if (rc == DTV_XHCI_OK) {
++			rc = dma_get(x, &x->sp_bufs, (size_t)x->page_size * x->scratchpads,
++				     x->page_size);
++		}
++	}
++	if (rc == DTV_XHCI_OK) {
++		size = (size_t)DTV_XHCI_TRB_BYTES * DTV_XHCI_EVENT_TRBS;
++		rc = dma_get(x, &x->event, size, natural_align(size));
++	}
++	if (rc == DTV_XHCI_OK) {
++		rc = dma_get(x, &x->erst, 16u, 64u); /* X/§6.5: one entry, 64-byte aligned */
++	}
++	if (rc == DTV_XHCI_OK) {
++		size = (size_t)DTV_XHCI_TRB_BYTES * DTV_XHCI_CMD_TRBS;
++		rc = dma_get(x, &x->cmd.mem, size, natural_align(size));
++		x->cmd.ntrbs = DTV_XHCI_CMD_TRBS;
++	}
++	if (rc == DTV_XHCI_OK) {
++		size = (size_t)x->ctx_size * 33u; /* the Input Control Context and 32 contexts */
++		rc = dma_get(x, &x->in_ctx, size, natural_align(size));
++	}
++	if (rc == DTV_XHCI_OK) {
++		size = (size_t)x->ctx_size * 32u; /* the Slot Context and 31 endpoint contexts */
++		rc = dma_get(x, &x->out_ctx, size, natural_align(size));
++	}
++	if (rc == DTV_XHCI_OK) {
++		size = (size_t)DTV_XHCI_TRB_BYTES * DTV_XHCI_EP0_TRBS;
++		rc = dma_get(x, &x->ep0.mem, size, natural_align(size));
++		x->ep0.ntrbs = DTV_XHCI_EP0_TRBS;
++	}
++	if (rc == DTV_XHCI_OK) {
++		rc = dma_get(x, &x->ctrl, DTV_XHCI_CTRL_BUF, natural_align(DTV_XHCI_CTRL_BUF));
++	}
++	return rc;
++}
++
++/* Power the ports a controller with port power control left off (X/§5.4.8, PP). */
++static void power_ports(struct dtv_xhci *x)
++{
++	bool any = false;
++	uint32_t port;
++
++	for (port = 1u; port <= x->max_ports; port++) {
++		uint32_t sc = op_rd(x, DTV_XHCI_PORTSC(port));
++
++		if ((sc & DTV_XHCI_PORTSC_PP) == 0u) {
++			op_wr(x, DTV_XHCI_PORTSC(port),
++			      (sc & DTV_XHCI_PORTSC_PRESERVE) | DTV_XHCI_PORTSC_PP);
++			any = true;
++		}
++	}
++	if (any) {
++		x->ops->delay_us(x->ctx, DTV_XHCI_POWER_US);
++	}
++}
++
++/* Program what the controller reads, before Run/Stop (X/§4.2). */
++static void program(struct dtv_xhci *x)
++{
++	uint32_t *erst = (uint32_t *)x->erst.va;
++	uint32_t v;
++	uint32_t i;
++
++	if (x->scratchpads != 0u) {
++		uint32_t *array = (uint32_t *)x->sp_array.va;
++
++		for (i = 0; i < x->scratchpads; i++) {
++			uint64_t buf = x->sp_bufs.bus + (uint64_t)x->page_size * i;
++
++			array[2u * i] = lo32(buf);
++			array[2u * i + 1u] = hi32(buf);
++		}
++		to_device(x, x->sp_array.va, x->sp_array.size);
++		dcbaa_set(x, 0, x->sp_array.bus);
++	}
++	to_device(x, x->dcbaa.va, x->dcbaa.size);
++	op_wr(x, DTV_XHCI_DCBAAP_LO, lo32(x->dcbaa.bus));
++	op_wr(x, DTV_XHCI_DCBAAP_HI, hi32(x->dcbaa.bus));
++
++	ring_reset(x, &x->cmd);
++	op_wr(x, DTV_XHCI_CRCR_LO, lo32(x->cmd.mem.bus) | DTV_XHCI_CRCR_RCS);
++	op_wr(x, DTV_XHCI_CRCR_HI, hi32(x->cmd.mem.bus));
++
++	/* The event ring: one segment, its table, then ERSTSZ, ERDP and ERSTBA last (X/§4.9.4). */
++	memset(x->event.va, 0, x->event.size);
++	to_device(x, x->event.va, x->event.size);
++	erst[0] = lo32(x->event.bus);
++	erst[1] = hi32(x->event.bus);
++	erst[2] = DTV_XHCI_EVENT_TRBS;
++	erst[3] = 0;
++	to_device(x, x->erst.va, x->erst.size);
++	x->event_deq = 0;
++	x->event_cycle = 1;
++	v = ir_rd(x, DTV_XHCI_ERSTSZ);
++	ir_wr(x, DTV_XHCI_ERSTSZ, (v & 0xffff0000u) | 1u);
++	ir_wr(x, DTV_XHCI_ERDP_LO, lo32(x->event.bus));
++	ir_wr(x, DTV_XHCI_ERDP_HI, hi32(x->event.bus));
++	v = ir_rd(x, DTV_XHCI_ERSTBA_LO);
++	ir_wr(x, DTV_XHCI_ERSTBA_LO, (v & 0x3fu) | (lo32(x->erst.bus) & ~0x3fu));
++	ir_wr(x, DTV_XHCI_ERSTBA_HI, hi32(x->erst.bus));
++
++	/* Interrupter 0: enabled only when asked; a pending interrupt cleared (X/§5.5.2.1). */
++	v = ir_rd(x, DTV_XHCI_IMAN);
++	ir_wr(x, DTV_XHCI_IMAN,
++	      (v & ~(DTV_XHCI_IMAN_IP | DTV_XHCI_IMAN_IE)) | DTV_XHCI_IMAN_IP |
++		  (x->irq ? DTV_XHCI_IMAN_IE : 0u));
++}
++
++int dtv_xhci_start(struct dtv_xhci *x, const struct dtv_xhci_ops *ops, void *ctx, bool irq)
++{
++	uint32_t cap, hcs1, hcs2, hcc1, page, cmd;
++	int rc;
++
++	if (x == NULL || ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL ||
++	    ops->dma_alloc == NULL || ops->dma_free == NULL || ops->dma_to_device == NULL ||
++	    ops->dma_from_device == NULL || ops->delay_us == NULL || ops->now_us == NULL ||
++	    ops->log == NULL) {
++		return DTV_XHCI_ENODEV;
++	}
++	memset(x, 0, sizeof(*x));
++	x->ops = ops;
++	x->ctx = ctx;
++	x->irq = irq;
++
++	cap = rd(x, DTV_XHCI_CAPLENGTH);
++	if (cap == DTV_XHCI_ALL_ONES) {
++		return DTV_XHCI_ENODEV;
++	}
++	hcs1 = rd(x, DTV_XHCI_HCSPARAMS1);
++	hcs2 = rd(x, DTV_XHCI_HCSPARAMS2);
++	hcc1 = rd(x, DTV_XHCI_HCCPARAMS1);
++	x->op = cap & 0xffu;
++	x->version = cap >> 16;
++	x->db = rd(x, DTV_XHCI_DBOFF) & DTV_XHCI_DBOFF_MASK;
++	x->rt = rd(x, DTV_XHCI_RTSOFF) & DTV_XHCI_RTSOFF_MASK;
++	x->max_slots = DTV_XHCI_HCS1_MAX_SLOTS(hcs1);
++	x->max_ports = DTV_XHCI_HCS1_MAX_PORTS(hcs1);
++	x->scratchpads = (DTV_XHCI_HCS2_SPB_HI(hcs2) << 5) | DTV_XHCI_HCS2_SPB_LO(hcs2);
++	x->ac64 = (hcc1 & DTV_XHCI_HCC1_AC64) != 0u;
++	x->ppc = (hcc1 & DTV_XHCI_HCC1_PPC) != 0u;
++	x->ctx_size = (hcc1 & DTV_XHCI_HCC1_CSZ) != 0u ? 64u : 32u;
++	/* 0x96 is xHCI 0.96, the first published revision; the operational registers follow
++	 * the 32 bytes of capability registers at least (X/Table 5-9). */
++	if (x->op < 0x20u || x->version < 0x0096u || x->version == 0xffffu || x->max_slots == 0u ||
++	    x->max_ports == 0u || x->db == 0u || x->rt == 0u) {
++		x->ops->log(x->ctx,
++			    "dtv xhci: no controller this core drives (capability 0x%08x)\n", cap);
++		return DTV_XHCI_ENODEV;
++	}
++	/* PAGESIZE (X/§5.4.3): bit n set means pages of 2^(n+12) bytes; the smallest is taken. */
++	page = op_rd(x, DTV_XHCI_PAGESIZE) & 0xffffu;
++	if (page == 0u) {
++		return DTV_XHCI_ENODEV;
++	}
++	x->page_size = 4096u;
++	while ((page & 1u) == 0u) {
++		page >>= 1;
++		x->page_size <<= 1;
++	}
++	x->ops->log(x->ctx,
++		    "dtv xhci: xHCI %x.%02x, %u ports, %u slots, %u-byte contexts, %u scratchpad "
++		    "buffers\n",
++		    x->version >> 8, x->version & 0xffu, x->max_ports, x->max_slots, x->ctx_size,
++		    x->scratchpads);
++
++	/* Halt a controller left running, then reset it (X/§4.2, X/§5.4.1: HCRST only when
++	 * halted), and wait for HCRST, then CNR, to clear. */
++	rc = halt(x);
++	if (rc == DTV_XHCI_OK) {
++		op_wr(x, DTV_XHCI_USBCMD, DTV_XHCI_CMD_HCRST);
++		rc = wait_reg(x, x->op + DTV_XHCI_USBCMD, DTV_XHCI_CMD_HCRST, 0, DTV_XHCI_RESET_US);
++	}
++	if (rc == DTV_XHCI_OK) {
++		rc = wait_reg(x, x->op + DTV_XHCI_USBSTS, DTV_XHCI_STS_CNR, 0, DTV_XHCI_RESET_US);
++	}
++	if (rc != DTV_XHCI_OK) {
++		x->ops->log(x->ctx, "dtv xhci: the controller did not halt and reset\n");
++		return rc;
++	}
++	op_wr(x, DTV_XHCI_CONFIG,
++	      (op_rd(x, DTV_XHCI_CONFIG) & ~DTV_XHCI_CONFIG_MAX_SLOTS_EN) | x->max_slots);
++	rc = alloc_all(x);
++	if (rc != DTV_XHCI_OK) {
++		free_all(x);
++		x->ops->log(x->ctx, "dtv xhci: no DMA memory\n");
++		return rc;
++	}
++	program(x);
++
++	cmd = op_rd(x, DTV_XHCI_USBCMD) & ~DTV_XHCI_CMD_INTE;
++	op_wr(x, DTV_XHCI_USBCMD, cmd | DTV_XHCI_CMD_RS | (irq ? DTV_XHCI_CMD_INTE : 0u));
++	rc = wait_reg(x, x->op + DTV_XHCI_USBSTS, DTV_XHCI_STS_HCH, 0, DTV_XHCI_HALT_US);
++	if (rc != DTV_XHCI_OK) {
++		x->ops->log(x->ctx, "dtv xhci: the controller did not start\n");
++		if (halt(x) == DTV_XHCI_OK) {
++			free_all(x);
++		}
++		return rc;
++	}
++	if (x->ppc) {
++		power_ports(x);
++	}
++	x->started = true;
++	return DTV_XHCI_OK;
++}
++
++void dtv_xhci_stop(struct dtv_xhci *x)
++{
++	if (x == NULL || !x->started) {
++		return;
++	}
++	x->started = false;
++	if (halt(x) != DTV_XHCI_OK) {
++		/* A controller still running may write to its memory: keep it. */
++		x->ops->log(x->ctx, "dtv xhci: the controller did not halt, its memory is kept\n");
++		return;
++	}
++	ir_wr(x, DTV_XHCI_IMAN, (ir_rd(x, DTV_XHCI_IMAN) & ~DTV_XHCI_IMAN_IE) | DTV_XHCI_IMAN_IP);
++	free_all(x);
++}
++
++void dtv_xhci_ack_irq(struct dtv_xhci *x)
++{
++	if (x == NULL || !x->started) {
++		return;
++	}
++	op_wr(x, DTV_XHCI_USBSTS, DTV_XHCI_STS_EINT);
++	ir_wr(x, DTV_XHCI_IMAN, ir_rd(x, DTV_XHCI_IMAN) | DTV_XHCI_IMAN_IP);
++}
++
++int dtv_xhci_poll(struct dtv_xhci *x)
++{
++	uint32_t sts;
++
++	if (x == NULL || !x->started) {
++		return DTV_XHCI_ENODEV;
++	}
++	sts = op_rd(x, DTV_XHCI_USBSTS);
++	if (sts == DTV_XHCI_ALL_ONES) {
++		return DTV_XHCI_ENODEV;
++	}
++	if ((sts & (DTV_XHCI_STS_HSE | DTV_XHCI_STS_HCE)) != 0u) {
++		return DTV_XHCI_EIO;
++	}
++	return drain(x);
++}
++
++/* ---- Attach ---------------------------------------------------------------------------- */
++
++/* The first root port with a device; reset when it is not enabled (X/§4.3.1). */
++static int take_port(struct dtv_xhci *x, uint32_t *port_out)
++{
++	uint32_t port;
++	uint32_t sc = 0;
++	int rc;
++
++	for (port = 1u; port <= x->max_ports; port++) {
++		sc = op_rd(x, DTV_XHCI_PORTSC(port));
++		if (sc != DTV_XHCI_ALL_ONES && (sc & DTV_XHCI_PORTSC_CCS) != 0u) {
++			break;
++		}
++	}
++	if (port > x->max_ports) {
++		return DTV_XHCI_ENODEVICE;
++	}
++	if ((sc & DTV_XHCI_PORTSC_PED) == 0u) {
++		/* A USB2 port: reset it, wait for PRC; a USB3 port enables itself (X/§4.3.1). */
++		op_wr(x, DTV_XHCI_PORTSC(port),
++		      (sc & DTV_XHCI_PORTSC_PRESERVE) | DTV_XHCI_PORTSC_PR);
++		rc = wait_reg(x, x->op + DTV_XHCI_PORTSC(port), DTV_XHCI_PORTSC_PRC,
++			      DTV_XHCI_PORTSC_PRC, DTV_XHCI_PORT_RESET_US);
++		if (rc != DTV_XHCI_OK) {
++			x->ops->log(x->ctx, "dtv xhci: port %u: reset did not complete\n", port);
++			return rc;
++		}
++		sc = op_rd(x, DTV_XHCI_PORTSC(port));
++		x->ops->delay_us(x->ctx, DTV_XHCI_RECOVERY_US);
++	}
++	if ((sc & DTV_XHCI_PORTSC_CHANGE) != 0u) {
++		op_wr(x, DTV_XHCI_PORTSC(port),
++		      (sc & DTV_XHCI_PORTSC_PRESERVE) | (sc & DTV_XHCI_PORTSC_CHANGE));
++	}
++	if ((sc & DTV_XHCI_PORTSC_CCS) == 0u) {
++		return DTV_XHCI_ENODEVICE;
++	}
++	if ((sc & DTV_XHCI_PORTSC_PED) == 0u) {
++		x->ops->log(x->ctx, "dtv xhci: port %u: not enabled after reset\n", port);
++		return DTV_XHCI_EIO;
++	}
++	x->speed = DTV_XHCI_PORTSC_SPEED(sc);
++	if (x->speed < DTV_XHCI_SPEED_FULL || x->speed > DTV_XHCI_SPEED_SUPER_PLUS) {
++		x->ops->log(x->ctx, "dtv xhci: port %u: unknown speed %u\n", port, x->speed);
++		return DTV_XHCI_EIO;
++	}
++	*port_out = port;
++	return DTV_XHCI_OK;
++}
++
++/* Address Device (X/§4.3.3, X/§4.3.4): Slot Context and EP0 context, A0 and A1. */
++static int address_device(struct dtv_xhci *x)
++{
++	uint32_t *icc = ctx_at(x, &x->in_ctx, 0);
++
++	memset(x->out_ctx.va, 0, x->out_ctx.size);
++	to_device(x, x->out_ctx.va, x->out_ctx.size);
++	dcbaa_set(x, x->slot, x->out_ctx.bus);
++	ring_reset(x, &x->ep0);
++	x->ep0_mps = ep0_mps_of_speed(x->speed);
++	memset(x->in_ctx.va, 0, x->in_ctx.size);
++	icc[DTV_XHCI_ICC_ADD] = (1u << 0) | (1u << 1);
++	fill_slot(x, in_slot(x), 1u);
++	fill_ep0(x, in_ep(x, 1u), x->ep0_mps);
++	to_device(x, x->in_ctx.va, x->in_ctx.size);
++	return command(x, x->in_ctx.bus,
++		       DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_ADDRESS_DEVICE) | DTV_XHCI_TRB_SLOT(x->slot),
++		       NULL, "address device");
++}
++
++/* The device descriptor: 8 bytes, Evaluate Context when bMaxPacketSize0 differs, then 18. */
++static int read_device(struct dtv_xhci *x)
++{
++	const uint8_t *buf = (const uint8_t *)x->ctrl.va;
++	uint32_t got = 0;
++	uint32_t mps;
++	int rc;
++
++	rc = get_descriptor(x, DTV_USB_DT_DEVICE, 8u, &got);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	if (got < 8u || buf[1] != DTV_USB_DT_DEVICE) {
++		return DTV_XHCI_EIO;
++	}
++	/* U/§9.6.1: bMaxPacketSize0 at 7; a SuperSpeed device gives its exponent. */
++	mps = x->speed >= DTV_XHCI_SPEED_SUPER ? (buf[7] < 16u ? 1u << buf[7] : 0u) : buf[7];
++	if (!ep0_mps_valid(x->speed, mps)) {
++		x->ops->log(x->ctx, "dtv xhci: bMaxPacketSize0 %u is not valid\n", buf[7]);
++		return DTV_XHCI_EIO;
++	}
++	if (mps != x->ep0_mps) {
++		/* X/§4.6.7: Evaluate Context with A1 alone changes the EP0 max packet size. */
++		uint32_t *icc = ctx_at(x, &x->in_ctx, 0);
++
++		memset(x->in_ctx.va, 0, x->in_ctx.size);
++		icc[DTV_XHCI_ICC_ADD] = 1u << 1;
++		fill_ep0(x, in_ep(x, 1u), mps);
++		to_device(x, x->in_ctx.va, x->in_ctx.size);
++		rc = command(x, x->in_ctx.bus,
++			     DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_EVALUATE_CTX) |
++				 DTV_XHCI_TRB_SLOT(x->slot),
++			     NULL, "evaluate context");
++		if (rc != DTV_XHCI_OK) {
++			return rc;
++		}
++		x->ep0_mps = mps;
++	}
++	rc = get_descriptor(x, DTV_USB_DT_DEVICE, 18u, &got);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	if (got < 18u || buf[1] != DTV_USB_DT_DEVICE) {
++		return DTV_XHCI_EIO;
++	}
++	x->vid = (uint16_t)(buf[8] | ((uint16_t)buf[9] << 8));
++	x->pid = (uint16_t)(buf[10] | ((uint16_t)buf[11] << 8));
++	x->ops->log(x->ctx, "dtv xhci: port %u: %s device %04x:%04x, slot %u\n", x->port,
++		    speed_name(x->speed), (unsigned int)x->vid, (unsigned int)x->pid, x->slot);
++	return DTV_XHCI_OK;
++}
++
++/* The configuration descriptor: 9 bytes, then wTotalLength within the buffer (U/§9.6.3). */
++static int read_config(struct dtv_xhci *x)
++{
++	const uint8_t *buf = (const uint8_t *)x->ctrl.va;
++	uint32_t got = 0;
++	uint32_t total;
++	uint8_t cls[3] = {0, 0, 0};
++	int rc;
++
++	rc = get_descriptor(x, DTV_USB_DT_CONFIG, 9u, &got);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	if (got < 9u || buf[1] != DTV_USB_DT_CONFIG) {
++		return DTV_XHCI_EIO;
++	}
++	total = (uint32_t)buf[2] | ((uint32_t)buf[3] << 8);
++	if (total < 9u) {
++		return DTV_XHCI_EIO;
++	}
++	if (total > DTV_XHCI_CTRL_BUF) {
++		total = DTV_XHCI_CTRL_BUF;
++	}
++	rc = get_descriptor(x, DTV_USB_DT_CONFIG, (uint16_t)total, &got);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	rc = dtv_xhci_parse_config(buf, got, cls);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	x->if_class = cls[0];
++	x->if_subclass = cls[1];
++	x->if_protocol = cls[2];
++	if (cls[0] == DTV_USB_CLASS_HID) {
++		x->ops->log(x->ctx,
++			    "dtv xhci: %04x:%04x on port %u is a HID device (class %u, subclass %u, "
++			    "protocol %u): no HID driver in this kernel, ignored\n",
++			    (unsigned int)x->vid, (unsigned int)x->pid, x->port, cls[0], cls[1], cls[2]);
++	} else {
++		x->ops->log(x->ctx,
++			    "dtv xhci: %04x:%04x on port %u: interface class %u, subclass %u, "
++			    "protocol %u\n",
++			    (unsigned int)x->vid, (unsigned int)x->pid, x->port, cls[0], cls[1], cls[2]);
++	}
++	return DTV_XHCI_OK;
++}
++
++/*
++ * Enumerate the device of the first connected root port: Enable Slot, Address Device, the
++ * device descriptor, the configuration descriptor.  The slot is given back before the
++ * return, so a class driver (the mass storage of patch 0164) can address the device itself;
++ * what is left behind is the log and x->device_present/port/vid/pid/if_class.  Blocking,
++ * every wait bounded.
++ */
++int dtv_xhci_attach_device(struct dtv_xhci *x)
++{
++	uint32_t port = 0;
++	uint32_t slot = 0;
++	int rc;
++
++	if (x == NULL || !x->started) {
++		return DTV_XHCI_ENODEV;
++	}
++	if (x->device_present) {
++		return DTV_XHCI_OK;
++	}
++	if (x->cmd_pending) {
++		/* A Disable Slot still in flight: the device memory is free once it is done. */
++		rc = wait_flag(x, &x->cmd_done, DTV_XHCI_CMD_US);
++		if (rc != DTV_XHCI_OK) {
++			return rc;
++		}
++	}
++	(void)drain(x);
++	rc = take_port(x, &port);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	x->port = port;
++	x->attach_port = port;
++	x->attach_lost = false;
++
++	rc = command(x, 0, DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_ENABLE_SLOT), &slot, "enable slot");
++	if (rc == DTV_XHCI_OK && (slot == 0u || slot > x->max_slots)) {
++		rc = DTV_XHCI_EIO;
++		slot = 0;
++	}
++	if (rc != DTV_XHCI_OK) {
++		x->attach_port = 0;
++		x->attach_lost = false;
++		return rc;
++	}
++	x->slot = slot;
++	rc = address_device(x);
++	if (rc == DTV_XHCI_OK) {
++		rc = read_device(x);
++	}
++	if (rc == DTV_XHCI_OK) {
++		rc = read_config(x);
++	}
++	x->attach_port = 0;
++	x->attach_lost = false;
++	/* Give the slot back, unless the command ring is the thing that stopped. */
++	if (!(rc == DTV_XHCI_ETIMEDOUT && x->cmd_pending)) {
++		(void)command(x, 0,
++			      DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_DISABLE_SLOT) |
++				  DTV_XHCI_TRB_SLOT(slot),
++			      NULL, "disable slot");
++	}
++	dcbaa_set(x, slot, 0);
++	x->slot = 0;
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	x->device_present = true;
++	x->ops->log(x->ctx, "dtv xhci: device %04x:%04x enumerated on port %u (slot %u given back)\n",
++		    (unsigned int)x->vid, (unsigned int)x->pid, x->port, slot);
++	return DTV_XHCI_OK;
++}
+diff --git a/iokit/Kernel/arm/dtv_xhci.h b/iokit/Kernel/arm/dtv_xhci.h
+new file mode 100644
+index 0000000..dcbae3e
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_xhci.h
+@@ -0,0 +1,382 @@
++/*
++ * A controller-agnostic xHCI driver core for one USB device, in darwin-pi5.
++ *
++ * The core resets and starts an xHCI controller, takes the first connected root port,
++ * enumerates its device (Enable Slot, Address Device, the device and configuration
++ * descriptors) and logs what it finds.  It drives no device class itself: a HID device is
++ * logged and left alone, and a class driver (the mass storage of patch 0164) asks for the
++ * same enumeration and adds its own endpoints.  It knows nothing of the bus the controller
++ * sits on: every register access, DMA allocation, cache operation, delay, timestamp and log
++ * line goes through struct dtv_xhci_ops, given by the caller, so the same file is built in
++ * the kernel and on the host against a fake controller.  It allocates nothing of its own,
++ * has no floating point, no recursion and no VLA, and keeps its state in a struct the caller
++ * owns.
++ *
++ * Ported from DarwinTV patch 0103, which drove one HID boot keyboard through a key callback;
++ * the keyboard feed (the hid/ include, dtv_hid_keyboard_event and the ops->key callback) is
++ * not ported, the enumeration is.
++ *
++ * Sources, cited by section below:
++ *   X/   eXtensible Host Controller Interface for Universal Serial Bus (xHCI), Requirements
++ *        Specification, Revision 1.2, Intel, May 2019.
++ *   U/   Universal Serial Bus Specification, Revision 2.0, April 27, 2000.
++ *
++ * The xHCI data structures are little-endian (X/§6), as are the CPUs this core runs on.
++ */
++
++#ifndef DTV_XHCI_H
++#define DTV_XHCI_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/* clang-format off: the register tables stay aligned */
++/*
++ * Return codes: 0, or the negative of a Darwin errno (bsd/sys/errno.h).  "Nothing connected"
++ * has no errno of its own and takes ENXIO, "Device not configured".
++ */
++#define DTV_XHCI_OK 0
++#define DTV_XHCI_EIO (-5)	 /* a completion code other than Success or Short Packet */
++#define DTV_XHCI_ENODEVICE (-6)	 /* no device on any root port */
++#define DTV_XHCI_ENOMEM (-12)	 /* a DMA allocation failed, or is out of the controller's reach */
++#define DTV_XHCI_ENODEV (-19)	 /* no controller, or one this core cannot drive */
++#define DTV_XHCI_ENOTSUP (-45)	 /* the device is not of the requested class */
++#define DTV_XHCI_ETIMEDOUT (-60) /* the controller or the device did not answer in time */
++
++/* Capability registers, from the MMIO base (X/§5.3, Table 5-9). */
++#define DTV_XHCI_CAPLENGTH 0x00u  /* CAPLENGTH 7:0 (X/§5.3.1), HCIVERSION 31:16 (X/§5.3.2) */
++#define DTV_XHCI_HCSPARAMS1 0x04u /* X/§5.3.3 */
++#define DTV_XHCI_HCSPARAMS2 0x08u /* X/§5.3.4 */
++#define DTV_XHCI_HCCPARAMS1 0x10u /* X/§5.3.6 */
++#define DTV_XHCI_DBOFF 0x14u	  /* X/§5.3.7 */
++#define DTV_XHCI_RTSOFF 0x18u	  /* X/§5.3.8 */
++
++#define DTV_XHCI_HCS1_MAX_SLOTS(v) ((v) & 0xffu)	 /* X/§5.3.3: MaxSlots 7:0 */
++#define DTV_XHCI_HCS1_MAX_PORTS(v) (((v) >> 24) & 0xffu) /* X/§5.3.3: MaxPorts 31:24 */
++#define DTV_XHCI_HCS2_SPB_HI(v) (((v) >> 21) & 0x1fu)	 /* X/§5.3.4: Max Scratchpad Bufs Hi */
++#define DTV_XHCI_HCS2_SPB_LO(v) (((v) >> 27) & 0x1fu)	 /* X/§5.3.4: Max Scratchpad Bufs Lo */
++#define DTV_XHCI_HCC1_AC64 (1u << 0)			 /* X/§5.3.6: 64-bit addressing */
++#define DTV_XHCI_HCC1_CSZ (1u << 2)			 /* X/§5.3.6: 64-byte contexts */
++#define DTV_XHCI_HCC1_PPC (1u << 3)			 /* X/§5.3.6: port power control */
++#define DTV_XHCI_DBOFF_MASK 0xfffffffcu			 /* X/§5.3.7: 31:2 */
++#define DTV_XHCI_RTSOFF_MASK 0xffffffe0u		 /* X/§5.3.8: 31:5 */
++
++/* Operational registers, from the MMIO base plus CAPLENGTH (X/§5.4, Table 5-18). */
++#define DTV_XHCI_USBCMD 0x00u	/* X/§5.4.1 */
++#define DTV_XHCI_USBSTS 0x04u	/* X/§5.4.2 */
++#define DTV_XHCI_PAGESIZE 0x08u /* X/§5.4.3 */
++#define DTV_XHCI_CRCR_LO 0x18u	/* X/§5.4.5 */
++#define DTV_XHCI_CRCR_HI 0x1cu
++#define DTV_XHCI_DCBAAP_LO 0x30u /* X/§5.4.6 */
++#define DTV_XHCI_DCBAAP_HI 0x34u
++#define DTV_XHCI_CONFIG 0x38u					   /* X/§5.4.7 */
++#define DTV_XHCI_PORTSC(n) (0x400u + 0x10u * ((uint32_t)(n) - 1u)) /* X/§5.4.8, ports from 1 */
++
++#define DTV_XHCI_CMD_RS (1u << 0)	   /* X/§5.4.1: Run/Stop */
++#define DTV_XHCI_CMD_HCRST (1u << 1)	   /* X/§5.4.1: Host Controller Reset */
++#define DTV_XHCI_CMD_INTE (1u << 2)	   /* X/§5.4.1: Interrupter Enable */
++#define DTV_XHCI_STS_HCH (1u << 0)	   /* X/§5.4.2: HCHalted */
++#define DTV_XHCI_STS_HSE (1u << 2)	   /* X/§5.4.2: Host System Error, RW1C */
++#define DTV_XHCI_STS_EINT (1u << 3)	   /* X/§5.4.2: Event Interrupt, RW1C */
++#define DTV_XHCI_STS_PCD (1u << 4)	   /* X/§5.4.2: Port Change Detect, RW1C */
++#define DTV_XHCI_STS_SRE (1u << 10)	   /* X/§5.4.2: Save/Restore Error, RW1C */
++#define DTV_XHCI_STS_CNR (1u << 11)	   /* X/§5.4.2: Controller Not Ready */
++#define DTV_XHCI_STS_HCE (1u << 12)	   /* X/§5.4.2: Host Controller Error */
++#define DTV_XHCI_CRCR_RCS (1u << 0)	   /* X/§5.4.5: Ring Cycle State */
++#define DTV_XHCI_CONFIG_MAX_SLOTS_EN 0xffu /* X/§5.4.7: 7:0 */
++
++/* PORTSC fields (X/§5.4.8, Table 5-27). */
++#define DTV_XHCI_PORTSC_CCS (1u << 0)	     /* RO: Current Connect Status */
++#define DTV_XHCI_PORTSC_PED (1u << 1)	     /* RW1CS: Port Enabled; a 1 disables the port */
++#define DTV_XHCI_PORTSC_OCA (1u << 3)	     /* RO */
++#define DTV_XHCI_PORTSC_PR (1u << 4)	     /* RW1S: Port Reset */
++#define DTV_XHCI_PORTSC_PLS_MASK (0xfu << 5) /* RWS, written only with LWS */
++#define DTV_XHCI_PORTSC_PP (1u << 9)	     /* RWS: Port Power */
++#define DTV_XHCI_PORTSC_SPEED(v) (((v) >> 10) & 0xfu) /* RO: Port Speed 13:10 */
++#define DTV_XHCI_PORTSC_SPEED_MASK (0xfu << 10)
++#define DTV_XHCI_PORTSC_PIC_MASK (0x3u << 14) /* RWS */
++#define DTV_XHCI_PORTSC_LWS (1u << 16)	      /* RW */
++#define DTV_XHCI_PORTSC_CSC (1u << 17)	      /* RW1CS: the change bits, from here to CEC */
++#define DTV_XHCI_PORTSC_PEC (1u << 18)
++#define DTV_XHCI_PORTSC_WRC (1u << 19)
++#define DTV_XHCI_PORTSC_OCC (1u << 20)
++#define DTV_XHCI_PORTSC_PRC (1u << 21)
++#define DTV_XHCI_PORTSC_PLC (1u << 22)
++#define DTV_XHCI_PORTSC_CEC (1u << 23)
++#define DTV_XHCI_PORTSC_WCE (1u << 25) /* RWS: the wake bits, 27:25 */
++#define DTV_XHCI_PORTSC_WDE (1u << 26)
++#define DTV_XHCI_PORTSC_WOE (1u << 27)
++#define DTV_XHCI_PORTSC_DR (1u << 30)  /* RO */
++#define DTV_XHCI_PORTSC_WPR (1u << 31) /* RW1S: Warm Port Reset */
++#define DTV_XHCI_PORTSC_CHANGE                                                                     \
++	(DTV_XHCI_PORTSC_CSC | DTV_XHCI_PORTSC_PEC | DTV_XHCI_PORTSC_WRC | DTV_XHCI_PORTSC_OCC |   \
++	 DTV_XHCI_PORTSC_PRC | DTV_XHCI_PORTSC_PLC | DTV_XHCI_PORTSC_CEC)
++/*
++ * What a write of PORTSC carries over from a read: the read-only bits and the RWS bits.
++ * PED, the change bits and the RW1S bits are written 0, so that a write never disables the
++ * port or acknowledges a change by accident; a write adds the one bit it means.
++ */
++#define DTV_XHCI_PORTSC_PRESERVE                                                                   \
++	(DTV_XHCI_PORTSC_CCS | DTV_XHCI_PORTSC_OCA | DTV_XHCI_PORTSC_PLS_MASK |                    \
++	 DTV_XHCI_PORTSC_PP | DTV_XHCI_PORTSC_SPEED_MASK | DTV_XHCI_PORTSC_PIC_MASK |              \
++	 DTV_XHCI_PORTSC_WCE | DTV_XHCI_PORTSC_WDE | DTV_XHCI_PORTSC_WOE | DTV_XHCI_PORTSC_DR)
++
++/* Port speed IDs, the default mapping of a USB port (X/§5.4.8, X/§7.2.1). */
++#define DTV_XHCI_SPEED_FULL 1u
++#define DTV_XHCI_SPEED_LOW 2u
++#define DTV_XHCI_SPEED_HIGH 3u
++#define DTV_XHCI_SPEED_SUPER 4u
++#define DTV_XHCI_SPEED_SUPER_PLUS 5u
++
++/* Runtime registers, from the MMIO base plus RTSOFF (X/§5.5). */
++#define DTV_XHCI_IR0 0x20u	 /* X/§5.5.2: interrupter register set 0 */
++#define DTV_XHCI_IMAN 0x00u	 /* X/§5.5.2.1 */
++#define DTV_XHCI_ERSTSZ 0x08u	 /* X/§5.5.2.3.1 */
++#define DTV_XHCI_ERSTBA_LO 0x10u /* X/§5.5.2.3.2 */
++#define DTV_XHCI_ERSTBA_HI 0x14u
++#define DTV_XHCI_ERDP_LO 0x18u /* X/§5.5.2.3.3 */
++#define DTV_XHCI_ERDP_HI 0x1cu
++#define DTV_XHCI_IMAN_IP (1u << 0)  /* Interrupt Pending, RW1C */
++#define DTV_XHCI_IMAN_IE (1u << 1)  /* Interrupt Enable */
++#define DTV_XHCI_ERDP_EHB (1u << 3) /* Event Handler Busy, RW1C */
++
++/* TRBs: four little-endian words; the control word is the fourth (X/§4.11, X/§6.4). */
++#define DTV_XHCI_TRB_CYCLE (1u << 0)
++#define DTV_XHCI_TRB_TC (1u << 1)  /* Link TRB: Toggle Cycle (X/§6.4.4.1) */
++#define DTV_XHCI_TRB_ISP (1u << 2) /* Interrupt on Short Packet */
++#define DTV_XHCI_TRB_CH (1u << 4)  /* Chain */
++#define DTV_XHCI_TRB_IOC (1u << 5) /* Interrupt On Completion */
++#define DTV_XHCI_TRB_IDT (1u << 6) /* Immediate Data (Setup Stage, X/§6.4.1.2.1) */
++#define DTV_XHCI_TRB_BSR (1u << 9) /* Address Device: Block Set Address Request */
++#define DTV_XHCI_TRB_TYPE(t) ((uint32_t)(t) << 10)
++#define DTV_XHCI_TRB_GET_TYPE(w) (((w) >> 10) & 0x3fu)
++#define DTV_XHCI_TRB_TRT(t) ((uint32_t)(t) << 16) /* Setup Stage: Transfer Type */
++#define DTV_XHCI_TRB_DIR_IN (1u << 16)		  /* Data and Status Stage: Direction */
++#define DTV_XHCI_TRB_SLOT(s) ((uint32_t)(s) << 24)
++#define DTV_XHCI_TRB_GET_SLOT(w) (((w) >> 24) & 0xffu)
++#define DTV_XHCI_TRB_GET_EP(w) (((w) >> 16) & 0x1fu) /* Transfer Event: Endpoint ID */
++#define DTV_XHCI_EVT_CC(w) (((w) >> 24) & 0xffu)     /* Event TRBs: Completion Code */
++#define DTV_XHCI_EVT_LEN(w) ((w) & 0xffffffu)	     /* Transfer Event: bytes not moved */
++#define DTV_XHCI_TRT_NO_DATA 0u
++#define DTV_XHCI_TRT_OUT 2u
++#define DTV_XHCI_TRT_IN 3u
++
++/* TRB types (X/§6.4.6, Table 6-91). */
++#define DTV_XHCI_TRB_NORMAL 1u
++#define DTV_XHCI_TRB_SETUP 2u
++#define DTV_XHCI_TRB_DATA 3u
++#define DTV_XHCI_TRB_STATUS 4u
++#define DTV_XHCI_TRB_LINK 6u
++#define DTV_XHCI_TRB_ENABLE_SLOT 9u
++#define DTV_XHCI_TRB_DISABLE_SLOT 10u
++#define DTV_XHCI_TRB_ADDRESS_DEVICE 11u
++#define DTV_XHCI_TRB_CONFIGURE_EP 12u
++#define DTV_XHCI_TRB_EVALUATE_CTX 13u
++#define DTV_XHCI_TRB_TRANSFER_EVT 32u
++#define DTV_XHCI_TRB_COMMAND_EVT 33u
++#define DTV_XHCI_TRB_PORT_EVT 34u
++
++/* Completion codes (X/§6.4.5, Table 6-90). */
++#define DTV_XHCI_CC_SUCCESS 1u
++#define DTV_XHCI_CC_BABBLE 3u
++#define DTV_XHCI_CC_TRANSACTION 4u
++#define DTV_XHCI_CC_TRB 5u
++#define DTV_XHCI_CC_STALL 6u
++#define DTV_XHCI_CC_NO_SLOTS 9u
++#define DTV_XHCI_CC_SLOT_NOT_ENABLED 11u
++#define DTV_XHCI_CC_SHORT_PACKET 13u
++#define DTV_XHCI_CC_PARAMETER 17u
++#define DTV_XHCI_CC_CONTEXT_STATE 19u
++
++/* Context fields (X/§6.2.2 Slot Context, X/§6.2.3 Endpoint Context, X/§6.2.5.1). */
++#define DTV_XHCI_SLOT_SPEED(s) ((uint32_t)(s) << 20)   /* word 0 */
++#define DTV_XHCI_SLOT_ENTRIES(n) ((uint32_t)(n) << 27) /* word 0: Context Entries */
++#define DTV_XHCI_SLOT_PORT(p) ((uint32_t)(p) << 16)    /* word 1: Root Hub Port Number */
++#define DTV_XHCI_EP_INTERVAL(i) ((uint32_t)(i) << 16)  /* word 0 */
++#define DTV_XHCI_EP_CERR(c) ((uint32_t)(c) << 1)       /* word 1 */
++#define DTV_XHCI_EP_TYPE(t) ((uint32_t)(t) << 3)       /* word 1 */
++#define DTV_XHCI_EP_MAX_BURST(b) ((uint32_t)(b) << 8)  /* word 1 */
++#define DTV_XHCI_EP_MPS(m) ((uint32_t)(m) << 16)       /* word 1: Max Packet Size */
++#define DTV_XHCI_EP_DCS (1u << 0)		       /* word 2: Dequeue Cycle State */
++#define DTV_XHCI_EP_AVG_TRB(l) ((uint32_t)(l))	       /* word 4: Average TRB Length */
++#define DTV_XHCI_EP_ESIT_LO(p) ((uint32_t)(p) << 16)   /* word 4: Max ESIT Payload Lo */
++#define DTV_XHCI_EP_TYPE_CONTROL 4u
++#define DTV_XHCI_EP_TYPE_INT_IN 7u
++#define DTV_XHCI_ICC_DROP 0u /* word of the Input Control Context: Drop flags */
++#define DTV_XHCI_ICC_ADD 1u  /* word of the Input Control Context: Add flags */
++
++/* USB requests and descriptors (U/§9.4, U/§9.6). */
++#define DTV_USB_REQ_SET_ADDRESS 5u
++#define DTV_USB_REQ_GET_DESCRIPTOR 6u
++#define DTV_USB_REQ_SET_CONFIGURATION 9u
++#define DTV_USB_DT_DEVICE 1u
++#define DTV_USB_DT_CONFIG 2u
++#define DTV_USB_DT_INTERFACE 4u
++#define DTV_USB_DT_ENDPOINT 5u
++#define DTV_USB_CLASS_HID 3u		 /* U/§9.6.3: bInterfaceClass of a HID interface */
++
++/* The rings and buffers this core keeps; each fits in one allocation of a power-of-two size. */
++#define DTV_XHCI_CMD_TRBS 32u	/* command ring, its Link TRB included */
++#define DTV_XHCI_EVENT_TRBS 64u /* the one event ring segment */
++#define DTV_XHCI_EP0_TRBS 16u	/* the default control endpoint's ring */
++#define DTV_XHCI_CTRL_BUF 512u	/* the data stage of control transfers */
++/* clang-format on */
++
++struct dtv_xhci_ops {
++	uint32_t (*rd32)(void *ctx, uint32_t off);	     /* off from the MMIO base */
++	void (*wr32)(void *ctx, uint32_t off, uint32_t val); /* 64-bit registers: low then high */
++	/* Zeroed and contiguous; *bus is the address the controller is given. */
++	void *(*dma_alloc)(void *ctx, size_t size, size_t align, uint64_t *bus);
++	void (*dma_free)(void *ctx, void *va, size_t size);
++	/*
++	 * After CPU writes, before a doorbell.  It also orders: CPU writes made before it reach
++	 * the device before CPU writes made after it.
++	 */
++	void (*dma_to_device)(void *ctx, const void *va, size_t len);
++	/*
++	 * Before CPU reads of device writes.  It also orders: CPU reads made after it do not see
++	 * memory older than reads made before it.
++	 */
++	void (*dma_from_device)(void *ctx, const void *va, size_t len);
++	void (*delay_us)(void *ctx, uint32_t us);
++	uint64_t (*now_us)(void *ctx);
++	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
++};
++
++/* One DMA allocation: its CPU address, its bus address and its size. */
++struct dtv_xhci_dma {
++	void *va;
++	uint64_t bus;
++	size_t size;
++};
++
++/* A producer ring: TRBs, the last of which is a Link TRB back to the first (X/§4.9.2). */
++struct dtv_xhci_ring {
++	struct dtv_xhci_dma mem;
++	uint32_t ntrbs; /* the Link TRB included */
++	uint32_t enq;	/* the index of the next TRB to write */
++	uint32_t cycle; /* the producer cycle state */
++};
++
++struct dtv_xhci {
++	const struct dtv_xhci_ops *ops;
++	void *ctx;
++	bool irq;
++	bool started;
++
++	/* What the capability registers say. */
++	uint32_t op; /* the operational registers: CAPLENGTH */
++	uint32_t rt; /* the runtime registers: RTSOFF */
++	uint32_t db; /* the doorbell array: DBOFF */
++	uint32_t version;
++	uint32_t max_slots;
++	uint32_t max_ports;
++	uint32_t ctx_size; /* 32 or 64 bytes */
++	uint32_t scratchpads;
++	uint32_t page_size;
++	bool ac64;
++	bool ppc;
++
++	/* Memory of the controller. */
++	struct dtv_xhci_dma dcbaa;
++	struct dtv_xhci_dma sp_array;
++	struct dtv_xhci_dma sp_bufs;
++	struct dtv_xhci_dma erst;
++	struct dtv_xhci_dma event;
++	uint32_t event_deq;
++	uint32_t event_cycle;
++	struct dtv_xhci_ring cmd;
++
++	/* Memory of the one device. */
++	struct dtv_xhci_dma in_ctx;
++	struct dtv_xhci_dma out_ctx;
++	struct dtv_xhci_dma ctrl;
++	struct dtv_xhci_ring ep0;
++
++	/* The one command in flight. */
++	bool cmd_pending;
++	bool cmd_done;
++	uint64_t cmd_trb;
++	uint32_t cmd_cc;
++	uint32_t cmd_slot;
++	uint32_t cmd_async_slot; /* a Disable Slot issued from dtv_xhci_poll */
++
++	/* The one control transfer in flight. */
++	bool ctl_pending;
++	bool ctl_done;
++	uint64_t ctl_data_trb;
++	uint64_t ctl_status_trb;
++	uint32_t ctl_cc;
++	uint32_t ctl_residual;
++
++	/* The port dtv_xhci_attach_device works on, and whether it lost its device. */
++	uint32_t attach_port;
++	bool attach_lost;
++
++	/* The enumerated device. */
++	bool device_present;
++	uint32_t slot;
++	uint32_t port;
++	uint32_t speed;
++	uint32_t ep0_mps;
++	uint16_t vid;
++	uint16_t pid;
++	uint8_t if_class;    /* bInterfaceClass of the first interface of the configuration */
++	uint8_t if_subclass; /* its bInterfaceSubClass */
++	uint8_t if_protocol; /* its bInterfaceProtocol */
++
++	/* Port Status Change events: how many, and the ports they named (bit n-1 of the words). */
++	uint32_t port_events;
++	uint32_t port_changed[8];
++	uint32_t xfer_errors;
++};
++
++/*
++ * Reset and start the controller: capability registers, halt, HCRST, MaxSlotsEn, DCBAA and
++ * scratchpad buffers, command ring, event ring, interrupter 0 (interrupts only when irq),
++ * Run/Stop.  Ports with port power control are powered.
++ */
++int dtv_xhci_start(struct dtv_xhci *x, const struct dtv_xhci_ops *ops, void *ctx, bool irq);
++
++/*
++ * Take the first connected root port, enumerate its device (Enable Slot, Address Device,
++ * the device and configuration descriptors) and log what it is.  A HID device is logged
++ * and left alone; the slot is given back, so a class driver can address the device itself.
++ * Blocking, every wait bounded.
++ */
++int dtv_xhci_attach_device(struct dtv_xhci *x);
++
++/*
++ * Non-blocking: handle the pending events (port changes, a device that left).
++ * Returns how many events were handled, or a negative code.
++ */
++int dtv_xhci_poll(struct dtv_xhci *x);
++
++/* Acknowledge the interrupt: USBSTS.EINT, then IMAN.IP (X/§4.17.5). */
++void dtv_xhci_ack_irq(struct dtv_xhci *x);
++
++/* Halt the controller and free its memory. */
++void dtv_xhci_stop(struct dtv_xhci *x);
++
++/*
++ * Walk a configuration descriptor and what follows it and log every interface
++ * (bInterfaceClass/SubClass/Protocol).  The first interface's class triple is left in
++ * *class_out.  DTV_XHCI_OK, or DTV_XHCI_EIO when the descriptor is malformed.
++ */
++int dtv_xhci_parse_config(const uint8_t *cfg, size_t len, uint8_t class_out[3]);/*
++ * The Interval of an interrupt endpoint context (X/§6.2.3.6, Table 6-12): a period of
++ * 2^Interval * 125 us.  Full and low speed: floor(log2(bInterval * 8)), within 3..10.
++ * High speed and above: bInterval - 1, within 0..15.
++ */
++uint32_t dtv_xhci_ep_interval(uint32_t speed, uint8_t binterval);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_XHCI_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index ad4ab10..a86b089 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -77,6 +77,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = DtvPCIe;"
+     "   },"
++    "   {"
++    "     'IOClass'         = DtvXHCI;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = DtvXHCI;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index a536f3c..8bf81c9 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,3 +17,6 @@ iokit/Kernel/arm/DtvV3D.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/DtvAccelerator.cpp                            optional iokitcpp
+ iokit/Kernel/arm/DtvPCIe.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/dtv_pcie_brcm.c                               optional iokitcpp
++iokit/Kernel/arm/DtvXHCI.cpp                                   optional iokitcpp
++iokit/Kernel/arm/dtv_xhci.c                                    optional iokitcpp
++iokit/Kernel/arm/dtv_pcie_ecam.c                               optional iokitcpp
+-- 
+2.52.0
+

@@ -1,0 +1,192 @@
+From 4678fff55630d032b1ea1b9bd9e20e122649af89 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:54:45 -0400
+Subject: [PATCH] iokit/arm: a platform expert in the kernel for BCM2712
+
+The platform experts of this release are kexts.  A kernel that boots
+without kexts has none, so IOKit's built-in table matches
+IOPanicPlatform against the platform nub and the kernel panics:
+
+  panic(cpu 0 caller 0xfffffff0077bc200): Unable to find driver for
+  this platform: "linux,dummy-virt". @IOPlatformExpert.cpp:2319
+
+BCM2712PlatformExpert claims the nub instead.  It is an
+IODTPlatformExpert, as Apple's are, and publishes the tree the way
+that class does: a nub for each CPU, for each device of the SoC and
+for every other top-level node a driver can match.  chosen and
+defaults stay in the registry, where the boot arguments, the memory
+map and the defaults are read from, and get no nub.
+
+The kernel config table matches the class by the compatible string of
+the root of the tree, with two names: "brcm,bcm2712", the Raspberry
+Pi 5, and "linux,dummy-virt", the QEMU virt machine the kernel is
+brought up on.  One class serves both because nothing it does differs
+between them: the address of every device is in the tree.  Its probe
+score is above IOPanicPlatform's, which matches the same nub.
+
+start() also announces the number of CPUs (ml_set_max_cpus()).  The
+rest of the boot waits for that call with ml_wait_max_cpus(), and the
+first to wait is kperf_init_early(), right after PE_lockdown_iokit().
+On Apple's SoCs the SMP driver and the IOCPU interrupt controller make
+it.  Without it the bootstrap thread sleeps there for good, and the
+UART ends after "keepsyms boot arg specified" (seen with the next
+commit applied, which the boot needs to get that far).
+
+Nothing in the class is an address or an interrupt.
+
+Rebased onto xnu-12377.121.6: only the context of iokit/conf/files.arm64
+differed (no trailing blank line after AppleARMSMP.cpp in the merge); the
+BCM2712PlatformExpert.cpp line is added after it unchanged.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/BCM2712PlatformExpert.cpp | 107 +++++++++++++++++++++
+ iokit/KernelConfigTables.cpp               |   8 ++
+ iokit/conf/files.arm64                     |   1 +
+ 3 files changed, 116 insertions(+)
+ create mode 100644 iokit/Kernel/arm/BCM2712PlatformExpert.cpp
+
+diff --git a/iokit/Kernel/arm/BCM2712PlatformExpert.cpp b/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
+new file mode 100644
+index 0000000..c756554
+--- /dev/null
++++ b/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
+@@ -0,0 +1,107 @@
++/*
++ * The platform expert of the BCM2712 kernel: a device-tree platform expert.
++ *
++ * Apple's platform experts are kexts.  A kernel that boots without kexts has
++ * none, IOKit's built-in table then matches IOPanicPlatform against the
++ * platform nub, and the kernel panics with "Unable to find driver for this
++ * platform".  This class claims the nub instead and publishes the device tree
++ * the way IODTPlatformExpert does: a nub for each CPU, for each device of the
++ * SoC and for each top-level node a driver may need.
++ *
++ * It is matched by the compatible string of the root of the tree
++ * (iokit/KernelConfigTables.cpp), which names the machine in both trees this
++ * kernel boots: "brcm,bcm2712" is the Raspberry Pi 5, "linux,dummy-virt" the
++ * QEMU virt machine the kernel is brought up on.  One class serves both
++ * because nothing it does differs between them: what does differ, the address
++ * of every device, is in the tree.
++ *
++ * Nothing is written here about the hardware: no address, no interrupt.
++ */
++
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <machine/machine_routines.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++
++#define super IODTPlatformExpert
++
++class BCM2712PlatformExpert : public IODTPlatformExpert
++{
++	OSDeclareDefaultStructors(BCM2712PlatformExpert);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void processTopLevel(IORegistryEntry *rootEntry) APPLE_KEXT_OVERRIDE;
++	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
++	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(BCM2712PlatformExpert, IODTPlatformExpert)
++
++/*
++ * The number of CPUs is read from the device tree once, before any thread
++ * exists, and this kernel starts no CPU afterwards: what IOKit is given is
++ * what there is.  Announce it here, because the rest of the boot waits for
++ * it: ml_wait_max_cpus() sleeps until something has called ml_set_max_cpus(),
++ * and kperf_init_early(), right after PE_lockdown_iokit(), is its first
++ * caller.  On Apple's SoCs the SMP driver and the IOCPU interrupt controller
++ * make that call.
++ */
++bool
++BCM2712PlatformExpert::start(IOService *provider)
++{
++	if (!super::start(provider)) {
++		return false;
++	}
++
++	ml_set_max_cpus((unsigned int)ml_get_max_cpu_number() + 1);
++
++	return true;
++}
++
++/*
++ * The tree tools/adt writes has four top-level nodes: chosen, cpus, arm-io and
++ * defaults.  Each CPU and each device of the SoC (arm-io) gets a nub a driver
++ * can match, and so does every other top-level node except three: cpus, whose
++ * children are published above, and chosen and defaults, which are read where
++ * they are in the registry (the boot arguments and the memory map;
++ * IODTGetDefault) and are not matched by a driver.
++ */
++void
++BCM2712PlatformExpert::processTopLevel(IORegistryEntry *rootEntry)
++{
++	IORegistryEntry *cpus = rootEntry->childFromPath("cpus", gIODTPlane);
++	if (cpus != NULL) {
++		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
++		cpus->release();
++	}
++
++	IORegistryEntry *soc = rootEntry->childFromPath("arm-io", gIODTPlane);
++	if (soc != NULL) {
++		createNubs(this, IODTFindMatchingEntries(soc, kIODTExclusive, NULL));
++		soc->release();
++	}
++
++	createNubs(this, IODTFindMatchingEntries(rootEntry, kIODTExclusive,
++	    "('chosen', 'cpus', 'defaults')"));
++}
++
++/*
++ * Nothing is detached from the registry: /chosen stays, with the memory map
++ * the RAM-disk root is read from (iokit/bsddev/IOKitBSDInit.cpp).
++ */
++const char *
++BCM2712PlatformExpert::deleteList(void)
++{
++	return "()";
++}
++
++const char *
++BCM2712PlatformExpert::excludeList(void)
++{
++	return "('chosen', 'cpus', 'defaults')";
++}
++
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 559a9db..4279cef 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -34,6 +34,14 @@
+ 
+ const char * gIOKernelConfigTables =
+     "("
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++    "   {"
++    "     'IOClass'         = BCM2712PlatformExpert;"
++    "     'IOProviderClass' = IOPlatformExpertDevice;"
++    "     'IONameMatch'     = ('brcm,bcm2712', 'linux,dummy-virt');"
++    "     'IOProbeScore'    = 1000:32;"
++    "   },"
++#endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index f2aa835..9c865c6 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -6,3 +6,4 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+ # SMP
+ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
++iokit/Kernel/arm/BCM2712PlatformExpert.cpp				optional iokitcpp
+-- 
+2.52.0
+

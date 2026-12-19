@@ -1,0 +1,219 @@
+From 6b3925d533ae91f7b7de5f38ed868220c4dc8336 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 17 Dec 2026 18:32:27 -0400
+Subject: [PATCH 160/161] bsd: under dtv_permissive, dtvsbcheck=1 answers
+ sandbox_check(pid, NULL) with 1 for app-sandbox entitled processes in an
+ .appex or an XPCServices bundle (ADR 0019)
+
+libxpc's _xpc_main asks Sandbox call 2 "is this process sandboxed?" before it runs an XPC service whose
+configuration demands a sandbox, and traps with brk #1 ("Configuration error: XPC service requested sandbox,
+but is not sandboxed!") on a verdict of 0: the wallpaper extensions of macOS 27.2.1 died there (Q179). The
+stand-in now writes the verdict 1 for a target whose signature carries com.apple.security.app-sandbox and whose
+executable lies in an .appex or an XPCServices bundle; every other process keeps the stand-in's answer (an
+entitled helper told it was sandboxed, AmbientDisplayAgent, held its secinit AppSandbox call 16 minutes and
+WindowServer with it: m27-mu-40). Off by default, only under dtv_permissive=1.
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/amfi_static.c | 167 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 166 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index b142a63..42f6998 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -432,10 +432,18 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, amfi_static_policy_start);
+  * bsd/kern/sweet_amfi.c.
+  */
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <sys/proc_private.h>   /* proc_task(), for dtv_sb_check_answer() below */
++#include <kern/zalloc.h>       /* ZV_NAMEI, for dtv_sb_check_xpc_service() below */
+ /* security/mac_dtv_rootless.c (ADR 0017) */
+ extern int dtv_rootless_syscall(struct proc *p, int call, user_addr_t arg);
+ /* osfmk/kern/dtv_permissive.c */
+ extern int dtv_permissive_on(void);
++/*
++ * iokit/bsddev/IOKitBSDInit.cpp: the entitlement answer of the AMFI interface
++ * that is registered, ours (amfi_static_start) or Apple's under bit 8 of
++ * dtvapplesec=, which reads its own entitlements object.
++ */
++extern boolean_t IOTaskHasEntitlement(task_t task, const char *entitlement);
+ 
+ /*
+  * The text call 5 writes in place of an extension.  Call 6 consumes it
+@@ -517,6 +525,159 @@ amfi_static_sandbox_consume(user_addr_t arg)
+ 	}
+ 	return 0;
+ }
++
++/*
++ * Sandbox call 2 is also libxpc's question "is this process sandboxed?".  An
++ * XPC service whose configuration demands a sandbox (a macOS .appex is one:
++ * CFBundlePackageType XPC! and com.apple.security.app-sandbox) is started by
++ * launchd, and _xpc_main asks that question -- sandbox_check(getpid(), NULL, 1)
++ * -- before it runs the service: a verdict of 0 makes it call the
++ * configuration an error and trap with brk #1 (Q179, the seven wallpaper
++ * extensions of m27-mu-37 died there, reports/desk-b).
++ *
++ * Apple's Sandbox answers 1 for a process it has put in a sandbox.  Nothing
++ * here applies a profile, so the answer is 1 for a target that is both
++ * entitled and really a service bundle: its signature carries
++ * com.apple.security.app-sandbox set true, and its executable lies in an
++ * .appex or in an XPCServices/ bundle -- the two shapes launchd starts as an
++ * XPC service.  Every other process keeps the stand-in's answer (success,
++ * nothing written), which is what it had before this relaxation.
++ *
++ * The second condition is not cosmetic.  Answering 1 for every entitled
++ * process told the pre-session helper com.apple.AmbientDisplayAgent it was
++ * sandboxed: libsystem_secinit's AppSandbox call then took 16m48s instead of
++ * 4m19s, WindowServer waited on it, and the user session came at T+49 instead
++ * of T+16 (m27-mu-40 against m27-mu-38, reports/desk-r).  A process that is
++ * told it is sandboxed without the entitlement at all (Finder, Dock,
++ * WindowServer) would switch to the container behaviour of a sandboxed
++ * process for nothing.
++ *
++ * The shape is the one libsystem_sandbox 27.2.1 builds on its stack (+0xbd4,
++ * sandbox_check): {verdict buffer, pid, operation}, the operation NULL for
++ * this question and the verdict the word the kernel writes.  The entitlement
++ * is read through IOTaskHasEntitlement(), which goes through the AMFI
++ * interface that is registered (ours parses the XML entitlements of the
++ * signature, which every wallpaper .appex carries); the path comes from the
++ * target's text vnode, the way proc_pidpathinfo_internal() and kern_exec.c
++ * read it.
++ *
++ * Per the permissive development profile only (ADR 0019): dtv_permissive=1,
++ * and the boot argument dtvsbcheck=1 opts in; any other answer, call or
++ * process keeps the stand-in's success with nothing written.
++ */
++TUNABLE(int, dtv_sb_check_enabled, "dtvsbcheck", 0);
++
++#define DTV_SB_CHECK_ENTITLEMENT "com.apple.security.app-sandbox"
++/* the two shapes launchd starts as an XPC service: a macOS app extension, or a bundled XPC service */
++#define DTV_SB_CHECK_APPEX       ".appex/"
++#define DTV_SB_CHECK_XPCSERVICES "/XPCServices/"
++
++static int dtv_sb_check_announced;
++
++/*
++ * Whether the path holds the needle.  The kernel's libkern has no strstr(3), and
++ * one scan of a path of MAXPATHLEN bytes is cheaper than one import: strncmp()
++ * stops at the first NUL, so the loop cannot read past the path's end.
++ */
++static boolean_t
++dtv_sb_check_path_has(const char *path, const char *needle, size_t needle_len)
++{
++	for (size_t i = 0; path[i] != '\0'; i++) {
++		if (strncmp(path + i, needle, needle_len) == 0) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++/*
++ * Whether the target's executable lies inside an XPC service bundle.  The path
++ * is the one its text vnode names, read the way the tree reads it elsewhere
++ * (vnode_getwithvid + vn_getpath_fsenter, as proc_pidpathinfo_internal does,
++ * without the reference and the re-lookup that function adds): a process
++ * whose text vnode is gone answers no, and keeps the stand-in's answer.
++ */
++static boolean_t
++dtv_sb_check_xpc_service(proc_t target)
++{
++	vnode_t tvp = target->p_textvp;
++	char *path;
++	boolean_t answer = FALSE;
++	int len = MAXPATHLEN;
++
++	if (tvp == NULLVP) {
++		return FALSE;
++	}
++	path = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_ZERO);        /* MAXPATHLEN, ZV_NAMEI's size */
++	if (vnode_getwithvid(tvp, vnode_vid(tvp)) == 0) {
++		if (vn_getpath_fsenter(tvp, path, &len) == 0) {
++			answer = dtv_sb_check_path_has(path, DTV_SB_CHECK_APPEX,
++			    sizeof(DTV_SB_CHECK_APPEX) - 1) ||
++			    dtv_sb_check_path_has(path, DTV_SB_CHECK_XPCSERVICES,
++			    sizeof(DTV_SB_CHECK_XPCSERVICES) - 1);
++		}
++		vnode_put(tvp);
++	}
++	zfree(ZV_NAMEI, path);
++	return answer;
++}
++
++/* 1 when the question is answered, 0 when the caller's answer stands. */
++static int
++dtv_sb_check_answer(struct proc *p, user_addr_t arg)
++{
++	user_addr_t words[3];
++	uint64_t verdict = 1;
++	proc_t target = PROC_NULL;
++	task_t task;
++	pid_t pid;
++	int error;
++
++	if (dtv_sb_check_enabled == 0 || !dtv_permissive_on() || amfi == NULL) {
++		return 0;
++	}
++	error = copyin(arg, words, sizeof(words));
++	if (error != 0 || words[0] == 0 || words[2] != 0) {
++		return 0;       /* another check, or another layout: unchanged */
++	}
++	/* sandbox_check stores the pid sign-extended from a 32-bit argument. */
++	pid = (pid_t)(int32_t)words[1];
++	if (pid == proc_pid(p)) {
++		target = p;
++	} else {
++		target = proc_find(pid);
++		if (target == PROC_NULL) {
++			return 0;
++		}
++	}
++	/*
++	 * IOTaskHasEntitlement() answers for the current task when it is handed
++	 * NULL: a target that is going away must not be answered for the caller.
++	 * The entitlement alone is not enough: a helper that carries it but is no
++	 * service bundle must keep the stand-in's answer (desk-r).
++	 */
++	task = proc_task(target);
++	if (task == NULL || !IOTaskHasEntitlement(task, DTV_SB_CHECK_ENTITLEMENT) ||
++	    !dtv_sb_check_xpc_service(target)) {
++		if (target != p) {
++			proc_rele(target);
++		}
++		return 0;
++	}
++	if (target != p) {
++		proc_rele(target);
++	}
++	error = copyout(&verdict, words[0], sizeof(verdict));
++	if (error != 0) {
++		return 0;
++	}
++	if (!dtv_sb_check_announced) {
++		dtv_sb_check_announced = 1;
++		printf("dtv: sandbox_check answered 1 for an app-sandbox entitled process in an"
++		    " .appex or an XPCServices bundle (permissive, ADR 0019)\n");
++	}
++	return 1;
++}
+ #endif
+ 
+ static uint64_t amfi_static_sandbox_seen;
+@@ -533,7 +694,11 @@ amfi_static_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 	}
+ 	switch (call) {
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	case 2:         /* rootless check (ADR 0017): the question launchd asks of a plist */
++	case 2:         /* rootless check (ADR 0017): the question launchd asks of a plist,
++	                 * and libxpc's "is this process sandboxed?" (dtv_sb_check_answer) */
++		if (dtv_sb_check_answer(p, arg)) {
++			return 0;
++		}
+ 		return dtv_rootless_syscall(p, call, arg);
+ #endif
+ 	case 4:         /* container path (audit token / pid) */
+-- 
+2.52.0
+

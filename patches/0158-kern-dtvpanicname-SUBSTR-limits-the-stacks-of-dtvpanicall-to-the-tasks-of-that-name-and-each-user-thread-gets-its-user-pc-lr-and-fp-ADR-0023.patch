@@ -1,0 +1,226 @@
+From 285c896e82ab1bb129353bece634edd2aa11cc9b Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 17 Dec 2026 10:17:43 -0400
+Subject: [PATCH 158/159] kern: dtvpanicname=SUBSTR limits the stacks of
+ dtvpanicall to the tasks of that name, and each user thread gets its user pc,
+ lr and fp (ADR 0023)
+
+The dump of dtvpanicall=1 (0153) stops at 256 threads, kernel_task first and then the tasks in the order of the
+tasks queue: in an open session nearly every user thread waits in the kernel, and a recent task is never
+reached. With dtvpanicname=SUBSTR, kernel_task is left out and only the tasks whose p_comm contains SUBSTR are
+printed. Each thread of a user task gets its process name and the pc, lr and fp of its user saved state
+(get_user_regs(), validated with ml_validate_nofault(); no user memory is read in the panic context):
+"dtv panic: thread ... task <pid> <name> ... upc <pc> ulr <lr> ufp <fp> frames: ...". Without the argument the
+dump is the same, plus the name and the user registers. Under DARWIN_TV_KEXT_ABI_MACOSX.
+
+Measured: with dtvpanicafter=2400 dtvpanicname=UserAccount, the three threads of UserAccountUpdater (pid 554);
+the main one sleeps in a mach_msg2 receive (upc _mach_msg2_trap+0x8), in its last plug-in (m27-mu-33,
+work/mission-apfs reports/q168d).
+
+Signed-off-by: x <x@x>
+---
+ osfmk/kern/debug.c | 121 ++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 113 insertions(+), 8 deletions(-)
+
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 8071bd5..20238b8 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -371,6 +371,9 @@ static TUNABLE(unsigned int, dtv_panic_backtrace, "dtvcrash", 0);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ /* DarwinTV (ADR 0023): dtvpanicall=1 also prints one line per thread of every task (below). */
+ static TUNABLE(unsigned int, dtv_panic_all, "dtvpanicall", 0);
++/* DarwinTV (ADR 0023): dtvpanicname=SUBSTR restricts dtvpanicall=1 to the tasks whose
++ * process name (p_comm) contains SUBSTR; empty (the default) prints every task. */
++static TUNABLE_STR(dtv_panic_name, 64, "dtvpanicname", "");
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ TUNABLE_DEV_WRITEABLE(unsigned int, verbose_panic_flow_logging, "verbose_panic_flow_logging", 0);
+@@ -1246,9 +1249,18 @@ panic_get_thread_proc_task(struct thread *thread, struct task **task, struct pro
+  * only reads addresses that machine_trace_thread_validate_kva() accepts.
+  * At most 256 threads, 24 frames each; the addresses are printed slid, in the
+  * same split format as the dtvcrash=1 line.
++ *
++ * With dtvpanicname=SUBSTR (read once at boot into dtv_panic_name), kernel_task
++ * is not printed and only the tasks whose process name (p_comm) contains SUBSTR
++ * are.  The header of a thread of a user task carries the process name,
++ * `task <pid> <name>`, and, from the thread's saved user state (the upcb that
++ * get_user_regs() returns, read without fault and never dereferenced beyond it:
++ * no user stack is walked in a panic context), its user pc/lr/fp:
++ * ` upc <pc> ulr <lr> ufp <fp>`.
+  */
+ #define DTV_PANIC_ALL_MAX_THREADS 256
+ #define DTV_PANIC_ALL_MAX_FRAMES  24
++#define DTV_PANIC_P_COMM_LEN      16 /* MAXCOMLEN */
+ 
+ extern int machine_trace_thread64(thread_t thread, char *tracepos, char *tracebound,
+     int nframes, uint32_t *thread_trace_flags);
+@@ -1273,6 +1285,78 @@ dtv_panic_task_pid(task_t task)
+ 	return task_pid(task);
+ }
+ 
++/*
++ * The process name of a task (p_comm), read without fault: proc_name_address()
++ * is address arithmetic only (no dereference), and the 16 characters are
++ * copied with ml_nofault_copy(), like panic_display_process_name() below.
++ * Empty when the name cannot be read.
++ */
++static void
++dtv_panic_task_name(task_t task, char *buf, size_t bufsize)
++{
++	extern char *proc_name_address(void *);
++
++	if (bufsize < 2) {
++		return;
++	}
++	buf[0] = '\0';
++	void *bsd = get_bsdtask_info(task);
++	if (bsd == NULL) {
++		return;
++	}
++	vm_size_t size = ml_nofault_copy((vm_offset_t)proc_name_address(bsd),
++	    (vm_offset_t)buf, MIN((vm_size_t)DTV_PANIC_P_COMM_LEN + 1, (vm_size_t)bufsize));
++	if (size > 0) {
++		buf[size - 1] = '\0';
++	}
++}
++
++/* does the process name contain the filter substring? an empty filter matches all */
++static bool
++dtv_panic_name_matches(const char *name, const char *filter)
++{
++	if (filter == NULL || filter[0] == '\0') {
++		return true;
++	}
++	if (name == NULL) {
++		return false;
++	}
++	for (const char *s = name; *s != '\0'; s++) {
++		const char *a = s;
++		const char *b = filter;
++		while (*b != '\0' && *a != '\0' && *a == *b) {
++			a++;
++			b++;
++		}
++		if (*b == '\0') {
++			return true;
++		}
++	}
++	return false;
++}
++
++/*
++ * The user pc/lr/fp of a thread, from its saved user state: the upcb that
++ * get_user_regs() returns (osfmk/arm64/status.c), validated before it is read.
++ * Only the saved state itself is read; no user memory (no user stack walk).
++ */
++static bool
++dtv_panic_thread_user_regs(thread_t thread, uint64_t *pc, uint64_t *lr, uint64_t *fp)
++{
++	struct arm_saved_state *upcb = get_user_regs(thread);
++
++	if (upcb == NULL) {
++		return false;
++	}
++	if (!ml_validate_nofault((vm_offset_t)upcb, sizeof(*upcb))) {
++		return false;
++	}
++	*pc = (uint64_t)get_saved_state_pc(upcb);
++	*lr = (uint64_t)get_saved_state_lr(upcb);
++	*fp = (uint64_t)get_saved_state_fp(upcb);
++	return true;
++}
++
+ /* is this thread of a non-kernel task in kernel mode? */
+ static bool
+ dtv_panic_thread_in_kernel(thread_t thread)
+@@ -1292,7 +1376,7 @@ dtv_panic_thread_in_kernel(thread_t thread)
+ }
+ 
+ static void
+-dtv_panic_print_thread(thread_t thread, task_t task)
++dtv_panic_print_thread(thread_t thread, task_t task, const char *task_name)
+ {
+ 	void *bt[DTV_PANIC_ALL_MAX_FRAMES];
+ 	unsigned int nframes = 0;
+@@ -1334,7 +1418,8 @@ dtv_panic_print_thread(thread_t thread, task_t task)
+ 	if (task == kernel_task) {
+ 		paniclog_append_noflush(" task kernel_task");
+ 	} else {
+-		paniclog_append_noflush(" task %d", dtv_panic_task_pid(task));
++		paniclog_append_noflush(" task %d %s", dtv_panic_task_pid(task),
++		    (task_name != NULL && task_name[0] != '\0') ? task_name : "?");
+ 	}
+ 	paniclog_append_noflush(" state 0x%x wait ", (unsigned int)thread->state);
+ 	if (thread->wait_event == 0) {
+@@ -1344,6 +1429,17 @@ dtv_panic_print_thread(thread_t thread, task_t task)
+ 	}
+ 	paniclog_append_noflush(" cont ");
+ 	dtv_panic_print_addr((uint64_t)(uintptr_t)thread->continuation);
++	if (task != kernel_task) {
++		uint64_t upc = 0, ulr = 0, ufp = 0;
++		if (dtv_panic_thread_user_regs(thread, &upc, &ulr, &ufp)) {
++			paniclog_append_noflush(" upc ");
++			dtv_panic_print_addr(upc);
++			paniclog_append_noflush(" ulr ");
++			dtv_panic_print_addr(ulr);
++			paniclog_append_noflush(" ufp ");
++			dtv_panic_print_addr(ufp);
++		}
++	}
+ 	paniclog_append_noflush(" frames:");
+ 	for (unsigned int i = 0; i < nframes; i++) {
+ 		paniclog_append_noflush(" ");
+@@ -1353,7 +1449,8 @@ dtv_panic_print_thread(thread_t thread, task_t task)
+ }
+ 
+ static unsigned int
+-dtv_panic_print_task_threads(task_t task, bool kernel_task_threads, unsigned int printed)
++dtv_panic_print_task_threads(task_t task, bool kernel_task_threads, unsigned int printed,
++    const char *task_name)
+ {
+ 	/*
+ 	 * task->threads is a queue of method 2 of kern/queue.h (queue_enter/queue_iterate):
+@@ -1368,7 +1465,7 @@ dtv_panic_print_task_threads(task_t task, bool kernel_task_threads, unsigned int
+ 		}
+ 		thread_t next = (thread_t)(void *)queue_next(&thread->task_threads);
+ 		if (kernel_task_threads || dtv_panic_thread_in_kernel(thread)) {
+-			dtv_panic_print_thread(thread, task);
++			dtv_panic_print_thread(thread, task, task_name);
+ 			printed++;
+ 		}
+ 		thread = next;
+@@ -1380,10 +1477,12 @@ static void __attribute__((noinline))
+ dtv_panic_print_all_threads(void)
+ {
+ 	unsigned int printed = 0;
++	bool filter = dtv_panic_name[0] != '\0';
+ 
+-	/* kernel_task first */
+-	if (kernel_task != NULL && ml_validate_nofault((vm_offset_t)kernel_task, sizeof(*kernel_task))) {
+-		printed = dtv_panic_print_task_threads(kernel_task, true, printed);
++	/* kernel_task first, unless a process-name filter is given */
++	if (!filter && kernel_task != NULL &&
++	    ml_validate_nofault((vm_offset_t)kernel_task, sizeof(*kernel_task))) {
++		printed = dtv_panic_print_task_threads(kernel_task, true, printed, NULL);
+ 	}
+ 
+ 	/* tasks is a queue of method 2 as well (queue_enter(&tasks, task, task_t, tasks)) */
+@@ -1397,7 +1496,13 @@ dtv_panic_print_all_threads(void)
+ 			task = next;
+ 			continue;
+ 		}
+-		printed = dtv_panic_print_task_threads(task, false, printed);
++		char name[DTV_PANIC_P_COMM_LEN + 1];
++		dtv_panic_task_name(task, name, sizeof(name));
++		if (filter && !dtv_panic_name_matches(name, dtv_panic_name)) {
++			task = next;
++			continue;
++		}
++		printed = dtv_panic_print_task_threads(task, false, printed, name);
+ 		task = next;
+ 	}
+ 	paniclog_append_noflush("dtv panic: %u threads printed\n", printed);
+-- 
+2.52.0
+

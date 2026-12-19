@@ -1,0 +1,40 @@
+# tools/gpu/dryrun: the Pi 5's V3D with no GPU
+
+<!-- SPDX-License-Identifier: MIT -->
+
+`v3d-dryrun` makes one draw with two functions of a `.metallib`, on a Mac, through what the Pi 5
+runs: `libdtv-air` (`tools/gpu/air`), Mesa's v3d driver and `dtvdrm` (`tools/gpu/dtvdrm`).
+Under them, `fake_kernel.c` stands in for `DtvV3D`.
+It says it is the board's V3D 7.1, gives each BO memory and an address, and checks each job: its
+command lists and tile memory lie in BOs, and every BO it names exists.
+
+**What it cannot see.** No shader is run and no pixel is drawn.
+It shows what Mesa compiled and what the GPU would be told, not whether the picture is right.
+A fault of the MMU, the caches, the timing or our kernel driver is still seen only on the board.
+
+## Build and use
+
+```sh
+bash scripts/build-mesa.sh --host-v3d     # into build/gpu/host-v3d/
+NIR_DEBUG=novalidate V3D_DEBUG=cl build/gpu/host-v3d/v3d-dryrun \
+    FILE.metallib VERTEX FRAGMENT \
+    [--constants-vertex "0=1 3=0"] [--constants-fragment "..."] [--format N]
+```
+
+It draws a strip of 4 vertices, with a buffer, a texture and a sampler bound wherever one is
+wanted, and writes no file.
+It exits 0 when the draw reached the fake kernel and passed its checks; otherwise 1, with a
+sentence on stderr.
+A stage that fetches `[[attribute(n)]]`s or takes an argument buffer is refused.
+`tests/test_v3d_dryrun.py` reads what it prints.
+
+`NIR_DEBUG=novalidate` is needed for now: Mesa's assertions are on in this build, and its NIR
+validation stops at `widen_16bit` (`tools/gpu/air/air_metal.c`), which leaves a `half4` output its
+16-bit type while what is stored is 32-bit.
+
+`V3D_DEBUG` takes a list of words, separated by commas, and prints on stderr:
+
+- `cl`: the command lists, the shader record and the attributes of the draw, decoded
+- `shaderdb`: one line for each shader: instructions, threads, uniforms, spills
+- `vs`, `fs`: the vertex (and coordinate) or the fragment shader, from NIR to QPU code
+- `qpu`: the QPU code of every shader

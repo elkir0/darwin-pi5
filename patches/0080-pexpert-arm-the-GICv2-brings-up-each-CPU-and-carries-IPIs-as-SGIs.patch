@@ -1,0 +1,624 @@
+From b8654f4751364bd92ad95af98b7fa8ce2375ef47 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:47:12 -0400
+Subject: [PATCH] pexpert/arm: the GICv2 brings up each CPU and carries IPIs as
+ SGIs
+
+A CPU started after the boot CPU needs its own part of the GICv2: the
+banked registers of its SGIs and PPIs, its CPU interface, its timer
+(PPI 27); and the CPUs need a way to signal each other. On Apple's SoCs
+that is the AIC or fast IPIs; here it is the GIC's software-generated
+interrupts.
+
+- pe_gicv2_init_cpu(), on each CPU from pe_init_fiq(): its banked
+  registers, GICC_CTLR and GICC_PMR, the timer's PPI, SGI 1 and its
+  handler, and the byte of GICD_ITARGETSR0-7 that names its interface
+  (IHI 0048B, 4.3.12). The boot CPU's timer setup moves into the same
+  routine, the same writes in the same order. Nothing changes with one
+  CPU.
+- pe_gicv2_send_ipi(): GICD_SGIR with the target list of the CPU
+  (TargetListFilter 0, 4.3.15); an SGI taken is ended (GICC_EOIR) and
+  handed to cpu_signal_handler(). GICC_IAR's source CPU (bits 12:10)
+  read for the counters.
+- Shared interrupts stay routed to the boot CPU; the read-modify-write
+  of GICD_ICFGR, shared by the CPUs, under a lock; per-CPU counters.
+- pe_gicv2_sgi.h: the encoder of GICD_SGIR and the decoders, tested on
+  the host (tests/gicv2_sgi_host.c in DarwinTV, 513 checks).
+
+The way, SGI 1 for IPIs and each CPU's bring-up from its own start,
+follows ios-sweet's 0065-sweet-smp-psci (MIT, Copyright (c) 2026
+dipa-studio), whose GIC is a GICv3 driven by system registers: the code
+here is ours, for the memory-mapped GICv2 of the BCM2712. Written by a
+subagent of Claude (Opus 5.5) from a brief of Claude, reviewed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ pexpert/arm/pe_fiq.c        |   7 +
+ pexpert/arm/pe_gicv2.c      | 253 ++++++++++++++++++++++++++++++++----
+ pexpert/arm/pe_gicv2_sgi.h  | 108 +++++++++++++++
+ pexpert/pexpert/arm/gicv2.h |  36 ++++-
+ 4 files changed, 380 insertions(+), 24 deletions(-)
+ create mode 100644 pexpert/arm/pe_gicv2_sgi.h
+
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 3ad743f..09ebee9 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -10,6 +10,9 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/arm64/board_config.h>
++#if defined(BCM2712)
++#include <pexpert/arm/gicv2.h>
++#endif
+ 
+ 
+ #if HAS_GIC_V3
+@@ -173,5 +176,9 @@ pe_init_fiq()
+ void
+ pe_init_fiq()
+ {
++#if defined(BCM2712)
++	/* The part of the GICv2 private to this CPU: its timer, its IPIs (pexpert/arm/pe_gicv2.c). */
++	pe_gicv2_init_cpu();
++#endif
+ }
+ #endif
+diff --git a/pexpert/arm/pe_gicv2.c b/pexpert/arm/pe_gicv2.c
+index fb18619..0a7a928 100644
+--- a/pexpert/arm/pe_gicv2.c
++++ b/pexpert/arm/pe_gicv2.c
+@@ -28,9 +28,21 @@
+  * its ID and calls it with the same five values, as if the record were the
+  * CPU's: what a driver installs (pexpert/pexpert/arm/gicv2.h).
+  *
++ * With more than one CPU (cpus=N, N > 1), each CPU also takes the signals
++ * of the others, the cross-CPU interrupts (IPIs) of osfmk: a software
++ * generated interrupt (SGI, GIC_SGI_IPI), sent through GICD_SGIR (4.3.15)
++ * and served by cpu_signal_handler().  pe_gicv2_init_cpu() brings up the
++ * part of the controller private to a CPU on each of them: the banked
++ * registers of the Distributor for the interrupts ID0-ID31 (GICD_ISENABLER0
++ * and the others are banked for each CPU, 4.3.5 to 4.3.13) and the CPU
++ * interface (4.4), with the timer and the SGI enabled, and installs this
++ * file's handler as the CPU's.  The shared interrupts stay with the boot
++ * CPU.  With one CPU nothing of this runs: the controller is as
++ * pe_gicv2_init() leaves it.
++ *
+  * What this file leaves alone: the group of a shared interrupt, which is
+- * never written (GICD_IGROUPR, 4.3.4), the interrupts private to a CPU
+- * other than the timer, and every CPU but the boot one.
++ * never written (GICD_IGROUPR, 4.3.4), and the interrupts private to a CPU
++ * other than the timer and the SGI.
+  *
+  * Nothing here is an address or an interrupt number: the register blocks
+  * come from the interrupt-controller node of the device tree and the
+@@ -45,6 +57,11 @@
+ #include <pexpert/arm64/board_config.h>
+ #include <pexpert/arm/gicv2.h>
+ #include <machine/machine_routines.h>
++#include <machine/atomic.h>
++#include <kern/cpu_number.h>
++#include <kern/simple_lock.h>
++
++#include "pe_gicv2_sgi.h"
+ 
+ #if defined(BCM2712)
+ 
+@@ -54,6 +71,9 @@ extern vm_offset_t gPicBase;
+ /* osfmk/arm/rtclock.h, which pexpert does not get. */
+ extern void rtclock_intr(unsigned int is_user_context);
+ 
++/* osfmk/arm/cpu_internal.h: what an IPI asks of this CPU (the bits of cpu_signal). */
++extern void cpu_signal_handler(void);
++
+ /*
+  * Register offsets: ARM IHI 0048B.b, Table 4-1 for the Distributor and
+  * Table 4-2 for the CPU interface.  The registers that hold one bit, or one
+@@ -74,6 +94,7 @@ enum {
+ 	GICD_IPRIORITYR = 0x400,  /* Interrupt Priority Registers, one byte an interrupt */
+ 	GICD_ITARGETSR  = 0x800,  /* Interrupt Processor Targets Registers, one byte an interrupt */
+ 	GICD_ICFGR      = 0xC00,  /* Interrupt Configuration Registers, 16 interrupts each */
++	GICD_SGIR       = 0xF00,  /* Software Generated Interrupt Register (4.3.15) */
+ 	GICD_PIDR2      = 0xFE8,  /* Peripheral ID2 Register (Table 4-25) */
+ 
+ 	GICC_CTLR       = 0x000,  /* CPU Interface Control Register */
+@@ -117,6 +138,18 @@ enum {
+ #define GIC_TIMER_PRIORITY           0x80u
+ #define GICC_PMR_LOWEST_PRIORITY     0xFFu
+ 
++/*
++ * The SGI that carries the IPIs of osfmk, one ID for every kind of signal:
++ * cpu_signal_handler() reads which in the cpu_signal bits of the CPU.  ios-sweet
++ * takes the same, SGI 1 (SWEET_IPI_SGI, xnu/patches/0004-sweet-machine-config,
++ * MIT), on its GICv3.  The SGIs 0-7 are the ones Linux's arm64 IPIs use on the
++ * same firmware; that the TF-A of the Pi 5 leaves SGI 1 to the Non-secure side
++ * is for the board to confirm (docs/open-questions.md, Q13).  Its priority is
++ * the timer's: the handlers run with interrupts masked, one after the other.
++ */
++#define GIC_SGI_IPI                  1u
++#define GIC_SGI_PRIORITY             GIC_TIMER_PRIORITY
++
+ /* The three cells an interrupt of this controller takes in the device tree */
+ #define GIC_DT_CELLS                 3u
+ #define GIC_DT_TYPE_SPI              0u            /* shared by the CPUs; 1 is private to one */
+@@ -141,14 +174,33 @@ static vm_offset_t         gicc_base;
+ static uint32_t            timer_intid;
+ static uint32_t            intids;              /* the interrupts the Distributor implements */
+ static uint32_t            controller_phandle;  /* AAPL,phandle of the node of the controller */
+-static uint8_t             cpu_targets;         /* this CPU, in the byte that says where an interrupt goes */
++static uint8_t             cpu_targets;         /* the boot CPU, in the byte that says where an interrupt goes */
+ static struct gicv2_vector gicv2_vectors[GIC_INTID_SPI_LAST - GIC_INTID_SPI_FIRST + 1];
+ 
++/*
++ * Each CPU in the byte of its CPU interface, by its number (cpu_number()):
++ * where an SGI to it goes.  Written by the CPU itself, in pe_gicv2_init_cpu(),
++ * before it takes any IPI; 0 until then.
++ */
++static uint8_t             gicv2_cpu_targets[MAX_CPUS];
++
++/*
++ * The read-modify-write of a register the CPUs share (GICD_ICFGR of a shared
++ * interrupt): with more than one CPU, two drivers may configure at once.
++ */
++decl_simple_lock_data(static, gicv2_distributor_lock);
++
+ /* Interrupts this file served and interrupts it did not expect, for whoever asks through the debugger. */
+ static uint32_t            timer_irqs;
+ static uint32_t            spi_irqs;
+ static uint32_t            spurious_irqs;
+ static uint32_t            unexpected_irqs;
++static uint32_t            ipi_irqs;            /* SGIs of IPIs taken, all CPUs */
++static uint32_t            ipis_unsent;         /* IPIs to a CPU whose interface is not known yet */
++
++/* The same, per CPU, for pe_gicv2_cpu_stats(): each CPU takes its own timer and its own IPIs. */
++static uint32_t            cpu_timer_irqs[MAX_CPUS];
++static uint32_t            cpu_ipi_irqs[MAX_CPUS];
+ 
+ static uint32_t
+ gicd_read32(vm_offset_t offset)
+@@ -206,6 +258,35 @@ gicv2_is_spi(uint32_t intid)
+ 	return intid >= GIC_INTID_SPI_FIRST && intid <= GIC_INTID_SPI_LAST && intid < intids;
+ }
+ 
++/*
++ * Configure and enable, for the CPU that runs this, one of the interrupts
++ * private to it (ID0-ID31): the registers that hold them are banked, each CPU
++ * writes its own (4.3.5 to 4.3.13).  The interrupt is left in Group 0 (see
++ * pe_gicv2_init()), level-sensitive when `level` is true (the field of an SGI
++ * is read-only, 4.3.13: it is not written), at `priority` (4.3.11), enabled.
++ */
++static void
++gicv2_take_private(uint32_t intid, uint32_t priority, bool level)
++{
++	uint32_t   offset;
++	uint32_t   shift;
++
++	gicd_write32(GICD_IGROUPR + GIC_INTID_OFFSET(intid, 32),
++	    gicd_read32(GICD_IGROUPR + GIC_INTID_OFFSET(intid, 32)) & ~GIC_INTID_BIT(intid, 32));
++
++	if (level) {
++		offset = GICD_ICFGR + GIC_INTID_OFFSET(intid, 16);
++		shift = 2 * (intid % 16) + 1;
++		gicd_write32(offset, gicd_read32(offset) & ~(1u << shift));
++	}
++
++	offset = GICD_IPRIORITYR + GIC_INTID_OFFSET(intid, 4);
++	shift = 8 * (intid % 4);
++	gicd_write32(offset, (gicd_read32(offset) & ~(0xFFu << shift)) | (priority << shift));
++
++	gicd_write32(GICD_ISENABLER + GIC_INTID_OFFSET(intid, 32), GIC_INTID_BIT(intid, 32));
++}
++
+ /*
+  * Give a shared interrupt to the handler installed for it.  Runs with
+  * interrupts masked, as the handler of the CPU does.
+@@ -247,10 +328,29 @@ gicv2_interrupt(void * target __unused, void * refCon __unused, void * nub __unu
+ {
+ 	uint32_t   iar = gicc_read32(GICC_IAR);
+ 	uint32_t   intid = iar & GICC_IAR_INTID_MASK;
++	int        cpu = cpu_number();
+ 
+ 	if (intid == timer_intid) {
+ 		timer_irqs++;
++		cpu_timer_irqs[cpu]++;
+ 		rtclock_intr(FALSE);
++	} else if (gicv2_is_sgi(intid)) {
++		/*
++		 * An IPI.  Its end is written first, with the whole value read,
++		 * the source CPU included (4.4.5): an IPI sent while this one is
++		 * served is then pending again, not lost, and the handler reads
++		 * every signal pending in the cpu_signal bits of this CPU.
++		 * ios-sweet ends it first too (0004-sweet-machine-config, sleh_irq).
++		 */
++		gicc_write32(GICC_EOIR, iar);
++		ipi_irqs++;
++		cpu_ipi_irqs[cpu]++;
++		if (intid == GIC_SGI_IPI) {
++			cpu_signal_handler();
++		} else {
++			unexpected_irqs++;
++		}
++		return;
+ 	} else if (intid >= GIC_INTID_SPECIAL_FIRST) {
+ 		/* Nothing was acknowledged: there is nothing to end. */
+ 		spurious_irqs++;
+@@ -282,8 +382,6 @@ pe_gicv2_init(void)
+ 	uint32_t            typer;
+ 	uint32_t            pidr2;
+ 	uint32_t            registers;
+-	uint32_t            offset;
+-	uint32_t            shift;
+ 	uint32_t            n;
+ 
+ 	if (gicd_base != 0) {
+@@ -357,21 +455,10 @@ pe_gicv2_init(void)
+ 	 * Group 1 interrupts, and there the group register ignores the write
+ 	 * (section 4.3.4) while bit 0 of each control register is what
+ 	 * enables Group 1 (Tables 4-4 and 4-29): the writes below serve both.
++	 * Level-sensitive, as the signal of a timer is (section 4.3.13), at a
++	 * priority above the mask below (section 4.3.11), enabled.
+ 	 */
+-	gicd_write32(GICD_IGROUPR + GIC_INTID_OFFSET(timer_intid, 32),
+-	    gicd_read32(GICD_IGROUPR + GIC_INTID_OFFSET(timer_intid, 32)) & ~GIC_INTID_BIT(timer_intid, 32));
+-
+-	/* Level-sensitive, as the signal of a timer is (section 4.3.13). */
+-	offset = GICD_ICFGR + GIC_INTID_OFFSET(timer_intid, 16);
+-	shift = 2 * (timer_intid % 16) + 1;
+-	gicd_write32(offset, gicd_read32(offset) & ~(1u << shift));
+-
+-	/* A priority above the mask below (section 4.3.11). */
+-	offset = GICD_IPRIORITYR + GIC_INTID_OFFSET(timer_intid, 4);
+-	shift = 8 * (timer_intid % 4);
+-	gicd_write32(offset, (gicd_read32(offset) & ~(0xFFu << shift)) | (GIC_TIMER_PRIORITY << shift));
+-
+-	gicd_write32(GICD_ISENABLER + GIC_INTID_OFFSET(timer_intid, 32), GIC_INTID_BIT(timer_intid, 32));
++	gicv2_take_private(timer_intid, GIC_TIMER_PRIORITY, true);
+ 
+ 	/* Every priority passes the mask (GICC_PMR); the handler is in place before the line lives. */
+ 	gicc_write32(GICC_PMR, GICC_PMR_LOWEST_PRIORITY);
+@@ -401,6 +488,7 @@ pe_gicv2_init(void)
+ 	 */
+ 	intids = 32 * registers;
+ 	controller_phandle = phandle;
++	simple_lock_init(&gicv2_distributor_lock, 0);
+ 	cpu_targets = 0;
+ 	for (n = 0; n < GIC_INTID_SPI_FIRST; n++) {
+ 		if ((cpu_targets = gicd_read8(GICD_ITARGETSR + n)) != 0) {
+@@ -424,6 +512,113 @@ pe_gicv2_init(void)
+ 	pe_serial_take_receive_interrupt();
+ }
+ 
++/*
++ * The part of the controller private to the CPU that runs this.  Runs from
++ * PE_init_cpu() (pexpert/arm/pe_fiq.c, pe_init_fiq()) on every CPU, with
++ * interrupts masked: on the boot CPU right after pe_gicv2_init(), on another
++ * from arm_init_cpu(), before its first spllo().
++ *
++ * With one CPU it does nothing: the boot CPU keeps the controller as
++ * pe_gicv2_init() leaves it, and nothing signals it.
++ *
++ * On the boot CPU, with more than one: the SGI of the IPIs is configured and
++ * enabled, and the CPU's interface recorded (cpu_targets, found by
++ * pe_gicv2_init()).
++ *
++ * On another CPU: its banked registers of the Distributor are cleared as
++ * pe_gicv2_init() clears the boot CPU's, then the timer and the SGI taken as
++ * on the boot CPU; its CPU interface is programmed as the boot CPU's (the
++ * mask, the binary point, then the enable, 4.4.1 to 4.4.3), with this file's
++ * handler installed as the CPU's first (ml_install_interrupt_handler() fills
++ * the record of the CPU that calls it).  Its interface is read in its
++ * GICD_ITARGETSR0-7 (4.3.12), as pe_gicv2_init() reads the boot CPU's.
++ */
++void
++pe_gicv2_init_cpu(void)
++{
++	uint8_t      fields[GIC_INTID_SPI_FIRST];
++	uint8_t      targets;
++	unsigned int cpu;
++	uint32_t     n;
++
++	if (ml_get_cpu_count() < 2) {
++		return;
++	}
++	if (gicd_base == 0) {
++		panic("BCM2712: GICv2: a CPU came up before the controller");
++	}
++
++	cpu = (unsigned int)cpu_number();
++	if (cpu >= MAX_CPUS) {
++		panic("BCM2712: GICv2: CPU %u is past MAX_CPUS %u", cpu, (unsigned int)MAX_CPUS);
++	}
++
++	if (cpu == (unsigned int)ml_get_boot_cpu_number()) {
++		gicv2_take_private(GIC_SGI_IPI, GIC_SGI_PRIORITY, false);
++		targets = cpu_targets;
++	} else {
++		/* Nothing reaches this CPU while its part is programmed. */
++		gicc_write32(GICC_CTLR, 0);
++
++		/* Its private interrupts as a firmware left them stay off: only the timer and the SGI come back. */
++		gicd_write32(GICD_ICENABLER, 0xFFFFFFFFu);
++		gicd_write32(GICD_ICPENDR, 0xFFFFFFFFu);
++		gicd_write32(GICD_ICACTIVER, 0xFFFFFFFFu);
++
++		gicv2_take_private(timer_intid, GIC_TIMER_PRIORITY, true);
++		gicv2_take_private(GIC_SGI_IPI, GIC_SGI_PRIORITY, false);
++
++		gicc_write32(GICC_PMR, GICC_PMR_LOWEST_PRIORITY);
++		gicc_write32(GICC_BPR, 0);
++		ml_install_interrupt_handler(NULL, 0, NULL, gicv2_interrupt, NULL);
++		gicc_write32(GICC_CTLR, GIC_CTLR_ENABLE);
++
++		for (n = 0; n < GIC_INTID_SPI_FIRST; n++) {
++			fields[n] = gicd_read8(GICD_ITARGETSR + n);
++		}
++		targets = gicv2_targets_of_reader(fields);
++	}
++
++	/*
++	 * Seen by the other CPUs before this one takes an IPI: the first is the
++	 * one it sends itself (DtvCPU::initCPU()), and the others send theirs
++	 * only once that one has cleared SIGPdisabled (cpu_signal_internal()).
++	 */
++	gicv2_cpu_targets[cpu] = targets;
++	__builtin_arm_dsb(DSB_ISH);
++}
++
++void
++pe_gicv2_cpu_stats(unsigned int cpu, uint8_t * interface, uint32_t * timer, uint32_t * ipis)
++{
++	if (cpu >= MAX_CPUS) {
++		*interface = 0;
++		*timer = 0;
++		*ipis = 0;
++		return;
++	}
++	*interface = gicv2_cpu_targets[cpu];
++	*timer = cpu_timer_irqs[cpu];
++	*ipis = cpu_ipi_irqs[cpu];
++}
++
++void
++pe_gicv2_send_ipi(unsigned int cpu)
++{
++	uint32_t   sgir;
++
++	if (gicd_base == 0 || cpu >= MAX_CPUS ||
++	    (sgir = gicv2_sgir_to(gicv2_cpu_targets[cpu], GIC_SGI_IPI)) == 0) {
++		/* Not up yet: it has not taken an IPI either, and reads its signals when it does. */
++		ipis_unsent++;
++		return;
++	}
++
++	/* The signal bits written before are seen before the SGI is (cpu_signal_internal() does it too). */
++	__builtin_arm_dsb(DSB_ISHST);
++	gicd_write32(GICD_SGIR, sgir);
++}
++
+ kern_return_t
+ pe_gicv2_configure(DTEntry device, unsigned int source, uint8_t priority, uint32_t * intid)
+ {
+@@ -436,7 +631,7 @@ pe_gicv2_configure(DTEntry device, unsigned int source, uint8_t priority, uint32
+ 	boolean_t            state;
+ 	kern_return_t        result = KERN_SUCCESS;
+ 
+-	/* Not up, or silent on where this CPU is: nothing can be routed. */
++	/* Not up, or silent on where the boot CPU is: nothing can be routed. */
+ 	if (gicd_base == 0 || cpu_targets == 0) {
+ 		return KERN_FAILURE;
+ 	}
+@@ -476,11 +671,16 @@ pe_gicv2_configure(DTEntry device, unsigned int source, uint8_t priority, uint32
+ 	}
+ 
+ 	state = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&gicv2_distributor_lock, LCK_GRP_NULL);
+ 
+ 	/* Disabled before its trigger is written: otherwise the behavior is UNPREDICTABLE (4.3.13). */
+ 	gicd_write32(GICD_ICENABLER + GIC_INTID_OFFSET(id, 32), GIC_INTID_BIT(id, 32));
+ 
+-	/* The lower the priority the greater (4.3.11); this CPU is where the interrupt goes (4.3.12). */
++	/*
++	 * The lower the priority the greater (4.3.11); the boot CPU is where
++	 * the interrupt goes (4.3.12), whichever CPU runs this: the shared
++	 * interrupts stay with it when there are others.
++	 */
+ 	gicd_write8(GICD_IPRIORITYR + id, priority);
+ 	gicd_write8(GICD_ITARGETSR + id, cpu_targets);
+ 
+@@ -495,6 +695,7 @@ pe_gicv2_configure(DTEntry device, unsigned int source, uint8_t priority, uint32
+ 		result = KERN_FAILURE;
+ 	}
+ 
++	simple_unlock(&gicv2_distributor_lock);
+ 	ml_set_interrupts_enabled(state);
+ 
+ 	if (result == KERN_SUCCESS) {
+@@ -520,7 +721,15 @@ pe_gicv2_install(uint32_t intid, void * nub, int source, void * target,
+ 	vector->source = source;
+ 	vector->target = target;
+ 	vector->refCon = refCon;
+-	vector->handler = handler;   /* last: the IRQ entry finds no half-written record */
++	/*
++	 * Last, after a barrier: the IRQ entry, on the boot CPU, finds no
++	 * half-written record, whichever CPU installs it.  The barrier after it
++	 * orders the record before the write of the Distributor that enables
++	 * the interrupt (pe_gicv2_enable()).
++	 */
++	__builtin_arm_dmb(DMB_ISH);
++	vector->handler = handler;
++	__builtin_arm_dsb(DSB_ISH);
+ 	ml_set_interrupts_enabled(state);
+ }
+ 
+diff --git a/pexpert/arm/pe_gicv2_sgi.h b/pexpert/arm/pe_gicv2_sgi.h
+new file mode 100644
+index 0000000..7cc63af
+--- /dev/null
++++ b/pexpert/arm/pe_gicv2_sgi.h
+@@ -0,0 +1,108 @@
++/*
++ * The software-generated interrupts (SGIs) of a GICv2, as the BCM2712 kernel
++ * uses them to signal a CPU: the word written to GICD_SGIR to send one, and
++ * what GICC_IAR says of one taken.  ARM IHI 0048B.b.
++ *
++ * Arithmetic only, no access to the hardware: pexpert/arm/pe_gicv2.c does the
++ * reads and the writes, and the host compiles this header alone
++ * (tests/test_gicv2_sgi.py).
++ */
++
++#ifndef _PEXPERT_ARM_PE_GICV2_SGI_H
++#define _PEXPERT_ARM_PE_GICV2_SGI_H
++
++#include <stdint.h>
++
++/* Section 2.2.1: the interrupts ID0-ID15 are the SGIs. */
++#define GICV2_SGI_LAST                   15u
++
++/*
++ * GICD_SGIR, section 4.3.15, at offset 0xF00 of the Distributor (Table 4-1):
++ *   [25:24] TargetListFilter: 0b00 the CPU interfaces of CPUTargetList,
++ *           0b01 every CPU interface but the one that writes, 0b10 only it;
++ *   [23:16] CPUTargetList: one bit per CPU interface, bit n for interface n;
++ *   [15]    NSATT: the group a Secure write sends; ignored for a Non-secure write;
++ *   [3:0]   SGIINTID: the SGI sent.
++ */
++#define GICD_SGIR_TARGETLISTFILTER_SHIFT 24u
++#define GICD_SGIR_FILTER_LIST            0u
++#define GICD_SGIR_FILTER_OTHERS          1u
++#define GICD_SGIR_FILTER_SELF            2u
++#define GICD_SGIR_CPUTARGETLIST_SHIFT    16u
++#define GICD_SGIR_SGIINTID_MASK          0xFu
++
++/*
++ * GICC_IAR, section 4.4.4: [9:0] the interrupt ID; for an SGI, [12:10] CPUID,
++ * the CPU interface that requested it.  The same value is written back to
++ * GICC_EOIR (section 4.4.5).
++ */
++#define GICC_IAR_INTERRUPTID_MASK        0x3FFu
++#define GICC_IAR_CPUID_SHIFT             10u
++#define GICC_IAR_CPUID_MASK              0x7u
++
++/*
++ * The word that sends the SGI `sgi` to the CPU interfaces of `targets`, the
++ * byte GICD_ITARGETSR gives for each (section 4.3.12).  0 for an ID that is
++ * not an SGI or for no target: there is nothing to write.
++ */
++static inline uint32_t
++gicv2_sgir_to(uint8_t targets, uint32_t sgi)
++{
++	if (sgi > GICV2_SGI_LAST || targets == 0) {
++		return 0;
++	}
++	return (GICD_SGIR_FILTER_LIST << GICD_SGIR_TARGETLISTFILTER_SHIFT) |
++	       ((uint32_t)targets << GICD_SGIR_CPUTARGETLIST_SHIFT) |
++	       (sgi & GICD_SGIR_SGIINTID_MASK);
++}
++
++/* The interrupt ID of a value read from GICC_IAR. */
++static inline uint32_t
++gicv2_iar_interrupt(uint32_t iar)
++{
++	return iar & GICC_IAR_INTERRUPTID_MASK;
++}
++
++/* The CPU interface that sent the SGI of a value read from GICC_IAR. */
++static inline uint32_t
++gicv2_iar_source(uint32_t iar)
++{
++	return (iar >> GICC_IAR_CPUID_SHIFT) & GICC_IAR_CPUID_MASK;
++}
++
++/* Whether an interrupt ID is an SGI. */
++static inline int
++gicv2_is_sgi(uint32_t intid)
++{
++	return intid <= GICV2_SGI_LAST;
++}
++
++/*
++ * Whether a byte of GICD_ITARGETSR0-7 names one CPU interface: read by a CPU,
++ * the field of an interrupt private to it returns that CPU alone (4.3.12).
++ */
++static inline int
++gicv2_targets_name_one_cpu(uint8_t targets)
++{
++	return targets != 0 && (targets & (targets - 1)) == 0;
++}
++
++/*
++ * The CPU interface of the CPU that read `fields`, the 32 bytes of its
++ * GICD_ITARGETSR0-7 in order: the first that is not 0.  To a Non-secure access
++ * the field of a Group 0 interrupt reads as 0 (4.3.12), so the first fields
++ * may say nothing.  0 when none says anything, or when the first that does
++ * names more than one interface.
++ */
++static inline uint8_t
++gicv2_targets_of_reader(const uint8_t fields[32])
++{
++	for (unsigned int n = 0; n < 32; n++) {
++		if (fields[n] != 0) {
++			return gicv2_targets_name_one_cpu(fields[n]) ? fields[n] : 0;
++		}
++	}
++	return 0;
++}
++
++#endif /* ! _PEXPERT_ARM_PE_GICV2_SGI_H */
+diff --git a/pexpert/pexpert/arm/gicv2.h b/pexpert/pexpert/arm/gicv2.h
+index 1f83cf5..0cf5a6c 100644
+--- a/pexpert/pexpert/arm/gicv2.h
++++ b/pexpert/pexpert/arm/gicv2.h
+@@ -17,8 +17,11 @@
+  * runs with interrupts masked, on the boot CPU, and must remove the cause of
+  * a level-sensitive interrupt before it returns.
+  *
+- * Only the boot CPU is served, and the group of an interrupt is never
+- * written: it is what the firmware left.
++ * A shared interrupt goes to the boot CPU, whichever CPU configures it, and
++ * the group of an interrupt is never written: it is what the firmware left.
++ *
++ * With more than one CPU the controller also carries the IPIs of osfmk
++ * (pe_gicv2_init_cpu(), pe_gicv2_send_ipi(), below).
+  */
+ 
+ #ifndef _PEXPERT_ARM_GICV2_H
+@@ -96,6 +99,35 @@ pe_gicv2_disable(uint32_t intid);
+ void
+ pe_gicv2_clear_pending(uint32_t intid);
+ 
++/*
++ * Bring up the part of the controller private to the CPU that runs this: on a
++ * CPU other than the boot one, its timer interrupt, the software-generated
++ * interrupt (SGI) of the IPIs and its CPU interface, with the controller's
++ * handler as the handler of its IRQs; on the boot CPU, the SGI.  Records the
++ * CPU interface of the CPU, where pe_gicv2_send_ipi() sends.  Does nothing
++ * with one CPU.  Called by pe_init_fiq() (PE_init_cpu()) on every CPU, with
++ * interrupts masked, the boot CPU's controller up.
++ */
++void
++pe_gicv2_init_cpu(void);
++
++/*
++ * Signal the CPU numbered `cpu` (cpu_number()): the SGI of the IPIs to its CPU
++ * interface, through GICD_SGIR (ARM IHI 0048B.b, 4.3.15).  The CPU serves it
++ * with cpu_signal_handler().  Nothing is sent to a CPU that has not been
++ * through pe_gicv2_init_cpu() yet.
++ */
++void
++pe_gicv2_send_ipi(unsigned int cpu);
++
++/*
++ * What the controller knows of the CPU numbered `cpu`: its CPU interface (the
++ * byte of GICD_ITARGETSR, 0 before pe_gicv2_init_cpu() ran on it), and the
++ * interrupts of its timer and the IPIs it has taken.  For the logs.
++ */
++void
++pe_gicv2_cpu_stats(unsigned int cpu, uint8_t * interface, uint32_t * timer, uint32_t * ipis);
++
+ #ifdef __cplusplus
+ }
+ #endif /* __cplusplus */
+-- 
+2.52.0
+

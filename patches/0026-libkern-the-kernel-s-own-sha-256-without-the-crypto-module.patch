@@ -1,0 +1,94 @@
+From cb73ebf525b4ee72327933e5d573050534e7268f Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:49:14 -0400
+Subject: [PATCH] libkern: the kernel's own SHA-256 without the crypto module
+
+The kernel image hashes with SHA256_Init(), SHA256_Update() and
+SHA256_Final(): the number devfs, routefs, the pipes and vsock give
+user space in place of a kernel pointer (VM_KERNEL_ADDRHASH(), a
+keyed SHA-256), the cdhash of a code signature and the hashes of its
+pages (bsd/kern/ubc_subr.c).  In libkern/crypto/corecrypto_sha2.c
+each of the three goes through g_crypto_funcs, the crypto module's
+table, and a kernel that boots without kexts has no table.  The first
+devfs mount on BCM2712 ends in
+
+  vm_kernel_addrhash_internal (vm_kern.c:4017), from devfs_mount
+  Kernel data abort, far 0x30
+
+Without a table the digest now comes from the kernel's own SHA-256:
+ccsha256_di(), the digest of osfmk/corecrypto that every kernel of
+this release carries for early_random().  The same bytes are hashed
+on the same context, so the value is the one the module would have
+given; who computes it is what changes.  With a table the module is
+asked, as before.  SHA-384 and SHA-512 have no implementation in the
+kernel image: without a module those three still read the NULL table.
+
+Under QEMU (virt machine) devfs mounts and bsd_init() reaches
+load_init_program(): "attempting to load /sbin/launchd".
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ libkern/crypto/corecrypto_sha2.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+index 7392f0c..479d0bf 100644
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -31,13 +31,29 @@
+ #include <libkern/libkern.h>
+ #include <kern/debug.h>
+ #include <corecrypto/ccdigest.h>
++#include <corecrypto/ccsha2.h>
+ 
+ #if defined(CRYPTO_SHA2)
+ 
++/*
++ * SHA256_Init(), SHA256_Update() and SHA256_Final() go through the crypto
++ * module's table.  A kernel that boots without kexts has no table
++ * (g_crypto_funcs is NULL), and its own SHA-256 stands in: ccsha256_di(), the
++ * digest of osfmk/corecrypto that every kernel of this release carries for
++ * early_random().  It is the same function, on the same context.  SHA-384 and
++ * SHA-512 have no implementation in the kernel image; those still need the
++ * module.
++ */
++
+ void
+ SHA256_Init(SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		ccdigest_init(ccsha256_di(), ctx->ctx);
++		return;
++	}
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+@@ -52,6 +68,11 @@ void
+ SHA256_Update(SHA256_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		ccdigest_update(ccsha256_di(), ctx->ctx, len, data);
++		return;
++	}
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+@@ -61,6 +82,11 @@ void
+ SHA256_Final(void *digest, SHA256_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		ccdigest_final(ccsha256_di(), ctx->ctx, digest);
++		return;
++	}
+ 	di = g_crypto_funcs->ccsha256_di;
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+-- 
+2.52.0
+

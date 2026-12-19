@@ -1,0 +1,69 @@
+From 7087df6c6f0f902340ae1874cfea30974fb7d8a6 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:49:14 -0400
+Subject: [PATCH] bsd: a static executable under the boot argument
+ allow_static_exec
+
+A release kernel runs no static executable.  parse_machfile() takes
+one only for x86_64 and, under DEVELOPMENT or DEBUG, for the rest;
+otherwise it returns LOAD_FAILURE, and exec_mach_imgact() kills the
+process with EXEC_EXIT_REASON_BAD_MACHO.  For process 1 that is
+
+  panic: unexpected SIGKILL of init  with reason -- namespace 9 code
+  0x1 description none
+
+(9 is OS_REASON_EXEC), and nothing in the log says why.  A board that
+boots without kexts has no dyld and no shared cache, so a static
+executable is the only program it can run.  The tunable
+"allow_static_exec", read once from the boot arguments, now lets one
+through a release kernel as well.
+
+Limit: with allow_static_exec in the boot arguments the kernel runs
+any well-formed arm64 static executable it can exec.  What dyld
+stands for is not there for such a program: nothing looks at its
+libraries, it has none.
+
+Under QEMU (virt machine, rd=md0, allow_static_exec) the loader takes
+the program and the exec reaches its signature.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/kern/mach_loader.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 2c16ff7..ba91ced 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1180,6 +1180,9 @@ int macho_printf = 0;
+ 	        }                                       \
+ 	} while (0)
+ 
++/* A static executable in a kernel that refuses them: parse_machfile(). */
++static TUNABLE(bool, bootarg_allow_static_exec, "allow_static_exec", false);
++
+ 
+ static boolean_t
+ pie_required(
+@@ -1342,7 +1345,17 @@ parse_machfile(
+ 		} else {
+ 			/* Check properties of static executables (disallowed except for development) */
+ #if !(DEVELOPMENT || DEBUG)
+-			return LOAD_FAILURE;
++			/*
++			 * A board that boots without kexts has no dyld and no shared
++			 * cache, so a static executable is the only program it can run
++			 * (BCM2837, BCM2712).  The boot argument "allow_static_exec",
++			 * read once with the other tunables, lets one through.  What
++			 * that gives up is what dyld stands for: nothing checks such a
++			 * program's libraries, it has none.
++			 */
++			if (!bootarg_allow_static_exec) {
++				return LOAD_FAILURE;
++			}
+ #endif
+ 		}
+ 		break;
+-- 
+2.52.0
+

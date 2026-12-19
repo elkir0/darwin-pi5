@@ -1,0 +1,128 @@
+#!/bin/sh
+# dtv-probe: the lab's probe of a macOS 27 guest whose multi-user boot has no shell. The route's
+# files live in Data, which its firmlinks put where macOS reads them: this program is staged as
+# /usr/local/libexec/dtv/dtv-probe and its daemon as
+# /Library/LaunchDaemons/com.darwintv.probe.plist, owner root:wheel (launchd refuses a daemon of
+# another owner), by scripts/apfs-guest-pass.sh of the repository.
+#
+# A pass is one new file under /private/var/tmp/dtv-probe/, passage-<UTC stamp>.txt, never
+# overwritten: a pass that starts in the same second as the one before waits for the next second,
+# so that no two passes share a name and the name of a pass is its date. dernier.txt points at the
+# newest (a relative link, so the directory can be copied). Each of the six sections of a pass is
+# preceded by its title, with the command line that filled it, so that the pass says what ran and in
+# which order:
+#
+#   1. date                                  when the pass ran, as the guest's clock reads
+#   2. mount                                 the filesystems mounted, firmlinks in place
+#   3. ls -ld /Users/dtv /private/var/tmp    the account's home, and where the passes land
+#   4. ps -axo pid,ppid,uid,etime,comm       what runs, for which user, for how long
+#   5. launchctl list (first 60 lines)       the jobs the guest's launchd knows of
+#   6. vm_stat                               what the memory is doing
+#
+# Nothing here may end the passes: a program the guest does not carry, one that fails, or one that
+# never returns writes one line in the pass and the next program runs (Q147, Q156: /usr/bin/uptime
+# and `sysctl hw.memsize vm.swapusage` never answered, and the passes after the first never came). A
+# program still running DTV_PROBE_LIMIT seconds after it started (10) is killed, and the pass says
+# so. The directory of the passes must exist before launchd loads the daemon, since launchd opens
+# the two files of its output first: the guest pass that stages these files makes it.
+#
+# DTV_PROBE_DIR names the directory of the passes and DTV_PROBE_LIMIT the limit of a program, for a
+# run on the bench's Mac. Every program run here is named by its full path (a daemon's PATH is not
+# the shell's).
+
+dir=${DTV_PROBE_DIR:-/private/var/tmp/dtv-probe}
+limit=${DTV_PROBE_LIMIT:-10}
+case $limit in '' | *[!0-9]*) limit=10 ;; esac
+
+/bin/mkdir -p "$dir" 2>/dev/null || {
+    printf 'dtv-probe: cannot make %s\n' "$dir" >&2
+    exit 1
+}
+
+# The pass file, made here and never written again: noclobber turns the redirection of an existing
+# file into a failure, and the loop waits for the second that gives the pass a name of its own.
+set -C
+tries=0
+while :; do
+    stamp=$(/bin/date -u +%Y%m%dT%H%M%SZ 2>/dev/null) || stamp=
+    file=$dir/passage-${stamp:-unknown-$$}.txt
+    if (: >"$file") 2>/dev/null; then
+        break
+    fi
+    tries=$((tries + 1))
+    if [ "$tries" -gt 120 ]; then
+        printf 'dtv-probe: no free pass name in %s\n' "$dir" >&2
+        exit 1
+    fi
+    /bin/sleep 1
+done
+set +C
+
+# the newest pass, by a name a person can read
+/bin/ln -sf "${file##*/}" "$dir/dernier.txt" 2>/dev/null ||
+    printf 'dtv-probe: cannot link %s/dernier.txt\n' "$dir" >&2
+
+# what `run` keeps of a program: one file per pass, so that two passes never share it
+capture=${TMPDIR:-/tmp}/dtv-probe.$$.capture
+trap '/bin/rm -f "$capture"' EXIT HUP INT TERM
+
+# header TITLE: the title of a section, a blank line away from the one before
+header() {
+    printf '\n=== %s ===\n' "$1"
+}
+
+# run COMMAND...: the command's output and error, after one line when it is missing, fails or does
+# not return in time. It never ends the pass: its result is text the caller writes where it belongs.
+run() {
+    if [ ! -x "$1" ]; then
+        printf 'missing: %s\n' "$1"
+        return 0
+    fi
+    : >"$capture" 2>/dev/null
+    "$@" >"$capture" 2>&1 &
+    pid=$!
+    ticks=0
+    while kill -0 "$pid" 2>/dev/null && [ "$ticks" -lt "$limit" ]; do
+        /bin/sleep 1
+        ticks=$((ticks + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        # not waited for: a program in a kernel wait takes no signal, and the wait never returns
+        kill -9 "$pid" 2>/dev/null
+        printf 'hung: %s killed after %s s\n' "$*" "$limit"
+    else
+        status=0
+        wait "$pid" || status=$?
+        [ "$status" -eq 0 ] || printf 'failed (%s): %s\n' "$status" "$*"
+    fi
+    /bin/cat "$capture" 2>/dev/null
+    return 0
+}
+
+# section TITLE LINES COMMAND...: the title, then the command's output, at most LINES lines of it (0
+# for all of it)
+section() {
+    header "$1"
+    lines=$2
+    shift 2
+    if [ "$lines" -eq 0 ]; then
+        run "$@"
+    else
+        run "$@" | /usr/bin/sed -n "1,${lines}p"
+    fi
+}
+
+{
+    section '1. date' 0 /bin/date
+    section '2. mount' 0 /sbin/mount
+    section '3. ls -ld /Users/dtv /private/var/tmp' 0 /bin/ls -ld /Users/dtv /private/var/tmp
+    section '4. ps -axo pid,ppid,uid,etime,comm' 0 /bin/ps -axo pid,ppid,uid,etime,comm
+    section '5. launchctl list (first 60 lines)' 60 /bin/launchctl list
+    section '6. vm_stat' 0 /usr/bin/vm_stat
+} >>"$file"
+
+# what the guest writes reaches the disk before QEMU stops (Q143's harvest reads /private/var/tmp)
+/bin/sync 2>/dev/null || :
+# on stdout, which launchd sends to /private/var/tmp/dtv-probe/probe.out: the line of a pass that
+# finished, and nothing for one that did not
+printf 'dtv probe: %s\n' "$file"

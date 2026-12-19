@@ -1,0 +1,152 @@
+From 56b7614c2611faece25efb9f512334ad56314899 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:54:45 -0400
+Subject: [PATCH] prng: the early DRBG stays the generator when no PRNG is
+ installed
+
+read_random() and write_random() go through prng_funcs, the table the
+crypto module fills in register_and_init_prng().  Nothing in the
+published tree makes that call: the module is a kext.  A kernel that
+boots without kexts calls a null pointer the first time anything asks
+for random bytes, which is the platform expert starting the power
+domain:
+
+  panic(cpu 0 caller 0xfffffff0078630cc): Kernel instruction fetch
+  abort at pc 0x0, lr 0xfffffff00780af9c
+  read_random @ prng_random.c:299 <- IOPMrootDomain::start <-
+  IOPlatformExpert::start
+
+The tree's only generator is then the NIST HMAC DRBG that
+early_random() and read_frandom() use until a PRNG is installed,
+seeded with the 64 bytes the bootloader passes in
+/chosen/random-seed.  With no PRNG to wait for, it is the generator
+for the whole life of the kernel: read_random() draws from it and
+write_random() reseeds it.
+
+The DRBG has no lock, because on Apple's boards it is left behind
+while the kernel is still single-threaded.  Here threads call it, so
+its users mask interrupts around it: the calling thread then keeps its
+CPU until it is done.  That is enough for one CPU, which is what such a
+kernel has: random_cpu_init() panics on any secondary CPU as long as
+no PRNG was installed.
+
+What this does not give: the DRBG is never reseeded from the entropy
+the kernel collects, and its seed is worth what the bootloader's is.
+A kernel that needs more than that needs a PRNG in the kernel (the
+xnu-on-pi port vendors one).
+
+With this the kernel reaches bsd_init(), up to
+
+  MAC Framework successfully initialized
+  mcache: 1 CPU(s), 64 bytes CPU cache line size
+  mbinit: done [64 MB total pool size, (42/21) split]
+  panic(cpu 0 caller 0xfffffff007591130): pthread kernel extension
+  not loaded (function table is NULL). @pthread_shims.c:318
+
+Rebased onto xnu-12377.121.6: xnu-12377 split read_erandom() into a
+dispatcher on prng_ready and a noinline read_erandom_generate() holding the
+DRBG loop; the interrupt mask now brackets that loop in
+read_erandom_generate(), and read_random()/write_random() fall back to it as
+before (write_random() reseeds with 12377's 64-byte SHA-512 seed).
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/prng/prng_random.c | 54 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 504b3fa..5ed3dd9 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -282,6 +282,28 @@ early_random(void)
+ static void
+ read_random_generate(uint8_t *buffer, size_t numbytes);
+ 
++/*
++ * A kernel that boots without kexts never gets the crypto module that
++ * calls register_and_init_prng(), so the early DRBG stays its only
++ * generator for the whole life of the kernel and threads call it.  The
++ * DRBG has no lock of its own, because on Apple's boards it is left
++ * behind while the kernel is still single-threaded.  With interrupts
++ * masked the calling thread keeps its CPU until it is done, which is
++ * what a kernel with one CPU needs: a secondary CPU is refused by
++ * random_cpu_init() as long as no PRNG was installed.
++ */
++static boolean_t
++erandom_lock(void)
++{
++	return ml_set_interrupts_enabled(FALSE);
++}
++
++static void
++erandom_unlock(boolean_t interrupts_enabled)
++{
++	(void) ml_set_interrupts_enabled(interrupts_enabled);
++}
++
+ // This code is used only during early boot (until corecrypto kext is
+ // loaded), so it's better not to inline it.
+ __attribute__((noinline))
+@@ -291,6 +313,9 @@ read_erandom_generate(void * buf, size_t nbytes)
+ 	uint8_t * buffer_bytes = buf;
+ 	size_t n;
+ 	int rc;
++	boolean_t interrupts_enabled;
++
++	interrupts_enabled = erandom_lock();
+ 
+ 	// The DBRG request size is limited, so we break the request into
+ 	// chunks.
+@@ -307,6 +332,22 @@ read_erandom_generate(void * buf, size_t nbytes)
+ 		buffer_bytes += n;
+ 		nbytes -= n;
+ 	}
++
++	erandom_unlock(interrupts_enabled);
++}
++
++/* Reseed the early DRBG: what write_random() reseeds when there is no other PRNG. */
++static void
++reseed_erandom(const uint8_t *seed, size_t seedlen)
++{
++	boolean_t interrupts_enabled = erandom_lock();
++	int rc = ccdrbg_reseed(&erandom.drbg_info, (struct ccdrbg_state *)erandom.drbg_state, seedlen, seed, 0, NULL);
++
++	erandom_unlock(interrupts_enabled);
++
++	if (rc != CCDRBG_STATUS_OK) {
++		panic("reseed_erandom ccdrbg error %d", rc);
++	}
+ }
+ 
+ __static_testable __mockable void
+@@ -370,6 +411,12 @@ random_cpu_init(int cpu)
+ __mockable void
+ read_random(void * buffer, u_int numbytes)
+ {
++	if (!prng_ready) {
++		/* No module installed the kernel PRNG: the early DRBG is the generator. */
++		read_erandom(buffer, numbytes);
++		return;
++	}
++
+ 	prng_funcs.refresh(prng_ctx);
+ 	read_random_generate(buffer, numbytes);
+ }
+@@ -428,6 +475,13 @@ write_random(void * buffer, u_int numbytes)
+ 		memcpy(seed, buffer, numbytes);
+ 	}
+ 
++	if (!prng_ready) {
++		/* No module installed the kernel PRNG: reseed the early DRBG instead. */
++		reseed_erandom(seed, sizeof(seed));
++		cc_clear(sizeof(seed), seed);
++		return 0;
++	}
++
+ 	prng_funcs.reseed(prng_ctx, sizeof(seed), seed);
+ 	cc_clear(sizeof(seed), seed);
+ 
+-- 
+2.52.0
+

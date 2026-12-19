@@ -1,0 +1,9 @@
+# Owners and modes of windowserver-dirs.txt (scripts/mkroot-macos.sh --owners), as this Mac's macOS 27.0.1 has them
+# (ls -ldn, 2026-12-14). PATH<TAB>UID<TAB>GID<TAB>MODE.
+/Library/Caches	0	80	1777
+/Library/Caches/com.apple.iconservices.store	240	80	0711
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r	88	88	0755
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/0	88	88	0755
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/C	88	88	0700
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/T	88	88	0700
+/private/var/folders/zz/zyxvpxvq6csfxvn_n00000b000002r/X	88	88	0755

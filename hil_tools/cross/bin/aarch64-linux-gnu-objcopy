@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Companion of aarch64-linux-gnu-gcc: llvm-objcopy from the same NDK.
+set -euo pipefail
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ndk.sh"
+exec "$(ndk_bin)/llvm-objcopy" "$@"

@@ -1,0 +1,86 @@
+From 95b3867ee443265ab2283c517c19647b99c0b6c3 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:30:34 -0400
+Subject: [PATCH] arm64/vm: the slid window reaches the kexts a prelink keeps
+ above __PRELINK_INFO
+
+OSKext::slidePrelinkedExecutable() gives the vmaddr of every segment
+and the addr of every section of a prelinked kext's header to
+ml_static_slide() (libkern/c++/OSKext.cpp).  That function answers 0,
+not the address, outside [vm_kernel_slid_base, vm_kernel_slid_top)
+(osfmk/arm64/machine_routines.c, ml_static_slide(); osfmk/mach/vm_param.h,
+vm_is_addr_slid()).  arm_vm_init() sets the top of that window at the
+end of __PRELINK_INFO (osfmk/arm64/arm_vm_init.c, arm_vm_prot_init()).
+
+The layout of a kernelcache has __PRELINK_INFO above every other prelink
+segment, so the window held them all.  In the kernelcache of tvOS 16.6
+the window is [0xfffffff005798000, 0xfffffff007cf8000), from
+__PRELINK_TEXT to the end of __PRELINK_INFO, and the four coalesced
+segments end below it.
+
+A native prelink does not have that layout.  The kit XnuPrelink keeps
+the kexts at their offset inside the coalesced segments of the cache,
+moved by a slide, and places __PRELINK_INFO just above the segments of
+the kernel it was given.  With a positive slide the four segments are
+above __PRELINK_INFO, outside the window: their addresses became 0 in
+every kext header, and OSKext::validateKextMapping(), which looks for
+the segment of the kext that holds kmod_info->start, refused them all.
+
+Under QEMU on 2026-12-06, with the image of the APFS root set of tvOS
+16.6 slid by 0x2300000, no kext ran.  The window was [0xfffffff007004000,
+0xfffffff007a6f000), while __PRELINK_TEXT began at 0xfffffff007a98000
+and __PRELINK_DATA ended at 0xfffffff009df0000.  For corecrypto the
+kernel printed "module start pointer is outside of kext range (start
+0xfffffff00812746c - kext starts at 0xfffffff007abadc0)": the start is
+the entry of the kext, in its __TEXT_EXEC at 0xfffffff0080df000+0x4867c,
+and each of the two numbers is the address of Apple's cache plus the
+slide.  The pointers were right and the window was wrong.
+
+The top of the window is now the highest end among __PRELINK_INFO and
+the four coalesced segments that have a size.  In a kernelcache of
+Apple's layout __PRELINK_INFO is the highest of the five, and in a
+kernel without kexts the four are empty: for both the window is what it
+was.  The base, segLOWESTTEXT, is not touched.  A fileset keeps
+vm_slinkedit as its top.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm64/arm_vm_init.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 756af52..1cebd42 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2235,6 +2235,28 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		assert(segTEXTEXECB == segDATACONSTB + segSizeDATACONST);
+ 		vm_kernel_etext = segTEXTB + segSizeTEXT + segSizeDATACONST + segSizeTEXTEXEC;
+ 		vm_kernel_slid_top = vm_prelink_einfo;
++
++		/*
++		 * A prelink built off the layout of a kernelcache can keep its
++		 * coalesced segments above __PRELINK_INFO.  ml_static_slide()
++		 * answers 0 outside [vm_kernel_slid_base, vm_kernel_slid_top),
++		 * and OSKext::slidePrelinkedExecutable() would write that 0 over
++		 * the address of every segment and section of each kext header.
++		 * The window ends at the highest end of a prelink segment that
++		 * has a size.
++		 */
++		if (segSizePRELINKTEXT) {
++			vm_kernel_slid_top = MAX(vm_kernel_slid_top, segPRELINKTEXTB + segSizePRELINKTEXT);
++		}
++		if (segSizePLKTEXTEXEC) {
++			vm_kernel_slid_top = MAX(vm_kernel_slid_top, segPLKTEXTEXECB + segSizePLKTEXTEXEC);
++		}
++		if (segSizePLKDATACONST) {
++			vm_kernel_slid_top = MAX(vm_kernel_slid_top, segPLKDATACONSTB + segSizePLKDATACONST);
++		}
++		if (segSizePRELINKDATA) {
++			vm_kernel_slid_top = MAX(vm_kernel_slid_top, segPRELINKDATAB + segSizePRELINKDATA);
++		}
+ 	}
+ 
+ 	dynamic_memory_begin = ROUND_TWIG(dynamic_memory_begin);
+-- 
+2.52.0
+

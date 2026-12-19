@@ -1,0 +1,6 @@
+# Owners and modes of coreduet-dirs.txt (scripts/mkroot-macos.sh --owners), as this Mac's macOS 27.0.1 has them
+# (ls -ldn, 2026-12-15). PATH<TAB>UID<TAB>GID<TAB>MODE.
+/private/var/db/CoreDuet	0	0	0755
+/private/var/db/CoreDuet/Caches	0	0	0700
+/private/var/db/CoreDuet/People	0	0	0755
+/private/var/db/DuetActivityScheduler	0	0	0755

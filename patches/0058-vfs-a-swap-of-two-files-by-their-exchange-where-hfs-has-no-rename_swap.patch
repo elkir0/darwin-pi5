@@ -1,0 +1,65 @@
+From 8aed1045f155f2b05e3ed1230f069292189a815b Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:46:40 -0400
+Subject: [PATCH] vfs: a swap of two files by their exchange, where HFS has no
+ RENAME_SWAP
+
+Upstream: ios-sweet 0052, "sweet-hfs-rename-swap" (dipa-studio/ios-sweet,
+xnu/patches/0052-sweet-hfs-rename-swap.patch, at 45263be), MIT,
+Copyright (c) 2026 dipa-studio: bsd/vfs/kpi_vfs.c.
+
+renamex_np() with RENAME_SWAP is how Foundation writes a file atomically
+(the temporary file takes the name of the old one).  HFS has no
+RENAME_SWAP: vn_rename() answered ENOTSUP, and usermanagerd, which saves
+the personas and the keybags of the users, failed with "Failed to
+atomically swap writing file: Operation not supported" (ios-sweet
+NOTES.md, boot 0051n).
+
+When the filesystem has no RENAME_SWAP for two regular files on one
+volume, VNOP_EXCHANGE does what the swap means: each name ends up with
+the data and the attributes of the other file.
+
+For BCM2712 and tvOS: the code is that of ios-sweet.
+
+Under QEMU (virt machine), 2026-12-07: not shown to be taken.  With the
+root read-write (0057) containermanagerd stays up and backboardd gets its
+system container; but no line of the boots tells that a swap of two files
+was asked, and the root read back from the RAM of the guest holds no
+/private/var/keybags (private/var/logs/keybagd.log.0 and usermanagerd.log.0
+are written).  The exchange is not logged.
+On the board: pending.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/vfs/kpi_vfs.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 4494ceb..c1c1e72 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -4706,6 +4706,21 @@ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, s
+ 					_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
+ 				}
+ 			}
++#if defined(BCM2712)
++			/*
++			 * HFS has no RENAME_SWAP, which the atomic writes of
++			 * Foundation use (ios-sweet NOTES.md, boot 0051n: usermanagerd
++			 * "Failed to atomically swap writing file: Operation not
++			 * supported").  Swapping two regular files on one volume is
++			 * what exchangedata does: each name ends up with the data and
++			 * the attributes of the other file.
++			 */
++			if (_err == ENOTSUP && flags == VFS_RENAME_SWAP && *tvpp != NULLVP &&
++			    vnode_isreg(*fvpp) && vnode_isreg(*tvpp) &&
++			    vnode_mount(*fvpp) == vnode_mount(*tvpp)) {
++				_err = VNOP_EXCHANGE(*fvpp, *tvpp, 0, ctx);
++			}
++#endif /* BCM2712 */
+ 		} else {
+ 			_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
+ 		}
+-- 
+2.52.0
+

@@ -1,0 +1,187 @@
+From bc472e4518912cad68f2b7db785d840d26d23e98 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:49:14 -0400
+Subject: [PATCH] bsd: AMFI's interface for the boards that boot without its
+ kext
+
+The kernel reaches AMFI through one interface, the pointer amfi of
+libkern/amfi/amfi.c, and AppleMobileFileIntegrity registers it.  A
+kernel that boots without kexts keeps NULL, and the image uses it in
+some twenty places without a test.  The first is the exec of process
+1: ubc_cs_blob_add() has validated the signature and asks AMFI to
+prepare the entitlement queries (accelerate_entitlement_queries()):
+
+  Kernel data abort, far 0x1a0
+  ubc_cs_blob_add (ubc_subr.c:4774)
+
+BCM2837 and BCM2712 now register an interface of their own at
+start-up, bsd/kern/amfi_static.c, before machine_lockdown(), where
+the start function of the kext would.  It does not stand in for AMFI.
+Such a kernel has no trust cache, and nothing in it can hold an
+entitlement, and the interface says so.  A program whose signature
+carries no entitlement runs, with none: there is nothing to prepare,
+and every query about it answers no, in the three entry points the
+IOKit helpers call (IOTaskHasEntitlement() and its two siblings).  A
+program that carries any is refused at exec ("unable to adjust
+OSEntitlements context without monitor"): what it asks for can be
+neither granted nor read.  Every entry point not filled in stays
+NULL, the trust cache and CoreEntitlements among them: a path that
+needs one stops on it, which is a panic, not a permission.
+
+Limit, and it is the largest of this series: on these two boards a
+program without entitlements runs whatever signed it.  No MAC policy
+is registered for the signature (mac_vnode_check_signature() finds
+none), so no trust is looked up and no enforcement is asked for: the
+kernel validates the signature's pages against the signature, and
+nothing validates the signature.  It was the same before, in the
+crash.
+
+Under QEMU (virt machine) the exec completes and process 1 runs.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/conf/files         |   1 +
+ bsd/kern/amfi_static.c | 119 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 120 insertions(+)
+ create mode 100644 bsd/kern/amfi_static.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index ed5e6ae..a87a259 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -399,6 +399,7 @@ bsd/kern/kern_core.c			optional config_ucoredump
+ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
++bsd/kern/amfi_static.c			standard
+ bsd/kern/kern_csr.c			optional config_csr
+ bsd/kern/kern_debug.c			standard
+ bsd/kern/kern_symfile.c			standard
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+new file mode 100644
+index 0000000..86cc26c
+--- /dev/null
++++ b/bsd/kern/amfi_static.c
+@@ -0,0 +1,119 @@
++/*
++ * The AMFI interface of the boards that boot without kexts, so without
++ * AppleMobileFileIntegrity, the kext that registers it (libkern/amfi/amfi.c,
++ * amfi_interface_register()).  Such a kernel has no trust cache, and nothing in
++ * it can hold an entitlement.
++ *
++ * A program that carries no entitlement runs, with none: its signature has no
++ * entitlements for this interface to prepare, and every query about it answers
++ * no.  A program that carries any is refused, because what it asks for cannot
++ * be granted and what it asks for cannot be read.  Every entry point not
++ * filled in here stays NULL: a path that needs one stops on it, which is a
++ * panic, not a permission.
++ */
++
++#include <sys/param.h>
++#include <sys/proc_internal.h>
++#include <sys/ubc_internal.h>
++#include <kern/startup.h>
++#include <libkern/amfi/amfi.h>
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2837) || defined(BCM2712)
++
++static void
++no_entitlements_invalidate(__unused void *osentitlements)
++{
++}
++
++static void *
++no_entitlements_dict(__unused void *osentitlements)
++{
++	return NULL;
++}
++
++static kern_return_t
++no_entitlements_adjust(__unused void *osentitlements, struct cs_blob *code_signing_blob)
++{
++	if (code_signing_blob->csb_entitlements != NULL) {
++		return KERN_FAILURE;
++	}
++	return KERN_SUCCESS;
++}
++
++static kern_return_t
++no_entitlement_boolean(__unused const void *osentitlements,
++    __unused const char *entitlement_name)
++{
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_boolean_proc(__unused proc_t proc,
++    __unused const char *entitlement_name)
++{
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_string(__unused const void *osentitlements,
++    __unused const char *entitlement_name,
++    __unused const char *entitlement_value)
++{
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_string_proc(__unused proc_t proc,
++    __unused const char *entitlement_name,
++    __unused const char *entitlement_value)
++{
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_object(__unused const void *osentitlements,
++    __unused const char *entitlement_name,
++    void **entitlement_object)
++{
++	*entitlement_object = NULL;
++	return KERN_FAILURE;
++}
++
++static kern_return_t
++no_entitlement_object_proc(__unused proc_t proc,
++    __unused const char *entitlement_name,
++    void **entitlement_object)
++{
++	*entitlement_object = NULL;
++	return KERN_FAILURE;
++}
++
++static const OSEntitlementsInterface_t no_entitlements_interface = {
++	.version = OSENTITLEMENTS_INTERFACE_VERSION,
++	.adjustContextWithoutMonitor = no_entitlements_adjust,
++	.queryEntitlementBoolean = no_entitlement_boolean,
++	.queryEntitlementBooleanWithProc = no_entitlement_boolean_proc,
++	.queryEntitlementString = no_entitlement_string,
++	.queryEntitlementStringWithProc = no_entitlement_string_proc,
++	.copyEntitlementAsOSObject = no_entitlement_object,
++	.copyEntitlementAsOSObjectWithProc = no_entitlement_object_proc,
++};
++
++static const amfi_t amfi_without_kext = {
++	.OSEntitlements_invalidate = no_entitlements_invalidate,
++	.OSEntitlements_asdict = no_entitlements_dict,
++	.OSEntitlements = no_entitlements_interface,
++};
++
++/* What the kext's start function does, once, before machine_lockdown(). */
++__startup_func
++static void
++amfi_static_start(void)
++{
++	amfi_interface_register(&amfi_without_kext);
++}
++
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, amfi_static_start);
++
++#endif /* BCM2837 || BCM2712 */
+-- 
+2.52.0
+

@@ -1,0 +1,177 @@
+From 9eb97f617df19cb0e629e0eda56e2ad017e99e33 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 11:09:24 -0400
+Subject: [PATCH] kalloc: a sparse index of the headers of a native prelink
+
+kalloc_type_view_parse() reads the __kalloc_type views of the kexts of a
+kernelcache by walking __PRELINK_TEXT as kexts packed tail to tail: a
+Mach-O header at the cursor, then the cursor moves by the size of the
+kext's __TEXT rounded to the kext alignment.  A native prelink is
+sparse.  It keeps the kexts of a root set, each at its offset inside
+the kernelcache it came from, with gaps between them, and on a gap the
+walk reads a zero magic and stops: the kexts behind the first gap lose
+their views.
+
+Ported from the kit XnuPrelink of UniXNU/UniXNU (BSD-2-Clause-Patent,
+Copyright (c) 2026, UniXNU contributors): the patch
+xnu-10063.141.1-sparse-index.patch of kits/XnuPrelink/patches, read in
+a clone at 34c8064.  The code is theirs, in two parts:
+
+- kalloc_sparse_prelink_index_version, a constant of value 1.  The
+  emitter of the kit looks for it among the exports of the native
+  kernel and refuses a kernel that lacks it.
+- The emitter ends __PRELINK_TEXT with a section, __macho_list, that
+  lists the addresses of the headers of the kexts it kept.  When the
+  kernel finds the section, it walks that index instead of the segment,
+  and panics if a header, or one of its load commands, is malformed or
+  lies outside __PRELINK_TEXT.
+
+What changed for xnu-8796.141.3:
+
+- Nothing in the code but the line numbers.  The patch applies as it
+  is, its five hunks five lines apart, because the function is the same
+  in the two trees.
+- The constant is added to config/Private.exports.  A RELEASE kernel
+  of this tree links with an export list, all-kpi.exp, that
+  config/generate_linker_exports.sh builds from the config/*.exports
+  files (makedefs/MakeInc.def, LDFLAGS_KERNEL_ONLY_CONFIG_RELEASEARM64).
+  A DEVELOPMENT kernel links with -rdynamic, which exports every
+  global, and a DEVELOPMENT kernel is what UniXNU gives the kit.
+  Built without the line, this RELEASE kernel kept the constant as
+  "non-external (was a private external)" in
+  mach.release.bcm2712.unstripped and had no such symbol in
+  kernel.release.bcm2712: the kit would have refused it.
+
+The index holds the link addresses of the image, and the kernel adds
+vm_kernel_slide to each, as the same function does for the addresses of
+its own load commands.
+
+A kernel without __macho_list takes the old walk, so nothing changes
+for the kernels of 0001-0036.  The kit needs this patch to emit at all
+(ADR 0011, gate B0); the other one it asks for, the initializer of the
+security extensions, only when an early initializer is requested.
+
+Rebased onto xnu-12377.121.6: only the export list's context changed:
+xnu-12377 exports _kalloc_shared_data just before, and
+_kalloc_sparse_prelink_index_version follows it in sorted order.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ config/Private.exports |  1 +
+ osfmk/kern/kalloc.c    | 57 ++++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/config/Private.exports b/config/Private.exports
+index 9c32b79..e16a3bb 100644
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -559,6 +559,7 @@ _ipf_addv6_internal
+ _is_address_space_debugged
+ _kalloc_data:_kalloc_data_external
+ _kalloc_shared_data:_kalloc_shared_data_external
++_kalloc_sparse_prelink_index_version
+ _kalloc_type_impl:_kalloc_type_impl_external
+ _kalloc_type_var_impl:_kalloc_type_var_impl_external
+ _kauth_acl_evaluate
+diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
+index 7981ece..f98f13f 100644
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -1034,6 +1034,8 @@ kalloc_type_view_copy(
+ 	}
+ }
+ 
++__attribute__((used)) const uint32_t kalloc_sparse_prelink_index_version = 1;
++
+ __startup_func
+ static uint64_t
+ kalloc_type_view_parse(const kalloc_type_variant_t type)
+@@ -1117,10 +1119,46 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 		cur = prelink_sect->addr;
+ 		end = prelink_sect->addr + prelink_sect->size;
+ 
+-		while (cur < end) {
++		/* A sparse native prelink supplies its actual component headers.
++		 * Keep the original contiguous KCGEN format when no index exists.
++		 */
++		kernel_section_t *macho_list = getsectbynamefromheader(
++			xnu_mh, kPrelinkTextSegment, "__macho_list");
++		uint64_t list_index = 0, list_count = 0;
++		uintptr_t previous_header = 0;
++		if (macho_list) {
++			kernel_segment_command_t *prelink_segment =
++			    getsegbynamefromheader(xnu_mh, kPrelinkTextSegment);
++			if (!macho_list->size || macho_list->size % sizeof(uintptr_t) ||
++			    macho_list->addr % sizeof(uintptr_t) ||
++			    macho_list->size > prelink_segment->vmsize ||
++			    macho_list->addr < prelink_segment->vmaddr ||
++			    macho_list->addr - prelink_segment->vmaddr >
++			    prelink_segment->vmsize - macho_list->size) {
++				panic("kalloc_type_view_parse: invalid sparse prelink index");
++			}
++			list_count = macho_list->size / sizeof(uintptr_t);
++		}
++
++		while (macho_list ? list_index < list_count : cur < end) {
++			if (macho_list) {
++				uintptr_t unslid = ((const uintptr_t *)macho_list->addr)[list_index++];
++				if ((list_index > 1 && unslid <= previous_header) ||
++				    __builtin_add_overflow(unslid, vm_kernel_slide, &cur) ||
++				    cur % sizeof(uintptr_t) || cur < prelink_sect->addr ||
++				    cur > end || end - cur < sizeof(kernel_mach_header_t)) {
++					panic("kalloc_type_view_parse: sparse header outside prelink text");
++				}
++				previous_header = unslid;
++			}
+ 			uint64_t kext_text_sz = 0;
+ 			kernel_mach_header_t *kext_mh = (kernel_mach_header_t *) cur;
+ 
++			if (macho_list && (kext_mh->magic != MH_MAGIC_64 ||
++			    kext_mh->sizeofcmds > end - cur - sizeof(*kext_mh) ||
++			    kext_mh->ncmds > kext_mh->sizeofcmds / sizeof(struct load_command))) {
++				panic("kalloc_type_view_parse: malformed sparse component header");
++			}
+ 			if (kext_mh->magic == 0) {
+ 				/*
+ 				 * Assert that we have processed all kexts and all that is left
+@@ -1143,6 +1181,15 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 
+ 			for (uint32_t i = 0; i < kext_mh->ncmds && (vm_offset_t)lc < end;
+ 			    i++, lc = (struct load_command *)((vm_offset_t)lc + lc->cmdsize)) {
++				if (macho_list) {
++					vm_offset_t header_end = cur + sizeof(*kext_mh) + kext_mh->sizeofcmds;
++					if ((vm_offset_t)lc > header_end ||
++					    header_end - (vm_offset_t)lc < sizeof(*lc) ||
++					    lc->cmdsize < sizeof(*lc) || lc->cmdsize % sizeof(uintptr_t) ||
++					    lc->cmdsize > header_end - (vm_offset_t)lc) {
++						panic("kalloc_type_view_parse: malformed sparse load command");
++					}
++				}
+ 				if (lc->cmd == LC_SEGMENT_SPLIT_INFO) {
+ 					isSplitKext = true;
+ 					continue;
+@@ -1152,6 +1199,10 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 
+ 				kernel_segment_command_t *seg_cmd =
+ 				    (struct segment_command_64 *)(vm_offset_t)lc;
++				if (macho_list && (lc->cmdsize < sizeof(*seg_cmd) ||
++				    seg_cmd->nsects > (lc->cmdsize - sizeof(*seg_cmd)) / sizeof(kernel_section_t))) {
++					panic("kalloc_type_view_parse: malformed sparse segment");
++				}
+ 				/*
+ 				 * Parse kalloc_type section
+ 				 */
+@@ -1185,7 +1236,9 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 				break;
+ 			}
+ 
+-			cur += ((kext_text_sz + (KEXT_ALIGN_BYTES - 1)) & (~KEXT_ALIGN_MASK));
++			if (!macho_list) {
++				cur += ((kext_text_sz + (KEXT_ALIGN_BYTES - 1)) & (~KEXT_ALIGN_MASK));
++			}
+ 		}
+ #endif /* __BUILDING_XNU_LIB_UNITTEST__ */
+ 	} else {
+-- 
+2.52.0
+

@@ -1,0 +1,82 @@
+From 1e795452dfed07b46919091e370b9c25d6248b8d Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:43:16 -0400
+Subject: [PATCH] IOPlatformExpert: the expert of BCM2712 registers itself
+
+IOSecureBSDRoot() (iokit/bsddev/IOKitBSDInit.cpp) waits up to 30
+seconds for an IOPlatformExpert in the matched state.  Every boot of
+BCM2712 reached the end of that wait ("IOSecureBSDRoot: no platform
+expert has matched", the branch patch 0025 added).
+
+Measured under QEMU (virt machine), through the gdb stub: the
+matching thread is not the cause.  BCM2712PlatformExpert::start() is
+called (from IOService::startCandidate(), probeCandidates(), in
+_IOConfigThread::main) at 0.16 s, and two seconds into the boot the
+state words of the instance are 0 and 0: never registered, so never
+matched.  A driver is a service others can wait for only after
+registerService() has been called on it.  IOService::startCandidate()
+attaches, starts and returns; IOPlatformExpert::start() registers the
+root domain of the power management (PMInstantiatePowerDomains()), the
+nubs it publishes (configure()), and not itself.
+
+The expert of this board is in the kernel image (patch 0019), and the
+base class publishes it: on BCM2712, IOPlatformExpert::start() calls
+registerService() once configure() has succeeded.  The file of
+BCM2712PlatformExpert stays as patch 0019 wrote it.  The boards whose
+expert is a kext compile the function as before.
+
+What it changes, said: with a matched expert, IOSecureBSDRoot() takes
+the path it takes wherever an expert has matched.  It asks the expert
+through SecureRootName; IOPlatformExpert::callPlatformFunction() finds
+no service published under that name and answers
+kIOReturnUnsupported; the root is mounted unauthenticated, without a
+word.  That is what a platform expert that does not implement
+SecureRootName does, and the limit is the one patch 0025 states: the
+RAM disk of rd=md0 is never authenticated.  The line that said so at
+the root mount is gone with the wait, so the expert says it once, when
+it registers:
+
+  BCM2712: the platform expert is registered; nothing answers
+  SecureRootName, so no root device is authenticated
+
+Under QEMU process 1 starts at 0.39 s instead of 60.3 s.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/IOPlatformExpert.cpp | 20 +++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 76555f6..ac84d9c 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -191,7 +191,25 @@ IOPlatformExpert::start( IOService * provider )
+ 	PE_parse_boot_argn("enforce_platform_action_safety", &gEnforcePlatformActionSafety,
+ 	    sizeof(gEnforcePlatformActionSafety));
+ 
+-	return configure(provider);
++	bool configured = configure(provider);
++
++#if defined(BCM2712)
++	/*
++	 * The platform expert of BCM2712 is in the kernel image and is published
++	 * here: a driver is a service others can wait for only after
++	 * registerService(), which IOService::startCandidate() does not call for
++	 * it.  Nothing is published under SecureRootName on this board, so
++	 * callPlatformFunction() below answers kIOReturnUnsupported for it: no
++	 * root device is authenticated there (IOSecureBSDRoot()).
++	 */
++	if (configured) {
++		registerService();
++		IOLog("BCM2712: the platform expert is registered; nothing answers "
++		    "SecureRootName, so no root device is authenticated\n");
++	}
++#endif
++
++	return configured;
+ }
+ 
+ bool
+-- 
+2.52.0
+

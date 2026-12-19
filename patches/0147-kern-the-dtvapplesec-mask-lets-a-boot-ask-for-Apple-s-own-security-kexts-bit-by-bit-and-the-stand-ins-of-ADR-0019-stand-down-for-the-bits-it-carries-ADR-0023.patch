@@ -1,0 +1,255 @@
+From 07b8286d654d4defffc03f878f8050896ed3b5dc Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 09:50:03 -0400
+Subject: [PATCH 147/147] kern: the dtvapplesec= mask lets a boot ask for
+ Apple's own security kexts, bit by bit, and the stand-ins of ADR 0019 stand
+ down for the bits it carries (ADR 0023)
+
+G3 of ADR 0023 replaces the stand-ins of ADR 0019 with Apple's own
+security kexts. Each can be tried alone with one boot argument, the
+mask dtvapplesec=, read once by dtv_applesec() in
+osfmk/kern/dtv_permissive.c; 0, the default, keeps today's behaviour:
+
+  0x1  com.apple.kec.corecrypto starts (its kernel FIPS self-test)
+  0x2  com.apple.security.AppleImage4 starts
+  0x4  the trust cache runtime and its static trust cache come up
+       (osfmk/kern/startup.c, the macOS variant of the guard of 0018);
+       the runtime asks for AppleImage4's interface, so it needs 0x2
+  0x8  com.apple.driver.AppleMobileFileIntegrity starts, and the two
+       stand-ins of bsd/kern/amfi_static.c (the interface and the MAC
+       policy) do not register, since a second registration of the
+       interface panics ("AppleMobileFileIntegrity interface already
+       set", m27-g1-01)
+
+A bit only lets a kext of Apple's start; it never turns the permissive
+profile off for the others, and each change prints one line:
+"dtv: Apple's security kexts on, dtvapplesec=0x%x", "dtv: %s starts",
+"amfi: stand-in off, ...", "amfi: the policy of ours is off, ...".
+Every addition is under DARWIN_TV_KEXT_ABI_MACOSX.
+
+Measured, one bit per boot, in single-user mode: 0x1 starts corecrypto
+and reaches the shell with no -2074 (m27-g3-01); 0x2 starts AppleImage4,
+which registers its policy and then reads a null pointer (m27-g3-02,
+Q171); 0x8 stands the stand-ins down and Apple's start faults in the
+kernel's static region (m27-g3-03, Q172); 0x4 alone panics "image4
+interface not available" (m27-g3-04, Q173).
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/amfi_static.c      | 36 +++++++++++++++++-
+ osfmk/kern/dtv_permissive.c | 75 +++++++++++++++++++++++++++++++++----
+ osfmk/kern/startup.c        | 19 ++++++++++
+ 3 files changed, 122 insertions(+), 8 deletions(-)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index ff447ce..a61875a 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -45,6 +45,17 @@
+ #include <security/mac_policy.h>
+ #include <pexpert/arm64/board_config.h>
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/*
++ * DarwinTV (ADR 0023): bit 8 of dtvapplesec= asks for Apple's own AppleMobileFileIntegrity, and the
++ * stand-ins stand down and say so (G3 of ADR 0023).
++ */
++#define DTV_APPLESEC_AMFI 0x8u
++extern int dtv_applesec_on(unsigned int bit);
++extern unsigned int dtv_applesec(void);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ #if defined(BCM2837) || defined(BCM2712)
+ 
+ /* iokit/Kernel/arm/DtvEntitlements.cpp */
+@@ -183,6 +194,19 @@ __startup_func
+ static void
+ amfi_static_start(void)
+ {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): bit 8 of dtvapplesec= asks for Apple's own
++	 * AppleMobileFileIntegrity, whose start registers this same interface; ours answers nothing
++	 * then, and says so, since a second registration of the interface panics
++	 * ("AppleMobileFileIntegrity interface already set", m27-g1-01).
++	 */
++	if (dtv_applesec_on(DTV_APPLESEC_AMFI)) {
++		printf("amfi: stand-in off, Apple's AppleMobileFileIntegrity answers (dtvapplesec=0x%x, ADR 0023)\n",
++		    dtv_applesec());
++		return;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	amfi_interface_register(&amfi_without_kext);
+ }
+ 
+@@ -358,7 +382,17 @@ static void
+ amfi_static_policy_start(void)
+ {
+ 	mac_policy_handle_t handle;
+-	int error = mac_policy_register(&amfi_policy_conf, &handle, NULL);
++	int error;
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* DarwinTV (ADR 0023): with Apple's AMFI starting, its policy is the one that answers. */
++	if (dtv_applesec_on(DTV_APPLESEC_AMFI)) {
++		printf("amfi: the policy of ours is off, Apple's AMFI registers (dtvapplesec=0x%x, ADR 0023)\n",
++		    dtv_applesec());
++		return;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	error = mac_policy_register(&amfi_policy_conf, &handle, NULL);
+ 
+ 	printf("amfi: platform binary policy %s (%d)\n", error ? "NOT registered" : "registered",
+ 	    error);
+diff --git a/osfmk/kern/dtv_permissive.c b/osfmk/kern/dtv_permissive.c
+index ffeff9c..002bfea 100644
+--- a/osfmk/kern/dtv_permissive.c
++++ b/osfmk/kern/dtv_permissive.c
+@@ -38,16 +38,27 @@ __private_extern__ int dtv_permissive_on(void);
+  * for a "previous splat manifest hash" that this board does not have and panics with
+  * ENODEV.
+  */
++/*
++ * DarwinTV (ADR 0023): the bits of the dtvapplesec= mask, one per subsystem of Apple's that a boot
++ * may ask for after all.  Each bit here is the one of a row of
++ * docs/security-debt.md whose stand-in then stands down.
++ */
++#define DTV_APPLESEC_CORECRYPTO 0x1u    /* bit 1: com.apple.kec.corecrypto's FIPS self-test */
++#define DTV_APPLESEC_IMAGE4     0x2u    /* bit 2: com.apple.security.AppleImage4 */
++#define DTV_APPLESEC_AMFI       0x8u    /* bit 8: com.apple.driver.AppleMobileFileIntegrity */
++
+ struct dtv_permissive_kext {
+ 	const char *identifier;
+ 	const char *what;
++	unsigned int applesec_bit;  /* the dtvapplesec bit that lets it start instead (0: none) */
+ 	int         announced;
+ };
+ 
+ static struct dtv_permissive_kext dtv_permissive_kexts[] = {
+-	{ "com.apple.kec.corecrypto", "corecrypto's kernel FIPS self-test", 0 },
+-	{ "com.apple.security.AppleImage4", "AppleImage4's manifest hash", 0 },
+-	{ "com.apple.driver.AppleMobileFileIntegrity", "AppleMobileFileIntegrity's policy registration", 0 },
++	{ "com.apple.kec.corecrypto", "corecrypto's kernel FIPS self-test", DTV_APPLESEC_CORECRYPTO, 0 },
++	{ "com.apple.security.AppleImage4", "AppleImage4's manifest hash", DTV_APPLESEC_IMAGE4, 0 },
++	{ "com.apple.driver.AppleMobileFileIntegrity", "AppleMobileFileIntegrity's policy registration",
++	  DTV_APPLESEC_AMFI, 0 },
+ };
+ 
+ static int dtv_permissive_state;                /* 0 unread, 1 off, 2 on */
+@@ -67,6 +78,43 @@ dtv_permissive_enabled(void)
+ 	return dtv_permissive_state == 2;
+ }
+ 
++/* osfmk/kern/startup.c and bsd/kern/amfi_static.c (ADR 0023) */
++__private_extern__ unsigned int dtv_applesec(void);
++__private_extern__ int dtv_applesec_on(unsigned int bit);
++
++static unsigned int dtv_applesec_mask;
++static int dtv_applesec_state;                  /* 0 unread, 1 read */
++
++/*
++ * The dtvapplesec= mask of the boot, read once: which of Apple's security kexts this boot lets
++ * start, and therefore which of our stand-ins keep quiet (ADR 0023, G3).  0, the default, keeps
++ * today's behaviour exactly.
++ */
++__private_extern__ unsigned int
++dtv_applesec(void)
++{
++	if (__improbable(dtv_applesec_state == 0)) {
++		unsigned int value = 0;
++
++		dtv_applesec_state = 1;
++		if (PE_parse_boot_argn("dtvapplesec", &value, sizeof(value))) {
++			dtv_applesec_mask = value;
++		}
++		if (dtv_applesec_mask != 0) {
++			printf("dtv: Apple's security kexts on, dtvapplesec=0x%x (ADR 0023)\n",
++			    dtv_applesec_mask);
++		}
++	}
++	return dtv_applesec_mask;
++}
++
++/* Whether the boot asked for one of the DTV_APPLESEC_* bits. */
++__private_extern__ int
++dtv_applesec_on(unsigned int bit)
++{
++	return (dtv_applesec() & bit) != 0;
++}
++
+ /* Whether the profile is on: dtv_permissive=1 on the boot command line. */
+ __private_extern__ int
+ dtv_permissive_on(void)
+@@ -85,14 +133,27 @@ dtv_permissive_skip_kext_start(const char *identifier)
+ 		return 0;
+ 	}
+ 	for (size_t i = 0; i < sizeof(dtv_permissive_kexts) / sizeof(dtv_permissive_kexts[0]); i++) {
+-		if (strcmp(identifier, dtv_permissive_kexts[i].identifier) == 0) {
++		if (strcmp(identifier, dtv_permissive_kexts[i].identifier) != 0) {
++			continue;
++		}
++		/*
++		 * DarwinTV (ADR 0023): the boot may ask for this one of Apple's kexts to start after all,
++		 * one bit of dtvapplesec=; its start then runs, and its stand-in hears about it (G3).
++		 */
++		if (dtv_permissive_kexts[i].applesec_bit != 0 &&
++		    dtv_applesec_on(dtv_permissive_kexts[i].applesec_bit)) {
+ 			if (!dtv_permissive_kexts[i].announced) {
+ 				dtv_permissive_kexts[i].announced = 1;
+-				printf("dtv: %s permissive (ADR 0019)\n",
+-				    dtv_permissive_kexts[i].what);
++				printf("dtv: %s starts, dtvapplesec=0x%x (ADR 0023)\n",
++				    dtv_permissive_kexts[i].what, dtv_applesec());
+ 			}
+-			return 1;
++			return 0;
++		}
++		if (!dtv_permissive_kexts[i].announced) {
++			dtv_permissive_kexts[i].announced = 1;
++			printf("dtv: %s permissive (ADR 0019)\n", dtv_permissive_kexts[i].what);
+ 		}
++		return 1;
+ 	}
+ 	return 0;
+ }
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 09476b6..8451dbc 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -192,6 +192,12 @@ extern void dtrace_early_init(void);
+ extern void sdt_early_init(void);
+ #endif
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* osfmk/kern/dtv_permissive.c (ADR 0023): bit 4 of dtvapplesec= asks for the trust cache runtime */
++#define DTV_APPLESEC_TRUSTCACHE 0x4u
++extern int dtv_applesec_on(unsigned int bit);
++#endif
++
+ // libkern/OSKextLib.cpp
+ extern void OSKextRemoveKextBootstrap(void);
+ 
+@@ -871,6 +877,19 @@ kernel_bootstrap_thread(void)
+ 
+ 	/* Load the static and engineering trust caches */
+ 	load_static_trust_cache();
++#elif defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): on the macOS route the boot may bring the runtime up after all, with
++	 * bit 4 of dtvapplesec= -- the runtime asks for AppleImage4's interface (bit 2), and the
++	 * static trust cache comes from the loader through /chosen/memory-map/TrustCache.  Without
++	 * the bit the board keeps its behaviour: no runtime, no trust cache, no panic.
++	 */
++	if (dtv_applesec_on(DTV_APPLESEC_TRUSTCACHE)) {
++		kernel_bootstrap_log("trust_cache_init");
++
++		trust_cache_runtime_init();
++		load_static_trust_cache();
++	}
+ #endif
+ 
+ 	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
+-- 
+2.52.0
+

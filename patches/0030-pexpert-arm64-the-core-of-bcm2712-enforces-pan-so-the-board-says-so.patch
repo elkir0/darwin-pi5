@@ -1,0 +1,74 @@
+From 97d44e4c54b32c892cb33e0e833f3fffe5b569c6 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:49:14 -0400
+Subject: [PATCH] pexpert/arm64: the core of BCM2712 enforces PAN, so the board
+ says so
+
+With process 1 running, its first system call never returns.  QEMU's
+-d int shows one exception, for good:
+
+  Taking exception 4 [Data Abort] on CPU 0 ... from EL1 to EL1
+  ...with ESR 0x25/0x9600000f       permission fault, level 3, a read
+  ...with FAR 0x1000005f4           the path of open(), in the process
+  ...with SPSR 0x80400204           EL1t, PAN set
+  ...with ELR 0xfffffff007193a24    _bcopyinstr+16
+  Exception return from AArch64 EL1 to AArch64 EL1 PC 0xfffffff007193a24
+
+The core of BCM2712, Cortex-A76, implements Privileged Access Never:
+with PSTATE.PAN set, a read by EL1 of a page EL0 can read is a
+permission fault.  XNU counts on it.  The kernel runs with PAN set
+and copyio() clears it around each copy, but only when the board
+declares that the core has it (__ARM_PAN_AVAILABLE__, in
+osfmk/arm64/copyio.c, pcb.c, osfmk/arm/arm_init.c and pmap.c).
+BCM2712.h does not, so nothing clears PAN and the fault handler,
+having nothing to repair, returns to the faulting instruction.
+
+The board declares it now, in board_config.h after the headers of
+the boards: BCM2712.h is an earlier patch's file, and this changes
+neither it nor its neighbours.  PAN stays enforced, the kernel
+reaches the memory of a process only from copyio(); what changes is
+that copyio() can.
+
+The core is known by its model under QEMU (-cpu cortex-a76).  On the
+board the fact is bit ID_AA64MMFR1_EL1.PAN, which nobody has read
+yet.
+
+Under QEMU (virt machine) process 1 prints on the console and goes
+on ticking:
+
+  dtv-init: process 1 is running, pid 1, from the RAM disk behind
+  /sbin/launchd
+  dtv-init: tick 1
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ pexpert/pexpert/arm64/board_config.h | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index b242e04..5a778ad 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -336,6 +336,19 @@
+ #undef UNCORE_NCTRS
+ #endif
+ 
++#ifdef ARM64_BOARD_CONFIG_BCM2712
++/*
++ * The core of BCM2712, Cortex-A76, implements Privileged Access Never
++ * (ID_AA64MMFR1_EL1.PAN).  The kernel lets itself at the memory of a process
++ * only from copyio(), and only when the board says the core has it: otherwise
++ * it never clears PAN, and on a core that enforces it the first copyinstr()
++ * of a syscall is a permission fault that returns to its own instruction, for
++ * good (seen under QEMU's cortex-a76, -d int: ESR 0x9600000f, SPSR 0x80400204,
++ * ELR _bcopyinstr+16).
++ */
++#define __ARM_PAN_AVAILABLE__ 1
++#endif  /* ARM64_BOARD_CONFIG_BCM2712 */
++
+ #if MAX_CPU_CLUSTERS == 1
+ #undef __ARM_AMP__
+ #endif
+-- 
+2.52.0
+

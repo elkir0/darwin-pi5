@@ -1,0 +1,49 @@
+From 4adbc605e20e893014bd2bc7a1e8c3eb181d8318 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 12 Dec 2026 18:28:42 -0400
+Subject: [PATCH] osfmk: the macOS variant flushes a page above 4 GiB at its
+ own address (M5)
+
+pmap_sync_page_attributes_phys() flushed (vm_offset_t)(pp << PAGE_SHIFT):
+pp is a 32-bit ppnum_t, so the shift is computed in 32 bits and truncates
+any physical page above 4 GiB. Under QEMU the macOS guest's 10 GiB of RAM
+run past 4 GiB, and as soon as WindowServer's Metal device (softpipe)
+faulted in a page of an object with non-default cache attributes, the
+flush asked phystokv_range() for a truncated address below the RAM base
+and the kernel panicked ("illegal PA", m5-v22j to m5-v22m).
+
+The variant uses ptoa(), which is 64-bit; the default build keeps the
+original line (the same latent bug there is noted as an open question).
+With it WindowServer composites and no panic occurs (m5-v22n).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/arm/pmap/pmap.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 953670e..eaaa7da 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7340,7 +7340,17 @@ void
+ pmap_sync_page_attributes_phys(
+ 	ppnum_t pp)
+ {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * (M5) pp is a 32-bit ppnum_t, so pp << PAGE_SHIFT is computed in 32 bits and
++	 * truncates any page above 4 GiB; under QEMU the guest's RAM runs past it, and a
++	 * fresh page given non-default cache attributes (an IOSurface or a Metal buffer)
++	 * flushed a truncated, illegal physical address (m5-v22m). ptoa() is 64-bit.
++	 */
++	flush_dcache((vm_offset_t) ptoa(pp), PAGE_SIZE, TRUE);
++#else
+ 	flush_dcache((vm_offset_t) (pp << PAGE_SHIFT), PAGE_SIZE, TRUE);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ }
+ 
+ #if CONFIG_COREDUMP
+-- 
+2.52.0
+

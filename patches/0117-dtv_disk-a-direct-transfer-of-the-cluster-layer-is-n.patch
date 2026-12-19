@@ -1,0 +1,61 @@
+From 7a02da2aa66777071ef8f87d9ce4fb798be3cce0 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 11:17:24 -0400
+Subject: [PATCH] dtv_disk: a direct transfer of the cluster layer is not a raw
+ transfer of a process (M5)
+
+dtv_disk_strategy() sent every B_PHYS buffer whose data pointer is not a
+kernel address through the bounce buffer and copyout(), as for physio().
+The cluster layer sets B_PHYS too on its direct transfers (CL_DIRECT_IO,
+an uncached read with F_NOCACHE), on an alloc_io_buf() buffer that carries
+a UPL (B_CLUSTER) and a data pointer of 0, so the blocks went to
+copyout() at address 0 and every uncached read of the root that missed
+the page cache failed with EFAULT (m5-v26n). Security.framework reads an
+executable with F_NOCACHE to check its page hashes, so no code signature
+of the root validated, VideoToolbox found no HEVC decoder in the
+software plug-in, and the HEIC desktop picture decoded black (m5-v26j,
+m5-v26m). The bounce path is now taken only by a buffer without a UPL;
+a cluster buffer is mapped by buf_map(). With it, uncached reads,
+signature checks and the HEVC decode work (m5-v26o), and the Dock draws
+the desktop picture (m5-v26u).
+
+The driver is shared by both builds: the default build keeps its 5,815
+exported names (empty diff against kernel.default-0140), no profile
+string, same size.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ bsd/dev/dtv_disk.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/dtv_disk.c b/bsd/dev/dtv_disk.c
+index 48dc371..9c29d25 100644
+--- a/bsd/dev/dtv_disk.c
++++ b/bsd/dev/dtv_disk.c
+@@ -482,7 +482,21 @@ dtv_disk_strategy(buf_t bp)
+ 	count = (asked <= bytes - offset) ? asked : (uint32_t)(bytes - offset);
+ 	left = count;
+ 
+-	if ((buf_flags(bp) & B_PHYS) != 0 && !VM_KERNEL_ADDRESS(buf_dataptr(bp))) {
++	/*
++	 * B_PHYS alone does not make an address of a process.  physio() sets it
++	 * on a buffer without a UPL whose data pointer is the address of the
++	 * caller.  The cluster layer sets it too on its direct transfers (an
++	 * uncached read, F_NOCACHE: CL_DIRECT_IO in vfs_cluster.c), on a buffer
++	 * that carries a UPL (B_CLUSTER) and no data pointer (alloc_io_buf()
++	 * leaves it 0): buf_map() maps that one into the kernel.  Taking the
++	 * second for the first sent the blocks to copyout() at address 0, and
++	 * every uncached read of the root that missed the page cache failed with
++	 * EFAULT (m5-v26n) -- among them the code signature checks of
++	 * Security.framework, which read the executable with F_NOCACHE
++	 * (m5-v26j, m5-v26m), so that VideoToolbox found no decoder.
++	 */
++	if ((buf_flags(bp) & B_PHYS) != 0 && buf_upl(bp) == NULL &&
++	    !VM_KERNEL_ADDRESS(buf_dataptr(bp))) {
+ 		if (dtv_disk.bounce == NULL) {
+ 			error = EIO;
+ 			goto done;
+-- 
+2.52.0
+

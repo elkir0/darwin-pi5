@@ -1,0 +1,711 @@
+From d7f128f7632e38bc70012ba27f86869f3ab573da Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:48:46 -0400
+Subject: [PATCH] iokit, osfmk/arm64: the secondary CPUs of the BCM2712,
+ started by PSCI CPU_ON
+
+The kernel ran on one CPU whatever cpus= said: the ADT of DarwinTV
+named /cpus/cpu0 alone and nothing started a secondary. DarwinTV's ADT
+now names the four cores (the Pi 5's MPIDRs 0x000, 0x100, 0x200, 0x300,
+the core in Aff1; QEMU virt's 0 to 3) and a node /psci with the conduit
+(smc on the Pi 5, hvc under QEMU).
+
+- DtvCPU (iokit/Kernel/arm/DtvCPU.cpp): an IOCPU for each core, the boot
+  CPU registered first; startCPU() calls PSCI CPU_ON (SMC64 0xC4000003,
+  ARM DEN0022) through the conduit of /psci with the physical address of
+  dtv_secondary_entry; initCPU() on the core itself waits for its first
+  IPI; a core never started answers why. haltCPU() and quiesceCPU()
+  are not done: no CPU_OFF, no sleep.
+- osfmk/arm64/start.s: dtv_secondary_entry takes a core entered at EL2
+  down to EL1 as DarwinTV's loader does for the boot CPU, or at EL1 as
+  it is; the reset vector maps Aff1:Aff0 to the CPU number.
+- osfmk/arm64/cpu.c: what the reset stub reads with the MMU off is
+  cleaned to PoC before a start; dtv_cpu_signal_is_enabled().
+- osfmk/arm64/machine_routines.c: cpus= is opt-in, 1 by default, at most
+  MAX_CPUS (4): with no cpus= the kernel runs on one CPU as before.
+
+Ported from ios-sweet (MIT, Copyright (c) 2026 dipa-studio), read at
+45263be: 0018-sweet-boot-cpu-driver (an IOCPU for the boot CPU),
+0065-sweet-smp-psci (the secondaries through PSCI CPU_ON by smc, their
+entry at EL1 or EL2, the caches cleaned to PoC, the wait for the first
+IPI, cpus= opt-in) and 0078-sweet-smp-8-cores (the limit). Changed for
+BCM2712: the conduit from the device tree (smc or hvc), four cores, the
+GICv2's SGIs of the previous patch for the IPIs, the class DtvCPU and
+the functions dtv_*. Written by a subagent of Claude (Opus 5.5) from a
+brief of Claude, reviewed.
+
+Under QEMU (virt, -smp 4, cpus=4, hvc; and EL2 with smc): four CPUs and
+the boot screen of tvOS for 600 s (logs/qemu_20261208-s1e-*.log in
+DarwinTV). On the Pi 5: CPU_ON answers 0 for MPIDR 0x100, 0x200 and
+0x300 by smc, "DtvCPU: 4 of 4 CPUs running" at boot +49.8 s, 600 s with
+no panic, the first frame of the boot screen 17 s sooner
+(logs/uart_20261208-222653.log).
+
+Rebased onto xnu-12377.121.6: in cpu_start() the cache clean before CPU_ON
+now precedes xnu-12377's CONFIG_SPTM/CTRR block (and its
+PE_cpu_start_internal() call), so it runs whatever that block does; in
+start.s dtv_secondary_entry follows 12377's #endif of the KTRR/CTRR/PV_CTRR
+bootstrap instructions.
+
+Built on xnu-12377.121.6: sysreg_restore is gone.  xnu-12377's
+common_start loads TCR_EL1_BOOT as an immediate, so nothing of it is
+read through memory and its clean is dropped.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvCPU.cpp    | 395 +++++++++++++++++++++++++++++++++
+ iokit/KernelConfigTables.cpp   |   6 +
+ iokit/conf/files.arm64         |   1 +
+ osfmk/arm64/cpu.c              |  50 +++++
+ osfmk/arm64/machine_routines.c |  15 ++
+ osfmk/arm64/start.s            |  94 ++++++++
+ 6 files changed, 561 insertions(+)
+ create mode 100644 iokit/Kernel/arm/DtvCPU.cpp
+
+diff --git a/iokit/Kernel/arm/DtvCPU.cpp b/iokit/Kernel/arm/DtvCPU.cpp
+new file mode 100644
+index 0000000..051fa0d
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvCPU.cpp
+@@ -0,0 +1,395 @@
++/*
++ * DtvCPU: the IOCPU of each core of the BCM2712 kernel, so that it runs on
++ * more than one (cpus=N, N from 2 to MAX_CPUS).
++ *
++ * The kernel of this release links IOKit's generic CPU support
++ * (iokit/Kernel/IOCPU.cpp; USE_APPLEARMSMP is Apple's): osfmk starts a core
++ * through PE_cpu_start(), signals it through PE_cpu_signal() and initializes
++ * it through PE_cpu_machine_init(), and each of those calls the IOCPU the core
++ * was registered with.  Nothing registered one on this board, so the kernel ran
++ * on the boot CPU alone, whatever the device tree said.  This class is that
++ * IOCPU, one instance per core of /cpus (tools/adt/adt.py), matched by the
++ * compatible string of the cores, "arm,cortex-a76" (iokit/KernelConfigTables.cpp):
++ *
++ *  - start() registers the core with osfmk (ml_processor_register());
++ *  - the boot CPU's instance then starts every core, itself first, from a
++ *    thread of its own: processor_start(), and for a secondary core,
++ *    startCPU(), PSCI CPU_ON with the conduit of /psci (smc on the Pi 5, hvc
++ *    under QEMU) and dtv_secondary_entry (osfmk/arm64/start.s) as the entry;
++ *  - initCPU(), on the core itself, sends it an IPI: the first one it takes
++ *    clears SIGPdisabled, after which the other cores may signal it;
++ *  - signalCPU() sends an IPI, the SGI of pexpert/arm/pe_gicv2.c.
++ *
++ * Ported from ios-sweet (MIT, Copyright (c) 2026 dipa-studio): xnu/patches/
++ * 0018-sweet-boot-cpu-driver (an IOCPU for the boot CPU), 0065-sweet-smp-psci
++ * (the secondaries through PSCI CPU_ON, the wait for their first IPI, cpus=
++ * as an opt-in) and 0078-sweet-smp-8-cores, iokit/Kernel/arm/SweetCPU.cpp.
++ * For this tree: the class is DtvCPU; the IPIs are SGIs of a GICv2 (GICD_SGIR)
++ * where theirs go through the system registers of a GICv3; the conduit of
++ * PSCI comes from the device tree, where theirs is smc; the cores are four
++ * Cortex-A76, with the core number in Affinity1 on the Pi 5 (0x000 to 0x300)
++ * as on their SoC, and in Affinity0 under QEMU (0 to 3).
++ *
++ * With one CPU (no cpus=, or cpus=1) no instance starts: the kernel runs as it
++ * did before this class, BCM2712PlatformExpert announcing the one CPU.
++ *
++ * Not done: a core is never stopped (haltCPU(), quiesceCPU(): PSCI CPU_OFF and
++ * the sleep of the system are not used on this board, and panic if asked).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712)
++#include <IOKit/IOCPU.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSNumber.h>
++#include <arm64/proc_reg.h>
++#include <machine/atomic.h>
++#include <machine/machine_routines.h>
++#include <kern/clock.h>
++#include <kern/processor.h>
++#include <kern/thread.h>
++#include <mach/mach_time.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm/gicv2.h>
++#include <string.h>
++
++/* osfmk/arm64/start.s: the physical entry of a secondary core. */
++extern "C" void dtv_secondary_entry(void);
++/* osfmk/arm64/cpu.c: whether a core has taken its first IPI. */
++extern "C" boolean_t dtv_cpu_signal_is_enabled(unsigned int cpu);
++
++/*
++ * PSCI, ARM DEN0022: the function ID of CPU_ON in its SMC64 form, 0xC400_0003
++ * (the arguments: the target's MPIDR, the entry point's physical address, a
++ * context ID), and SUCCESS, 0, among its return codes (the others negative:
++ * INVALID_PARAMETERS -2, DENIED -3, ALREADY_ON -4, ON_PENDING -5,
++ * INTERNAL_FAILURE -6, INVALID_ADDRESS -9).  ios-sweet calls the same ID
++ * (0065, sweet_psci_cpu_on()); QEMU's tree names it (`/psci`,
++ * `cpu_on = <0xc4000003>` with -cpu cortex-a76); the TF-A of the Pi 5 answers
++ * PSCI 1.0 (docs/facts.md, "PSCI in the firmware's tree").
++ */
++#define DTV_PSCI_CPU_ON_SMC64   0xC4000003ULL
++#define DTV_PSCI_SUCCESS        0
++
++/* How long the boot CPU waits for the instances to register, and for a core to take its first IPI. */
++#define DTV_CPU_REGISTER_TIMEOUT_NS   (10 * NSEC_PER_SEC)
++#define DTV_CPU_START_TIMEOUT_NS      (5 * NSEC_PER_SEC)
++/* When the thread reports the interrupts each CPU took, after they all started. */
++#define DTV_CPU_REPORT_DELAY_MS       30000u
++
++enum dtv_psci_conduit {
++	DTV_PSCI_NONE = 0,
++	DTV_PSCI_SMC,
++	DTV_PSCI_HVC,
++};
++
++/*
++ * One PSCI call through the conduit, by the SMC Calling Convention (ARM DEN0028):
++ * the function ID in x0, the arguments in x1-x3, the result in x0; x4-x17 are
++ * not kept by an SMCCC 1.0 firmware.  ios-sweet's sweet_psci_cpu_on() makes
++ * the same call by smc.
++ */
++static int32_t
++dtv_psci_call(enum dtv_psci_conduit conduit, uint64_t function, uint64_t arg0, uint64_t arg1, uint64_t arg2)
++{
++	register uint64_t x0 __asm__("x0") = function;
++	register uint64_t x1 __asm__("x1") = arg0;
++	register uint64_t x2 __asm__("x2") = arg1;
++	register uint64_t x3 __asm__("x3") = arg2;
++
++	if (conduit == DTV_PSCI_HVC) {
++		__asm__ volatile ("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++                  "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++                  "x14", "x15", "x16", "x17", "cc", "memory");
++	} else {
++		__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++                  "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++                  "x14", "x15", "x16", "x17", "cc", "memory");
++	}
++	return (int32_t)x0;
++}
++
++/* The conduit /psci names (tools/adt/adt.py: its method, "smc" or "hvc"), or none. */
++static enum dtv_psci_conduit
++dtv_psci_conduit_of_tree(void)
++{
++	enum dtv_psci_conduit   conduit = DTV_PSCI_NONE;
++	IORegistryEntry *       psci = IORegistryEntry::fromPath("/psci", gIODTPlane);
++	OSData *                method;
++
++	if (psci == NULL) {
++		return DTV_PSCI_NONE;
++	}
++	method = OSDynamicCast(OSData, psci->getProperty("method"));
++	if (method != NULL && method->getLength() == 4) {
++		if (memcmp(method->getBytesNoCopy(), "smc", 4) == 0) {
++			conduit = DTV_PSCI_SMC;
++		} else if (memcmp(method->getBytesNoCopy(), "hvc", 4) == 0) {
++			conduit = DTV_PSCI_HVC;
++		}
++	}
++	psci->release();
++	return conduit;
++}
++
++class DtvCPU : public IOCPU
++{
++	OSDeclareDefaultStructors(DtvCPU);
++
++	const OSSymbol *        cpuName = NULL;
++	uint32_t                cpuInitialized = 0;   /* release/acquire: initCPU() ran on the core */
++
++public:
++	static void             startAll(void *arg, wait_result_t result);
++	bool                    start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void                    free(void) APPLE_KEXT_OVERRIDE;
++	void                    initCPU(bool boot) APPLE_KEXT_OVERRIDE;
++	void                    quiesceCPU(void) APPLE_KEXT_OVERRIDE;
++	kern_return_t           startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr) APPLE_KEXT_OVERRIDE;
++	void                    haltCPU(void) APPLE_KEXT_OVERRIDE;
++	void                    signalCPU(IOCPU *target) APPLE_KEXT_OVERRIDE;
++	const OSSymbol *        getCPUName(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DtvCPU, IOCPU);
++
++/* The instances by logical CPU number, published once registered. */
++static DtvCPU *                 dtv_cpus[MAX_CPUS];
++static uint32_t                 dtv_cpus_registered;
++static enum dtv_psci_conduit    dtv_psci_conduit;
++
++bool
++DtvCPU::start(IOService *provider)
++{
++	const ml_topology_info_t *      topology = ml_get_topology_info();
++	const ml_topology_cpu_t *       cpu;
++	OSNumber *                      logical;
++	OSData *                        reg;
++	ml_processor_info_t             info = {};
++	perfmon_interrupt_handler_func  pmi_handler = NULL;
++	kern_return_t                   result;
++	thread_t                        thread;
++
++	/* One CPU: nothing to start, and the kernel stays as it was without this class. */
++	if (topology->num_cpus < 2) {
++		return false;
++	}
++
++	/*
++	 * The nub of a core the kernel took (cpus=N keeps the first N): the
++	 * platform expert gives it its logical-cpu-id (IODTPlatformExpert::createNubs()).
++	 */
++	logical = OSDynamicCast(OSNumber, provider->getProperty("logical-cpu-id"));
++	reg = OSDynamicCast(OSData, provider->getProperty("reg"));
++	if (logical == NULL || reg == NULL || reg->getLength() != sizeof(uint32_t) ||
++	    logical->unsigned32BitValue() >= topology->num_cpus) {
++		return false;
++	}
++	cpu = &topology->cpus[logical->unsigned32BitValue()];
++	if (*(const uint32_t *)reg->getBytesNoCopy() != cpu->phys_id || cpu->cpu_id >= MAX_CPUS) {
++		return false;
++	}
++
++	if (!IOCPU::start(provider)) {
++		return false;
++	}
++	cpuName = OSSymbol::withCStringNoCopy("Cortex-A76");
++	if (cpuName == NULL) {
++		return false;
++	}
++	setCPUNumber(cpu->cpu_id);
++
++	info.cpu_id = reinterpret_cast<cpu_id_t>(this);
++	info.phys_id = cpu->phys_id;
++	info.log_id = cpu->cpu_id;
++	info.cluster_id = cpu->cluster_id;
++	info.cluster_type = cpu->cluster_type;
++	info.l2_cache_id = cpu->l2_cache_id;
++	info.l2_cache_size = cpu->l2_cache_size;
++	info.l3_cache_id = cpu->l3_cache_id;
++	info.l3_cache_size = cpu->l3_cache_size;
++	result = ml_processor_register(&info, &machProcessor, &ipi_handler, &pmi_handler);
++	if (result != KERN_SUCCESS) {
++		panic("DtvCPU: cpu %u (MPIDR 0x%x): ml_processor_register failed: %d", cpu->cpu_id, cpu->phys_id, result);
++	}
++
++	registerService();
++	__atomic_store_n(&dtv_cpus[cpu->cpu_id], this, __ATOMIC_RELEASE);
++	__atomic_add_fetch(&dtv_cpus_registered, 1, __ATOMIC_ACQ_REL);
++
++	/*
++	 * Not in a nub's start(): the matching of the others may wait for this
++	 * one, or run after it (ios-sweet, 0065: startAll).
++	 */
++	if (cpu == topology->boot_cpu) {
++		result = kernel_thread_start(&DtvCPU::startAll, NULL, &thread);
++		if (result != KERN_SUCCESS) {
++			panic("DtvCPU: cannot create the thread that starts the CPUs: %d", result);
++		}
++		thread_set_thread_name(thread, "dtv_cpu_start");
++		thread_deallocate(thread);
++	}
++	return true;
++}
++
++/*
++ * Start every core the kernel took, the boot CPU first: once all have
++ * registered, processor_start() each and wait until it has taken its first
++ * IPI, the proof that it runs, takes interrupts and can be signalled.
++ */
++void
++DtvCPU::startAll(void *arg __unused, wait_result_t result __unused)
++{
++	const ml_topology_info_t *      topology = ml_get_topology_info();
++	uint64_t                        deadline;
++	unsigned int                    i;
++	uint8_t                         interface;
++	uint32_t                        timer;
++	uint32_t                        ipis;
++
++	dtv_psci_conduit = dtv_psci_conduit_of_tree();
++	IOLog("DtvCPU: %u CPUs to start (cpus=, at most %u), PSCI conduit %s\n",
++	    topology->num_cpus, (unsigned int)MAX_CPUS,
++	    dtv_psci_conduit == DTV_PSCI_SMC ? "smc" : dtv_psci_conduit == DTV_PSCI_HVC ? "hvc" : "none");
++
++	nanoseconds_to_deadline(DTV_CPU_REGISTER_TIMEOUT_NS, &deadline);
++	while (__atomic_load_n(&dtv_cpus_registered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
++		if (mach_absolute_time() > deadline) {
++			for (i = 0; i < topology->num_cpus; i++) {
++				if (__atomic_load_n(&dtv_cpus[i], __ATOMIC_ACQUIRE) == NULL) {
++					IOLog("DtvCPU: cpu %u (MPIDR 0x%x) not registered\n", i, topology->cpus[i].phys_id);
++				}
++			}
++			panic("DtvCPU: %u of %u CPUs registered after 10 s",
++			    __atomic_load_n(&dtv_cpus_registered, __ATOMIC_ACQUIRE), topology->num_cpus);
++		}
++		IOSleep(1);
++	}
++
++	/* The boot CPU first: the others signal it, so it must take IPIs before they come up. */
++	if (topology->boot_cpu->cpu_id != 0) {
++		panic("DtvCPU: the boot CPU is cpu %u, not 0", topology->boot_cpu->cpu_id);
++	}
++	for (i = 0; i < topology->num_cpus; i++) {
++		DtvCPU *        cpu = __atomic_load_n(&dtv_cpus[i], __ATOMIC_ACQUIRE);
++		kern_return_t   kr = processor_start(cpu->machProcessor);
++
++		if (kr != KERN_SUCCESS) {
++			panic("DtvCPU: cpu %u: processor_start failed: %d", i, kr);
++		}
++		/* processor_start() of a secondary returns once CPU_ON is sent: wait for its first IPI. */
++		nanoseconds_to_deadline(DTV_CPU_START_TIMEOUT_NS, &deadline);
++		while (__atomic_load_n(&cpu->cpuInitialized, __ATOMIC_ACQUIRE) == 0 || !dtv_cpu_signal_is_enabled(i)) {
++			if (mach_absolute_time() > deadline) {
++				panic("DtvCPU: cpu %u (MPIDR 0x%x) not up 5 s after its start: %s",
++				    i, topology->cpus[i].phys_id,
++				    __atomic_load_n(&cpu->cpuInitialized, __ATOMIC_ACQUIRE) == 0 ?
++				    "it never reached initCPU (PSCI entry, reset vector, MMU)" :
++				    "it took no IPI (GIC CPU interface, SGI)");
++			}
++			IOSleep(1);
++		}
++		pe_gicv2_cpu_stats(i, &interface, &timer, &ipis);
++		IOLog("DtvCPU: cpu %u (MPIDR 0x%x) started: GIC CPU interface 0x%x, %u IPIs taken\n",
++		    i, topology->cpus[i].phys_id, interface, ipis);
++	}
++
++	ml_cpu_init_completed();
++	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
++	IOLog("DtvCPU: %u of %u CPUs running\n", topology->num_cpus, topology->num_cpus);
++
++	/* Once, later: each CPU takes the interrupts of its own timer, and IPIs. */
++	IOSleep(DTV_CPU_REPORT_DELAY_MS);
++	for (i = 0; i < topology->num_cpus; i++) {
++		pe_gicv2_cpu_stats(i, &interface, &timer, &ipis);
++		IOLog("DtvCPU: cpu %u after %u s: %u timer interrupts, %u IPIs\n",
++		    i, DTV_CPU_REPORT_DELAY_MS / 1000, timer, ipis);
++	}
++}
++
++void
++DtvCPU::free(void)
++{
++	OSSafeReleaseNULL(cpuName);
++	IOCPU::free();
++}
++
++/*
++ * On the core itself, from cpu_machine_init() (PE_cpu_machine_init()): at
++ * splsched on a secondary, which unmasks its interrupts only later, in its
++ * idle thread.  The IPI it sends itself is taken then; startAll() waits for it
++ * (ios-sweet, 0065: waiting here, interrupts masked, would never end).
++ */
++void
++DtvCPU::initCPU(bool boot)
++{
++	if (!boot) {
++		panic("DtvCPU: cpu %u: no resume on this board", getCPUNumber());
++	}
++
++	ml_broadcast_cpu_event(CPU_BOOTED, getCPUNumber());
++	signalCPU(this);
++	setCPUState(kIOCPUStateRunning);
++	__atomic_store_n(&cpuInitialized, 1, __ATOMIC_RELEASE);
++}
++
++void
++DtvCPU::signalCPU(IOCPU *target)
++{
++	pe_gicv2_send_ipi(target->getCPUNumber());
++}
++
++/*
++ * Release a secondary core: PSCI CPU_ON with the core's MPIDR as the target,
++ * the physical address of dtv_secondary_entry as the entry and the CPU's
++ * number as the context ID (DEN0022, CPU_ON).  cpu_start() (osfmk/arm64/cpu.c)
++ * passes no addresses: the reset vector the entry branches to finds the data
++ * of the core by its MPIDR.  cpu_start() ignores what this returns, hence the
++ * panic on a refusal (ios-sweet, 0065).
++ */
++kern_return_t
++DtvCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
++{
++	const ml_topology_cpu_t *       cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
++	vm_offset_t                     entry = ml_static_vtop((vm_offset_t)&dtv_secondary_entry);
++	int32_t                         rc;
++
++	if (start_paddr != 0 || arg_paddr != 0 || cpu == ml_get_topology_info()->boot_cpu ||
++	    __atomic_load_n(&cpuInitialized, __ATOMIC_ACQUIRE) != 0) {
++		panic("DtvCPU: cpu %u: no restart on this board", getCPUNumber());
++	}
++	if (dtv_psci_conduit == DTV_PSCI_NONE) {
++		panic("DtvCPU: cpu %u: the device tree names no PSCI conduit (/psci, method smc or hvc)", getCPUNumber());
++	}
++
++	__builtin_arm_dsb(DSB_SY);
++	rc = dtv_psci_call(dtv_psci_conduit, DTV_PSCI_CPU_ON_SMC64, cpu->phys_id, entry, getCPUNumber());
++	IOLog("DtvCPU: cpu %u (MPIDR 0x%x): PSCI CPU_ON by %s, entry 0x%llx: %d\n", getCPUNumber(), cpu->phys_id,
++	    dtv_psci_conduit == DTV_PSCI_SMC ? "smc" : "hvc", (unsigned long long)entry, rc);
++	if (rc != DTV_PSCI_SUCCESS) {
++		panic("DtvCPU: cpu %u (MPIDR 0x%x): PSCI CPU_ON returned %d", getCPUNumber(), cpu->phys_id, rc);
++	}
++	return KERN_SUCCESS;
++}
++
++void
++DtvCPU::quiesceCPU(void)
++{
++	panic("DtvCPU: cpu %u: no quiesce on this board", getCPUNumber());
++}
++
++void
++DtvCPU::haltCPU(void)
++{
++	panic("DtvCPU: cpu %u: no halt on this board (PSCI CPU_OFF is not used)", getCPUNumber());
++}
++
++const OSSymbol *
++DtvCPU::getCPUName(void)
++{
++	return cpuName;
++}
++
++#endif /* BCM2712 */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 732bfe0..10d0ca4 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -42,6 +42,12 @@ const char * gIOKernelConfigTables =
+     "     'IOProbeScore'    = 1000:32;"
+     "   },"
+     "   {"
++    "     'IOClass'         = DtvCPU;"
++    "     'IOProviderClass' = IOPlatformDevice;"
++    "     'IONameMatch'     = 'arm,cortex-a76';"
++    "     'IOProbeScore'    = 1000:32;"
++    "   },"
++    "   {"
+     "     'IOClass'         = DtvSurfaceRoot;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = DtvSurfaceRoot;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 0378cdb..e63044d 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -7,6 +7,7 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
+ iokit/Kernel/arm/BCM2712PlatformExpert.cpp				optional iokitcpp
++iokit/Kernel/arm/DtvCPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/DtvEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/DtvKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/DtvWatchdog.cpp                               optional iokitcpp
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 53f9ce5..4e67daa 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -934,6 +934,33 @@ cpu_start(int cpu)
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++#if defined(BCM2712)
++		/*
++		 * The core starts with its MMU and caches off (PSCI CPU_ON,
++		 * DEN0022): until common_start turns them on, the reset vector
++		 * and start_cpu (osfmk/arm64/start.s) read through physical
++		 * addresses what the boot CPU wrote through its caches long
++		 * before: the reset handler data, the entries of the CPUs and
++		 * the data of this one, the boot arguments, cpu_ttep and the
++		 * V=P bootstrap tables (common_start takes its TCR as an
++		 * immediate, TCR_EL1_BOOT, not from memory).  All of it is
++		 * cleaned to the point of coherency, by VA, as
++		 * ios-sweet does before its CPU_ON (xnu/patches/
++		 * 0065-sweet-smp-psci, cpu_start(), MIT).  QEMU has no caches
++		 * to clean; the Cortex-A76 of the Pi 5 does.
++		 */
++		{
++			extern uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE];
++
++			CleanPoC_DcacheRegion_Force((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
++			CleanPoC_DcacheRegion_Force((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries));
++			CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t));
++			CleanPoC_DcacheRegion_Force((vm_offset_t)BootArgs, sizeof(*BootArgs));
++			CleanPoC_DcacheRegion_Force((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
++			CleanPoC_DcacheRegion_Force((vm_offset_t)bootstrap_pagetables, BOOTSTRAP_TABLE_SIZE);
++			__builtin_arm_dsb(DSB_SY);
++		}
++#endif /* BCM2712 */
+ #if CONFIG_SPTM
+ 		/**
+ 		 * On SPTM devices, CTRR is configured entirely by the SPTM. Due to this, this logic
+@@ -970,6 +997,29 @@ cpu_start(int cpu)
+ 	}
+ }
+ 
++#if defined(BCM2712)
++/*
++ * Whether the CPU numbered `cpu` takes IPIs: its first one, which it sends
++ * itself as it comes up (DtvCPU::initCPU(), iokit/Kernel/arm/DtvCPU.cpp),
++ * clears SIGPdisabled in cpu_signal_handler() once its interrupts are
++ * unmasked.  What the IOCPU of the board waits for after a CPU_ON, as
++ * ios-sweet does (sweet_cpu_signal_is_enabled(), xnu/patches/
++ * 0065-sweet-smp-psci, MIT).
++ */
++boolean_t dtv_cpu_signal_is_enabled(unsigned int cpu);
++
++boolean_t
++dtv_cpu_signal_is_enabled(unsigned int cpu)
++{
++	cpu_data_t *cdp;
++
++	if (cpu >= MAX_CPUS) {
++		return FALSE;
++	}
++	cdp = os_atomic_load(&CpuDataEntries[cpu].cpu_data_vaddr, acquire);
++	return cdp != NULL && !(os_atomic_load(&cdp->cpu_signal, acquire) & SIGPdisabled);
++}
++#endif /* BCM2712 */
+ 
+ void
+ cpu_timebase_init(boolean_t from_boot)
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 07143d5..78b7b35 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1154,6 +1154,21 @@ ml_parse_cpu_topology(void)
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
+ 
++#if defined(BCM2712)
++	/*
++	 * DarwinTV: the other cores are an opt-in, cpus=N, as ios-sweet makes
++	 * them (xnu/patches/0065-sweet-smp-psci, MIT): without the boot
++	 * argument, or with cpus=0, the kernel takes the boot CPU alone, as it
++	 * did when the device tree named no other.  At most MAX_CPUS.
++	 */
++	if (!cpus_boot_arg_present || cpu_boot_arg == 0) {
++		cpu_boot_arg = 1;
++	}
++	if (cpu_boot_arg > MAX_CPUS) {
++		cpu_boot_arg = MAX_CPUS;
++	}
++#endif /* BCM2712 */
++
+ 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+ 	// so that we trigger a panic later in the boot process, once serial is enabled.
+ 	if (cpus_boot_arg_present && cpumask_boot_arg_present) {
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 10e104d..e052bbc 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -145,6 +145,16 @@ LEXT(reset_vector)
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+ #if HAS_CLUSTER
+ 	and		x0, x15, #0xFFFF					// CPU number in Affinity0, cluster ID in Affinity1
++#elif defined(BCM2712)
++	/*
++	 * DarwinTV: Aff1:Aff0, the reg of a CPU node (tools/adt/adt.py).  The
++	 * cores of the Pi 5 are 0x000, 0x100, 0x200, 0x300, the core number in
++	 * Affinity1 and Affinity0 zero (docs/facts.md, "Cores in the firmware's
++	 * tree"): Affinity0 alone finds the boot CPU's data for every core.
++	 * QEMU's are 0 to 3.  ios-sweet, whose SoC also numbers its cores in
++	 * Affinity1, does the same (xnu/patches/0065-sweet-smp-psci, MIT).
++	 */
++	and		x0, x15, #0xFFFF
+ #else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+ #endif
+@@ -289,6 +299,80 @@ LEXT(LowExceptionVectorBase)
+ LEXT(bootstrap_instructions)
+ 
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
++#if defined(BCM2712)
++/*
++ * dtv_secondary_entry: where a secondary core of BCM2712 starts, at its
++ * physical address, from PSCI CPU_ON (DtvCPU::startCPU(),
++ * iokit/Kernel/arm/DtvCPU.cpp).  PSCI (ARM DEN0022) hands over the core with
++ * its MMU and caches off, x0 the context ID (unused here: the reset vector
++ * finds the core's data by its MPIDR), at the highest level the core has,
++ * EL2 or EL1: the TF-A of the Pi 5 enters at EL2, as it entered the loader
++ * on the boot CPU (docs/facts.md, "Entry state, measured": EL2; xnu-on-pi,
++ * loader/start.S, psci_secondary_entry, says the same of the secondaries);
++ * QEMU's virt machine at EL1, or at EL2 with virtualization=on.
++ *
++ * At EL2 the core is taken to EL1 as the loader takes the boot CPU there
++ * (bootloader/src/start.S, .Lel2), register for register and nothing more,
++ * so that both run the kernel with the same EL2 state: EL1 reads its own
++ * MIDR and MPIDR, AArch64 EL1 with no trap of FP/SIMD, the counter and the
++ * timer reachable, a virtual count equal to the physical one.  Then, at EL1, on to the reset vector, which finds the data of
++ * the core by its MPIDR and calls start_cpu.  ios-sweet enters its kernel the
++ * same way (sweet_secondary_entry, xnu/patches/0065-sweet-smp-psci, MIT); the
++ * GIC system registers it opens at EL2 are GICv3's: this GIC-400 has none.
++ */
++	.align 2
++	.globl EXT(dtv_secondary_entry)
++LEXT(dtv_secondary_entry)
++	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
++	mrs		x1, CurrentEL					// CurrentEL.EL, bits [3:2]
++	cmp		x1, #(1 << 2)
++	b.eq	Ldtv_secondary_el1
++	cmp		x1, #(2 << 2)
++	b.ne	Ldtv_secondary_park
++
++	// An exception at EL2 before the eret parks the core (b .), where a debugger sees ELR_EL2.
++	adrp	x1, EXT(LowExceptionVectorBase)@page
++	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
++	msr		VBAR_EL2, x1
++	// EL1 reads of MIDR_EL1 and MPIDR_EL1 return VPIDR_EL2 and VMPIDR_EL2: the core's own.
++	mrs		x1, MIDR_EL1
++	msr		VPIDR_EL2, x1
++	mrs		x1, MPIDR_EL1
++	msr		VMPIDR_EL2, x1
++	// HCR_EL2: RW (bit 31), EL1 is AArch64; no trap, no stage 2, IRQs and FIQs to EL1.
++	mov		x1, #(1 << 31)
++	msr		HCR_EL2, x1
++	// CPTR_EL2: no trap of FP/SIMD (TFP, bit 10) nor of the trace or CPACR registers.
++	msr		CPTR_EL2, xzr
++	// CNTHCTL_EL2: EL1PCTEN and EL1PCEN (bits 0, 1), the physical counter and timer from EL1.
++	mrs		x1, CNTHCTL_EL2
++	orr		x1, x1, #3
++	msr		CNTHCTL_EL2, x1
++	msr		CNTVOFF_EL2, xzr
++	// SCTLR_EL1: its RES1 bits; M, C and I clear, little-endian (the loader's value).
++	MOV64	x1, 0x30d00800
++	msr		SCTLR_EL1, x1
++	// To EL1h with DAIF masked (SPSR_EL2.M = 0b0101, D, A, I, F).
++	mov		x1, #0x3c5
++	msr		SPSR_EL2, x1
++	adrp	x1, Ldtv_secondary_el1@page
++	add		x1, x1, Ldtv_secondary_el1@pageoff
++	msr		ELR_EL2, x1
++	isb
++	eret
++
++Ldtv_secondary_el1:
++	MOV64	x1, 0x30d00800
++	msr		SCTLR_EL1, x1
++	isb
++	msr		SPSel, #1
++	b		EXT(LowResetVectorBase)
++
++Ldtv_secondary_park:
++	wfe
++	b		Ldtv_secondary_park
++#endif /* BCM2712 */
++
+ 	.align 2
+ 	.globl EXT(resume_idle_cpu)
+ LEXT(resume_idle_cpu)
+@@ -714,6 +798,16 @@ common_start:
+ 	ic		iallu
+ #endif
+ 
++#if defined(BCM2712)
++	/*
++	 * The invalidations above complete before the MMU is turned on: on a
++	 * secondary core started by PSCI, nothing else orders them (ios-sweet,
++	 * xnu/patches/0065-sweet-smp-psci, MIT).
++	 */
++	dsb		sy
++	isb
++#endif
++
+ 	/* If x21 is not 0, then this is either the start_cpu path or
+ 	 * the resume_idle_cpu path.  cpu_ttep should already be
+ 	 * populated, so just switch to the kernel_pmap now.
+-- 
+2.52.0
+

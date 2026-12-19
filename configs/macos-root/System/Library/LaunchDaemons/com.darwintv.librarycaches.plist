@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.darwintv.librarycaches</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>exec >/private/var/log/com.darwintv.librarycaches.log 2>&amp;1; mkdir -p /Library/Caches; chown 0:80 /Library/Caches; chmod 1777 /Library/Caches; s=/Library/Caches/com.apple.iconservices.store; mkdir -p "$s"; chown 240:80 "$s"; chmod 0711 "$s"; /bin/ls -ldn /Library/Caches "$s"</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>

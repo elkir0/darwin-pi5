@@ -1,0 +1,534 @@
+From bd6e9fc0301f593fcf90ca9802b21aeef14ad54e Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 18:30:45 -0400
+Subject: [PATCH 137/143] k27: the kernel names macOS 27.2.1's kexts bind are
+ the KPIs of the macOS 27 kernel (ADR 0023)
+
+Port of the OnePlus Pad 2 Pro port's patch 26/40, "k27: KPIs the macOS 27
+kexts bind to (k27_compat.c)" (yzddmr6/onepluspad-2pro-macos 5c7882b,
+kernel/patches/xnu-12377.121.6/droidvm, APSL-2.0), and of its local patch
+that adds k27_sandbox_sysctlbyname.
+
+ADR 0023 prelinks Apple's apfs, Sandbox, AMFI, AppleImage4, Quarantine
+and Dataless kexts on our kernel. Patch 0129 gave the names they bind and
+xnu-12377 lacks stand-ins that answered "absent"; with Apple's security
+kexts running, the answers must be the real ones.
+
+osfmk/kern/dtv_kpi_stand_ins.c: csblob_get_cdhash_with_length returns
+the blob's 20-byte cdhash and its length; the *_with_length trust-cache
+and compilation-service calls forward the 20-byte form to the xnu-12377
+functions; image4_v2_interface_register keeps the interface in a
+read-only-late global (and panics on a second registration), and the
+other image4_v2_* answer as macOS 27's stubs do (8, or 3 for a NULL
+argument). query_trust_cache_with_length answers KERN_NOT_FOUND while no
+trust-cache runtime is there (patch 0018 keeps it out on this board, and
+the static AMFI interface registers no TrustCache.query) instead of
+calling through a null pointer. Two names stay stand-ins:
+IOService::CallPlatformFunction, which AppleARMPlatform binds, and
+ifnet_enable_synchronous_input.
+
+bsd/kern/dtv_k27_compat.c (new, macOS kext ABI only): the five names the
+15-root closure still left unresolved -- task_get_sanitizer_config (0),
+vnodeop_desc_name, vfs_context_ignores_content_protection,
+vfs_context_is_strict_content_protection (false here) and
+cluster_update_range_with_callback, a real implementation as upstream's
+(the callback per 64 MiB chunk of the page-rounded range, then
+cluster_update_state) -- and k27_sandbox_sysctlbyname, defined and
+exported but called by nothing yet: wiring it (a --rebind of Sandbox's
+_sysctlbyname) is a relaxation that will take its row in
+docs/security-debt.md (ADR 0019) in the same change.
+
+The XTS-AES KPI apfs binds (xts_start, xts_encrypt, xts_decrypt,
+xts_done) is libkern's crypto option: config/MASTER.arm64.bcm2712 names
+it explicitly (ipsec already selected it) and
+config/Private.arm64.darwintv.exports exports the four, as macOS's own
+Private.arm64.MacOSX.exports does.
+
+With this patch the 15-root closure of ADR 0023 prelinks with no
+unresolved name (it had nine).
+
+What changed for BCM2712: the names land in our existing stand-in file
+and a new dtv_k27_compat.c rather than upstream's single k27_compat.c;
+the cdhash calls are adapted to xnu-12377's 20-byte functions; the
+trust-cache query guards the runtime this board compiles out.
+
+Assisted-by: Mistral Vibe (Mistral Large 4), reviewed by Claude
+Signed-off-by: x <x@x>
+---
+ bsd/conf/files                        |   1 +
+ bsd/kern/dtv_k27_compat.c             | 156 +++++++++++++++++++++++
+ config/MASTER.arm64.bcm2712           |   8 ++
+ config/Private.arm64.darwintv.exports |  16 +++
+ osfmk/kern/dtv_kpi_stand_ins.c        | 171 +++++++++++++++++---------
+ 5 files changed, 294 insertions(+), 58 deletions(-)
+ create mode 100644 bsd/kern/dtv_k27_compat.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c73a08a..0053b93 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -450,6 +450,7 @@ bsd/kern/kern_sfi.c			standard
+ bsd/kern/kern_time.c			standard
+ bsd/kern/kern_trustcache.c  standard
+ bsd/kern/kern_codesigning.c standard
++bsd/kern/dtv_k27_compat.c	standard
+ bsd/kern/code_signing/txm.c standard
+ bsd/kern/code_signing/ppl.c standard
+ bsd/kern/code_signing/xnu.c standard
+diff --git a/bsd/kern/dtv_k27_compat.c b/bsd/kern/dtv_k27_compat.c
+new file mode 100644
+index 0000000..dca7e81
+--- /dev/null
++++ b/bsd/kern/dtv_k27_compat.c
+@@ -0,0 +1,156 @@
++/*
++ * The kernel names that macOS 27.2.1's kexts bind and xnu-12377.121.6 does not define, in the
++ * build for macOS's userland (DTV_KEXT_ABI_MACOSX=1); the default build compiles this file to
++ * nothing.  Adapted from the OnePlus Pad 2 Pro port's bsd/kern/k27_compat.c (series #26 and the
++ * local patch that adds k27_sandbox_sysctlbyname); each hunk carries its Upstream: line.
++ *
++ * com.apple.filesystems.apfs binds the two content-protection queries of vfs_context and
++ * cluster_update_range_with_callback; com.apple.security.sandbox binds task_get_sanitizer_config
++ * and vnodeop_desc_name.  They answer as the macOS 27 kernel does on top of the xnu-12377
++ * functions they grew from: the sanitizer byte is 0 (this kernel has no such task field), the
++ * descriptor's name is its vdesc_name, a context ignores content protection when its process
++ * does, strict content protection is always off (27's per-process policy bit does not exist
++ * here), and the cluster KPI runs the callback over the page-rounded range, 64 MiB at a time,
++ * marking each chunk's pages dirty through cluster_update_state, as macOS 27 does.
++ *
++ * k27_sandbox_sysctlbyname is defined and exported but unused for now: nothing in this kernel
++ * calls it.  Its use -- the prelinker rebinding com.apple.security.sandbox's _sysctlbyname GOT
++ * slot to it, so Seatbelt reads kern.hv_vmm_present as 1 for its (system-attribute
++ * virtual-device) predicate while AMFI, IOCryptoAcceleratorFamily and userland still see 0 --
++ * is a relaxation under ADR 0019: when it is wired, it gets its row in docs/security-debt.md and
++ * its `dtv: … permissive (ADR 0019)` kernel line in the same change.
++ */
++
++#include <sys/param.h>
++#include <sys/types.h>
++#include <os/overflow.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/errno.h>
++#include <sys/ubc.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/proc_internal.h>
++#include <sys/proc_private.h>
++#include <kern/task.h>
++#include <mach/vm_param.h>
++#include <libkern/sysctl.h>
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++uint8_t task_get_sanitizer_config(task_t task);
++const char *vnodeop_desc_name(struct vnodeop_desc *desc);
++bool vfs_context_ignores_content_protection(vfs_context_t ctx);
++bool vfs_context_is_strict_content_protection(vfs_context_t ctx);
++typedef int (*cluster_update_range_callback_t)(vnode_t vp, off_t offset, off_t length, off_t file_size,
++    off_t start, off_t end, void *context);
++int cluster_update_range_with_callback(vnode_t vp, off_t offset, off_t length, off_t file_size,
++    cluster_update_range_callback_t callback, void *context);
++int k27_sandbox_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++
++/*
++ * The task's sanitizer configuration byte (27's task field): none.
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch (APSL-2.0)
++ */
++uint8_t
++task_get_sanitizer_config(__unused task_t task)
++{
++	return 0;
++}
++
++/*
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch (APSL-2.0)
++ */
++const char *
++vnodeop_desc_name(struct vnodeop_desc *desc)
++{
++	return desc != NULL ? desc->vdesc_name : NULL;
++}
++
++/*
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch (APSL-2.0)
++ */
++bool
++vfs_context_ignores_content_protection(vfs_context_t ctx)
++{
++	proc_t p = ctx != NULL ? vfs_context_proc(ctx) : current_proc();
++	return p != NULL ? proc_ignores_content_protection(p) : false;
++}
++
++/*
++ * 27's per-process strict content protection policy (p_vfs_iopolicy bit 15) does not exist here.
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch (APSL-2.0)
++ */
++bool
++vfs_context_is_strict_content_protection(__unused vfs_context_t ctx)
++{
++	return false;
++}
++
++/*
++ * 27: validate, then per 64 MiB chunk of the page-rounded range ask the callback (non-zero ends
++ * it with that error) and mark the chunk's pages dirty for the cluster layer, which is
++ * cluster_update_state's internal call in 12377 (not VM-initiated).
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch (APSL-2.0)
++ */
++int
++cluster_update_range_with_callback(vnode_t vp, off_t offset, off_t length, off_t file_size,
++    cluster_update_range_callback_t callback, void *context)
++{
++	off_t end, start, stop;
++	int error;
++
++	if (callback == NULL || offset < 0 || length < 0 || file_size < 0 ||
++	    os_add_overflow(offset, length, &end) ||
++	    file_size > (off_t)(INT64_MAX - PAGE_MASK) ||
++	    (off_t)round_page_64((uint64_t)file_size) < end) {
++		return EINVAL;
++	}
++	if (length == 0) {
++		return 0;
++	}
++	start = (off_t)trunc_page_64((uint64_t)offset);
++	end = (off_t)round_page_64((uint64_t)end);
++	while (start < end) {
++		stop = MIN(start + 64 * 1024 * 1024, end);
++		error = callback(vp, offset, length, file_size, start, stop, context);
++		if (error != 0) {
++			return error;
++		}
++		cluster_update_state(vp, (vm_object_offset_t)start, (vm_object_offset_t)stop, FALSE);
++		start = stop;
++	}
++	return 0;
++}
++
++/*
++ * Rebound solely into com.apple.security.sandbox's _sysctlbyname GOT slot at prelink time, so
++ * Seatbelt evaluates (system-attribute virtual-device) as true without exposing a VM
++ * environment to AMFI, IOCryptoAcceleratorFamily, or userland's kern.hv_vmm_present.  Unused
++ * until then; its use is a relaxation under ADR 0019 to be tabled when it is wired (see the
++ * header comment).
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/local/k27-answer-kern.hv_vmm_present-1-for-Sandbox-s-rebound-_sysc.patch (APSL-2.0)
++ */
++__attribute__((used)) int
++k27_sandbox_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen)
++{
++	if (name != NULL && strcmp(name, "kern.hv_vmm_present") == 0 && newp == NULL && newlen == 0) {
++		const int one = 1;
++		if (oldp != NULL) {
++			if (oldlenp == NULL || *oldlenp < sizeof(one)) {
++				if (oldlenp != NULL) {
++					*oldlenp = sizeof(one);
++				}
++				return ENOMEM;
++			}
++			memcpy(oldp, &one, sizeof(one));
++		}
++		if (oldlenp != NULL) {
++			*oldlenp = sizeof(one);
++		}
++		return 0;
++	}
++	return kernel_sysctlbyname(name, oldp, oldlenp, newp, newlen);
++}
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/config/MASTER.arm64.bcm2712 b/config/MASTER.arm64.bcm2712
+index 0fda8cb..c6b1639 100644
+--- a/config/MASTER.arm64.bcm2712
++++ b/config/MASTER.arm64.bcm2712
+@@ -121,3 +121,11 @@ options	  CONFIG_MACH_APPROXIMATE_TIME
+ options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>
+ options   CONFIG_UBSAN_MINIMAL		# <ubsan_minimal>
+ options   CONFIG_KERNEL_TBI	# <kernel_tbi>
++
++#  libkern's crypto option, for the XTS-AES KPI macOS 27's apfs kext binds (xts_start,
++#  xts_encrypt, xts_decrypt, xts_done; libkern/crypto/corecrypto_aesxts.c).  NETWORKING's
++#  ipsec already selects the option (config/MASTER, <ipsec,crypto>); this line keeps it
++#  whatever the networking options become.  The macOS kext ABI variant exports the four
++#  names (config/Private.arm64.darwintv.exports); macOS's own list carries them in
++#  config/Private.arm64.MacOSX.exports, which this embedded-platform build does not read.
++options   CRYPTO
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 7407439..455bdfc 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -472,3 +472,19 @@ _match_compilation_service_cdhash_with_length
+ _query_trust_cache_with_length
+ _set_compilation_service_cdhash_with_length
+ _unrestrict_local_signing_cdhash_with_length
++
++# The further names macOS 27.2.1's apfs and sandbox kexts bind that xnu-12377 does not
++# define (bsd/kern/dtv_k27_compat.c), and the XTS-AES KPI of libkern's crypto option that
++# apfs binds (libkern/crypto/corecrypto_aesxts.c, compiled for this board since ipsec
++# selects the crypto option; macOS's own list carries the four in
++# config/Private.arm64.MacOSX.exports, which this embedded-platform build does not read).
++_cluster_update_range_with_callback
++_k27_sandbox_sysctlbyname
++_task_get_sanitizer_config
++_vfs_context_ignores_content_protection
++_vfs_context_is_strict_content_protection
++_vnodeop_desc_name
++_xts_decrypt
++_xts_done
++_xts_encrypt
++_xts_start
+diff --git a/osfmk/kern/dtv_kpi_stand_ins.c b/osfmk/kern/dtv_kpi_stand_ins.c
+index e268e0e..a351c32 100644
+--- a/osfmk/kern/dtv_kpi_stand_ins.c
++++ b/osfmk/kern/dtv_kpi_stand_ins.c
+@@ -1,31 +1,48 @@
+ /*
+- * Stand-ins for the kernel names that macOS 27.2.1's kexts link against and xnu-12377 does not have.
+- *
+- * Only in the kernel built for macOS's userland (DTV_KEXT_ABI_MACOSX=1); the default build compiles this
+- * file to nothing.  The kexts of macOS 27.2.1's kernel collection were linked against Apple's
+- * xnu-13432.41.4; their base classes match this kernel slot for slot, but eleven of the names they bind
+- * are newer than xnu-12377.121.6 (twelve with IOSkywalkFamily, which IOTimeSyncFamily brings) (m27-b46: com.apple.security.Image4's start calls
++ * The kernel names that macOS 27.2.1's kexts link against and xnu-12377 does not have, in the
++ * build for macOS's userland (DTV_KEXT_ABI_MACOSX=1); the default build compiles this file to
++ * nothing.  The kexts of macOS 27.2.1's kernel collection were linked against Apple's
++ * xnu-13432.41.4; their base classes match this kernel slot for slot, but some of the names they
++ * bind are newer than xnu-12377.121.6 (m27-b46: com.apple.security.Image4's start calls
+  * image4_v2_interface_register, which the prelinker had left at the collection's address, and the
+- * kernel panicked on an instruction fetch there).  Each stand-in answers as an absent feature would:
+- * nothing found, nothing matched, not supported, or no hash; the one registration is accepted and
+- * kept nowhere, since nothing in this kernel calls through Image4's version-2 interface.  Each says so
+- * on the console the first time it is called, so a boot shows which of them its kexts reach.
++ * kernel panicked on an instruction fetch there).
++ *
++ * The code-signing, trust-cache and Image4 version-2 names are the real KPIs of the macOS 27
++ * kernel, adapted from the OnePlus Pad 2 Pro port's k27_compat.c (series #26) on top of the
++ * xnu-12377 functions they grew from; each hunk carries its Upstream: line.
++ * csblob_get_cdhash_with_length returns the blob's 20-byte cdhash and its length, the
++ * *_with_length trust-cache and compilation-service calls forward the 20-byte form to the
++ * xnu-12377 names, and Image4's v2 calls answer as 27's macOS stubs do (8, or 3 for a NULL
++ * argument), with the registration kept in a read-only-late global.  query_trust_cache_with_length
++ * answers KERN_NOT_FOUND when there is no trust-cache runtime to query -- on this board the
++ * runtime is compiled out (osfmk/kern/startup.c, patch 0018) and the static AMFI interface
++ * registers no TrustCache member -- instead of calling through a null pointer; it forwards once
++ * a runtime is there.
+  *
+- * None of them grants anything: the trust-cache and code-signing names answer "not found" or "no",
+- * which a caller treats as the stricter answer.  The signatures are not published for xnu-13432; the
+- * stand-ins take no argument they read and return a value of the width a caller reads (a pointer, an
+- * int, a bool or a kern_return_t, by the name's family in xnu-12377).
++ * Two names stay stand-ins, answering as an absent feature would and saying so on the console the
++ * first time they are called (m27-b47: only image4_v2_interface_register is reached): IOService::
++ * CallPlatformFunction, a non-virtual member whose base classes' vtables this kernel does not
++ * change, and ifnet_enable_synchronous_input, for boards with no network interface under QEMU.
++ * None of the answers grants anything: the code-signing and trust-cache names give the stricter
++ * answer a caller treats as "absent".
+  */
+ 
+ #include <kern/misc_protos.h>
++#include <kern/debug.h>
+ #include <mach/kern_return.h>
++#include <os/base.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <sys/errno.h>
++#include <sys/codesign.h>
++#include <sys/code_signing.h>
++#include <sys/trust_caches.h>
++#include <libkern/amfi/amfi.h>
++#include <libkern/section_keywords.h>
+ 
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
+-#define DTV_KPI_STAND_INS 12
++#define DTV_KPI_STAND_INS 2
+ 
+ static uint32_t dtv_kpi_said;
+ 
+@@ -41,86 +58,124 @@ dtv_kpi_say(unsigned int bit, const char *name, const char *answer)
+ 
+ /* Code signing and the trust cache (com.apple.driver.AppleMobileFileIntegrity). */
+ 
+-const uint8_t *csblob_get_cdhash_with_length(void);
++/*
++ * 27 passes a code directory hash as a 64-byte buffer and its length (the
++ * *_cdhash_with_length calls below).
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch (APSL-2.0)
++ */
++struct k27_cdhash {
++	uint8_t hash[64];
++	size_t length;
++};
++
++const uint8_t *csblob_get_cdhash_with_length(struct cs_blob *csblob, uint8_t *length);
+ const uint8_t *
+-csblob_get_cdhash_with_length(void)
++csblob_get_cdhash_with_length(struct cs_blob *csblob, uint8_t *length)
+ {
+-	dtv_kpi_say(0, "csblob_get_cdhash_with_length", "no hash (NULL)");
+-	return NULL;
++	if (length != NULL) {
++		*length = CS_CDHASH_LEN;
++	}
++	return csblob_get_cdhash(csblob);
+ }
+ 
+-kern_return_t query_trust_cache_with_length(void);
++/*
++ * 27 hands the length to the trust cache's query-with-length when libTrustCache has one, else
++ * queries the 20-byte form.
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch (APSL-2.0)
++ *
++ * This kernel answers KERN_NOT_FOUND while no trust-cache runtime is initialized (patch 0018
++ * keeps the runtime out on this board, and the static AMFI interface has no TrustCache.query):
++ * forwarding then would call through a null pointer.
++ */
++kern_return_t query_trust_cache_with_length(TCQueryType_t query_type, const uint8_t *cdhash, size_t length,
++    TrustCacheQueryToken_t *query_token);
+ kern_return_t
+-query_trust_cache_with_length(void)
++query_trust_cache_with_length(TCQueryType_t query_type, const uint8_t *cdhash, size_t length,
++    TrustCacheQueryToken_t *query_token)
+ {
+-	dtv_kpi_say(1, "query_trust_cache_with_length", "KERN_NOT_FOUND");
+-	return KERN_NOT_FOUND;
++	if (length != CS_CDHASH_LEN) {
++		return KERN_NOT_FOUND;
++	}
++	if (amfi == NULL || amfi->TrustCache.query == NULL) {
++		return KERN_NOT_FOUND;
++	}
++	return query_trust_cache(query_type, cdhash, query_token);
+ }
+ 
+-bool match_compilation_service_cdhash_with_length(void);
++bool match_compilation_service_cdhash_with_length(const struct k27_cdhash *cdhash);
+ bool
+-match_compilation_service_cdhash_with_length(void)
++match_compilation_service_cdhash_with_length(const struct k27_cdhash *cdhash)
+ {
+-	dtv_kpi_say(2, "match_compilation_service_cdhash_with_length", "false");
+-	return false;
++	return cdhash->length == CS_CDHASH_LEN && match_compilation_service_cdhash(cdhash->hash);
+ }
+ 
+-kern_return_t set_compilation_service_cdhash_with_length(void);
+-kern_return_t
+-set_compilation_service_cdhash_with_length(void)
++void set_compilation_service_cdhash_with_length(const struct k27_cdhash *cdhash);
++void
++set_compilation_service_cdhash_with_length(const struct k27_cdhash *cdhash)
+ {
+-	dtv_kpi_say(3, "set_compilation_service_cdhash_with_length", "KERN_NOT_SUPPORTED");
+-	return KERN_NOT_SUPPORTED;
++	if (cdhash->length == CS_CDHASH_LEN) {
++		set_compilation_service_cdhash(cdhash->hash);
++	}
+ }
+ 
+-kern_return_t unrestrict_local_signing_cdhash_with_length(void);
+-kern_return_t
+-unrestrict_local_signing_cdhash_with_length(void)
++void unrestrict_local_signing_cdhash_with_length(const struct k27_cdhash *cdhash);
++void
++unrestrict_local_signing_cdhash_with_length(__unused const struct k27_cdhash *cdhash)
+ {
+-	dtv_kpi_say(4, "unrestrict_local_signing_cdhash_with_length", "KERN_NOT_SUPPORTED");
+-	return KERN_NOT_SUPPORTED;
++	/* a no-op without a code signing monitor, in 27 as in unrestrict_local_signing_cdhash */
+ }
+ 
+ /* Image4's version-2 interface (com.apple.security.Image4). */
+ 
+-int image4_v2_interface_register(void);
++/*
++ * Image4 (the v2 kext of 27) registers its interface here; nothing in this kernel calls through
++ * it yet.
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch (APSL-2.0)
++ */
++SECURITY_READ_ONLY_LATE(const void *) image4_v2_interface = NULL;
++
++int image4_v2_interface_register(const void *interface);
+ int
+-image4_v2_interface_register(void)
++image4_v2_interface_register(const void *interface)
+ {
+-	dtv_kpi_say(5, "image4_v2_interface_register", "0 (registration accepted, kept nowhere)");
++	if (image4_v2_interface != NULL) {
++		panic("image4 v2 interface already registered");
++	}
++	image4_v2_interface = interface;
+ 	return 0;
+ }
+ 
+-int image4_v2_load_diavlo_root_ca(void);
++/*
++ * 27 on macOS: no nonce, no Diavlo root, no local policy without a code signing monitor (8, or 3
++ * for a NULL argument).
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0026-k27-KPIs-the-macOS-27-kexts-bind-to-k27_compat.c.patch (APSL-2.0)
++ */
++int image4_v2_set_nonce_digest(void);
+ int
+-image4_v2_load_diavlo_root_ca(void)
++image4_v2_set_nonce_digest(void)
+ {
+-	dtv_kpi_say(6, "image4_v2_load_diavlo_root_ca", "ENOTSUP");
+-	return ENOTSUP;
++	return 8;
+ }
+ 
+-int image4_v2_load_local_policy(void);
++int image4_v2_roll_nonce(void);
+ int
+-image4_v2_load_local_policy(void)
++image4_v2_roll_nonce(void)
+ {
+-	dtv_kpi_say(7, "image4_v2_load_local_policy", "ENOTSUP");
+-	return ENOTSUP;
++	return 8;
+ }
+ 
+-int image4_v2_roll_nonce(void);
++int image4_v2_load_diavlo_root_ca(const void *a, const void *b, const void *c, const void *d);
+ int
+-image4_v2_roll_nonce(void)
++image4_v2_load_diavlo_root_ca(const void *a, const void *b, const void *c, const void *d)
+ {
+-	dtv_kpi_say(8, "image4_v2_roll_nonce", "ENOTSUP");
+-	return ENOTSUP;
++	return (a && b && c && d) ? 8 : 3;
+ }
+ 
+-int image4_v2_set_nonce_digest(void);
++int image4_v2_load_local_policy(const void *a, const void *b);
+ int
+-image4_v2_set_nonce_digest(void)
++image4_v2_load_local_policy(const void *a, const void *b)
+ {
+-	dtv_kpi_say(9, "image4_v2_set_nonce_digest", "ENOTSUP");
+-	return ENOTSUP;
++	return (a && b) ? 8 : 3;
+ }
+ 
+ /*
+@@ -134,7 +189,7 @@ __asm__("__ZN9IOService20CallPlatformFunctionEP8OSStringbP12OSDictionaryPS3_PFiP
+ int
+ dtv_ioservice_call_platform_function(void)
+ {
+-	dtv_kpi_say(10, "IOService::CallPlatformFunction", "kIOReturnUnsupported");
++	dtv_kpi_say(0, "IOService::CallPlatformFunction", "kIOReturnUnsupported");
+ 	return (int)0xe00002c7; /* kIOReturnUnsupported */
+ }
+ 
+@@ -147,7 +202,7 @@ int ifnet_enable_synchronous_input(void);
+ int
+ ifnet_enable_synchronous_input(void)
+ {
+-	dtv_kpi_say(11, "ifnet_enable_synchronous_input", "ENOTSUP");
++	dtv_kpi_say(1, "ifnet_enable_synchronous_input", "ENOTSUP");
+ 	return ENOTSUP;
+ }
+ 
+-- 
+2.52.0
+

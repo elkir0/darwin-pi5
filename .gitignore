@@ -1,0 +1,56 @@
+# Build output
+build/
+site/
+dist/
+*.o
+*.elf
+*.img
+*.bin
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# Upstream XNU (fetched, never committed)
+third_party/xnu/
+# Sources and libraries fetched or built to compile XNU without the KDK
+third_party/xnu-deps/
+# The same for xnu-12377 (the macOS 27 route), beside the frozen route's
+third_party/xnu-deps-12377/
+# Reference ports, cloned to be read (never committed): make refs
+third_party/refs/
+
+# Apple firmware and userland (never commit)
+*.ipsw
+*.dmg
+*.im4p
+*.im4p.plist
+*.trustcache
+*.root_hash
+*.mtree
+*.hfs
+*.apfs
+/firmware/
+/ipsw/
+/rootfs/
+/logs/
+*.log
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# HIL bench (addresses, API password, logs, private venv)
+hil_tools/hil.env
+hil_tools/.venv/
+hil_tools/.pytest_cache/
+# Mesa, fetched to be built for tvOS (never committed): scripts/fetch-mesa.sh
+third_party/mesa/
+third_party/xnu-pager/

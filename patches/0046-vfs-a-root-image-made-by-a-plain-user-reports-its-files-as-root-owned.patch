@@ -1,0 +1,118 @@
+From c607939a7b3ae4f1eec4aa3abc54265d2bca0540 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:50:15 -0400
+Subject: [PATCH] vfs: a root image made by a plain user reports its files as
+ root-owned
+
+The root images of these boards are made by a plain user, so every
+file on them belongs to that user (patch 0044 lifted, for the same
+reason, what the kernel asks of the shared cache).  Apple's launchd
+takes a job only from a plist that root owns: under QEMU, on the
+pruned copy of the system volume of tvOS 16.6, it refused its 636
+jobs, one line each: "Caller specified a plist with bad
+ownership/permissions: path = /System/Library/LaunchDaemons/....plist,
+caller = launchd[1]".
+
+No account of root's is at hand to change the owners of the image.  On
+BCM2837 and BCM2712, vnode_getattr() (bsd/vfs/kpi_vfs.c) now reports
+every file of the root file system as owned by root, group wheel,
+when the root directory itself is not root's: that is what tells an
+image made by a plain user from an image made by root.  The second
+keeps the owners it carries.  Every path that asks a file for its
+owner goes through vnode_getattr(): stat, fstat, getattrlist, and the
+access checks of vnode_authorize().
+
+Limit: on such an image nothing is owned by anyone but root.  A user
+of its own, mobile, has no file of its own there; an image made by
+root is the way to give it some.
+
+Under QEMU (virt machine), on the same root: launchd imports the 636
+jobs and spawns, "(system/com.apple.UserEventAgent-System) service
+state: spawning", "xpcproxy spawned with pid 3".  Its next spawn is
+PineBoard, which draws the interface of tvOS, and launchd stops the
+system there:
+
+  userspace panic: unexpected exec of non-platform binary:
+  /Applications/PineBoard.app/PineBoard: com.apple.PineBoard [5]
+
+That is the next patch of the series.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/vfs/kpi_vfs.c | 46 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 46 insertions(+)
+
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index b4a5832..4494ceb 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -86,6 +86,7 @@
+ #include <sys/time.h>
+ #include <sys/disk.h>
+ #include <sys/vnode_internal.h>
++#include <pexpert/arm64/board_config.h>
+ #include <sys/stat.h>
+ #include <sys/namei.h>
+ #include <sys/ucred.h>
+@@ -2845,6 +2846,42 @@ vnode_attr_handle_uid_and_gid(struct vnode_attr *vap, mount_t mp, vfs_context_t
+ 	}
+ }
+ 
++#if defined(BCM2837) || defined(BCM2712)
++/*
++ * Whether the root image was made by a plain user.
++ *
++ * The root images of these boards are made that way (tools/init/mkhfsroot.sh,
++ * and the tvOS roots that carry the system volume of an IPSW), so every file
++ * on them belongs to that user, and no account of root's is at hand to change
++ * it.  Apple's launchd takes a job only from a plist that root owns: under
++ * QEMU, on such a root, it refuses its 636 jobs with "Caller specified a
++ * plist with bad ownership/permissions".
++ *
++ * The root directory tells the two images apart: an image made by root has
++ * it root's, and keeps the owners it carries.  Without root privileges, on
++ * an image made by a plain user, every file of the root file system is
++ * reported as root's, group wheel.
++ */
++static bool
++root_image_is_plain(void)
++{
++	static int plain = -1;
++	struct vnode_attr va;
++	vnode_t rdp = rootvnode;
++
++	if (plain == -1) {
++		if (rdp == NULLVP || !(vfs_flags(vnode_mount(rdp)) & MNT_ROOTFS)) {
++			return false;       /* the root is not mounted yet */
++		}
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_uid);
++		plain = (VNOP_GETATTR(rdp, &va, vfs_context_kernel()) == 0 &&
++		    VATTR_IS_SUPPORTED(&va, va_uid) && va.va_uid != 0);
++	}
++	return plain == 1;
++}
++#endif /* BCM2837 || BCM2712 */
++
+ /*
+  * Returns:	0			Success
+  *		ENOMEM			Not enough space [only if has filesec]
+@@ -2900,6 +2937,15 @@ vnode_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 		goto out;
+ 	}
+ 
++#if defined(BCM2837) || defined(BCM2712)
++	/* The root image made by a plain user: root_image_is_plain(), above. */
++	if (VATTR_IS_SUPPORTED(vap, va_uid) &&
++	    (vfs_flags(vnode_mount(vp)) & MNT_ROOTFS) && root_image_is_plain()) {
++		vap->va_uid = 0;
++		vap->va_gid = 0;
++	}
++#endif
++
+ 	/*
+ 	 * If extended security data was requested but not returned, try the fallback
+ 	 * path.
+-- 
+2.52.0
+

@@ -1,0 +1,256 @@
+From 4934a5e459e2b3ca8ccb28c26848dfeeb132c8ee Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 14:18:40 -0400
+Subject: [PATCH] bsd/dev: the driver of the card measures its rate of reads
+ when asked
+
+The boot argument sdhstrate=<MiB> has the host of the BCM2712 read that
+many mebibytes of the card, from its first block, one block at a time as
+a root is read, once the card is identified and before the disk is made,
+and say on the console the blocks, the time, the time of a block, the
+rate, the errors of the controller and the configuration of the bus.
+What a root costs on a board is measured there, where nothing else reads
+the card.
+
+bsd/dev/dtv_sdhci.c: dtv_sdhci_measure() does the reads through
+dtv_sdhci_read(), so a block that is not read has the ladder of
+configurations walked as in any read, and takes the time from the bus
+(bus->now(): mach_absolute_time() in nanoseconds on the board, a
+microsecond a poll in the fake on the host).  dtv_sdhci_log_rate() says
+the result: a block is 512 bytes, so blocks x 500000000 / the time in
+nanoseconds is the rate in KiB/s.
+
+Tested on the host (270 checks in all, 25 of them here): the blocks read
+one by one with nothing else asked, the time counted from the first to
+the last, a card the best configurations do not carry (the errors and
+the configuration at the end), a card no configuration carries (the
+errno, nothing read), the end of the medium; the line of the rate with
+numbers by hand (131072 blocks in 15.978444444 s: 4101 KiB/s, 4.00
+MiB/s, 121.9 us a block), which the first kernel of the bench fails: it
+said the rate in blocks a millisecond.  Under QEMU the kernel boots as
+before: no controller there.
+
+Tested on the board (2026-12-07, netboot, sdhstrate=64): 131072 blocks
+read from block 0 in 15955 ms: 121.7 us a block, 4107 KiB/s (4.01
+MiB/s); 0 error; the configuration 0, four bits at 25 MHz.  The kernel
+before, with the rate of its line wrong, took 15978 ms for the same
+blocks.
+
+Read-only: CMD17 alone.
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/dev/dtv_sdhci.c         | 52 +++++++++++++++++++++++++++++++++++++
+ bsd/dev/dtv_sdhci.h         | 32 +++++++++++++++++++++++
+ bsd/dev/dtv_sdhci_bcm2712.c | 41 ++++++++++++++++++++++++++++-
+ 3 files changed, 124 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/dev/dtv_sdhci.c b/bsd/dev/dtv_sdhci.c
+index 73edd56..a5f5e04 100644
+--- a/bsd/dev/dtv_sdhci.c
++++ b/bsd/dev/dtv_sdhci.c
+@@ -762,6 +762,58 @@ dtv_sdhci_log_failed_block(struct dtv_sdhci_host * host, uint32_t before)
+ 	DTV_SDHCI_LOG(host, "\n");
+ }
+ 
++int
++dtv_sdhci_measure(struct dtv_sdhci_host * host, void * block, uint64_t first_block,
++    uint64_t block_count, struct dtv_sdhci_rate * rate)
++{
++	uint32_t        errors = host->errors;
++	uint64_t        started;
++	int             error = 0;
++
++	started = host->bus->now(host->bus->context);
++	for (rate->blocks = 0; rate->blocks < block_count; rate->blocks++) {
++		error = dtv_sdhci_read(host, block, first_block + rate->blocks, 1);
++		if (error != 0) {
++			break;
++		}
++	}
++	rate->nanoseconds = host->bus->now(host->bus->context) - started;
++	rate->errors = host->errors - errors;
++	rate->configuration = host->configuration;
++	return error;
++}
++
++/*
++ * The rate from the blocks and the time in nanoseconds.  A block is 512
++ * bytes, a kibibyte 1024: blocks x 512 x 1e9 / 1024 / nanoseconds, that is
++ * blocks x 500000000 / nanoseconds, is the rate in kibibytes a second.
++ * The tenths of a microsecond of a block are nanoseconds / 100 / blocks.
++ */
++void
++dtv_sdhci_log_rate(struct dtv_sdhci_host * host, uint64_t first_block, uint64_t blocks_asked,
++    const struct dtv_sdhci_rate * rate, int error)
++{
++	uint64_t        nanoseconds = rate->nanoseconds;
++	uint64_t        kib_per_second = 0, mib_per_second = 0, tenths_of_a_microsecond = 0;
++
++	if (nanoseconds != 0) {
++		kib_per_second = rate->blocks * 500000000ull / nanoseconds;
++		mib_per_second = kib_per_second * 100ull / 1024ull;
++		if (rate->blocks != 0) {
++			tenths_of_a_microsecond = nanoseconds / 100ull / rate->blocks;
++		}
++	}
++	DTV_SDHCI_LOG(host, "dtv_sdhci: rate: %llu block(s) of 512 bytes asked from block %llu: "
++	    "%llu read in %llu ms: %llu.%llu us a block; %llu KiB/s (%llu.%02llu MiB/s); "
++	    "%u error(s) of the controller; configuration ",
++	    blocks_asked, first_block, rate->blocks, nanoseconds / 1000000ull,
++	    tenths_of_a_microsecond / 10ull, tenths_of_a_microsecond % 10ull,
++	    kib_per_second, mib_per_second / 100ull, mib_per_second % 100ull,
++	    rate->errors);
++	dtv_sdhci_log_configuration(host, rate->configuration);
++	DTV_SDHCI_LOG(host, "; error %d\n", error);
++}
++
+ /*
+  * One block by CMD17, a single transfer (3.7.2.1 and Table 2-8): the
+  * driver reads it from the Buffer Data Port register.
+diff --git a/bsd/dev/dtv_sdhci.h b/bsd/dev/dtv_sdhci.h
+index 4b9191e..96b16f9 100644
+--- a/bsd/dev/dtv_sdhci.h
++++ b/bsd/dev/dtv_sdhci.h
+@@ -309,6 +309,9 @@ struct dtv_sdhci_bus {
+ 
+ 	/* Where the driver says what it finds: the format is that of printf(). */
+ 	void        (*log)(void * context, const char * format, ...) __printflike(2, 3);
++
++	/* The time of the kernel in nanoseconds: read by a measurement of the rate of the reads alone. */
++	uint64_t    (*now)(void * context);
+ };
+ 
+ /* The microseconds of one step of a wait. */
+@@ -367,6 +370,35 @@ int     dtv_sdhci_identify(struct dtv_sdhci_host * host, const struct dtv_sdhci_
+  */
+ bool    dtv_sdhci_interrupt(struct dtv_sdhci_host * host);
+ 
++/* What a measurement of the rate of the reads found (dtv_sdhci_measure). */
++struct dtv_sdhci_rate {
++	uint64_t    blocks;             /* the blocks read */
++	uint64_t    nanoseconds;        /* the time the reads took */
++	uint32_t    errors;             /* the errors of the controller meanwhile */
++	uint8_t     configuration;      /* the configuration of the bus at the end */
++};
++
++/*
++ * Reads `block_count` blocks of 512 bytes from `first_block` into `block`,
++ * one block at a time as a root is read, and measures the time it takes
++ * in `rate`: for what a board does with its card, which the caller says.
++ * The reads are those of dtv_sdhci_read().  Returns 0, or the errno of the
++ * read that failed, in `rate` what was read before it.
++ */
++int     dtv_sdhci_measure(struct dtv_sdhci_host * host, void * block, uint64_t first_block,
++    uint64_t block_count, struct dtv_sdhci_rate * rate);
++
++/*
++ * Says a measurement of the rate of the reads on the console of the
++ * driver: the blocks asked and the blocks read, the time in milliseconds,
++ * the time of a block in microseconds, the rate in kibibytes and in
++ * mebibytes a second, the errors of the controller, the configuration of
++ * the bus, and `error`, the errno of the read that stopped the measure
++ * (0 when every block was read).
++ */
++void    dtv_sdhci_log_rate(struct dtv_sdhci_host * host, uint64_t first_block,
++    uint64_t blocks_asked, const struct dtv_sdhci_rate * rate, int error);
++
+ /*
+  * Reads `block_count` blocks of 512 bytes from `first_block` into
+  * `buffer`, kernel memory aligned on four bytes: 0, or an errno.  After
+diff --git a/bsd/dev/dtv_sdhci_bcm2712.c b/bsd/dev/dtv_sdhci_bcm2712.c
+index 369b5dc..e3036c8 100644
+--- a/bsd/dev/dtv_sdhci_bcm2712.c
++++ b/bsd/dev/dtv_sdhci_bcm2712.c
+@@ -39,6 +39,12 @@
+  * makes it start at the number N instead: 1 is four bits at 12.5 MHz, 2
+  * one bit at 25 MHz, 9 one bit at 400 kHz.
+  *
++ * The rate of the reads.  The boot argument sdhstrate=<MiB> has the card
++ * read by whole blocks, from its first, once it is identified and before
++ * the disk is made: the time, the rate, the errors and the configuration
++ * of the bus are said on the console.  What a root takes on a board is
++ * measured there, where nothing else reads the card.
++ *
+  * The interrupt.  The node names a shared peripheral interrupt of the
+  * GIC; it is taken through pexpert/arm/pe_gicv2.c, as the console's is.
+  * The driver does not depend on it: a wait polls the status of the
+@@ -240,6 +246,16 @@ dtv_sdhci_bcm2712_clock_stopped(void * context __unused)
+ 
+ static void
+ dtv_sdhci_bcm2712_log(void * context __unused, const char * format, ...) __printflike(2, 3);
++/* The time of the kernel in nanoseconds: mach_absolute_time() said in nanoseconds. */
++static uint64_t
++dtv_sdhci_bcm2712_now(void * context __unused)
++{
++	uint64_t        nanoseconds;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
++	return nanoseconds;
++}
++
+ static void
+ dtv_sdhci_bcm2712_log(void * context __unused, const char * format, ...)
+ {
+@@ -264,6 +280,7 @@ static const struct dtv_sdhci_bus dtv_sdhci_bcm2712_bus = {
+ 	.unmask         = dtv_sdhci_bcm2712_unmask,
+ 	.clock_stopped  = dtv_sdhci_bcm2712_clock_stopped,
+ 	.log            = dtv_sdhci_bcm2712_log,
++	.now            = dtv_sdhci_bcm2712_now,
+ };
+ 
+ /*
+@@ -341,6 +358,23 @@ dtv_sdhci_bcm2712_cfg(uint32_t base_clock_mhz)
+ 	    ctrl, capability, base_clock_mhz);
+ }
+ 
++/*
++ * The rate of the reads of the card, said on the console: `mib` mebibytes
++ * from the first block, one block at a time as a root is read.
++ */
++static void
++dtv_sdhci_bcm2712_rate(struct dtv_sdhci_bcm2712 * controller, uint32_t mib)
++{
++	static uint32_t        block[DTV_SDHCI_WORDS_PER_BLOCK];
++	struct dtv_sdhci_rate rate;
++	uint64_t               blocks;
++	int                    error;
++
++	blocks = ((uint64_t)mib * 1024u * 1024u) / DTV_SDHCI_BYTES_PER_BLOCK;
++	error = dtv_sdhci_measure(&controller->card, block, 0, blocks, &rate);
++	dtv_sdhci_log_rate(&controller->card, 0, blocks, &rate, error);
++}
++
+ static int
+ dtv_sdhci_bcm2712_identify(struct dtv_disk_host * disk)
+ {
+@@ -351,7 +385,7 @@ dtv_sdhci_bcm2712_identify(struct dtv_disk_host * disk)
+ 	uintptr_t const *       reg;
+ 	uint32_t const *        cells;
+ 	vm_offset_t             soc_base;
+-	uint32_t                intid = 0, capabilities, sdhciconfig = 0;
++	uint32_t                intid = 0, capabilities, sdhciconfig = 0, sdhstrate = 0;
+ 	uint32_t                sdhciirq = 1, writes_cfg = 1;
+ 	bool                    has_interrupt;
+ 	int                     error;
+@@ -359,6 +393,7 @@ dtv_sdhci_bcm2712_identify(struct dtv_disk_host * disk)
+ 	PE_parse_boot_argn("sdhciirq", &sdhciirq, sizeof(sdhciirq));
+ 	PE_parse_boot_argn("sdhcicfg", &writes_cfg, sizeof(writes_cfg));
+ 	PE_parse_boot_argn("sdhciconfig", &sdhciconfig, sizeof(sdhciconfig));
++	PE_parse_boot_argn("sdhstrate", &sdhstrate, sizeof(sdhstrate));
+ 	controller->writes_cfg = writes_cfg != 0;
+ 	controller->card.configuration = (sdhciconfig < DTV_SDHCI_CONFIGURATIONS) ?
+ 	    (uint8_t)sdhciconfig : 0;
+@@ -436,6 +471,10 @@ dtv_sdhci_bcm2712_identify(struct dtv_disk_host * disk)
+ 		}
+ 	}
+ 
++	if (sdhstrate != 0) {
++		dtv_sdhci_bcm2712_rate(controller, sdhstrate);
++	}
++
+ 	disk->block_count = controller->card.block_count;
+ 	disk->max_read_blocks = 0;
+ 	return 0;
+-- 
+2.52.0
+

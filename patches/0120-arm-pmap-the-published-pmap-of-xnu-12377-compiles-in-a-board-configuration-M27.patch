@@ -1,0 +1,42 @@
+From 4f73e24436ab177bcf22dc0aebbc305f7a08b6a1 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 16:51:46 -0400
+Subject: [PATCH] arm/pmap: the published pmap of xnu-12377 compiles in a
+ board's configuration (M27)
+
+A configuration of ours selects nos_arm_asm and nos_arm_pmap, so the
+published arm64 assembly and PPL pmap are compiled, which none of Apple's
+published configurations does (they leave both to the KDK's binary support
+library).  xnu-12377's pmap sources were therefore never compiled by Apple
+with the kernel's -Werror warnings as published, and some of what they
+need is missing: pmap_data.c defines pmap_mark_page_for_cache_flush(),
+which no header declares (-Wmissing-prototypes); it is declared in
+pmap_data.h beside pmap_flush_noncoherent_page().
+
+No behaviour changes: declarations only.
+
+Signed-off-by: x <x@x>
+---
+ osfmk/arm/pmap/pmap_data.h | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index f66dfba..5e35e32 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -2080,6 +2080,12 @@ extern void pmap_cpu_data_init_internal(unsigned int);
+  */
+ extern void pmap_flush_noncoherent_page(pmap_paddr_t paddr);
+ 
++/**
++ * Mark the page at physical address pa for a cache flush (PVH_FLAG_FLUSH_NEEDED).
++ * Defined in pmap_data.c; the published sources declare it nowhere.
++ */
++extern void pmap_mark_page_for_cache_flush(pmap_paddr_t pa);
++
+ #if DEBUG || DEVELOPMENT
+ extern unsigned int pmap_wcrt_on_non_dram_count_get(void);
+ extern void pmap_wcrt_on_non_dram_count_increment_atomic(void);
+-- 
+2.52.0
+

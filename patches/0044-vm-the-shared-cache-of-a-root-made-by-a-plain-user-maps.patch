@@ -1,0 +1,103 @@
+From 61be4c876a4830d5241694cf80a256e2b5aee1c0 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:28:38 -0400
+Subject: [PATCH] vm: the shared cache of a root made by a plain user maps
+
+The root images of these boards are made by a plain user:
+tools/init/mkhfsroot.sh, and the tvOS roots that carry the system
+volume of an IPSW.  Every file on them belongs to that user, and no
+account of root's is at hand to make the shared cache root's or to set
+its restricted flag.  XNU asks for both before it maps the cache into a
+process (bsd/vm/vm_unix.c, _shared_region_map_and_slide()): "owned by
+uid=501 instead of 0", and, on the same tag once the first is lifted,
+"vnode is not SIP-protected" (ios-sweet, NOTES.md, boot 0031r).
+
+BCM2837 and BCM2712 report the two and go on.  What the two checks
+protect is a chain of trust these boards do not have: nothing answers
+SecureRootName, so no root device is authenticated (patch 0019).  On
+the other boards nothing changes.
+
+Under QEMU (virt machine), with a pruned copy of the system volume of
+tvOS 16.6 as the root (2.3 GiB on a memory device), the 27 subcaches
+of the shared cache map, and Apple's launchd speaks:
+
+  com.apple.xpc.launchd|<Notice>: hello
+  com.apple.xpc.launchd|<Notice>: Darwin Bootstrapper Version 7.0.0: ...
+  com.apple.xpc.launchd|<Error>: assertion failed: 99Z999: launchd + 66148: ...
+  com.apple.xpc.launchd|(system) <Notice>: entering ondemand mode
+
+It then configures the loopback interface, and the kernel stops on a
+crypto module that is not there (SHA1Init, from in6_nigroup): the next
+patch of the series.
+
+The second check was not seen on a serial line of this project: the
+boot that shows the first refuses before it.  It is lifted in the same
+change because it has the same cause, and because lifting the first
+alone would have stopped the next boot there.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/vm/vm_unix.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 64d187a..a2ec9b5 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -42,6 +42,7 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/debug.h>
++#include <pexpert/arm64/board_config.h>
+ #include <kern/extmod_statistics.h>
+ #include <mach/mach_traps.h>
+ #include <mach/port.h>
+@@ -1659,6 +1660,15 @@ root_check:
+ 			goto done;
+ 		}
+ 		if (va.va_uid != 0) {
++#if defined(BCM2837) || defined(BCM2712)
++			/*
++			 * The root image of these boards is made by a plain user, and no
++			 * account of root's is at hand to make the cache root's.  Nothing
++			 * is left to protect: no root device is authenticated here.
++			 */
++			printf("shared_region: '%s' is owned by uid %d, not by root: taken anyway on this board\n",
++			    srfmp->vp->v_name ? srfmp->vp->v_name : "?", va.va_uid);
++#else
+ 			SHARED_REGION_TRACE_ERROR(
+ 				("shared_region: %p [%d(%s)] map(%p:'%s'): "
+ 				"owned by uid=%d instead of 0\n",
+@@ -1668,6 +1678,7 @@ root_check:
+ 				srfmp->vp->v_name, va.va_uid));
+ 			error = EPERM;
+ 			goto done;
++#endif
+ 		}
+ 
+ #if XNU_TARGET_OS_OSX && defined(__arm64__)
+@@ -1693,6 +1704,13 @@ after_root_check:
+ 			}
+ 
+ 			if (!(va.va_flags & SF_RESTRICTED)) {
++#if defined(BCM2837) || defined(BCM2712)
++				/*
++				 * The same plain user cannot set the restricted flag either.
++				 */
++				printf("shared_region: '%s' is not restricted: taken anyway on this board\n",
++				    srfmp->vp->v_name ? srfmp->vp->v_name : "?");
++#else
+ 				/*
+ 				 * CSR is not configured in CSR_ALLOW_UNRESTRICTED_FS mode, and
+ 				 * the shared cache file is NOT SIP-protected, so reject the
+@@ -1707,6 +1725,7 @@ after_root_check:
+ 					srfmp->vp->v_name));
+ 				error = EPERM;
+ 				goto done;
++#endif
+ 			}
+ 		}
+ #else /* CONFIG_CSR */
+-- 
+2.52.0
+

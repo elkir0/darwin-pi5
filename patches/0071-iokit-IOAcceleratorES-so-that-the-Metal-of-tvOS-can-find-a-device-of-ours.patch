@@ -1,0 +1,277 @@
+From abb7fd924a926cf34cc36763d67c8242a35f6666 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:25:49 -0400
+Subject: [PATCH] iokit: IOAcceleratorES, so that the Metal of tvOS can find a
+ device of ours
+
+The Metal of tvOS 16.6 takes every service matching IOAcceleratorES,
+reads its MetalPluginName and MetalPluginClassName, opens
+/System/Library/Extensions/<name>.bundle and makes the class named
+there with initWithAcceleratorPort:. This service is registered on
+IOResources with no such property. With the boot argument dtvmetal=1,
+user space may set MetalPluginName to DtvMetal and MetalPluginClassName
+to DtvMetalDevice, or remove either with an empty string; any other key
+or value is refused whole before anything is set, and without the
+argument every setProperties is refused. Each call says one line on the
+console ("dtv metal:").
+
+Behind a boot argument and set from user space, for HakiOS's reason:
+Metal's conditions on a device are assertions, and daemons handed a
+half-made device would abort and be started again in a loop.
+
+Ported from HakiOS (oosexgang/hakios-xnu-kernel at e72c3ed,
+drivers/iokit/MiniIOMobileFramebuffer.cpp, the class IOAcceleratorES,
+APSL-2.0) by AGY Neon from a brief of Claude; reviewed, built, booted
+under QEMU: a test program gets our device from
+MTLCreateSystemDefaultDevice() (logs/qemu_20261208-g2b-c-profile30004.log
+in DarwinTV).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvAccelerator.cpp | 206 ++++++++++++++++++++++++++++
+ iokit/KernelConfigTables.cpp        |   5 +
+ iokit/conf/files.arm64              |   1 +
+ 3 files changed, 212 insertions(+)
+ create mode 100644 iokit/Kernel/arm/DtvAccelerator.cpp
+
+diff --git a/iokit/Kernel/arm/DtvAccelerator.cpp b/iokit/Kernel/arm/DtvAccelerator.cpp
+new file mode 100644
+index 0000000..09bf5f0
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvAccelerator.cpp
+@@ -0,0 +1,206 @@
++/*
++ * Built-in IOAcceleratorES for the BCM2712 kernel in DarwinTV: a minimal
++ * accelerator service with no hardware, memory, or user client behind it,
++ * exposing the registry hook that tvOS 16.6's Metal framework looks for.
++ *
++ * Metal discovers GPU devices by matching IOServiceMatching("IOAcceleratorES"),
++ * reading the string property MetalPluginName, opening
++ * /System/Library/Extensions/<MetalPluginName>.bundle, looking up the class
++ * named by MetalPluginClassName, and calling
++ * [[class alloc] initWithAcceleratorPort:service].
++ *
++ * The service always starts and calls registerService() with no Metal
++ * properties set. Setting or removing MetalPluginName and MetalPluginClassName
++ * from user space (IORegistryEntrySetCFProperties) is gated behind the boot
++ * argument dtvmetal=1. The reason is HakiOS's: the conditions Metal puts on a
++ * device object are assertions, not soft refusals; a daemon handed a half-made
++ * device does not degrade to a software renderer, it aborts and is restarted
++ * by launchd in a loop. Starting without the properties keeps daemons on the
++ * software path until user space opts in on a boot with dtvmetal=1, and
++ * writing an empty string removes a property to fall back without a reboot.
++ *
++ * Because any process can reach setProperties and Metal turns MetalPluginName
++ * into a bundle path, the dictionary is validated as a whole before any change
++ * is applied: only MetalPluginName ("DtvMetal" or "") and MetalPluginClassName
++ * ("DtvMetalDevice" or "") are accepted; everything else is refused with
++ * kIOReturnBadArgument. Without dtvmetal=1, every setProperties call returns
++ * kIOReturnUnsupported.
++ *
++ * Ported from HakiOS (oosexgang/hakios-xnu-kernel,
++ * drivers/iokit/MiniIOMobileFramebuffer.cpp at commit e72c3ed, APSL-2.0) and
++ * adapted for DarwinTV.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSSymbol.h>
++#include <pexpert/pexpert.h>
++#include <sys/proc.h>
++
++#define kDtvAcceleratorPluginNameKey      "MetalPluginName"
++#define kDtvAcceleratorPluginClassNameKey "MetalPluginClassName"
++#define kDtvAcceleratorPluginName         "DtvMetal"
++#define kDtvAcceleratorPluginClassName    "DtvMetalDevice"
++
++class IOAcceleratorES : public IOService
++{
++	OSDeclareDefaultStructors(IOAcceleratorES);
++
++      private:
++	bool fTakesProperties; /* boot-arg dtvmetal=1 */
++
++      public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++bool
++IOAcceleratorES::start(IOService *provider)
++{
++	uint32_t metal = 0;
++
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fTakesProperties = PE_parse_boot_argn("dtvmetal", &metal, sizeof(metal)) && metal == 1;
++	setName("IOAcceleratorES");
++	registerService();
++	IOLog("dtv metal: IOAcceleratorES registered (dtvmetal=%d)\n", fTakesProperties ? 1 : 0);
++	return true;
++}
++
++IOReturn
++IOAcceleratorES::setProperties(OSObject *properties)
++{
++	OSDictionary *dict;
++	OSCollectionIterator *keys;
++	OSObject *next;
++	const OSSymbol *pluginNameKey = NULL;
++	const OSSymbol *pluginClassKey = NULL;
++	OSString *pluginName = NULL;
++	OSString *pluginClass = NULL;
++	const char *nameAction = NULL;
++	const char *classAction = NULL;
++	char who[32] = "?";
++
++	proc_selfname(who, (int)sizeof(who));
++
++	if (!fTakesProperties) {
++		IOLog("dtv metal: %s refused setProperties (dtvmetal=1 not set)\n", who);
++		return kIOReturnUnsupported;
++	}
++
++	dict = OSDynamicCast(OSDictionary, properties);
++	if (dict == NULL) {
++		IOLog("dtv metal: %s refused setProperties (not a dictionary)\n", who);
++		return kIOReturnBadArgument;
++	}
++	if (dict->getCount() == 0) {
++		IOLog("dtv metal: %s refused setProperties (empty dictionary)\n", who);
++		return kIOReturnBadArgument;
++	}
++
++	keys = OSCollectionIterator::withCollection(dict);
++	if (keys == NULL) {
++		IOLog("dtv metal: %s refused setProperties (no memory for iterator)\n", who);
++		return kIOReturnNoMemory;
++	}
++
++	while ((next = keys->getNextObject()) != NULL) {
++		const OSSymbol *key = OSDynamicCast(OSSymbol, next);
++		bool isName;
++		OSString *value;
++		const char *expected;
++		size_t expectedLen;
++		size_t len;
++
++		if (key == NULL) {
++			IOLog("dtv metal: %s refused setProperties (non-symbol key)\n", who);
++			keys->release();
++			return kIOReturnBadArgument;
++		}
++
++		isName = key->isEqualTo(kDtvAcceleratorPluginNameKey);
++		if (!isName && !key->isEqualTo(kDtvAcceleratorPluginClassNameKey)) {
++			IOLog("dtv metal: %s refused key \"%s\" (only %s and %s allowed)\n", who,
++			      key->getCStringNoCopy(), kDtvAcceleratorPluginNameKey,
++			      kDtvAcceleratorPluginClassNameKey);
++			keys->release();
++			return kIOReturnBadArgument;
++		}
++
++		value = OSDynamicCast(OSString, dict->getObject(key));
++		if (value == NULL) {
++			IOLog("dtv metal: %s refused \"%s\" (value must be a string)\n", who,
++			      key->getCStringNoCopy());
++			keys->release();
++			return kIOReturnBadArgument;
++		}
++
++		expected = isName ? kDtvAcceleratorPluginName : kDtvAcceleratorPluginClassName;
++		expectedLen = isName ? (sizeof(kDtvAcceleratorPluginName) - 1)
++				     : (sizeof(kDtvAcceleratorPluginClassName) - 1);
++		len = value->getLength();
++		if (len != 0 && (len != expectedLen || !value->isEqualTo(expected))) {
++			IOLog("dtv metal: %s refused \"%s\" (only \"%s\" or empty allowed)\n", who,
++			      key->getCStringNoCopy(), expected);
++			keys->release();
++			return kIOReturnBadArgument;
++		}
++
++		if (isName) {
++			pluginNameKey = key;
++			pluginName = value;
++		} else {
++			pluginClassKey = key;
++			pluginClass = value;
++		}
++	}
++	keys->release();
++
++	if (pluginName == NULL && pluginClass == NULL) {
++		IOLog("dtv metal: %s refused setProperties (empty dictionary)\n", who);
++		return kIOReturnBadArgument;
++	}
++
++	if (pluginName != NULL) {
++		if (pluginName->getLength() == 0) {
++			removeProperty(pluginNameKey);
++			nameAction = "removed " kDtvAcceleratorPluginNameKey;
++		} else if (setProperty(pluginNameKey, pluginName)) {
++			nameAction = "set " kDtvAcceleratorPluginNameKey "=" kDtvAcceleratorPluginName;
++		} else {
++			IOLog("dtv metal: %s failed to set %s (no memory)\n", who,
++			      kDtvAcceleratorPluginNameKey);
++			return kIOReturnNoMemory;
++		}
++	}
++
++	if (pluginClass != NULL) {
++		if (pluginClass->getLength() == 0) {
++			removeProperty(pluginClassKey);
++			classAction = "removed " kDtvAcceleratorPluginClassNameKey;
++		} else if (setProperty(pluginClassKey, pluginClass)) {
++			classAction = "set " kDtvAcceleratorPluginClassNameKey "=" kDtvAcceleratorPluginClassName;
++		} else {
++			IOLog("dtv metal: %s failed to set %s (no memory)\n", who,
++			      kDtvAcceleratorPluginClassNameKey);
++			return kIOReturnNoMemory;
++		}
++	}
++
++	if (nameAction != NULL && classAction != NULL) {
++		IOLog("dtv metal: %s: %s, %s\n", who, nameAction, classAction);
++	} else {
++		IOLog("dtv metal: %s: %s\n", who, nameAction != NULL ? nameAction : classAction);
++	}
++	return kIOReturnSuccess;
++}
++#endif /* BCM2712 */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 6e21328..732bfe0 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -61,6 +61,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = DtvV3D;"
+     "   },"
++    "   {"
++    "     'IOClass'         = IOAcceleratorES;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOAcceleratorES;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 021a6bb..0378cdb 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -13,3 +13,4 @@ iokit/Kernel/arm/DtvWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/DtvSurface.cpp                               optional iokitcpp
+ iokit/Kernel/arm/dtv_v3d_hw.c                                  optional iokitcpp
+ iokit/Kernel/arm/DtvV3D.cpp                                    optional iokitcpp
++iokit/Kernel/arm/DtvAccelerator.cpp                            optional iokitcpp
+-- 
+2.52.0
+

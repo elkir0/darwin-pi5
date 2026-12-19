@@ -1,0 +1,38 @@
+# Which licence covers what, file by file (https://reuse.software). A file's own header, where it has one, is closer
+# than this table and wins; THIRD_PARTY_LICENSES.md has the origins and the licence texts of what was ported.
+version = 1
+SPDX-PackageName = "darwin-pi5"
+SPDX-PackageDownloadLocation = "https://github.com/elkir0/darwin-pi5"
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 DarwinTV contributors and darwin-pi5 contributors"
+SPDX-License-Identifier = "MIT"
+
+# Kernel patches: changes to Apple's XNU. A patch ported from a project under another licence says so in its message
+# and in the table of patches/README.md.
+[[annotations]]
+path = "patches/*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["Apple Inc.", "2026 DarwinTV contributors and darwin-pi5 contributors"]
+SPDX-License-Identifier = "APSL-2.0"
+
+# Apple's msdosfs, with the older BSD notices it carries (THIRD_PARTY_LICENSES.md).
+[[annotations]]
+path = "patches/0034-*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = ["Apple Inc.", "1994, 1995, 1997 Wolfgang Solfrank, TooLs GmbH", "Paul Popelka"]
+SPDX-License-Identifier = "APSL-2.0 AND BSD-4-Clause"
+
+[[annotations]]
+path = "tools/gpu/mesa-patches/*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 DarwinTV contributors, darwin-pi5 contributors and the authors each patch names"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "LICENSE.APSL"
+precedence = "override"
+SPDX-FileCopyrightText = "Apple Inc."
+SPDX-License-Identifier = "APSL-2.0"

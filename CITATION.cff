@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use darwin-pi5 in research, cite it as below."
+title: darwin-pi5
+abstract: >-
+  An independent, reproducible bring-up of Apple's open-source XNU kernel
+  (xnu-12377.121.6, built from source) on the Raspberry Pi 5 (BCM2712), with
+  the macOS 27.2.1 userland as the payload.
+authors:
+  - name: "darwin-pi5 contributors"
+type: software
+license:
+  - MIT
+  - APSL-2.0
+keywords:
+  - xnu
+  - darwin
+  - macos
+  - raspberry-pi-5
+  - bcm2712
+  - arm64
+references:
+  - type: software
+    title: DarwinTV
+    authors:
+      - name: "Vincas94"
+    url: "https://github.com/Vincas94/darwintv"

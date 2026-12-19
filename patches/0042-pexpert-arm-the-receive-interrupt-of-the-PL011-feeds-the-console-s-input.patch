@@ -1,0 +1,508 @@
+From f4326c7047a41f56f12c09965a81fc5bbebe4a38 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 15:32:50 -0400
+Subject: [PATCH] pexpert/arm: the receive interrupt of the PL011 feeds the
+ console's input
+
+The console of this board is a PL011, and the kernel read it by polling
+only: a thread takes what has arrived every 16 ms (serial_keyboard_poll(),
+osfmk/console/serial_general.c).  The receive FIFO of the PrimeCell holds
+sixteen characters (ARM DDI 0183, 2.2.5), the line has no flow control,
+and at 115200 baud, 8N1, 184 characters can arrive between two polls: a
+character that comes with the FIFO full is lost.  The receive interrupt
+of the UART is now the first client of the controller (the previous
+patch): what arrives is read when it arrives, into a buffer of the
+kernel's.
+
+pe_serial_take_receive_interrupt() (pexpert/arm/pe_serial.c) is called by
+pe_gicv2_init() once the controller is up (pexpert/arm/pe_gicv2.c).  It
+takes the first interrupt of the console's node through
+pe_gicv2_configure(), pe_gicv2_install() and pe_gicv2_enable(), and
+unmasks at the UART the receive interrupt and the receive timeout
+interrupt (UARTIMSC, RXIM and RTIM: ARM DDI 0183, Table 3-14).  Nothing
+is a number of its own: under QEMU's virt the device tree gives the
+console "interrupts = <0x00 0x01 0x04>", which the controller makes
+INTID 33.
+
+The handler, pl011_uart_receive_interrupt(), drains the FIFO into a
+buffer of 1024 bytes.  The polled path takes the buffer first and the
+FIFO next, with interrupts masked for the take, so the order is kept and
+nothing is lost while interrupts are masked: a reader that cannot be
+interrupted, the debugger, still finds both.
+
+The interrupt does not storm.  Its two conditions end when the data is
+read (ARM DDI 0183, 3.4.2 and 3.4.4), so a handler that drains the FIFO
+ends its own cause.  UARTIMSC is cleared only when the buffer is full,
+where nothing more would be read: the interrupt then stays masked until
+the reader has emptied the buffer.  The mask is written with the UART
+enabled, as Linux's pl011 driver writes it when it stops reception
+(pl011_stop_rx(), drivers/tty/serial/amba-pl011.c): disabled, the UART
+receives nothing (ARM DDI 0183, 3.3.1), and what is arriving would be
+lost.
+
+The proof line, "BCM2712: PL011 receive interrupt taken (INTID 33)", is
+printed by the reader, once: the interrupt runs with interrupts masked,
+where the console may not be written (console_io_allowed(),
+osfmk/console/serial_console.c), and so does the reader on the BCM2712:
+the poll of the kernel is a thread continuation, with the interrupts
+masked.  Where the console may be written the line goes through it;
+where it may not, to the UART itself (uart_putc()), as the console of
+the early boot writes.  Two more lines come once each, and only if they
+have something to say: a character arrived with the FIFO full (UARTDR,
+bit 11: ARM DDI 0183, Table 3-2), and the buffer was full.
+
+The boot argument uartirq=0 leaves the console polled, and a device tree
+that gives the UART no interrupt leaves it polled too: one line says so
+in both cases.
+
+Left alone: the transmit side (the FIFOs, UARTIFLS, the line control and
+the divisor are what serial_init() sets, and the transmit interrupt stays
+masked).
+
+Under QEMU 11.1.0 (-M virt,gic-version=2, cortex-a76), with the device
+tree giving the console "interrupts = <0 1 4>", the kernel boots as the
+one of 854cbeb, the prompt at the same time within 0.1 s: "dtv-echo 3
+interrupts" answered, the proof line printed once, at its first
+character, and dtv-page at "read them back, 0 wrong ... ok".  A line of
+117 characters typed at once arrives whole, and a burst of 1023 is taken
+with the commands typed next answered.  With 1500 at once the buffer
+fills and the interrupt is masked; it comes back when the reader has
+emptied the buffer, and the rest of the burst is delivered: the tty of
+XNU holds 1024 characters at most and drops the rest of such a line, as
+it does on the kernel of 854cbeb.  Characters typed during the boot do
+not hang it, and with uartirq=0, or with a tree that gives the console
+no interrupt, the console is polled as before.  The model of QEMU holds
+the characters of the host back when its FIFO is full, so the loss of a
+real line is not seen there.  pe_serial.c compiles with the kernel's
+-Weverything -Werror, and with -Wall -Wextra added.
+
+On the board (2026-12-06, logs/uart_20261206-184520.log), with the tree
+giving the console "interrupts = <0 120 4>": "BCM2712: PL011 receive
+interrupt armed: INTID 152", and at the first line typed, 0.2 s after it
+was sent, "BCM2712: PL011 receive interrupt taken (INTID 152)" on the
+UART itself, then the command answered and dtv-page at "read them back,
+0 wrong ... ok".  The line of the console is SPI 120 on that board, not
+the 121 of the firmware's tree and of Linux's: three boots with a probe
+in the kernel established it (docs/facts.md).
+
+Rebased onto xnu-12377.121.6: the receive path is ported onto xnu-12377's
+own PL011 driver (0014 now keeps it): Apple's register unions replace our
+masks (uartfr.rxfe, uartdr.oe and .data, uartimsc with rxim and rtim),
+receive_ready/receive_data are replaced, init ends with the unmask, and
+pe_serial_take_receive_interrupt() takes the interrupt of the node
+serial_init() chose through /defaults serial-device, which
+pl011_uart_setup() now records, instead of the first arm,pl011 of the tree.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ pexpert/arm/pe_gicv2.c       |   8 +
+ pexpert/arm/pe_serial.c      | 324 ++++++++++++++++++++++++++++++++++-
+ pexpert/pexpert/arm/protos.h |   1 +
+ 3 files changed, 330 insertions(+), 3 deletions(-)
+
+diff --git a/pexpert/arm/pe_gicv2.c b/pexpert/arm/pe_gicv2.c
+index 49fc7aa..fb18619 100644
+--- a/pexpert/arm/pe_gicv2.c
++++ b/pexpert/arm/pe_gicv2.c
+@@ -414,6 +414,14 @@ pe_gicv2_init(void)
+ 	    ((typer >> GICD_TYPER_CPUNUMBER_SHIFT) & 0x7u) + 1,
+ 	    (typer & GICD_TYPER_SECURITYEXTN) != 0,
+ 	    timer_intid);
++
++	/*
++	 * The first interrupt a device takes: the receive interrupt of the
++	 * console's PL011 (pexpert/arm/pe_serial.c).  It finds its interrupt
++	 * in the device tree; with none there, or with uartirq=0, the console
++	 * stays polled.
++	 */
++	pe_serial_take_receive_interrupt();
+ }
+ 
+ kern_return_t
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index a4a0a9c..2b4512c 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -24,6 +24,7 @@
+ #include <pexpert/protos.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/arm/consistent_debug.h>
++#include <pexpert/arm/gicv2.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm/protos.h>
+@@ -645,6 +646,58 @@ static struct pe_serial_functions dockchannel_serial_functions =
+ 
+ #ifdef PL011_UART
+ 
++/*
++ * The receive interrupt, and the buffer the console reads first.
++ *
++ * The console is read by polling: a thread of the kernel takes what has
++ * arrived every 16 ms (serial_keyboard_poll(), osfmk/console/serial_general.c).
++ * The receive FIFO holds sixteen characters in the PrimeCell (ARM DDI 0183,
++ * 2.2.5), the line has no flow control, and a character that arrives with
++ * the FIFO full is lost: UARTDR says so by its overrun bit (ARM DDI 0183,
++ * Table 3-2).  The interrupt moves what arrives into a buffer of the
++ * kernel's.  The polled path takes the buffer first and the FIFO next, with
++ * interrupts masked for the take: the order is kept, the interrupt cannot
++ * empty the FIFO between the look and the read, and no character is lost
++ * while interrupts are masked: a reader that cannot be interrupted, the
++ * debugger, still finds both.  With the interrupt off, by uartirq=0 or
++ * because the device tree gives the UART none, the buffer stays empty and
++ * the console is polled as before.
++ *
++ * The two conditions the interrupt answers both end when the data is read:
++ * the receive interrupt when the FIFO falls below its trigger level, the
++ * receive timeout when the FIFO is empty (ARM DDI 0183, 3.4.2 and 3.4.4).  A
++ * handler that drains the FIFO ends its own cause, so the interrupt is masked
++ * at the UART (UARTIMSC) only when the buffer is full: nothing more would be
++ * read until the reader has made room.  It is unmasked when the reader has
++ * emptied the buffer, as the drivers of this file keep theirs masked until a
++ * thread waits for them (serial_irq_filter(), serial_wait_for_interrupt()).
++ *
++ * The FIFOs are left as the firmware set them, as the divisor is: their
++ * depth, and the level at which the receive interrupt is triggered, are its.
++ *
++ * One CPU, the boot one, takes the interrupt and the reader is one thread of
++ * that CPU: the head of the buffer moves under the interrupt only and the
++ * tail under the reader only.  A reader on another CPU could take the FIFO
++ * while the interrupt drains it.
++ */
++#define PL011_RX_BUFFER_SIZE    1024u  /* a power of two */
++#define PL011_RX_BUFFER_MASK    (PL011_RX_BUFFER_SIZE - 1)
++
++static uint8_t           pl011_rx_buffer[PL011_RX_BUFFER_SIZE];
++static _Atomic uint32_t  pl011_rx_head;        /* where the interrupt writes the next character */
++static _Atomic uint32_t  pl011_rx_tail;        /* from where the reader takes the next one */
++static uint32_t          pl011_rx_intid;       /* the interrupt taken through the controller; 0 while the console polls */
++static bool              pl011_rx_masked;      /* masked at the UART: the buffer was full */
++static bool              pl011_rx_taken_seen;  /* the reader said that the interrupt was taken */
++static bool              pl011_rx_full_seen;
++static bool              pl011_rx_overrun_seen;
++static _Atomic uint32_t  pl011_rx_interrupts;   /* what the interrupt did, for whoever asks through the debugger */
++static _Atomic uint32_t  pl011_rx_characters;
++static _Atomic uint32_t  pl011_rx_overruns;     /* the characters the UART dropped before the interrupt could read them */
++
++/* The console's node in the device tree, for its receive interrupt. */
++static const DeviceTreeNode *pl011_devicetree_node = NULL;
++
+ static unsigned int
+ pl011_uart_transmit_ready(void)
+ {
+@@ -659,18 +712,237 @@ pl011_uart_transmit_data(uint8_t c)
+ 	pl011_registers->uartdr.raw = uartdr.raw;
+ }
+ 
++static uint32_t
++pl011_rx_count(void)
++{
++	return (atomic_load_explicit(&pl011_rx_head, memory_order_acquire) -
++	    atomic_load_explicit(&pl011_rx_tail, memory_order_acquire)) & PL011_RX_BUFFER_MASK;
++}
++
++static bool
++pl011_rx_full(void)
++{
++	return ((atomic_load_explicit(&pl011_rx_head, memory_order_acquire) + 1) & PL011_RX_BUFFER_MASK) ==
++	       atomic_load_explicit(&pl011_rx_tail, memory_order_acquire);
++}
++
++/* One character out of the receive FIFO, and a count of the one the FIFO could not take. */
++static uint8_t
++pl011_uart_fifo_read(void)
++{
++	/* UARTDR, on a read: OE says a character arrived while the receive FIFO was full (ARM DDI 0183, Table 3-2) */
++	const uartdr_t uartdr = { .raw = pl011_registers->uartdr.raw };
++
++	if (uartdr.oe) {
++		atomic_fetch_add_explicit(&pl011_rx_overruns, 1, memory_order_relaxed);
++	}
++	return uartdr.data;
++}
++
++/*
++ * The receive interrupt of the console.  The IRQ entry of the controller
++ * calls it with interrupts masked (pexpert/arm/pe_gicv2.c), and it ends
++ * before end of interrupt is written: what is in the FIFO goes into the
++ * buffer.
++ */
++static void
++pl011_uart_receive_interrupt(void * target __unused, void * refCon __unused, void * nub __unused, int source __unused)
++{
++	uint32_t   head;
++
++	atomic_fetch_add_explicit(&pl011_rx_interrupts, 1, memory_order_relaxed);
++
++	for (;;) {
++		if (pl011_rx_full()) {
++			/*
++			 * The interrupt would be asserted again as soon as
++			 * it ended: the characters are not read.  It stays
++			 * masked until the reader has emptied the buffer; what
++			 * the FIFO holds stays there for the reader.
++			 */
++			pl011_rx_masked = true;
++			pl011_registers->uartimsc.raw = 0;
++			return;
++		}
++		const uartfr_t uartfr = { .raw = pl011_registers->uartfr.raw };
++		if (uartfr.rxfe) {
++			/* The FIFO is empty: the condition of the interrupt is ended. */
++			return;
++		}
++		head = atomic_load_explicit(&pl011_rx_head, memory_order_relaxed);
++		pl011_rx_buffer[head] = pl011_uart_fifo_read();
++		atomic_store_explicit(&pl011_rx_head, (head + 1) & PL011_RX_BUFFER_MASK, memory_order_release);
++		atomic_fetch_add_explicit(&pl011_rx_characters, 1, memory_order_relaxed);
++	}
++}
++
++/*
++ * The receive interrupt at the UART: for a console that has it, when the
++ * buffer has room.
++ *
++ * ARM DDI 0183 asks that the UART be disabled before a control register is
++ * reprogrammed (3.3.1).  That is how serial_init() leaves this one.  At run
++ * time the mask is written with the UART enabled, here and in the interrupt:
++ * disabled, the UART completes the character under way and then receives
++ * nothing until it is enabled again, which would lose what is arriving.
++ * Linux's pl011 driver changes UARTIMSC the same way when it stops and
++ * resumes reception (pl011_stop_rx(), pl011_enable_interrupts(),
++ * drivers/tty/serial/amba-pl011.c).
++ */
++static void
++pl011_rx_unmask(void)
++{
++	if (pl011_rx_intid != 0 && !pl011_rx_masked) {
++		/* The receive interrupt (RXIM) and the receive timeout interrupt (RTIM): ARM DDI 0183, Table 3-14 */
++		const uartimsc_t uartimsc = { .rxim = 1, .rtim = 1 };
++		pl011_registers->uartimsc.raw = uartimsc.raw;
++	}
++}
++
+ static unsigned int
+ pl011_uart_receive_ready(void)
+ {
+ 	const uartfr_t uartfr = { .raw = pl011_registers->uartfr.raw };
+-	return uartfr.rxfe != 1;
++	return pl011_rx_count() != 0 || uartfr.rxfe != 1;
++}
++/* `value` in decimal at the end of `line`, which holds `size` characters: the new length. */
++static unsigned int
++pl011_rx_number(char * line, unsigned int size, unsigned int n, uint32_t value)
++{
++	char           digits[10];
++	unsigned int   count = 0;
++	unsigned int   i;
++
++	do {
++		digits[count++] = (char)('0' + value % 10u);
++		value /= 10u;
++	} while (value != 0u);
++	for (i = count; i > 0 && n + 1 < size; i--) {
++		line[n++] = digits[i - 1];
++	}
++	line[n] = '\0';
++	return n;
++}
++
++/* `text` at the end of `line`: the new length. */
++static unsigned int
++pl011_rx_text(char * line, unsigned int size, unsigned int n, const char * text)
++{
++	while (*text != '\0' && n + 1 < size) {
++		line[n++] = *text++;
++	}
++	line[n] = '\0';
++	return n;
++}
++
++/*
++ * One line of what the reader found, once.  The interrupt itself runs where
++ * the console may not be written (console_io_allowed(),
++ * osfmk/console/serial_console.c), and so does the reader on the BCM2712:
++ * the console is read by the poll of the
++ * kernel (serial_keyboard_poll(), osfmk/console/serial_general.c), a thread
++ * continuation, with the interrupts masked.  Where the console may be written
++ * the line goes through it; where it may not, to the UART itself, as the
++ * console of the early boot writes (uart_putc()).
++ */
++static void
++pl011_rx_report(const char * what, const char * label, uint32_t a, uint32_t b)
++{
++	char           line[160];
++	unsigned int   n = 0;
++	unsigned int   i;
++	boolean_t      masked = !ml_get_interrupts_enabled();
++
++	n = pl011_rx_text(line, sizeof(line), n, "BCM2712: PL011 ");
++	n = pl011_rx_text(line, sizeof(line), n, what);
++	n = pl011_rx_text(line, sizeof(line), n, " (INTID ");
++	n = pl011_rx_number(line, sizeof(line), n, pl011_rx_intid);
++	if (label != NULL) {
++		n = pl011_rx_text(line, sizeof(line), n, ", ");
++		n = pl011_rx_number(line, sizeof(line), n, a);
++		n = pl011_rx_text(line, sizeof(line), n, " ");
++		n = pl011_rx_text(line, sizeof(line), n, label);
++		n = pl011_rx_text(line, sizeof(line), n, ", ");
++		n = pl011_rx_number(line, sizeof(line), n, b);
++		n = pl011_rx_text(line, sizeof(line), n, " characters");
++	}
++	n = pl011_rx_text(line, sizeof(line), n, ")");
++
++	if (!masked) {
++		printf("%s\n", line);
++		return;
++	}
++	for (i = 0; i < n; i++) {
++		uart_putc(line[i]);
++	}
++	uart_putc('\r');
++	uart_putc('\n');
+ }
+ 
++/* After a character left the buffer: what the reader has to say, and the interrupt back. */
++static void
++pl011_rx_released(void)
++{
++	if (!pl011_rx_taken_seen) {
++		pl011_rx_taken_seen = true;
++		pl011_rx_report("receive interrupt taken", NULL, 0, 0);
++	}
++	if (atomic_load_explicit(&pl011_rx_overruns, memory_order_relaxed) != 0 && !pl011_rx_overrun_seen) {
++		pl011_rx_overrun_seen = true;
++		pl011_rx_report("receive overrun: a character arrived with the receive FIFO full", "interrupts",
++		    atomic_load_explicit(&pl011_rx_interrupts, memory_order_relaxed),
++		    atomic_load_explicit(&pl011_rx_characters, memory_order_relaxed));
++	}
++	if (pl011_rx_masked && !pl011_rx_full_seen) {
++		pl011_rx_full_seen = true;
++		pl011_rx_report("receive buffer full: the interrupt is masked at the UART until the buffer is read",
++		    "interrupts",
++		    atomic_load_explicit(&pl011_rx_interrupts, memory_order_relaxed),
++		    atomic_load_explicit(&pl011_rx_characters, memory_order_relaxed));
++	}
++
++	if (pl011_rx_masked && pl011_rx_count() == 0) {
++		pl011_rx_masked = false;
++		pl011_rx_unmask();
++	}
++}
++
++/*
++ * One character for the console.  Interrupts are masked from the look at
++ * the buffer to the end: left enabled, the interrupt of the console could
++ * take the character of the FIFO between UARTFR and UARTDR, and the read
++ * would return none.  A reader that comes with interrupts masked (the
++ * debugger) finds both as well.
++ */
+ static uint8_t
+ pl011_uart_receive_data(void)
+ {
+-	const uartdr_t uartdr = { .raw = pl011_registers->uartdr.raw };
+-	return uartdr.data;
++	boolean_t   state;
++	uint32_t    tail;
++	uint8_t     c = 0;
++	bool        from_buffer = false;
++
++	state = ml_set_interrupts_enabled(FALSE);
++
++	/* The buffer first: its characters are the older. */
++	tail = atomic_load_explicit(&pl011_rx_tail, memory_order_relaxed);
++	if (tail != atomic_load_explicit(&pl011_rx_head, memory_order_acquire)) {
++		c = pl011_rx_buffer[tail];
++		atomic_store_explicit(&pl011_rx_tail, (tail + 1) & PL011_RX_BUFFER_MASK, memory_order_release);
++		from_buffer = true;
++	} else {
++		const uartfr_t uartfr = { .raw = pl011_registers->uartfr.raw };
++		if (uartfr.rxfe != 1) {
++			c = pl011_uart_fifo_read();
++		}
++	}
++
++	ml_set_interrupts_enabled(state);
++
++	if (from_buffer) {
++		pl011_rx_released();
++	}
++	return c;
+ }
+ 
+ static void
+@@ -703,6 +975,9 @@ pl011_uart_init(void)
+ 	// Re-enable the UART.
+ 	uartcr.uarten = 1;
+ 	pl011_registers->uartcr.raw = uartcr.raw;
++
++	/* The interrupt is the console's again if the controller gave it one. */
++	pl011_rx_unmask();
+ }
+ 
+ SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) pl011_uart_serial_functions =
+@@ -735,6 +1010,49 @@ pl011_uart_setup(const DeviceTreeNode *const devicetree_node)
+ 
+ 	// Register the PL011 UART serial driver.
+ 	register_serial_functions(&pl011_uart_serial_functions);
++	pl011_devicetree_node = devicetree_node;
++}
++
++/*
++ * Give the console its receive interrupt: the one its node names in the
++ * device tree, through the controller of the boot CPU.  pe_gicv2_init()
++ * calls it once the controller is up, with interrupts masked; the UART is
++ * mapped and set up by then, and the IRQs are still masked.  The boot
++ * argument uartirq=0 leaves the console polled.
++ */
++void
++pe_serial_take_receive_interrupt(void)
++{
++	uint32_t     intid;
++	uint32_t     uartirq = 1;
++
++	if (pl011_registers == NULL) {
++		return;
++	}
++
++	PE_parse_boot_argn("uartirq", &uartirq, sizeof(uartirq));
++	if (uartirq == 0) {
++		printf("BCM2712: PL011 receive interrupt off (uartirq=0): the console is polled\n");
++		return;
++	}
++
++	/* The node is the console's, the one serial_init() set the PL011 up from. */
++	if (pl011_devicetree_node == NULL ||
++	    pe_gicv2_configure(pl011_devicetree_node, 0, GICV2_PRIORITY_DEFAULT, &intid) != KERN_SUCCESS) {
++		printf("BCM2712: the device tree gives the console no shared interrupt: it is polled\n");
++		return;
++	}
++
++	pe_gicv2_install(intid, NULL, 0, NULL, pl011_uart_receive_interrupt, NULL);
++	if (pe_gicv2_enable(intid) != KERN_SUCCESS) {
++		printf("BCM2712: the controller did not take the receive interrupt %u of the console: it is polled\n", intid);
++		return;
++	}
++
++	pl011_rx_intid = intid;
++	pl011_rx_masked = false;
++	pl011_rx_unmask();
++	printf("BCM2712: PL011 receive interrupt armed: INTID %u\n", intid);
+ }
+ 
+ #endif /* PL011_UART */
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index c935a99..22860f9 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -38,6 +38,7 @@ int uart_getc(void);
+ 
+ void pe_init_fiq(void);
+ void pe_gicv2_init(void);
++void pe_serial_take_receive_interrupt(void);
+ 
+ #ifdef PRIVATE
+ /**
+-- 
+2.52.0
+

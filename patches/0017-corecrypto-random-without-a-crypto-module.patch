@@ -1,0 +1,120 @@
+From a82b128f662340dd99967b25544bbb63e9385548 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:43:16 -0400
+Subject: [PATCH] corecrypto: draw from the kernel's generator when no module
+ is registered
+
+Nothing in the published sources calls register_crypto_functions(): a
+kernel booted from its own loader, with no kernel collection to bring
+the crypto module, keeps an empty table.  The first caller is
+kmem_crypto_init() (STARTUP_SUB_EARLY_BOOT), which asks the table for a
+random context per kalloc size class and CPU and dereferences NULL:
+"Kernel data abort. at pc crypto_random_kmem_ctx_size, far 0x150".
+
+The kernel carries a generator of its own for early_random(): the NIST
+HMAC DRBG of osfmk/corecrypto.  Without a table, the four random entry
+points now use it (read_frandom()) and the contexts stay empty; the
+kalloc size classes get their random slot order from it.
+
+The table pointer is deliberately left NULL.  The consumers that test
+it (cc_rand_generate(), the NFS GSS code, flow divert, xts_start())
+keep answering "no crypto" as before: a table with only the random
+entries would make them call the entries it does not have.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ libkern/crypto/corecrypto_rand.c | 52 ++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/libkern/crypto/corecrypto_rand.c b/libkern/crypto/corecrypto_rand.c
+index d46815b..236f138 100644
+--- a/libkern/crypto/corecrypto_rand.c
++++ b/libkern/crypto/corecrypto_rand.c
+@@ -29,6 +29,40 @@
+ #include <libkern/crypto/crypto_internal.h>
+ #include <corecrypto/ccrng.h>
+ #include <libkern/crypto/rand.h>
++#include <sys/random.h>
++
++/*
++ * A kernel that boots without the crypto module never gets a table: nothing in
++ * the published sources calls register_crypto_functions().  The first user is
++ * kmem_crypto_init(), which asks the table for a random context per kalloc
++ * size class and CPU, then picks free slots with crypto_random_uniform() for
++ * as long as the kernel runs.  Without a table, these entry points draw from
++ * the kernel's own generator instead, the one behind early_random(); the
++ * contexts stay empty.  cc_rand_generate() and the consumers that test the
++ * table pointer keep their answer of "no crypto".
++ */
++
++static size_t
++random_kmem_ctx_size_none(void)
++{
++	/* The size classes are given one context each; nothing is kept in it. */
++	return sizeof(uint64_t);
++}
++
++static uint64_t
++random_uniform_none(uint64_t bound)
++{
++	/* 2^64 is not a multiple of `bound`: reject the draws that would give the
++	 * first (2^64 mod bound) values one draw too many. */
++	const uint64_t rejected = (0 - bound) % bound;
++	uint64_t random;
++
++	do {
++		read_frandom(&random, sizeof(random));
++	} while (random < rejected);
++
++	return random % bound;
++}
+ 
+ int
+ cc_rand_generate(void *out, size_t outlen)
+@@ -58,6 +92,11 @@ crypto_random_generate(
+ 	void *random,
+ 	size_t random_size)
+ {
++	if (g_crypto_funcs == NULL) {
++		read_frandom(random, (u_int)random_size);
++		return;
++	}
++
+ 	g_crypto_funcs->random_generate_fn(ctx, random, random_size);
+ }
+ 
+@@ -67,12 +106,21 @@ crypto_random_uniform(
+ 	uint64_t bound,
+ 	uint64_t *random)
+ {
++	if (g_crypto_funcs == NULL) {
++		*random = random_uniform_none(bound);
++		return;
++	}
++
+ 	g_crypto_funcs->random_uniform_fn(ctx, bound, random);
+ }
+ 
+ size_t
+ crypto_random_kmem_ctx_size(void)
+ {
++	if (g_crypto_funcs == NULL) {
++		return random_kmem_ctx_size_none();
++	}
++
+ 	return g_crypto_funcs->random_kmem_ctx_size_fn();
+ }
+ 
+@@ -80,5 +128,9 @@ void
+ crypto_random_kmem_init(
+ 	crypto_random_ctx_t ctx)
+ {
++	if (g_crypto_funcs == NULL) {
++		return;
++	}
++
+ 	g_crypto_funcs->random_kmem_init_fn(ctx);
+ }
+-- 
+2.52.0
+

@@ -1,0 +1,4 @@
+# Lab workaround of Q141 (boot tag clocksyncd=OFF-LAB), not a fix: clocksyncd left out of the image, so that
+# TimeSync's lookup of its service fails at once instead of waiting for IOTimeSyncDaemonService, which our
+# kernel does not publish. Read by tools.rootimage.plistedit (scripts/mkroot-macos.sh --plist-edit).
+drop /System/Library/LaunchDaemons/com.apple.clocksyncd.plist

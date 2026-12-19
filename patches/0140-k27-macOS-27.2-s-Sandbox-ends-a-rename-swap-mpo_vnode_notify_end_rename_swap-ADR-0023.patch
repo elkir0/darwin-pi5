@@ -1,0 +1,156 @@
+From 2646392c529f11d5e8449bbe81f3793111bade62 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 18:30:45 -0400
+Subject: [PATCH 140/143] k27: macOS 27.2's Sandbox ends a rename swap
+ (mpo_vnode_notify_end_rename_swap) (ADR 0023)
+
+Port of the OnePlus Pad 2 Pro port's patch 43/44, "k27: macOS 27.2's
+Sandbox ends a rename swap" (yzddmr6/onepluspad-2pro-macos 5c7882b,
+kernel/patches/xnu-12377.121.6/droidvm, APSL-2.0), as it is.
+
+macOS 27.2's Sandbox fills the slot xnu-12377 names mpo_reserved16 with
+hook_vnode_notify_end_rename_swap: it releases the two rw locks that
+mpo_vnode_notify_will_rename_swap (its begin hook) took for the thread.
+Without the call, the first RENAME_SWAP returns to userland with both
+locks held. The slot is named, mac_vnode_notify_end_rename_swap() calls
+it with the checks of the will hook, and the rename path calls it right
+after the filesystem's rename swap, whether or not it succeeded.
+
+Assisted-by: Mistral Vibe (Mistral Large 4), reviewed by Claude
+Signed-off-by: x <x@x>
+---
+ bsd/kern/policy_check.c  |  2 +-
+ bsd/vfs/vfs_syscalls.c   |  9 +++++++++
+ security/mac_framework.h |  3 +++
+ security/mac_policy.h    | 25 ++++++++++++++++++++++++-
+ security/mac_vfs.c       | 24 ++++++++++++++++++++++++
+ 5 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/kern/policy_check.c b/bsd/kern/policy_check.c
+index a2038ce..5384b35 100644
+--- a/bsd/kern/policy_check.c
++++ b/bsd/kern/policy_check.c
+@@ -191,7 +191,7 @@ const static struct mac_policy_ops policy_ops = {
+ 	.mpo_reserved13 = (mpo_reserved_hook_t *)common_hook,
+ 	.mpo_reserved14 = (mpo_reserved_hook_t *)common_hook,
+ 	.mpo_reserved15 = (mpo_reserved_hook_t *)common_hook,
+-	.mpo_reserved16 = (mpo_reserved_hook_t *)common_hook,
++	CHECK_SET_HOOK(vnode_notify_end_rename_swap) /* k27: was .mpo_reserved16; Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0043-k27-macOS-27.2-s-Sandbox-ends-a-rename-swap-mpo_vnod.patch (APSL-2.0) */
+ 	.mpo_reserved17 = (mpo_reserved_hook_t *)common_hook,
+ 	.mpo_reserved18 = (mpo_reserved_hook_t *)common_hook,
+ 	CHECK_SET_HOOK(vnode_notify_will_rename_swap)
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 942dc24..2ee7a36 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10026,6 +10026,15 @@ skipped_lookup:
+ 	    tdvp, &tvp, &tond->ni_cnd, tvap,
+ 	    flags, ctx);
+ 
++#if CONFIG_MACF
++	/* k27: macOS 27.2's Sandbox ends a rename swap here (its mpo_reserved16 slot); without it the
++	 * first RENAME_SWAP returns to userspace with the will hook's two rw locks held.
++	 * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0043-k27-macOS-27.2-s-Sandbox-ends-a-rename-swap-mpo_vnod.patch (APSL-2.0) */
++	if (ISSET(flags, VFS_RENAME_SWAP)) {
++		mac_vnode_notify_end_rename_swap(ctx, fvp, tvp);
++	}
++#endif
++
+ 	if (locked_vp) {
+ 		vnode_link_unlock(fvp);
+ 		locked_vp = NULLVP;
+diff --git a/security/mac_framework.h b/security/mac_framework.h
+index 052d786..210266a 100644
+--- a/security/mac_framework.h
++++ b/security/mac_framework.h
+@@ -577,6 +577,9 @@ void    mac_vnode_notify_rename_swap(vfs_context_t ctx, struct vnode *fvp,
+     struct vnode *tdvp, struct componentname *tcnp);
+ void    mac_vnode_notify_will_rename_swap(vfs_context_t ctx,
+     struct vnode *fvp, struct vnode *tvp);
++/* k27: called after every rename swap, whether or not it succeeded; Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0043-k27-macOS-27.2-s-Sandbox-ends-a-rename-swap-mpo_vnod.patch (APSL-2.0) */
++void    mac_vnode_notify_end_rename_swap(vfs_context_t ctx,
++    struct vnode *fvp, struct vnode *tvp);
+ void    mac_vnode_notify_setacl(vfs_context_t ctx, struct vnode *vp, struct kauth_acl *acl);
+ void    mac_vnode_notify_setattrlist(vfs_context_t ctx, struct vnode *vp, struct attrlist *alist);
+ void    mac_vnode_notify_setextattr(vfs_context_t ctx, struct vnode *vp, const char *name, struct uio *uio);
+diff --git a/security/mac_policy.h b/security/mac_policy.h
+index fea8a5c..a74c53b 100644
+--- a/security/mac_policy.h
++++ b/security/mac_policy.h
+@@ -5666,6 +5666,29 @@ typedef void mpo_vnode_notify_will_rename_swap_t(
+ 	struct label *vl2
+ 	);
+ 
++/**
++ *  @brief Notification that a vnode rename swap has been attempted
++ *  @param cred User credential for the swapping process
++ *  @param v1 First vnode of the swap
++ *  @param vl1 Policy label for v1
++ *  @param v2 Second vnode of the swap
++ *  @param vl2 Policy label for v2
++ *
++ *  k27: the slot macOS 27's Sandbox fills with hook_vnode_notify_end_rename_swap. It is called
++ *  after the filesystem rename swap whether or not it succeeded, and releases what
++ *  mpo_vnode_notify_will_rename_swap (27's hook_vnode_notify_begin_rename_swap: two rw locks)
++ *  took for the current thread.
++ *
++ *  Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0043-k27-macOS-27.2-s-Sandbox-ends-a-rename-swap-mpo_vnod.patch (APSL-2.0)
++ */
++typedef void mpo_vnode_notify_end_rename_swap_t(
++	kauth_cred_t cred,
++	struct vnode *v1,
++	struct label *vl1,
++	struct vnode *v2,
++	struct label *vl2
++	);
++
+ /**
+  *  @brief Inform MAC policies that a vnode has been linked
+  *  @param cred User credential for the renaming process
+@@ -6077,7 +6100,7 @@ struct mac_policy_ops {
+ 	mpo_reserved_hook_t                     *mpo_reserved13;
+ 	mpo_reserved_hook_t                     *mpo_reserved14;
+ 	mpo_reserved_hook_t                     *mpo_reserved15;
+-	mpo_reserved_hook_t                     *mpo_reserved16;
++	mpo_vnode_notify_end_rename_swap_t      *mpo_vnode_notify_end_rename_swap; /* k27: was mpo_reserved16; Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0043-k27-macOS-27.2-s-Sandbox-ends-a-rename-swap-mpo_vnod.patch (APSL-2.0) */
+ 	mpo_reserved_hook_t                     *mpo_reserved17;
+ 	mpo_reserved_hook_t                     *mpo_reserved18;
+ 	mpo_vnode_notify_will_rename_swap_t     *mpo_vnode_notify_will_rename_swap;
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+index a1d8557..b7e6a2a 100644
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -2925,6 +2925,30 @@ mac_vnode_notify_will_rename_swap(vfs_context_t ctx,
+ 	VFS_KERNEL_DEBUG_END1(109, fvp);
+ }
+ 
++/*
++ * k27: pairs mac_vnode_notify_will_rename_swap (same checks, so the same policies see both).
++ * Upstream: yzddmr6/onepluspad-2pro-macos 5c7882b kernel/patches/xnu-12377.121.6/droidvm/0043-k27-macOS-27.2-s-Sandbox-ends-a-rename-swap-mpo_vnod.patch (APSL-2.0)
++ */
++void
++mac_vnode_notify_end_rename_swap(vfs_context_t ctx,
++    struct vnode *fvp, struct vnode *tvp)
++{
++	kauth_cred_t cred;
++
++#if SECURITY_MAC_CHECK_ENFORCE
++	if (!mac_vnode_enforce) {
++		return;
++	}
++#endif
++	cred = vfs_context_ucred(ctx);
++	if (!mac_cred_check_enforce(cred)) {
++		return;
++	}
++
++	MAC_PERFORM(vnode_notify_end_rename_swap, cred,
++	    fvp, mac_vnode_label(fvp), tvp, mac_vnode_label(tvp));
++}
++
+ void
+ mac_vnode_notify_rename_swap(vfs_context_t ctx, struct vnode *fdvp,
+     struct vnode *fvp, struct componentname *fcnp, struct vnode *tdvp,
+-- 
+2.52.0
+

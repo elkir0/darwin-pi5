@@ -1,0 +1,7 @@
+# Lab workaround of Q153 (boot tag wsdebug=NO-COUNTDOWN-LAB), not a fix: WindowServer is started with -debug.
+# SkyLight arms a countdown of 5 s at the server's start (SkyLight+0xc6df4); its handler exits with 0 when no
+# Mach message came to the port set and a predicate answers false. Under QEMU the first loginwindow connects 40 s
+# too late, so the first WindowServer of every boot leaves (m27-b70 to m27-b78) and B3's single pid is never met.
+# The countdown is armed only while the byte at SkyLight+0x68a931a1 is 1, and "-debug" clears it in the loop
+# that reads the arguments (+0xc558c). Read by tools.rootimage.plistedit (scripts/mkroot-macos.sh --plist-edit).
+append /System/Library/LaunchDaemons/com.apple.WindowServer.plist ProgramArguments string -debug

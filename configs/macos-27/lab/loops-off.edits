@@ -1,0 +1,21 @@
+# Lab workaround (boot tag loops=OFF-LAB), not a fix: daemons that die at each of their launches are left out of
+# the image, so that launchd stops relaunching them (B3 wants no relaunch loop). Read by tools.rootimage.plistedit
+# (scripts/mkroot-macos.sh --plist-edit).
+# contextstored aborts about once a minute (18 times in m27-b77, 17 in m27-b75; Q79 on the 13.5 route): its main
+#   passes +[_CDPaths knowledgeDirectory], nil here, to +[_CDCoreDataContextPersisting persistenceWithDirectory:],
+#   and that ends in "-[NSURL initFileURLWithPath:]: nil string parameter"; CoreDuet's directories as this Mac has
+#   them (coreduet-dirs.txt) do not change it.
+# nsurlsessiond was left out too in m27-b78: it exits at each launch while the mds folder of its per-user cache
+#   is not there ("sandbox_extension_issue_file_to_self failed for .../C/com.apple.nsurlsessiond/mds: 2 (No such
+#   file or directory)", 102 times in m27-b77), but without the service cloudd retried its look-up 8161 times in
+#   twenty minutes. It is back since m27-b79, with the folders (nsurlsessiond-dirs.txt). Nothing of the desktop
+#   needs contextstored, airportd or digest-service.
+# airportd exits with 255 ten seconds after each of its launches (43 in the first ten minutes of m27-b78): its
+#   sandbox cannot be entered on a root that is not a Data volume ("container_create_or_lookup_app_group_path_
+#   by_app_group_identifier: error = 149 INVALID_CONFIG_FILE", "sandbox initialization failed: Invalid argument"),
+#   and the route has no Wi-Fi device under QEMU.
+# digest-service (Kerberos) exits with 1 at each launch on "krb5_kdc_set_dbinfo: Failed to find KerberosKDC node"
+#   (11 launches in ten minutes in m27-b78): the lab root has no local Kerberos realm.
+drop /System/Library/LaunchDaemons/com.apple.contextstored.plist
+drop /System/Library/LaunchDaemons/com.apple.airportd.plist
+drop /System/Library/LaunchDaemons/com.apple.Kerberos.digest-service.plist

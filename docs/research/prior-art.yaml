@@ -1,0 +1,614 @@
+# Prior art for macOS's WindowServer off Apple hardware: a database to query.
+#
+# One record per finding. The narrative is docs/research/2026-12-11-state-of-the-art-windowserver-off-apple.md;
+# decisions taken from it are ADR 0017 and ADR 0018.
+#
+# Query examples:
+#   python3 -c "import yaml;[print(f['id'],f['fact']) for f in yaml.safe_load(open('docs/research/prior-art.yaml'))['findings'] if f['topic']=='display']"
+#   grep -n "use: forbidden" docs/research/prior-art.yaml
+#
+# Fields of a finding:
+#   id        PA-NNN, stable; never renumbered, a wrong record is marked `status: refuted`
+#   topic     metal-load | metal-device | display | surface | accelerator | entitlement | shader |
+#             coreanimation | kernel | boot | security | input | provenance | strategy
+#   fact      the finding, in one or two sentences, with exact identifiers
+#   source    project id (see `projects`) and where it was read (file, page, commit)
+#   os        the macOS (or iOS/tvOS) version the source is about
+#   status    stated (the project says so, not seen in code) | code (read in its source here) |
+#             checked (verified on our own files or boots) | refuted
+#   on_13_5   unread | holds | differs   (whether it was re-read on macOS 13.5, our userland)
+#   use       adopt | adapt | test | reference | forbidden
+#   step      the step of the WindowServer mission it serves (1 audit, 2 accelerator, 3 Metal device,
+#             4 WindowServer and display, 5 picture, board), or `-`
+#   notes     optional
+#
+# Read on 2026-12-11. Update `status` and `on_13_5` when a record is verified; add records, never delete.
+
+projects:
+  - id: snapintosh
+    name: Snapintosh
+    what: macOS 27 (26A428) on a Snapdragon X2 Elite laptop; Apple's kernelcache under an EL2 monitor
+    url: https://github.com/Snapintosh/Snapintosh
+    code_read: [SnapMetal 8fe64cb, SnapAdreno a2d43d0, umbrella README and docs]
+    licence: MIT (QEMU tracer patch GPL-2.0-or-later; Mesa tables MIT)
+    credibility: high (concrete paths, offsets, measured numbers, stated limits); claims not reproduced
+  - id: malum
+    name: Project Malum
+    what: macOS 27.2.1 on a Raspberry Pi 5; Apple's vma2 kernelcache patched, small EL2 stub
+    url: https://github.com/Cam396/ProjectMalum
+    code_read: [a927bb6 malum-kext/malum_v3d_service.cpp, malum-metal/MalumV3DMetal.m, malum-air2v3d]
+    licence: MIT; Mesa headers MIT
+    credibility: medium-low (32 commits, mixed Big Sur/27 docs, one picture, no raw log)
+  - id: xnulinux
+    name: xnulinux
+    what: XNU as a Linux kernel module; macOS 27 userland to the desktop on a CPU Metal
+    url: https://github.com/AFK-surf/xnulinux
+    code_read: [README, gpu/xnu-cpu-metal/README.md, docs/production.md]
+    licence: plug-in GPL-2.0-or-later; XnuDisplay/XnuInput BSD-2-Clause-Patent; xnu-ko APSL-2.0
+    credibility: medium (README claims; press coverage)
+  - id: asoft
+    name: ASoftware / ios-sweet
+    what: iOS 16 (xnu-8796) and iOS 26 / tvOS 27 under QEMU, and on Android
+    url: https://github.com/alpersamur3/asoft-ios
+    code_read: [xnu/patches (names and comments), ios26/README.md, tvos/README.md]
+    licence: MIT; xnu patches APSL-2.0
+    credibility: medium-high (detailed READMEs, installers); claims not reproduced
+  - id: anathema-intel
+    name: Anathema, Coffee Lake port
+    what: macOS 27.2.1's Intel kernel with its own UEFI loader, Tahoe recovery userland, Metal on UHD 630
+    url: https://github.com/0xfel1x/anathema/tree/main/tools/coffeelake
+    code_read: [r/hackintosh post text given by the author]
+    licence: see upstream https://github.com/summythq/anathema
+    credibility: medium (one machine, proof of concept)
+  - id: hao-x299
+    name: lythka's HAO, kgp's X299
+    what: macOS 27 on X299 with a Radeon VII through Apple's Vega 20 kexts and Metal plug-in
+    url: https://www.insanelymac.com/forum/topic/363448-macos-27-golden-gate-on-intel-x299-with-lythka%E2%80%99s-hao-radeon-vii/
+    code_read: [thread pages 1-2]
+    licence: not stated
+    credibility: medium
+  - id: darwinkms
+    name: DarwinKMS (fork of tiann/iDroid)
+    what: macOS 27.2.1 userland in an Android app on a Galaxy S25 (SM8750); no XNU, a seccomp syscall trapper (ikernel) with a synthetic IORegistry; display through Android DRM/KMS, Metal translated to Vulkan (Turnip)
+    url: https://github.com/crisazas/DarwinKMS/tree/macos/bootstrap/macos
+    code_read: [branch macos/bootstrap, 2026-12-12 - macos/README.md, macos/scripts/macos-stage.sh, 'macos/tools/macprep/{main,launchd,registry,image,cache}.go']
+    licence: GPL-3.0 (facts only; no code copied)
+    credibility: medium (detailed staging scripts and generator; claims not reproduced; no kexts, kernel not XNU)
+  - id: darwin-pi5
+    name: this repository
+    what: our own XNU 8796 for BCM2712, macOS 13.5 userland rewritten without PAC
+    url: ../../README.md
+    code_read: [own]
+    licence: see repository
+    credibility: own measurements
+
+findings:
+  # --- strategy ---------------------------------------------------------------------------------
+  - id: PA-001
+    topic: strategy
+    fact: Every project that shows WindowServer on arm64 gives macOS a real Metal device (an accelerator naming MetalPluginName and a plug-in bundle); none has a CPU fallback inside macOS.
+    source: {project: [snapintosh, malum, xnulinux, asoft], where: READMEs and code}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: reference
+    step: 2
+  - id: PA-002
+    topic: strategy
+    fact: We already have a Metal device (ADR 0013, gate G2b) - DtvMetalDevice, AIR to NIR, Mesa softpipe under QEMU and v3d on the board - built for tvOS behind IOAcceleratorES.
+    source: {project: darwin-pi5, where: tools/gpu/metal, tools/gpu/air, DtvAccelerator.cpp, STATUS.md}
+    os: tvOS 16.6
+    status: checked
+    on_13_5: differs
+    use: adapt
+    step: 2
+    notes: macOS 13.5 Metal matches IOAccelerator, not IOAcceleratorES (M5 note, palier 3).
+  - id: PA-003
+    topic: strategy
+    fact: Most projects keep Apple's kernel under a monitor or loader of their own (Snapintosh, Malum, Anathema); we build our own XNU.
+    source: {project: [snapintosh, malum, anathema-intel], where: READMEs}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: '-'
+    notes: See docs/research/2026-12-11-two-kernel-roads.md.
+  - id: PA-004
+    topic: strategy
+    fact: iOS draws on the processor without a Metal driver (4 command buffers, no texture); macOS does not.
+    source: {project: asoft, where: ios26/README.md, GPU trace section}
+    os: iOS 26
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: '-'
+  # --- Metal: how a plug-in is loaded -------------------------------------------------------------
+  - id: PA-010
+    topic: metal-load
+    fact: MTLRegisterDevices -> MTLIOAccelServiceGlobalContext (IOServiceMatching("IOAccelerator")) -> getMetalPluginClassForService reads MetalPluginName.
+    source: {project: snapintosh, where: SnapMetal AdrenoMetal/AdrenoMTLDevice.m header, Metal 0x18b840688}
+    os: macOS 27 (26A428)
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 2
+  - id: PA-011
+    topic: metal-load
+    fact: The bundle path comes from gpu_bundle_find_trusted(name) in libsystem_sandbox, trying /Library/GPUBundles/%s.bundle then /System/Library/Extensions/%s.bundle.
+    source: {project: snapintosh, where: AdrenoMTLDevice.m header, libsystem_sandbox 0x18cbc11dc}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: test
+    step: 3
+    notes: '"trusted" may be a rootless check, which ADR 0017 answers from SF_RESTRICTED; read it in 13.5.'
+  - id: PA-012
+    topic: metal-load
+    fact: The class is MetalPluginClassName, else the principal class, and must pass [cls isSubclassOfClass:_MTLDevice]; then -[MTLIOAccelService initWithAcceleratorPort:deviceClass:] and _setAcceleratorService:.
+    source: {project: snapintosh, where: AdrenoMTLDevice.m header, Metal 0x18b841188}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 3
+  - id: PA-013
+    topic: metal-load
+    fact: MTLAddDevice asserts conformsToProtocol MTLDevice and MTLDeviceSPI, then calls initLimits, initFeatureQueries, initWorkarounds.
+    source: {project: snapintosh, where: AdrenoMTLDevice.m header, Metal 0x18b67a5ec}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 3
+    notes: tvOS 16.6 asserts the same two protocols (ADR 0013).
+  - id: PA-014
+    topic: metal-load
+    fact: initLimits asserts when limits derived from -featureProfile sum to zero, or when -argumentBuffersSupport is neither 0 nor 1.
+    source: {project: snapintosh, where: AdrenoMTLDevice.m header, Metal 0x18b67a8fc}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 3
+  - id: PA-015
+    topic: metal-load
+    fact: Malum's header says macOS Metal reaches its plug-in through +[MTLIOAccelDevice registerDevices].
+    source: {project: malum, where: malum-metal/MalumV3DMetal.m header}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: reference
+    step: 3
+  - id: PA-016
+    topic: metal-load
+    fact: The Metal driver code (Metal and GL drivers, GPUSupport, MTLCompiler) lives in the dyld shared cache; the bundles' directories must be on the root too.
+    source: {project: anathema-intel, where: r/hackintosh post}
+    os: macOS Tahoe 26.7.3 x86_64
+    status: stated
+    on_13_5: unread
+    use: adopt
+    step: 3
+  - id: PA-017
+    topic: metal-load
+    fact: macOS 27's WindowServer does not composite without a Metal device; xnulinux's accelerator must not carry Removable or SafeEjectRequested.
+    source: {project: xnulinux, where: gpu/xnu-cpu-metal/README.md}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: 2
+  # --- Metal device -------------------------------------------------------------------------------
+  - id: PA-020
+    topic: metal-device
+    fact: 'Snapintosh''s device is AdrenoMTLDevice : IOGPUMetalDevice <MTLDeviceSPI>; MTLDeviceSPI must be declared on the concrete class because neither base class carries it at run time.'
+    source: {project: snapintosh, where: AdrenoMetal/AdrenoMTLDevice.h}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: reference
+    step: 3
+    notes: Ours (HakiOS lineage) and Malum's subclass _MTLDevice directly, which the load path accepts (PA-012).
+  - id: PA-021
+    topic: metal-device
+    fact: '-featureProfile 10001 (Mac2 + Common1-3); 10000 to 10002 are the profiles of non-Apple GPUs, 0 to 13 Apple GPU families.'
+    source: {project: snapintosh, where: AdrenoMTLDevice.m, ADRENO_FEATURE_PROFILE}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: test
+    step: 3
+  - id: PA-022
+    topic: metal-device
+    fact: In -initWithAcceleratorPort, do not [self release] before [super init]; -[_MTLDevice dealloc] calls dispatch_release on NULL ivars.
+    source: {project: malum, where: MalumV3DMetal.m line ~4086}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 3
+  - id: PA-023
+    topic: metal-device
+    fact: A small Metal test program proved the GPU before WindowServer was debugged and isolated the display-pipe problem.
+    source: {project: anathema-intel, where: r/hackintosh post}
+    os: macOS Tahoe x86_64
+    status: stated
+    on_13_5: unread
+    use: adopt
+    step: 3
+    notes: Ours exists - tools/gpu/metal/dtv_metal_probe.m, dtv_metal_triangle.m.
+  # --- accelerator --------------------------------------------------------------------------------
+  - id: PA-030
+    topic: accelerator
+    fact: Snapintosh's kext personality - IOClass AdrenoAcceleratorX2, IOProviderClass AppleARMIODevice, IONameMatch snapintosh,adreno-x2, IOMatchCategory IOAccelerator, MetalPluginName AdrenoMetal, MetalPluginClassName AdrenoMTLDevice.
+    source: {project: snapintosh, where: SnapAdreno Info.plist}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adapt
+    step: 2
+  - id: PA-031
+    topic: accelerator
+    fact: Snapintosh's kext links Apple's IOGPUFamily 2.0.0, IOMobileGraphicsFamily 1.0, IOSurface 87.0, IOGraphicsFamily.
+    source: {project: snapintosh, where: SnapAdreno Info.plist OSBundleLibraries}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 4
+    notes: ADR 0018 takes the same families.
+  - id: PA-032
+    topic: accelerator
+    fact: Malum's accelerator is built on IOGPU when com.apple.iokit.IOGPUFamily loads, else on IOAccelerator, and publishes IOMatchCategory IOAccelerator, MetalPluginName, MetalPluginClassName, IOAcceleratorTypes 1 (32-bit).
+    source: {project: malum, where: malum-kext/malum_v3d_service.cpp lines 298-367}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adapt
+    step: 2
+  - id: PA-033
+    topic: accelerator
+    fact: macOS 13.5's VM kernel collection holds com.apple.iokit.IOGPUFamily, com.apple.driver.AppleParavirtGPUIOGPUFamily and com.apple.iokit.AppleParavirtIOSurface; the 13.5 OS volume holds AppleParavirtGPUMetalIOGPUFamily.bundle, IOGPUFamily.kext.
+    source: {project: darwin-pi5, where: strings of ~/dev/darwintv-apple/macos135/kc-vma2.bin; /private/tmp/m1os/System/Library/Extensions}
+    os: macOS 13.5
+    status: checked
+    on_13_5: holds
+    use: adopt
+    step: 4
+  # --- display -------------------------------------------------------------------------------------
+  - id: PA-040
+    topic: display
+    fact: '"WindowServer can only present to an IOMobileFramebuffer service."'
+    source: {project: snapintosh, where: SnapAdreno src/AdrenoDisplay.h}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 4
+  - id: PA-041
+    topic: display
+    fact: AdrenoDisplay subclasses Apple's IOMobileFramebufferLegacy, modelled on AppleParavirtDisplay - the family owns user client, swap queue, notifications; the subclass supplies nine pure virtuals, accepts every swap, retires swaps from a 16 ms timer; a present copies layer 0's IOSurface into the boot framebuffer.
+    source: {project: snapintosh, where: src/AdrenoDisplay.h}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 4
+    notes: ADR 0018.
+  - id: PA-042
+    topic: display
+    fact: The GPU service creates the display and attaches it as its own child (as AppleParavirtGPU::start does), so SkyLight finds the accelerator above it.
+    source: {project: snapintosh, where: src/AdrenoDisplay.h, "PROVEN from AppleParavirtGPU::start 0x15a28..0x15ad4"}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 4
+  - id: PA-043
+    topic: display
+    fact: IOMobileFramebufferGetMainDisplay takes the first IOMobileFramebuffer whose dfr, AppleTV and external are false and whose secondary-internal number is 0.
+    source: {project: snapintosh, where: src/AdrenoDisplay.h, host IOMobileFramebuffer.framework}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 4
+  - id: PA-044
+    topic: display
+    fact: IOMobileFramebuffer.framework enumerates only when /arm-io holds a child with device_type display-subsystem or ext-display-subsystem, and waits up to 30 s for as many services as such nodes.
+    source: {project: snapintosh, where: src/AdrenoDisplay.h}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 4
+    notes: Our device tree needs exactly one such node.
+  - id: PA-045
+    topic: display
+    fact: The first presented surface turns the kernel's text console off the panel (IOPlatformExpert::setConsoleInfo(nullptr, kPEReleaseScreen)).
+    source: {project: snapintosh, where: src/AdrenoDisplay.h}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: adopt
+    step: 5
+    notes: A picture without the console is the evidence the mission asks for.
+  - id: PA-046
+    topic: display
+    fact: Malum presents through IOBootFramebuffer on RavynPi5Display, with no IOMobileFramebuffer, IOSurfaceRoot or IOHIDSystem.
+    source: {project: malum, where: docs (porting guide)}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: 4
+    notes: Contradicts PA-040; Snapintosh's is read in code, Malum's only stated.
+  # --- surfaces -------------------------------------------------------------------------------------
+  - id: PA-050
+    topic: surface
+    fact: Our kernel registers its IOSurface root as IOCoreSurfaceRoot (tvOS's name); macOS asks for IOSurfaceRoot.
+    source: {project: darwin-pi5, where: M5 note palier 3; DtvSurface.cpp}
+    os: macOS 13.5
+    status: checked
+    on_13_5: holds
+    use: adapt
+    step: 4
+    notes: Superseded on the macOS variant by Apple's IOSurface family (ADR 0018).
+  # --- entitlements -------------------------------------------------------------------------------
+  - id: PA-060
+    topic: entitlement
+    fact: IOAcceleratorFamily2 opens the display pipe to a second client only if it holds an entitlement; without AMFI nobody had it and WindowServer stalled and crashed.
+    source: {project: anathema-intel, where: r/hackintosh post}
+    os: macOS Tahoe x86_64
+    status: stated
+    on_13_5: unread
+    use: test
+    step: 4
+    notes: Our static AMFI serves real entitlements; check, never shim.
+  - id: PA-061
+    topic: entitlement
+    fact: Snapintosh's GPU driver recognises WindowServer by com.apple.QuartzCore.secure-mode and com.apple.private.gpuwrangler, read with IOUserClient::copyClientEntitlement.
+    source: {project: snapintosh, where: SnapAdreno src/AdrenoX2/objects.cpp lines 28-40}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: test
+    step: 4
+    notes: The recipe must keep WindowServer's entitlements (--preserve-metadata=entitlements).
+  # --- shaders ----------------------------------------------------------------------------------------
+  - id: PA-070
+    topic: shader
+    fact: malum-air2v3d claims 33 of 33 shaders of macOS 27's SkyLightShaders.air64.metallib compiled to V3D 7.1 (AIR -> NIR -> Mesa's V3D backend).
+    source: {project: malum, where: malum-air2v3d/README.md}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: test
+    step: 3
+    notes: >-
+      Tested on 13.5 (2026-12-12): our tools/gpu/air front end on Gallium softpipe (build/gpu/host/air_metal_test
+      --draw, RGBA32Float target and textures) draws 37 of the 43 fragment functions of 13.5's
+      SkyLightShaders.air64.metallib (55 functions in all); the other 6 are refused by the draw's own validation
+      because the harness binds 48-byte buffers and 2D textures where they declare 64 or 144 bytes and a
+      texture1d. The 11 vertex functions were not tested. See PA-131.
+  - id: PA-071
+    topic: shader
+    fact: Snapintosh compiles AIR to Mesa's ir3 (air2ir3, MIT) and caches compiled shaders per user.
+    source: {project: snapintosh, where: README, air2ir3 repo}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: 3
+  # --- CoreAnimation ----------------------------------------------------------------------------------
+  - id: PA-080
+    topic: coreanimation
+    fact: CoreAnimation's generic pipeline blends through framebuffer fetch; a device that answers no fetch draws black rounded corners, blur and backdrops. CA_DISABLE_GENERIC_SHADERS makes it wait for the specialised pipeline.
+    source: {project: snapintosh, where: AdrenoMTLDevice.m comment}
+    os: macOS 27
+    status: code
+    on_13_5: unread
+    use: test
+    step: 5
+  # --- kernel and boot ---------------------------------------------------------------------------------
+  - id: PA-090
+    topic: kernel
+    fact: Boot-arg -vm_compressor_wk_sw uses software WKdm where an Apple compression instruction is missing.
+    source: {project: snapintosh, where: docs/KERNEL-PATCHES.md}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: '-'
+  - id: PA-091
+    topic: kernel
+    fact: A zero root clock-frequency panics in _enable_timebase_event_stream; AMX is hidden in commpage_populate and the kernel panics if AMXIDR_EL1 reads 0.
+    source: {project: snapintosh, where: docs/KERNEL-PATCHES.md}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: '-'
+  - id: PA-092
+    topic: boot
+    fact: launchd 13.5 exits with "could not re-join root audit session" once services are trusted; the kernel has no CONFIG_AUDIT.
+    source: {project: darwin-pi5, where: ~/dev/darwintv-apple/m5/work/m5-v15s.log}
+    os: macOS 13.5
+    status: checked
+    on_13_5: holds
+    use: adopt
+    step: 1
+  - id: PA-093
+    topic: boot
+    fact: With patch 0101 and an image flagged SF_RESTRICTED, the kernel answers the rootless check and the 21 "Non-system service tried to claim event stream" lines and the notifyd crashes are gone.
+    source: {project: darwin-pi5, where: ~/dev/darwintv-apple/m5/work/m5-v15s.log}
+    os: macOS 13.5
+    status: checked
+    on_13_5: holds
+    use: adopt
+    step: 1
+  # --- input -------------------------------------------------------------------------------------------
+  - id: PA-100
+    topic: input
+    fact: ios-sweet patches 0088 and 0096 hand QEMU virtio input (keyboard, tablet) to HID services; 0085 drives QEMU's ramfb.
+    source: {project: asoft, where: xnu/patches/0085, 0088, 0096}
+    os: iOS 16 (xnu-8796)
+    status: code
+    on_13_5: unread
+    use: reference
+    step: 5
+  - id: PA-101
+    topic: input
+    fact: Snapintosh's touchpad is HID over I2C presented as an Apple multitouch device (SnapI2CHID).
+    source: {project: snapintosh, where: README}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: board
+  # --- forbidden in this repository ----------------------------------------------------------------------
+  - id: PA-110
+    topic: security
+    fact: Malum rewrites PAC instructions to NOP in the kernel, bypasses corecrypto's FIPS hash check, sets csr-active-config 0x1fff and turns root-hash authentication off.
+    source: {project: malum, where: docs/ARM64E-PI5-TRANSLATION-ARCHITECTURE.md, porting guide}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: forbidden
+    step: '-'
+  - id: PA-111
+    topic: security
+    fact: xnulinux boots with amfi_get_out_of_my_way=1 and SIP relaxed (CSR_ALLOW_UNRESTRICTED_FS) for /Library/GPUBundles.
+    source: {project: xnulinux, where: docs/production.md}
+    os: macOS 27
+    status: stated
+    on_13_5: unread
+    use: forbidden
+    step: '-'
+  - id: PA-112
+    topic: security
+    fact: ios-sweet 0099 makes AMFI answer "code signing enforcement disabled"; 0104 issues sandbox extension tokens with no sandbox.
+    source: {project: asoft, where: xnu/patches/0099, 0104}
+    os: iOS 16
+    status: code
+    on_13_5: unread
+    use: forbidden
+    step: '-'
+  - id: PA-113
+    topic: security
+    fact: Anathema's Intel port uses AMFI and Sandbox stand-ins, bypasses entitlement checks in kexts and turns the IOMMU off.
+    source: {project: anathema-intel, where: r/hackintosh post}
+    os: macOS 27 kernel
+    status: stated
+    on_13_5: unread
+    use: forbidden
+    step: '-'
+  # --- other roads not taken ------------------------------------------------------------------------------
+  - id: PA-120
+    topic: strategy
+    fact: iOS 26 and tvOS 27 run Apple's own AppleParavirtGPU Metal driver against a paravirtual GPU device in QEMU (pvg=reims), served by reims-vgpu and metal2vulkan on the host.
+    source: {project: asoft, where: ios26/README.md "How it works"}
+    os: iOS 26, tvOS 27
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: '-'
+    notes: QEMU only, no paravirtual host on the board; not taken while our Metal device covers both (ADR 0018, alternatives).
+  - id: PA-121
+    topic: strategy
+    fact: QEMU's vmapple machine and apple-gfx need an Apple Silicon host with HVF and Apple's ParavirtualizedGraphics.framework; guests up to macOS 12.
+    source: {project: '-', where: https://www.qemu.org/docs/master/system/arm/vmapple.html}
+    os: macOS 12
+    status: stated
+    on_13_5: unread
+    use: reference
+    step: '-'
+  # --- provenance -----------------------------------------------------------------------------------------
+  - id: PA-130
+    topic: provenance
+    fact: No 7-word comment sequence is shared between Malum's GPU code (48 files) and ours (30 files); shared identifiers are Mesa's, Metal's, IOKit's and the BCM2712's; Malum's GPU commit is dated 2026-12-07 14:28 -0600, before our first DtvV3D commit (2026-12-08 06:15 -0400), and GitHub's events keep its pushes only from 2026-12-09 05:08Z.
+    source: {project: [malum, darwin-pi5], where: shingle comparison, git log, GitHub events API}
+    os: '-'
+    status: checked
+    on_13_5: holds
+    use: reference
+    step: '-'
+    notes: No copy of our text; a borrowing of ideas cannot be told from code.
+  # --- checked on our own files ----------------------------------------------------------------------------
+  - id: PA-131
+    topic: shader
+    fact: >-
+      Our AIR front end (tools/gpu/air, AIR -> NIR -> Gallium softpipe) reads all 55 functions of macOS 13.5's
+      SkyLightShaders.air64.metallib and draws 37 of its 43 fragment functions (e.g. SimpleColorFragment gives
+      0.375, 0.375, 0.375, 1 at the two pixels read back); 6 are refused by binding validation (buffers of 64 or
+      144 bytes, a texture1d), not by the compiler; the 11 vertex functions are untested.
+    source: {project: darwin-pi5, where: 'build/gpu/host/air_metal_test --textures and --draw, 2026-12-12'}
+    os: macOS 13.5
+    status: checked
+    on_13_5: holds
+    use: adopt
+    step: 3
+    notes: The metallib is read from the author's 13.5 image; nothing of Apple's is in the repository.
+  - id: PA-140
+    topic: boot
+    fact: >-
+      macOS 27's loginwindow reaches the gui/501 session with a local account made only of files: dslocal user plist (uid 501, gid 20, ShadowHash SALTED-SHA512-PBKDF2), an /etc/passwd line, a home tree chowned 501:20, /private/var/db/.AppleSetupDone, a user com.apple.SetupAssistant.plist with every DidSee* key true, and loginwindow.plist with SystemVersionStampAsString/BuildVersionStampAsString.
+    source: {project: darwinkms, where: 'macos/scripts/macos-stage.sh provision_darwin_user'}
+    os: macOS 27.2.1
+    status: stated
+    on_13_5: unread
+    use: test
+    step: 4
+    notes: Our loginwindow aborts in AppKit (m5-v22f); compare our root's account and setup files with this list.
+  - id: PA-141
+    topic: boot
+    fact: >-
+      Their GUI launchd keep-list beyond the core daemons: WindowServer, hidd, logind, loginwindow, coreaudiod, UserEventAgent-System, lsd, iconservicesagent, iconservicesd; other jobs keep their MachServices but lose RunAtLoad/KeepAlive/LaunchEvents; a long disabled list (powerd, bluetoothd, wifid, locationd, cloudd, apsd, mds, IOMFB_bics_daemon, thermalmonitord, corebrightnessd, Siri...).
+    source: {project: darwinkms, where: 'macos/tools/macprep/launchd.go'}
+    os: macOS 27.2.1
+    status: code
+    on_13_5: unread
+    use: reference
+    step: 4
+  - id: PA-142
+    topic: display
+    fact: >-
+      The display node they synthesise for macOS 27 (class IOMobileFramebufferShim): IOMFBDisplayExternal false, IOMFBSupportsRotation true, IOFBTransform 3, IOMFBDisplayRefresh 60, IOMFBUUID, DisplayContainerID, IOMFBNumLayers {MaxNumLayers 1, FullFrameRequired true}, Transport DisplayPort/DisplayPort, ProductName, ManufacturerID, ProductID, one ColorElements (Depth 8, PixelEncoding 0) and one TimingElements (active/total, SyncRate 60<<16, ColorModes [1]).
+    source: {project: darwinkms, where: 'macos/tools/macprep/registry.go'}
+    os: macOS 27.2.1
+    status: code
+    on_13_5: unread
+    use: test
+    step: 4
+    notes: Candidates for DtvMobileFramebuffer's properties (IOMFBNumLayers, IOMFBDisplayRefresh, IOMFBUUID) if WindowServer or AppKit read them.
+  - id: PA-143
+    topic: coreanimation
+    fact: >-
+      arm-io soc-generation "H10" makes QuartzCore pick an 8-bit BGRA framebuffer (their comment); chosen display-scale 2.
+    source: {project: darwinkms, where: 'macos/tools/macprep/registry.go'}
+    os: macOS 27.2.1
+    status: stated
+    on_13_5: unread
+    use: test
+    step: 5
+  - id: PA-144
+    topic: coreanimation
+    fact: >-
+      Software cursor: CAUseSWCursor true in .GlobalPreferences and com.apple.windowserver, and CA_DISABLE_SCL_CURSOR=1 in WindowServer's launchd EnvironmentVariables, to avoid the hardware cursor plane.
+    source: {project: darwinkms, where: 'macos/scripts/macos-stage.sh'}
+    os: macOS 27.2.1
+    status: code
+    on_13_5: unread
+    use: adapt
+    step: 5
+    notes: With CursorPlane unset our display already asks WindowServer for a software cursor; these prefs are the userland side.
+  - id: PA-145
+    topic: kernel
+    fact: >-
+      Their dyld cache patcher applies slide info v5 at slide 0 with raw pointers, rewrites mrs tpidrro_el0 to mov from x18, rewrites PAC instructions (skipping libcorecrypto for its FIPS self-test), patches one libsystem_malloc xzone check, and does not recompute code-signature page hashes.
+    source: {project: darwinkms, where: 'macos/tools/macprep/cache.go'}
+    os: macOS 27.2.1
+    status: code
+    on_13_5: unread
+    use: reference
+    step: '-'
+    notes: Their kernel does not check page hashes; no help for Q120.

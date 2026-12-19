@@ -1,0 +1,306 @@
+From ae316db9896587e067c0c594d5cabb0630299e07 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 11:49:45 -0400
+Subject: [PATCH] vm/pmap: the RAM the loader withholds is never released to
+ the free lists
+
+XNU on this arm64 manages one contiguous range, [physBase, physBase +
+memSize): the number of a page is its index in vm_pages[] plus
+vm_first_phys_ppnum (osfmk/vm/vm_page.h, VM_PAGE_GET_PHYS_PAGE), and
+struct vm_page carries no page number, so a page cannot be skipped.
+The Raspberry Pi 5 of 4 GB describes its RAM as two banks in the tree
+of the firmware, 0x0+0x3f400000 and 0x40000000+0xc0000000 over the
+network, with a hole between them where a 55-byte reservation of the
+firmware lies.  The loader ended the window at the top of the first
+bank, and the kernel had 964 MiB of the 4 GB.
+
+The design is ours (DarwinTV, open question Q37): there is no upstream
+patch to port, and xnu-on-pi hands XNU one range as well.  It has two
+halves.
+
+The loader, for a payload whose ADT carries /chosen/reserved-ranges:
+the window goes to the top of the highest bank, capped by the payload's
+own window, and the property names what the window holds that is no RAM
+or that the firmware reserved, clipped to the window, rounded out to
+16 KiB pages, merged and sorted: at most eight pairs of little-endian
+u64 (start, length), the pairs in use first and the others zero.  A
+payload without the property keeps the window of today, so no older
+kernel is ever given the hole.
+
+The kernel, here:
+
+- osfmk/arm/pmap/pmap.c reads the property once, from
+  initialize_ram_ranges(), with SecureDTLookupEntry() and
+  SecureDTGetProperty(): the reader arm_init.c uses for
+  /chosen/dram-base and dram-size, usable from PE_init_platform() on,
+  long before the first page is handed out.  pmap_is_bad_ram(), which
+  answered false for every page, now answers for the pages of those
+  ranges that lie in [gPhysBase, avail_end), whole pages at both ends.
+- osfmk/vm/vm_resident.c, pmap_startup(): a page the predicate names is
+  marked vmp_error, the mark the release loop already knows as a retired
+  page, so neither loop frees it, and the fill= path does not write it:
+  the hole may hold no RAM at all, or the memory of the firmware.  The
+  page keeps its vm_page, so the index binding holds, and it is counted
+  as wired, as a retired page is.  vm_page_bootstrap() prints one line
+  when anything was withheld: "reserved ranges: N, P pages withheld".
+- pmap_steal_memory() panics on a withheld page.  What it takes comes up
+  from the image in one piece, before the page structures exist, and the
+  loader refuses a withheld range that starts within 64 MiB above the end
+  of boot_args for that reason.
+
+vm_himemory_mode is TRUE, so pmap_startup() releases its pages in the
+first loop, not in the do-while one might take for the release loop:
+both are covered, the first by the predicate and the second by the mark.
+
+Without the property, or with it all zero, nothing changes: the
+predicate answers false for every page, as it did, and no line is
+printed.  On another architecture VM_PAGE_WITHHELD is FALSE, so the
+shared file gains no symbol: xnu has no pmap_is_bad_ram() there.
+
+Rebased onto xnu-12377.121.6: xnu-12377 removed the pmap_is_bad_ram() stub
+and its prototype, so the patch restores the function in arm/pmap/pmap.c
+with its ranges and declares it in vm/pmap.h, both for arm64 without SPTM
+(VM_PAGE_WITHHELD too, since the SPTM pmap has no such function); in
+pmap_startup() the withholding is ported to 12377's vm_page_get(i),
+two-argument vm_page_init() and fillval test, and the withheld-pages line
+follows 12377's reformatted vm_page_bootstrap printf.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm/pmap/pmap.c  | 105 +++++++++++++++++++++++++++++++++++++++++
+ osfmk/vm/pmap.h        |   4 ++
+ osfmk/vm/vm_resident.c |  50 +++++++++++++++++++-
+ 3 files changed, 157 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 80e27bd..953670e 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2709,6 +2709,110 @@ pmap_virtual_region(
+ static unsigned int avail_page_count = 0;
+ static bool need_ram_ranges_init = true;
+ 
++/*
++ * The RAM of the kernel's window that it must not use, as the loader names it
++ * in /chosen/reserved-ranges: what lies between two banks of the board, and
++ * what the firmware keeps inside the window the loader widened for them
++ * (DarwinTV, Q37). The property holds at most eight pairs of 64-bit
++ * little-endian (start, length), the pairs in use first and the others zero.
++ * XNU manages one range without a hole, and on this arm64 the number of a
++ * page is its index in vm_pages[], so these pages keep their entries and are
++ * never released to the free lists (vm_resident.c, pmap_startup).
++ */
++#define PMAP_RESERVED_RANGES_MAX 8
++
++struct pmap_reserved_range {
++	ppnum_t first;    /* the first page of the range XNU manages */
++	ppnum_t last;     /* the last one: the range is closed at both ends */
++};
++
++static struct pmap_reserved_range pmap_reserved_ranges[PMAP_RESERVED_RANGES_MAX];
++static unsigned int pmap_reserved_range_count;
++
++/*
++ * Read the ranges from the device tree, once: the pages of each that XNU
++ * manages, between its base and avail_end. The pairs are read up to the
++ * eight the table holds, and a property that is not whole pairs loses its
++ * tail: the loader that wrote more, or wrote short, is the one at fault.
++ */
++static void
++pmap_reserved_ranges_init(void)
++{
++	DTEntry chosen;
++	uint8_t const *prop;
++	unsigned int size;
++	unsigned int pairs;
++	unsigned int i;
++
++	pmap_reserved_range_count = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess) {
++		return;
++	}
++	if (SecureDTGetProperty(chosen, "reserved-ranges", (void const **)&prop, &size) != kSuccess) {
++		return;
++	}
++	pairs = size / (2u * sizeof(uint64_t));
++	if (pairs > PMAP_RESERVED_RANGES_MAX) {
++		pairs = PMAP_RESERVED_RANGES_MAX;
++	}
++	for (i = 0; i < pairs; i++) {
++		pmap_paddr_t start;
++		pmap_paddr_t end;
++		pmap_paddr_t first;
++		pmap_paddr_t last;
++		uint64_t length;
++
++		memcpy(&start, prop + 2u * sizeof(uint64_t) * i, sizeof(start));
++		memcpy(&length, prop + 2u * sizeof(uint64_t) * i + sizeof(uint64_t), sizeof(length));
++		if (start == 0 && length == 0) {
++			break; /* the pairs in use come first */
++		}
++		if (length == 0 || os_add_overflow(start, length, &end)) {
++			continue;
++		}
++		/* Whole pages, the one the range ends in as much as the one it starts
++		 * in: no page that holds a byte of it is left to XNU. */
++		first = start & ~PAGE_MASK;
++		last = (end - 1) & ~PAGE_MASK;
++		if (first < gPhysBase) {
++			first = gPhysBase;
++		}
++		if (last >= avail_end) {
++			last = avail_end - PAGE_SIZE;
++		}
++		if (first > last) {
++			continue; /* outside the window XNU manages */
++		}
++		pmap_reserved_ranges[pmap_reserved_range_count].first = (ppnum_t)atop(first);
++		pmap_reserved_ranges[pmap_reserved_range_count].last = (ppnum_t)atop(last);
++		pmap_reserved_range_count++;
++	}
++}
++
++
++/**
++ * Checks to see if a given page is in
++ * the array of known bad pages
++ *
++ * @param ppn page number to check
++ */
++bool
++pmap_is_bad_ram(ppnum_t ppn)
++{
++	unsigned int i;
++
++	for (i = 0; i < pmap_reserved_range_count; i++) {
++		if (ppn >= pmap_reserved_ranges[i].first && ppn <= pmap_reserved_ranges[i].last) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/**
++ * Prepare bad ram pages to be skipped.
++ */
++
+ /*
+  * Initialize the count of available pages. No lock needed here,
+  * as this code is called while kernel boot up is single threaded.
+@@ -2723,6 +2827,7 @@ initialize_ram_ranges(void)
+ 	assert(first == (first & ~PAGE_MASK));
+ 	assert(end == (end & ~PAGE_MASK));
+ 	avail_page_count = atop(end - first);
++	pmap_reserved_ranges_init();
+ 
+ 	need_ram_ranges_init = false;
+ }
+diff --git a/osfmk/vm/pmap.h b/osfmk/vm/pmap.h
+index 67ebd6a..cc000ee 100644
+--- a/osfmk/vm/pmap.h
++++ b/osfmk/vm/pmap.h
+@@ -978,6 +978,10 @@ extern void pmap_ledger_verify_size(size_t);
+ extern ledger_t pmap_ledger_alloc(void);
+ extern void pmap_ledger_free(ledger_t);
+ 
++#if __arm64__ && !CONFIG_SPTM
++/* The pages of /chosen/reserved-ranges, which pmap_startup() withholds (arm/pmap/pmap.c). */
++extern bool pmap_is_bad_ram(ppnum_t ppn);
++#endif /* __arm64__ && !CONFIG_SPTM */
+ 
+ extern bool pmap_is_page_restricted(ppnum_t pn);
+ 
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 8bebebb..fc45b53 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -2105,6 +2105,24 @@ vm_init_before_launchd(void)
+ }
+ 
+ 
++/*
++ * A page XNU is given and must not use. The loader widens the window of a
++ * board whose RAM is not one range to the top of its highest bank, and names
++ * in /chosen/reserved-ranges what the window holds that is no RAM or that the
++ * firmware keeps (DarwinTV, Q37); osfmk/arm/pmap/pmap.c answers for them. On
++ * this arm64 the number of a page is its index in vm_pages[], so a page
++ * cannot be skipped: it keeps its entry, retired as a page in error is.
++ */
++#if defined(__arm64__) && !CONFIG_SPTM
++#define VM_PAGE_WITHHELD(ppnum) pmap_is_bad_ram(ppnum)
++#else
++#define VM_PAGE_WITHHELD(ppnum) FALSE
++#endif
++
++/* The pages pmap_startup withheld, and the ranges they form. */
++static unsigned int vm_pages_withheld;
++static unsigned int vm_page_withheld_ranges;
++
+ /*
+  *	vm_page_bootstrap:
+  *
+@@ -2392,6 +2410,10 @@ vm_page_bootstrap(
+ 	    vm_delayed_count,
+ #endif /* XNU_VM_HAS_DELAYED_PAGES */
+ 	    '\n');
++	if (vm_pages_withheld != 0) {
++		printf("reserved ranges: %d, %d pages withheld\n", vm_page_withheld_ranges,
++		    vm_pages_withheld);
++	}
+ 
+ 	kernel_debug_string_early("vm_page_bootstrap complete");
+ }
+@@ -2506,6 +2528,14 @@ pmap_steal_memory_internal(
+ 		if (!pmap_next_page_hi(&phys_page, might_free)) {
+ 			panic("pmap_steal_memory() size: 0x%llx", (uint64_t)size);
+ 		}
++		if (VM_PAGE_WITHHELD(phys_page)) {
++			/*
++			 * What is stolen is taken from the bottom of the window upwards,
++			 * in one piece, before the page structures exist: the loader keeps
++			 * every withheld range well above the kernel for that reason.
++			 */
++			panic("pmap_steal_memory(): page 0x%x is withheld", phys_page);
++		}
+ 
+ #if defined(__x86_64__)
+ 		pmap_pre_expand(kernel_pmap, map_addr);
+@@ -2612,6 +2642,8 @@ pmap_startup(
+ #if XNU_VM_HAS_DELAYED_PAGES
+ 	uint_t          low_page_count = 0;
+ #endif /* XNU_VM_HAS_DELAYED_PAGES */
++	boolean_t       withheld;
++	boolean_t       was_withheld = FALSE;
+ 
+ 	/*
+ 	 * make sure we are aligned on a 64 byte boundary
+@@ -2769,10 +2801,24 @@ pmap_startup(
+ 
+ 		++vm_pages_count;
+ 		vm_page_init(vm_page_get(i), phys_page);
+-		if (fillval) {
++		withheld = VM_PAGE_WITHHELD(phys_page);
++		if (withheld) {
++			/*
++			 * Never written, and never released: vmp_error keeps it out of
++			 * the loop below, as it keeps out a retired page. The pages come
++			 * in ascending order, so a range begins whenever the page before
++			 * was not withheld.
++			 */
++			if (!was_withheld) {
++				vm_page_withheld_ranges++;
++			}
++			vm_pages_withheld++;
++			vm_page_get(i)->vmp_error = TRUE;
++		} else if (fillval) {
+ 			fillPage(phys_page, fillval);
+ 		}
+-		if (vm_himemory_mode) {
++		was_withheld = withheld;
++		if (vm_himemory_mode && !withheld) {
+ 			vm_page_release_startup(vm_page_get(i));
+ 		}
+ 	}
+-- 
+2.52.0
+

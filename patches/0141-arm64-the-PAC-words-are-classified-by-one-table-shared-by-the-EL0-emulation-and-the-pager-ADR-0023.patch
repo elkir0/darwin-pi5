@@ -1,0 +1,720 @@
+From 4bd1c6dd49e80aee6708bcc0f37a1a995a839ece Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 18:29:29 -0400
+Subject: [PATCH 141/143] arm64: the PAC words are classified by one table,
+ shared by the EL0 emulation and the pager (ADR 0023)
+
+The EL0 emulation of sleh.c (patches 0084, 0099 and 0123) recognised
+Apple's arm64e words with its own masks, and tools/pacstrip rewrites them
+offline with another copy of the same masks. ADR 0023 adds a third user,
+the pager that rewrites Apple's text after its pages are validated: three
+copies that must agree word for word.
+
+osfmk/arm64/dtv_pac.c now holds the one table. dtv_pac_classify() names
+the family of a word (retaa/retab, braa..., blraa..., ldraa/ldrab, the
+v8.3/v8.4 forms the A76 lacks, the PSTATE registers, pacga, the register
+forms of pac/aut/xpac, the hint-space PAC words), dtv_pac_rewrite() gives
+the replacement tools/pacstrip writes, dtv_pac_ldraa_offset() decodes the
+signed S:imm9 offset of ldraa, and dtv_pac_page_transform() copies a
+4 KiB page and rewrites the words of the ranges it is given, as an
+apple_protect pager's page_decrypt. The table compiles on the host
+(-DDTV_PAC_HOST_TEST): the outer repository's
+tests/test_dtv_pac_table.py compares it with tools/pacstrip/rewrite.py on
+3,129,400 words (the pacstrip cases, every PREFIX top byte and subspace,
+2^20 random words), with no difference.
+
+dtv_emulate_pac_at_el0() classifies through the table. It behaves as
+before for every word it emulated; the one addition is that an msr of an
+immediate to the PSTATE fields the table names is a no-op when it traps,
+as the static rewrite already writes it. The comments keep the facts
+measured on the A76 model.
+
+osfmk/arm64/Makefile exports dtv_pac.h as <arm64/dtv_pac.h> for the
+pager's files under bsd/.
+
+Assisted-by: Antigravity (Gemini Neon), reviewed by Claude
+Signed-off-by: x <x@x>
+---
+ osfmk/arm64/Makefile   |   3 +-
+ osfmk/arm64/dtv_pac.c  | 297 +++++++++++++++++++++++++++++++++++++++++
+ osfmk/arm64/dtv_pac.h  | 139 +++++++++++++++++++
+ osfmk/arm64/sleh.c     | 137 ++++++++++---------
+ osfmk/conf/files.arm64 |   1 +
+ 5 files changed, 516 insertions(+), 61 deletions(-)
+ create mode 100644 osfmk/arm64/dtv_pac.c
+ create mode 100644 osfmk/arm64/dtv_pac.h
+
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index 60f4224..e487840 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -61,7 +61,8 @@ EXPORT_MD_LIST = \
+ 	mte.h \
+ 	mte_xnu.h \
+ 	x86_64_compat.h \
+-	sop.h
++	sop.h \
++	dtv_pac.h
+ 
+ # These headers will be available with #include <arm64/header_file.h>
+ EXPORT_MD_DIR = arm64
+diff --git a/osfmk/arm64/dtv_pac.c b/osfmk/arm64/dtv_pac.c
+new file mode 100644
+index 0000000..deb1973
+--- /dev/null
++++ b/osfmk/arm64/dtv_pac.c
+@@ -0,0 +1,297 @@
++/*
++ * DarwinTV (ADR 0023): shared ARM64E PAC classification, rewrite table, and
++ * 4 KiB post-validation page transform.
++ *
++ * The bit masks and replacements below mirror tools/pacstrip/rewrite.py word
++ * for word (verified by tests/test_dtv_pac_table.py).  The EL0 emulation in
++ * osfmk/arm64/sleh.c classifies through dtv_pac_classify(), and the
++ * post-validation PAC pager rewrites through dtv_pac_page_transform() ->
++ * dtv_pac_rewrite().
++ */
++
++#ifdef DTV_PAC_HOST_TEST
++#include <string.h>
++#include "dtv_pac.h"
++#else
++#include <arm64/dtv_pac.h>
++#include <kern/misc_protos.h>
++#include <os/atomic_private.h>
++#endif
++
++#ifndef DTV_PAC_HOST_TEST
++uint64_t dtv_pac_pages_transformed = 0;
++uint64_t dtv_pac_words_rewritten = 0;
++#endif
++
++int32_t
++dtv_pac_ldraa_offset(uint32_t word)
++{
++	uint32_t raw = (((word >> 22) & 1u) << 9) | ((word >> 12) & 0x1FFu);
++	int32_t  simm10 = (raw >= 0x200u) ? ((int32_t)raw - 0x400) : (int32_t)raw;
++
++	return simm10 * 8;
++}
++
++enum dtv_pac_category
++dtv_pac_classify(uint32_t word)
++{
++	/*
++	 * Top-byte dispatch over the 13 top bytes named by tools/pacstrip/cache.py
++	 * PREFIX; every other top byte is DTV_PAC_OTHER in one branch.
++	 */
++	switch (word >> 24) {
++	case 0xD6u:
++		if (word == 0xD65F0BFFu || word == 0xD65F0FFFu) {
++			return DTV_PAC_RET;
++		}
++		if (word == 0xD69F0BFFu || word == 0xD69F0FFFu) {
++			return DTV_PAC_ERET;
++		}
++		if ((word & 0xFFFFFC00u) == 0xD61F0800u ||
++		    (word & 0xFFFFFC00u) == 0xD61F0C00u) {
++			return DTV_PAC_BR;
++		}
++		if ((word & 0xFFFFFC00u) == 0xD63F0800u ||
++		    (word & 0xFFFFFC00u) == 0xD63F0C00u) {
++			return DTV_PAC_BLR;
++		}
++		return DTV_PAC_OTHER;
++
++	case 0xD7u:
++		if ((word & 0xFFFFFC00u) == 0xD71F0800u ||
++		    (word & 0xFFFFFC00u) == 0xD71F0C00u) {
++			return DTV_PAC_BR;
++		}
++		if ((word & 0xFFFFFC00u) == 0xD73F0800u ||
++		    (word & 0xFFFFFC00u) == 0xD73F0C00u) {
++			return DTV_PAC_BLR;
++		}
++		return DTV_PAC_OTHER;
++
++	case 0x9Au:
++		if ((word & 0xFFE0FC00u) == 0x9AC03000u) {
++			return DTV_PAC_PACGA;
++		}
++		return DTV_PAC_OTHER;
++
++	case 0xDAu:
++		if ((word & 0xFFFFC000u) == 0xDAC10000u ||
++		    (word & 0xFFFFF800u) == 0xDAC14000u) {
++			return DTV_PAC_PAC_REG;
++		}
++		return DTV_PAC_OTHER;
++
++	case 0xF8u:
++		if ((word & 0xFF200400u) == 0xF8200400u) {
++			int32_t off = dtv_pac_ldraa_offset(word);
++
++			if (off >= -256 && off <= 255) {
++				return DTV_PAC_LDRAA;
++			}
++			return DTV_PAC_LDRAA_NO_EQUIV;
++		}
++		return DTV_PAC_OTHER;
++
++	case 0xD5u: {
++		uint32_t msr_reg = word & 0xFFFFFFE0u;
++
++		if (msr_reg == 0xD51B42A0u || msr_reg == 0xD51B42C0u ||
++		    msr_reg == 0xD51B42E0u) {
++			return DTV_PAC_PSTATE;
++		}
++		if ((word & 0xFFFFF0FFu) == 0xD503405Fu ||
++		    (word & 0xFFFFF0FFu) == 0xD503409Fu) {
++			return DTV_PAC_PSTATE;
++		}
++		if (msr_reg == 0xD53B42A0u || msr_reg == 0xD53B42C0u ||
++		    msr_reg == 0xD53B42E0u) {
++			return DTV_PAC_PSTATE;
++		}
++		if ((word & 0xFFFFF01Fu) == 0xD503201Fu) {
++			uint32_t hint_op = (word >> 5) & 0x7Fu;
++
++			if (hint_op >= 0x11u && hint_op <= 0x1Fu) {
++				return DTV_PAC_HINT_PAC;
++			}
++		}
++		return DTV_PAC_OTHER;
++	}
++
++	case 0x1Eu:
++		if ((word & 0xFFFFFC00u) == 0x1E7E0000u) {
++			return DTV_PAC_V83_FJCVTZS;
++		}
++		return DTV_PAC_OTHER;
++
++	case 0x19u:
++	case 0x59u:
++	case 0x99u:
++	case 0xD9u:
++		if ((word & 0x3F600C00u) == 0x19400000u) {
++			return DTV_PAC_V83_LDAPUR;
++		}
++		if ((word & 0x3F600C00u) == 0x19000000u) {
++			return DTV_PAC_V83_STLUR;
++		}
++		return DTV_PAC_OTHER;
++
++	case 0x6Eu:
++		if ((word & 0xFFE04000u) == 0x6E804000u) {
++			return DTV_PAC_V83_FCMLA;
++		}
++		return DTV_PAC_OTHER;
++
++	case 0xCEu:
++		return DTV_PAC_V83_CRYPTO;
++
++	default:
++		return DTV_PAC_OTHER;
++	}
++}
++
++enum dtv_pac_category
++dtv_pac_rewrite(uint32_t word, uint32_t *out)
++{
++	enum dtv_pac_category cat = dtv_pac_classify(word);
++	uint32_t              result = word;
++
++	switch (cat) {
++	case DTV_PAC_RET:
++		result = DTV_PAC_RET_INS;
++		break;
++
++	case DTV_PAC_ERET:
++		result = DTV_PAC_ERET_INS;
++		break;
++
++	case DTV_PAC_BR: {
++		uint32_t rn = (word >> 5) & 0x1Fu;
++
++		result = 0xD61F0000u | (rn << 5);
++		break;
++	}
++
++	case DTV_PAC_BLR: {
++		uint32_t rn = (word >> 5) & 0x1Fu;
++
++		result = 0xD63F0000u | (rn << 5);
++		break;
++	}
++
++	case DTV_PAC_PACGA: {
++		uint32_t rd = word & 0x1Fu;
++
++		/* mov Xd, xzr: Apple's own fallback when ptrauth is disabled. */
++		result = 0xAA1F03E0u | rd;
++		break;
++	}
++
++	case DTV_PAC_PAC_REG:
++		result = DTV_PAC_NOP;
++		break;
++
++	case DTV_PAC_LDRAA: {
++		int32_t  off = dtv_pac_ldraa_offset(word);
++		uint32_t rn = (word >> 5) & 0x1Fu;
++		uint32_t rt = word & 0x1Fu;
++		/* W=0: ldur Xt, [Xn, #off]; W=1: pre-index ldr Xt, [Xn, #off]! */
++		uint32_t writeback = (word & 0x800u) ? 0xC00u : 0u;
++
++		result = 0xF8400000u | writeback | (((uint32_t)off & 0x1FFu) << 12) |
++		    (rn << 5) | rt;
++		break;
++	}
++
++	case DTV_PAC_PSTATE:
++		if (word & 0x00200000u) {
++			/* MRS (0xD53...) reads the pstate: result 0 (mov Xt, xzr). */
++			result = 0xAA1F03E0u | (word & 0x1Fu);
++		} else {
++			result = DTV_PAC_NOP;
++		}
++		break;
++
++	default:
++		break;
++	}
++
++	if (out != NULL) {
++		*out = result;
++	}
++	return cat;
++}
++
++int
++dtv_pac_page_transform(const void *src, void *dst, unsigned long long offset, void *crypt_ops)
++{
++	const struct dtv_pac_ops *ops = (const struct dtv_pac_ops *)crypt_ops;
++	uint64_t                  page_start = (uint64_t)offset;
++	uint64_t                  page_end = page_start + 4096ULL;
++	uint32_t                 *words = (uint32_t *)dst;
++	uint64_t                  rewritten = 0;
++
++#ifdef DTV_PAC_HOST_TEST
++	memcpy(dst, src, 4096);
++#else
++	bcopy(src, dst, 4096);
++#endif
++
++	if (ops != NULL && ops->nranges > 0 && ops->ranges != NULL) {
++		/* Binary search for the first range whose end > page_start. */
++		uint32_t lo = 0;
++		uint32_t hi = ops->nranges;
++
++		while (lo < hi) {
++			uint32_t mid = lo + ((hi - lo) >> 1);
++
++			if (ops->ranges[mid].end <= page_start) {
++				lo = mid + 1;
++			} else {
++				hi = mid;
++			}
++		}
++
++		for (uint32_t idx = lo; idx < ops->nranges; idx++) {
++			uint64_t rstart = ops->ranges[idx].start;
++			uint64_t rend = ops->ranges[idx].end;
++
++			if (rstart >= page_end) {
++				break;
++			}
++			uint64_t span_start = (rstart > page_start) ? rstart : page_start;
++			uint64_t span_end = (rend < page_end) ? rend : page_end;
++
++			/* Keep word alignment even if a caller supplied an unaligned bound. */
++			span_start = (span_start + 3ULL) & ~3ULL;
++			span_end &= ~3ULL;
++			if (span_start >= span_end) {
++				continue;
++			}
++
++			uint32_t widx = (uint32_t)((span_start - page_start) >> 2);
++			uint32_t wend = (uint32_t)((span_end - page_start) >> 2);
++
++			for (; widx < wend; widx++) {
++				uint32_t w = words[widx];
++				uint32_t nw = w;
++
++				(void)dtv_pac_rewrite(w, &nw);
++				if (nw != w) {
++					words[widx] = nw;
++					rewritten++;
++				}
++			}
++		}
++	}
++
++#ifndef DTV_PAC_HOST_TEST
++	os_atomic_add(&dtv_pac_pages_transformed, 1, relaxed);
++	if (rewritten > 0) {
++		os_atomic_add(&dtv_pac_words_rewritten, rewritten, relaxed);
++	}
++#else
++	(void)rewritten;
++#endif
++
++	return 0;
++}
+diff --git a/osfmk/arm64/dtv_pac.h b/osfmk/arm64/dtv_pac.h
+new file mode 100644
+index 0000000..12890c2
+--- /dev/null
++++ b/osfmk/arm64/dtv_pac.h
+@@ -0,0 +1,139 @@
++/*
++ * DarwinTV (ADR 0023): shared ARM64E PAC classification, rewrite table, and
++ * 4 KiB post-validation page transform.
++ *
++ * One decode table serves both the post-validation PAC pager (reusing XNU's
++ * apple_protect pager) and the EL0 undefined-instruction fallback in sleh.c,
++ * so static rewriting and trap emulation cannot disagree.  Define
++ * DTV_PAC_HOST_TEST to build this file standalone on the host and verify it
++ * word for word against tools/pacstrip/rewrite.py.
++ */
++
++#ifndef _ARM64_DTV_PAC_H_
++#define _ARM64_DTV_PAC_H_
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Instruction categories: exact 1:1 mirror of tools/pacstrip/rewrite.py Category. */
++enum dtv_pac_category {
++	DTV_PAC_RET = 0,
++	DTV_PAC_ERET,
++	DTV_PAC_BR,
++	DTV_PAC_BLR,
++	DTV_PAC_PACGA,
++	DTV_PAC_PAC_REG,
++	DTV_PAC_LDRAA,
++	DTV_PAC_LDRAA_NO_EQUIV,
++	DTV_PAC_PSTATE,
++	DTV_PAC_HINT_PAC,
++	DTV_PAC_V83_FJCVTZS,
++	DTV_PAC_V83_LDAPUR,
++	DTV_PAC_V83_STLUR,
++	DTV_PAC_V83_FCMLA,
++	DTV_PAC_V83_CRYPTO,
++	DTV_PAC_OTHER,
++	DTV_PAC_CATEGORY_COUNT
++};
++
++#define DTV_PAC_NOP      0xD503201Fu
++#define DTV_PAC_RET_INS  0xD65F03C0u
++#define DTV_PAC_ERET_INS 0xD69F03E0u
++#define DTV_PAC_SB_INS   0xD50330FFu
++
++/*
++ * One half-open byte range [start, end) in a backing file that contains
++ * executable instructions (S_ATTR_PURE_INSTRUCTIONS / S_ATTR_SOME_INSTRUCTIONS
++ * sections, or dyld shared cache text-stubs mappings).  Ranges in dtv_pac_ops
++ * are sorted by start, disjoint, non-empty, and 4-byte aligned.
++ */
++struct dtv_pac_range {
++	uint64_t start;
++	uint64_t end;
++};
++
++/*
++ * Private context handed to apple_protect_pager via pager_crypt_info.crypt_ops.
++ * Immutable once published to a pager, except for refcnt which is managed
++ * atomically by bsd/kern/dtv_pac_pager.c.
++ */
++struct dtv_pac_ops {
++	volatile uint32_t     refcnt;
++	uint32_t              nranges;
++	struct dtv_pac_range *ranges;
++};
++
++/*
++ * Byte offset of an LDRAA/LDRAB instruction: sign_extend(S:imm9, 10) * 8
++ * (ARM ARM C6.2).  Bit 22 is S, bits [20:12] are imm9.
++ */
++int32_t dtv_pac_ldraa_offset(uint32_t word);
++
++/* Classify one 32-bit A64 instruction word. */
++enum dtv_pac_category dtv_pac_classify(uint32_t word);
++
++/*
++ * Rewrite one 32-bit A64 instruction word for a core without FEAT_PAuth,
++ * implementing the --ldraa semantics of tools/pacstrip/rewrite.py:
++ * LDRAA/LDRAB whose byte offset fits LDUR's signed 9-bit immediate [-256, 255]
++ * becomes LDUR (or pre-indexed LDR when W=1); out-of-range LDRAA/LDRAB and
++ * non-PAC instructions are returned unchanged.
++ *
++ * Writes the resulting word to *out (if non-NULL) and returns the category.
++ */
++enum dtv_pac_category dtv_pac_rewrite(uint32_t word, uint32_t *out);
++
++/*
++ * pager_crypt_info.page_decrypt callback: copies 4096 bytes from src to dst
++ * and rewrites only the 32-bit words whose file offset lies within the sorted,
++ * disjoint instruction ranges described by ops.  Deterministic; never writes
++ * to src.  Returns 0 on success.
++ */
++int dtv_pac_page_transform(const void *src, void *dst, unsigned long long offset,
++    void *crypt_ops);
++
++#ifndef DTV_PAC_HOST_TEST
++
++struct _vm_map;
++struct vnode;
++struct proc;
++struct _sr_file_mappings;
++
++enum dtv_pac_site {
++	DTV_PAC_SITE_EXEC = 0,
++	DTV_PAC_SITE_MMAP,
++	DTV_PAC_SITE_MPROTECT,
++	DTV_PAC_SITE_SHARED_REGION
++};
++
++/* Transform-side counters updated atomically by dtv_pac_page_transform(). */
++extern uint64_t dtv_pac_pages_transformed;
++extern uint64_t dtv_pac_words_rewritten;
++
++/* Lifecycle and insertion-point hooks (bsd/kern/dtv_pac_pager.c). */
++void dtv_pac_pager_init(void);
++bool dtv_pac_pager_enabled(void);
++
++void dtv_pac_ops_retain(void *crypt_ops);
++void dtv_pac_ops_release(void *crypt_ops);
++
++void dtv_pac_pager_attach_vnode(struct _vm_map *map, uint64_t vm_start, uint64_t vm_end,
++    struct vnode *vp, int64_t file_offset, enum dtv_pac_site site);
++void dtv_pac_pager_mprotect(struct proc *p, struct _vm_map *map, uint64_t vm_start,
++    uint64_t vm_end);
++void dtv_pac_pager_shared_region(struct _vm_map *sr_map, uint64_t sr_base_address,
++    int sr_file_mappings_count, struct _sr_file_mappings *sr_file_mappings);
++void dtv_pac_pager_vnode_invalidate(struct vnode *vp);
++
++#endif /* !DTV_PAC_HOST_TEST */
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* _ARM64_DTV_PAC_H_ */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 76c3860..1c839c4 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -37,6 +37,7 @@
+ #include <arm64/machine_machdep.h>
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
++#include <arm64/dtv_pac.h>
+ 
+ #include <kern/clock.h>
+ #include <kern/debug.h>
+@@ -1435,41 +1436,46 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 	int rn = (instr >> 5) & 0x1F;
+ 	enum dtv_trap_class cls;
+ 
+-	if (instr == 0xD65F0BFF || instr == 0xD65F0FFF) {
++	/*
++	 * Classify through the shared table in osfmk/arm64/dtv_pac.c so EL0
++	 * trap emulation and the post-validation PAC pager cannot disagree.
++	 */
++	switch (dtv_pac_classify(instr)) {
++	case DTV_PAC_RET:
+ 		/* retaa/retab -> ret */
+ 		cls = DTV_TRAP_RET;
+ 		new_pc = ss->lr;
+-	} else if ((instr & 0xFFFFFC00) == 0xD71F0800 || (instr & 0xFFFFFC00) == 0xD71F0C00 ||
+-	    (instr & 0xFFFFFC00) == 0xD61F0800 || (instr & 0xFFFFFC00) == 0xD61F0C00) {
++		break;
++
++	case DTV_PAC_BR:
+ 		/* braa/brab/braaz/brabz -> br Xn */
+ 		cls = DTV_TRAP_BRANCH;
+ 		new_pc = ss->x[rn];
+-	} else if ((instr & 0xFFFFFC00) == 0xD73F0800 || (instr & 0xFFFFFC00) == 0xD73F0C00 ||
+-	    (instr & 0xFFFFFC00) == 0xD63F0800 || (instr & 0xFFFFFC00) == 0xD63F0C00) {
++		break;
++
++	case DTV_PAC_BLR:
+ 		/* blraa/blrab/blraaz/blrabz -> blr Xn */
+ 		cls = DTV_TRAP_CALL;
+ 		ss->lr = pc + 4;
+ 		new_pc = ss->x[rn];
+-	} else if ((instr & 0xFF200400) == 0xF8200400) {
++		break;
++
++	case DTV_PAC_LDRAA:
++	case DTV_PAC_LDRAA_NO_EQUIV: {
+ 		/*
+ 		 * ldraa/ldrab -> an 8-byte load at Xn + simm*8 (keys disabled).
+-		 * The family is bits 31-24 = 0xF8, bit 21 = 1 and bit 10 = 1;
+-		 * bit 23 is the key (0 = A, 1 = B), bit 22 the sign S of the
+-		 * offset and bit 11 the writeback W, so none of the three may be
+-		 * part of the mask.  The offset is the 10-bit signed S:imm9
+-		 * (ARM ARM, LDRAA), scaled by 8: reading imm9 alone as a 9-bit
+-		 * value, as this fallback did, is right from -2048 to 2040 bytes
+-		 * and wrong beyond.  W = 1 is the pre-indexed form,
+-		 * `ldraa Xt, [Xn, #simm]!`, where Xn becomes the address; the
+-		 * mask used to ask for bit 11 clear and sent it to SIGILL
+-		 * (a `ldraa x9, [x8, #32]!` of the C++ runtime, in tzinit).
+-		 * Both forms load eight bytes; ldrab is not a byte load.
++		 * Both in-range (when not rewritten, e.g. libcorecrypto or JIT)
++		 * and out-of-range offsets share the exact signed offset decode
++		 * of dtv_pac_ldraa_offset().  Bit 23 is the key, bit 22 the sign
++		 * S of the 10-bit offset S:imm9: reading imm9 alone, as this
++		 * fallback once did, is wrong beyond -2048..2040 bytes.  W = 1
++		 * (bit 11) is the pre-indexed form, `ldraa Xt, [Xn, #simm]!`,
++		 * where Xn becomes the address (a `ldraa x9, [x8, #32]!` of the
++		 * C++ runtime, in tzinit, once went to SIGILL).  ldrab is not a
++		 * byte load: both forms load eight bytes.
+ 		 */
+-		int64_t simm = (int64_t)((((instr >> 22) & 1) << 9) | ((instr >> 12) & 0x1FF));
+-		if (simm >= 0x200) {
+-			simm -= 0x400;
+-		}
+-		uint64_t address = ss->x[rn] + (uint64_t)(simm * 8);
++		int64_t offset = (int64_t)dtv_pac_ldraa_offset(instr);
++		uint64_t address = ss->x[rn] + (uint64_t)offset;
+ 		uint64_t value = 0;
+ 		if (copyin((user_addr_t)address, &value, sizeof(value)) != KERN_SUCCESS) {
+ 			return FALSE;
+@@ -1479,8 +1485,11 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 			ss->x[rn] = address;
+ 		}
+ 		ss->x[instr & 0x1F] = value;
+-	} else if ((instr & 0x3F600C00) == 0x19400000 ||
+-	    (instr & 0x3F600C00) == 0x19000000) {
++		break;
++	}
++
++	case DTV_PAC_V83_LDAPUR:
++	case DTV_PAC_V83_STLUR: {
+ 		/*
+ 		 * ldapur/stlur, and their byte, half-word and sign-extending
+ 		 * forms -- the ARMv8.4 RCpc accesses the A76 does not have:
+@@ -1490,11 +1499,10 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 		 * The access is at Xn + simm9, where simm9 is a signed offset
+ 		 * in BYTES, not scaled by the size: the assembler emits
+ 		 * `ldapur w2, [x3, #4]` = 0x99404062 (imm9 = 4) and
+-		 * `ldapur x4, [x5, #-8]` = 0xD95F80A4 (imm9 = 0x1F8).  Bits
+-		 * 31-30 are the size (0 byte, 1 half, 2 word, 3 doubleword),
+-		 * and bits 23-22 the operation: 00 a store, 01 a load
+-		 * zero-extended, 10 a load sign-extended to 64 bits, 11 a
+-		 * load sign-extended to 32.
++		 * `ldapur x4, [x5, #-8]` = 0xD95F80A4 (imm9 = 0x1F8).  Bits 31-30 are the size
++		 * (0 byte, 1 half, 2 word, 3 doubleword), and bits 23-22 the
++		 * operation: 00 store, 01 load zero-extended, 10 load
++		 * sign-extended to 64 bits, 11 load sign-extended to 32.
+ 		 */
+ 		unsigned size = (instr >> 30) & 3;
+ 		unsigned opc = (instr >> 22) & 3;
+@@ -1536,45 +1544,54 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 			}
+ 			ss->x[rt] = value;
+ 		}
+-	} else if ((instr & 0xFFFFFFE0) == 0xD53B42A0 ||
+-	    (instr & 0xFFFFFFE0) == 0xD53B42C0 ||
+-	    (instr & 0xFFFFFFE0) == 0xD53B42E0) {
++		break;
++	}
++
++	case DTV_PAC_PSTATE:
+ 		/*
+-		 * mrs Xt, S3_3_c4_c2_5/6/7 -> 0.  The three state registers
+-		 * Apple's text reads and writes -- 1,039 words of
+-		 * libcorecrypto's __text alone -- are implementation defined,
+-		 * and this core traps `_5` and `_7` (a bare-metal probe of
+-		 * QEMU's cortex-a76 model: they take a synchronous exception,
+-		 * `_6` does not).  The static rewrite of tools/pacstrip has
+-		 * always turned the read into `mov Xt, xzr`; this is the same
+-		 * answer for text that was not rewritten.
++		 * mrs/msr of S3_3_c4_c2_5/6/7: MRS (bit 21 set) reads 0, MSR
++		 * is a no-op, as the static rewrite of tools/pacstrip writes
++		 * them.  The three state registers Apple's text reads and
++		 * writes -- 1,039 words of libcorecrypto's __text alone -- are
++		 * implementation defined, and this core traps `_5` and `_7` (a
++		 * bare-metal probe of QEMU's cortex-a76 model: they take a
++		 * synchronous exception, `_6` does not).
+ 		 */
+ 		cls = DTV_TRAP_PSTATE;
+-		ss->x[instr & 0x1F] = 0;
+-	} else if ((instr & 0xFFFFFFE0) == 0xD51B42A0 ||
+-	    (instr & 0xFFFFFFE0) == 0xD51B42C0 ||
+-	    (instr & 0xFFFFFFE0) == 0xD51B42E0) {
+-		/* msr S3_3_c4_c2_5/6/7, Xt -> nothing, as the rewrite writes it */
+-		cls = DTV_TRAP_PSTATE;
+-	} else if ((instr & 0xFFE0FC00) == 0x9AC03000) {
++		if (instr & 0x00200000u) {
++			ss->x[instr & 0x1F] = 0;
++		}
++		break;
++
++	case DTV_PAC_PACGA:
+ 		/* pacga -> the constant 0 (Apple's own fallback, ptrauth.h) */
+ 		cls = DTV_TRAP_PACGA;
+ 		ss->x[instr & 0x1F] = 0;
+-	} else if ((instr & 0xFFFFC000) == 0xDAC10000 || (instr & 0xFFFFF800) == 0xDAC14000) {
++		break;
++
++	case DTV_PAC_PAC_REG:
+ 		/* pac/aut/xpac register forms: keys disabled, the identity */
+ 		cls = DTV_TRAP_PAC_REG;
+-	} else if (instr == 0xD50330FF) {
+-		/*
+-		 * sb -> nothing more than the trap itself (DarwinTV, M27).  FEAT_SB
+-		 * is ARMv8.5 and the Cortex-A76 takes the word as undefined; macOS
+-		 * 27's dyld runs it with no feature check, after `msr DIT, #1`, in
+-		 * _timingsafe_enable_if_supported.  Taking this exception and
+-		 * returning from it are context synchronization events, the
+-		 * barrier a core without FEAT_SB offers at this point; whether that
+-		 * stops speculation as SB does is the core's, not this fallback's.
+-		 */
+-		cls = DTV_TRAP_SB;
+-	} else {
++		break;
++
++	case DTV_PAC_OTHER:
++		if (instr == DTV_PAC_SB_INS) {
++			/*
++			 * sb -> nothing more than the trap itself (DarwinTV, M27).
++			 * FEAT_SB is ARMv8.5 and the Cortex-A76 takes the word as
++			 * undefined; macOS 27's dyld runs it with no feature check,
++			 * after `msr DIT, #1`, in _timingsafe_enable_if_supported.
++			 * Taking this exception and returning from it are context
++			 * synchronization events, the barrier a core without
++			 * FEAT_SB offers at this point; whether that stops
++			 * speculation as SB does is the core's, not this fallback's.
++			 */
++			cls = DTV_TRAP_SB;
++			break;
++		}
++		return FALSE;
++
++	default:
+ 		return FALSE;
+ 	}
+ 	dtv_trap_note(cls, instr, pc);
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 6d202a2..6158ea8 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -65,6 +65,7 @@ osfmk/arm64/iofilter.c	optional nos_arm_asm
+ osfmk/arm64/gxf_exceptions.s	optional nos_arm_asm
+ osfmk/arm64/lowmem_vectors.c	standard
+ osfmk/arm64/sleh.c			standard
++osfmk/arm64/dtv_pac.c			standard
+ osfmk/arm64/start.s	optional nos_arm_asm config_pmap_ppl
+ osfmk/arm64/pinst.s	optional nos_arm_asm
+ osfmk/arm64/cswitch.s	optional nos_arm_asm
+-- 
+2.52.0
+

@@ -1,0 +1,48 @@
+From 9d2bfef1b89f59616e840b4b095a956e61b600be Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 17 Dec 2026 17:35:12 -0400
+Subject: [PATCH 169/170] iokit: the xHCI core resets a USB2 port before it
+ addresses a device again
+
+Ported from DarwinTV patch 0113 (G3d).
+
+The scan of the mass storage addresses the device of each port it looks
+at, reads it, and, when it is no mass storage, disables its slot: the
+device stays addressed.  A device takes Address Device only in its
+default state, and only a reset of its port brings it back there.
+
+take_port_from() resets a USB2 port at every call, enabled or not; a
+USB3 port still enables itself (X/4.3.1).
+
+Signed-off-by: x <x@x>
+---
+ iokit/Kernel/arm/dtv_xhci.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/dtv_xhci.c b/iokit/Kernel/arm/dtv_xhci.c
+index d69d1a3..94599d6 100644
+--- a/iokit/Kernel/arm/dtv_xhci.c
++++ b/iokit/Kernel/arm/dtv_xhci.c
+@@ -1166,8 +1166,17 @@ static int take_port_from(struct dtv_xhci *x, uint32_t start_port, uint32_t skip
+ 	if (port > x->max_ports) {
+ 		return DTV_XHCI_ENODEVICE;
+ 	}
+-	if ((sc & DTV_XHCI_PORTSC_PED) == 0u) {
+-		/* A USB2 port: reset it, wait for PRC; a USB3 port enables itself (X/§4.3.1). */
++	if ((sc & DTV_XHCI_PORTSC_PED) == 0u ||
++	    DTV_XHCI_PORTSC_SPEED(sc) < DTV_XHCI_SPEED_SUPER) {
++		/*
++		 * A USB2 port is reset at every call, enabled or not: a device stays addressed once
++		 * a probe has addressed it, and only a reset brings it back to its default state,
++		 * where Address Device reaches it (X/§4.3.3). The mass storage scan addresses a
++		 * device it then rejects when it is not mass storage; without this reset, the next
++		 * attach on the same controller fails on that device at every retry (DarwinTV's
++		 * board, 2026-12-14: completion code 4, USB Transaction Error).
++		 * A USB3 port enables itself (X/§4.3.1).
++		 */
+ 		op_wr(x, DTV_XHCI_PORTSC(port),
+ 		      (sc & DTV_XHCI_PORTSC_PRESERVE) | DTV_XHCI_PORTSC_PR);
+ 		rc = wait_reg(x, x->op + DTV_XHCI_PORTSC(port), DTV_XHCI_PORTSC_PRC,
+-- 
+2.52.0
+

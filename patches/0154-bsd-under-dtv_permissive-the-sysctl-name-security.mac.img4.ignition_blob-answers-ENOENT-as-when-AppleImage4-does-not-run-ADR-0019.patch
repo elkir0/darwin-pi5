@@ -1,0 +1,107 @@
+From f196ab8a3450ec520e1149690a69e4565b1556b5 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 154/157] bsd: under dtv_permissive, the sysctl name
+ security.mac.img4.ignition_blob answers ENOENT, as when AppleImage4 does not
+ run (ADR 0019)
+
+libignition, linked into /usr/lib/dyld, asks for
+security.mac.img4.ignition_blob with one sysctlbyname() before its first
+stage. AppleImage4 registers that OID but publishes the 132-byte blob
+only with an iBoot manifest; on this board its start stops at "root
+power domain not yet available: 19", and its handler waits for ever
+(lck_mtx_gate_wait with no deadline, then IOSleep(1) until a flag that
+is never set): launchd stopped after "halt after stage : n/a" (Q174,
+work/mission-apfs reports/q174).
+
+Under dtv_permissive_on() and dtvignitionblob=0 (the default), name2oid()
+answers ENOENT for that one name, the answer of the boot without
+AppleImage4, and prints once "dtv: security.mac.img4.ignition_blob
+hidden: ...". dtvignitionblob=1 restores Apple's answer; no other name
+is touched. The row is in docs/security-debt.md. Under
+DARWIN_TV_KEXT_ABI_MACOSX.
+
+Measured: "libignition: 1: ignition blob not available", then its stages
+and launchd's single-user shell with dtvapplesec=14 (m27-g3-22).
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/kern_newsysctl.c | 48 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+index 20d071c..2eb2f7a 100644
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -68,6 +68,9 @@
+ 
+ 
+ #include <kern/counter.h>
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <kern/startup.h>       /* TUNABLE, for dtvignitionblob below */
++#endif
+ #include <sys/param.h>
+ #include <sys/buf.h>
+ #include <sys/kernel.h>
+@@ -1073,6 +1076,45 @@ sysctl_sysctl_next(__unused struct sysctl_oid *oidp, void *arg1, int arg2,
+ }
+ 
+ SYSCTL_NODE(_sysctl, 2, next, CTLFLAG_RD | CTLFLAG_LOCKED, sysctl_sysctl_next, "");
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* osfmk/kern/dtv_permissive.c */
++extern int dtv_permissive_on(void);
++
++/*
++ * ADR 0019, Q174 (docs/security-debt.md, reports/q174/RAPPORT.md): AppleImage4
++ * registers `security.mac.img4.ignition_blob', but it only publishes the 132-byte
++ * blob once its start has an iBoot manifest to make it from.  On this board its
++ * start stops at "root power domain not yet available: 19" and the blob is never
++ * written, so its own handler waits for ever for the publication
++ * (lck_mtx_gate_wait with no deadline, then `while (!(state & 1)) IOSleep(1)').
++ * libignition, in pid 1, asks for that name before its first stage with one
++ * sysctlbyname() -- one SYS_sysctl -- and a name no one registered answers ENOENT:
++ * that is the boot that passes, where it prints "ignition blob not available" and
++ * goes on.  Under the profile the translation name -> OID answers ENOENT for this
++ * one name and nothing else; dtvignitionblob=1 puts Apple's own answer back.
++ */
++TUNABLE(int, dtv_ignition_blob_visible, "dtvignitionblob", 0);
++
++static int
++dtv_ignition_blob_hidden(const char *name)
++{
++	static int announced;
++
++	if (dtv_ignition_blob_visible != 0 || !dtv_permissive_on()) {
++		return 0;
++	}
++	if (strcmp(name, "security.mac.img4.ignition_blob") != 0) {
++		return 0;
++	}
++	if (!announced) {
++		announced = 1;
++		printf("dtv: security.mac.img4.ignition_blob hidden: AppleImage4 never publishes"
++		    " it without an iBoot manifest, libignition goes on without it"
++		    " (dtvignitionblob=0, ADR 0019)\n");
++	}
++	return 1;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+  * name2oid
+@@ -1109,6 +1151,12 @@ name2oid(char *name, int *oid, size_t *len)
+ 	if (*p == '.') {
+ 		*p = '\0';
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* ADR 0019, Q174: the name stays unregistered, as on the boot that passes. */
++	if (dtv_ignition_blob_hidden(name)) {
++		return ENOENT;
++	}
++#endif
+ 
+ 	*len = 0;
+ 
+-- 
+2.52.0
+

@@ -1,0 +1,84 @@
+From 53af8275ce4c3ee40c7826ea8124e7d9ae340709 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 12 Dec 2026 18:28:42 -0400
+Subject: [PATCH] osfmk: the macOS variant names the callers of an illegal
+ physical address (M5)
+
+This port's panic path prints no backtrace, and a printf just before a
+panic is still queued when the console stops. In the macOS variant,
+phystokv() and phystokv_range() put the kernel slide and twelve return
+addresses into the panic string itself when they meet an illegal physical
+address. Diagnostic only, active only on that panic; it named
+pmap_sync_page_attributes_phys() in m5-v22m.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/arm64/arm_vm_init.c | 37 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 1cebd42..3bafdf7 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -50,6 +50,9 @@
+ #include <libkern/section_keywords.h>
+ 
+ #include <san/kasan.h>
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <kern/backtrace.h>
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #if __ARM_KERNEL_PROTECT__
+ /*
+@@ -389,6 +392,25 @@ phystokv(pmap_paddr_t pa)
+ 		}
+ 	}
+ 	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		/*
++		 * Diagnostic of the macOS variant (M5): this port's panic path prints no
++		 * backtrace, and a printf here is still queued when the panic stops the
++		 * console, so the callers go into the panic string itself.
++		 */
++		{
++			uintptr_t f[12] = { 0 };
++
++			(void)backtrace(f, 12, NULL, NULL);
++			panic("%s: illegal PA: 0x%llx; slide 0x%llx; frames %llx %llx %llx %llx %llx %llx "
++			    "%llx %llx %llx %llx %llx %llx", __func__, (unsigned long long)pa,
++			    (unsigned long long)vm_kernel_slide,
++			    (unsigned long long)f[0], (unsigned long long)f[1], (unsigned long long)f[2],
++			    (unsigned long long)f[3], (unsigned long long)f[4], (unsigned long long)f[5],
++			    (unsigned long long)f[6], (unsigned long long)f[7], (unsigned long long)f[8],
++			    (unsigned long long)f[9], (unsigned long long)f[10], (unsigned long long)f[11]);
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
+ 		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
+ 	}
+@@ -414,6 +436,21 @@ phystokv_range(pmap_paddr_t pa, vm_size_t *max_len)
+ 		*max_len = len;
+ 	}
+ 	if (__improbable((pa < gPhysBase) || ((pa - gPhysBase) >= real_phys_size))) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		/* Diagnostic of the macOS variant (M5), as in phystokv() above. */
++		{
++			uintptr_t f[12] = { 0 };
++
++			(void)backtrace(f, 12, NULL, NULL);
++			panic("%s: illegal PA: 0x%llx; slide 0x%llx; frames %llx %llx %llx %llx %llx %llx "
++			    "%llx %llx %llx %llx %llx %llx", __func__, (unsigned long long)pa,
++			    (unsigned long long)vm_kernel_slide,
++			    (unsigned long long)f[0], (unsigned long long)f[1], (unsigned long long)f[2],
++			    (unsigned long long)f[3], (unsigned long long)f[4], (unsigned long long)f[5],
++			    (unsigned long long)f[6], (unsigned long long)f[7], (unsigned long long)f[8],
++			    (unsigned long long)f[9], (unsigned long long)f[10], (unsigned long long)f[11]);
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		panic("%s: illegal PA: 0x%llx; phys base 0x%llx, size 0x%llx", __func__,
+ 		    (unsigned long long)pa, (unsigned long long)gPhysBase, (unsigned long long)real_phys_size);
+ 	}
+-- 
+2.52.0
+

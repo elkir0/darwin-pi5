@@ -1,0 +1,114 @@
+From 8c3e154af7e19d62b34083b05255c71613b1fa94 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:42:04 -0400
+Subject: [PATCH] arm64: what a SoC does for the kernel, for a core that has
+ none of it
+
+The published arm64 code calls four routines that the published sources do not
+define: ml_enable_monitor() (arm_vm_init.c), CleanPoC_DcacheRegion_Force_nopreempt_nohid()
+(pmap.c), pmap_cs_configuration() and pmap_has_iofilter_protected_write(). Without
+them the kernel is left with undefined symbols.
+
+kernelsupport.c gives them the answer of a board that has neither the monitor mode
+nor the devices: nothing to enable, the published cache clean by virtual address, the
+default code-signing configuration, no I/O filter.
+
+Built on xnu-12377.121.6: a fifth routine, ml_device_is_prod_fused(),
+which xnu-12377's sysctl_load_devicetree_entries() (bsd/kern/kern_mib.c)
+calls and only the KDK's support library defines (it is undefined in
+the link of Apple's VMAPPLE too).  The board has no fuses that make it
+an engineering sample: it answers as a production device, as Intel
+Macs do (osfmk/i386/machine_routines.h).
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm64/kernelsupport.c | 62 +++++++++++++++++++++++++++++++++++++
+ osfmk/conf/files.arm64      |  3 ++
+ 2 files changed, 65 insertions(+)
+ create mode 100644 osfmk/arm64/kernelsupport.c
+
+diff --git a/osfmk/arm64/kernelsupport.c b/osfmk/arm64/kernelsupport.c
+new file mode 100644
+index 0000000..33b5ace
+--- /dev/null
++++ b/osfmk/arm64/kernelsupport.c
+@@ -0,0 +1,62 @@
++/*
++ * What a SoC does for the kernel, for a core that has none of it.
++ *
++ * The published arm64 code of this release calls five routines that the published
++ * sources do not define: without them the kernel is left with undefined symbols.
++ * A board that has neither the monitor mode nor the devices gets the answer each
++ * interface has for what is absent.
++ */
++
++#include <mach/mach_types.h>
++#include <arm/caches_internal.h>
++#include <arm/machine_routines.h>
++#include <arm/pmap.h>
++#include <vm/pmap.h>
++
++/*
++ * The monitor mode (the debug halt of Apple's cores): nothing to enable.
++ */
++void
++ml_enable_monitor(void)
++{
++}
++
++/*
++ * Clean the data cache to the point of coherency, by virtual address, for a caller
++ * that has preemption disabled. The published CleanPoC_DcacheRegion does exactly
++ * this on a core that is not fully coherent.
++ */
++void
++CleanPoC_DcacheRegion_Force_nopreempt_nohid(vm_offset_t va, size_t length)
++{
++	CleanPoC_DcacheRegion(va, length);
++}
++
++/*
++ * No code-signing pmap policy beyond the default.
++ */
++int
++pmap_cs_configuration(void)
++{
++	return 0;
++}
++
++/*
++ * No I/O filter with register-level control of memory-mapped I/O.
++ */
++bool
++pmap_has_iofilter_protected_write(void)
++{
++	return false;
++}
++
++/*
++ * The board has no fuses that make it an engineering sample: it answers as a
++ * production device, the answer Intel Macs give (osfmk/i386/machine_routines.h).
++ * xnu-12377's sysctl_load_devicetree_entries() (bsd/kern/kern_mib.c) reads it.
++ */
++boolean_t
++ml_device_is_prod_fused(void)
++{
++	return TRUE;
++}
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 9ca2340..6d202a2 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -111,6 +111,9 @@ osfmk/arm64/cpc_arm64.c                 optional config_cpu_counters
+ osfmk/arm64/cpc_arm64_events.c          optional config_cpu_counters
+ osfmk/arm64/kpc.c                       optional config_cpu_counters
+ 
++# What the published code calls and the published sources do not define, for a board without it
++osfmk/arm64/kernelsupport.c	optional nos_arm_asm
++
+ osfmk/arm64/platform_tests.c			optional config_xnupost
+ osfmk/arm64/platform_tests_asm.s		optional config_xnupost
+ 
+-- 
+2.52.0
+

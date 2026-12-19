@@ -1,0 +1,158 @@
+From b9ec80c9fd90aad101c7bc1cfd0d2c22f90f4ca6 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 17 Dec 2026 17:35:11 -0400
+Subject: [PATCH 167/170] bsd: dtv_disk says what the reads of its host cost,
+ every thirty seconds
+
+Ported from DarwinTV patch 0111 (L35).
+
+bsd/dev/dtv_disk.c: every read asked of the host is timed with the
+clock of the machine and counted.  dtv_disk_host_read() is the one
+caller of host->read(), and the disk keeps the calls, the time spent in
+them and the longest.  The calls of the strategy are counted by the
+size asked, in eight classes: at most 4, 8, 16, 32, 64, 128, 256 KiB,
+then more; the reads of the host are counted the same way.  With
+dtv_cow=1, whose report wakes every thirty seconds, the console prints
+the three counts and the two histograms when a read happened since the
+line before.
+
+Signed-off-by: x <x@x>
+---
+ bsd/dev/dtv_disk.c | 71 +++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 67 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/dev/dtv_disk.c b/bsd/dev/dtv_disk.c
+index b71c932..4e74039 100644
+--- a/bsd/dev/dtv_disk.c
++++ b/bsd/dev/dtv_disk.c
+@@ -56,6 +56,7 @@
+ 
+ #include <mach/vm_param.h>
+ 
++#include <kern/clock.h>
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+@@ -105,6 +106,9 @@ struct dtv_disk_slice {
+ 	uint8_t         type;
+ };
+ 
++#define DTV_DISK_HIST       8u      /* classes of a size: 4, 8, 16, 32, 64, 128, 256 KiB, more */
++#define DTV_DISK_HIST_BASE  4096u
++
+ static struct {
+ 	struct dtv_disk_host * host;        /* the host that serves this boot */
+ 	struct dtv_disk_slice slices[DTV_DISK_MAX_SLICES];
+@@ -117,6 +121,11 @@ static struct {
+ 	bool            ready;              /* the disk exists */
+ 	uint64_t        reads;              /* blocks read through the strategy */
+ 	uint64_t        errors;             /* requests that failed */
++	uint64_t        read_calls;         /* reads asked of the host */
++	uint64_t        read_ns;            /* the time spent in them */
++	uint64_t        read_max_ns;        /* the longest of them */
++	uint64_t        ask_hist[DTV_DISK_HIST];   /* strategy calls by the size asked */
++	uint64_t        host_hist[DTV_DISK_HIST];  /* reads of the host by their size */
+ } dtv_disk = {
+ 	.bmajor = -1,
+ 	.cmajor = -1,
+@@ -278,13 +287,47 @@ dtv_disk_cow_unlock(__unused void * context)
+ 	lck_mtx_unlock(&dtv_disk_lock);
+ }
+ 
++/* The class of a size: at most 4 KiB, at most 8, 16, 32, 64, 128, 256 KiB, then more. */
++static inline unsigned int
++dtv_disk_hist_index(uint32_t bytes)
++{
++	unsigned int    i;
++
++	for (i = 0; i < DTV_DISK_HIST - 1u && bytes > (DTV_DISK_HIST_BASE << i); i++) {
++		;
++	}
++	return i;
++}
++
++/*
++ * A read asked of the host, timed: the counters say what the reads cost, on
++ * the console (there is no shell to ask them, under tvOS).  The lock of the
++ * disk is held by the caller.
++ */
++static int
++dtv_disk_host_read(struct dtv_disk_host * host, void * buffer, uint64_t first_block,
++    uint32_t block_count)
++{
++	uint64_t        start = mach_absolute_time();
++	uint64_t        ns = 0;
++	int             error = host->read(host, buffer, first_block, block_count);
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
++	dtv_disk.read_calls++;
++	dtv_disk.read_ns += ns;
++	if (ns > dtv_disk.read_max_ns) {
++		dtv_disk.read_max_ns = ns;
++	}
++	(void)__atomic_fetch_add(&dtv_disk.host_hist[dtv_disk_hist_index(block_count * DTV_DISK_BLOCK_SIZE)],
++	    1, __ATOMIC_RELAXED);
++	return error;
++}
++
+ /* What a host reads, as the layer asks for it. */
+ static int
+ dtv_disk_cow_read(void * context, void * buffer, uint64_t first_block, uint32_t block_count)
+ {
+-	struct dtv_disk_host * host = context;
+-
+-	return host->read(host, buffer, first_block, block_count);
++	return dtv_disk_host_read(context, buffer, first_block, block_count);
+ }
+ 
+ static void __attribute__((noreturn))
+@@ -292,10 +335,26 @@ dtv_disk_cow_report(__unused void * arg, __unused wait_result_t wr)
+ {
+ 	static int                  chan;
+ 	static struct dtv_cow_info  last;
++	static uint64_t             calls;
+ 	struct dtv_cow_info         info;
+ 
+ 	for (;;) {
+ 		(void)tsleep(&chan, PZERO, "dtvcow", 30 * hz);
++		if (dtv_disk.read_calls != calls) {
++			calls = dtv_disk.read_calls;
++			printf("dtv_disk: host %s: %llu reads, %llu ms in them, the longest %llu ms\n",
++			    dtv_disk.host->name, calls, dtv_disk.read_ns / 1000000ULL,
++			    dtv_disk.read_max_ns / 1000000ULL);
++			printf("dtv_disk: asks by size (KiB: 4 8 16 32 64 128 256 more): "
++			    "%llu %llu %llu %llu %llu %llu %llu %llu; the host's reads: "
++			    "%llu %llu %llu %llu %llu %llu %llu %llu\n",
++			    dtv_disk.ask_hist[0], dtv_disk.ask_hist[1], dtv_disk.ask_hist[2],
++			    dtv_disk.ask_hist[3], dtv_disk.ask_hist[4], dtv_disk.ask_hist[5],
++			    dtv_disk.ask_hist[6], dtv_disk.ask_hist[7],
++			    dtv_disk.host_hist[0], dtv_disk.host_hist[1], dtv_disk.host_hist[2],
++			    dtv_disk.host_hist[3], dtv_disk.host_hist[4], dtv_disk.host_hist[5],
++			    dtv_disk.host_hist[6], dtv_disk.host_hist[7]);
++		}
+ 		dtv_cow_info(dtv_disk.cow, &info);
+ 		if (memcmp(&info, &last, sizeof(info)) == 0) {
+ 			continue;           /* nothing changed: the console is left alone */
+@@ -534,6 +593,10 @@ dtv_disk_strategy(buf_t bp)
+ 	if (offset == bytes || asked == 0) {
+ 		goto done;
+ 	}
++	if ((buf_flags(bp) & B_READ) != 0) {
++		(void)__atomic_fetch_add(&dtv_disk.ask_hist[dtv_disk_hist_index(asked)], 1,
++		    __ATOMIC_RELAXED);
++	}
+ 	count = (asked <= bytes - offset) ? asked : (uint32_t)(bytes - offset);
+ 	left = count;
+ 
+@@ -587,7 +650,7 @@ dtv_disk_strategy(buf_t bp)
+ 			blocks = host->max_read_blocks;
+ 		}
+ 		bytes_read = blocks * DTV_DISK_BLOCK_SIZE;
+-		error = host->read(host, bounce ? dtv_disk.bounce : (void *)vaddr,
++		error = dtv_disk_host_read(host, bounce ? dtv_disk.bounce : (void *)vaddr,
+ 		    first_block, blocks);
+ 		if (error == 0 && bounce) {
+ 			error = copyout(dtv_disk.bounce, (user_addr_t)(uintptr_t)vaddr, bytes_read);
+-- 
+2.52.0
+

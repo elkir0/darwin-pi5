@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# build-metal-macos.sh: build DarwinTV's Metal device bundle (DtvMetal.bundle) and its
+# discovery probe (dtv-metal-probe) for macOS 13.5+ (ADR 0013; Q119).
+#
+# --arch arm64 (the default) writes build/gpu/metal-macos/; --arch arm64e writes
+# build/gpu/metal-macos-arm64e/, the slice a WindowServer of Apple can load: dyld refuses
+# an arm64 image in an arm64e process, and Apple's WindowServer is arm64e on both routes
+# (macOS 13.5, m5-v22d; macOS 27.2.1); libdtv-air.dylib is built arm64e as well
+# (build-mesa.sh --macos-guest).
+#
+# The device source is the tvOS one, unshared by a copy: TARGET_OS_OSX switches the two
+# answers that differ (the -featureProfile default and the two _MTLDevice SPI methods,
+# -_setAcceleratorService: and -acceleratorPort) and nothing else.
+#
+# SPDX-License-Identifier: MIT
+
+set -euo pipefail
+
+usage() {
+	cat <<'EOF'
+Usage: scripts/build-metal-macos.sh [--arch arm64|arm64e] [--help]
+
+  --arch ARCH    Mach-O architecture of the bundle and the probe (default: arm64).
+                 arm64 writes build/gpu/metal-macos/, arm64e (with -mcpu=cortex-a76+pauth,
+                 as the other arm64e targets of the tree) build/gpu/metal-macos-arm64e/.
+
+Build the macOS Metal device bundle and the discovery probe, in <dir>:
+  - <dir>/DtvMetal.bundle/Contents/MacOS/DtvMetal  (ARCH MH_BUNDLE, ad-hoc signed)
+  - <dir>/DtvMetal.bundle/Contents/Info.plist       (platform MacOSX, min 13.0)
+  - <dir>/rw_null_air.h                             (Metal 3.0 / macOS 13.0 AIR, embedded)
+  - <dir>/dtv-metal-probe                           (ARCH MH_EXECUTE, ad-hoc signed)
+
+Requires Xcode with the MacOSX SDK and Metal toolchain (`xcrun --sdk macosx`).
+EOF
+}
+
+ARCH=arm64
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--arch)
+		if [ "$#" -lt 2 ]; then
+			echo "error: --arch needs a value (arm64 or arm64e)" >&2
+			exit 2
+		fi
+		ARCH="$2"
+		shift 2
+		;;
+	--arch=*)
+		ARCH="${1#--arch=}"
+		shift
+		;;
+	*)
+		echo "error: unknown argument: $1" >&2
+		usage >&2
+		exit 2
+		;;
+	esac
+done
+
+case "$ARCH" in
+arm64)
+	OUT_NAME=metal-macos
+	ARCH_TARGET=arm64-apple-macos13.0
+	ARCH_FLAGS=(-target "$ARCH_TARGET")
+	;;
+arm64e)
+	OUT_NAME=metal-macos-arm64e
+	ARCH_TARGET=arm64e-apple-macos13.0
+	# -mcpu=cortex-a76+pauth: the A76 of the board authenticates pointers and the rest of
+	# the arm64e userland of the tree is built the same way (build-mesa.sh --macos-guest
+	# builds libdtv-air.dylib with it).
+	ARCH_FLAGS=(-target "$ARCH_TARGET" -mcpu=cortex-a76+pauth)
+	;;
+*)
+	echo "error: unknown --arch: $ARCH (arm64 or arm64e)" >&2
+	exit 2
+	;;
+esac
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+METAL_SRC_DIR="$ROOT/tools/gpu/metal"
+DEVICE_SRC="$METAL_SRC_DIR/DtvMetalDevice.m"
+DRAWABLE_SRC="$METAL_SRC_DIR/drawable.m"
+RW_NULL_METAL="$METAL_SRC_DIR/rw_null.metal"
+PLIST_SRC="$METAL_SRC_DIR/Info-macos.plist"
+PROBE_SRC="$METAL_SRC_DIR/dtv_metal_probe.m"
+
+OUT_DIR="$ROOT/build/gpu/$OUT_NAME"
+BUNDLE_DIR="$OUT_DIR/DtvMetal.bundle"
+CONTENTS_DIR="$BUNDLE_DIR/Contents"
+BUNDLE_BIN="$CONTENTS_DIR/MacOS/DtvMetal"
+BUNDLE_PLIST="$CONTENTS_DIR/Info.plist"
+RW_NULL_AIR="$OUT_DIR/rw_null.air"
+RW_NULL_HDR="$OUT_DIR/rw_null_air.h"
+PROBE_BIN="$OUT_DIR/dtv-metal-probe"
+
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+CLANG="$(xcrun --sdk macosx -f clang)"
+METALLIB="$(xcrun --sdk macosx -f metallib)"
+# Use the metal binary alongside metallib in Metal.xctoolchain when present: on
+# Xcode 26/27, XcodeDefault.xctoolchain/usr/bin/metal is a shim that can fail to
+# locate the cryptex-mounted Metal toolchain under xcrun.
+METAL_SIBLING="$(dirname "$METALLIB")/metal"
+if [ -x "$METAL_SIBLING" ]; then
+	METAL="$METAL_SIBLING"
+else
+	METAL="$(xcrun --sdk macosx -f metal)"
+fi
+
+# -Wall -Wextra -Werror, no exception: the macOS SDK is the complete one
+# (IOKit.framework and Metal.tbd both present, so no .tbd stub is needed here),
+# and this source compiles clean under those warnings for it.
+MACOS_OBJC_FLAGS=(
+	-isysroot "$SDK"
+	"${ARCH_FLAGS[@]}"
+	-fno-objc-arc
+	-O2
+	-Wall
+	-Wextra
+	-Werror
+)
+
+MACOS_METAL_FLAGS=(
+	-isysroot "$SDK"
+	-std=metal3.0
+	-mmacosx-version-min=13.0
+)
+
+mkdir -p "$CONTENTS_DIR/MacOS"
+
+# 1. Compile rw_null.metal -> rw_null.air -> rw_null_air.h: the null fragment
+#    shader stand-in for dtvmetal_generic=2, embedded in the device as a C array.
+#    The AIR is architecture-independent; it is rebuilt in each output tree so that the
+#    device of one tree is compiled with nothing but its own files.
+echo "==> Building $RW_NULL_HDR (Metal 3.0 / macOS 13.0 AIR)"
+"$METAL" "${MACOS_METAL_FLAGS[@]}" -c "$RW_NULL_METAL" -o "$RW_NULL_AIR"
+python3 - "$RW_NULL_AIR" "$RW_NULL_HDR" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+rows = [", ".join(f"0x{b:02x}" for b in data[i : i + 16]) for i in range(0, len(data), 16)]
+with open(sys.argv[2], "w", encoding="utf-8") as f:
+    f.write("/* Generated from tools/gpu/metal/rw_null.metal by scripts/build-metal-macos.sh. */\n")
+    f.write("static const unsigned char rw_null_air[] = {\n\t" + ",\n\t".join(rows) + "\n};\n")
+    f.write(f"static const unsigned int rw_null_air_len = {len(data)}u;\n")
+PY
+
+# 2. Build the bundle's executable. Metal.framework of the macOS SDK exports
+#    _MTLDevice and the _MTL* base classes, so they link directly. libdtv-air.dylib
+#    is dlopen()ed at run time and must NOT be linked here: the device has to be
+#    accepted at discovery on a root where the library is absent.
+echo "==> Building $BUNDLE_BIN (macOS $ARCH MH_BUNDLE)"
+"$CLANG" "${MACOS_OBJC_FLAGS[@]}" \
+	-bundle \
+	-I"$METAL_SRC_DIR" \
+	-I"$OUT_DIR" \
+	-framework CoreFoundation \
+	-framework Foundation \
+	-framework IOKit \
+	-framework IOSurface \
+	-framework Metal \
+	-lobjc \
+	"$DEVICE_SRC" \
+	"$DRAWABLE_SRC" \
+	-o "$BUNDLE_BIN"
+
+cp "$PLIST_SRC" "$BUNDLE_PLIST"
+
+echo "==> Signing $BUNDLE_DIR"
+codesign --force --sign - "$BUNDLE_DIR"
+
+# 3. Build dtv-metal-probe (MH_EXECUTE). Same source as the tvOS probe; TARGET_OS_OSX
+#    selects the IOAccelerator match and the read-only property path.
+echo "==> Building $PROBE_BIN (macOS $ARCH MH_EXECUTE)"
+"$CLANG" "${MACOS_OBJC_FLAGS[@]}" \
+	-framework CoreFoundation \
+	-framework Foundation \
+	-framework IOKit \
+	-framework Metal \
+	-lobjc \
+	"$PROBE_SRC" \
+	-o "$PROBE_BIN"
+
+echo "==> Signing $PROBE_BIN"
+codesign --force --sign - "$PROBE_BIN"
+
+echo "==> Produced:"
+echo "    $BUNDLE_DIR"
+echo "    $PROBE_BIN"

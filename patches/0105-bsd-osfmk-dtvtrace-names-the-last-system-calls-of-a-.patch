@@ -1,0 +1,310 @@
+From 04550dc3f93d04cb8b56408f8f92dc50c6ce6cfc Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 12 Dec 2026 10:30:29 -0400
+Subject: [PATCH] bsd, osfmk: dtvtrace=<names>, the last system calls of a
+ named process, at a failed exit() and at a fault (M5)
+
+A daemon of the macOS route writes its complaints to os_log, which this
+image cannot compose, so the message of a failing branch is lost.
+dtvtrace=<names> keeps a ring of the 64 last BSD system calls of the
+named processes (code, first argument, the path when it is one, the
+answer) and prints it when one of them exits with a status other than 0
+or faults. It named WindowServer's EACCES under /var/folders and its
+EPERM on work_interval_ctl. Off unless the boot argument names a
+process; BCM2712 only.
+
+The path a line quotes is the first argument's or, for the calls relative to
+a directory descriptor (218 and 463 to 473, 475, 476 and 488 of
+syscalls.master), the second's; it keeps the first 127 bytes of a longer
+path instead of dropping it. On the macOS 27 route both hid WindowServer's
+next wall: its openat calls quoted nothing (m27-b31, m27-b32), until they
+named the logging preferences it reads (m27-b33).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ bsd/conf/files            |   1 +
+ bsd/dev/arm/systemcalls.c |   8 ++
+ bsd/kern/dtv_trace.c      | 194 ++++++++++++++++++++++++++++++++++++++
+ bsd/kern/kern_exit.c      |   8 ++
+ osfmk/kern/exception.c    |  13 +++
+ 5 files changed, 224 insertions(+)
+ create mode 100644 bsd/kern/dtv_trace.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 8619b83..c73a08a 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -412,6 +412,7 @@ bsd/kern/kern_crossarch.c		standard
+ bsd/kern/kern_cs.c			standard
+ bsd/kern/amfi_static.c			standard
+ bsd/kern/dtv_sample.c			standard
++bsd/kern/dtv_trace.c			standard
+ bsd/kern/kern_csr.c			optional config_csr
+ bsd/kern/kern_csr_nvram.c		standard
+ bsd/kern/kern_debug.c			standard
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 1abfbcd..ef1e4cb 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -227,6 +227,14 @@ unix_syscall(
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+ 
++	/* dtvtrace=<names>: the last calls of a named process (bsd/kern/dtv_trace.c). */
++	{
++		extern void dtv_trace_syscall(struct proc *, int, uint64_t, uint64_t, int64_t);
++
++		dtv_trace_syscall(proc, code, uthread->uu_arg[0], uthread->uu_arg[1],
++		    (error != 0) ? -(int64_t)error : (int64_t)uthread->uu_rval[0]);
++	}
++
+ #if CONFIG_MACF
+ skip_syscall:
+ #endif /* CONFIG_MACF */
+diff --git a/bsd/kern/dtv_trace.c b/bsd/kern/dtv_trace.c
+new file mode 100644
+index 0000000..5debb49
+--- /dev/null
++++ b/bsd/kern/dtv_trace.c
+@@ -0,0 +1,194 @@
++/*
++ * The last system calls of a named process, with dtvtrace=<names>: why a
++ * daemon of macOS stops where it does when nothing on the serial line says
++ * it.  A daemon that exits through a branch whose message goes to os_log
++ * leaves nothing to read: logd keeps the message, and composing it needs the
++ * format strings of every binary, which the image does not carry (the
++ * session of 2026-12-12 read no os_log line of WindowServer, and neither
++ * OS_ACTIVITY_DT_MODE=YES nor a plist that sends its stderr to /dev/console
++ * changed that).
++ *
++ * A process named by dtvtrace (comma separated; nothing is traced when the
++ * boot argument is absent) keeps a ring of its last DTV_TRACE_SLOTS system
++ * calls; when it calls exit() with a status other than 0, or when it faults
++ * and dtvcrash is on, the kernel prints the ring under the line "dtv trace:
++ * NAME[pid] ended(N), last K system calls", one line per call:
++ *
++ *     dtv trace: code 136 arg0 0x16f9e1b20 "/private/var/folders/.." -> -2
++ *
++ * code is the BSD call number (bsd/kern/syscalls.master), arg0 the first
++ * argument, quoted when it is a path that can be read from the caller, and
++ * the arrow the answer: the call's result, or minus the error it returned.
++ *
++ * Off unless dtvtrace names a process.  Diagnostic only; it reads arguments
++ * of the process it was asked to trace and writes nothing else.
++ */
++
++#include <sys/param.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/systm.h>
++#include <sys/uio.h>
++#include <pexpert/pexpert.h>
++
++#if defined(BCM2712)
++
++/* bsd/dev/arm/systemcalls.c, bsd/kern/kern_exit.c, osfmk/kern/exception.c.
++ * Not exported: the kernel's symbol set stays what it was. */
++__private_extern__ void dtv_trace_syscall(struct proc *, int, uint64_t, uint64_t,
++    int64_t);
++__private_extern__ void dtv_trace_dump(const char *, int, int);
++
++#define DTV_TRACE_SLOTS  64
++#define DTV_TRACE_PATH   128
++
++struct dtv_trace_entry {
++	int             pid;
++	int             code;
++	int64_t         result;
++	uint64_t        arg0;
++	uint64_t        arg1;
++	char            path[DTV_TRACE_PATH];
++};
++
++static char dtv_trace_names[128];
++static int dtv_trace_state;             /* 0 unread, 1 off, 2 on */
++static struct dtv_trace_entry dtv_trace_ring[DTV_TRACE_SLOTS];
++static unsigned int dtv_trace_head;
++static unsigned int dtv_trace_filled;
++
++static bool
++dtv_trace_wanted(const char *name)
++{
++	size_t n = strlen(name);
++
++	for (const char *t = dtv_trace_names; *t != '\0';) {
++		const char *end = strchr(t, ',');
++		size_t len = (end != NULL) ? (size_t)(end - t) : strlen(t);
++
++		if (n > 0 && len == n && strncmp(t, name, n) == 0) {
++			return true;
++		}
++		if (end == NULL) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++
++/*
++ * Called from bsd/dev/arm/systemcalls.c for every Unix system call, after it
++ * returned, with the call's number, its first two arguments and its answer:
++ * the result, or minus the error, as the caller will see it.
++ */
++__private_extern__ void
++dtv_trace_syscall(struct proc *p, int code, uint64_t arg0, uint64_t arg1, int64_t result)
++{
++	struct dtv_trace_entry *e;
++	char path[DTV_TRACE_PATH];
++
++	if (__improbable(dtv_trace_state == 0)) {
++		if (PE_parse_boot_argn("dtvtrace", dtv_trace_names, sizeof(dtv_trace_names)) &&
++		    dtv_trace_names[0] != '\0') {
++			dtv_trace_state = 2;
++			printf("dtv trace: %s, %d system calls before an exit\n",
++			    dtv_trace_names, DTV_TRACE_SLOTS);
++		} else {
++			dtv_trace_names[0] = '\0';
++			dtv_trace_state = 1;
++		}
++	}
++	if (dtv_trace_state != 2) {
++		return;
++	}
++	if (!dtv_trace_wanted(p->p_comm)) {
++		return;
++	}
++	path[0] = '\0';
++	/*
++	 * The first argument of a call that takes a path is the path's address;
++	 * of any other, a pointer to something that is not a string, and the copy
++	 * then fails or yields something that does not start with '/'.  Either
++	 * way nothing is claimed: the line quotes nothing.  The calls relative to a
++	 * directory descriptor (openat and the other *at calls of syscalls.master:
++	 * 218, 463 to 473, 475, 476 and 488) take the descriptor first and the path
++	 * second, so for those, and only those, the second argument is the one read.
++	 */
++	uint64_t path_arg = arg0;
++	if (code == 218 || (code >= 463 && code <= 473) || code == 475 ||
++	    code == 476 || code == 488) {
++		path_arg = arg1;
++	}
++	if (path_arg > 0x1000 && path_arg < 0x1000000000000ULL) {
++		vm_size_t copied = 0;
++
++		int error = copyinstr((user_addr_t)path_arg, path, sizeof(path), &copied);
++
++		if ((error == 0 && copied > 1) || error == ENAMETOOLONG) {
++			/* a longer path keeps its first DTV_TRACE_PATH - 1 bytes */
++			path[sizeof(path) - 1] = '\0';
++		} else {
++			path[0] = '\0';
++		}
++	}
++	e = &dtv_trace_ring[dtv_trace_head];
++	e->pid = proc_pid(p);
++	e->code = code;
++	e->result = result;
++	e->arg0 = arg0;
++	e->arg1 = arg1;
++	bcopy(path, e->path, sizeof(e->path));
++	dtv_trace_head = (dtv_trace_head + 1) % DTV_TRACE_SLOTS;
++	if (dtv_trace_filled < DTV_TRACE_SLOTS) {
++		dtv_trace_filled++;
++	}
++}
++
++/*
++ * Called from bsd/kern/kern_exit.c when a traced process exits with a status
++ * other than 0, and from osfmk/kern/exception.c when it faults: prints the
++ * ring, oldest first.  A fault passes minus its signal as the status.
++ */
++__private_extern__ void
++dtv_trace_dump(const char *name, int pid, int status)
++{
++	unsigned int first;
++
++	unsigned int shown = 0;
++
++	if (dtv_trace_state != 2 || dtv_trace_filled == 0) {
++		return;
++	}
++	if (!dtv_trace_wanted(name)) {
++		return;                 /* another process's ring stays as it is */
++	}
++	for (unsigned int i = 0; i < dtv_trace_filled; i++) {
++		if (dtv_trace_ring[(dtv_trace_head + DTV_TRACE_SLOTS - 1 - i) %
++		    DTV_TRACE_SLOTS].pid == pid) {
++			shown++;
++		}
++	}
++	printf("dtv trace: %s[%d] ended(%d), last %u of %u system calls\n",
++	    name, pid, status, shown, dtv_trace_filled);
++	first = (dtv_trace_head + DTV_TRACE_SLOTS - dtv_trace_filled) % DTV_TRACE_SLOTS;
++	for (unsigned int i = 0; i < dtv_trace_filled; i++) {
++		const struct dtv_trace_entry *e =
++		    &dtv_trace_ring[(first + i) % DTV_TRACE_SLOTS];
++
++		if (e->pid != pid) {
++			continue;
++		}
++		if (e->path[0] != '\0') {
++			printf("dtv trace: code %d \"%s\" -> %lld\n",
++			    e->code, e->path, e->result);
++		} else {
++			printf("dtv trace: code %d arg0 0x%llx arg1 0x%llx -> %lld\n",
++			    e->code, (unsigned long long)e->arg0,
++			    (unsigned long long)e->arg1, e->result);
++		}
++	}
++	dtv_trace_filled = 0;
++	dtv_trace_head = 0;
++}
++#endif /* BCM2712 */
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index cd26a21..711f5dd 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2101,6 +2101,14 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 				c = (*e == ',') ? e + 1 : e;
+ 			}
+ 		}
++		/*
++		 * dtvtrace=<name>[,<name>...]: the last system calls of a named process, printed
++		 * when it exits with a status other than 0 (bsd/kern/dtv_trace.c).
++		 */
++		if (WIFEXITED(rv) && WEXITSTATUS(rv) != 0 && p == current_proc()) {
++			extern void dtv_trace_dump(const char *, int, int);
++			dtv_trace_dump(p->p_comm, proc_getpid(p), WEXITSTATUS(rv));
++		}
+ 		if (WIFSIGNALED(rv) && WTERMSIG(rv) == SIGKILL && dtv_crash_enabled()) {
+ 			char *desc = PROC_HAS_EXITREASON(p) ?
+ 			    exit_reason_get_string_desc(p->p_exit_reason) : NULL;
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 8f6e893..0acd759 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -1044,6 +1044,19 @@ dtv_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcod
+ 	}
+ 	printf("%s\n", line);
+ 
++#if defined(BCM2712)
++	/*
++	 * A fault is as good a place as exit() to say what the process was
++	 * asking the kernel: the answer that led to the NULL pointer is in
++	 * the ring bsd/kern/dtv_trace.c keeps for the names dtvtrace selects.
++	 */
++	{
++		extern void dtv_trace_dump(const char *, int, int);
++
++		dtv_trace_dump(name, pid, -sig);
++	}
++#endif /* BCM2712 */
++
+ 	if (sig == 6 || sig == 5) {    /* SIGABRT or SIGTRAP */
+ 		dtv_crash_strings(name);
+ 	}
+-- 
+2.52.0
+

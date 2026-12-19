@@ -1,0 +1,32 @@
+From f4d9e38a8916fc24e21d866fa10649c692acae88 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:02:08 -0400
+Subject: [PATCH] libkern: ignore -Wnontrivial-memcall for OSDictionary.cpp
+
+clang 21 treats bcopy() as it treats memmove(), so it now checks what the pointers point
+to: OSDictionary.cpp compacts its array of dictEntry with bcopy, and dictEntry holds
+OSTaggedPtr objects, which are not trivially copyable. The copy of the raw entries is
+what the code means (the released references are dropped from a copy made before), so
+the file gets a per-file opt-out, as the other diagnostics of that list do.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ libkern/conf/Makefile.template | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/libkern/conf/Makefile.template b/libkern/conf/Makefile.template
+index 6ef0911..7bd9590 100644
+--- a/libkern/conf/Makefile.template
++++ b/libkern/conf/Makefile.template
+@@ -84,6 +84,8 @@ log.o_CWARNFLAGS_ADD += -Wno-implicit-int-conversion
+ scanf.o_CWARNFLAGS_ADD += -Wno-implicit-int-conversion
+ # -Wno-missing-prototypes
+ OSRuntime.cpo_CXXWARNFLAGS_ADD += -Wno-missing-prototypes
++# -Wno-nontrivial-memcall (clang 21 checks bcopy as it does memmove)
++OSDictionary.cpo_CXXWARNFLAGS_ADD += -Wno-nontrivial-memcall
+ # -Wno-shorten-64-to-32
+ OSKext.cpo_CXXWARNFLAGS_ADD += -Wno-shorten-64-to-32
+ OSUnserialize.cpo_CXXWARNFLAGS_ADD += -Wno-shorten-64-to-32
+-- 
+2.52.0
+

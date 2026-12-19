@@ -1,0 +1,42 @@
+#!/bin/sh
+# dtv-logread: a lab probe of the macOS 27 root (configs/macos-27/lab, read-only): the unified log the
+# guest's logd keeps, read in the guest with `log show` and printed on the console (Q143). `log stream`
+# needs diagnosticd, which is never spawned on this route (m27-b54); `log show` reads logd's store
+# (/private/var/db/diagnostics) and does not.
+#
+# The console a daemon gets early in the boot swallows its output for three to four minutes (m27-b40):
+# the probe waits DTV_LOGREAD_DELAY seconds (300 by default) before it writes anything, and keeps what it
+# prints in /private/var/tmp/dtv-logread.txt for the harvest of the root after the boot.
+/bin/sleep "${DTV_LOGREAD_DELAY:-300}"
+# into a file first, which scripts/harvest-boot.sh reads after the boot (/private/var/tmp), then on the console
+out=/private/var/tmp/dtv-logread.txt
+exec >"$out" 2>&1
+
+# prefix every line with a tag, so the probe's lines can be taken out of the serial log
+tag() { /usr/bin/sed "s/^/dtv logread $1: /"; }
+
+echo "dtv logread: begin $(/bin/date +%s)"
+/bin/ls -lnR /private/var/db/diagnostics /private/var/db/uuidtext 2>&1 | /usr/bin/sed -n '1,80p' | tag store
+/bin/launchctl print system/com.apple.logd 2>&1 | /usr/bin/sed -n '1,30p' | tag logd
+/bin/launchctl print system/com.apple.diagnosticd 2>&1 | /usr/bin/sed -n '1,30p' | tag diagnosticd
+# what the kernel answers when libxpc reads a client's entitlements (csops 0, 7 and 16; the servers of Q140, Q142
+# and logd_helper refuse their clients); dtv-csprobe tags its own lines
+/usr/local/bin/dtv-csprobe logd logd_helper runningboardd WindowServer opendirectoryd loginwindow 2>&1
+# TimeSync's services in the registry (Q141): the daemon service comes from IOgPTPPlugin, the clock manager
+# registers once it finds an Ethernet interface with a MAC address
+for class in IOTimeSyncRootService IOTimeSyncClockManager IOTimeSyncDaemonService; do
+    /usr/sbin/ioreg -r -d 1 -c "$class" 2>&1 | /usr/bin/sed -n '1,3p' | tag ioreg
+done
+
+# every error and fault of the boot, whatever process wrote it
+/usr/bin/log show --last 15m --style compact \
+    --predicate 'messageType == error OR messageType == fault' 2>&1 |
+    /usr/bin/sed -n '1,600p' | tag errors
+
+# the daemons of the open walls, at every level (Q140 opendirectoryd, Q141 clocksyncd, Q142 runningboardd)
+/usr/bin/log show --last 15m --style compact --info --debug \
+    --predicate 'process IN {"WindowServer", "runningboardd", "opendirectoryd", "clocksyncd", "logd", "diagnosticd"}' 2>&1 |
+    /usr/bin/sed -n '1,2000p' | tag daemons
+echo "dtv logread: end $(/bin/date +%s)"
+exec >/dev/console 2>&1
+/bin/cat "$out"

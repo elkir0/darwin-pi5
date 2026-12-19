@@ -1,0 +1,56 @@
+From 7763c2e9cb99423f1a41911e3f6e4fc83ed1e2ff Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 09:50:03 -0400
+Subject: [PATCH 146/147] build: the macOS variant of the kernel is built with
+ CONFIG_FIRMLINKS=1, so a volume of APFS's volume group can carry firmlinks
+ (ADR 0023)
+
+macOS mounts its Data volume through firmlinks: /usr/share/firmlinks of
+the System volume links /Applications, /Library, /Users, /private,
+/usr/local and the rest to their directories on Data, and the whole
+userland reaches Data through them. The macOS variant of this kernel
+did not select CONFIG_FIRMLINKS, so vnode_setasfirmlink() answered
+ENOTSUP (bsd/vfs/vfs_cache.c), the mount of Data logged
+"get_firmlink_target: vnode_setasfirmlink failed with error 45", and
+Apple's apfs kext then called vnode_put() on a null vnode inside a
+namei lookup: "Kernel data abort at pc _vnode_put+0x34" (m27-vg-04).
+
+With DTV_KEXT_ABI_MACOSX=1, DTV_KEXT_ABI_FLAGS gains
+-DCONFIG_FIRMLINKS=1. The embedded build is left as it is.
+
+Measured: with this kernel the guest mounts Data in the volume group
+and the firmlinks resolve; the volume group pass ends at "CPU halted"
+with its 36 owners in place (m27-vg-05 to m27-vg-08).
+
+Signed-off-by: x <x@x>
+---
+ makedefs/MakeInc.def | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 8c8c7d7..5557976 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -105,7 +105,18 @@ MACHINE_FLAGS_ARM64_BCM2712 = -DARM64_BOARD_CONFIG_BCM2712	-mcpu=cortex-a76
+ # embedded build is the default one and stays as it is.
+ #
+ ifeq ($(DTV_KEXT_ABI_MACOSX),1)
+-DTV_KEXT_ABI_FLAGS = -DDARWIN_TV_KEXT_ABI_MACOSX
++#
++# DarwinTV (ADR 0023): macOS mounts its Data volume through firmlinks, and its
++# whole userland reaches Data through them (/Users, /private, /Applications,
++# /Library, /usr/local, ...): on APFS, apfs_boot_util and the mount of Data
++# link each one of /usr/share/firmlinks to its directory on Data.  Without
++# CONFIG_FIRMLINKS the kernel answers vnode_setasfirmlink() with ENOTSUP
++# (bsd/vfs/vfs_cache.c), the mount of Data reports
++# "get_firmlink_target: vnode_setasfirmlink failed with error 45" and Apple's
++# apfs kext then calls vnode_put() on a null vnode inside a namei lookup:
++# "Kernel data abort at pc _vnode_put+0x34, lr <apfs>" (m27-vg-04).
++#
++DTV_KEXT_ABI_FLAGS = -DDARWIN_TV_KEXT_ABI_MACOSX -DCONFIG_FIRMLINKS=1
+ endif
+ 
+ 
+-- 
+2.52.0
+

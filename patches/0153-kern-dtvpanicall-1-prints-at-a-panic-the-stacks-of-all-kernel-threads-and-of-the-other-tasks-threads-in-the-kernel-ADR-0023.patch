@@ -1,0 +1,250 @@
+From 777c4a842a4ff34bf5d842952b373da33cd6a84f Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 153/157] kern: dtvpanicall=1 prints, at a panic, the stacks of
+ all kernel threads and of the other tasks' threads in the kernel (ADR 0023)
+
+A boot that hangs and then panics on a timeout ("Failed to mount root
+device") shows only the stack of the thread that panics. With
+dtvpanicall=1 the panic log also gets one line per thread: thread,
+task, state, wait event, continuation and up to 24 frames, 256 threads
+at most; kernel_task first, then the threads of the other tasks that
+are in the kernel. The frames of a thread switched out come from its
+saved state through machine_trace_thread64(), those of the current
+thread from OSBacktrace(); task->threads and tasks are walked as the
+queues of method 2 of kern/queue.h. Without the argument nothing
+changes. Under DARWIN_TV_KEXT_ABI_MACOSX.
+
+Measured: 50 threads printed at the root-mount hang of m27-mu-19, which
+named the deadlock of Q177 (an APFS thread in waitForMatchingService
+holding APFS's mutex).
+
+Signed-off-by: x <x@x>
+---
+ osfmk/kern/debug.c | 196 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 196 insertions(+)
+
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 0bc324c..8071bd5 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -368,6 +368,10 @@ TUNABLE(unsigned int, debug_boot_arg, "debug", 0);
+ /* DarwinTV: dtvcrash=1 also prints the panicking thread's backtrace (below). */
+ static TUNABLE(unsigned int, dtv_panic_backtrace, "dtvcrash", 0);
+ #endif /* BCM2712 */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* DarwinTV (ADR 0023): dtvpanicall=1 also prints one line per thread of every task (below). */
++static TUNABLE(unsigned int, dtv_panic_all, "dtvpanicall", 0);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ TUNABLE_DEV_WRITEABLE(unsigned int, verbose_panic_flow_logging, "verbose_panic_flow_logging", 0);
+ 
+@@ -1220,6 +1224,185 @@ panic_get_thread_proc_task(struct thread *thread, struct task **task, struct pro
+ 	return true;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV (ADR 0023): with dtvpanicall=1, a panic prints, after the backtrace of
++ * the panicking thread, one line per thread of every task of the kernel:
++ *
++ *   dtv panic: thread 0x<thread> task <name or pid> state <state> wait <wait_event or 0> frames: <pc ...>
++ *
++ * kernel_task first, then the tasks of the `tasks` queue; for the other tasks
++ * only their threads in kernel mode (a thread switched out in user mode has
++ * pc_was_in_userspace set in its saved state and no kernel frame to walk).
++ * The stack of a blocked thread is read from its saved switch context -- the
++ * fp/lr at the top of its kernel stack, or the kpcb while it sits in the
++ * debugger -- the way machine_trace_thread64() (osfmk/kdp/ml/arm/kdp_machdep.c,
++ * the stackshot's own backtrace of the other threads) reads it; the panicking
++ * thread itself is walked with OSBacktrace(), like the dtvcrash=1 line above.
++ * The panic path is restricted: no allocation, no blocking lock -- the task
++ * and thread queues are walked without their locks (the other CPUs are not
++ * stopped yet at this point of the panic path), every pointer is checked with
++ * ml_validate_nofault() before it is dereferenced, and the stack walk itself
++ * only reads addresses that machine_trace_thread_validate_kva() accepts.
++ * At most 256 threads, 24 frames each; the addresses are printed slid, in the
++ * same split format as the dtvcrash=1 line.
++ */
++#define DTV_PANIC_ALL_MAX_THREADS 256
++#define DTV_PANIC_ALL_MAX_FRAMES  24
++
++extern int machine_trace_thread64(thread_t thread, char *tracepos, char *tracebound,
++    int nframes, uint32_t *thread_trace_flags);
++
++static void
++dtv_panic_print_addr(uint64_t addr)
++{
++	/* a release kernel's panic log redacts anything that looks like a kernel
++	 * pointer (<ptr>): the high and low halves apart, like the line above */
++	paniclog_append_noflush("%08x_%08x", (uint32_t)(addr >> 32), (uint32_t)addr);
++}
++
++static int
++dtv_panic_task_pid(task_t task)
++{
++	if (!ml_validate_nofault((vm_offset_t)task, sizeof(*task))) {
++		return -1;
++	}
++	if (!ml_validate_nofault((vm_offset_t)task->task_tokens, sizeof(*task->task_tokens))) {
++		return -1;
++	}
++	return task_pid(task);
++}
++
++/* is this thread of a non-kernel task in kernel mode? */
++static bool
++dtv_panic_thread_in_kernel(thread_t thread)
++{
++	if (thread->kernel_stack == 0) {
++		return thread->continuation != NULL;
++	}
++	struct arm_saved_state *kpcb = thread->machine.kpcb;
++	if (kpcb != NULL) {
++		return ml_validate_nofault((vm_offset_t)kpcb, sizeof(*kpcb));
++	}
++	vm_offset_t kstackptr = (vm_offset_t)thread->machine.kstackptr;
++	if (!ml_validate_nofault(kstackptr, sizeof(struct thread_kernel_state))) {
++		return false;
++	}
++	return !thread_get_kernel_state(thread)->machine.ss.pc_was_in_userspace;
++}
++
++static void
++dtv_panic_print_thread(thread_t thread, task_t task)
++{
++	void *bt[DTV_PANIC_ALL_MAX_FRAMES];
++	unsigned int nframes = 0;
++
++	if (!ml_validate_nofault((vm_offset_t)thread, sizeof(*thread))) {
++		return;
++	}
++
++	if (thread == current_thread()) {
++		nframes = OSBacktrace(bt, DTV_PANIC_ALL_MAX_FRAMES);
++	} else if (thread->kernel_stack != 0) {
++		struct arm_saved_state *kpcb = thread->machine.kpcb;
++		bool have_saved_state;
++
++		if (kpcb != NULL) {
++			have_saved_state = ml_validate_nofault((vm_offset_t)kpcb, sizeof(*kpcb));
++		} else {
++			have_saved_state = ml_validate_nofault((vm_offset_t)thread->machine.kstackptr,
++			    sizeof(struct thread_kernel_state));
++		}
++		if (have_saved_state) {
++			int nbytes = machine_trace_thread64(thread, (char *)bt,
++			    (char *)(bt + DTV_PANIC_ALL_MAX_FRAMES), DTV_PANIC_ALL_MAX_FRAMES, NULL);
++			if (nbytes > 0) {
++				nframes = (unsigned int)nbytes / sizeof(uint64_t);
++				/* machine_trace_thread64 unslides the frames; print them slid,
++				 * like the dtvcrash=1 line above */
++				for (unsigned int i = 0; i < nframes; i++) {
++					uint64_t a = (uint64_t)(uintptr_t)bt[i];
++					uint64_t slid = (uint64_t)VM_KERNEL_SLIDE(a);
++					bt[i] = (void *)(uintptr_t)(slid != 0 ? slid : a);
++				}
++			}
++		}
++	}
++
++	paniclog_append_noflush("dtv panic: thread 0x");
++	dtv_panic_print_addr((uint64_t)(uintptr_t)thread);
++	if (task == kernel_task) {
++		paniclog_append_noflush(" task kernel_task");
++	} else {
++		paniclog_append_noflush(" task %d", dtv_panic_task_pid(task));
++	}
++	paniclog_append_noflush(" state 0x%x wait ", (unsigned int)thread->state);
++	if (thread->wait_event == 0) {
++		paniclog_append_noflush("0");
++	} else {
++		dtv_panic_print_addr((uint64_t)thread->wait_event);
++	}
++	paniclog_append_noflush(" cont ");
++	dtv_panic_print_addr((uint64_t)(uintptr_t)thread->continuation);
++	paniclog_append_noflush(" frames:");
++	for (unsigned int i = 0; i < nframes; i++) {
++		paniclog_append_noflush(" ");
++		dtv_panic_print_addr((uint64_t)(uintptr_t)bt[i]);
++	}
++	paniclog_append_noflush("\n");
++}
++
++static unsigned int
++dtv_panic_print_task_threads(task_t task, bool kernel_task_threads, unsigned int printed)
++{
++	/*
++	 * task->threads is a queue of method 2 of kern/queue.h (queue_enter/queue_iterate):
++	 * its links point at the threads themselves, not at their task_threads field.
++	 */
++	thread_t thread = (thread_t)(void *)queue_first(&task->threads);
++
++	while (!queue_end(&task->threads, (queue_entry_t)(void *)thread) &&
++	    printed < DTV_PANIC_ALL_MAX_THREADS) {
++		if (!ml_validate_nofault((vm_offset_t)thread, sizeof(*thread))) {
++			break;
++		}
++		thread_t next = (thread_t)(void *)queue_next(&thread->task_threads);
++		if (kernel_task_threads || dtv_panic_thread_in_kernel(thread)) {
++			dtv_panic_print_thread(thread, task);
++			printed++;
++		}
++		thread = next;
++	}
++	return printed;
++}
++
++static void __attribute__((noinline))
++dtv_panic_print_all_threads(void)
++{
++	unsigned int printed = 0;
++
++	/* kernel_task first */
++	if (kernel_task != NULL && ml_validate_nofault((vm_offset_t)kernel_task, sizeof(*kernel_task))) {
++		printed = dtv_panic_print_task_threads(kernel_task, true, printed);
++	}
++
++	/* tasks is a queue of method 2 as well (queue_enter(&tasks, task, task_t, tasks)) */
++	task_t task = (task_t)(void *)queue_first(&tasks);
++	while (!queue_end(&tasks, (queue_entry_t)(void *)task) && printed < DTV_PANIC_ALL_MAX_THREADS) {
++		if (!ml_validate_nofault((vm_offset_t)task, sizeof(*task))) {
++			break;
++		}
++		task_t next = (task_t)(void *)queue_next(&task->tasks);
++		if (task == kernel_task) {
++			task = next;
++			continue;
++		}
++		printed = dtv_panic_print_task_threads(task, false, printed);
++		task = next;
++	}
++	paniclog_append_noflush("dtv panic: %u threads printed\n", printed);
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #if defined (__x86_64__)
+ /*
+  * panic_with_thread_context() is used on x86 platforms to specify a different thread that should be backtraced in the paniclog.
+@@ -1299,6 +1482,19 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ 	}
+ #endif /* BCM2712 */
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): with dtvpanicall=1, after the panicking thread's
++	 * backtrace above, print one line per thread of every task of the kernel
++	 * (dtv_panic_print_all_threads(), defined above): where each thread is
++	 * blocked, when the panic only shows the panicking thread.  The addresses
++	 * give away the kernel's slide, so they are printed only when asked
++	 * (docs/security-debt.md); without the argument the panic path is Apple's.
++	 */
++	if (dtv_panic_all != 0 && CPUDEBUGGERCOUNT == 0) {
++		dtv_panic_print_all_threads();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	/* optionally call sync, to reduce lost logs on restart, avoid on recursive panic. Unsafe due to unbounded sync() duration */
+ 	if ((panic_options_mask & DEBUGGER_OPTION_SYNC_ON_PANIC_UNSAFE) && (CPUDEBUGGERCOUNT == 0)) {
+ 		sync_internal();
+-- 
+2.52.0
+

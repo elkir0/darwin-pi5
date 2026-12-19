@@ -1,0 +1,590 @@
+From 62cfa2e46979fe3f5b2105beb3690f96998cc603 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 15:06:01 -0400
+Subject: [PATCH] pexpert/arm: GICv2 gives each shared peripheral interrupt to
+ its handler
+
+Patch 0021 brought the timer's interrupt to rtclock_intr() through the
+GICv2 of the BCM2712, and nothing else was enabled: no driver of this
+board could take an interrupt.  The IRQ entry of pexpert/arm/pe_gicv2.c
+now serves the shared peripheral interrupts (SPIs) as well.
+
+On this platform ml_install_interrupt_handler() fills one record per CPU,
+not one per source (osfmk/arm/cpu_data_internal.h), and sleh_irq() calls
+the CPU's one handler for every IRQ (osfmk/arm64/sleh.c).  The handler the
+controller installs, gicv2_interrupt(), still reads GICC_IAR and writes
+GICC_EOIR, and still gives the timer to rtclock_intr() exactly as before.
+For any other interrupt it keeps a record by interrupt ID, with the five
+values of the CPU's (nub, source, target, refCon, handler), and calls it
+as sleh_irq() calls the CPU's.
+
+pexpert/pexpert/arm/gicv2.h is what a driver calls (ARM IHI 0048B.b):
+
+- pe_gicv2_configure(node, source, priority, &intid) reads the `source`-th
+  triple of cells in the "interrupts" of a node whose "interrupt-parent"
+  is the controller.  The first cell says 0 for an interrupt the CPUs
+  share, which the GIC numbers from ID32 (section 2.2.1); the third is
+  the trigger, 1 for the rising edge and 4 for the high level, and no
+  other is taken.  The interrupt is disabled, as its trigger must be
+  written (4.3.13), then it gets a byte of GICD_IPRIORITYR (4.3.11), a
+  byte of GICD_ITARGETSR (4.3.12) and the bit of GICD_ICFGR, its pending
+  state is cleared (4.3.8), and it is left disabled.
+- pe_gicv2_install(intid, nub, source, target, handler, refCon),
+  pe_gicv2_enable(intid), which fails when the Set-Enable bit does not
+  read back (4.3.5), pe_gicv2_disable(intid) and
+  pe_gicv2_clear_pending(intid).
+
+Where a shared interrupt goes is read from the Distributor at bring-up:
+the CPU targets fields of GICD_ITARGETSR0 to GICD_ITARGETSR7 return the
+processor that reads them (4.3.12), and the field of a Group 0 interrupt
+reads 0 to a Non-secure access, so they are read until one does not.
+Nothing is an address or an interrupt number: all of it comes from the
+device tree, as in 0021.
+
+Left alone: GICD_IGROUPR is not written for a shared interrupt (its
+group is what the firmware left; the write of 0021 for the timer is
+untouched), the interrupts private to a CPU other than the timer, the
+software-generated interrupts, and every CPU but the boot one.  A shared
+interrupt that arrives with no handler is disabled at the Distributor
+instead of being acknowledged again: a level-sensitive one would never
+stop.
+
+Under QEMU 11.1.0 (-M virt,gic-version=2, cortex-a76), with no client of
+the new functions yet, the kernel boots as the one of 854cbeb: the prompt
+at +0.511 s (the baseline: +0.532 s), "dtv-echo 3 interrupts" answered,
+and dtv-page at "wrote 163840 pages of 16 KiB ... read them back, 0
+wrong ... ok".  pe_gicv2.c compiles with the kernel's -Weverything
+-Werror, and with -Wall -Wextra added.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ pexpert/arm/pe_gicv2.c       | 310 ++++++++++++++++++++++++++++++++---
+ pexpert/pexpert/arm/Makefile |   1 +
+ pexpert/pexpert/arm/gicv2.h  | 103 ++++++++++++
+ 3 files changed, 389 insertions(+), 25 deletions(-)
+ create mode 100644 pexpert/pexpert/arm/gicv2.h
+
+diff --git a/pexpert/arm/pe_gicv2.c b/pexpert/arm/pe_gicv2.c
+index cff6bcb..49fc7aa 100644
+--- a/pexpert/arm/pe_gicv2.c
++++ b/pexpert/arm/pe_gicv2.c
+@@ -1,28 +1,41 @@
+ /*
+- * GICv2 for the BCM2712: the interrupt controller's part in the timer.
++ * GICv2 for the BCM2712: the interrupt controller's part in the timer, and
++ * the shared peripheral interrupts of the drivers.
+  *
+  * The BCM2712 takes its interrupts through an ARM Generic Interrupt
+  * Controller of architecture version 2 (ARM IHI 0048B.b), a GIC-400: a
+  * Distributor (GICD) that every CPU shares and a CPU interface (GICC) per
+  * CPU.  XNU programs the architectural timer itself (CNTV_TVAL_EL0, in
+  * osfmk/arm64/machine_routines.c) and serves it in rtclock_intr().  What no
+- * code of this release does on this board is carry the timer's signal to
+- * that function.  That is what this file adds, for one interrupt: the
+- * timer's, which the SoC gives each CPU as a private peripheral interrupt.
++ * code of this release does on this board is carry an interrupt to that
++ * function, or a peripheral's to a driver.  That is what this file adds:
++ * the timer's, which the SoC gives each CPU as a private peripheral
++ * interrupt, and the shared peripheral interrupts (SPIs) of the devices of
++ * the device tree.
+  *
+- * It is delivered as an IRQ.  FIQEn is left at 0, so the CPU interface
+- * signals the interrupt on its IRQ line (IHI 0048B.b, Table 4-31);
+- * fleh_irq() calls the handler that ml_install_interrupt_handler() stored
+- * (osfmk/arm64/locore.s, osfmk/arm64/sleh.c); the handler acknowledges the
+- * interrupt at the CPU interface, runs rtclock_intr() and writes end of
+- * interrupt.  Nothing changes in osfmk.  The other way, a FIQ through
+- * sleh_fiq() as on Apple's controllers, needs that acknowledge and that end
+- * of interrupt inside sleh_fiq() itself.
++ * Both are delivered as IRQs.  FIQEn is left at 0, so the CPU interface
++ * signals them on its IRQ line (IHI 0048B.b, Table 4-31); fleh_irq() calls
++ * the handler that ml_install_interrupt_handler() stored (osfmk/arm64/locore.s,
++ * osfmk/arm64/sleh.c); that handler acknowledges the interrupt at the CPU
++ * interface, serves it and writes end of interrupt.  Nothing changes in
++ * osfmk.  The other way, a FIQ through sleh_fiq() as on Apple's controllers,
++ * needs that acknowledge and that end of interrupt inside sleh_fiq() itself.
++ *
++ * On this platform ml_install_interrupt_handler() fills one record per CPU,
++ * not one per source (osfmk/arm/cpu_data_internal.h), and sleh_irq() calls
++ * the CPU's one handler for every IRQ.  The timer is served in that handler.
++ * For a shared interrupt the handler keeps the record of each interrupt by
++ * its ID and calls it with the same five values, as if the record were the
++ * CPU's: what a driver installs (pexpert/pexpert/arm/gicv2.h).
++ *
++ * What this file leaves alone: the group of a shared interrupt, which is
++ * never written (GICD_IGROUPR, 4.3.4), the interrupts private to a CPU
++ * other than the timer, and every CPU but the boot one.
+  *
+  * Nothing here is an address or an interrupt number: the register blocks
+  * come from the interrupt-controller node of the device tree and the
+- * interrupt from its timer node.  Register offsets and bit meanings cite
+- * ARM IHI 0048B.b.
++ * interrupts from the nodes of the devices.  Register offsets and bit
++ * meanings cite ARM IHI 0048B.b.
+  */
+ 
+ #include <stdint.h>
+@@ -30,6 +43,7 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/arm64/board_config.h>
++#include <pexpert/arm/gicv2.h>
+ #include <machine/machine_routines.h>
+ 
+ #if defined(BCM2712)
+@@ -45,7 +59,9 @@ extern void rtclock_intr(unsigned int is_user_context);
+  * Table 4-2 for the CPU interface.  The registers that hold one bit, or one
+  * field, per interrupt are indexed by the interrupt: the register number is
+  * the interrupt ID divided by the number of interrupts a register holds, and
+- * its offset is that number times four.
++ * its offset is that number times four.  GICD_IPRIORITYR and GICD_ITARGETSR
++ * hold one byte an interrupt and are byte-accessible (4.3.11, 4.3.12): the
++ * byte of an interrupt is at the offset of the register plus its ID.
+  */
+ enum {
+ 	GICD_CTLR       = 0x000,  /* Distributor Control Register */
+@@ -55,7 +71,8 @@ enum {
+ 	GICD_ICENABLER  = 0x180,  /* Interrupt Clear-Enable Registers, 32 interrupts each */
+ 	GICD_ICPENDR    = 0x280,  /* Interrupt Clear-Pending Registers, 32 interrupts each */
+ 	GICD_ICACTIVER  = 0x380,  /* Interrupt Clear-Active Registers, 32 interrupts each */
+-	GICD_IPRIORITYR = 0x400,  /* Interrupt Priority Registers, 4 interrupts each */
++	GICD_IPRIORITYR = 0x400,  /* Interrupt Priority Registers, one byte an interrupt */
++	GICD_ITARGETSR  = 0x800,  /* Interrupt Processor Targets Registers, one byte an interrupt */
+ 	GICD_ICFGR      = 0xC00,  /* Interrupt Configuration Registers, 16 interrupts each */
+ 	GICD_PIDR2      = 0xFE8,  /* Peripheral ID2 Register (Table 4-25) */
+ 
+@@ -82,24 +99,56 @@ enum {
+ #define GICC_IAR_INTID_MASK          0x3FFu
+ #define GIC_INTID_SPECIAL_FIRST      1020u         /* Section 3.2.5: 1020-1023 are special IDs */
+ 
+-/* Section 2.2.1: the IDs of the interrupts private to a CPU interface */
++/*
++ * Section 2.2.1: the IDs of the interrupts private to a CPU interface, and
++ * of those the CPUs share.
++ */
+ #define GIC_INTID_PPI_FIRST          16u
+ #define GIC_INTID_PPI_LAST           31u
++#define GIC_INTID_SPI_FIRST          32u
++#define GIC_INTID_SPI_LAST           1019u
+ 
+ #define GIC_INTID_OFFSET(id, per)    (4u * ((id) / (per)))
+ #define GIC_INTID_BIT(id, per)       (1u << ((id) % (per)))
+ 
++/* GICD_ICFGR, Table 4-18: for an interrupt, the second bit of its field says edge-triggered */
++#define GIC_INTID_ICFG_EDGE(id)      (1u << (2 * ((id) % 16) + 1))
++
+ #define GIC_TIMER_PRIORITY           0x80u
+ #define GICC_PMR_LOWEST_PRIORITY     0xFFu
+ 
+-static vm_offset_t        gicd_base;
+-static vm_offset_t        gicc_base;
+-static uint32_t           timer_intid;
++/* The three cells an interrupt of this controller takes in the device tree */
++#define GIC_DT_CELLS                 3u
++#define GIC_DT_TYPE_SPI              0u            /* shared by the CPUs; 1 is private to one */
++#define GIC_DT_TRIGGER_EDGE          1u            /* the rising edge */
++#define GIC_DT_TRIGGER_LEVEL         4u            /* the high level */
++
++/*
++ * What the IRQ entry calls for one interrupt: the five values
++ * ml_install_interrupt_handler() stores for the handler of a CPU, kept per
++ * shared interrupt.
++ */
++struct gicv2_vector {
++	void *                nub;
++	int                   source;
++	void *                target;
++	void *                refCon;
++	IOInterruptHandler    handler;
++};
+ 
+-/* Interrupts this file routed and interrupts it did not expect, for whoever asks through the debugger. */
+-static uint32_t           timer_irqs;
+-static uint32_t           spurious_irqs;
+-static uint32_t           unexpected_irqs;
++static vm_offset_t         gicd_base;
++static vm_offset_t         gicc_base;
++static uint32_t            timer_intid;
++static uint32_t            intids;              /* the interrupts the Distributor implements */
++static uint32_t            controller_phandle;  /* AAPL,phandle of the node of the controller */
++static uint8_t             cpu_targets;         /* this CPU, in the byte that says where an interrupt goes */
++static struct gicv2_vector gicv2_vectors[GIC_INTID_SPI_LAST - GIC_INTID_SPI_FIRST + 1];
++
++/* Interrupts this file served and interrupts it did not expect, for whoever asks through the debugger. */
++static uint32_t            timer_irqs;
++static uint32_t            spi_irqs;
++static uint32_t            spurious_irqs;
++static uint32_t            unexpected_irqs;
+ 
+ static uint32_t
+ gicd_read32(vm_offset_t offset)
+@@ -113,6 +162,18 @@ gicd_write32(vm_offset_t offset, uint32_t value)
+ 	*(volatile uint32_t *)(gicd_base + offset) = value;
+ }
+ 
++static uint8_t
++gicd_read8(vm_offset_t offset)
++{
++	return *(volatile uint8_t *)(gicd_base + offset);
++}
++
++static void
++gicd_write8(vm_offset_t offset, uint8_t value)
++{
++	*(volatile uint8_t *)(gicd_base + offset) = value;
++}
++
+ static uint32_t
+ gicc_read32(vm_offset_t offset)
+ {
+@@ -138,6 +199,45 @@ gicv2_property(DTEntry entry, const char * name, unsigned int size)
+ 	return prop;
+ }
+ 
++/* Whether the controller serves this interrupt: one it implements, shared by the CPUs. */
++static bool
++gicv2_is_spi(uint32_t intid)
++{
++	return intid >= GIC_INTID_SPI_FIRST && intid <= GIC_INTID_SPI_LAST && intid < intids;
++}
++
++/*
++ * Give a shared interrupt to the handler installed for it.  Runs with
++ * interrupts masked, as the handler of the CPU does.
++ */
++static void
++gicv2_dispatch(uint32_t intid)
++{
++	struct gicv2_vector *   vector;
++
++	if (!gicv2_is_spi(intid)) {
++		/* A software-generated interrupt, or one private to a CPU and not the timer: none of the drivers. */
++		unexpected_irqs++;
++		return;
++	}
++
++	vector = &gicv2_vectors[intid - GIC_INTID_SPI_FIRST];
++	if (vector->handler == NULL) {
++		/*
++		 * Enabled with no handler: nothing would end what asserts
++		 * it, and a level-sensitive interrupt would be acknowledged
++		 * again at once.  It is not forwarded again; a driver
++		 * installs the handler before it enables the interrupt.
++		 */
++		unexpected_irqs++;
++		pe_gicv2_disable(intid);
++		return;
++	}
++
++	spi_irqs++;
++	vector->handler(vector->target, vector->refCon, vector->nub, vector->source);
++}
++
+ /*
+  * The handler of every IRQ the CPU interface signals: osfmk/arm64/sleh.c
+  * sleh_irq() calls it with interrupts masked.
+@@ -156,7 +256,7 @@ gicv2_interrupt(void * target __unused, void * refCon __unused, void * nub __unu
+ 		spurious_irqs++;
+ 		return;
+ 	} else {
+-		unexpected_irqs++;
++		gicv2_dispatch(intid);
+ 	}
+ 
+ 	/* For every valid interrupt ID read, a matching write (IHI 0048B.b, GICC_EOIR). */
+@@ -287,6 +387,27 @@ pe_gicv2_init(void)
+ 		    (unsigned long)gicd_phys, timer_intid);
+ 	}
+ 
++	/*
++	 * What the drivers need of the controller:
++	 *
++	 * - the interrupts it implements, which bound what it can be asked for;
++	 * - the node a device names as the parent of its interrupts;
++	 * - this CPU in the byte that says where a shared interrupt goes.  The
++	 *   fields of GICD_ITARGETSR0 to GICD_ITARGETSR7, those of the
++	 *   interrupts private to the CPUs, are read-only and return the
++	 *   processor that reads them (4.3.12).  To a Non-secure access the
++	 *   field of a Group 0 interrupt reads as 0, so they are read until
++	 *   one does not.
++	 */
++	intids = 32 * registers;
++	controller_phandle = phandle;
++	cpu_targets = 0;
++	for (n = 0; n < GIC_INTID_SPI_FIRST; n++) {
++		if ((cpu_targets = gicd_read8(GICD_ITARGETSR + n)) != 0) {
++			break;
++		}
++	}
++
+ 	printf("BCM2712: GICv2 distributor 0x%lx, CPU interface 0x%lx: up to %u interrupts, %u CPU interfaces, security extensions %u; timer interrupt %u on the IRQ line\n",
+ 	    (unsigned long)gicd_phys, (unsigned long)gicc_phys,
+ 	    32 * registers,
+@@ -295,4 +416,143 @@ pe_gicv2_init(void)
+ 	    timer_intid);
+ }
+ 
++kern_return_t
++pe_gicv2_configure(DTEntry device, unsigned int source, uint8_t priority, uint32_t * intid)
++{
++	void const *         prop;
++	unsigned int         size;
++	uint32_t const *     cells;
++	uint32_t             id;
++	uint32_t             offset;
++	uint32_t             edge;
++	boolean_t            state;
++	kern_return_t        result = KERN_SUCCESS;
++
++	/* Not up, or silent on where this CPU is: nothing can be routed. */
++	if (gicd_base == 0 || cpu_targets == 0) {
++		return KERN_FAILURE;
++	}
++
++	/* In the cells of this controller, as the interrupt of the timer is. */
++	if (SecureDTGetProperty(device, "interrupt-parent", &prop, &size) != kSuccess ||
++	    size != sizeof(uint32_t) ||
++	    *(uint32_t const *)prop != controller_phandle) {
++		return KERN_FAILURE;
++	}
++	if (SecureDTGetProperty(device, "interrupts", &prop, &size) != kSuccess ||
++	    size < (source + 1) * GIC_DT_CELLS * sizeof(uint32_t)) {
++		return KERN_FAILURE;
++	}
++	cells = (uint32_t const *)prop + GIC_DT_CELLS * source;
++
++	/*
++	 * The first cell says whether the CPUs share the interrupt.  The GIC
++	 * numbers the shared ones from ID32, after the sixteen software
++	 * generated and the sixteen private ones (section 2.2.1).  The third
++	 * cell is the trigger the device asks for: the GIC has the rising
++	 * edge and the high level, and no other.
++	 */
++	if (cells[0] != GIC_DT_TYPE_SPI || cells[1] > GIC_INTID_SPI_LAST - GIC_INTID_SPI_FIRST) {
++		return KERN_FAILURE;
++	}
++	if (cells[2] == GIC_DT_TRIGGER_EDGE) {
++		edge = 1;
++	} else if (cells[2] == GIC_DT_TRIGGER_LEVEL) {
++		edge = 0;
++	} else {
++		return KERN_NOT_SUPPORTED;
++	}
++	id = GIC_INTID_SPI_FIRST + cells[1];
++	if (id >= intids) {
++		return KERN_FAILURE;
++	}
++
++	state = ml_set_interrupts_enabled(FALSE);
++
++	/* Disabled before its trigger is written: otherwise the behavior is UNPREDICTABLE (4.3.13). */
++	gicd_write32(GICD_ICENABLER + GIC_INTID_OFFSET(id, 32), GIC_INTID_BIT(id, 32));
++
++	/* The lower the priority the greater (4.3.11); this CPU is where the interrupt goes (4.3.12). */
++	gicd_write8(GICD_IPRIORITYR + id, priority);
++	gicd_write8(GICD_ITARGETSR + id, cpu_targets);
++
++	offset = GICD_ICFGR + GIC_INTID_OFFSET(id, 16);
++	gicd_write32(offset, (gicd_read32(offset) & ~GIC_INTID_ICFG_EDGE(id)) | (edge ? GIC_INTID_ICFG_EDGE(id) : 0));
++
++	/* What was pending from before is not ours (4.3.8). */
++	gicd_write32(GICD_ICPENDR + GIC_INTID_OFFSET(id, 32), GIC_INTID_BIT(id, 32));
++
++	/* Of a shared interrupt the trigger bit always reads back as it is (Table 4-18). */
++	if (edge && (gicd_read32(offset) & GIC_INTID_ICFG_EDGE(id)) == 0) {
++		result = KERN_FAILURE;
++	}
++
++	ml_set_interrupts_enabled(state);
++
++	if (result == KERN_SUCCESS) {
++		*intid = id;
++	}
++	return result;
++}
++
++void
++pe_gicv2_install(uint32_t intid, void * nub, int source, void * target,
++    IOInterruptHandler handler, void * refCon)
++{
++	struct gicv2_vector *   vector;
++	boolean_t               state;
++
++	if (!gicv2_is_spi(intid)) {
++		return;
++	}
++
++	state = ml_set_interrupts_enabled(FALSE);
++	vector = &gicv2_vectors[intid - GIC_INTID_SPI_FIRST];
++	vector->nub = nub;
++	vector->source = source;
++	vector->target = target;
++	vector->refCon = refCon;
++	vector->handler = handler;   /* last: the IRQ entry finds no half-written record */
++	ml_set_interrupts_enabled(state);
++}
++
++kern_return_t
++pe_gicv2_enable(uint32_t intid)
++{
++	boolean_t   state;
++	boolean_t   taken;
++
++	if (gicd_base == 0 || !gicv2_is_spi(intid)) {
++		return KERN_FAILURE;
++	}
++
++	state = ml_set_interrupts_enabled(FALSE);
++	gicd_write32(GICD_ISENABLER + GIC_INTID_OFFSET(intid, 32), GIC_INTID_BIT(intid, 32));
++	/* A read says whether the interrupt is enabled (4.3.5): to an access that may not enable it, it is not. */
++	taken = (gicd_read32(GICD_ISENABLER + GIC_INTID_OFFSET(intid, 32)) & GIC_INTID_BIT(intid, 32)) != 0;
++	ml_set_interrupts_enabled(state);
++
++	return taken ? KERN_SUCCESS : KERN_FAILURE;
++}
++
++void
++pe_gicv2_disable(uint32_t intid)
++{
++	if (!gicv2_is_spi(intid)) {
++		return;
++	}
++
++	gicd_write32(GICD_ICENABLER + GIC_INTID_OFFSET(intid, 32), GIC_INTID_BIT(intid, 32));
++}
++
++void
++pe_gicv2_clear_pending(uint32_t intid)
++{
++	if (!gicv2_is_spi(intid)) {
++		return;
++	}
++
++	gicd_write32(GICD_ICPENDR + GIC_INTID_OFFSET(intid, 32), GIC_INTID_BIT(intid, 32));
++}
++
+ #endif /* BCM2712 */
+diff --git a/pexpert/pexpert/arm/Makefile b/pexpert/pexpert/arm/Makefile
+index 56adb38..a3030d3 100644
+--- a/pexpert/pexpert/arm/Makefile
++++ b/pexpert/pexpert/arm/Makefile
+@@ -13,6 +13,7 @@ PRIVATE_KERNELFILES = \
+ 	board_config.h \
+ 	boot.h \
+ 	consistent_debug.h \
++	gicv2.h \
+ 	dockchannel.h \
+ 	PL192_VIC.h \
+ 	protos.h \
+diff --git a/pexpert/pexpert/arm/gicv2.h b/pexpert/pexpert/arm/gicv2.h
+new file mode 100644
+index 0000000..1f83cf5
+--- /dev/null
++++ b/pexpert/pexpert/arm/gicv2.h
+@@ -0,0 +1,103 @@
++/*
++ * The GICv2 of the BCM2712 for the drivers of the board.  ARM IHI 0048B.b.
++ * The controller is pexpert/arm/pe_gicv2.c; this is what a driver calls.
++ *
++ * A driver takes a shared peripheral interrupt (SPI) of the device tree in
++ * four steps, each named below:
++ *
++ *   pe_gicv2_configure(node, 0, priority, &intid)   what the node names, disabled
++ *   pe_gicv2_install(intid, nub, 0, target, handler, refCon)
++ *   pe_gicv2_enable(intid)
++ *   ... pe_gicv2_disable(intid), pe_gicv2_clear_pending(intid)
++ *
++ * The interrupt is taken as an IRQ, as the timer's is: the IRQ entry of the
++ * boot CPU (osfmk/arm64/sleh.c, sleh_irq) runs the handler of the controller,
++ * which acknowledges at the CPU interface, calls the handler installed for
++ * the interrupt it read, and writes end of interrupt.  A handler therefore
++ * runs with interrupts masked, on the boot CPU, and must remove the cause of
++ * a level-sensitive interrupt before it returns.
++ *
++ * Only the boot CPU is served, and the group of an interrupt is never
++ * written: it is what the firmware left.
++ */
++
++#ifndef _PEXPERT_ARM_GICV2_H
++#define _PEXPERT_ARM_GICV2_H
++
++#include <stdint.h>
++#include <mach/kern_return.h>
++#include <pexpert/device_tree.h>
++#include <IOKit/IOInterrupts.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif /* __cplusplus */
++
++/*
++ * The priority of an interrupt that must not delay the timer: the byte of
++ * GICD_IPRIORITYR (IHI 0048B.b, 4.3.11), where the lower the value the
++ * greater the priority.  The mask of the CPU interface lets every priority
++ * through.
++ */
++#define GICV2_PRIORITY_DEFAULT   0x80u
++
++/*
++ * Configure the `source`-th interrupt of the device tree node `device`: the
++ * cells of its `interrupt-parent`, which must be this controller, in the
++ * three cells of a GIC (type, number, trigger).  Only an interrupt the CPUs
++ * share is taken (type 0), triggered on the rising edge (1) or while high
++ * (4).  Its priority, the CPU it goes to (this one) and its trigger are
++ * written, its pending state is cleared, and it is left disabled.
++ *
++ * `intid` receives the ID the CPU interface acknowledges for it.
++ *
++ * Returns KERN_SUCCESS, or:
++ *   KERN_FAILURE         the controller is not up or says nowhere to send
++ *                        an interrupt; the node names its interrupts in
++ *                        another controller's cells, or has no such
++ *                        source; the interrupt is private to a CPU, or one
++ *                        the controller does not implement
++ *   KERN_NOT_SUPPORTED   a trigger the GIC has no configuration for
++ */
++kern_return_t
++pe_gicv2_configure(DTEntry device, unsigned int source, uint8_t priority, uint32_t * intid);
++
++/*
++ * What the IRQ entry calls for the interrupt `intid`: `handler(target,
++ * refCon, nub, source)`, with the five values ml_install_interrupt_handler()
++ * takes for the handler of a CPU (osfmk/arm64/machine_routines.c).  A second
++ * installation for the same interrupt replaces the first.
++ */
++void
++pe_gicv2_install(uint32_t intid, void * nub, int source, void * target,
++    IOInterruptHandler handler, void * refCon);
++
++/*
++ * Let the Distributor forward the interrupt to the CPU.  Returns
++ * KERN_SUCCESS, or KERN_FAILURE when the controller did not take the enable:
++ * it is not up, the interrupt is not one pe_gicv2_configure() gives, or
++ * this access may not enable it.
++ * The handler must be installed first.
++ */
++kern_return_t
++pe_gicv2_enable(uint32_t intid);
++
++/*
++ * Stop forwarding the interrupt.  One may still be acknowledged after this
++ * returns: a handler must stand being called for a disabled interrupt.
++ */
++void
++pe_gicv2_disable(uint32_t intid);
++
++/*
++ * Forget that the interrupt was pending.  What still asserts it makes it
++ * pending again: this is not how a handler ends a level-sensitive interrupt.
++ */
++void
++pe_gicv2_clear_pending(uint32_t intid);
++
++#ifdef __cplusplus
++}
++#endif /* __cplusplus */
++
++#endif /* ! _PEXPERT_ARM_GICV2_H */
+-- 
+2.52.0
+

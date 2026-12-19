@@ -1,0 +1,223 @@
+From 297d29ab2838aab3932fa2e4300383a0617707ce Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 07:22:27 -0400
+Subject: [PATCH] osfmk, arm64: count what the EL0 fallback emulates, class by
+ class (M2)
+
+Nothing said what the arm64e encodings left to the EL0 fallback actually
+do at run time: the census of the cache counts words, not executions.
+Patch 0084's emulation now reports itself when the boot argument
+dtvtrap=1 is given:
+
+- one counter per class -- retaa/retab, braa/brab, blraa/blrab,
+  ldraa/ldrab, pacga, the pac/aut/xpac register forms;
+- the first hit of a class prints its name, its PC and its word, so a
+  class that never appears is told from one that appears once;
+- the whole table every 30 s of guest time, which is the measurement a
+  TCG boot needs: a minute of host time is minutes of guest time;
+- a class of its own for the words it does not emulate, of which the
+  first sixteen are named with their PC and their word.  That line is
+  the SIGILL a process is about to take, at the instruction that caused
+  it -- the diagnosis M1 spent three instrumented kernels to reach by
+  hand for the syscall 428 leak.
+
+Off unless the boot argument is given: the same kernel boots a Mac, a
+tvOS root and the board.
+
+Rebased onto xnu-12377.121.6: only the include list's context changed:
+<pexpert/pexpert.h> is added after xnu-12377's new
+<pexpert/arm64/apple_arm64_cpu.h>.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm64/sleh.c | 119 +++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 116 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 9eee89b..442ca44 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -38,6 +38,7 @@
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
+ 
++#include <kern/clock.h>
+ #include <kern/debug.h>
+ #include <kern/exc_guard.h>
+ #include <kern/restartable.h>
+@@ -56,6 +57,7 @@
+ 
+ #include <pexpert/arm/protos.h>
+ #include <pexpert/arm64/apple_arm64_cpu.h>
++#include <pexpert/pexpert.h>
+ #include <pexpert/arm64/apple_arm64_regs.h>
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -1178,6 +1180,106 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ }
+ 
+ #if !defined(HAS_APPLE_PAC)
++/*
++ * DarwinTV (M2): what the EL0 fallback emulates, counted by class.  Off unless
++ * the boot argument dtvtrap=1 is given.  The first hit of a class names itself
++ * on the debug console with its PC and its word, and the whole table follows
++ * every DTV_TRAP_REPORT_NS, so that a boot under TCG -- where a minute of host
++ * time is minutes of guest time -- still shows what the service set executes.
++ * A word the fallback does not know is counted apart and the first
++ * DTV_TRAP_UNKNOWN_SHOWN of them are named: that line is the SIGILL a process
++ * is about to take, with the instruction that caused it.
++ */
++enum dtv_trap_class {
++	DTV_TRAP_RET = 0,     /* retaa, retab */
++	DTV_TRAP_BRANCH,      /* braa, brab, braaz, brabz */
++	DTV_TRAP_CALL,        /* blraa, blrab, blraaz, blrabz */
++	DTV_TRAP_LDRAA,       /* ldraa, ldrab */
++	DTV_TRAP_PACGA,       /* pacga */
++	DTV_TRAP_PAC_REG,     /* pac*, aut*, xpac* register forms */
++	DTV_TRAP_UNKNOWN,     /* not emulated: becomes SIGILL */
++	DTV_TRAP_COUNT
++};
++
++#define DTV_TRAP_REPORT_NS 30000000000ull
++#define DTV_TRAP_UNKNOWN_SHOWN 16
++
++static const char * const dtv_trap_names[DTV_TRAP_COUNT] = {
++	"retaa/retab",
++	"braa/brab",
++	"blraa/blrab",
++	"ldraa/ldrab",
++	"pacga",
++	"pac/aut/xpac",
++	"sigill"
++};
++
++static uint64_t  dtv_trap_counts[DTV_TRAP_COUNT];
++static uint32_t  dtv_trap_shown;        /* one bit per class already named */
++static uint32_t  dtv_trap_unknown_shown;
++static uint64_t  dtv_trap_last_report;
++static int       dtv_trap_state;        /* 0: not read, 1: off, 2: on */
++
++static boolean_t
++dtv_trap_enabled(void)
++{
++	if (__improbable(dtv_trap_state == 0)) {
++		int value = 0;
++
++		dtv_trap_state = PE_parse_boot_argn("dtvtrap", &value, sizeof(value)) && value ? 2 : 1;
++	}
++	return dtv_trap_state == 2;
++}
++
++static void
++dtv_trap_table(void)
++{
++	printf("dtv trap: %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu %s=%llu\n",
++	    dtv_trap_names[DTV_TRAP_RET], dtv_trap_counts[DTV_TRAP_RET],
++	    dtv_trap_names[DTV_TRAP_BRANCH], dtv_trap_counts[DTV_TRAP_BRANCH],
++	    dtv_trap_names[DTV_TRAP_CALL], dtv_trap_counts[DTV_TRAP_CALL],
++	    dtv_trap_names[DTV_TRAP_LDRAA], dtv_trap_counts[DTV_TRAP_LDRAA],
++	    dtv_trap_names[DTV_TRAP_PACGA], dtv_trap_counts[DTV_TRAP_PACGA],
++	    dtv_trap_names[DTV_TRAP_PAC_REG], dtv_trap_counts[DTV_TRAP_PAC_REG],
++	    dtv_trap_names[DTV_TRAP_UNKNOWN], dtv_trap_counts[DTV_TRAP_UNKNOWN]);
++}
++
++static void
++dtv_trap_note(enum dtv_trap_class cls, uint32_t instr, uint64_t pc)
++{
++	uint64_t now, elapsed;
++
++	if (!dtv_trap_enabled()) {
++		return;
++	}
++
++	dtv_trap_counts[cls]++;
++	if (cls == DTV_TRAP_UNKNOWN) {
++		if (dtv_trap_unknown_shown < DTV_TRAP_UNKNOWN_SHOWN) {
++			dtv_trap_unknown_shown++;
++			printf("dtv trap: %s pc=%p instr=%08x (not emulated)\n",
++			    dtv_trap_names[cls], (void *)pc, instr);
++		}
++	} else if (!(dtv_trap_shown & (1u << cls))) {
++		dtv_trap_shown |= 1u << cls;
++		printf("dtv trap: first %s pc=%p instr=%08x\n", dtv_trap_names[cls], (void *)pc, instr);
++	}
++
++	/* The table, every DTV_TRAP_REPORT_NS of guest time. */
++	now = mach_absolute_time();
++	if (dtv_trap_last_report == 0) {
++		dtv_trap_last_report = now;
++		return;
++	}
++	elapsed = now - dtv_trap_last_report;
++	uint64_t nanoseconds = 0;
++	absolutetime_to_nanoseconds(elapsed, &nanoseconds);
++	if (nanoseconds >= DTV_TRAP_REPORT_NS) {
++		dtv_trap_last_report = now;
++		dtv_trap_table();
++	}
++}
++
+ /*
+  * DarwinTV (M0): EL0 fallback for the arm64e encodings a static rewrite cannot
+  * reach one-for-one (LDRAA/LDRAB whose offset lies outside the LDUR range) and
+@@ -1193,17 +1295,21 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 	uint64_t pc = get_saved_state_pc(state);
+ 	uint64_t new_pc = pc + 4;
+ 	int rn = (instr >> 5) & 0x1F;
++	enum dtv_trap_class cls;
+ 
+ 	if (instr == 0xD65F0BFF || instr == 0xD65F0FFF) {
+ 		/* retaa/retab -> ret */
++		cls = DTV_TRAP_RET;
+ 		new_pc = ss->lr;
+ 	} else if ((instr & 0xFFFFFC00) == 0xD71F0800 || (instr & 0xFFFFFC00) == 0xD71F0C00 ||
+ 	    (instr & 0xFFFFFC00) == 0xD61F0800 || (instr & 0xFFFFFC00) == 0xD61F0C00) {
+ 		/* braa/brab/braaz/brabz -> br Xn */
++		cls = DTV_TRAP_BRANCH;
+ 		new_pc = ss->x[rn];
+ 	} else if ((instr & 0xFFFFFC00) == 0xD73F0800 || (instr & 0xFFFFFC00) == 0xD73F0C00 ||
+ 	    (instr & 0xFFFFFC00) == 0xD63F0800 || (instr & 0xFFFFFC00) == 0xD63F0C00) {
+ 		/* blraa/blrab/blraaz/blrabz -> blr Xn */
++		cls = DTV_TRAP_CALL;
+ 		ss->lr = pc + 4;
+ 		new_pc = ss->x[rn];
+ 	} else if ((instr & 0xFF200C00) == 0xF8200400) {
+@@ -1222,15 +1328,19 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 		if (copyin((user_addr_t)(ss->x[rn] + imm9 * 8), &value, sizeof(value)) != KERN_SUCCESS) {
+ 			return FALSE;
+ 		}
++		cls = DTV_TRAP_LDRAA;
+ 		ss->x[instr & 0x1F] = value;
+ 	} else if ((instr & 0xFFE0FC00) == 0x9AC03000) {
+ 		/* pacga -> the constant 0 (Apple's own fallback, ptrauth.h) */
++		cls = DTV_TRAP_PACGA;
+ 		ss->x[instr & 0x1F] = 0;
+ 	} else if ((instr & 0xFFFFC000) == 0xDAC10000 || (instr & 0xFFFFF800) == 0xDAC14000) {
+ 		/* pac/aut/xpac register forms: keys disabled, the identity */
++		cls = DTV_TRAP_PAC_REG;
+ 	} else {
+ 		return FALSE;
+ 	}
++	dtv_trap_note(cls, instr, pc);
+ 	set_user_saved_state_pc(state, new_pc);
+ 	return TRUE;
+ }
+@@ -1315,9 +1425,12 @@ handle_uncategorized(arm_saved_state_t *state)
+ 
+ #if !defined(HAS_APPLE_PAC)
+ 	/* DarwinTV (M0): emulate the PAC encodings the static rewrite left behind. */
+-	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
+-	    dtv_emulate_pac_at_el0(state, instr)) {
+-		return;
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		if (dtv_emulate_pac_at_el0(state, instr)) {
++			return;
++		}
++		/* DarwinTV (M2): name the instruction the process is about to die on. */
++		dtv_trap_note(DTV_TRAP_UNKNOWN, instr, get_saved_state_pc(state));
+ 	}
+ #endif /* !defined(HAS_APPLE_PAC) */
+ 
+-- 
+2.52.0
+

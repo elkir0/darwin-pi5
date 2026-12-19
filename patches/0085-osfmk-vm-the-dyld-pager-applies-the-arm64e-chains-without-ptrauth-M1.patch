@@ -1,0 +1,143 @@
+From f89e45b054e4a9b1e40f2db8c6558c4b2a901cdd Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:28:54 -0400
+Subject: [PATCH] osfmk, vm: the dyld pager applies the arm64e chains on a
+ kernel without ptrauth (M1)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`fixup_page()` routes a page to fixupPageAuth64() for the three arm64e
+pointer formats, and signPointer() signs with the pager's key — all of
+it under `#if defined(HAS_APPLE_PAC)`.  Our kernel compiles the block
+out, so the macOS 13.5 shared cache maps and the first fixed-up page
+stops the boot:
+
+  fixup_page(): unknown pointer_format 12
+
+format 12 is DYLD_CHAINED_PTR_ARM64E_USERLAND24, the 24-bit-ordinal
+format of macOS 13.  The pager is the same code on every host; only the
+signing differs, and a pager with no key already has the right answer:
+signPointer() stores the pointer unsigned (what a Mac does when JOP is
+disabled for the process).  Compile fixupPageAuth64(), signPointer() and
+the three cases on every kernel; the ptrauth body keeps its guard, the
+other one stores the target, and dyld_a_key is 0 where there is no key.
+
+With it Apple's /sbin/launchd of 13.5 runs as pid 1 on the pruned root
+of the M1 bench (docs/research/2026-12-1X-m1-*.md).
+
+Rebased onto xnu-12377.121.6: xnu-12377 sets dyld_a_key after the region
+checks of dyld_pager_create(), so the no-ptrauth branch (key 0) goes there;
+with the HAS_APPLE_PAC guards gone, 12377's new
+DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE case and fixupCachePageAuth64() are
+compiled on every kernel too, as the three arm64e formats are.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/vm/vm_dyld_pager.c | 32 +++++++++++++++++++++++++-------
+ 1 file changed, 25 insertions(+), 7 deletions(-)
+
+diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+index d3cd6e8..25ec26d 100644
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -60,8 +60,8 @@
+ 
+ #include <sys/kdebug_triage.h>
+ #include <mach-o/fixup-chains.h>
+-#if defined(HAS_APPLE_PAC)
+ #include <ptrauth.h>
++#if defined(HAS_APPLE_PAC)
+ #include <arm/misc_protos.h>
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+@@ -243,9 +243,7 @@ struct dyld_pager {
+ 	memory_object_offset_t  dyld_file_offset[MWL_MAX_REGION_COUNT];
+ 	mach_vm_address_t       dyld_address[MWL_MAX_REGION_COUNT];
+ 	mach_vm_size_t          dyld_size[MWL_MAX_REGION_COUNT];
+-#if defined(HAS_APPLE_PAC)
+ 	uint64_t                dyld_a_key;
+-#endif /* defined(HAS_APPLE_PAC) */
+ };
+ 
+ queue_head_t dyld_pager_queue = QUEUE_HEAD_INITIALIZER(dyld_pager_queue);
+@@ -557,7 +555,6 @@ fixupPage32(
+ 	return KERN_SUCCESS;
+ }
+ 
+-#if defined(HAS_APPLE_PAC)
+ /*
+  * Sign a pointer needed for fixups.
+  */
+@@ -571,6 +568,21 @@ signPointer(
+ 	dyld_pager_t     pager,
+ 	uint64_t         *signedAddr)
+ {
++#if !defined(HAS_APPLE_PAC)
++	/*
++	 * DarwinTV (M1): without FEAT_PAuth there is no key and no discriminator
++	 * to apply; the pointer goes in as the fixup computed it.  That is what
++	 * the same pager does on a Mac when JOP is disabled for the process.
++	 */
++	(void)loc;
++	(void)addrDiv;
++	(void)diversity;
++	(void)key;
++	(void)pager;
++	(void)signedAddr;
++	*signedAddr = unsignedAddr;
++	return KERN_SUCCESS;
++#else
+ 	// don't sign NULL
+ 	if (unsignedAddr == 0) {
+ 		*signedAddr = 0;
+@@ -601,6 +613,7 @@ signPointer(
+ 		return KERN_FAILURE;
+ 	}
+ 	return KERN_SUCCESS;
++#endif /* !defined(HAS_APPLE_PAC) */
+ }
+ 
+ /*
+@@ -813,7 +826,6 @@ fixupCachePageAuth64(
+ 	} while (valid_chain);
+ 	return KERN_SUCCESS;
+ }
+-#endif /* defined(HAS_APPLE_PAC) */
+ 
+ 
+ /*
+@@ -922,7 +934,6 @@ fixup_page(
+ 	 * Route to the appropriate fixup routine
+ 	 */
+ 	switch (hdr->mwli_pointer_format) {
+-#if defined(HAS_APPLE_PAC)
+ 	case DYLD_CHAINED_PTR_ARM64E:
+ 		fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, false);
+ 		break;
+@@ -933,7 +944,6 @@ fixup_page(
+ 	case DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE:
+ 		fixupCachePageAuth64(userVA, contents, pager, segInfo, pageIndex);
+ 		break;
+-#endif /* defined(HAS_APPLE_PAC) */
+ 	case DYLD_CHAINED_PTR_64:
+ 		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
+ 		break;
+@@ -1551,6 +1561,14 @@ dyld_pager_create(
+ 	pager->dyld_link_info_size = link_info_size;
+ #if defined(HAS_APPLE_PAC)
+ 	pager->dyld_a_key = (task->map && task->map->pmap && !task->map->pmap->disable_jop) ? task->jop_pid : 0;
++#else
++	/*
++	 * DarwinTV (M1): this kernel has no pointer authentication, so the pager
++	 * has no key to sign with: signPointer() stores the pointer as it is, the
++	 * way the pager of the shared region writes its targets
++	 * (vm_shared_region.c, no ptrauth).
++	 */
++	pager->dyld_a_key = 0;
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	vm_object_reference(backing_object);
+-- 
+2.52.0
+

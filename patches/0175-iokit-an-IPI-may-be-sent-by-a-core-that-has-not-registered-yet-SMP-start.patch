@@ -1,0 +1,81 @@
+From 4ea3f6acc71788d3dede92202832dd21a8b873be Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 12:23:52 -0400
+Subject: [PATCH] iokit: an IPI may be sent by a core that has not registered
+ yet (SMP start)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+macOS kext ABI only (DARWIN_TV_KEXT_ABI_MACOSX); the default target is unchanged (the macro is the cast it replaces).
+
+On this tree a core is booted when its DtvCPU instance registers it (ml_processor_register() → processor_boot()), and the
+instances register in any order. When a secondary's comes before the boot CPU's, that core is running while the boot
+CPU's cpu_id is still NULL, and the first time the boot CPU's scheduler signals it (thread_invoke() → cause_ast_check()
+→ cpu_signal_internal()), PE_cpu_signal() called signalCPU() on a NULL IOCPU: "Kernel data abort", far 0, pc in
+cpu_signal_internal(), 83 to 85 s after power-on, in 2 of the 8 boots of 2026-12-19 on the Pi 5 (4 cores). DtvCPU sends
+an SGI and uses only its target, so the target's own instance sends it when the sender has none. Not waiting for the boot
+CPU in start(): the matching of the others may wait for that one.
+
+Signed-off-by: x <x@x>
+---
+ iokit/Kernel/IOCPU.cpp | 26 +++++++++++++++++++++++---
+ 1 file changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
+index 278be13..ebe04e9 100644
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -115,10 +115,30 @@ PE_cpu_halt(cpu_id_t target)
+ 	panic("PE_cpu_halt unimplemented");
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV (ADR 0023): the core that sends an IPI may have no IOCPU yet.  On
++ * this tree a core is booted when it registers (ml_processor_register() →
++ * processor_boot()), and the DtvCPU instances register in any order: cpu 1 can
++ * be running, and the scheduler of the boot CPU signal it (thread_invoke() →
++ * cause_ast_check() → cpu_signal_internal()), before the boot CPU's own
++ * instance has set its cpu_id.  source was then NULL, and 2 boots of 8 on the
++ * Pi 5 died 83 s after power-on in one day (logs/uart_20261219-120449.log).  Sending takes
++ * nothing of the sender: the target's own instance sends it.
++ */
++static inline IOCPU *
++dtv_signal_sender(cpu_id_t source, cpu_id_t target)
++{
++	return (IOCPU *)(source != NULL ? source : target);
++}
++#else
++#define dtv_signal_sender(source, target)       ((IOCPU *)(source))
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ void
+ PE_cpu_signal(cpu_id_t source, cpu_id_t target)
+ {
+-	IOCPU *sourceCPU = (IOCPU *)source;
++	IOCPU *sourceCPU = dtv_signal_sender(source, target);
+ 	IOCPU *targetCPU = (IOCPU *)target;
+ 
+ 	sourceCPU->signalCPU(targetCPU);
+@@ -127,7 +147,7 @@ PE_cpu_signal(cpu_id_t source, cpu_id_t target)
+ void
+ PE_cpu_signal_deferred(cpu_id_t source, cpu_id_t target)
+ {
+-	IOCPU *sourceCPU = (IOCPU *)source;
++	IOCPU *sourceCPU = dtv_signal_sender(source, target);
+ 	IOCPU *targetCPU = (IOCPU *)target;
+ 
+ 	sourceCPU->signalCPUDeferred(targetCPU);
+@@ -136,7 +156,7 @@ PE_cpu_signal_deferred(cpu_id_t source, cpu_id_t target)
+ void
+ PE_cpu_signal_cancel(cpu_id_t source, cpu_id_t target)
+ {
+-	IOCPU *sourceCPU = (IOCPU *)source;
++	IOCPU *sourceCPU = dtv_signal_sender(source, target);
+ 	IOCPU *targetCPU = (IOCPU *)target;
+ 
+ 	sourceCPU->signalCPUCancel(targetCPU);
+-- 
+2.52.0
+

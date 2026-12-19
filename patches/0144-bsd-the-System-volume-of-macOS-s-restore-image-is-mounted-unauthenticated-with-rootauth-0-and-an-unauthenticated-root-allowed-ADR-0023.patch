@@ -1,0 +1,79 @@
+From 43a4f9940851bff4f3150439ce5c6979ece0f423 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 22:02:27 -0400
+Subject: [PATCH 144/145] bsd: the System volume of macOS's restore image is
+ mounted unauthenticated with rootauth=0 and an unauthenticated root allowed
+ (ADR 0023)
+
+ADR 0023 puts Apple's whole system on APFS: the System volume of the
+boot disk is the 27.2.1 restore image's, cloned on the host. Apple ships
+that volume unsealed, and no boot manifest names a root hash for it, so
+APFS refuses FSIOC_KERNEL_ROOTAUTH (error 80, "Root Volume, root hash
+authentication is required") and bsd_init() panics with "rootvp not
+authenticated after mounting" (m27-g1-03).
+
+On the macOS kext ABI only, the refusal is excused when two opt-ins are
+both given: the boot argument rootauth=0, and the security policy's
+CSR_ALLOW_UNAUTHENTICATED_ROOT (/chosen/asmb/lp-sip1, what csrutil
+authenticated-root disable gives a Mac; tools.qemuboot --apfs-route
+writes it). APFS is still asked and its answer printed:
+
+  dtv: the root file system is not authenticated (error 80): rootauth=0
+  and an unauthenticated root allowed, continuing unsealed (ADR 0023)
+
+Without either opt-in the kernel panics as Apple's does.
+
+Measured: with rootauth=0 the root is mounted read-only from the virtio
+disk and launchd starts (m27-g1-04 onward). The row of
+docs/security-debt.md says what lifts it: a System volume sealed on the
+host and a boot manifest of ours that names its root hash.
+
+Prior art: the boot argument rootauth=0 and its place in bsd_init() are
+the OnePlus Pad 2 Pro port's (yzddmr6/onepluspad-2pro-macos, series
+8/40, its bsd_init.c hunk only, read at 5c7882b, APSL-2.0), which skips
+the question instead of excusing the answer.
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/bsd_init.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 88f683c..6697e6c 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -970,6 +970,31 @@ bsd_init(void)
+ 				    "continuing unsealed\n", autherr);
+ 				autherr = 0;
+ 			}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++			if (autherr) {
++				/*
++				 * DarwinTV (ADR 0023): Apple's whole system on APFS.  The System
++				 * volume is the restore image's, which Apple ships unsealed, and
++				 * no boot manifest names a root hash for it, so APFS refuses to
++				 * authenticate it.  Two opt-ins excuse that, both needed: the
++				 * boot argument rootauth=0, and the security policy's
++				 * CSR_ALLOW_UNAUTHENTICATED_ROOT (/chosen/asmb/lp-sip1, as
++				 * csrutil authenticated-root disable gives a Mac).  The answer
++				 * of APFS is still asked and printed.  The boot argument is the
++				 * OnePlus Pad 2 Pro port's (series #8, droidvm 0008, APSL-2.0),
++				 * which skips the question instead.
++				 */
++				int rootauth = 1;
++				if (PE_parse_boot_argn("rootauth", &rootauth, sizeof(rootauth)) &&
++				    rootauth == 0 &&
++				    csr_check(CSR_ALLOW_UNAUTHENTICATED_ROOT) == 0) {
++					printf("dtv: the root file system is not authenticated (error %d): "
++					    "rootauth=0 and an unauthenticated root allowed, continuing "
++					    "unsealed (ADR 0023)\n", autherr);
++					autherr = 0;
++				}
++			}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 			if (autherr) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
+-- 
+2.52.0
+

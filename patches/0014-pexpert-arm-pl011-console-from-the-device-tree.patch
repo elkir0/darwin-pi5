@@ -1,0 +1,59 @@
+From 8162e022867b625f2ac24f198a36e48434dc8178 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:16:49 -0400
+Subject: [PATCH] pexpert/arm: a polled PL011 console that takes its address
+ from the device tree
+
+The PL011 code of this release is the VMAPPLE driver: it looks for a node
+named uart0 and programs the baud divisor for 38400 baud on the clock of the
+virtual machine.  A board whose firmware has already set the line up, such as
+the BCM2712 (115200 8N1 on the Raspberry Pi 5), cannot use it: the divisor is
+a function of a reference clock this release has no driver to read, and
+rewriting it for a guessed clock would silence the console.
+
+This adds a second driver, compiled when a board header defines PL011_UART:
+
+  - the register block is the node whose "compatible" is "arm,pl011"; its
+    "reg" is an offset into the SoC (the base of /arm-io) and a size, so the
+    same kernel follows whatever the device tree of the board says;
+  - init masks and clears the interrupts, sets 8N1 with the FIFOs and enables
+    the UART; ibrd and fbrd are never written, the firmware's divisor is
+    inherited;
+  - transmit and receive are polled; the driver takes no interrupt.
+
+pexpert/pexpert/arm/pl011.h carries the register map (ARM DDI 0183).
+
+Rebased onto xnu-12377.121.6: xnu-12377 has its own polled PL011_UART driver
+(pexpert/arm/pe_serial.c, Apple's pl011.h, SERIAL_PL011_UART), found by
+compatible "arm,pl011" through /defaults serial-device, offset from the SoC
+base, divisor never written; our driver, header, enum value and Makefile
+line are dropped and only what Apple's init lacked is ported: UARTIMSC
+masked and UARTICR cleared before the line is configured.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ pexpert/arm/pe_serial.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 032d9e0..a4a0a9c 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -683,6 +683,14 @@ pl011_uart_init(void)
+ 	uartcr.txe = 1; // This bit's reset value is 1.
+ 	pl011_registers->uartcr.raw = uartcr.raw;
+ 
++	/*
++	 * The firmware of a board that set the line up (BCM2712: 115200 8N1) may
++	 * leave interrupts unmasked or pending: the console polls, so mask them
++	 * all and clear what is pending.  The divisor (IBRD/FBRD) is inherited.
++	 */
++	pl011_registers->uartimsc.raw = 0;
++	pl011_registers->uarticr.raw = 0x7ff;
++
+ 	// Configure 8-N-1 communication and enable FIFOs.
+ 	uartlcr_h_t uartlcr_h = { .raw = 0 };
+ 	uartlcr_h.brk = 0;
+-- 
+2.52.0
+

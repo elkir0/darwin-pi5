@@ -1,0 +1,136 @@
+From 8555f919e5bbefe0cfed4a25cc517343b7d3d7dc Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 11:23:18 -0400
+Subject: [PATCH] libkern/OSKext: an early security initializer for a native
+ prelink
+
+OSKext::start() runs the module start function of a kext, once its C++
+constructors are done.  The security extensions of a kernelcache are
+loaded by libsa before mac_late is set (security/mac_base.c); a policy
+that registers after that is refused unless it declares
+MPC_LOADTIME_FLAG_NOTLATE.
+
+Ported from the kit XnuPrelink of UniXNU/UniXNU (BSD-2-Clause-Patent,
+Copyright (c) 2026, UniXNU contributors): the patch
+xnu-10063.141.1-security-init.patch of kits/XnuPrelink/patches, read in
+a clone at 34c8064.  The code is theirs, in two parts:
+
+- native_prelink_security_init_version, a constant of value 1 under
+  CONFIG_MACF.  The emitter of the kit looks for it among the exports
+  of the native kernel when an early initializer is requested, and
+  refuses a kernel that lacks it.
+- In OSKext::start(), after the module start function and before
+  flags.starting is cleared: when the information dictionary of the
+  kext carries _NativePrelinkEarlySecurityInit and the start succeeded,
+  the kernel slide is added to that number and the result is called as
+  a function without argument.  Five conditions are checked first, and
+  a breach is a panic: the property is an OSNumber; the kext is
+  prelinked; mac_late is 0; the kext is an AppleSecurityExtension; the
+  address is a multiple of 4 and lies in a segment of the kext whose
+  initial protection is read and execute and whose maximum protection
+  has no write.  Without CONFIG_MACF the property is a panic.
+
+The emitter writes the property only on request, --early-security-init
+BUNDLE=ORIGINAL_VA: the bundle must be in the image, carry
+AppleSecurityExtension, and have the address in the code of its
+__TEXT_EXEC.  No request, no property.
+
+What changed for xnu-8796.141.3:
+
+- Nothing in the code but the line numbers: the first hunk is at the
+  same place and the second is 162 lines apart.  mac_late is defined in
+  security/mac_base.c in both trees.
+- The constant is added to config/Private.exports, for the reason of
+  0037: a RELEASE kernel of this tree links with an export list.
+
+A kext without the property takes the old path, so nothing changes for
+the kernels of 0001-0037.  No early initializer is requested in this
+series: the address UniXNU names in its profile belongs to the
+kernelcache of iPadOS 17.7.11, and the one of tvOS 16.6 is not looked
+for.
+
+Rebased onto xnu-12377.121.6: only the export list's context changed:
+xnu-12377 no longer exports the _mnl_* names that preceded
+_native_prelink_security_init_version, which is added alone.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ config/Private.exports |  1 +
+ libkern/c++/OSKext.cpp | 42 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 43 insertions(+)
+
+diff --git a/config/Private.exports b/config/Private.exports
+index e16a3bb..18a60a3 100644
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -859,6 +859,7 @@ _ml_io_write16
+ _ml_io_write32
+ _ml_io_write64
+ _ml_io_write8
++_native_prelink_security_init_version
+ _net_add_domain:_net_add_domain_old
+ _net_add_proto:_net_add_proto_old
+ _net_del_domain:_net_del_domain_old
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index 186c3a9..c3aef9b 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -75,6 +75,11 @@ extern "C" {
+ 
+ #include <libkern/OSKextLibPrivate.h>
+ #include <libkern/c++/OSKext.h>
++
++#if CONFIG_MACF
++extern "C" int mac_late;
++extern "C" __attribute__((used)) const uint32_t native_prelink_security_init_version = 1;
++#endif
+ #include <libkern/c++/OSLib.h>
+ 
+ #include <IOKit/IOLib.h>
+@@ -8478,6 +8483,43 @@ OSKext::start(bool startDependenciesFlag)
+ 		result = startfunc(kmod_info, kmodStartData);
+ 	}
+ 
++	/* An explicitly linked security initializer must run with its real
++	 * dependencies and constructors ready, before MAC policy lockdown.
++	 * It executes original component code; no policy result is supplied.
++	 */
++	{
++		OSObject *earlyInitProperty = getPropertyForHostArch("_NativePrelinkEarlySecurityInit");
++		if (result == KERN_SUCCESS && earlyInitProperty != NULL) {
++	#if CONFIG_MACF
++			OSNumber *earlyInit = OSDynamicCast(OSNumber, earlyInitProperty);
++			uintptr_t target = 0;
++			bool executable = false;
++			if (!earlyInit || !isPrelinked() || mac_late ||
++			    getPropertyForHostArch("AppleSecurityExtension") != kOSBooleanTrue ||
++			    __builtin_add_overflow((uintptr_t)earlyInit->unsigned64BitValue(),
++			    vm_kernel_slide, &target) || (target & 3)) {
++				panic("NativePrelink: invalid early security initializer or phase");
++			}
++			kernel_mach_header_t *header = (kernel_mach_header_t *)kmod_info->address;
++			for (kernel_segment_command_t *seg = firstsegfromheader(header);
++			    seg != NULL; seg = nextsegfromheader(header, seg)) {
++				if (seg->initprot == (VM_PROT_READ | VM_PROT_EXECUTE) &&
++				    !(seg->maxprot & VM_PROT_WRITE) && seg->vmsize >= 4 &&
++				    target >= seg->vmaddr && target - seg->vmaddr <= seg->vmsize - 4) {
++					executable = true;
++					break;
++				}
++			}
++			if (!executable) {
++				panic("NativePrelink: early security initializer outside module code");
++			}
++			((void (*)(void))target)();
++	#else
++			panic("NativePrelink: early security initializer requires MAC framework");
++	#endif
++		}
++	}
++
+ 	flags.starting = 0;
+ 
+ 	/* On success overlap the setting of started/starting. On failure just
+-- 
+2.52.0
+

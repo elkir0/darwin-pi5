@@ -1,0 +1,64 @@
+From d9ca6fb6006d737bbad206436c16f7e08a40f431 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 149/157] security: mac_dtv_amfi.c stands down under bit 8 of
+ dtvapplesec=, so Apple's AppleMobileFileIntegrity can register its policy
+ named "AMFI" (ADR 0023)
+
+The stand-in for AMFI's syscalls registers a MAC policy named "AMFI";
+mac_policy_register() refuses a second policy of the same name (EEXIST),
+so the registration of Apple's AMFI failed when bit 8 let it start.
+Under bit 8 ours does not register and prints "amfi: the syscall
+stand-in of ours is off, Apple's AMFI answers (dtvapplesec=0x%x, ADR
+0023)". Without the bit nothing changes. Under DARWIN_TV_KEXT_ABI_MACOSX.
+
+Measured: "Security policy loaded: Apple Mobile File Integrity (AMFI)"
+(m27-g3-11).
+
+Signed-off-by: x <x@x>
+---
+ security/mac_dtv_amfi.c | 21 ++++++++++++++++++++-
+ 1 file changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/security/mac_dtv_amfi.c b/security/mac_dtv_amfi.c
+index 4173bb8..10f2f8a 100644
+--- a/security/mac_dtv_amfi.c
++++ b/security/mac_dtv_amfi.c
+@@ -35,6 +35,11 @@
+ /* osfmk/kern/dtv_permissive.c */
+ extern int dtv_permissive_on(void);
+ 
++/* osfmk/kern/dtv_permissive.c (ADR 0023): bit 8 of dtvapplesec= asks for Apple's own AMFI */
++#define DTV_APPLESEC_AMFI 0x8u
++extern int dtv_applesec_on(unsigned int bit);
++extern unsigned int dtv_applesec(void);
++
+ /* The argument of call 102, as libxpc builds it. */
+ struct dtv_amfi_match_args {
+ 	uint8_t     code[32];       /* the code the requirement is checked against */
+@@ -105,7 +110,21 @@ static void
+ dtv_amfi_policy_start(void)
+ {
+ 	mac_policy_handle_t handle;
+-	int error = mac_policy_register(&dtv_amfi_conf, &handle, NULL);
++	int error;
++
++	/*
++	 * DarwinTV (ADR 0023): bit 8 of dtvapplesec= asks for Apple's own AppleMobileFileIntegrity,
++	 * whose start registers a policy named "AMFI" as well; the framework refuses a second
++	 * registration of the same name (EEXIST in mac_policy_register, security/mac_base.c) and
++	 * Apple's kext panics on it ("AMFI mac policy could not be registered!", m27-g3-08).
++	 * Ours stands down and says so, like the two stand-ins of bsd/kern/amfi_static.c.
++	 */
++	if (dtv_applesec_on(DTV_APPLESEC_AMFI)) {
++		printf("amfi: the syscall stand-in of ours is off, Apple's AMFI answers (dtvapplesec=0x%x, ADR 0023)\n",
++		    dtv_applesec());
++		return;
++	}
++	error = mac_policy_register(&dtv_amfi_conf, &handle, NULL);
+ 
+ 	printf("dtv amfi: policy %s (%d)\n", error ? "NOT registered" : "registered", error);
+ }
+-- 
+2.52.0
+

@@ -1,0 +1,327 @@
+From 62fdc4a411ce2c5bdd8e8f340067bb29d99ee0ef Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 19:16:49 -0400
+Subject: [PATCH] config/arm64: add the BCM2712 machine configuration
+
+BCM2712 is the SoC of the Raspberry Pi 5: four Cortex-A76 cores, a GIC-400
+and PL011 UARTs.  This adds it beside BCM2837, the board of this release
+that is not an Apple SoC, where BCM2837 is named:
+
+  makedefs/MakeInc.def          the machine, and -mcpu=cortex-a76 for it
+  osfmk/arm64/proc_reg.h        cache line size 6 (64 bytes), as BCM2837
+  pexpert/pexpert/arm64/        BCM2712.h, board_config.h, Makefile
+  config/MASTER.arm64.bcm2712   the options of MASTER.arm64.bcm2837
+
+Three things differ from BCM2837, on purpose.  The machine is compiled
+for a Cortex-A76 (-mcpu=cortex-a76): BCM2837 names no core and gets the
+compiler's default, Apple's boards name apple-a14.  The board selects
+16 KiB pages (__ARM_16K_PG__) instead of the 4 KiB hardware page size.
+Its console is the PL011 driver of the previous commit (PL011_UART)
+instead of the mini-UART of the Pi 3.
+
+The RELEASE kernel also keeps the strings of printf(): BSD_RELEASE has
+no no_printf_str.  A RELEASE kernel of Apple's boards prints nothing of
+its own on the serial console: no_printf_str turns printf() into
+_consume_printf_args(), so even the version kernel_bootstrap() prints
+first never reaches the UART.  On this board printf() is what bring-up
+has: kprintf() prints nothing in a RELEASE kernel with or without its
+strings (disable_kprintf_output is only cleared for DEBUG and
+DEVELOPMENT).  It costs about 45K.
+
+With the commits that follow, the BCM2712 kernel prints under QEMU,
+starting with
+
+  Darwin Kernel Version 22.6.0: ...; .../RELEASE_ARM64_BCM2712
+  pmap_startup() init/release time: 7310 microsec
+
+Rebased onto xnu-12377.121.6: xnu-12377 has no BCM2837 board left to sit
+beside, so BCM2712 is added alone: to 12377's
+SUPPORTED_ARM64_MACHINE_CONFIGS and after its VMAPPLE machine flags, to its
+longer list of board headers, and as its own BCM2712 branch of the
+cache-line chain of proc_reg.h carrying the old BCM2837 values (64-byte
+lines).
+
+Built on xnu-12377.121.6: the attributes xnu-12377 renamed or removed
+follow its own configurations: release in KERNEL_RELEASE;
+config_sched_timeshare_core for config_sched_traditional and
+config_sched_multiq (without it struct run_queue is never defined and
+the scheduler does not compile); no kpc (kpc.c is now under
+config_cpu_counters, which the board leaves out), config_nexus_monitor,
+pgzalloc, config_sched_grrr or config_sched_proto.
+config_deferred_reclaim is selected, as by every configuration of
+xnu-12377: the tree no longer builds without it (task_pidsuspend()
+calls vm_deferred_reclamation_task_suspend() whatever the options, and
+the stubs of vm_user.c name a parameter they do not have).  BCM2712.h
+includes apple_arm64_regs.h: the arm64 sources include
+apple_arm64_cpu.h, whose core types are its MPIDR fields, which Apple's
+boards get through apple_arm64_common.h.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ config/MASTER.arm64.bcm2712          | 115 +++++++++++++++++++++++++++
+ makedefs/MakeInc.def                 |   3 +-
+ osfmk/arm64/proc_reg.h               |   8 ++
+ pexpert/pexpert/arm64/BCM2712.h      |  52 ++++++++++++
+ pexpert/pexpert/arm64/Makefile       |   3 +-
+ pexpert/pexpert/arm64/board_config.h |  10 +++
+ 6 files changed, 189 insertions(+), 2 deletions(-)
+ create mode 100644 config/MASTER.arm64.bcm2712
+ create mode 100644 pexpert/pexpert/arm64/BCM2712.h
+
+diff --git a/config/MASTER.arm64.bcm2712 b/config/MASTER.arm64.bcm2712
+new file mode 100644
+index 0000000..3b474be
+--- /dev/null
++++ b/config/MASTER.arm64.bcm2712
+@@ -0,0 +1,115 @@
++#
++# Mach Operating System
++# Copyright (c) 1986 Carnegie-Mellon University
++# Copyright 2001-2018 Apple Inc.
++#
++# All rights reserved.  The CMU software License Agreement
++# specifies the terms and conditions for use and redistribution.
++#
++######################################################################
++#
++#  Master Apple configuration file (see the master machine independent
++#  configuration file for a description of the file format).
++#
++#  BCM2712, the SoC of the Raspberry Pi 5: the options of MASTER.arm64.bcm2837,
++#  the other board of xnu-8796 that is not an Apple SoC, with one difference.
++#  xnu-12377 has no BCM2837 left; the attributes it renamed or removed follow
++#  its own configurations: release in KERNEL_RELEASE; config_sched_timeshare_core
++#  for config_sched_traditional and config_sched_multiq; no kpc, whose source is
++#  now config_cpu_counters, an option the board leaves out as Apple's virtualized
++#  SoCs do; no config_nexus_monitor, pgzalloc, config_sched_grrr or
++#  config_sched_proto.  config_deferred_reclaim, which every configuration of
++#  xnu-12377 selects, is selected too: the tree no longer builds without it
++#  (task_pidsuspend() calls vm_deferred_reclamation_task_suspend() whatever
++#  the options, and the stubs of vm_user.c name a parameter they do not have).
++#
++#  The RELEASE kernel keeps the strings of printf(): BSD_RELEASE has no
++#  no_printf_str.  A RELEASE kernel of Apple's boards prints nothing of its
++#  own on the serial console, not even the version that kernel_bootstrap()
++#  prints first; this board is under bring-up and printf() is what it has,
++#  since kprintf() prints nothing in a RELEASE kernel, with or without its
++#  strings.
++#
++######################################################################
++#
++#  Standard Apple OS Configurations:
++#  -------- ----- -- ---------------
++#
++#  KERNEL_BASE =    [ arm64 config_pmap_ppl xsmall msgb_small config_embedded config_requires_u32_munging nos_arm_asm nos_arm_pmap ]
++#  KERNEL_RELEASE = [ KERNEL_BASE release ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug ]
++#  BSD_BASE =       [ mach_bsd psynch config_proc_uuid_policy config_personas ]
++#  BSD_RELEASE =    [ BSD_BASE no_kprintf_str secure_kernel ]
++#  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs]
++#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_DEV =    [ FILESYS_BASE config_union_mounts fdesc ]
++#  FILESYS_DEBUG =  [ FILESYS_BASE config_union_mounts fdesc ]
++#  NFS_DEV =        [ nfsserver ]
++#  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_flowswitch config_nexus_netif ]
++#  SKYWALK_RELEASE = [ SKYWALK_BASE ]
++#  SKYWALK_DEV =    [ SKYWALK_BASE ]
++#  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#  NETWORKING =     [ inet bpfilter if_bridge traffic_mgt dummynet ah_all_crypto if_fake ]
++#  NETWORKING_RELEASE = [ NETWORKING ]
++#  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless ]
++#  NETWORKING_DEBUG = [ NETWORKING_DEV ]
++#  VPN =            [ ipsec flow_divert necp content_filter ]
++#  PF =             [ pf ]
++#  MULTIPATH =      [ multipath mptcp ]
++#  IOKIT_BASE =     [ iokit iokitcpp no_kextd no_kernel_hid config_sleep ]
++#  IOKIT_RELEASE =  [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
++#  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
++#  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 ]
++#  LIBKERN_RELEASE =[ LIBKERN_BASE ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
++#  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
++#  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp kperf ]
++#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger sched_hygiene_debug config_iotrace]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger sched_hygiene_debug config_iotrace]
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_service_port_info ]
++#  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
++#  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug ]
++#  SCHED_BASE =     [ config_sched_timeshare_core config_sched_deferred_ast config_clutch config_taskwatch ]
++#  SCHED_RELEASE =  [ SCHED_BASE ]
++#  SCHED_DEV =      [ SCHED_BASE ]
++#  SCHED_DEBUG =    [ SCHED_BASE ]
++#  VM_BASE =        [ vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim ]
++#  VM_RELEASE =     [ VM_BASE ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal ]
++#  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal ]
++#  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tbi]
++#  SECURITY_BASE =     [ config_macf kernel_integrity config_secure_bsd_root ]
++#  SECURITY_RELEASE = [ SECURITY_BASE ]
++#  SECURITY_DEV =     [ SECURITY_BASE config_setuid config_kas_info ]
++#  SECURITY_DEBUG =   [ SECURITY_BASE config_setuid config_kas_info ]
++#  BASE =           [ MULTIPATH PF VPN ]
++#  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE             SKYWALK_RELEASE NETWORKING_RELEASE IOKIT_RELEASE LIBKERN_RELEASE PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE SECURITY_RELEASE ]
++#  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     NFS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY_DEV     ]
++#  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG               SKYWALK_DEBUG   NETWORKING_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG   PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   SECURITY_DEBUG   ]
++#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     NFS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_KASAN   SECURITY_DEV     ]
++#
++######################################################################
++#
++machine		"arm64"						# <arm64>
++
++makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++
++options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++
++options   CONFIG_VNODES=1024		# <xsmall>
++
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++
++options	  CONFIG_MACH_APPROXIMATE_TIME
++
++options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>
++options   CONFIG_UBSAN_MINIMAL		# <ubsan_minimal>
++options   CONFIG_KERNEL_TBI	# <kernel_tbi>
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 9d03960..431bcbf 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else ifneq ($(findstring _host,$(RC_ProjectName)),)
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else
+-SUPPORTED_ARM64_MACHINE_CONFIGS = T6000 T6020 T6030 T6031 T6041 T6050 T8101 T8103 T8112 T8122 T8132 T8142 VMAPPLE
++SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2712 T6000 T6020 T6030 T6031 T6041 T6050 T8101 T8103 T8112 T8122 T8132 T8142 VMAPPLE
+ 
+ SPTM_ENABLED_SOCS_MacOSX = t6000 t8112 t6020 t8122 t6030 t6031 t6041 t6050 t8132 t8142
+ EXCLAVES_ENABLED_SOCS_MacOSX = t8142 t6050
+@@ -93,6 +93,7 @@ MACHINE_FLAGS_ARM64_T8132 = -DARM64_BOARD_CONFIG_T8132			-mcpu=apple-m4
+ MACHINE_FLAGS_ARM64_T8142 = -DARM64_BOARD_CONFIG_T8142 			-mcpu=apple-m4+memtag+predres2
+ 
+ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a+sme2
++MACHINE_FLAGS_ARM64_BCM2712 = -DARM64_BOARD_CONFIG_BCM2712	-mcpu=cortex-a76
+ 
+ 
+ #
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index f4d148b..394afa6 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -243,6 +243,14 @@
+ /* D-Cache, 128KB for Acc8 PCore, 8-way. 64KB for ECore, 8-way. */
+ #define MMU_CLINE   6                      /* cache line size is 1<<MMU_CLINE (64) */
+ 
++#elif defined (BCM2712) /* Raspberry Pi 5 */
++
++/* I-Cache. We don't have detailed spec so we just follow the ARM technical reference. */
++#define MMU_I_CLINE 6
++
++/* D-Cache. */
++#define MMU_CLINE   6
++
+ #elif defined (VMAPPLE)
+ 
+ /* I-Cache. */
+diff --git a/pexpert/pexpert/arm64/BCM2712.h b/pexpert/pexpert/arm64/BCM2712.h
+new file mode 100644
+index 0000000..3f9758d
+--- /dev/null
++++ b/pexpert/pexpert/arm64/BCM2712.h
+@@ -0,0 +1,52 @@
++/*
++ * Copyright (c) 2016 Apple Inc. All rights reserved.
++ */
++
++#ifndef _PEXPERT_ARM64_BCM2712_H
++#define _PEXPERT_ARM64_BCM2712_H
++
++/*
++ * BCM2712: the SoC of the Raspberry Pi 5.  Four Cortex-A76 cores, a GIC-400
++ * and PL011 UARTs.  Modelled on BCM2837.h, the other board of this tree that
++ * is not an Apple SoC, with the two differences the platform asks for:
++ *
++ *  - 16 KiB pages (__ARM_16K_PG__), the page size Darwin's arm64 userland is
++ *    laid out for; BCM2837 keeps the 4 KiB hardware page size.
++ *  - a Cortex-A76 (ARMv8.2-A), named in makedefs/MakeInc.def with
++ *    -mcpu=cortex-a76; BCM2837 names no core there and gets the compiler's
++ *    default.
++ *
++ * What this header does not claim, because no code of this release needs it to
++ * boot and the hardware has not been asked: PAN, the ARMv8 cryptography
++ * extensions, range TLBI.
++ */
++
++#define NO_MONITOR 1
++#define NO_ECORE 1
++
++#define BCM2712
++
++#define __ARM_ARCH__              8
++#define __ARM_VMSA__              8
++#define __ARM_VFP__               4
++#define __ARM_DEBUG__             7
++#define __ARM64_PMAP_SUBPAGE_L1__ 1
++
++#define __ARM_16K_PG__            1
++
++/*
++ * The arm64 sources include <pexpert/arm64/apple_arm64_cpu.h>, whose core
++ * types are the MPIDR fields of apple_arm64_regs.h.  Apple's boards have them
++ * through apple_arm64_common.h, which this board does not include; nothing on
++ * this board asks for a core type.
++ */
++#include <pexpert/arm64/apple_arm64_regs.h>
++
++#ifndef ASSEMBLER
++
++/* The console: the PL011 the firmware has set up, found in the device tree. */
++#define PL011_UART
++
++#endif /* ! ASSEMBLER */
++
++#endif /* ! _PEXPERT_ARM64_BCM2712_H */
+diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
+index 75938b5..5b54d05 100644
+--- a/pexpert/pexpert/arm64/Makefile
++++ b/pexpert/pexpert/arm64/Makefile
+@@ -33,7 +33,8 @@ PRIVATE_KERNELFILES = \
+ 	H15.h \
+ 	H16.h \
+ 	H17.h \
+-	VMAPPLE.h
++	VMAPPLE.h \
++	BCM2712.h
+ 
+ 
+ # Headers installed into System.framework/PrivateHeaders (userspace internal SDK only).
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index 5a6cd33..b242e04 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -304,6 +304,16 @@
+ 
+ 
+ 
++#ifdef ARM64_BOARD_CONFIG_BCM2712
++#include <pexpert/arm64/BCM2712.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       4
++#define MAX_CPU_CLUSTERS               1
++
++#define CORE_NCTRS                     8 /* Placeholder, as for BCM2837: no performance controller for this core */
++#endif  /* ARM64_BOARD_CONFIG_BCM2712 */
++
+ #ifdef ARM64_BOARD_CONFIG_VMAPPLE
+ #include <pexpert/arm64/VMAPPLE.h>
+ 
+-- 
+2.52.0
+

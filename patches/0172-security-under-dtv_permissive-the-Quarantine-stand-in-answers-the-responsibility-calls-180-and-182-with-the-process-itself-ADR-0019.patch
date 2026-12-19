@@ -1,0 +1,262 @@
+From bc0bbecd383eb5d4a710096220233e0e6219a72f Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 18 Dec 2026 01:40:32 -0400
+Subject: [PATCH] security: under dtv_permissive, the Quarantine stand-in
+ answers the responsibility calls 180 and 182 with the process itself (ADR
+ 0019)
+
+macOS 27's libquarantine asks the "Quarantine" MAC policy which process is responsible for another:
+__mac_syscall("Quarantine", 182) for responsibility_get_responsible_audit_token_for_audit_token (tccd, for
+every TCC request) and 180 for responsibility_get_pid_responsible_for_pid (WindowServer). The stand-in of
+0115 answered ENOPOLICY: tccd logged "(#103) Policy not found" and "Failed to create attribution chain"
+302 times from 67 processes in boot m27-mu-52 (Dock, Finder, ControlCenter, MenuBarAgent, WallpaperAgent),
+and WallpaperAgent's TCC request went unanswered.
+
+Under dtv_permissive only (the stand-in's existing gate; the file is macOS-variant only), call 182 reads the
+0xc8-byte argument block libquarantine builds (copyin), finds the process by pid and pid version, and
+copies out that process's own audit token (and unique id when asked); call 180 answers the pid itself and
+its unique id. Any other argument shape keeps ENOPOLICY. Errors: ESRCH (gone, or pid version differs),
+EINVAL (bad pid, version or missing output), EFAULT (copy failed). Kernel line on first use:
+"dtv: Quarantine (responsibility answered self) permissive (ADR 0019)", then a counter every 256 answers.
+
+Seen in m27-mu-54 (QEMU 11.1.0, macOS 27.2.1): tccd op 182 answered, #103 302 -> 206 (other shapes),
+WallpaperAgent reaches its store, its override probe and its extension catalog for the first time.
+Argument layouts read from the host's macOS 27.0 libquarantine.
+
+Signed-off-by: x <x@x>
+---
+ security/mac_dtv_quarantine.c | 192 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 188 insertions(+), 4 deletions(-)
+
+diff --git a/security/mac_dtv_quarantine.c b/security/mac_dtv_quarantine.c
+index 818ccd4..e5bf815 100644
+--- a/security/mac_dtv_quarantine.c
++++ b/security/mac_dtv_quarantine.c
+@@ -16,11 +16,21 @@
+  * asserts on any error but ESRCH: with ENOPOLICY, ColorSync's XPC agent never ran, and
+  * WindowServer's display threads waited on ColorSync forever (m5-v23o samples).
+  *
++ * tccd asks, for every TCC request, responsibility_get_responsible_audit_token_for_audit_token(),
++ * which is __mac_syscall("Quarantine", 182): with ENOPOLICY it logs "(#103) Policy not found"
++ * and "Failed to create attribution chain from message." and the request fails (302 times in
++ * m27-mu-52, from 67 processes, among them WallpaperAgent, Dock, Finder and ControlCenter).
++ * responsibility_get_pid_responsible_for_pid() and responsibility_get_uniqueid_responsible_for_pid()
++ * are call 180 (WindowServer in m27-mu-52).
++ *
+  * Under the profile: calls 84 and 85 (get the process's quarantine info) answer ENOATTR,
+  * call 87 (set it) and call 181 (set the process responsible for a pid) answer 0 and record
+- * nothing, every other call ENOPOLICY as before. Nothing is quarantined and no
+- * responsibility is kept: the relaxation is a row of docs/security-debt.md. Without
+- * dtv_permissive=1 every call answers ENOPOLICY, as with no policy at all.
++ * nothing; calls 180 and 182 answer that a process is its own responsible process (since 181
++ * records nothing, that is the only answer this stand-in can give), in the argument shapes of
++ * libquarantine read below and in no other; every other call ENOPOLICY as before. Nothing is
++ * quarantined and no responsibility is kept: the relaxation is a row of
++ * docs/security-debt.md. Without dtv_permissive=1 every call answers ENOPOLICY, as with no
++ * policy at all.
+  *
+  * Empty outside the variant; modelled on the policy "Sandbox" of patch 0048
+  * (bsd/kern/amfi_static.c).
+@@ -31,8 +41,12 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
+ #include <sys/errno.h>
+ #include <kern/startup.h>
++#include <kern/task.h>
++#include <mach/message.h>
++#include <os/atomic_private.h>
+ #include <security/mac_internal.h>
+ #include <security/mac_policy.h>
+ 
+@@ -42,8 +56,174 @@ extern int dtv_permissive_on(void);
+ static int dtv_quarantine_announced;
+ static uint64_t dtv_quarantine_seen[4];      /* the calls 0-255 already printed */
+ 
++/*
++ * The answers of calls 180 and 182: a process is its own responsible process.
++ *
++ * The argument blocks, as libquarantine 27 builds them (host macOS 27.0, dyld_info -disassemble;
++ * every word is 64 bits, a pointer is a user address the kernel writes through, 0 when the
++ * caller does not want that output):
++ *
++ *   call 180, ___qtn_syscall_responsibility_get (responsibility_get_pid_responsible_for_pid,
++ *   responsibility_get_uniqueid_responsible_for_pid), 0x28 bytes:
++ *     +0x00 pid   +0x08 pid_t *responsible pid   +0x10 uint64_t *its unique id
++ *     +0x18 0     +0x20 0
++ *   (___qtn_syscall_responsibility_get2 uses the same call with +0x18 and +0x20 set, outputs
++ *   whose meaning is not read here: that shape keeps ENOPOLICY.)
++ *
++ *   call 182, ___qtn_syscall_responsibility_get3
++ *   (responsibility_get_responsible_audit_token_for_audit_token), 0xc8 bytes:
++ *     +0x00 pid (audit_token val[5])   +0x08 pid version (val[7])
++ *     +0x10 audit_token_t *responsible token   +0x18 uint64_t *its unique id
++ *     +0x20 0 (the caller's fourth argument: tccd passes NULL)   +0x28 .. +0xc0 all 0
++ *   (responsibility_get_attribution_for_audittoken uses the same call with +0x20 onwards set
++ *   to some twenty outputs: that shape keeps ENOPOLICY.)
++ *
++ * The unique id output is answered with the process's own proc_uniqueid(); the pid, the pid
++ * version and the audit token are the target's own. ENOPOLICY for a shape not listed (the old
++ * answer, so a caller sees nothing new), EINVAL for a pid or a pid version out of range or a
++ * missing required output, ESRCH for a process that is gone (or another process now holds the
++ * pid: the pid version differs), EFAULT if the block cannot be read or an output written.
++ */
++#define DTV_QTN_RESPONSIBILITY_GET              180
++#define DTV_QTN_RESPONSIBILITY_GET_TOKEN        182
++#define DTV_QTN_GET_WORDS                       5       /* 0x28 bytes */
++#define DTV_QTN_GET_TOKEN_WORDS                 25      /* 0xc8 bytes */
++#define DTV_QTN_SELF_REPORT_EVERY               256
++
++static int dtv_quarantine_self_announced;
++static uint64_t dtv_quarantine_self_count[2];   /* [0] call 180, [1] call 182 */
++
++static void
++dtv_quarantine_self_answered(int which)
++{
++	uint64_t n180, n182, answered;
++
++	if (!dtv_quarantine_self_announced) {
++		dtv_quarantine_self_announced = 1;
++		printf("dtv: Quarantine (responsibility answered self) permissive (ADR 0019)\n");
++	}
++	os_atomic_inc(&dtv_quarantine_self_count[which], relaxed);
++	n180 = os_atomic_load(&dtv_quarantine_self_count[0], relaxed);
++	n182 = os_atomic_load(&dtv_quarantine_self_count[1], relaxed);
++	answered = n180 + n182;
++	if (answered % DTV_QTN_SELF_REPORT_EVERY == 0) {
++		printf("dtv quarantine: responsibility answered self %llu times (op 180 %llu, op 182 %llu)\n",
++		    answered, n180, n182);
++	}
++}
++
++/* Is every word of block[first, count) zero? */
++static int
++dtv_quarantine_words_zero(const uint64_t *block, int first, int count)
++{
++	for (int i = first; i < count; i++) {
++		if (block[i] != 0) {
++			return 0;
++		}
++	}
++	return 1;
++}
++
++/* Call 180, when the block has the shape of ___qtn_syscall_responsibility_get. */
++static int
++dtv_quarantine_responsibility_get(user_addr_t arg)
++{
++	uint64_t block[DTV_QTN_GET_WORDS];
++	proc_t target;
++	pid_t pid;
++	uint64_t uniqueid;
++	int error = 0;
++
++	if (arg == USER_ADDR_NULL) {
++		return EINVAL;
++	}
++	if (copyin(arg, block, sizeof(block)) != 0) {
++		return EFAULT;
++	}
++	if (!dtv_quarantine_words_zero(block, 3, DTV_QTN_GET_WORDS)) {
++		return ENOPOLICY;
++	}
++	/* The library sign-extends a pid_t into the first word. */
++	if ((int64_t)block[0] <= 0 || (int64_t)block[0] > PID_MAX) {
++		return EINVAL;
++	}
++	if (block[1] == 0 && block[2] == 0) {
++		return EINVAL;
++	}
++	pid = (pid_t)block[0];
++	target = proc_find(pid);
++	if (target == PROC_NULL) {
++		return ESRCH;
++	}
++	uniqueid = proc_uniqueid(target);
++	proc_rele(target);
++
++	if (block[1] != 0 && copyout(&pid, (user_addr_t)block[1], sizeof(pid)) != 0) {
++		error = EFAULT;
++	}
++	if (error == 0 && block[2] != 0 &&
++	    copyout(&uniqueid, (user_addr_t)block[2], sizeof(uniqueid)) != 0) {
++		error = EFAULT;
++	}
++	if (error == 0) {
++		dtv_quarantine_self_answered(0);
++	}
++	return error;
++}
++
++/* Call 182, when the block has the shape of ___qtn_syscall_responsibility_get3. */
++static int
++dtv_quarantine_responsibility_get_token(user_addr_t arg)
++{
++	uint64_t block[DTV_QTN_GET_TOKEN_WORDS];
++	audit_token_t token;
++	proc_t target;
++	uint64_t uniqueid;
++	int error = 0;
++
++	if (arg == USER_ADDR_NULL) {
++		return EINVAL;
++	}
++	if (copyin(arg, block, sizeof(block)) != 0) {
++		return EFAULT;
++	}
++	if (!dtv_quarantine_words_zero(block, 4, DTV_QTN_GET_TOKEN_WORDS)) {
++		return ENOPOLICY;
++	}
++	/* audit_token val[5] and val[7] are 32-bit words, zero-extended by the library. */
++	if (block[0] == 0 || block[0] > PID_MAX || block[1] > INT32_MAX) {
++		return EINVAL;
++	}
++	if (block[2] == 0) {
++		return EINVAL;
++	}
++	target = proc_find((pid_t)block[0]);
++	if (target == PROC_NULL) {
++		return ESRCH;
++	}
++	if (proc_pidversion(target) != (int)block[1]) {
++		proc_rele(target);
++		return ESRCH;
++	}
++	task_get_audit_token(proc_task(target), &token);
++	uniqueid = proc_uniqueid(target);
++	proc_rele(target);
++
++	if (copyout(&token, (user_addr_t)block[2], sizeof(token)) != 0) {
++		error = EFAULT;
++	}
++	if (error == 0 && block[3] != 0 &&
++	    copyout(&uniqueid, (user_addr_t)block[3], sizeof(uniqueid)) != 0) {
++		error = EFAULT;
++	}
++	if (error == 0) {
++		dtv_quarantine_self_answered(1);
++	}
++	return error;
++}
++
+ static int
+-dtv_quarantine_syscall(struct proc *p, int call, __unused user_addr_t arg)
++dtv_quarantine_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (!dtv_permissive_on()) {
+ 		return ENOPOLICY;
+@@ -66,6 +246,10 @@ dtv_quarantine_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 	case 87:        /* set the process's quarantine info: accepted, nothing recorded */
+ 	case 181:       /* set the process responsible for a pid: accepted, nothing recorded */
+ 		return 0;
++	case DTV_QTN_RESPONSIBILITY_GET:        /* the process responsible for a pid: itself */
++		return dtv_quarantine_responsibility_get(arg);
++	case DTV_QTN_RESPONSIBILITY_GET_TOKEN:  /* the one responsible for an audit token: itself */
++		return dtv_quarantine_responsibility_get_token(arg);
+ 	default:
+ 		return ENOPOLICY;
+ 	}
+-- 
+2.52.0
+

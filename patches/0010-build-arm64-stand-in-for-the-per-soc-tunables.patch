@@ -1,0 +1,35 @@
+From 232176856b094a8da5e67563a8b245c79153e5a1 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:42:29 -0400
+Subject: [PATCH] arm64: stand in for the unpublished per-SoC tunables
+
+arm64/start.s includes <arm64/tunables/tunables.s> and applies APPLY_TUNABLES right
+after reading MIDR. The file is not in the published sources. It writes the tunables
+of each Apple SoC it recognises; a core that is not Apple's needs none, so the macro
+is empty.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm64/tunables/tunables.s | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+ create mode 100644 osfmk/arm64/tunables/tunables.s
+
+diff --git a/osfmk/arm64/tunables/tunables.s b/osfmk/arm64/tunables/tunables.s
+new file mode 100644
+index 0000000..7199a87
+--- /dev/null
++++ b/osfmk/arm64/tunables/tunables.s
+@@ -0,0 +1,10 @@
++/*
++ * The per-SoC tunables of Apple's cores, for a core that has none.
++ *
++ * arm64/start.s includes <arm64/tunables/tunables.s> and applies APPLY_TUNABLES
++ * right after reading MIDR, but the file is not in the published sources of this
++ * release. It writes the chicken bits of each Apple SoC it recognises; a core that
++ * is not Apple's needs none, so the macro leaves its three registers alone.
++ */
++	.macro	APPLY_TUNABLES
++	.endmacro
+-- 
+2.52.0
+

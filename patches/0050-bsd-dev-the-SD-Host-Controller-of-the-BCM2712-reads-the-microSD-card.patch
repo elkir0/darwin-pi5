@@ -1,0 +1,2344 @@
+From b2ef3f5cb234204d1ef4e822b4b31545c292cc3e Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:27:51 -0400
+Subject: [PATCH] bsd/dev: the SD Host Controller of the BCM2712 reads the
+ microSD card
+
+The host of the board that the disk of DarwinTV announced: the SD Host
+Controller of the BCM2712 behind the microSD slot of the Raspberry Pi 5,
+driven from the two specifications, in two parts.
+
+bsd/dev/dtv_sdhci.h and dtv_sdhci.c: what every controller of the SD
+Host Controller Simplified Specification 3.00 does the same way, written
+from that specification and from the SD Physical Layer Simplified
+Specification 9.10; the comments say the section of each register, bit
+and number.  The controller is reset (2.2.16: the card detection circuit
+is not), given the enables of its status with no signal (1.8), the
+timeout of its DAT line (3.5: the one the firmware left, else one
+computed of the Capabilities register), 3.3 V and one bit (3.3, 3.4),
+and the clock of the identification (3.2.1, 3.2.3: stopped first, and
+the bus is told while it is).  The card is identified from its idle
+state, as a full initialisation asks (3.6): CMD0; CMD8, twice at most
+(notes 3 and 4); ACMD41 asked first for its OCR alone, then with HCS and
+the window of voltages, at intervals of 10 ms for more than a second
+(4.2.3); CMD2, CMD3, CMD9, CMD7.  An R2 answer is read as Table 2-12
+says: R[127:8] at REP[119:0], fifteen bytes, the first first, the byte
+of the CRC7 being checked by the controller and not kept; the CSD is
+decoded by Tables 5-4, 5-16 and 5.3.4-1 for the size of the medium.
+Then the card is prepared in a configuration of the bus: the clock of
+the default speed, 25 MHz at most, four bits by ACMD6 and the Host
+Control 1 register (3.4) or one bit, blocks of 512 bytes by CMD16, and
+CMD13, which says the transfer state.
+
+The configurations of the bus are a ladder of ten, the best first: four
+bits at 25 MHz, four bits at 12.5 MHz, one bit at 25 MHz, and so down to
+one bit at 400 kHz.  A board does not always carry its card in the best
+one: a block that is not read in one has the card identified again in
+the next and is asked once more; in the last, the error is returned.
+The boot argument sdhciconfig=N starts at the number N.
+
+A read is one block by CMD17 through the Buffer Data Port register, the
+PIO of 3.7.2.1: the Block Size register (2.2.2), the Block Count
+register, the argument, the Transfer Mode, the command; the block, in
+words, once Buffer Read Ready is set.  After an error the lines are
+reset as 3.10.1 says, aborted by CMD12 when they stay inhibited, and
+what the Present State register said around the block is logged.
+
+How the driver waits: on the bit of the status the sequence names or on
+any error bit, busy for eight polls, then asleep by steps of 50 us.  The
+status is taken with the interrupts of the CPU masked and cleared as it
+is taken (RW1C), so that a bit is taken once, by a wait or by the
+handler of the interrupt.  The interrupt is not what ends a wait: a
+machine that gives the controller no interrupt leaves the driver
+correct.
+
+bsd/dev/dtv_sdhci_bcm2712.c: what is the board's.  The controller is
+found in the device tree by what it is compatible with,
+"brcm,bcm2712-sdhci", as the console is; its "reg" is two pairs of an
+offset into the SoC and a size, the host registers and the cfg block,
+added to the base of the SoC as 64-bit words (the controller is below
+the window of the console: the offsets are negative); the address of
+each and the interrupt the node names are said on the console.  The
+cfg block is written as the Linux driver of the controller writes it
+(drivers/mmc/host/sdhci-brcmstb.c at c9052a63; GPL, read and never
+copied): a card is forced present in CTRL, the base clock is told in
+CQ_CAPABILITY in MHz, never below 1, SD_PIN_SEL says an SD card at each
+change of the clock; MAX_50MHZ_MODE is for the speeds that need a
+tuning and is left.  The SD clock never goes below 400 kHz, where Linux
+stops.  The interrupt of the node is taken through the GIC once the card
+answers; a handler that finds nothing in the controller a thousand times
+in a row masks it, and the driver polls.  Three boot arguments:
+sdhciirq=0 leaves the interrupt untaken, sdhcicfg=0 leaves the cfg block
+as the firmware left it, sdhciconfig=N starts the ladder at N.
+
+pexpert: pe_arm_io_map() maps the registers of a device for a driver of
+BSD, which has no declaration of ml_io_map(); it finds where the device
+is with pe_arm_get_soc_base_phys().
+
+Read-only: the commands issued to a card are CMD0, CMD8, CMD55, ACMD41,
+CMD2, CMD3, CMD9, CMD7, ACMD6, CMD16, CMD13 and CMD17, and CMD12, to
+abort a transfer that failed.  None writes, erases or locks.
+
+Tested on the host of the development, with a fake controller and a
+fake card that are not in the repository (245 checks): the registers
+left by the firmware, the reset of all, the clock at 400 kHz and 25 MHz,
+the whole identification with and without the interrupt, with
+interrupts that are not the controller's, the CID and the CSD decoded
+(among them what the board answered to CMD2 and to CMD9), the registers
+of a block, blocks read in order, a card SDSC asked by bytes, no card, a
+card that answers CMD8 wrong, a block with a wrong CRC (the next
+configuration, the block once more), a data timeout with the line held
+(the abort command), a card the best configurations do not carry, a card
+no configuration carries, a configuration to start from, a card that is
+never ready, a locked card, a controller of another version.  The fake
+refuses a register outside the set: the two first boots of the board
+wrote the block size at the offset 512, and the fake of then said
+nothing.
+
+Tested on the board (Raspberry Pi 5, firmware 4.05 of 2026/05/26, the
+16 GB card of DarwinTV, 2026-12-07, netboot, rd=disk0s2): the controller
+found at the address of the tree, the interrupt 273 taken (the handler
+ran for it and never for nothing), the card identified with CID, OCR and
+CSD said, block 0 read with the signature 0x55aa, disk0 with its two
+partitions, TVOS mounted from disk0s2 and launchd saying hello 53.0 s
+after power-on, 8.4 s after the root is mounted.  Two boots before that
+one had the end bit of every block in error: the driver had written the
+block size at the offset 512 instead of in the Block Size register, and
+the controller, expecting a block of no byte, saw its end bit at once;
+the ladder told in the second boot that neither the width nor the clock
+was the cause.  What the boot does after hello is launchd's: see the
+previous patch.
+
+Left alone: DMA, transfers of several blocks and the high-speed mode
+(M4).
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/conf/files                    |    1 +
+ bsd/conf/files.arm64              |    2 +
+ bsd/dev/dtv_disk.c                |    2 +
+ bsd/dev/dtv_sdhci.c               | 1258 +++++++++++++++++++++++++++++
+ bsd/dev/dtv_sdhci.h               |  383 +++++++++
+ bsd/dev/dtv_sdhci_bcm2712.c       |  480 +++++++++++
+ pexpert/arm/pe_identify_machine.c |   13 +
+ pexpert/pexpert/arm/protos.h      |    1 +
+ 8 files changed, 2140 insertions(+)
+ create mode 100644 bsd/dev/dtv_sdhci.c
+ create mode 100644 bsd/dev/dtv_sdhci.h
+ create mode 100644 bsd/dev/dtv_sdhci_bcm2712.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 15fcfc1..2c5f39a 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ bsd/dev/memdev.c			standard
+ bsd/dev/dtv_disk.c			standard
+ bsd/dev/dtv_disk_mock.c		standard
++bsd/dev/dtv_sdhci.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/conf/files.arm64 b/bsd/conf/files.arm64
+index a77bd10..3edf857 100644
+--- a/bsd/conf/files.arm64
++++ b/bsd/conf/files.arm64
+@@ -23,3 +23,5 @@ bsd/dev/arm64/disassembler.c	optional config_dtrace
+ bsd/dev/arm64/sdt_arm.c		optional config_dtrace
+ 
+ bsd/kern/bsd_stubs.c		standard
++
++bsd/dev/dtv_sdhci_bcm2712.c	standard
+diff --git a/bsd/dev/dtv_disk.c b/bsd/dev/dtv_disk.c
+index 974294b..df16bd2 100644
+--- a/bsd/dev/dtv_disk.c
++++ b/bsd/dev/dtv_disk.c
+@@ -65,8 +65,10 @@
+  * once whether it serves the boot that is running.
+  */
+ extern struct dtv_disk_host dtv_disk_mock_host;
++extern struct dtv_disk_host dtv_sdhci_bcm2712_host;
+ 
+ static struct dtv_disk_host * const dtv_disk_hosts[] = {
++	&dtv_sdhci_bcm2712_host,
+ 	&dtv_disk_mock_host,
+ };
+ 
+diff --git a/bsd/dev/dtv_sdhci.c b/bsd/dev/dtv_sdhci.c
+new file mode 100644
+index 0000000..73edd56
+--- /dev/null
++++ b/bsd/dev/dtv_sdhci.c
+@@ -0,0 +1,1258 @@
++/*
++ * An SD card behind an SD Host Controller: what every controller of the
++ * kind does the same way, written from the two specifications
++ * (bsd/dev/dtv_sdhci.h says which and where).
++ *
++ * What is here.  The host controller is reset, told the timeout of its
++ * DAT line and the voltage of its bus, and given the clock of the
++ * identification (3.2, 3.3, 3.5).  The card is then identified from its
++ * idle state, as a full initialisation asks: CMD0, CMD8, ACMD41, CMD2,
++ * CMD3, CMD9, CMD7 (3.6).  It is prepared for reads in a configuration
++ * of the bus, the best first: four bits (ACMD6, then the Host Control 1
++ * register: 3.4) at the clock of the default speed, and blocks of 512
++ * bytes (CMD16).  A read is one block by CMD17, through the Buffer Data
++ * Port register: the PIO of 3.7.2.1.  A card that is not read in a
++ * configuration is identified again in the next: the board says which
++ * one it carries, and the log tells.  No DMA, no transfer of several
++ * blocks, no high speed: those are the next step (M4), and nothing here
++ * would have to be unwound for them.
++ *
++ * How the driver waits: on a bit of the status of the controller, the
++ * one the sequence it follows names (Command Complete, Buffer Read
++ * Ready, Transfer Complete), or on any error bit.  A wait polls a few
++ * times, busy, then sleeps by steps of DTV_SDHCI_SLEEP_US and takes the
++ * status between two.  The status is taken with the interrupts of the
++ * CPU masked and is cleared as it is taken, so that a bit set is taken
++ * once, by a wait or by the interrupt handler, never by both and never
++ * by neither.  The interrupt of the controller is not what ends a wait:
++ * a tree that gives the controller no interrupt, or one whose number is
++ * not that of the board, leaves the driver correct, only slower to see
++ * a bit.  The log says how many times the handler ran, so that a boot
++ * tells whether the number of the tree is the board's.
++ *
++ * Time is counted in steps of sleep, not read from a clock: a sleep that
++ * lasts longer than it is asked makes a wait longer, never shorter; a
++ * test on the host, where nothing sleeps, counts the steps.
++ */
++
++#include <sys/errno.h>
++
++#include <machine/atomic.h>
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "dtv_sdhci.h"
++
++/*
++ * Beyond the type of the response (the two low bits, those of the
++ * Command register): what a command has.
++ */
++#define DTV_SDHCI_COMMAND_IS_ABORT       0x0200u
++#define DTV_SDHCI_COMMAND_NO_CHECKS      0x0400u   /* R3 and R4: Table 2-10 has neither check */
++#define DTV_SDHCI_COMMAND_QUIET          0x0800u   /* an error is not printed: one was possible */
++
++/* The polls before the first sleep of a wait, and the time between two. */
++#define DTV_SDHCI_SPIN_POLLS             8u
++#define DTV_SDHCI_SPIN_DELAY_US          5u
++
++/* The time between two polls of a busy wait of a register, and its polls from milliseconds. */
++#define DTV_SDHCI_BUSY_DELAY_US          10u
++#define DTV_SDHCI_BUSY_POLLS(ms)         (((ms) * 1000u) / DTV_SDHCI_BUSY_DELAY_US)
++
++/* The steps of a wait, from milliseconds: a step is DTV_SDHCI_SLEEP_US. */
++#define DTV_SDHCI_STEPS(ms)              (((ms) * 1000u) / DTV_SDHCI_SLEEP_US)
++
++/* The waits of a command, of the data of a block and of the end of a busy signal. */
++#define DTV_SDHCI_COMMAND_STEPS          DTV_SDHCI_STEPS(100)
++#define DTV_SDHCI_DATA_STEPS             DTV_SDHCI_STEPS(1000)
++#define DTV_SDHCI_BUSY_STEPS             DTV_SDHCI_STEPS(1000)
++
++/*
++ * A poll of ACMD41 waits 10 ms, for its interval is below 50 ms (3.6,
++ * notes 16 and 23), and there are more than 100 polls: more than the
++ * second of 3.6.
++ */
++#define DTV_SDHCI_ACMD41_INTERVAL_STEPS  DTV_SDHCI_STEPS(10)
++#define DTV_SDHCI_ACMD41_POLLS           110u
++
++/* The errors the log tells of, then counts: one for each configuration of the bus, and more. */
++#define DTV_SDHCI_ERRORS_LOGGED          (DTV_SDHCI_CONFIGURATIONS + 6u)
++
++/* ACMD41, SD_SEND_OP_COND, and ACMD6, SET_BUS_WIDTH: the numbers the Command register takes. */
++#define DTV_SD_ACMD_SD_SEND_OP_COND      41u
++#define DTV_SD_ACMD_SET_BUS_WIDTH        6u
++#define DTV_SD_ACMD6_FOUR_BITS           2u
++
++/*
++ * The configurations of the bus the card is read in, the best first
++ * (DTV_SDHCI_CONFIGURATIONS of them): four bits at the clock of the
++ * default speed, then less clock, then one bit, down to the
++ * identification itself.  A board does not always carry the best: the
++ * card that fails to be read in one is identified again in the next, and
++ * the log says which one the board gives.
++ */
++static const struct dtv_sdhci_configuration {
++	uint32_t        clock_hz;
++	uint8_t         bits;
++} dtv_sdhci_configurations[] = {
++	{ 25000000u, 4u }, { 12500000u, 4u }, { 25000000u, 1u }, { 6250000u, 4u }, { 12500000u, 1u },
++	{ 3125000u, 4u }, { 6250000u, 1u }, { 1562500u, 4u }, { 3125000u, 1u }, { 400000u, 1u },
++};
++
++/* The maximum length of a block the Capabilities register tells (2.2.25, bits 17-16). */
++/* Bits 17-16 of the Capabilities register: 00b, 01b, 10b; 11b is not defined, and 512 is taken. */
++static const uint16_t dtv_sdhci_max_block[] = { 512, 1024, 2048, 512 };
++
++/* The specification versions the Host Controller Version register tells (2.2.34). */
++static const char * const dtv_sdhci_specification_names[] = {
++	"1.00", "2.00", "3.00",
++};
++
++/* The names of the error bits of the Error Interrupt Status register (2.2.18), the lowest first. */
++static const char * const dtv_sdhci_error_names[] = {
++	[0] = "command timeout",
++	[1] = "command CRC",
++	[2] = "command end bit",
++	[3] = "command index",
++	[4] = "data timeout",
++	[5] = "data CRC",
++	[6] = "data end bit",
++	[7] = "current limit",
++	[8] = "auto CMD",
++	[9] = "ADMA",
++	[10] = "tuning",
++};
++
++static uint8_t
++dtv_sdhci_rd1(const struct dtv_sdhci_host * host, uint16_t offset)
++{
++	return host->bus->read1(host->bus->context, offset);
++}
++
++static uint16_t
++dtv_sdhci_rd2(const struct dtv_sdhci_host * host, uint16_t offset)
++{
++	return host->bus->read2(host->bus->context, offset);
++}
++
++static uint32_t
++dtv_sdhci_rd4(const struct dtv_sdhci_host * host, uint16_t offset)
++{
++	return host->bus->read4(host->bus->context, offset);
++}
++
++static void
++dtv_sdhci_wr1(const struct dtv_sdhci_host * host, uint16_t offset, uint8_t value)
++{
++	host->bus->write1(host->bus->context, offset, value);
++}
++
++static void
++dtv_sdhci_wr2(const struct dtv_sdhci_host * host, uint16_t offset, uint16_t value)
++{
++	host->bus->write2(host->bus->context, offset, value);
++}
++
++static void
++dtv_sdhci_wr4(const struct dtv_sdhci_host * host, uint16_t offset, uint32_t value)
++{
++	host->bus->write4(host->bus->context, offset, value);
++}
++
++static void
++dtv_sdhci_delay(const struct dtv_sdhci_host * host, unsigned int microseconds)
++{
++	host->bus->delay(host->bus->context, microseconds);
++}
++
++static void
++dtv_sdhci_sleep(struct dtv_sdhci_host * host, uint32_t steps)
++{
++	const struct dtv_sdhci_bus * bus = host->bus;
++	void *          context = bus->context;
++
++	for (; steps > 0; steps--) {
++		bus->sleep(context, DTV_SDHCI_SLEEP_US);
++		host->slept++;
++	}
++}
++
++#define DTV_SDHCI_LOG(host, ...) \
++	(host)->bus->log((host)->bus->context, __VA_ARGS__)
++
++/* A configuration of the bus, numbered: "0 (four bits at 25000000 Hz)". */
++static void
++dtv_sdhci_log_configuration(struct dtv_sdhci_host * host, unsigned int number)
++{
++	const struct dtv_sdhci_configuration * configuration = &dtv_sdhci_configurations[number];
++
++	DTV_SDHCI_LOG(host, "%u (%s at %u Hz)", number,
++	    (configuration->bits == 4) ? "four bits" : "one bit", configuration->clock_hz);
++}
++
++/* Says of an error status: what failed, the word, the names of its error bits. */
++static void
++dtv_sdhci_log_error(struct dtv_sdhci_host * host, const char * what, uint32_t status)
++{
++	const char *    separator = "";
++	unsigned int    bit;
++
++	DTV_SDHCI_LOG(host, "dtv_sdhci: %s: error, status 0x%08x:", what, status);
++	for (bit = 0; bit < sizeof(dtv_sdhci_error_names) / sizeof(dtv_sdhci_error_names[0]); bit++) {
++		if ((status & (1u << (16 + bit))) != 0) {
++			DTV_SDHCI_LOG(host, "%s %s", separator, dtv_sdhci_error_names[bit]);
++			separator = ",";
++		}
++	}
++	DTV_SDHCI_LOG(host, "\n");
++}
++
++/*
++ * Takes the bits of `take` of the status: those the interrupt handler
++ * latched and those the two registers hold, which are cleared (RW1C: a
++ * 1 written clears, 2.2.17).  The other bits stay latched for the wait
++ * that wants them: a read that polls late finds Command Complete and
++ * Buffer Read Ready together, and each goes to its own wait.  With the
++ * interrupts of the CPU masked, as the handler runs: a bit set is taken
++ * once.
++ */
++static uint32_t
++dtv_sdhci_take_status(struct dtv_sdhci_host * host, uint32_t take)
++{
++	const struct dtv_sdhci_bus * bus = host->bus;
++	void *          context = bus->context;
++	uint32_t        status;
++	uint16_t        normal, error;
++	bool            was_enabled;
++
++	was_enabled = bus->mask(context);
++	normal = bus->read2(context, DTV_SDHCI_NORMAL_INT_STATUS);
++	error = bus->read2(context, DTV_SDHCI_ERROR_INT_STATUS);
++	bus->write2(context, DTV_SDHCI_NORMAL_INT_STATUS, normal);
++	bus->write2(context, DTV_SDHCI_ERROR_INT_STATUS, error);
++	status = atomic_load_explicit(&host->latched, memory_order_relaxed) |
++	    (uint32_t)normal | ((uint32_t)error << 16);
++	atomic_store_explicit(&host->latched, status & ~take, memory_order_relaxed);
++	bus->unmask(context, was_enabled);
++	return status & take;
++}
++
++/* Forgets every bit of the status: a command starts from none. */
++static void
++dtv_sdhci_drop_status(struct dtv_sdhci_host * host)
++{
++	(void)dtv_sdhci_take_status(host, 0xffffffffu);
++}
++
++/*
++ * Waits for a bit of `wanted`, or for any error bit.  Returns the status
++ * that ended the wait, the bits asked for and the error bits; 0 when
++ * the steps are over.
++ */
++static uint32_t
++dtv_sdhci_wait(struct dtv_sdhci_host * host, uint32_t wanted, uint32_t steps)
++{
++	const struct dtv_sdhci_bus * bus = host->bus;
++	void *          context = bus->context;
++	uint32_t        wanted_any = wanted | DTV_SDHCI_ERROR_ANY;
++	uint32_t        status;
++	unsigned int    poll;
++
++	/*
++	 * The signals of the bits waited for and of the errors are on only
++	 * here: the interrupt of the controller raises the handler, which
++	 * takes the bits and clears them, and the line of the interrupt goes
++	 * down with them (1.8).
++	 */
++	dtv_sdhci_wr2(host, DTV_SDHCI_NORMAL_INT_SIGNAL_ENABLE, (uint16_t)wanted);
++	dtv_sdhci_wr2(host, DTV_SDHCI_ERROR_INT_SIGNAL_ENABLE, (uint16_t)(DTV_SDHCI_ERROR_ANY >> 16));
++
++	status = 0;
++	for (poll = 0; poll < DTV_SDHCI_SPIN_POLLS && status == 0; poll++) {
++		status = dtv_sdhci_take_status(host, wanted_any);
++		if (status == 0) {
++			bus->delay(context, DTV_SDHCI_SPIN_DELAY_US);
++		}
++	}
++	for (; steps > 0 && status == 0; steps--) {
++		bus->sleep(context, DTV_SDHCI_SLEEP_US);
++		host->slept++;
++		status = dtv_sdhci_take_status(host, wanted_any);
++	}
++
++	/* The signals are off before the return: a bit that stays set raises nothing between two waits. */
++	dtv_sdhci_wr2(host, DTV_SDHCI_NORMAL_INT_SIGNAL_ENABLE, 0);
++	dtv_sdhci_wr2(host, DTV_SDHCI_ERROR_INT_SIGNAL_ENABLE, 0);
++
++	if (status == 0) {
++		host->timeouts++;
++	}
++	return status;
++}
++
++/*
++ * The entry of the interrupt of the controller calls this.  The two
++ * registers are read, then cleared: an interrupt of the controller goes
++ * down with them, and what was set is latched for the wait.  Returns
++ * false when the controller had nothing: a wait may have taken the bits
++ * just before, or the interrupt was not the controller's.  The caller
++ * counts those: a line that stays up while the controller says nothing
++ * would call this again at once.
++ */
++bool
++dtv_sdhci_interrupt(struct dtv_sdhci_host * host)
++{
++	const struct dtv_sdhci_bus * bus = host->bus;
++	void *          context = bus->context;
++	uint16_t        normal, error;
++
++	normal = bus->read2(context, DTV_SDHCI_NORMAL_INT_STATUS);
++	error = bus->read2(context, DTV_SDHCI_ERROR_INT_STATUS);
++	if (normal == 0 && error == 0) {
++		return false;
++	}
++	bus->write2(context, DTV_SDHCI_NORMAL_INT_STATUS, normal);
++	bus->write2(context, DTV_SDHCI_ERROR_INT_STATUS, error);
++	(void)atomic_fetch_or_explicit(&host->latched, (uint32_t)normal | ((uint32_t)error << 16),
++	    memory_order_relaxed);
++	(void)atomic_fetch_add_explicit(&host->interrupts, 1, memory_order_relaxed);
++	return true;
++}
++
++/*
++ * Writes `bits` to the Software Reset register and waits, busy, until
++ * the controller has cleared them ("the Host Driver shall confirm that
++ * these bits are 0", 2.2.16).
++ */
++static int
++dtv_sdhci_reset(struct dtv_sdhci_host * host, uint8_t bits)
++{
++	unsigned int    poll;
++
++	dtv_sdhci_wr1(host, DTV_SDHCI_SOFTWARE_RESET, bits);
++	for (poll = 0; poll < DTV_SDHCI_BUSY_POLLS(100); poll++) {
++		if ((dtv_sdhci_rd1(host, DTV_SDHCI_SOFTWARE_RESET) & bits) == 0) {
++			return 0;
++		}
++		dtv_sdhci_delay(host, DTV_SDHCI_BUSY_DELAY_US);
++	}
++	DTV_SDHCI_LOG(host, "dtv_sdhci: controller: reset 0x%02x did not end in 100 ms\n", bits);
++	return ETIMEDOUT;
++}
++
++/*
++ * Gives the SD clock a frequency of `hz` or less (3.2.1, 3.2.3): in the
++ * 10-bit divided clock mode the clock is the base clock over (2 x N)
++ * (2.2.14), and N is 0 for the base clock itself.  The clock is stopped
++ * first and the bus is told: a SoC writes then what it wants between
++ * two frequencies.
++ */
++static int
++dtv_sdhci_set_clock(struct dtv_sdhci_host * host, uint32_t hz)
++{
++	uint32_t        base = host->base_clock_hz;
++	uint32_t        divider = 0;
++	uint32_t        value;
++	unsigned int    poll;
++
++	if (hz < base) {
++		divider = (base + 2 * hz - 1) / (2 * hz);   /* the smallest N with base / (2N) not above hz */
++		if (divider > DTV_SDHCI_CLOCK_DIVIDER_MAX) {
++			divider = DTV_SDHCI_CLOCK_DIVIDER_MAX;
++		}
++	}
++	value = divider << DTV_SDHCI_CLOCK_DIVIDER_SHIFT;
++
++	/* 3.2.2: the SD clock is not stopped during a transaction on the bus. */
++	if ((dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE) &
++	    (DTV_SDHCI_STATE_CMD_INHIBIT_CMD | DTV_SDHCI_STATE_CMD_INHIBIT_DAT)) != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: controller: the bus is busy: the SD clock is not changed\n");
++		return EBUSY;
++	}
++	/* (1) the SD clock off; the divider can be changed when it is 0 (2.2.14).  The internal clock
++	 * stops with it. */
++	dtv_sdhci_wr2(host, DTV_SDHCI_CLOCK_CONTROL, 0);
++	host->bus->clock_stopped(host->bus->context);
++	/* 3.2.1: (2) the divider and the internal clock; (3) until it is stable; (4) the SD clock. */
++	dtv_sdhci_wr2(host, DTV_SDHCI_CLOCK_CONTROL, (uint16_t)(value | DTV_SDHCI_CLOCK_INTERNAL_ENABLE));
++	for (poll = 0; poll < DTV_SDHCI_BUSY_POLLS(50); poll++) {
++		if ((dtv_sdhci_rd2(host, DTV_SDHCI_CLOCK_CONTROL) & DTV_SDHCI_CLOCK_INTERNAL_STABLE) != 0) {
++			dtv_sdhci_wr2(host, DTV_SDHCI_CLOCK_CONTROL,
++			    (uint16_t)(value | DTV_SDHCI_CLOCK_INTERNAL_ENABLE | DTV_SDHCI_CLOCK_SD_ENABLE));
++			host->sd_clock_hz = (divider == 0) ? base : base / (2 * divider);
++			return 0;
++		}
++		dtv_sdhci_delay(host, DTV_SDHCI_BUSY_DELAY_US);
++	}
++	DTV_SDHCI_LOG(host, "dtv_sdhci: controller: the internal clock did not stabilise in 50 ms\n");
++	return ETIMEDOUT;
++}
++
++/*
++ * Waits, busy, until the Command Inhibit bits `bits` of the Present
++ * State register are clear: the steps (1) and (4) of 3.7.1.1.
++ */
++static int
++dtv_sdhci_wait_inhibit(const struct dtv_sdhci_host * host, uint32_t bits)
++{
++	unsigned int    poll;
++
++	for (poll = 0; poll < DTV_SDHCI_BUSY_POLLS(10); poll++) {
++		if ((dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE) & bits) == 0) {
++			return 0;
++		}
++		dtv_sdhci_delay(host, DTV_SDHCI_BUSY_DELAY_US);
++	}
++	DTV_SDHCI_LOG(host, "dtv_sdhci: controller: a command line is still inhibited "
++	    "(present state 0x%08x)\n", dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE));
++	return EBUSY;
++}
++
++/*
++ * Issues a command (3.7.1).  `kind` is the two bits of the response type
++ * of the Command register, with DTV_SDHCI_COMMAND_IS_ABORT for CMD12,
++ * DTV_SDHCI_COMMAND_NO_CHECKS for R3 and R4 and DTV_SDHCI_COMMAND_QUIET
++ * when an error is possible and not worth a line.  The command of a
++ * transfer, CMD17, has its own function, for its Transfer Mode register
++ * goes between the argument and the command (3.7.2.1).  `response` receives the four Response
++ * registers; it may be NULL.  Returns 0, EIO when the controller reports
++ * an error (the status is in host->last_status), ETIMEDOUT or EBUSY
++ * when a wait runs out.
++ */
++static int
++dtv_sdhci_command(struct dtv_sdhci_host * host, unsigned int index, uint32_t argument,
++    unsigned int kind, uint32_t response[4])
++{
++	uint16_t        command = (uint16_t)(index << DTV_SDHCI_COMMAND_INDEX_SHIFT);
++	uint32_t        status;
++	uint32_t        words[4];
++	bool            busy = (kind & 0x3u) == DTV_SDHCI_RESPONSE_48_BUSY;
++	bool            abort = (kind & DTV_SDHCI_COMMAND_IS_ABORT) != 0;
++	bool            quiet = (kind & DTV_SDHCI_COMMAND_QUIET) != 0;
++	unsigned int    i;
++	int             error;
++
++	switch (kind & 0x3u) {
++	case DTV_SDHCI_RESPONSE_NONE:
++		break;
++	case DTV_SDHCI_RESPONSE_136:
++		command |= DTV_SDHCI_RESPONSE_136 | DTV_SDHCI_COMMAND_CRC_CHECK;
++		break;
++	case DTV_SDHCI_RESPONSE_48:
++		command |= DTV_SDHCI_RESPONSE_48;
++		if ((kind & DTV_SDHCI_COMMAND_NO_CHECKS) == 0) {
++			command |= DTV_SDHCI_COMMAND_CRC_CHECK | DTV_SDHCI_COMMAND_INDEX_CHECK;
++		}
++		break;
++	default:
++		command |= DTV_SDHCI_RESPONSE_48_BUSY | DTV_SDHCI_COMMAND_CRC_CHECK |
++		    DTV_SDHCI_COMMAND_INDEX_CHECK;
++		break;
++	}
++	if (abort) {
++		command |= DTV_SDHCI_COMMAND_TYPE_ABORT;
++	}
++
++	/* (1) Command Inhibit (CMD) is 0; (3) and (4) with a busy signal, Command Inhibit (DAT) too,
++	 * unless the command aborts. */
++	error = dtv_sdhci_wait_inhibit(host, DTV_SDHCI_STATE_CMD_INHIBIT_CMD);
++	if (error != 0) {
++		return error;
++	}
++	if (busy && !abort) {
++		error = dtv_sdhci_wait_inhibit(host, DTV_SDHCI_STATE_CMD_INHIBIT_DAT);
++		if (error != 0) {
++			return error;
++		}
++	}
++
++	/* What the registers held is not the answer of this command. */
++	dtv_sdhci_drop_status(host);
++
++	/* (5) and (6): the argument, then the command, which is issued as it is written. */
++	dtv_sdhci_wr4(host, DTV_SDHCI_ARGUMENT_1, argument);
++	dtv_sdhci_wr2(host, DTV_SDHCI_COMMAND, command);
++
++	/* 3.7.1.2: (1) to (3) the command complete, the bit cleared, the response read. */
++	status = dtv_sdhci_wait(host, DTV_SDHCI_INT_COMMAND_COMPLETE, DTV_SDHCI_COMMAND_STEPS);
++	if ((status & DTV_SDHCI_ERROR_ANY) != 0) {
++		host->errors++;
++		host->last_status = status & DTV_SDHCI_ERROR_ANY;
++		if (!quiet && host->errors <= DTV_SDHCI_ERRORS_LOGGED) {
++			dtv_sdhci_log_error(host, "command", status);
++		}
++		return EIO;
++	}
++	if ((status & DTV_SDHCI_INT_COMMAND_COMPLETE) == 0) {
++		if (!quiet) {
++			DTV_SDHCI_LOG(host, "dtv_sdhci: CMD%u: no command complete in 100 ms\n", index);
++		}
++		return ETIMEDOUT;
++	}
++	for (i = 0; i < 4; i++) {
++		words[i] = dtv_sdhci_rd4(host, (uint16_t)(DTV_SDHCI_RESPONSE_0 + 4u * i));
++	}
++	if (response != NULL) {
++		for (i = 0; i < 4; i++) {
++			response[i] = words[i];
++		}
++	}
++
++	/* (4) to (6): a command with a busy signal ends with Transfer Complete. */
++	if (busy) {
++		status = dtv_sdhci_wait(host, DTV_SDHCI_INT_TRANSFER_COMPLETE, DTV_SDHCI_BUSY_STEPS);
++		if ((status & DTV_SDHCI_ERROR_ANY) != 0) {
++			host->errors++;
++			host->last_status = status & DTV_SDHCI_ERROR_ANY;
++			if (!quiet && host->errors <= DTV_SDHCI_ERRORS_LOGGED) {
++				dtv_sdhci_log_error(host, "command", status);
++			}
++			return EIO;
++		}
++		if ((status & DTV_SDHCI_INT_TRANSFER_COMPLETE) == 0) {
++			if (!quiet) {
++				DTV_SDHCI_LOG(host, "dtv_sdhci: CMD%u: the card stayed busy for one second\n", index);
++			}
++			return ETIMEDOUT;
++		}
++	}
++	return 0;
++}
++
++/* The errors of the card status, the R1 answer (the card specification, Table 4-42). */
++static int
++dtv_sdhci_card_status(struct dtv_sdhci_host * host, unsigned int index, uint32_t status)
++{
++	if ((status & DTV_SD_STATUS_CARD_IS_LOCKED) != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD%u: the card is locked (card status 0x%08x): "
++		    "nothing is read from it\n", index, status);
++		return EACCES;
++	}
++	if ((status & DTV_SD_STATUS_ERRORS) != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD%u: error in the card status 0x%08x\n", index, status);
++		return EIO;
++	}
++	return 0;
++}
++
++/* CMD55, then the application command of index `index` (the card specification, 4.3.9). */
++static int
++dtv_sdhci_app_command(struct dtv_sdhci_host * host, unsigned int index, uint32_t argument,
++    unsigned int kind, uint32_t response[4])
++{
++	uint32_t        first[4];
++	int             error;
++
++	error = dtv_sdhci_command(host, DTV_SD_CMD_APP_CMD, host->rca, DTV_SDHCI_RESPONSE_48, first);
++	if (error != 0) {
++		return error;
++	}
++	/* The card status of CMD55 is read only once the card is selected: before, a card that has not
++	 * seen CMD8 may refuse it (3.6, note 12). */
++	if (host->identified) {
++		error = dtv_sdhci_card_status(host, DTV_SD_CMD_APP_CMD, first[0]);
++		if (error != 0) {
++			return error;
++		}
++	}
++	return dtv_sdhci_command(host, index, argument, kind, response);
++}
++
++/*
++ * Recovers from an error (3.10.1).  After it the card is identified
++ * again before the next read: the driver does not know what the card was
++ * doing when the transfer failed.
++ */
++static void
++dtv_sdhci_recover(struct dtv_sdhci_host * host, uint32_t status)
++{
++	uint32_t        present;
++	uint32_t        dat;
++	int             error;
++
++	host->identified = false;
++
++	/* (2) to (9): the status is cleared as it is taken.  (1) and (18): the signal of the errors stays
++	 * off: no wait is running. */
++	if ((status & DTV_SDHCI_ERROR_COMMAND_LINE) != 0) {
++		(void)dtv_sdhci_reset(host, DTV_SDHCI_RESET_CMD);
++	}
++	if ((status & DTV_SDHCI_ERROR_DATA_LINE) != 0) {
++		(void)dtv_sdhci_reset(host, DTV_SDHCI_RESET_DAT);
++	}
++
++	/* (10) to (12): lines still inhibited are released by the abort command. */
++	present = dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE);
++	if ((present & (DTV_SDHCI_STATE_CMD_INHIBIT_CMD | DTV_SDHCI_STATE_CMD_INHIBIT_DAT)) != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: controller: lines still inhibited after the error "
++		    "(present state 0x%08x): CMD12\n", present);
++		error = dtv_sdhci_command(host, DTV_SD_CMD_STOP_TRANSMISSION, 0,
++		    DTV_SDHCI_RESPONSE_48 | DTV_SDHCI_COMMAND_IS_ABORT | DTV_SDHCI_COMMAND_QUIET, NULL);
++		if (error != 0) {
++			DTV_SDHCI_LOG(host, "dtv_sdhci: CMD12: error %d\n", error);
++		}
++		/* The abort command is followed by a software reset of both lines (2.2.6, Abort Command). */
++		(void)dtv_sdhci_reset(host, DTV_SDHCI_RESET_CMD | DTV_SDHCI_RESET_DAT);
++		dtv_sdhci_drop_status(host);
++	}
++
++	/*
++	 * (13) to (16): a DAT line still low 40 us after is an error the
++	 * controller does not recover from.
++	 */
++	dtv_sdhci_delay(host, 40);
++	present = dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE);
++	dat = (present & DTV_SDHCI_STATE_DAT_LINE_LEVEL_MASK) >> DTV_SDHCI_STATE_DAT_LINE_LEVEL_SHIFT;
++	if (dat != 0xfu) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: controller: DAT[3:0] are 0x%x 40 us after the error: "
++		    "the card is left alone until it is reset\n", dat);
++	}
++}
++
++/*
++ * An R2 answer is a register of the card as it went on the bus.  The host
++ * controller keeps R[127:8] in REP[119:0] (2.2.7, Table 2-12): the first
++ * byte is the second of the fourth Response register, and the byte of the
++ * CRC7 and the stop bit is checked by the controller and not kept.  The
++ * fifteen bytes are given in their order, the first first; the sixteenth
++ * is 0 and nothing reads it.
++ */
++static void
++dtv_sdhci_r2_bytes(const uint32_t response[4], uint8_t bytes[16])
++{
++	unsigned int    i, j;
++
++	/* REP[127:96] is the fourth Response register, REP[31:0] the first. */
++	for (i = 0; i < 4; i++) {
++		for (j = 0; j < 4; j++) {
++			bytes[4 * i + j] = (uint8_t)(response[3 - i] >> (24 - 8 * j));
++		}
++	}
++	/* REP[119:0] is R[127:8]: the register of the card starts at the second byte. */
++	for (i = 0; i < 15; i++) {
++		bytes[i] = bytes[i + 1];
++	}
++	bytes[15] = 0;
++}
++
++/* The fifteen bytes of a register of the card, as they went on the bus, in hexadecimal. */
++static void
++dtv_sdhci_log_bytes(struct dtv_sdhci_host * host, const uint8_t * bytes)
++{
++	unsigned int    i;
++
++	for (i = 0; i < 15; i++) {
++		DTV_SDHCI_LOG(host, "%02x", (unsigned int)bytes[i]);
++	}
++}
++
++/* The OCR, said and decoded (the card specification, Table 5-1). */
++static void
++dtv_sdhci_log_ocr(struct dtv_sdhci_host * host, uint32_t ocr)
++{
++	DTV_SDHCI_LOG(host, "dtv_sdhci: card: OCR 0x%08x: %s, %s, %s3.2-3.4 V in its window\n", ocr,
++	    ((ocr & DTV_SD_OCR_POWERED_UP) != 0) ? "powered up" : "still initialising",
++	    ((ocr & DTV_SD_OCR_CCS) != 0) ? "SDHC or SDXC: blocks are addressed" :
++	    "SDSC: bytes are addressed",
++	    ((ocr & DTV_SD_OCR_VOLTAGE_MASK & DTV_SD_ACMD41_VOLTAGE_WINDOW) ==
++	    DTV_SD_ACMD41_VOLTAGE_WINDOW) ? "" : "not ");
++}
++
++/* The CID, said and decoded (the card specification, Table 5-2). */
++static void
++dtv_sdhci_log_cid(struct dtv_sdhci_host * host)
++{
++	const uint8_t *  cid = host->cid;
++
++	/*
++	 * MID is one byte, OID two, PNM five (bytes 3 to 7), PRV one (byte 8),
++	 * PSN four (bytes 9 to 12); four bits are reserved, then MDT over the
++	 * low nibble of byte 13 and byte 14: eight bits of year from 2000, four of month.
++	 */
++	DTV_SDHCI_LOG(host, "dtv_sdhci: card: CID ");
++	dtv_sdhci_log_bytes(host, cid);
++	DTV_SDHCI_LOG(host, ": MID 0x%02x, OID \"%c%c\", PNM \"%c%c%c%c%c\", PRV %u.%u, "
++	    "PSN 0x%02x%02x%02x%02x, MDT %04u-%02u\n",
++	    (unsigned int)cid[0], (int)cid[1], (int)cid[2], (int)cid[3], (int)cid[4], (int)cid[5],
++	    (int)cid[6], (int)cid[7], (unsigned int)(cid[8] >> 4), (unsigned int)(cid[8] & 0x0fu),
++	    (unsigned int)cid[9], (unsigned int)cid[10], (unsigned int)cid[11], (unsigned int)cid[12],
++	    2000u + (((unsigned int)(cid[13] & 0x0fu) << 4) | ((unsigned int)cid[14] >> 4)),
++	    (unsigned int)(cid[14] & 0x0fu));
++}
++
++/*
++ * The CSD, said and decoded (the card specification, Tables 5-4, 5-16 and
++ * 5.3.4-1), from which comes the size of the medium: host->block_count,
++ * 0 when the structure is none of the three.  Byte k of the register is
++ * its bits 127-8k down to 120-8k.
++ */
++static void
++dtv_sdhci_log_csd(struct dtv_sdhci_host * host)
++{
++	const uint8_t *  csd = host->csd;
++	const char *    structure;
++	uint64_t        bytes;
++	uint32_t        c_size, read_bl_len, c_size_mult;
++
++	bytes = 0;
++	switch (csd[0] >> 6) {
++	case 0:
++		/* Version 1.0: C_SIZE is bits 73-62, C_SIZE_MULT bits 49-47 and READ_BL_LEN bits 83-80. */
++		structure = "1.0";
++		c_size = ((uint32_t)(csd[6] & 0x03u) << 10) | ((uint32_t)csd[7] << 2) | (uint32_t)(csd[8] >> 6);
++		read_bl_len = csd[5] & 0x0fu;
++		c_size_mult = ((uint32_t)(csd[9] & 0x03u) << 1) | (uint32_t)(csd[10] >> 7);
++		bytes = ((uint64_t)c_size + 1u) * (1ull << (c_size_mult + 2u)) * (uint64_t)(1u << read_bl_len);
++		break;
++	case 1:
++		/* Version 2.0: C_SIZE is bits 69-48 and the medium is (C_SIZE + 1) x 512 KiB. */
++		structure = "2.0";
++		c_size = ((uint32_t)(csd[7] & 0x3fu) << 16) | ((uint32_t)csd[8] << 8) | csd[9];
++		bytes = ((uint64_t)c_size + 1u) * 524288u;
++		break;
++	case 2:
++		/* Version 3.0: C_SIZE is 28 bits, 75-48, and the medium is counted the same. */
++		structure = "3.0";
++		c_size = ((uint32_t)(csd[6] & 0x0fu) << 24) | ((uint32_t)csd[7] << 16) | ((uint32_t)csd[8] << 8) |
++		    csd[9];
++		bytes = ((uint64_t)c_size + 1u) * 524288u;
++		break;
++	default:
++		structure = "reserved";
++		break;
++	}
++	host->block_count = (uint32_t)(bytes / DTV_SDHCI_BYTES_PER_BLOCK);
++	DTV_SDHCI_LOG(host, "dtv_sdhci: card: CSD ");
++	dtv_sdhci_log_bytes(host, csd);
++	DTV_SDHCI_LOG(host, ": structure %s, %u blocks of 512 bytes (%llu MiB), TRAN_SPEED 0x%02x\n",
++	    structure, host->block_count, bytes / (1024u * 1024u), (unsigned int)csd[3]);
++}
++
++/*
++ * Says what the lines were around a block that failed: the Present State
++ * register before the command and now that the controller has reported
++ * its error, the levels of DAT[3:0] in each, and, when the buffer of the
++ * controller holds a block all the same, its first words: a board that
++ * does not carry a configuration tells why here.
++ */
++static void
++dtv_sdhci_log_failed_block(struct dtv_sdhci_host * host, uint32_t before)
++{
++	uint32_t        now = dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE);
++	uint32_t        words[4];
++	unsigned int    i;
++
++	DTV_SDHCI_LOG(host, "dtv_sdhci: CMD17: present state 0x%08x before the command, "
++	    "0x%08x at the error: DAT[3:0] 0x%x then 0x%x", before, now,
++	    (before & DTV_SDHCI_STATE_DAT_LINE_LEVEL_MASK) >> DTV_SDHCI_STATE_DAT_LINE_LEVEL_SHIFT,
++	    (now & DTV_SDHCI_STATE_DAT_LINE_LEVEL_MASK) >> DTV_SDHCI_STATE_DAT_LINE_LEVEL_SHIFT);
++	if ((now & DTV_SDHCI_STATE_BUFFER_READ_ENABLE) != 0) {
++		/* The block is there to be read (2.2.9, Buffer Read Enable); it is read whole, then said. */
++		for (i = 0; i < DTV_SDHCI_WORDS_PER_BLOCK; i++) {
++			if (i < 4) {
++				words[i] = dtv_sdhci_rd4(host, DTV_SDHCI_BUFFER_DATA_PORT);
++			} else {
++				(void)dtv_sdhci_rd4(host, DTV_SDHCI_BUFFER_DATA_PORT);
++			}
++		}
++		DTV_SDHCI_LOG(host, "; the buffer holds a block, of first words 0x%08x 0x%08x 0x%08x 0x%08x",
++		    words[0], words[1], words[2], words[3]);
++	}
++	DTV_SDHCI_LOG(host, "\n");
++}
++
++/*
++ * One block by CMD17, a single transfer (3.7.2.1 and Table 2-8): the
++ * driver reads it from the Buffer Data Port register.
++ */
++static int
++dtv_sdhci_read_block(struct dtv_sdhci_host * host, uint32_t * words, uint32_t argument)
++{
++	uint32_t        status, before;
++	unsigned int    i;
++	int             error;
++
++	/* (1) the block size, in the Block Size register (2.2.2); (2) one block.  3.7.1.1, (1) and (4):
++	 * the lines are free.  A controller left with a Block Size register at 0 expects no data: on the
++	 * board of the bench it saw the end bit at once, in every configuration of the bus. */
++	dtv_sdhci_wr2(host, DTV_SDHCI_BLOCK_SIZE, DTV_SDHCI_BLOCK_SIZE_512);
++	dtv_sdhci_wr2(host, DTV_SDHCI_BLOCK_COUNT, 1);
++	error = dtv_sdhci_wait_inhibit(host,
++	    DTV_SDHCI_STATE_CMD_INHIBIT_CMD | DTV_SDHCI_STATE_CMD_INHIBIT_DAT);
++	if (error != 0) {
++		return error;
++	}
++	dtv_sdhci_drop_status(host);
++
++	/* (3) the argument; (4) the transfer mode: a read, one block, no block count, no DMA, no automatic
++	 * command; (5) the command. */
++	before = dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE);
++	dtv_sdhci_wr4(host, DTV_SDHCI_ARGUMENT_1, argument);
++	dtv_sdhci_wr2(host, DTV_SDHCI_TRANSFER_MODE, DTV_SDHCI_TRANSFER_READ);
++	dtv_sdhci_wr2(host, DTV_SDHCI_COMMAND,
++	    (uint16_t)(DTV_SD_CMD_READ_SINGLE_BLOCK << DTV_SDHCI_COMMAND_INDEX_SHIFT) |
++	    DTV_SDHCI_COMMAND_DATA_PRESENT | DTV_SDHCI_COMMAND_INDEX_CHECK | DTV_SDHCI_COMMAND_CRC_CHECK |
++	    DTV_SDHCI_RESPONSE_48);
++
++	/* (6) to (8): the command complete, the bit cleared, the answer read. */
++	status = dtv_sdhci_wait(host, DTV_SDHCI_INT_COMMAND_COMPLETE, DTV_SDHCI_COMMAND_STEPS);
++	if ((status & DTV_SDHCI_ERROR_ANY) != 0) {
++		host->errors++;
++		host->last_status = status & DTV_SDHCI_ERROR_ANY;
++		if (host->errors <= DTV_SDHCI_ERRORS_LOGGED) {
++			dtv_sdhci_log_error(host, "CMD17", status);
++		}
++		return EIO;
++	}
++	if ((status & DTV_SDHCI_INT_COMMAND_COMPLETE) == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD17: no command complete in 100 ms\n");
++		return ETIMEDOUT;
++	}
++	error = dtv_sdhci_card_status(host, DTV_SD_CMD_READ_SINGLE_BLOCK,
++	    dtv_sdhci_rd4(host, DTV_SDHCI_RESPONSE_0));
++	if (error != 0) {
++		return error;
++	}
++
++	/* (14) and (15): the buffer is ready to be read, the bit cleared. */
++	status = dtv_sdhci_wait(host, DTV_SDHCI_INT_BUFFER_READ_READY, DTV_SDHCI_DATA_STEPS);
++	if ((status & DTV_SDHCI_ERROR_ANY) != 0) {
++		host->errors++;
++		host->last_status = status & DTV_SDHCI_ERROR_ANY;
++		if (host->errors <= DTV_SDHCI_ERRORS_LOGGED) {
++			dtv_sdhci_log_error(host, "CMD17 data", status);
++			dtv_sdhci_log_failed_block(host, before);
++		}
++		return EIO;
++	}
++	if ((status & DTV_SDHCI_INT_BUFFER_READ_READY) == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD17: no block in the buffer in one second\n");
++		return ETIMEDOUT;
++	}
++
++	/* (16) the block, in words of four bytes: the whole block, in order (1.7.1). */
++	for (i = 0; i < DTV_SDHCI_WORDS_PER_BLOCK; i++) {
++		words[i] = dtv_sdhci_rd4(host, DTV_SDHCI_BUFFER_DATA_PORT);
++	}
++
++	/* (19) and (20): the transfer complete, the bit cleared.  It has the priority over a data timeout
++	 * (2.2.17). */
++	status = dtv_sdhci_wait(host, DTV_SDHCI_INT_TRANSFER_COMPLETE, DTV_SDHCI_DATA_STEPS);
++	if ((status & DTV_SDHCI_INT_TRANSFER_COMPLETE) != 0) {
++		return 0;
++	}
++	if ((status & DTV_SDHCI_ERROR_ANY) != 0) {
++		host->errors++;
++		host->last_status = status & DTV_SDHCI_ERROR_ANY;
++		if (host->errors <= DTV_SDHCI_ERRORS_LOGGED) {
++			dtv_sdhci_log_error(host, "CMD17 end", status);
++		}
++		return EIO;
++	}
++	DTV_SDHCI_LOG(host, "dtv_sdhci: CMD17: no transfer complete in one second\n");
++	return ETIMEDOUT;
++}
++
++int
++dtv_sdhci_identify(struct dtv_sdhci_host * host, const struct dtv_sdhci_bus * bus,
++    uint32_t base_clock_hz, uint32_t min_clock_hz)
++{
++	uint32_t        capabilities, present, response[4], ocr = 0, argument, timeout_clock_hz, clock;
++	uint16_t        version, max_block, clock_found;
++	uint8_t         timeout_found, timeout_value, host_control_found, power_found;
++	unsigned int    specification, poll, attempt, state;
++	const struct dtv_sdhci_configuration * configuration;
++	bool            f8 = false;
++	int             error;
++
++	host->bus = bus;
++	host->identified = false;
++	host->rca = 0;
++	host->min_clock_hz = min_clock_hz;
++	if (host->configuration >= DTV_SDHCI_CONFIGURATIONS) {
++		host->configuration = 0;
++	}
++	host->slept = 0;
++	host->timeouts = 0;
++	host->last_status = 0;
++	atomic_store_explicit(&host->latched, 0, memory_order_relaxed);
++
++	/* What runs when the driver arrives, read before the reset clears it: what the firmware left. */
++	host_control_found = dtv_sdhci_rd1(host, DTV_SDHCI_HOST_CONTROL_1);
++	power_found = dtv_sdhci_rd1(host, DTV_SDHCI_POWER_CONTROL);
++	clock_found = dtv_sdhci_rd2(host, DTV_SDHCI_CLOCK_CONTROL);
++	timeout_found = dtv_sdhci_rd1(host, DTV_SDHCI_TIMEOUT_CONTROL) & DTV_SDHCI_TIMEOUT_VALUE_MASK;
++	/* Said only: the card is looked for again after the reset. */
++	present = dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE);
++	capabilities = dtv_sdhci_rd4(host, DTV_SDHCI_CAPABILITIES);
++	version = dtv_sdhci_rd2(host, DTV_SDHCI_HOST_VERSION);
++	specification = version & DTV_SDHCI_VERSION_SPECIFICATION_MASK;
++	max_block = dtv_sdhci_max_block[(capabilities & DTV_SDHCI_CAP_MAX_BLOCK_MASK) >> 16];
++	timeout_clock_hz = (capabilities & DTV_SDHCI_CAP_TIMEOUT_CLOCK_MASK) *
++	    (((capabilities & DTV_SDHCI_CAP_TIMEOUT_CLOCK_MHZ) != 0) ? 1000000u : 1000u);
++	host->base_clock_hz = (base_clock_hz != 0) ? base_clock_hz :
++	    ((capabilities >> DTV_SDHCI_CAP_BASE_CLOCK_SHIFT) & 0xffu) * 1000000u;
++
++	DTV_SDHCI_LOG(host, "dtv_sdhci: controller: as found: host control 1 0x%02x, power 0x%02x, "
++	    "clock 0x%04x, timeout 0x%x, present state 0x%08x\n",
++	    host_control_found, power_found, clock_found, timeout_found, present);
++	DTV_SDHCI_LOG(host, "dtv_sdhci: controller: specification %s, vendor version 0x%02x, "
++	    "base clock %u MHz, timeout clock %u Hz, blocks of %u bytes at most%s%s%s%s%s%s\n",
++	    (specification < 3) ? dtv_sdhci_specification_names[specification] : "unknown",
++	    version >> DTV_SDHCI_VERSION_VENDOR_SHIFT,
++	    host->base_clock_hz / 1000000u, timeout_clock_hz, max_block,
++	    ((capabilities & DTV_SDHCI_CAP_3_3_V) != 0) ? ", 3.3 V" : "",
++	    ((capabilities & DTV_SDHCI_CAP_3_0_V) != 0) ? ", 3.0 V" : "",
++	    ((capabilities & DTV_SDHCI_CAP_1_8_V) != 0) ? ", 1.8 V" : "",
++	    ((capabilities & DTV_SDHCI_CAP_HIGH_SPEED) != 0) ? ", high speed" : "",
++	    ((capabilities & DTV_SDHCI_CAP_SDMA) != 0) ? ", SDMA" : "",
++	    ((capabilities & DTV_SDHCI_CAP_ADMA2) != 0) ? ", ADMA2" : "");
++
++	if (specification != DTV_SDHCI_VERSION_SPECIFICATION_3_00 || host->base_clock_hz == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: controller: not driven: the driver is written for the "
++		    "specification 3.00 and needs a base clock\n");
++		return ENODEV;
++	}
++
++	/*
++	 * 3.5: the timeout of the DAT line (2.2.15: TMCLK x 2^(13+v)).  The
++	 * value found is kept: the firmware read the card with it.  Without
++	 * one (0, or the reserved 1111b), the smallest v whose time is 500 ms
++	 * or more, the longest a card may be busy (2.2.15, note); with no
++	 * timeout clock either, the largest v the specification defines.
++	 */
++	timeout_value = timeout_found;
++	if (timeout_value == 0 || timeout_value == DTV_SDHCI_TIMEOUT_VALUE_MASK) {
++		timeout_value = 0x0eu;
++		if (timeout_clock_hz != 0) {
++			timeout_value = 0;
++			while (timeout_value < 0x0eu && (1ull << (14 + timeout_value)) < timeout_clock_hz) {
++				timeout_value++;
++			}
++		}
++	}
++
++	/* 2.2.16: the reset of all at the initialisation of the host controller. */
++	error = dtv_sdhci_reset(host, DTV_SDHCI_RESET_ALL);
++	if (error != 0) {
++		return error;
++	}
++
++	/* 1.8: a bit of the status is latched and read only when its status is enabled.  The signals stay
++	 * off: the driver polls. */
++	dtv_sdhci_wr2(host, DTV_SDHCI_NORMAL_INT_STATUS_ENABLE, DTV_SDHCI_INT_NORMAL_ENABLED);
++	dtv_sdhci_wr2(host, DTV_SDHCI_ERROR_INT_STATUS_ENABLE, (uint16_t)(DTV_SDHCI_ERROR_ANY >> 16));
++	dtv_sdhci_wr2(host, DTV_SDHCI_NORMAL_INT_SIGNAL_ENABLE, 0);
++	dtv_sdhci_wr2(host, DTV_SDHCI_ERROR_INT_SIGNAL_ENABLE, 0);
++	dtv_sdhci_drop_status(host);
++
++	dtv_sdhci_wr1(host, DTV_SDHCI_TIMEOUT_CONTROL, timeout_value);
++
++	/* 3.3: the bus is powered at 3.3 V, the voltage the board gives the card.  3.4, step (5): one bit
++	 * for the identification. */
++	dtv_sdhci_wr1(host, DTV_SDHCI_POWER_CONTROL, DTV_SDHCI_POWER_3_3_V_ON);
++	dtv_sdhci_wr1(host, DTV_SDHCI_HOST_CONTROL_1,
++	    (uint8_t)(dtv_sdhci_rd1(host, DTV_SDHCI_HOST_CONTROL_1) &
++	    ~(DTV_SDHCI_HOST_4_BIT | DTV_SDHCI_HOST_HIGH_SPEED | DTV_SDHCI_HOST_8_BIT)));
++
++	clock = (DTV_SD_IDENTIFICATION_CLOCK_HZ > min_clock_hz) ?
++	    DTV_SD_IDENTIFICATION_CLOCK_HZ : min_clock_hz;
++	error = dtv_sdhci_set_clock(host, clock);
++	if (error != 0) {
++		return error;
++	}
++	DTV_SDHCI_LOG(host, "dtv_sdhci: controller: reset; bus at 3.3 V, one bit; SD clock %u Hz; "
++	    "data timeout 0x%x%s\n", host->sd_clock_hz, timeout_value,
++	    (timeout_value != timeout_found) ? " (computed: the firmware left none)" : "");
++
++	/*
++	 * A card is there to be asked: the Present State register, read
++	 * again now that the controller is reset and its clock runs.
++	 */
++	present = dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE);
++	if ((present & DTV_SDHCI_STATE_CARD_INSERTED) == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: controller: no card: present state 0x%08x after the reset\n",
++		    present);
++		return ENXIO;
++	}
++
++	/* 3.6: (1) the card is reset.  (2) and (3): CMD8 tells whether the card speaks version 2.00 or
++	 * later. */
++	error = dtv_sdhci_command(host, DTV_SD_CMD_GO_IDLE_STATE, 0, DTV_SDHCI_RESPONSE_NONE, NULL);
++	if (error != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD0: error %d\n", error);
++		return error;
++	}
++	for (attempt = 0; attempt < 2 && !f8; attempt++) {
++		error = dtv_sdhci_command(host, DTV_SD_CMD_SEND_IF_COND, DTV_SD_CMD8_ARGUMENT,
++		    DTV_SDHCI_RESPONSE_48 | DTV_SDHCI_COMMAND_QUIET, response);
++		if (error == 0 && (response[0] & DTV_SD_CMD8_RESPONSE_MASK) == DTV_SD_CMD8_ARGUMENT) {
++			f8 = true;
++			break;
++		}
++		if (error == EIO && host->last_status == DTV_SDHCI_ERROR_COMMAND_TIMEOUT) {
++			/* No answer: a card of version 1.x, or no SD memory card (note 3).  The timeout is that answer,
++			 * not an error. */
++			host->errors--;
++			break;
++		}
++		/*
++		 * An answer that passes none of the checks of note 3, or
++		 * another error: (1) to (3) are done once more, and once
++		 * only (note 4).
++		 */
++		if (attempt + 1 < 2) {
++			DTV_SDHCI_LOG(host, "dtv_sdhci: CMD8: %s: the card is reset and asked once more\n",
++			    (error == 0) ? "the answer does not echo the argument" : "error");
++			(void)dtv_sdhci_command(host, DTV_SD_CMD_GO_IDLE_STATE, 0, DTV_SDHCI_RESPONSE_NONE, NULL);
++		}
++	}
++	if (!f8 && attempt == 2) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD8: the card answers wrong or fails: it is not used\n");
++		return EIO;
++	}
++	DTV_SDHCI_LOG(host, "dtv_sdhci: card: CMD8: %s\n", f8 ?
++	    "answered 0x000001aa: 2.7-3.6 V accepted, version 2.00 or later" :
++	    "no answer: a card of version 1.x (HCS is 0 in what follows)");
++
++	/* Steps (12) and (19): the OCR is asked first, with an empty window: the initialisation does not
++	 * start. */
++	error = dtv_sdhci_app_command(host, DTV_SD_ACMD_SD_SEND_OP_COND, 0,
++	    DTV_SDHCI_RESPONSE_48 | DTV_SDHCI_COMMAND_NO_CHECKS | DTV_SDHCI_COMMAND_QUIET, response);
++	if (error == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: card: OCR as asked before the initialisation: 0x%08x\n",
++		    response[0]);
++	} else if (f8) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: card: ACMD41: error %d: a card that cannot be used\n", error);
++		return error;
++	} else {
++		/* Note 12: the card may have refused the CMD55 that follows a CMD8 it did not know: CMD0 clears
++		 * that. */
++		(void)dtv_sdhci_command(host, DTV_SD_CMD_GO_IDLE_STATE, 0, DTV_SDHCI_RESPONSE_NONE, NULL);
++	}
++
++	/* Steps (14) and (21): the initialisation, asked until the card is ready: more than a second, at
++	 * intervals below 50 ms. */
++	argument = (f8 ? DTV_SD_ACMD41_HCS : 0) | DTV_SD_ACMD41_VOLTAGE_WINDOW;
++	for (poll = 0; poll < DTV_SDHCI_ACMD41_POLLS; poll++) {
++		if (poll != 0) {
++			dtv_sdhci_sleep(host, DTV_SDHCI_ACMD41_INTERVAL_STEPS);
++		}
++		error = dtv_sdhci_app_command(host, DTV_SD_ACMD_SD_SEND_OP_COND, argument,
++		    DTV_SDHCI_RESPONSE_48 | DTV_SDHCI_COMMAND_NO_CHECKS | DTV_SDHCI_COMMAND_QUIET, response);
++		if (error != 0) {
++			DTV_SDHCI_LOG(host, "dtv_sdhci: card: ACMD41: error %d: a card that cannot be used\n", error);
++			return error;
++		}
++		ocr = response[0];
++		if ((ocr & DTV_SD_OCR_POWERED_UP) != 0) {
++			break;
++		}
++	}
++	if ((ocr & DTV_SD_OCR_POWERED_UP) == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: card: ACMD41: not ready in one second: 0x%08x\n", ocr);
++		return ETIMEDOUT;
++	}
++	if ((ocr & DTV_SD_OCR_VOLTAGE_MASK & DTV_SD_ACMD41_VOLTAGE_WINDOW) == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: card: OCR 0x%08x: 3.2-3.4 V is not in its window: "
++		    "it is not used\n", ocr);
++		return ENXIO;
++	}
++	/* Step (24): CCS says whether an argument addresses a block; a card that answered CMD8 alone tells
++	 * it. */
++	host->block_addressed = f8 && ((ocr & DTV_SD_OCR_CCS) != 0);
++	dtv_sdhci_log_ocr(host, ocr);
++
++	/* Steps (32) and (33): the CID, then the address; an address of 0 is asked again. */
++	error = dtv_sdhci_command(host, DTV_SD_CMD_ALL_SEND_CID, 0, DTV_SDHCI_RESPONSE_136, response);
++	if (error != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD2: error %d\n", error);
++		return error;
++	}
++	dtv_sdhci_r2_bytes(response, host->cid);
++	dtv_sdhci_log_cid(host);
++	for (attempt = 0; attempt < 2; attempt++) {
++		error = dtv_sdhci_command(host, DTV_SD_CMD_SEND_RELATIVE_ADDR, 0,
++		    DTV_SDHCI_RESPONSE_48, response);
++		if (error != 0) {
++			DTV_SDHCI_LOG(host, "dtv_sdhci: CMD3: error %d\n", error);
++			return error;
++		}
++		if ((response[0] & DTV_SD_STATUS_R6_ERRORS) != 0) {
++			DTV_SDHCI_LOG(host, "dtv_sdhci: CMD3: error in its answer 0x%08x\n", response[0]);
++			return EIO;
++		}
++		host->rca = response[0] & 0xffff0000u;
++		if (host->rca != 0) {
++			break;
++		}
++	}
++	if (host->rca == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD3: the card published the address 0 twice: it is not used\n");
++		return EIO;
++	}
++
++	/* The card specification, 4.3: the CSD comes before the card is selected. */
++	error = dtv_sdhci_command(host, DTV_SD_CMD_SEND_CSD, host->rca, DTV_SDHCI_RESPONSE_136, response);
++	if (error != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD9: error %d\n", error);
++		return error;
++	}
++	dtv_sdhci_r2_bytes(response, host->csd);
++	dtv_sdhci_log_csd(host);
++	if (host->block_count == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: card: the CSD tells of no block: the card is not used\n");
++		return ENXIO;
++	}
++
++	/* CMD7 selects the card, which answers R1b: busy until it is in the transfer state. */
++	error = dtv_sdhci_command(host, DTV_SD_CMD_SELECT_CARD, host->rca,
++	    DTV_SDHCI_RESPONSE_48_BUSY, response);
++	if (error != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD7: error %d\n", error);
++		return error;
++	}
++	error = dtv_sdhci_card_status(host, DTV_SD_CMD_SELECT_CARD, response[0]);
++	if (error != 0) {
++		return error;
++	}
++	host->identified = true;
++
++	/*
++	 * The card specification, 4.3: the identification is over, the clock
++	 * goes to fPP, 25 MHz at most in the default speed, and the bus takes
++	 * its configuration.  3.4: four bits are asked of the card (ACMD6),
++	 * then given to the host controller (Host Control 1); one bit is that
++	 * of the reset.  The clock never goes below what the SoC sustains.
++	 */
++	configuration = &dtv_sdhci_configurations[host->configuration];
++	clock = (configuration->clock_hz > min_clock_hz) ? configuration->clock_hz : min_clock_hz;
++	error = dtv_sdhci_set_clock(host, clock);
++	if (error != 0) {
++		host->identified = false;
++		return error;
++	}
++	if (configuration->bits == 4) {
++		error = dtv_sdhci_app_command(host, DTV_SD_ACMD_SET_BUS_WIDTH, DTV_SD_ACMD6_FOUR_BITS,
++		    DTV_SDHCI_RESPONSE_48, response);
++		if (error != 0) {
++			DTV_SDHCI_LOG(host, "dtv_sdhci: ACMD6: error %d\n", error);
++			host->identified = false;
++			return error;
++		}
++		error = dtv_sdhci_card_status(host, DTV_SD_ACMD_SET_BUS_WIDTH, response[0]);
++		if (error != 0) {
++			host->identified = false;
++			return error;
++		}
++		dtv_sdhci_wr1(host, DTV_SDHCI_HOST_CONTROL_1,
++		    (uint8_t)(dtv_sdhci_rd1(host, DTV_SDHCI_HOST_CONTROL_1) | DTV_SDHCI_HOST_4_BIT));
++	}
++
++	/* The blocks are 512 bytes, the block of an SDHC or SDXC card whatever CMD16 says (the card
++	 * specification, 4.7.4). */
++	error = dtv_sdhci_command(host, DTV_SD_CMD_SET_BLOCKLEN, DTV_SDHCI_BYTES_PER_BLOCK,
++	    DTV_SDHCI_RESPONSE_48, response);
++	if (error != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD16: error %d\n", error);
++		host->identified = false;
++		return error;
++	}
++	error = dtv_sdhci_card_status(host, DTV_SD_CMD_SET_BLOCKLEN, response[0]);
++	if (error != 0) {
++		host->identified = false;
++		return error;
++	}
++
++	/* CMD13: the card is in the transfer state. */
++	error = dtv_sdhci_command(host, DTV_SD_CMD_SEND_STATUS, host->rca,
++	    DTV_SDHCI_RESPONSE_48, response);
++	if (error != 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD13: error %d\n", error);
++		host->identified = false;
++		return error;
++	}
++	error = dtv_sdhci_card_status(host, DTV_SD_CMD_SEND_STATUS, response[0]);
++	if (error != 0) {
++		host->identified = false;
++		return error;
++	}
++	state = (response[0] & DTV_SD_STATUS_CURRENT_STATE_MASK) >> DTV_SD_STATUS_CURRENT_STATE_SHIFT;
++	if (state != DTV_SD_STATUS_STATE_TRAN >> DTV_SD_STATUS_CURRENT_STATE_SHIFT) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD13: the card is in state %u, not the transfer state: "
++		    "it is not used\n", state);
++		host->identified = false;
++		return ENXIO;
++	}
++
++	DTV_SDHCI_LOG(host, "dtv_sdhci: card: ready: address 0x%04x, transfer state, configuration ",
++	    host->rca >> 16);
++	dtv_sdhci_log_configuration(host, host->configuration);
++	DTV_SDHCI_LOG(host, "; clock register 0x%04x, host control 1 0x%02x; blocks of 512 bytes: %u; "
++	    "%u interrupts, %u steps of sleep, %u waits out of time, %u errors\n",
++	    dtv_sdhci_rd2(host, DTV_SDHCI_CLOCK_CONTROL), dtv_sdhci_rd1(host, DTV_SDHCI_HOST_CONTROL_1),
++	    host->block_count,
++	    atomic_load_explicit(&host->interrupts, memory_order_relaxed), host->slept, host->timeouts,
++	    host->errors);
++	return 0;
++}
++
++int
++dtv_sdhci_read(struct dtv_sdhci_host * host, void * buffer, uint64_t first_block,
++    uint32_t block_count)
++{
++	uint32_t *      words = buffer;
++	uint64_t        end = first_block + block_count;
++	uint32_t        argument;
++	bool            changed = false;
++	int             error;
++
++	if (!host->identified) {
++		error = dtv_sdhci_identify(host, host->bus, 0, host->min_clock_hz);
++		if (error != 0) {
++			return error;
++		}
++	}
++	if (first_block > host->block_count || block_count > host->block_count - first_block) {
++		return EINVAL;
++	}
++	while (first_block < end) {
++		if (!host->identified) {
++			error = dtv_sdhci_identify(host, host->bus, 0, host->min_clock_hz);
++			if (error != 0) {
++				return error;
++			}
++		}
++		/* An SDHC or SDXC card takes a block as the argument of CMD17; an SDSC card takes a byte (the
++		 * card specification, 4.7.4). */
++		argument = host->block_addressed ? (uint32_t)first_block :
++		    (uint32_t)(first_block * DTV_SDHCI_BYTES_PER_BLOCK);
++		error = dtv_sdhci_read_block(host, words, argument);
++		if (error != 0) {
++			dtv_sdhci_recover(host, (error == EIO) ? host->last_status : 0);
++			if (host->configuration + 1 >= DTV_SDHCI_CONFIGURATIONS) {
++				return error;
++			}
++			/* The board does not carry the card in this configuration: the next one is tried, and the
++			 * block is asked again once the card is identified in it. */
++			DTV_SDHCI_LOG(host, "dtv_sdhci: card: a block is not read in configuration ");
++			dtv_sdhci_log_configuration(host, host->configuration);
++			DTV_SDHCI_LOG(host, ": the card is identified again in configuration ");
++			host->configuration++;
++			dtv_sdhci_log_configuration(host, host->configuration);
++			DTV_SDHCI_LOG(host, "\n");
++			changed = true;
++			continue;
++		}
++		if (changed) {
++			changed = false;
++			DTV_SDHCI_LOG(host, "dtv_sdhci: card: a block is read in configuration ");
++			dtv_sdhci_log_configuration(host, host->configuration);
++			DTV_SDHCI_LOG(host, ": the ones above are left for this boot\n");
++		}
++		words += DTV_SDHCI_WORDS_PER_BLOCK;
++		first_block++;
++	}
++	return 0;
++}
+diff --git a/bsd/dev/dtv_sdhci.h b/bsd/dev/dtv_sdhci.h
+new file mode 100644
+index 0000000..4b9191e
+--- /dev/null
++++ b/bsd/dev/dtv_sdhci.h
+@@ -0,0 +1,383 @@
++/*
++ * An SD card behind an SD Host Controller: what a host of the disk of
++ * DarwinTV needs (bsd/dev/dtv_disk.h), written from the two specifications.
++ *
++ * Sources.  Every register, bit and number below says where it comes from:
++ *   - "the host specification": SD Host Controller Simplified Specification
++ *     Version 3.00.  Its section 2.2 defines the registers, its section 3
++ *     the sequences.
++ *   - "the card specification": SD Physical Layer Simplified Specification
++ *     Version 9.10.  Its section 4.2.3 is the identification of a card,
++ *     its section 4.3 the transfer of data, its section 5 the registers of
++ *     a card (OCR, CID, CSD).
++ * What is specific to the SoC is not here: it is in the host of the board
++ * (bsd/dev/dtv_sdhci_bcm2712.c), behind the bus of this header.
++ *
++ * Read-only.  No command of this file writes, erases or locks a card: the
++ * commands issued are those of the identification, those that set the
++ * mode of the bus, CMD13 and CMD17 (and CMD12, to abort a transfer that
++ * failed).
++ */
++
++#ifndef _BSD_DEV_DTV_SDHCI_H
++#define _BSD_DEV_DTV_SDHCI_H
++
++#include <sys/cdefs.h>
++#include <sys/types.h>
++
++#include <stdbool.h>
++#include <stdint.h>
++
++__BEGIN_DECLS
++
++/*
++ * The registers (the host specification, 2.2.1 to 2.2.34).  The offsets
++ * are the numbers of the sections of the specification, in the order of
++ * its register map.
++ */
++#define DTV_SDHCI_SDMA_ADDRESS_ARGUMENT_2  0x00u   /* 2.2.1 */
++#define DTV_SDHCI_BLOCK_SIZE               0x04u   /* 2.2.2 */
++#define DTV_SDHCI_BLOCK_COUNT              0x06u   /* 2.2.3 */
++#define DTV_SDHCI_ARGUMENT_1               0x08u   /* 2.2.4 */
++#define DTV_SDHCI_TRANSFER_MODE            0x0Cu   /* 2.2.5 */
++#define DTV_SDHCI_COMMAND                  0x0Eu   /* 2.2.6 */
++#define DTV_SDHCI_RESPONSE_0               0x10u   /* 2.2.7 */
++#define DTV_SDHCI_RESPONSE_1               0x14u   /* 2.2.7 */
++#define DTV_SDHCI_RESPONSE_2               0x18u   /* 2.2.7 */
++#define DTV_SDHCI_RESPONSE_3               0x1Cu   /* 2.2.7 */
++#define DTV_SDHCI_BUFFER_DATA_PORT         0x20u   /* 2.2.8 */
++#define DTV_SDHCI_PRESENT_STATE            0x24u   /* 2.2.9 */
++#define DTV_SDHCI_HOST_CONTROL_1           0x28u   /* 2.2.10 */
++#define DTV_SDHCI_POWER_CONTROL            0x29u   /* 2.2.11 */
++#define DTV_SDHCI_BLOCK_GAP_CONTROL        0x2Au   /* 2.2.12 */
++#define DTV_SDHCI_CLOCK_CONTROL            0x2Cu   /* 2.2.14 */
++#define DTV_SDHCI_TIMEOUT_CONTROL          0x2Eu   /* 2.2.15 */
++#define DTV_SDHCI_SOFTWARE_RESET           0x2Fu   /* 2.2.16 */
++#define DTV_SDHCI_NORMAL_INT_STATUS        0x30u   /* 2.2.17 */
++#define DTV_SDHCI_ERROR_INT_STATUS         0x32u   /* 2.2.18 */
++#define DTV_SDHCI_NORMAL_INT_STATUS_ENABLE 0x34u   /* 2.2.19 */
++#define DTV_SDHCI_ERROR_INT_STATUS_ENABLE  0x36u   /* 2.2.20 */
++#define DTV_SDHCI_NORMAL_INT_SIGNAL_ENABLE 0x38u   /* 2.2.21 */
++#define DTV_SDHCI_ERROR_INT_SIGNAL_ENABLE  0x3Au   /* 2.2.22 */
++#define DTV_SDHCI_HOST_CONTROL_2           0x3Eu   /* 2.2.24 */
++#define DTV_SDHCI_CAPABILITIES             0x40u   /* 2.2.25 */
++#define DTV_SDHCI_SLOT_INT_STATUS          0xFCu   /* 2.2.33 */
++#define DTV_SDHCI_HOST_VERSION             0xFEu   /* 2.2.34 */
++
++/* The registers occupy the first 256 bytes (the host specification, 1.2). */
++#define DTV_SDHCI_REGISTERS_SIZE           0x100u
++
++/* 2.2.2 Block Size: bits 11-00 are the bytes of a block; the register reads 0200h for 512. */
++#define DTV_SDHCI_BLOCK_SIZE_512           0x0200u
++
++/* 2.2.5 Transfer Mode. */
++#define DTV_SDHCI_TRANSFER_DMA_ENABLE      0x0001u
++#define DTV_SDHCI_TRANSFER_BLOCK_COUNT_ENABLE 0x0002u
++#define DTV_SDHCI_TRANSFER_AUTO_CMD12      0x0004u   /* bits 3-02: 01b */
++#define DTV_SDHCI_TRANSFER_READ            0x0010u   /* bit 04: 1 is card to host */
++#define DTV_SDHCI_TRANSFER_MULTIPLE        0x0020u   /* bit 05: 1 is several blocks */
++
++/* 2.2.6 Command: bits 13-08 are the index of the command. */
++#define DTV_SDHCI_COMMAND_INDEX_SHIFT      8
++#define DTV_SDHCI_COMMAND_TYPE_SHIFT        6
++#define DTV_SDHCI_COMMAND_TYPE_ABORT        (3u << DTV_SDHCI_COMMAND_TYPE_SHIFT)  /* 11b */
++#define DTV_SDHCI_COMMAND_DATA_PRESENT      0x0020u
++#define DTV_SDHCI_COMMAND_INDEX_CHECK       0x0010u
++#define DTV_SDHCI_COMMAND_CRC_CHECK         0x0008u
++#define DTV_SDHCI_RESPONSE_NONE             0x0000u   /* bits 01-00: 00b */
++#define DTV_SDHCI_RESPONSE_136              0x0001u   /* 01b: R2 */
++#define DTV_SDHCI_RESPONSE_48                0x0002u   /* 10b: R3, R4 */
++#define DTV_SDHCI_RESPONSE_48_BUSY           0x0003u   /* 11b: R1b */
++
++/* 2.2.9 Present State. */
++#define DTV_SDHCI_STATE_CMD_INHIBIT_CMD     0x00000001u
++#define DTV_SDHCI_STATE_CMD_INHIBIT_DAT     0x00000002u
++#define DTV_SDHCI_STATE_DAT_LINE_ACTIVE     0x00000004u
++#define DTV_SDHCI_STATE_WRITE_TRANSFER_ACTIVE 0x00000100u
++#define DTV_SDHCI_STATE_READ_TRANSFER_ACTIVE  0x00000200u
++#define DTV_SDHCI_STATE_BUFFER_WRITE_ENABLE 0x00000400u
++#define DTV_SDHCI_STATE_BUFFER_READ_ENABLE  0x00000800u
++#define DTV_SDHCI_STATE_CARD_INSERTED       0x00010000u
++#define DTV_SDHCI_STATE_CARD_STATE_STABLE   0x00020000u
++#define DTV_SDHCI_STATE_CARD_DETECT_PIN_LEVEL 0x00040000u
++#define DTV_SDHCI_STATE_WRITE_PROTECT_PIN_LEVEL 0x00080000u
++#define DTV_SDHCI_STATE_DAT_LINE_LEVEL_SHIFT 20
++#define DTV_SDHCI_STATE_DAT_LINE_LEVEL_MASK  0x00F00000u
++#define DTV_SDHCI_STATE_CMD_LINE_LEVEL      0x01000000u
++
++/* 2.2.10 Host Control 1. */
++#define DTV_SDHCI_HOST_LED                  0x01u
++#define DTV_SDHCI_HOST_4_BIT                0x02u
++#define DTV_SDHCI_HOST_HIGH_SPEED           0x04u
++#define DTV_SDHCI_HOST_DMA_SELECT_SHIFT     3
++#define DTV_SDHCI_HOST_8_BIT                0x20u
++#define DTV_SDHCI_HOST_CARD_DETECT_TEST_LEVEL 0x40u
++#define DTV_SDHCI_HOST_CARD_DETECT_SIGNAL_SELECTION 0x80u
++
++/* 2.2.11 Power Control: bits 3-01 select the voltage, bit 00 powers the bus. */
++#define DTV_SDHCI_POWER_VOLTAGE_SHIFT       1
++#define DTV_SDHCI_POWER_3_3_V               (7u << DTV_SDHCI_POWER_VOLTAGE_SHIFT)
++#define DTV_SDHCI_POWER_3_0_V               (6u << DTV_SDHCI_POWER_VOLTAGE_SHIFT)
++#define DTV_SDHCI_POWER_1_8_V               (5u << DTV_SDHCI_POWER_VOLTAGE_SHIFT)
++#define DTV_SDHCI_POWER_ON                  0x01u
++#define DTV_SDHCI_POWER_3_3_V_ON            (DTV_SDHCI_POWER_3_3_V | DTV_SDHCI_POWER_ON)
++
++/* 2.2.14 Clock Control: bits 15-06 are the divider of the 10-bit divided mode. */
++#define DTV_SDHCI_CLOCK_INTERNAL_ENABLE     0x0001u
++#define DTV_SDHCI_CLOCK_INTERNAL_STABLE     0x0002u
++#define DTV_SDHCI_CLOCK_SD_ENABLE           0x0004u
++#define DTV_SDHCI_CLOCK_DIVIDER_SHIFT       6
++#define DTV_SDHCI_CLOCK_DIVIDER_MAX         0x03ffu
++
++/* 2.2.15 Timeout Control: bits 3-00, the data timeout counter. */
++#define DTV_SDHCI_TIMEOUT_VALUE_MASK        0x0fu
++
++/* 2.2.16 Software Reset. */
++#define DTV_SDHCI_RESET_ALL                 0x01u
++#define DTV_SDHCI_RESET_CMD                 0x02u
++#define DTV_SDHCI_RESET_DAT                 0x04u
++
++/*
++ * 2.2.17 and 2.2.18, the status.  The same bits are those of the status
++ * enables (2.2.19, 2.2.20) and of the signal enables (2.2.21, 2.2.22).
++ * The driver keeps the two registers in one word: the normal bits below
++ * 16, the error bits above.
++ */
++#define DTV_SDHCI_INT_COMMAND_COMPLETE      0x00000001u
++#define DTV_SDHCI_INT_TRANSFER_COMPLETE     0x00000002u
++#define DTV_SDHCI_INT_BLOCK_GAP_EVENT       0x00000004u
++#define DTV_SDHCI_INT_DMA                   0x00000008u
++#define DTV_SDHCI_INT_BUFFER_WRITE_READY    0x00000010u
++#define DTV_SDHCI_INT_BUFFER_READ_READY     0x00000020u
++#define DTV_SDHCI_INT_CARD_INSERTION        0x00000040u
++#define DTV_SDHCI_INT_CARD_REMOVAL          0x00000080u
++#define DTV_SDHCI_INT_CARD                  0x00000100u
++#define DTV_SDHCI_INT_ERROR                 0x00008000u
++
++#define DTV_SDHCI_ERROR_COMMAND_TIMEOUT     0x00010000u
++#define DTV_SDHCI_ERROR_COMMAND_CRC         0x00020000u
++#define DTV_SDHCI_ERROR_COMMAND_END_BIT     0x00040000u
++#define DTV_SDHCI_ERROR_COMMAND_INDEX       0x00080000u
++#define DTV_SDHCI_ERROR_DATA_TIMEOUT        0x00100000u
++#define DTV_SDHCI_ERROR_DATA_CRC            0x00200000u
++#define DTV_SDHCI_ERROR_DATA_END_BIT        0x00400000u
++#define DTV_SDHCI_ERROR_CURRENT_LIMIT       0x00800000u
++#define DTV_SDHCI_ERROR_AUTO_CMD            0x01000000u
++#define DTV_SDHCI_ERROR_ADMA                0x02000000u
++#define DTV_SDHCI_ERROR_TUNING              0x04000000u
++
++/* The command line errors (bits 3-00) and the data line errors (bits 6-04) of 3.10.1. */
++#define DTV_SDHCI_ERROR_COMMAND_LINE        0x000f0000u
++#define DTV_SDHCI_ERROR_DATA_LINE           0x00700000u
++#define DTV_SDHCI_ERROR_ANY                 0x07ff0000u
++
++#define DTV_SDHCI_INT_NORMAL_ENABLED        (DTV_SDHCI_INT_COMMAND_COMPLETE | \
++                                             DTV_SDHCI_INT_TRANSFER_COMPLETE | \
++                                             DTV_SDHCI_INT_BLOCK_GAP_EVENT | \
++                                             DTV_SDHCI_INT_DMA | \
++                                             DTV_SDHCI_INT_BUFFER_WRITE_READY | \
++                                             DTV_SDHCI_INT_BUFFER_READ_READY)
++
++/* 2.2.25 Capabilities. */
++#define DTV_SDHCI_CAP_TIMEOUT_CLOCK_MASK    0x0000003fu
++#define DTV_SDHCI_CAP_TIMEOUT_CLOCK_MHZ     0x00000080u
++#define DTV_SDHCI_CAP_BASE_CLOCK_SHIFT      8
++#define DTV_SDHCI_CAP_MAX_BLOCK_MASK        0x00030000u   /* 17-16: 512, 1024, 2048 bytes */
++#define DTV_SDHCI_CAP_8_BIT                 0x00040000u
++#define DTV_SDHCI_CAP_ADMA2                 0x00080000u
++#define DTV_SDHCI_CAP_HIGH_SPEED            0x00200000u
++#define DTV_SDHCI_CAP_SDMA                  0x00400000u
++#define DTV_SDHCI_CAP_SUSPEND_RESUME        0x00800000u
++#define DTV_SDHCI_CAP_3_3_V                 0x01000000u
++#define DTV_SDHCI_CAP_3_0_V                 0x02000000u
++#define DTV_SDHCI_CAP_1_8_V                 0x04000000u
++#define DTV_SDHCI_CAP_64_BIT                0x10000000u
++#define DTV_SDHCI_CAP_SLOT_TYPE_SHIFT       30
++
++/* 2.2.34 Host Controller Version: bits 7-00, 02h is the specification 3.00. */
++#define DTV_SDHCI_VERSION_SPECIFICATION_MASK  0x00ffu
++#define DTV_SDHCI_VERSION_SPECIFICATION_3_00  0x0002u
++#define DTV_SDHCI_VERSION_VENDOR_SHIFT       8
++
++/*
++ * The card (the card specification).  The commands, 4.7.4, by the number
++ * the host controller takes (bits 13-08 of its Command register).
++ */
++#define DTV_SD_CMD_GO_IDLE_STATE            0
++#define DTV_SD_CMD_ALL_SEND_CID             2
++#define DTV_SD_CMD_SEND_RELATIVE_ADDR       3
++#define DTV_SD_CMD_SWITCH_FUNCTION          6
++#define DTV_SD_CMD_SELECT_CARD              7
++#define DTV_SD_CMD_SEND_IF_COND             8
++#define DTV_SD_CMD_SEND_CSD                 9
++#define DTV_SD_CMD_STOP_TRANSMISSION        12
++#define DTV_SD_CMD_SEND_STATUS              13
++#define DTV_SD_CMD_SET_BLOCKLEN             16
++#define DTV_SD_CMD_READ_SINGLE_BLOCK        17
++#define DTV_SD_CMD_APP_CMD                  55
++
++/* The argument of CMD8: 2.7-3.6 V (VHS = 1) and the check pattern 0xAA (4.3.13). */
++#define DTV_SD_CMD8_ARGUMENT                0x000001aau
++/* Its answer, R7 (Table 4-40), echoes bits 19-00; bits 21-20 tell of PCIe and are not looked at. */
++#define DTV_SD_CMD8_RESPONSE_MASK           0x000fffffu
++
++/* The errors of the card status in an R6 answer (Table 4-39: its bits 15, 14 and 13 are the bits
++ * 23, 22 and 19). */
++#define DTV_SD_STATUS_R6_ERRORS             0x0000e000u
++
++/* ACMD41, SD_SEND_OP_COND (4.2.2, 5.1): bit 30 says the host takes SDHC and SDXC. */
++#define DTV_SD_ACMD41_HCS                   0x40000000u
++/* The window of voltages asked of the card: bits 23-15 of the OCR, 3.2-3.4 V here. */
++#define DTV_SD_ACMD41_VOLTAGE_WINDOW         0x00300000u
++
++/* The OCR (the card specification, Table 5-1). */
++#define DTV_SD_OCR_POWERED_UP               0x80000000u
++#define DTV_SD_OCR_CCS                      0x40000000u
++#define DTV_SD_OCR_VOLTAGE_SHIFT            15
++#define DTV_SD_OCR_VOLTAGE_MASK             0x00ff8000u
++
++/* The card status, the R1 response (the card specification, Table 4-42). */
++#define DTV_SD_STATUS_CURRENT_STATE_SHIFT   9
++#define DTV_SD_STATUS_CURRENT_STATE_MASK    0x00001e00u
++#define DTV_SD_STATUS_STATE_TRAN            (4u << DTV_SD_STATUS_CURRENT_STATE_SHIFT)
++#define DTV_SD_STATUS_READY_FOR_DATA        0x00000100u
++#define DTV_SD_STATUS_APP_CMD               0x00000020u
++/* Bits 31-19 are the errors; bit 25 alone says that the card is locked. */
++#define DTV_SD_STATUS_CARD_IS_LOCKED        0x02000000u
++#define DTV_SD_STATUS_ERRORS                0xfff80000u
++
++/* ACMD6, SET_BUS_WIDTH (the card specification, 4.7.4): the argument 2 asks for four bits. */
++
++/* The frequencies (the card specification, 4.2.3 and 6.6.6). */
++#define DTV_SD_IDENTIFICATION_CLOCK_HZ      400000u     /* fOD, 100-400 kHz */
++#define DTV_SD_DEFAULT_SPEED_CLOCK_HZ       25000000u    /* fPP, at most 25 MHz */
++
++/*
++ * The configurations of the bus the card is read in (bsd/dev/dtv_sdhci.c),
++ * the best first: number 0 is four bits at the clock of the default speed.
++ * The number in use is host->configuration.
++ */
++#define DTV_SDHCI_CONFIGURATIONS            10u
++
++/*
++ * A transfer is one block of 512 bytes: the block of the disk (bsd/dev/dtv_disk.h).  The number of
++ * bytes is not a register: the Block Size register (2.2.2) is what takes it (DTV_SDHCI_BLOCK_SIZE).
++ */
++#define DTV_SDHCI_BYTES_PER_BLOCK           512u
++#define DTV_SDHCI_WORDS_PER_BLOCK           (DTV_SDHCI_BYTES_PER_BLOCK / 4u)
++
++/*
++ * What the driver needs from the outside.  The register accesses go to
++ * the host controller; the rest is what a kernel gives: time, the
++ * interrupts of the CPU and a place to print.  A test on the host gives
++ * a fake of each (a controller and a card of its own).
++ */
++struct dtv_sdhci_bus {
++	void *      context;
++
++	uint8_t     (*read1)(void * context, uint16_t offset);
++	uint16_t    (*read2)(void * context, uint16_t offset);
++	uint32_t    (*read4)(void * context, uint16_t offset);
++	void        (*write1)(void * context, uint16_t offset, uint8_t value);
++	void        (*write2)(void * context, uint16_t offset, uint16_t value);
++	void        (*write4)(void * context, uint16_t offset, uint32_t value);
++
++	/* Waits about the microseconds, busy: between two reads of a register that is about to change. */
++	void        (*delay)(void * context, unsigned int microseconds);
++
++	/*
++	 * Gives up the processor for at least the microseconds.  A wait that
++	 * is not busy sleeps by steps: its time is counted in steps, so a
++	 * sleep that lasts longer makes the wait longer, never shorter.
++	 */
++	void        (*sleep)(void * context, unsigned int microseconds);
++
++	/*
++	 * Masks the interrupts of the CPU and says whether they were enabled;
++	 * unmask() puts them back.  The status of the controller is taken
++	 * under them, by a wait as by the interrupt handler, so that a bit
++	 * set is taken once.
++	 */
++	bool        (*mask)(void * context);
++	void        (*unmask)(void * context, bool was_enabled);
++
++	/*
++	 * Called while the SD clock is stopped and the frequency is about to
++	 * change: a SoC writes then what it wants between the two.
++	 */
++	void        (*clock_stopped)(void * context);
++
++	/* Where the driver says what it finds: the format is that of printf(). */
++	void        (*log)(void * context, const char * format, ...) __printflike(2, 3);
++};
++
++/* The microseconds of one step of a wait. */
++#define DTV_SDHCI_SLEEP_US                  50u
++
++struct dtv_sdhci_host {
++	const struct dtv_sdhci_bus * bus;
++
++	/* The card, once identified. */
++	uint32_t    block_count;           /* the medium, in blocks of 512 bytes */
++	uint32_t    rca;                   /* its address, as an argument: bits 31-16 */
++	uint8_t     cid[16];
++	uint8_t     csd[16];
++	bool        block_addressed;       /* SDHC, SDXC: an argument is a block; an SDSC takes a byte */
++	bool        identified;
++
++	/* The configuration of the bus, by its number (DTV_SDHCI_CONFIGURATIONS): given before the first
++	 * identification, 0 for the best; the next one after a read that fails. */
++	uint8_t     configuration;
++
++	/* The controller, read from it. */
++	uint32_t    base_clock_hz;         /* given, or the Capabilities register when it is 0 */
++	uint32_t    min_clock_hz;          /* the lowest SD clock the SoC sustains: never gone below */
++	uint32_t    sd_clock_hz;           /* the SD clock that runs */
++	uint32_t    last_status;           /* the status of the last error of the controller */
++
++	/*
++	 * The status bits the interrupt handler or a wait has seen and no
++	 * wait has taken yet; the counts of the waits, for the log.
++	 */
++	_Atomic uint32_t   latched;
++	_Atomic uint32_t   interrupts;
++	uint32_t    slept;                 /* steps slept by the waits */
++	uint32_t    timeouts;              /* waits that ran out of time */
++	uint32_t    errors;                /* errors of the controller */
++};
++
++/*
++ * Resets the host controller, finds the card, identifies it and prepares
++ * it for reads, in the configuration of the bus host->configuration
++ * names: 0, or an errno.  Everything found is said on the log, through
++ * bus->log().  `base_clock_hz` is 0 when the Capabilities register says
++ * the frequency of the clock; `min_clock_hz` (0: none) is the lowest SD
++ * clock the SoC sustains.
++ */
++int     dtv_sdhci_identify(struct dtv_sdhci_host * host, const struct dtv_sdhci_bus * bus,
++    uint32_t base_clock_hz, uint32_t min_clock_hz);
++
++/*
++ * What the entry of the interrupt of the controller calls: takes the
++ * status and clears it, so that an interrupt of the controller, which
++ * is sensitive to its level, goes down.  Returns false when the
++ * controller had nothing: a wait took its bits just before, or the
++ * interrupt was not the controller's.  The caller counts those: a line
++ * that stays up while the controller says nothing is not the controller's.
++ */
++bool    dtv_sdhci_interrupt(struct dtv_sdhci_host * host);
++
++/*
++ * Reads `block_count` blocks of 512 bytes from `first_block` into
++ * `buffer`, kernel memory aligned on four bytes: 0, or an errno.  After
++ * an error the card is identified again in the next configuration of the
++ * bus, and the block is asked once more; in the last configuration, the
++ * error is returned and the card is identified again before the next
++ * read.  One transfer runs at a time: the caller serialises.
++ */
++int     dtv_sdhci_read(struct dtv_sdhci_host * host, void * buffer, uint64_t first_block,
++    uint32_t block_count);
++
++__END_DECLS
++
++#endif /* ! _BSD_DEV_DTV_SDHCI_H */
+diff --git a/bsd/dev/dtv_sdhci_bcm2712.c b/bsd/dev/dtv_sdhci_bcm2712.c
+new file mode 100644
+index 0000000..369b5dc
+--- /dev/null
++++ b/bsd/dev/dtv_sdhci_bcm2712.c
+@@ -0,0 +1,480 @@
++/*
++ * The SD Host Controller of the BCM2712 behind the microSD slot: the host
++ * of the disk of DarwinTV on the Raspberry Pi 5.
++ *
++ * bsd/dev/dtv_sdhci.c drives any controller of the specification 3.00
++ * through the bus of bsd/dev/dtv_sdhci.h.  What is the BCM2712's own is
++ * here: where the controller is, what it needs beside its registers, and
++ * what the kernel gives a driver (time, interrupts, a place to print).
++ *
++ * The controller is named by the device tree, as the console is
++ * (pexpert/arm/pe_serial.c): the node whose compatible is
++ * "brcm,bcm2712-sdhci".  Its "reg" is two pairs, an offset into the SoC
++ * and a size: the host registers, then the cfg block of the SoC.  The
++ * address of each, and the interrupt the node names, are read at run
++ * time and said on the console: a tree that says something else is
++ * followed, and the log tells.
++ *
++ * The cfg block.  The BCM2712 datasheet is not available.  What the four
++ * registers of this block are for comes from the Linux driver of the
++ * controller, drivers/mmc/host/sdhci-brcmstb.c at c9052a63 (GPL: read,
++ * never copied), and docs/facts.md has it ("microSD `cfg` writes"):
++ *   - CTRL (0x00): bit 31 forces the presence of a card, bit 30 is the
++ *     level forced; 0 says a card is there.  Linux writes them for a slot
++ *     that is not removable or is polled, and the firmware of the Pi 5
++ *     leaves the register at 0x40003c03, which is that (docs/facts.md,
++ *     "microSD controller as the firmware leaves it").
++ *   - SD_PIN_SEL (0x44): bits 1-00 say which pins the card is on, 10b for
++ *     an SD card.  Linux writes it while the SD clock is stopped, before
++ *     the clock is changed.
++ *   - CQ_CAPABILITY (0x4c): 3 in bits 15-12, and the frequency of the
++ *     base clock, in MHz and never below 1, below.  Linux writes it once,
++ *     at its start.
++ *   - MAX_50MHZ_MODE (0x1ac): for the speeds that need a tuning.  Not
++ *     ours: read, to be said, and written by nobody here.
++ * The boot argument sdhcicfg=0 leaves the block as the firmware left it.
++ *
++ * The configurations of the bus (bsd/dev/dtv_sdhci.c): the card is read
++ * in the best that the board gives, and the boot argument sdhciconfig=N
++ * makes it start at the number N instead: 1 is four bits at 12.5 MHz, 2
++ * one bit at 25 MHz, 9 one bit at 400 kHz.
++ *
++ * The interrupt.  The node names a shared peripheral interrupt of the
++ * GIC; it is taken through pexpert/arm/pe_gicv2.c, as the console's is.
++ * The driver does not depend on it: a wait polls the status of the
++ * controller, and the interrupt only hands a bit to the wait sooner or
++ * not at all.  So a tree whose number is not the board's leaves the
++ * driver correct, and the counts of the handler tell.  The boot argument
++ * sdhciirq=0 leaves it untaken.
++ *
++ * The lowest clock.  Linux gives the controller no SD clock below
++ * 400 kHz: below it, it says, the host bus interface may drop the writes
++ * of registers (bcm2712_get_min_clock).  The clock of the identification
++ * is 400 kHz (bsd/dev/dtv_sdhci.c).
++ *
++ * Not testable under QEMU: QEMU models neither this controller nor a
++ * card.  The tests are on the board: the card is identified on the UART
++ * (M1), /dev/disk0s2 is there (M2), the root is mounted from it (M3).
++ */
++
++#include <sys/param.h>
++#include <sys/errno.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++
++#include <machine/machine_routines.h>
++
++#include <mach/mach_time.h>
++
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++
++#include <libkern/libkern.h>
++#include <machine/atomic.h>
++
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm/gicv2.h>
++#include <pexpert/arm/protos.h>
++
++#include <IOKit/IOInterrupts.h>
++
++#include <stdarg.h>
++
++#include "dtv_disk.h"
++#include "dtv_sdhci.h"
++
++/* The node of the controller in the device tree. */
++#define DTV_SDHCI_BCM2712_COMPATIBLE     "brcm,bcm2712-sdhci"
++
++/* The cfg block of the controller (the head of this file). */
++#define DTV_SDHCI_BCM2712_CFG_CTRL       0x000u
++#define DTV_SDHCI_BCM2712_CFG_CTRL_CARD_TEST_ENABLE   0x80000000u   /* bit 31 */
++#define DTV_SDHCI_BCM2712_CFG_CTRL_CARD_TEST_LEVEL    0x40000000u   /* bit 30 */
++#define DTV_SDHCI_BCM2712_CFG_SD_PIN_SEL 0x044u
++#define DTV_SDHCI_BCM2712_CFG_SD_PIN_SEL_MASK         0x00000003u   /* bits 1-00 */
++#define DTV_SDHCI_BCM2712_CFG_SD_PIN_SEL_SD           0x00000002u   /* 10b */
++#define DTV_SDHCI_BCM2712_CFG_CQ_CAPABILITY           0x04cu
++#define DTV_SDHCI_BCM2712_CFG_CQ_CAPABILITY_MULTIPLIER_SHIFT 12
++#define DTV_SDHCI_BCM2712_CFG_MAX_50MHZ_MODE          0x1acu
++
++/*
++ * The lowest SD clock the controller sustains: Linux gives it none below
++ * 400 kHz (bcm2712_get_min_clock).
++ */
++#define DTV_SDHCI_BCM2712_MIN_CLOCK_HZ  400000u
++
++/*
++ * The handler gives up on the interrupt after this many calls in a row
++ * in which the controller said nothing: a line that stays up is not the
++ * controller's, and it would call the handler forever.
++ */
++#define DTV_SDHCI_BCM2712_EMPTY_CALLS   1000u
++
++struct dtv_sdhci_bcm2712 {
++	vm_offset_t     registers;          /* the host registers, mapped */
++	vm_offset_t     cfg;                /* the cfg block, mapped */
++	bool            writes_cfg;         /* sdhcicfg=0: the cfg block is left as found */
++
++	/* The interrupt: its INTID, 0 when none is taken; what the handler saw. */
++	uint32_t        intid;
++	uint32_t        empty;              /* handler calls in a row that found nothing */
++	_Atomic uint32_t        foreign;    /* calls in all in which it said nothing */
++	bool            masked;             /* the handler masked the interrupt: said at the next read */
++	bool            masked_said;
++	bool            read_said;          /* the first read is told once */
++
++	/* The card. */
++	struct dtv_sdhci_host card;
++};
++
++static struct dtv_sdhci_bcm2712 dtv_sdhci_bcm2712;
++
++static uint8_t
++dtv_sdhci_bcm2712_read1(void * context __unused, uint16_t offset)
++{
++	return *(volatile uint8_t *)(dtv_sdhci_bcm2712.registers + offset);
++}
++
++static uint16_t
++dtv_sdhci_bcm2712_read2(void * context __unused, uint16_t offset)
++{
++	return *(volatile uint16_t *)(dtv_sdhci_bcm2712.registers + offset);
++}
++
++static uint32_t
++dtv_sdhci_bcm2712_read4(void * context __unused, uint16_t offset)
++{
++	return *(volatile uint32_t *)(dtv_sdhci_bcm2712.registers + offset);
++}
++
++static void
++dtv_sdhci_bcm2712_write1(void * context __unused, uint16_t offset, uint8_t value)
++{
++	*(volatile uint8_t *)(dtv_sdhci_bcm2712.registers + offset) = value;
++}
++
++static void
++dtv_sdhci_bcm2712_write2(void * context __unused, uint16_t offset, uint16_t value)
++{
++	*(volatile uint16_t *)(dtv_sdhci_bcm2712.registers + offset) = value;
++}
++
++static void
++dtv_sdhci_bcm2712_write4(void * context __unused, uint16_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(dtv_sdhci_bcm2712.registers + offset) = value;
++}
++
++static uint32_t
++dtv_sdhci_bcm2712_cfg_read4(uint32_t offset)
++{
++	return *(volatile uint32_t *)(dtv_sdhci_bcm2712.cfg + offset);
++}
++
++static void
++dtv_sdhci_bcm2712_cfg_write4(uint32_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(dtv_sdhci_bcm2712.cfg + offset) = value;
++}
++
++/* Busy: the waits between two reads of a register that is about to change. */
++static void
++dtv_sdhci_bcm2712_delay(void * context __unused, unsigned int microseconds)
++{
++	delay((int)microseconds);
++}
++
++/*
++ * Gives up the processor for at least the microseconds.  The caller
++ * holds the lock of the disk and keeps it: one transfer runs at a time,
++ * and nobody has to take the lock for this one to end.  Nothing wakes
++ * the thread: the interrupt is not what ends a wait (bsd/dev/dtv_sdhci.c).
++ * It sleeps until its deadline, and if something wakes it sooner, it
++ * sleeps again.
++ */
++static void
++dtv_sdhci_bcm2712_sleep(void * context, unsigned int microseconds)
++{
++	uint64_t        deadline;
++
++	nanoseconds_to_deadline((uint64_t)microseconds * NSEC_PER_USEC, &deadline);
++	while (mach_absolute_time() < deadline) {
++		if (assert_wait_deadline((event_t)context, THREAD_UNINT, deadline) != THREAD_WAITING) {
++			return;
++		}
++		(void)thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++static bool
++dtv_sdhci_bcm2712_mask(void * context __unused)
++{
++	boolean_t        was_enabled = ml_set_interrupts_enabled(false);
++
++	return was_enabled;
++}
++
++static void
++dtv_sdhci_bcm2712_unmask(void * context __unused, bool was_enabled)
++{
++	(void)ml_set_interrupts_enabled(was_enabled);
++}
++
++/*
++ * The SD clock is stopped and its frequency is about to change: the
++ * card is said to be an SD card, on the pins of an SD card.
++ */
++static void
++dtv_sdhci_bcm2712_clock_stopped(void * context __unused)
++{
++	uint32_t        value;
++
++	if (!dtv_sdhci_bcm2712.writes_cfg) {
++		return;
++	}
++	value = dtv_sdhci_bcm2712_cfg_read4(DTV_SDHCI_BCM2712_CFG_SD_PIN_SEL);
++	dtv_sdhci_bcm2712_cfg_write4(DTV_SDHCI_BCM2712_CFG_SD_PIN_SEL,
++	    (value & ~DTV_SDHCI_BCM2712_CFG_SD_PIN_SEL_MASK) | DTV_SDHCI_BCM2712_CFG_SD_PIN_SEL_SD);
++}
++
++static void
++dtv_sdhci_bcm2712_log(void * context __unused, const char * format, ...) __printflike(2, 3);
++static void
++dtv_sdhci_bcm2712_log(void * context __unused, const char * format, ...)
++{
++	va_list         ap;
++
++	va_start(ap, format);
++	(void)vprintf(format, ap);
++	va_end(ap);
++}
++
++static const struct dtv_sdhci_bus dtv_sdhci_bcm2712_bus = {
++	.context        = &dtv_sdhci_bcm2712,
++	.read1          = dtv_sdhci_bcm2712_read1,
++	.read2          = dtv_sdhci_bcm2712_read2,
++	.read4          = dtv_sdhci_bcm2712_read4,
++	.write1         = dtv_sdhci_bcm2712_write1,
++	.write2         = dtv_sdhci_bcm2712_write2,
++	.write4         = dtv_sdhci_bcm2712_write4,
++	.delay          = dtv_sdhci_bcm2712_delay,
++	.sleep          = dtv_sdhci_bcm2712_sleep,
++	.mask           = dtv_sdhci_bcm2712_mask,
++	.unmask         = dtv_sdhci_bcm2712_unmask,
++	.clock_stopped  = dtv_sdhci_bcm2712_clock_stopped,
++	.log            = dtv_sdhci_bcm2712_log,
++};
++
++/*
++ * The interrupt of the controller.  The IRQ entry of the GIC calls it
++ * with interrupts masked, on the interrupt stack
++ * (pexpert/arm/pe_gicv2.c); nothing is printed here: what is found is
++ * kept for the next read to say.  The status is taken and cleared, which
++ * ends an interrupt of the controller, which is sensitive to its level.
++ * A call in which the controller says nothing is not a wrong number by
++ * itself: a wait may have taken the bits just before.  A thousand in a
++ * row are: the interrupt is masked, and the driver goes on polling.
++ */
++static void
++dtv_sdhci_bcm2712_interrupt(void * target __unused, void * refCon, void * nub __unused,
++    int source __unused)
++{
++	struct dtv_sdhci_bcm2712 * controller = refCon;
++
++	if (dtv_sdhci_interrupt(&controller->card)) {
++		controller->empty = 0;
++	} else {
++		(void)atomic_fetch_add_explicit(&controller->foreign, 1, memory_order_relaxed);
++		if (++controller->empty >= DTV_SDHCI_BCM2712_EMPTY_CALLS && controller->intid != 0) {
++			pe_gicv2_disable(controller->intid);
++			controller->masked = true;
++		}
++	}
++}
++
++static int
++dtv_sdhci_bcm2712_probe(void)
++{
++	DTEntry         node;
++
++	if (pe_arm_get_soc_base_phys() == 0 ||
++	    SecureDTFindEntry("compatible", DTV_SDHCI_BCM2712_COMPATIBLE, &node) != kSuccess) {
++		return ENODEV;
++	}
++	return 0;
++}
++
++/*
++ * The cfg block as the firmware left it, said; and written as Linux
++ * writes it at its start, unless sdhcicfg=0: a card is forced present,
++ * and the base clock is told.  SD_PIN_SEL is written at each change of
++ * the clock.  `base_clock_mhz` is what the Capabilities register says;
++ * the register takes at least 1, as Linux gives it.
++ */
++static void
++dtv_sdhci_bcm2712_cfg(uint32_t base_clock_mhz)
++{
++	uint32_t        ctrl, capability, found[4];
++
++	found[0] = dtv_sdhci_bcm2712_cfg_read4(DTV_SDHCI_BCM2712_CFG_CTRL);
++	found[1] = dtv_sdhci_bcm2712_cfg_read4(DTV_SDHCI_BCM2712_CFG_SD_PIN_SEL);
++	found[2] = dtv_sdhci_bcm2712_cfg_read4(DTV_SDHCI_BCM2712_CFG_CQ_CAPABILITY);
++	found[3] = dtv_sdhci_bcm2712_cfg_read4(DTV_SDHCI_BCM2712_CFG_MAX_50MHZ_MODE);
++	printf("dtv_sdhci: controller: cfg as the firmware left it: CTRL 0x%08x, SD_PIN_SEL 0x%08x, "
++	    "CQ_CAPABILITY 0x%08x, MAX_50MHZ_MODE 0x%08x\n", found[0], found[1], found[2], found[3]);
++
++	if (!dtv_sdhci_bcm2712.writes_cfg) {
++		printf("dtv_sdhci: controller: sdhcicfg=0: the cfg block is left as it is\n");
++		return;
++	}
++	if (base_clock_mhz == 0) {
++		base_clock_mhz = 1;
++	}
++	ctrl = (found[0] & ~DTV_SDHCI_BCM2712_CFG_CTRL_CARD_TEST_LEVEL) |
++	    DTV_SDHCI_BCM2712_CFG_CTRL_CARD_TEST_ENABLE;
++	capability = (3u << DTV_SDHCI_BCM2712_CFG_CQ_CAPABILITY_MULTIPLIER_SHIFT) | base_clock_mhz;
++	dtv_sdhci_bcm2712_cfg_write4(DTV_SDHCI_BCM2712_CFG_CTRL, ctrl);
++	dtv_sdhci_bcm2712_cfg_write4(DTV_SDHCI_BCM2712_CFG_CQ_CAPABILITY, capability);
++	printf("dtv_sdhci: controller: cfg written as Linux writes it: CTRL 0x%08x, CQ_CAPABILITY 0x%08x "
++	    "(a base clock of %u MHz); SD_PIN_SEL at each change of the clock; MAX_50MHZ_MODE untouched\n",
++	    ctrl, capability, base_clock_mhz);
++}
++
++static int
++dtv_sdhci_bcm2712_identify(struct dtv_disk_host * disk)
++{
++	struct dtv_sdhci_bcm2712 * controller = &dtv_sdhci_bcm2712;
++	DTEntry                 node;
++	void const *            property;
++	unsigned int            size;
++	uintptr_t const *       reg;
++	uint32_t const *        cells;
++	vm_offset_t             soc_base;
++	uint32_t                intid = 0, capabilities, sdhciconfig = 0;
++	uint32_t                sdhciirq = 1, writes_cfg = 1;
++	bool                    has_interrupt;
++	int                     error;
++
++	PE_parse_boot_argn("sdhciirq", &sdhciirq, sizeof(sdhciirq));
++	PE_parse_boot_argn("sdhcicfg", &writes_cfg, sizeof(writes_cfg));
++	PE_parse_boot_argn("sdhciconfig", &sdhciconfig, sizeof(sdhciconfig));
++	controller->writes_cfg = writes_cfg != 0;
++	controller->card.configuration = (sdhciconfig < DTV_SDHCI_CONFIGURATIONS) ?
++	    (uint8_t)sdhciconfig : 0;
++	if (controller->card.configuration != 0) {
++		printf("dtv_sdhci: controller: sdhciconfig=%u: the card is read from the configuration %u\n",
++		    sdhciconfig, controller->card.configuration);
++	}
++
++	if (SecureDTFindEntry("compatible", DTV_SDHCI_BCM2712_COMPATIBLE, &node) != kSuccess) {
++		return ENODEV;
++	}
++	soc_base = pe_arm_get_soc_base_phys();
++	if (soc_base == 0) {
++		printf("dtv_sdhci: controller: the device tree gives the SoC no base address: it is not used\n");
++		return ENXIO;
++	}
++	if (SecureDTGetProperty(node, "reg", &property, &size) != kSuccess ||
++	    size < 4 * sizeof(uintptr_t)) {
++		printf("dtv_sdhci: controller: the node gives no cfg block after its registers: "
++		    "it is not used\n");
++		return ENXIO;
++	}
++	reg = property;
++	controller->registers = pe_arm_io_map(soc_base + reg[0], (vm_size_t)reg[1]);
++	controller->cfg = pe_arm_io_map(soc_base + reg[2], (vm_size_t)reg[3]);
++	if (controller->registers == 0 || controller->cfg == 0) {
++		printf("dtv_sdhci: controller: the registers could not be mapped\n");
++		return ENXIO;
++	}
++	printf("dtv_sdhci: controller: the device tree says: host at 0x%llx (0x%llx bytes), "
++	    "cfg at 0x%llx (0x%llx bytes)\n",
++	    (uint64_t)(soc_base + reg[0]), (uint64_t)reg[1],
++	    (uint64_t)(soc_base + reg[2]), (uint64_t)reg[3]);
++
++	has_interrupt = sdhciirq != 0 &&
++	    SecureDTGetProperty(node, "interrupts", &property, &size) == kSuccess &&
++	    size >= 3 * sizeof(uint32_t);
++	if (has_interrupt) {
++		cells = property;
++		printf("dtv_sdhci: controller: the device tree says: interrupt of type %u, number %u, "
++		    "trigger %u: INTID %u\n", cells[0], cells[1], cells[2], 32u + cells[1]);
++	} else {
++		printf("dtv_sdhci: controller: %s\n", (sdhciirq == 0) ?
++		    "sdhciirq=0: the interrupt is not taken, the driver polls" :
++		    "the node names no interrupt: the driver polls");
++	}
++
++	/* The Capabilities register gives the base clock, in MHz (2.2.25, bits 15-08): it is what the cfg
++	 * block is told. */
++	capabilities = dtv_sdhci_bcm2712_read4(NULL, DTV_SDHCI_CAPABILITIES);
++	dtv_sdhci_bcm2712_cfg((capabilities >> DTV_SDHCI_CAP_BASE_CLOCK_SHIFT) & 0xffu);
++
++	error = dtv_sdhci_identify(&controller->card, &dtv_sdhci_bcm2712_bus, 0,
++	    DTV_SDHCI_BCM2712_MIN_CLOCK_HZ);
++	if (error != 0) {
++		return error;
++	}
++
++	/* The card answers: the interrupt is taken now, and nothing before it is signalled. */
++	if (has_interrupt) {
++		if (pe_gicv2_configure(node, 0, GICV2_PRIORITY_DEFAULT, &intid) == KERN_SUCCESS) {
++			controller->intid = intid;
++			controller->empty = 0;
++			pe_gicv2_install(intid, NULL, 0, controller, dtv_sdhci_bcm2712_interrupt, controller);
++			if (pe_gicv2_enable(intid) == KERN_SUCCESS) {
++				printf("dtv_sdhci: controller: the interrupt is taken: INTID %u\n", intid);
++			} else {
++				controller->intid = 0;
++				printf("dtv_sdhci: controller: the controller of interrupts did not take INTID %u: "
++				    "the driver polls\n", intid);
++			}
++		} else {
++			printf("dtv_sdhci: controller: the controller of interrupts gives the node no interrupt: "
++			    "the driver polls\n");
++		}
++	}
++
++	disk->block_count = controller->card.block_count;
++	disk->max_read_blocks = 0;
++	return 0;
++}
++
++static int
++dtv_sdhci_bcm2712_read(struct dtv_disk_host * disk __unused, void * buffer, uint64_t first_block,
++    uint32_t block_count)
++{
++	struct dtv_sdhci_bcm2712 * controller = &dtv_sdhci_bcm2712;
++	uint64_t                started = mach_absolute_time();
++	uint64_t                nanoseconds;
++	uint32_t                interrupts, foreign;
++	int                     error;
++
++	error = dtv_sdhci_read(&controller->card, buffer, first_block, block_count);
++
++	if (controller->masked && !controller->masked_said) {
++		controller->masked_said = true;
++		printf("dtv_sdhci: controller: the handler of the interrupt found nothing in the controller "
++		    "%u times in a row: the interrupt is masked and the driver polls; the number of the tree "
++		    "is not this controller's\n", DTV_SDHCI_BCM2712_EMPTY_CALLS);
++	}
++	if (!controller->read_said) {
++		/* The first read tells, once: how long, and whether the interrupt is the controller's. */
++		controller->read_said = true;
++		interrupts = atomic_load_explicit(&controller->card.interrupts, memory_order_relaxed);
++		foreign = atomic_load_explicit(&controller->foreign, memory_order_relaxed);
++		absolutetime_to_nanoseconds(mach_absolute_time() - started, &nanoseconds);
++		printf("dtv_sdhci: read: %u block(s) from %llu: error %d, %llu us; the handler of the interrupt "
++		    "ran %u times for the controller, %u times for nothing\n",
++		    block_count, first_block, error, nanoseconds / NSEC_PER_USEC, interrupts, foreign);
++	}
++	return error;
++}
++
++struct dtv_disk_host dtv_sdhci_bcm2712_host = {
++	.name           = "sdhci-bcm2712",
++	.probe          = dtv_sdhci_bcm2712_probe,
++	.identify       = dtv_sdhci_bcm2712_identify,
++	.read           = dtv_sdhci_bcm2712_read,
++};
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index 45bc635..7bc7fdf 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -181,6 +181,19 @@ pe_arm_get_soc_base_phys(void)
+ 	return 0;
+ }
+ 
++/*
++ * Maps the registers of a device for a driver outside pexpert, which
++ * finds where the device is with pe_arm_get_soc_base_phys(): the BSD
++ * part of the kernel has no declaration of ml_io_map().  The console
++ * maps its own (pexpert/arm/pe_serial.c); the first to come here is the
++ * driver of the card (bsd/dev/dtv_sdhci_bcm2712.c).
++ */
++vm_offset_t
++pe_arm_io_map(vm_offset_t phys_addr, vm_size_t size)
++{
++	return ml_io_map(phys_addr, size);
++}
++
+ extern void     fleh_fiq_generic(void);
+ 
+ vm_offset_t     gPicBase;
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index 22860f9..84d61b3 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -9,6 +9,7 @@ extern "C" {
+ #endif /* __cplusplus */
+ 
+ extern vm_offset_t pe_arm_get_soc_base_phys(void);
++extern vm_offset_t pe_arm_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern uint32_t pe_arm_init_interrupts(void *args);
+ extern void pe_arm_debug_init_early(void *args);
+ extern void pe_arm_debug_init_late(void);
+-- 
+2.52.0
+

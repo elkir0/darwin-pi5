@@ -1,0 +1,60 @@
+From 2ad30eccfa195cd198ef91138e2e1ba452f93770 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:42:28 -0400
+Subject: [PATCH] build: disable the warnings clang 21 adds to -Weverything
+
+-Werror turns every warning -Weverything enables into a failed compile, and the clang of
+Xcode 27 (clang-2100.4.1.1) enables 28 groups the kernel of 2023 was never held to. A
+build of RELEASE ARM64 BCM2837 stopped on 63037 of them, 371k lines of -Wreserved-identifier
+on every __-prefixed name of the kernel's own headers among them.
+
+This follows the note above the block: "When a new clang has new warnings disable them
+here until the kernel is fixed." xnu-12377 disables most of these groups the same way.
+Three deserve a word:
+
+- -Wno-format-signedness: the errors come out as -Wformat ("format specifies type
+  'int' but the argument has type 'unsigned int'").
+- -Wno-implicit-int-conversion: that clang includes it in -Weverything; iokit and
+  libkern opt in explicitly after this block and keep doing so.
+- -Wno-implicit-int-float-conversion: new for long long to double (OSNumber.cpp).
+
+Built on xnu-12377.121.6: only -Wno-reserved-identifier is left.  Of
+the 28 groups, 15 are disabled by xnu-12377's own makedefs above this
+block; six are raised by Apple's published sources and kept warnings by
+the build (scripts/build-xnu.sh passes -Wno-error= for
+unused-but-set-variable, pointer-to-int-cast,
+implicit-int-float-conversion, gnu-folding-constant,
+void-pointer-to-int-cast and void-pointer-to-enum-cast through
+CFLAGS_EXTRA); the six others (suggest-override,
+suggest-destructor-override, single-bit-bitfield-constant-conversion,
+implicit-int-conversion, enum-compare, implicit-fallthrough) are not
+raised by xnu-12377's sources.  Turned off, they hid the diagnostics of
+this series' own code: msdosfs and mockfs, fixed in patches 0022 and
+0034.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ makedefs/MakeInc.def | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index e37762b..9d03960 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -273,6 +273,13 @@ WARNFLAGS_STD := $(WARNFLAGS_STD) \
+ WARNFLAGS_STD := $(WARNFLAGS_STD) \
+ 	-Wno-declaration-after-statement
+ 
++# Clang 21 (Xcode 27) enables this with -Weverything; the kernel is not clean for it:
++# every __-prefixed name the exported headers declare.  The other groups clang 21 adds
++# are either disabled above by xnu-12377 itself, or raised as warnings by Apple's
++# published sources and kept warnings by the build (scripts/build-xnu.sh, CFLAGS_EXTRA).
++WARNFLAGS_STD := $(WARNFLAGS_STD) \
++	-Wno-reserved-identifier
++
+ # Hand-written sign conversion diagnostics are resolved, but the
+ # auto-generated ones need mig and iig to be updated to fix.  Disable the
+ # diagnostic here until we've completed that:
+-- 
+2.52.0
+

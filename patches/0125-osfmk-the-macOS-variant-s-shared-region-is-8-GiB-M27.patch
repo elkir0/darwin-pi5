@@ -1,0 +1,52 @@
+From 1f0720afd6b2904cf10d3282fcca589f0923d3af Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 18:28:33 -0400
+Subject: [PATCH] osfmk: the macOS variant's shared region is 8 GiB (M27)
+
+macOS 27's dyld shared cache does not fit xnu-12377's arm64 region
+(SHARED_REGION_SIZE_ARM64 0x180000000, 6 GiB): 27.2.1's asks for
+0x1CBB28000 bytes from 0x180000000 and slides up to 0x20000000, 7.68 GiB in
+all (27.0.1's, 0x1B9B14000 and the same slide: 7.40 GiB), measured with
+`python -m tools.pacstrip.cache --layout` on the restore image's SystemOS
+cryptex and on a Mac's own cache.
+
+In the macOS variant (DARWIN_TV_KEXT_ABI_MACOSX) the region and its nesting
+size are 8 GiB, [0x180000000, 0x380000000): the cache with every slide it may
+draw and 0.32 GiB to spare.  It stays inside the variant's user space (patch
+0124), far below the commpage at 0xFFFFFC000, and 8 GiB is a multiple of the
+pmap's nesting granule.  ARM64_MIN_MAX_ADDRESS follows it; the variant's
+processes get the whole user space anyway.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/mach/shared_region.h | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
+index f7c55b3..64e3ac4 100644
+--- a/osfmk/mach/shared_region.h
++++ b/osfmk/mach/shared_region.h
+@@ -88,7 +88,19 @@
+ /* ARM64_TODO: move to higher memory */
+ #endif
+ #define SHARED_REGION_BASE_ARM64                0x180000000ULL
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV, the macOS 27 route: the macOS variant's region is 8 GiB.  macOS
++ * 27.2.1's dyld shared cache asks for 0x1CBB28000 bytes and slides up to
++ * 0x20000000 (7.68 GiB in all; 27.0.1's, 7.40 GiB), more than the 6 GiB of
++ * this release.  [0x180000000, 0x380000000) stays far below the commpage and
++ * inside the user space of this variant, and is a multiple of the pmap's
++ * nesting granule.
++ */
++#define SHARED_REGION_SIZE_ARM64                0x200000000ULL
++#else
+ #define SHARED_REGION_SIZE_ARM64                0x180000000ULL
++#endif
+ #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
+ #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
+ #define SHARED_REGION_NESTING_MIN_ARM64         ?
+-- 
+2.52.0
+

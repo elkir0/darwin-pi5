@@ -1,0 +1,80 @@
+From 945d42df5d41cfe3de6e186468d9dbead7e6783a Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 156/157] kern: the trust cache query types 0 to 3 pass to
+ Apple's AMFI in the macOS variant (ADR 0023)
+
+The AMFI of macOS 27.2.1 was built against a newer TrustCache header
+than the pinned KDK's, where kTCQueryTypeTotal is 3 (All, Static,
+Loadable), and queries a fourth type, 3. xnu_query_trust_cache() and
+pmap_query_trust_cache_safe() refused it: "unable to query trust cache:
+invalid query type: 3", twice at the exec of launchd (m27-g3-19 to
+m27-g3-21). Types 0 to 3 now go to amfi->TrustCache.query, which
+carries the logic and knows its own enumeration, and above 3 is still
+refused; the first type 3 prints "dtv: trust cache query type 3 passed
+to Apple's AMFI (ADR 0023)". The KDK header is left as it is. Under
+DARWIN_TV_KEXT_ABI_MACOSX.
+
+Measured: no "invalid query type" any more, the line above, and launchd
+on (m27-g3-22).
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/kern_trustcache.c | 19 +++++++++++++++++++
+ osfmk/arm/pmap/pmap.c      |  8 ++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+index b80998e..cffcfb7 100644
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -811,7 +811,26 @@ xnu_query_trust_cache(
+ 	kern_return_t ret = KERN_NOT_FOUND;
+ 
+ 	/* Validate the query type preemptively */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): the AMFI of macOS 27.2.1 was built against a newer header than the
++	 * pinned KDK's (xnu-8796, where kTCQueryTypeTotal is 3: All, Static, Loadable) and queries a
++	 * fourth type, 3.  Let types 0..3 through to amfi->TrustCache.query -- Apple's AMFI carries
++	 * the logic and knows its own enumeration -- and refuse beyond that.  Say so once, at the
++	 * first type 3.
++	 */
++	{
++		static int dtv_tc_type3_announced;
++
++		if (query_type == 3 && !dtv_tc_type3_announced) {
++			dtv_tc_type3_announced = 1;
++			printf("dtv: trust cache query type 3 passed to Apple's AMFI (ADR 0023)\n");
++		}
++	}
++	if (query_type > 3) {
++#else
+ 	if (query_type >= kTCQueryTypeTotal) {
++#endif
+ 		printf("unable to query trust cache: invalid query type: %u\n", query_type);
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 06cf6f2..839bcf7 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -13360,7 +13360,15 @@ pmap_query_trust_cache_safe(
+ 	kern_return_t ret = KERN_NOT_FOUND;
+ 
+ 	/* Validate the query type preemptively */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): accept the query types of macOS 27.2.1's AMFI too (type 3), as in
++	 * bsd/kern/kern_trustcache.c; refuse beyond that.
++	 */
++	if (query_type > 3) {
++#else
+ 	if (query_type >= kTCQueryTypeTotal) {
++#endif
+ 		pmap_cs_log_error("unable to query trust cache: invalid query type: %u", query_type);
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+-- 
+2.52.0
+

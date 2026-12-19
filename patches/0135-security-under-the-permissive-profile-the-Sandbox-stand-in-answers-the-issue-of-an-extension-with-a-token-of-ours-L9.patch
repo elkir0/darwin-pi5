@@ -1,0 +1,126 @@
+From 6a5fedeb04a387c7fc5ee85f207438f629cc9175 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 09:00:33 -0400
+Subject: [PATCH] security: under the permissive profile, the Sandbox stand-in
+ answers the issue of an extension with a token of ours (L9)
+
+The kernel's policy named "Sandbox" (patch 0048) stands for the kext
+macOS loads and does not run: every check answers 0, and the calls that
+must return data fail with ENOENT. macOS 27.2.1's userland hands sandbox
+extensions around as the text call 5 writes: secinitd issues one for the
+Data folder of a sandboxed agent's container and puts it in the reply that
+libsystem_secinit waits for before main; with ENOENT the reply has no
+extension and libsystem_secinit ends the process on its own "brk #1". In
+m27-b80, with containermanagerd answering at last, WallpaperAgent died
+there 20 times and notificationcenterui 15 times, and no desktop was
+drawn; 280 issues of an extension failed in m27-b79, for 18 processes.
+
+In the macOS variant only, and under dtv_permissive=1 only, call 5
+answers 0 and writes "dtv-sandbox-extension" into the buffer the caller
+gives (the fifth word of its argument: libsystem_sandbox allocates
+0x3ff0 bytes there). Nothing is checked: the calls that consume (3) and
+release (7) a token already answer 0. Without the profile call 5 answers
+ENOENT, as before; the first issue prints "dtv: Sandbox (extension issue
+answered with a token of ours) permissive (ADR 0019)". The row of
+docs/security-debt.md is in the commit of the patch.
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/amfi_static.c | 61 +++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 58 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index c987aec..f2d5054 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -376,18 +376,67 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, amfi_static_policy_start);
+  * return data (container paths, extension tokens) fail with ENOENT. The
+  * first use of each operation number is logged.
+  *
++ * macOS's userland hands sandbox extensions around as the text that call 5
++ * writes: secinitd issues one for the Data folder of a sandboxed agent's
++ * container and puts it in the reply that libsystem_secinit waits for; with
++ * ENOENT the reply has no extension and libsystem_secinit ends the process
++ * (WallpaperAgent and notificationcenterui, 20 and 15 times in m27-b80).
++ * In the macOS variant, under the permissive development profile of ADR 0019
++ * only, call 5 answers 0 and writes a text of ours (amfi_static_sandbox_issue).
++ *
+  * ios-sweet 0050, sweet-sandbox-policy (MIT, Copyright (c) 2026 dipa-studio):
+  * bsd/kern/sweet_amfi.c.
+  */
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ /* security/mac_dtv_rootless.c (ADR 0017) */
+ extern int dtv_rootless_syscall(struct proc *p, int call, user_addr_t arg);
++/* osfmk/kern/dtv_permissive.c */
++extern int dtv_permissive_on(void);
++
++/*
++ * The text call 5 writes in place of an extension.  Nothing checks it: the
++ * calls that consume (3) and release (7) a token answer 0, as every check does.
++ */
++static const char amfi_static_sandbox_token[] = "dtv-sandbox-extension";
++
++static int amfi_static_sandbox_issued;
++
++/*
++ * Call 5, the issue of an extension.  The argument is a table of user
++ * pointers and words, as libsystem_sandbox 27.2.1 builds it (+0xfc8): the
++ * holder of the audit token, the target's pid, the path or the name, the
++ * flags, the buffer of 0x3ff0 bytes that receives the token's text, two
++ * words more.  The buffer is the fifth word.
++ */
++static int
++amfi_static_sandbox_issue(user_addr_t arg)
++{
++	user_addr_t buffer;
++	int error;
++
++	error = copyin(arg + 4 * sizeof(user_addr_t), &buffer, sizeof(buffer));
++	if (error != 0) {
++		return error;
++	}
++	if (buffer == 0) {
++		return ENOENT;
++	}
++	error = copyout(amfi_static_sandbox_token, buffer, sizeof(amfi_static_sandbox_token));
++	if (error != 0) {
++		return error;
++	}
++	if (!amfi_static_sandbox_issued) {
++		amfi_static_sandbox_issued = 1;
++		printf("dtv: Sandbox (extension issue answered with a token of ours) permissive (ADR 0019)\n");
++	}
++	return 0;
++}
+ #endif
+ 
+ static uint64_t amfi_static_sandbox_seen;
+ 
+ static int
+-amfi_static_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++amfi_static_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(amfi_static_sandbox_seen & (1ULL << call))) {
+ 		amfi_static_sandbox_seen |= 1ULL << call;
+@@ -402,10 +451,16 @@ amfi_static_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		return dtv_rootless_syscall(p, call, arg);
+ #endif
+ 	case 4:         /* container path (audit token / pid) */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
++	case 6:         /* an extension's update (27.2.1: libsystem_sandbox +0x1124; consume is 3, which answers 0) */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
++	case 5:         /* extension issue */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (dtv_permissive_on()) {
++			return amfi_static_sandbox_issue(arg);
++		}
++#endif
++		return ENOENT;
+ 	default:
+ 		return 0;
+ 	}
+-- 
+2.52.0
+

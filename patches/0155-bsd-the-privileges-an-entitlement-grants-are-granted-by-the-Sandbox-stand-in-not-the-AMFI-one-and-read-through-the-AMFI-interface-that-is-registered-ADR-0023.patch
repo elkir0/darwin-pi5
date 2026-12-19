@@ -1,0 +1,98 @@
+From c7c6b3f38a103ed94fe0e24a8931b14bb13df049 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 155/157] bsd: the privileges an entitlement grants are granted
+ by the Sandbox stand-in, not the AMFI one, and read through the AMFI
+ interface that is registered (ADR 0023)
+
+priv_check_cred() grants a non-root process a privilege only if a MAC
+policy grants it. The table of amfi_static.c turned
+com.apple.private.kernel.work-interval into PRIV_WORK_INTERVAL from the
+AMFI stand-in's policy. With bit 8 of dtvapplesec= that policy does not
+register, and Apple's AMFI 27.2.1 has no mpo_priv_grant at all: on
+macOS it is Apple's Sandbox that grants it. WindowServer (uid 88) was
+refused its work interval and crashed nine times in 200 s at
+_work_interval_instance_alloc+0x4c, far 0x10 (m27-mu-16, work/mission-apfs
+reports/g3-privgrant).
+
+The hook moves to the Sandbox stand-in, which registers whatever the
+mask, and reads the entitlement with IOCurrentTaskHasEntitlement(),
+through the AMFI interface that is registered: ours, or Apple's under
+bit 8, whose entitlements object on the csblob dtv_entitlements_bool()
+cannot read. Under DARWIN_TV_KEXT_ABI_MACOSX.
+
+Measured: "dtv: privilege 1008 granted to WindowServer by
+com.apple.private.kernel.work-interval" with dtvapplesec=15, WindowServer
+14 min 45 s with DtvMetal (m27-mu-18, m27-mu-22); and without the mask
+(m27-mu-20).
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/amfi_static.c | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index a61875a..b142a63 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -274,7 +274,11 @@ amfi_static_vnode_check_signature(struct vnode *vp, __unused struct label *label
+  * The privileges the kernel hands out to a process that is not root only
+  * through an entitlement of the binary it runs.  priv_check_cred() asks the
+  * policies to grant such a privilege (mac_priv_grant), so the table below is
+- * what turns an entitlement into the privilege, the way Apple's AMFI does it.
++ * what turns an entitlement into the privilege.  On macOS it is Apple's
++ * Sandbox that grants these, not AMFI (27.2.1's AMFI has no mpo_priv_grant at
++ * all: work/mission-apfs/reports/g3-privgrant), so the hook belongs to the
++ * Sandbox stand-in below and stays when bit 8 of dtvapplesec= hands AMFI to
++ * Apple's kext (m27-mu-16: WindowServer, uid 88, crashed nine times without).
+  *
+  * WindowServer is the first: its main calls setegid(88)/seteuid(88), and
+  * then SkyLight creates a CA_RENDER_SERVER work interval, whose kernel side
+@@ -299,6 +303,9 @@ static const struct {
+ 	(sizeof(amfi_static_priv_entitlements) / sizeof(amfi_static_priv_entitlements[0]))
+ #define AMFI_STATIC_PRIV_REPORTS 16
+ 
++/* iokit/bsddev/IOKitBSDInit.cpp */
++extern boolean_t IOCurrentTaskHasEntitlement(const char *entitlement);
++
+ static uint64_t amfi_static_priv_granted;
+ static int amfi_static_priv_reported[AMFI_STATIC_PRIV_REPORTS];
+ 
+@@ -336,8 +343,12 @@ amfi_static_priv_grant(__unused kauth_cred_t cred, int priv)
+ 		if (priv != amfi_static_priv_entitlements[i].priv) {
+ 			continue;
+ 		}
+-		if (amfi_static_boolean_proc(current_proc(),
+-		    amfi_static_priv_entitlements[i].entitlement) != KERN_SUCCESS) {
++		/*
++		 * Through the AMFI interface that is registered: ours, or Apple's under
++		 * bit 8 of dtvapplesec=, whose entitlements object on the csblob
++		 * dtv_entitlements_bool() cannot read.
++		 */
++		if (!IOCurrentTaskHasEntitlement(amfi_static_priv_entitlements[i].entitlement)) {
+ 			return EPERM;
+ 		}
+ 		if (!(amfi_static_priv_granted & (1ULL << i))) {
+@@ -357,9 +368,6 @@ amfi_static_priv_grant(__unused kauth_cred_t cred, int priv)
+ 
+ static const struct mac_policy_ops amfi_static_mac_ops = {
+ 	.mpo_vnode_check_signature = amfi_static_vnode_check_signature,
+-#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	.mpo_priv_grant = amfi_static_priv_grant,
+-#endif
+ };
+ 
+ /* Neither const nor static: the framework writes to the structure when it
+@@ -552,6 +560,9 @@ amfi_static_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 
+ static const struct mac_policy_ops amfi_static_sandbox_mac_ops = {
+ 	.mpo_policy_syscall = amfi_static_sandbox_syscall,
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	.mpo_priv_grant = amfi_static_priv_grant,
++#endif
+ };
+ 
+ /* Neither const nor static, for the reason of amfi_policy_conf. */
+-- 
+2.52.0
+

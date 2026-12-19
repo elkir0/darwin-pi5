@@ -1,0 +1,63 @@
+From 37d20d45fda4273c4dd041ea74ab685adbd846bf Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 18:47:39 -0400
+Subject: [PATCH] osfmk, vm: a kernel without pointer authentication slides the
+ authenticated pointers of a shared cache (M27)
+
+vm_shared_region_slide_page_v5() (and _v3()) rebase each pointer of a page
+of the shared cache's data.  For an authenticated pointer, the only stores of
+the rebased value are inside `#if __has_feature(ptrauth_calls)`: an arm64
+kernel without pointer authentication computed the value and wrote nothing,
+so the pointer kept its encoded form (runtime offset, diversity, address
+diversity, key, next, the auth bit).  Apple's arm64e kernels always have
+ptrauth and never take that path.
+
+With macOS 27.2.1's cache mapped in the 8 GiB region (patch 0125) launchd
+loaded such a pointer and faulted on it: SIGSEGV at
+0x801e6afc62126e90 (m27-b3).
+
+Without ptrauth the rebased pointer is now stored unsigned, as the dyld
+pager of patch 0085 stores them and as these functions do when the
+process's JOP is disabled; slide info 3 (macOS 13.5's cache) gets the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/vm/vm_shared_region.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 0b68829..177beea 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -3345,6 +3345,9 @@ vm_shared_region_slide_page_v3(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* !__has_feature(ptrauth_calls) */
++			/* DarwinTV: no key to sign with; the same as slide info 5, below. */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+@@ -3564,6 +3567,17 @@ vm_shared_region_slide_page_v5(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* !__has_feature(ptrauth_calls) */
++			/*
++			 * DarwinTV, the macOS 27 route: a kernel without pointer
++			 * authentication has no key to sign with, and nothing else
++			 * wrote the rebased value, so an authenticated pointer kept
++			 * its encoded form (runtime offset, diversity, next, auth bit)
++			 * and launchd faulted on the first one it loaded (m27-b3).  It
++			 * goes in unsigned, as the pager of patch 0085 stores them and
++			 * as this function does when the process's JOP is disabled.
++			 */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// the value already has the correct low bits, so just add in the high8 if it exists
+-- 
+2.52.0
+

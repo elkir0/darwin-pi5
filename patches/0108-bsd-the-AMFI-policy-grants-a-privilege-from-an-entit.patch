@@ -1,0 +1,139 @@
+From dc6f7a6979accbb81c4bec4e6c39447175f121fb Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 12 Dec 2026 10:30:29 -0400
+Subject: [PATCH] bsd: the AMFI policy grants a privilege from an entitlement,
+ the way Apple's AMFI does (M5)
+
+priv_check_cred() asks the MAC policies to grant a privilege a process
+that is not root holds only by entitlement. WindowServer (uid 88) needs
+PRIV_WORK_INTERVAL for SkyLight's CA_RENDER_SERVER work interval; denied,
+SkyLight dereferences the NULL handle (m5-v19m). In the macOS kext ABI
+variant, the static AMFI policy answers mpo_priv_grant from a table of
+privileges and the entitlement that grants each, for the calling
+process's own credential, and names once any privilege it denies. The
+embedded build keeps the policy as it was.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ bsd/kern/amfi_static.c | 95 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 95 insertions(+)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index d406877..d9dc6da 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -35,6 +35,9 @@
+ #include <mach/kern_return.h>
+ #include <sys/codesign.h>
+ #include <sys/mount.h>
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <sys/priv.h>
++#endif
+ #include <sys/proc.h>
+ #include <sys/systm.h>
+ #include <sys/vnode.h>
+@@ -238,8 +241,100 @@ amfi_static_vnode_check_signature(struct vnode *vp, __unused struct label *label
+ 	return 0;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * macOS route only: the tvOS route and the default build keep the policy as it was.
++ */
++/*
++ * The privileges the kernel hands out to a process that is not root only
++ * through an entitlement of the binary it runs.  priv_check_cred() asks the
++ * policies to grant such a privilege (mac_priv_grant), so the table below is
++ * what turns an entitlement into the privilege, the way Apple's AMFI does it.
++ *
++ * WindowServer is the first: its main calls setegid(88)/seteuid(88), and
++ * then SkyLight creates a CA_RENDER_SERVER work interval, whose kernel side
++ * asks for PRIV_WORK_INTERVAL ('com.apple.private.kernel.work-interval').
++ * Denied, work_interval_ctl(2) returns EPERM, SkyLight keeps the NULL handle
++ * the call left in its global and dereferences it at +0x10: m5-v19m, ten
++ * crashes in a row at work_interval_instance_alloc with far 0x10, before the
++ * display loop is ever reached.
++ *
++ * A privilege this table does not name is denied, and named once in the log
++ * when the thread that asks is the process's own (the next wall then says
++ * which entitlement to add instead of showing a NULL pointer).
++ */
++static const struct {
++	int             priv;
++	const char     *entitlement;
++} amfi_static_priv_entitlements[] = {
++	{ PRIV_WORK_INTERVAL, "com.apple.private.kernel.work-interval" },
++};
++
++#define AMFI_STATIC_PRIV_COUNT \
++	(sizeof(amfi_static_priv_entitlements) / sizeof(amfi_static_priv_entitlements[0]))
++#define AMFI_STATIC_PRIV_REPORTS 16
++
++static uint64_t amfi_static_priv_granted;
++static int amfi_static_priv_reported[AMFI_STATIC_PRIV_REPORTS];
++
++static void
++amfi_static_priv_report(int priv)
++{
++	for (int i = 0; i < AMFI_STATIC_PRIV_REPORTS; i++) {
++		if (amfi_static_priv_reported[i] == priv) {
++			return;
++		}
++		if (amfi_static_priv_reported[i] == 0) {
++			char name[64];
++
++			amfi_static_priv_reported[i] = priv;
++			proc_name(proc_pid(current_proc()), name, sizeof(name));
++			printf("dtv: privilege %d denied to %s and no entitlement grants it\n",
++			    priv, name);
++			return;
++		}
++	}
++}
++
++static int
++amfi_static_priv_grant(__unused kauth_cred_t cred, int priv)
++{
++	/*
++	 * The entitlements of a process are the ones its own binary carried at
++	 * exec; another thread's credential asks for another process's, which
++	 * this hook cannot reach, so it is left to the other policies.
++	 */
++	if (cred != kauth_cred_get()) {
++		return EPERM;
++	}
++	for (size_t i = 0; i < AMFI_STATIC_PRIV_COUNT; i++) {
++		if (priv != amfi_static_priv_entitlements[i].priv) {
++			continue;
++		}
++		if (amfi_static_boolean_proc(current_proc(),
++		    amfi_static_priv_entitlements[i].entitlement) != KERN_SUCCESS) {
++			return EPERM;
++		}
++		if (!(amfi_static_priv_granted & (1ULL << i))) {
++			char name[64];
++
++			amfi_static_priv_granted |= 1ULL << i;
++			proc_name(proc_pid(current_proc()), name, sizeof(name));
++			printf("dtv: privilege %d granted to %s by %s\n", priv, name,
++			    amfi_static_priv_entitlements[i].entitlement);
++		}
++		return 0;
++	}
++	amfi_static_priv_report(priv);
++	return EPERM;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ static const struct mac_policy_ops amfi_static_mac_ops = {
+ 	.mpo_vnode_check_signature = amfi_static_vnode_check_signature,
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	.mpo_priv_grant = amfi_static_priv_grant,
++#endif
+ };
+ 
+ /* Neither const nor static: the framework writes to the structure when it
+-- 
+2.52.0
+

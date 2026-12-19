@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Tue, 8 Dec 2026 07:35:00 -0400
+Subject: [PATCH 5/6] gallium: add libdtv-air shared library and air_metal_test targets
+
+Declare libdtv-air.dylib (from src/compiler/air/air_metal.c) and
+air_metal_test (from src/compiler/air/air_metal_test.c) in
+src/gallium/meson.build once libgallium, softpipe, v3d, and the null
+software winsys are available. Export only the rwa_* ABI symbols on
+Darwin and set the tvOS cross-build install name to
+/usr/local/lib/libdtv-air.dylib (and @rpath/libdtv-air.dylib for native
+host test builds).
+
+Generated-by: LLM
+---
+ src/gallium/meson.build | 40 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/src/gallium/meson.build b/src/gallium/meson.build
+index 0000000..1111111 100644
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -267,4 +267,44 @@ endif
+ if with_torx
+   subdir('frontends/torx')
+   subdir('targets/torx')
+ endif
++
++if fs.is_dir(meson.project_source_root() / 'src/compiler/air')
++  dtv_air_link_args = []
++  if host_machine.system() == 'darwin'
++    dtv_air_link_args += ['-Wl,-exported_symbol,_rwa_*']
++    if meson.is_cross_build()
++      dtv_air_link_args += ['-Wl,-install_name,/usr/local/lib/libdtv-air.dylib']
++    else
++      dtv_air_link_args += ['-Wl,-install_name,@rpath/libdtv-air.dylib']
++    endif
++  endif
++
++  libdtv_air = shared_library(
++    'dtv-air',
++    files('../compiler/air/air_metal.c'),
++    include_directories : [
++      inc_include, inc_src, inc_mesa, inc_gallium, inc_gallium_aux,
++      inc_gallium_winsys_sw, inc_gallium_winsys, inc_gallium_drivers,
++    ],
++    c_args : [no_override_init_args],
++    dependencies : [
++      dep_m, idep_air, idep_mesautil, idep_xmlconfig,
++      driver_softpipe, driver_v3d, dep_libdrm,
++    ],
++    link_with : [libgallium, libgalliumvl_stub, libws_null],
++    link_args : dtv_air_link_args,
++    build_by_default : false,
++    install : false,
++  )
++
++  air_metal_test = executable(
++    'air_metal_test',
++    files('../compiler/air/air_metal_test.c'),
++    include_directories : include_directories('../compiler/air'),
++    link_with : [libdtv_air],
++    build_rpath : host_machine.system() == 'darwin' ? '@loader_path' : '',
++    build_by_default : false,
++    install : false,
++  )
++endif
+-- 
+2.39.0

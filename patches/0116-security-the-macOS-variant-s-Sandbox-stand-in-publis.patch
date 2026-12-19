@@ -1,0 +1,61 @@
+From 5ffeaa5cf95fea601812e5a1627c4a32215d30c6 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 05:00:25 -0400
+Subject: [PATCH] security: the macOS variant's Sandbox stand-in publishes
+ security.mac.sandbox.sentinel (M5)
+
+libsystem_sandbox's _amkrtemp() names every atomic-replace temporary file
+path + sentinel + "-XXXXXX", the sentinel being the string sysctl
+security.mac.sandbox.sentinel that only Sandbox.kext publishes. Without it
+_amkrtemp() returns NULL with ENOENT, so every atomic write of macOS's
+Security.framework fails: securityd cannot create its MDS databases
+("load cssm failed: -2147414013", CSSMERR_DL_MDS_ERROR), aborts, and the
+login waits for it for ever (m5-v25e, m5-v25m). Our Sandbox stand-in now
+publishes a fixed sentinel in the macOS variant only; no check is skipped,
+and the default build is unchanged (5,815 names, empty diff).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ bsd/kern/amfi_static.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index d9dc6da..c987aec 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -37,6 +37,7 @@
+ #include <sys/mount.h>
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #include <sys/priv.h>
++#include <sys/sysctl.h>
+ #endif
+ #include <sys/proc.h>
+ #include <sys/systm.h>
+@@ -434,4 +435,23 @@ dtv_sandbox_policy_start(void)
+ }
+ 
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, dtv_sandbox_policy_start);
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * security.mac.sandbox.sentinel: the suffix Sandbox.kext publishes for the
++ * temporary files that may replace a file atomically. libsystem_sandbox's
++ * _amkrtemp() builds every such name from it ("%s%s-XXXXXX") and returns NULL
++ * with ENOENT when the sysctl is missing, so every atomic write of macOS's
++ * Security.framework fails: securityd cannot create its MDS databases ("load
++ * cssm failed: -2147414013", CSSMERR_DL_MDS_ERROR), aborts, and the login waits
++ * for it for ever (m5-v25e, m5-v25m). No sandbox runs on these boards; the
++ * value only has to be stable for the life of the kernel.
++ */
++SYSCTL_DECL(_security_mac);
++static char dtv_sandbox_sentinel[] = ".sb-64747600";
++SYSCTL_NODE(_security_mac, OID_AUTO, sandbox, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
++    "DarwinTV: the Sandbox stand-in");
++SYSCTL_STRING(_security_mac_sandbox, OID_AUTO, sentinel, CTLFLAG_RD | CTLFLAG_LOCKED,
++    dtv_sandbox_sentinel, 0, "suffix of the temporary files of an atomic replace");
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #endif /* BCM2837 || BCM2712 */
+-- 
+2.52.0
+

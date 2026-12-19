@@ -1,0 +1,85 @@
+From 293c7e8608ce1275948b02a3e474d060e9b13e65 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:43:16 -0400
+Subject: [PATCH] IOKit: the keys a resource root has matched, without the
+ kexts
+
+IOService::doServiceMatch() ends a pass on IOResources by publishing
+the keys of the resources published so far as IOResourceMatched, and
+takes those keys only in the branch that probes the personalities the
+catalogue has for the service:
+
+    if (keepGuessing && matches->getCount()
+        && (kIOReturnSuccess == getResources())) {
+        if ((this == gIOResources) || (this == gIOUserResources)) {
+            resourceKeys = copyPropertyKeys();
+        }
+        probeCandidates(matches);
+    } else {
+        matches->release();
+    }
+
+IOCatalogue::findDrivers() indexes the personalities by the class of
+their provider.  A kernel that boots without the kexts has none for
+IOResources, so the set is empty at every pass and IOResourceMatched
+is never set.  A wait on IOResourceMatched is answered by that
+property alone (IOResourcesMatchPropertyTable()), so every such wait
+runs to its timeout: IOFindBSDRoot() waits 30 seconds for
+IOResources{IOBSD} and prints "!BSD".  Every boot of BCM2712 paid it.
+
+Measured under QEMU (virt machine), with a hardware breakpoint on
+IOCatalogue::findDrivers(IOService*, int*):
+
+  - the matching thread makes 12 passes, between 0.17 s and 0.26 s of
+    the boot, and has nothing to do afterwards;
+  - IOResources is passed three times (0.18, 0.21 and 0.26 s; the last
+    is the publication of IOBSD by IOKitBSDInit()) and the set returned
+    is of 0 each time;
+  - two seconds in, gIOResources is registered and matched (state 0x1e)
+    and owns IOBSD, but no IOResourceMatched.
+
+The keys are now taken when no personality is for the resource root
+as well.  A root that has a personality is matched as before.  By
+reading, not measured: a second pass of one doServiceMatch() that
+found no personality used to publish the keys of the first
+(resourceKeys lives across the loop), without a resource a driver had
+published from its start() in between; it now publishes its own.
+
+Under QEMU the root device md0 is found at 0.33 s instead of 30.3 s.
+IOSecureBSDRoot() then still waits 30 seconds for a platform expert:
+the next patch.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/IOService.cpp | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 6824ed8..e2b0d60 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -5573,6 +5573,21 @@ IOService::doServiceMatch( IOOptionBits options )
+ 				probeCandidates( matches );
+ 			} else {
+ 				matches->release();
++
++				if (keepGuessing
++				    && ((this == gIOResources) || (this == gIOUserResources))) {
++					/*
++					 * No personality of the catalogue is for this resource
++					 * root, which is every pass of it in a kernel that boots
++					 * without the kexts.  The keys are taken all the same:
++					 * a waiter on gIOResourceMatchedKey is answered by that
++					 * property alone (IOResourcesMatchPropertyTable).
++					 */
++					if (resourceKeys) {
++						resourceKeys->release();
++					}
++					resourceKeys = copyPropertyKeys();
++				}
+ 			}
+ 		}
+ 
+-- 
+2.52.0
+

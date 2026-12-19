@@ -1,0 +1,8 @@
+# Lab workaround of Q165 (boot tag xprotectd=NO-RELAUNCH-LAB), a row of docs/security-debt.md, not a fix: launchd
+# no longer relaunches xprotectd (KeepAlive removed from its plist; the daemon still starts at boot). It exits with
+# 1 about a minute after each of its launches (37 in m27-b78: an error of its main that the log keeps private,
+# twenty seconds after "The DataDetectorsCore framework's library couldn't be loaded from (null)", which the
+# framework's tree in the root did not change), and under KeepAlive launchd relaunched it at once: a relaunch
+# loop, which B3 refuses, and a daemon's start every minute under QEMU. Read by tools.rootimage.plistedit
+# (scripts/mkroot-macos.sh --plist-edit).
+delete /System/Library/LaunchDaemons/com.apple.security.xprotectd.plist KeepAlive

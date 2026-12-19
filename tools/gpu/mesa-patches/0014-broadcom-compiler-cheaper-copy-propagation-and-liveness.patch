@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Sat, 19 Dec 2026 11:20:00 -0400
+Subject: [PATCH 14/14] broadcom/compiler: cheaper copy propagation and reaching definitions
+
+From ProjectMalum (https://github.com/cam396/ProjectMalum),
+malum-metal/mesa/patches/render.patch, commit 52e93a5 ("Build the pinned
+Mesa V3D backend and verify fixed shader programs"), by Devran Cosmo
+Uenal, of Pectin. MIT licence (that repository's THIRD_PARTY_NOTICES.md),
+as are the Mesa files it modifies.
+
+Two of that patch's five files, unchanged: vir_opt_copy_propagate.c keeps a
+list of the MOVs available in the block instead of looking at every temp
+of the program for each instruction, and vir_live_variables.c visits the
+blocks in program order for the forward problem (reaching definitions),
+which reaches the same fixed point in fewer passes. The other three files
+are about features of their compositor and do not apply to this Mesa.
+
+With 0013, for the shader 0013 describes.
+
+Generated-by: LLM
+---
+ src/broadcom/compiler/vir_live_variables.c     |  6 +++-
+ src/broadcom/compiler/vir_opt_copy_propagate.c | 40 ++++++++++++++++++++------
+ 2 files changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/src/broadcom/compiler/vir_live_variables.c b/src/broadcom/compiler/vir_live_variables.c
+index 5b774d6..4b86492 100644
+--- a/src/broadcom/compiler/vir_live_variables.c
++++ b/src/broadcom/compiler/vir_live_variables.c
+@@ -358,7 +358,11 @@ vir_live_variables_defin_defout_dataflow(struct v3d_compile *c, int bitset_words
+ {
+         bool cont = false;
+ 
+-        vir_for_each_block_rev(block, c) {
++        /* A forward problem: visit blocks in program order so a definition
++         * travels down a whole chain of blocks in one pass (reverse order
++         * moves it one block per pass; the fixed point is the same).
++         */
++        vir_for_each_block(block, c) {
+                 /* Propagate defin/defout down the successors to produce the
+                  * union of blocks with a reachable (partial) definition of
+                  * the var.
+diff --git a/src/broadcom/compiler/vir_opt_copy_propagate.c b/src/broadcom/compiler/vir_opt_copy_propagate.c
+index 4e1e2cc..ed9b626 100644
+--- a/src/broadcom/compiler/vir_opt_copy_propagate.c
++++ b/src/broadcom/compiler/vir_opt_copy_propagate.c
+@@ -232,50 +232,74 @@ try_copy_prop(struct v3d_compile *c, struct qinst *inst, struct qinst **movs)
+         return progress;
+ }
+ 
++/* The temps with an available MOV in the current block: kills only need to
++ * look at these, not at every temp of the program (large shaders).
++ */
++struct mov_set {
++        struct qinst **movs;
++        uint32_t *active;
++        uint32_t count;
++};
++
+ static void
+-apply_kills(struct v3d_compile *c, struct qinst **movs, struct qinst *inst)
++apply_kills(struct v3d_compile *c, struct mov_set *ms, struct qinst *inst)
+ {
+         if (inst->dst.file != QFILE_TEMP)
+                 return;
+ 
+-        for (int i = 0; i < c->num_temps; i++) {
++        struct qinst **movs = ms->movs;
++        uint32_t n = 0;
++        for (uint32_t k = 0; k < ms->count; k++) {
++                const uint32_t i = ms->active[k];
+                 if (movs[i] &&
+                     (movs[i]->dst.index == inst->dst.index ||
+                      (movs[i]->src[0].file == QFILE_TEMP &&
+                       movs[i]->src[0].index == inst->dst.index))) {
+                         movs[i] = NULL;
+                 }
++                if (movs[i])
++                        ms->active[n++] = i;
+         }
++        ms->count = n;
+ }
+ 
+ bool
+ vir_opt_copy_propagate(struct v3d_compile *c)
+ {
+         bool progress = false;
+-        struct qinst **movs;
++        struct mov_set ms;
+ 
+-        movs = ralloc_array(c, struct qinst *, c->num_temps);
+-        if (!movs)
++        ms.movs = rzalloc_array(c, struct qinst *, c->num_temps);
++        ms.active = ralloc_array(c, uint32_t, c->num_temps);
++        ms.count = 0;
++        if (!ms.movs || !ms.active)
+                 return false;
++        struct qinst **movs = ms.movs;
+ 
+         vir_for_each_block(block, c) {
+                 /* The MOVs array tracks only available movs within the
+                  * block.
+                  */
+-                memset(movs, 0, sizeof(struct qinst *) * c->num_temps);
++                for (uint32_t k = 0; k < ms.count; k++)
++                        movs[ms.active[k]] = NULL;
++                ms.count = 0;
+ 
+                 c->cur_block = block;
+                 vir_for_each_inst(inst, block) {
+ 
+                         progress = try_copy_prop(c, inst, movs) || progress;
+ 
+-                        apply_kills(c, movs, inst);
++                        apply_kills(c, &ms, inst);
+ 
+-                        if (is_copy_mov(c->devinfo, inst))
++                        if (is_copy_mov(c->devinfo, inst)) {
++                                if (!movs[inst->dst.index])
++                                        ms.active[ms.count++] = inst->dst.index;
+                                 movs[inst->dst.index] = inst;
++                        }
+                 }
+         }
+ 
++        ralloc_free(ms.active);
+         ralloc_free(movs);
+ 
+         return progress;
+-- 
+2.39.0

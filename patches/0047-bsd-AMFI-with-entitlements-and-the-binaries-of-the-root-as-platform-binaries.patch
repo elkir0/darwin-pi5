@@ -1,0 +1,590 @@
+From e86ab25bec7a74f8310d37e1f281da2b7e052129 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 23:03:03 -0400
+Subject: [PATCH] bsd: AMFI with entitlements, and the binaries of the root as
+ platform binaries
+
+The interface of patch 0029 answers no to every query about an
+entitlement, and refuses a signature that carries any.  Apple's launchd
+goes further than that: under QEMU, with the owners of patch 0046, it
+spawns xpcproxy, then stops the system on its first service:
+
+  userspace panic: unexpected exec of non-platform binary:
+  /Applications/PineBoard.app/PineBoard: com.apple.PineBoard [5]
+
+The system binaries of iOS are ad hoc signed, and are platform binaries
+only through the static trust cache, which this kernel does not have.
+
+Ported from dipa-studio/ios-sweet (MIT licence, Copyright (c) 2026
+dipa-studio): patches 0035, sweet-amfi-entitlements-platform-binaries,
+and 0036, sweet-amfi-cs-signed, read in a clone at 45263be.
+
+What it does:
+
+- Entitlements.  When a signature is added, its XML entitlements, which
+  csblob_get_entitlements() has checked against the code directory, are
+  parsed into a DtvEntitlements object (iokit/Kernel/arm/DtvEntitlements.cpp),
+  which becomes the OSEntitlements of the signature.  Every query is
+  answered from it: boolean, string and object, with or without a proc.
+- The policy "DarwinTV AMFI" (bsd/kern/amfi_static.c) hooks
+  vnode_check_signature as AMFI does.  It marks the signature CS_SIGNED
+  (exec copies the flag to the process, and csops ignores a process
+  without it), attaches the entitlements there (later, a 4K-page
+  signature is converted to multilevel hashes, which drops the XML), and
+  marks every signed binary of the root file system CS_PLATFORM_BINARY.
+
+What changed for these boards:
+
+- The guards are BCM2837 and BCM2712; the names are dtv_* and
+  amfi_static_*.
+- The policy registers from a startup function of EARLY_BOOT, and not
+  from bsd_init() as theirs does.  By then machine_lockdown() has made
+  the constant data of the kernel image read-only on this kernel, and
+  the lists of the framework live there.  From bsd_init():
+
+    Unexpected fault in kernel static region
+    mac_policy_register (mac_base.c:718), from bsd_init (bsd_init.c:698)
+
+- The structure of the policy is neither const nor static: the framework
+  writes to it when it registers it.
+- Their file makes the entry points that no kernel path uses panic by
+  name; ours leaves them NULL, as 0029 did.  Their debug boot-argument is
+  not ported.
+
+Limit, and it is the largest of this series: on these two boards a
+program runs whatever signed it, and carries every entitlement its
+signature declares.  Nothing looks a trust cache up and nothing asks for
+enforcement: the kernel validates the pages of a program against its
+signature, and nothing validates the signature.
+
+Under QEMU (virt machine), on the pruned copy of the system volume of
+tvOS 16.6 as the root: "amfi: platform binary policy registered (0)",
+and Apple's launchd starts the daemons of tvOS:
+
+  (system/com.apple.watchdogd [28]) <Notice>: service state: running
+  (system/com.apple.watchdogd [28]) <Notice>: Successfully spawned watchdogd[28] because semaphore
+  watchdogd: ERROR: failed to discover watchdog KEXT service
+
+runningboardd, fseventsd, configd, logd, notifyd, timed, keybagd,
+lockdownd and mediaserverd are among those spawned in the first 37
+seconds; PineBoard and backboardd are exec'd, and crash.  The boot ends
+on "watchdogd[68] exited": the watchdog of the kernel wants its kext.
+The next patch of the series.
+
+Gate G1a of ADR 0012 is passed on this boot.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/kern/amfi_static.c               | 220 +++++++++++++++++++++------
+ iokit/Kernel/arm/DtvEntitlements.cpp | 198 ++++++++++++++++++++++++
+ iokit/conf/files.arm64               |   1 +
+ 3 files changed, 371 insertions(+), 48 deletions(-)
+ create mode 100644 iokit/Kernel/arm/DtvEntitlements.cpp
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index 86cc26c..8d70037 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -1,15 +1,30 @@
+ /*
+  * The AMFI interface of the boards that boot without kexts, so without
+  * AppleMobileFileIntegrity, the kext that registers it (libkern/amfi/amfi.c,
+- * amfi_interface_register()).  Such a kernel has no trust cache, and nothing in
+- * it can hold an entitlement.
++ * amfi_interface_register()).  Such a kernel has no trust cache, and nothing
++ * in it holds Apple's CoreEntitlements.
+  *
+- * A program that carries no entitlement runs, with none: its signature has no
+- * entitlements for this interface to prepare, and every query about it answers
+- * no.  A program that carries any is refused, because what it asks for cannot
+- * be granted and what it asks for cannot be read.  Every entry point not
+- * filled in here stays NULL: a path that needs one stops on it, which is a
+- * panic, not a permission.
++ * Entitlements: when a signature is added, its XML entitlements, which the
++ * kernel has checked against the code directory, are parsed into a
++ * DtvEntitlements object (iokit/Kernel/arm/DtvEntitlements.cpp) and become
++ * the signature's OSEntitlements: every query is answered from it, and a
++ * signature that declares none is granted none.
++ *
++ * Platform binaries: AMFI marks a binary whose cdhash is in a trust cache,
++ * from its vnode_check_signature MAC hook.  With no trust cache, the policy
++ * below marks every signed binary on the root file system, for the system
++ * binaries of iOS are ad hoc signed and are platform binaries only through
++ * the static trust cache.  The hook also marks the signature CS_SIGNED, as
++ * AMFI does: launchd asks csops(CS_OPS_STATUS) for that of the programs it
++ * runs, and the kernel ignores the code signature of a process without it.
++ *
++ * Limit, and it is the largest of this series: on these two boards a program
++ * runs whatever signed it, and carries every entitlement its signature
++ * declares.  The kernel validates the signature's pages against the
++ * signature, and nothing validates the signature.
++ *
++ * ios-sweet 0035, sweet-amfi-entitlements-platform-binaries, and 0036,
++ * sweet-amfi-cs-signed (MIT, Copyright (c) 2026 dipa-studio): bsd/kern/sweet_amfi.c.
+  */
+ 
+ #include <sys/param.h>
+@@ -17,93 +32,117 @@
+ #include <sys/ubc_internal.h>
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
++#include <mach/kern_return.h>
++#include <sys/codesign.h>
++#include <sys/mount.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++#include <sys/vnode.h>
++#include <security/mac_policy.h>
+ #include <pexpert/arm64/board_config.h>
+ 
+ #if defined(BCM2837) || defined(BCM2712)
+ 
++/* iokit/Kernel/arm/DtvEntitlements.cpp */
++void *dtv_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
++void *dtv_entitlements_copy_dict(const void *ent);
++bool dtv_entitlements_copy_xml(const void *ent, CS_GenericBlob **out);
++bool dtv_entitlements_bool(const void *ent, const char *name);
++bool dtv_entitlements_string(const void *ent, const char *name, const char *value);
++void *dtv_entitlements_copy_object(const void *ent, const char *name);
++unsigned int dtv_entitlements_count(const void *ent);
++extern void osobject_release(void *object);
++
++/* The entitlements object of a process's main binary, or NULL. */
++static void *
++dtv_proc_entitlements(proc_t proc)
++{
++	struct cs_blob *blob = csproc_get_blob(proc);
++	return blob != NULL ? csblob_os_entitlements_get(blob) : NULL;
++}
++
+ static void
+-no_entitlements_invalidate(__unused void *osentitlements)
++amfi_static_invalidate(__unused void *osentitlements)
+ {
++	/* Queries already require a valid signature (csblob_get_entitlements). */
+ }
+ 
+ static void *
+-no_entitlements_dict(__unused void *osentitlements)
++amfi_static_asdict(void *osentitlements)
+ {
+-	return NULL;
++	return dtv_entitlements_copy_dict(osentitlements);
+ }
+ 
+ static kern_return_t
+-no_entitlements_adjust(__unused void *osentitlements, struct cs_blob *code_signing_blob)
++amfi_static_adjust(__unused void *osentitlements,
++    __unused struct cs_blob *code_signing_blob)
+ {
+-	if (code_signing_blob->csb_entitlements != NULL) {
+-		return KERN_FAILURE;
+-	}
++	/* Entitlements were attached in the signature hook. */
+ 	return KERN_SUCCESS;
+ }
+ 
+ static kern_return_t
+-no_entitlement_boolean(__unused const void *osentitlements,
+-    __unused const char *entitlement_name)
++amfi_static_boolean(const void *osentitlements, const char *entitlement_name)
+ {
+-	return KERN_FAILURE;
++	return dtv_entitlements_bool(osentitlements, entitlement_name) ? KERN_SUCCESS : KERN_DENIED;
+ }
+ 
+ static kern_return_t
+-no_entitlement_boolean_proc(__unused proc_t proc,
+-    __unused const char *entitlement_name)
++amfi_static_boolean_proc(const proc_t proc, const char *entitlement_name)
+ {
+-	return KERN_FAILURE;
++	return amfi_static_boolean(dtv_proc_entitlements(proc), entitlement_name);
+ }
+ 
+ static kern_return_t
+-no_entitlement_string(__unused const void *osentitlements,
+-    __unused const char *entitlement_name,
+-    __unused const char *entitlement_value)
++amfi_static_string(const void *osentitlements, const char *entitlement_name,
++    const char *entitlement_value)
+ {
+-	return KERN_FAILURE;
++	return dtv_entitlements_string(osentitlements, entitlement_name, entitlement_value) ?
++	       KERN_SUCCESS : KERN_DENIED;
+ }
+ 
+ static kern_return_t
+-no_entitlement_string_proc(__unused proc_t proc,
+-    __unused const char *entitlement_name,
+-    __unused const char *entitlement_value)
++amfi_static_string_proc(const proc_t proc, const char *entitlement_name,
++    const char *entitlement_value)
+ {
+-	return KERN_FAILURE;
++	return amfi_static_string(dtv_proc_entitlements(proc), entitlement_name, entitlement_value);
+ }
+ 
+ static kern_return_t
+-no_entitlement_object(__unused const void *osentitlements,
+-    __unused const char *entitlement_name,
++amfi_static_object(const void *osentitlements, const char *entitlement_name,
+     void **entitlement_object)
+ {
+-	*entitlement_object = NULL;
+-	return KERN_FAILURE;
++	void *obj = dtv_entitlements_copy_object(osentitlements, entitlement_name);
++	if (entitlement_object) {
++		*entitlement_object = obj;
++	} else if (obj) {
++		osobject_release(obj);
++	}
++	return obj ? KERN_SUCCESS : KERN_NOT_FOUND;
+ }
+ 
+ static kern_return_t
+-no_entitlement_object_proc(__unused proc_t proc,
+-    __unused const char *entitlement_name,
++amfi_static_object_proc(const proc_t proc, const char *entitlement_name,
+     void **entitlement_object)
+ {
+-	*entitlement_object = NULL;
+-	return KERN_FAILURE;
++	return amfi_static_object(dtv_proc_entitlements(proc), entitlement_name, entitlement_object);
+ }
+ 
+-static const OSEntitlementsInterface_t no_entitlements_interface = {
++static const OSEntitlementsInterface_t amfi_static_entitlements_interface = {
+ 	.version = OSENTITLEMENTS_INTERFACE_VERSION,
+-	.adjustContextWithoutMonitor = no_entitlements_adjust,
+-	.queryEntitlementBoolean = no_entitlement_boolean,
+-	.queryEntitlementBooleanWithProc = no_entitlement_boolean_proc,
+-	.queryEntitlementString = no_entitlement_string,
+-	.queryEntitlementStringWithProc = no_entitlement_string_proc,
+-	.copyEntitlementAsOSObject = no_entitlement_object,
+-	.copyEntitlementAsOSObjectWithProc = no_entitlement_object_proc,
++	.adjustContextWithoutMonitor = amfi_static_adjust,
++	.queryEntitlementBoolean = amfi_static_boolean,
++	.queryEntitlementBooleanWithProc = amfi_static_boolean_proc,
++	.queryEntitlementString = amfi_static_string,
++	.queryEntitlementStringWithProc = amfi_static_string_proc,
++	.copyEntitlementAsOSObject = amfi_static_object,
++	.copyEntitlementAsOSObjectWithProc = amfi_static_object_proc,
+ };
+ 
+ static const amfi_t amfi_without_kext = {
+-	.OSEntitlements_invalidate = no_entitlements_invalidate,
+-	.OSEntitlements_asdict = no_entitlements_dict,
+-	.OSEntitlements = no_entitlements_interface,
++	.OSEntitlements_invalidate = amfi_static_invalidate,
++	.OSEntitlements_asdict = amfi_static_asdict,
++	.OSEntitlements = amfi_static_entitlements_interface,
+ };
+ 
+ /* What the kext's start function does, once, before machine_lockdown(). */
+@@ -116,4 +155,89 @@ amfi_static_start(void)
+ 
+ STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, amfi_static_start);
+ 
++/*
++ * Attach the parsed XML entitlements to a code signature being added.  This
++ * must happen in the vnode_check_signature MAC hook, like AMFI does: later,
++ * converting a 4K-page signature to multilevel hashes drops the XML blob.
++ * Nothing is granted when the blob is missing, unreadable or does not match
++ * its code directory.
++ */
++static void
++amfi_static_attach_entitlements(struct cs_blob *code_signing_blob)
++{
++	void *xml = NULL;
++	void *ent;
++	size_t xml_len = 0;
++
++	if (csblob_get_entitlements(code_signing_blob, &xml, &xml_len) != 0) {
++		printf("amfi: %s: entitlements do not match the code directory, granting none\n",
++		    csblob_get_identity(code_signing_blob));
++		return;
++	}
++	if (xml == NULL) {
++		return;                 /* no XML entitlements */
++	}
++	ent = dtv_entitlements_create(xml, xml_len);
++	if (ent == NULL) {
++		printf("amfi: %s: unreadable entitlements (%zu bytes), granting none\n",
++		    csblob_get_identity(code_signing_blob), xml_len);
++		return;
++	}
++	csblob_os_entitlements_set(code_signing_blob, ent);    /* takes a reference */
++	osobject_release(ent);
++}
++
++/*
++ * Every signed binary on the root file system is a platform binary.  New
++ * signatures (ubc_cs_blob_add passes its writable copy; revalidation passes
++ * the read-only blob itself) get their entitlements here.
++ */
++static int
++amfi_static_vnode_check_signature(struct vnode *vp, __unused struct label *label,
++    __unused cpu_type_t cpu_type, struct cs_blob *cs_blob, unsigned int *cs_flags,
++    __unused unsigned int *signer_type, __unused int flags, __unused unsigned int platform,
++    __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
++{
++	mount_t mp = vnode_mount(vp);
++	*cs_flags |= CS_SIGNED;
++	if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
++		*cs_flags |= CS_PLATFORM_BINARY;
++	}
++	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
++		amfi_static_attach_entitlements(cs_blob);
++	}
++	return 0;
++}
++
++static const struct mac_policy_ops amfi_static_mac_ops = {
++	.mpo_vnode_check_signature = amfi_static_vnode_check_signature,
++};
++
++/* Neither const nor static: the framework writes to the structure when it
++ * registers it, and keeps its address for the life of the kernel. */
++struct mac_policy_conf amfi_policy_conf = {
++	.mpc_name = "DarwinTV AMFI",
++	.mpc_fullname = "DarwinTV: the AMFI interface of the kernel image",
++	.mpc_ops = &amfi_static_mac_ops,
++};
++
++/*
++ * What the kext's start function does, once: after mac_policy_init(), and
++ * before machine_lockdown(), which makes the lists of the framework read-only
++ * with the rest of the constant data of the kernel image.  From bsd_init(),
++ * where ios-sweet registers its policy, it is too late on this kernel:
++ * "Unexpected fault in kernel static region", in mac_policy_register().
++ */
++__startup_func
++static void
++amfi_static_policy_start(void)
++{
++	mac_policy_handle_t handle;
++	int error = mac_policy_register(&amfi_policy_conf, &handle, NULL);
++
++	printf("amfi: platform binary policy %s (%d)\n", error ? "NOT registered" : "registered",
++	    error);
++}
++
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, amfi_static_policy_start);
+ #endif /* BCM2837 || BCM2712 */
+diff --git a/iokit/Kernel/arm/DtvEntitlements.cpp b/iokit/Kernel/arm/DtvEntitlements.cpp
+new file mode 100644
+index 0000000..032a476
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvEntitlements.cpp
+@@ -0,0 +1,198 @@
++/*
++ * Entitlements for the AMFI interface the kernel image carries on boards
++ * without kexts (bsd/kern/amfi_static.c).
++ *
++ * Apple's AMFI keeps a CoreEntitlements context per code signature; that
++ * library is closed.  Here each signature with an XML entitlements blob gets
++ * a DtvEntitlements object: the blob parsed into an OSDictionary (the
++ * representation IOKit and the kernel KPIs hand out) plus the original XML,
++ * which csops(CS_OPS_ENTITLEMENTS_BLOB) returns.  The blob was already
++ * checked against the code directory by csblob_get_entitlements().
++ *
++ * ios-sweet 0035, sweet-amfi-entitlements-platform-binaries
++ * (MIT, Copyright (c) 2026 dipa-studio): iokit/Kernel/arm/SweetEntitlements.cpp.
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2837) || defined(BCM2712)
++
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSBoolean.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <kern/cs_blobs.h>
++
++class DtvEntitlements : public OSObject {
++	OSDeclareDefaultStructors(DtvEntitlements);
++
++public:
++	OSDictionary *dict;
++	CS_GenericBlob *xml;           /* the signature's blob, header included */
++	size_t xml_len;
++
++	bool init(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DtvEntitlements, OSObject);
++
++bool
++DtvEntitlements::init(void)
++{
++	return OSObject::init();
++}
++
++void
++DtvEntitlements::free(void)
++{
++	OSSafeReleaseNULL(dict);
++	if (xml) {
++		kfree_data(xml, xml_len);
++		xml = NULL;
++	}
++	OSObject::free();
++}
++
++static DtvEntitlements *
++dtv_ent(const void *obj)
++{
++	return OSDynamicCast(DtvEntitlements, (OSObject *)(uintptr_t)obj);
++}
++
++extern "C" {
++void *dtv_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
++void *dtv_entitlements_copy_dict(const void *ent);
++bool dtv_entitlements_copy_xml(const void *ent, CS_GenericBlob **out);
++bool dtv_entitlements_bool(const void *ent, const char *name);
++bool dtv_entitlements_string(const void *ent, const char *name, const char *value);
++void *dtv_entitlements_copy_object(const void *ent, const char *name);
++unsigned int dtv_entitlements_count(const void *ent);
++
++/* Parsed entitlements for one XML blob (header included), or NULL.  Retained. */
++void *
++dtv_entitlements_create(const CS_GenericBlob *blob, size_t blob_len)
++{
++	if (blob == NULL || blob_len <= sizeof(CS_GenericBlob) ||
++	    ntohl(blob->magic) != CSMAGIC_EMBEDDED_ENTITLEMENTS ||
++	    ntohl(blob->length) != blob_len) {
++		return NULL;
++	}
++
++	/* OSUnserializeXML needs a terminating NUL inside the buffer. */
++	size_t text_len = blob_len - sizeof(CS_GenericBlob);
++	char *text = (char *)kalloc_data(text_len + 1, Z_WAITOK);
++	if (text == NULL) {
++		return NULL;
++	}
++	memcpy(text, blob->data, text_len);
++	text[text_len] = '\0';
++	OSObject *parsed = OSUnserializeXML(text, text_len + 1);
++	kfree_data(text, text_len + 1);
++
++	OSDictionary *dict = OSDynamicCast(OSDictionary, parsed);
++	if (dict == NULL) {
++		OSSafeReleaseNULL(parsed);
++		return NULL;
++	}
++
++	DtvEntitlements *ent = OSTypeAlloc(DtvEntitlements);
++	CS_GenericBlob *xml = (CS_GenericBlob *)kalloc_data(blob_len, Z_WAITOK);
++	if (ent == NULL || !ent->init() || xml == NULL) {
++		OSSafeReleaseNULL(ent);
++		if (xml) {
++			kfree_data(xml, blob_len);
++		}
++		dict->release();
++		return NULL;
++	}
++	memcpy(xml, blob, blob_len);
++	ent->dict = dict;
++	ent->xml = xml;
++	ent->xml_len = blob_len;
++	return ent;
++}
++
++/* The entitlements as an OSDictionary.  Retained. */
++void *
++dtv_entitlements_copy_dict(const void *obj)
++{
++	DtvEntitlements *ent = dtv_ent(obj);
++	if (ent == NULL) {
++		return NULL;
++	}
++	ent->dict->retain();
++	return ent->dict;
++}
++
++/* A kalloc_data copy of the XML blob; the caller frees it (blob length). */
++bool
++dtv_entitlements_copy_xml(const void *obj, CS_GenericBlob **out)
++{
++	DtvEntitlements *ent = dtv_ent(obj);
++	if (ent == NULL) {
++		return false;
++	}
++	CS_GenericBlob *copy = (CS_GenericBlob *)kalloc_data(ent->xml_len, Z_WAITOK);
++	if (copy == NULL) {
++		return false;
++	}
++	memcpy(copy, ent->xml, ent->xml_len);
++	*out = copy;
++	return true;
++}
++
++/* name is true (a boolean entitlement). */
++bool
++dtv_entitlements_bool(const void *obj, const char *name)
++{
++	DtvEntitlements *ent = dtv_ent(obj);
++	return ent != NULL && ent->dict->getObject(name) == kOSBooleanTrue;
++}
++
++/* name is the string value, or an array containing it. */
++bool
++dtv_entitlements_string(const void *obj, const char *name, const char *value)
++{
++	DtvEntitlements *ent = dtv_ent(obj);
++	if (ent == NULL || value == NULL) {
++		return false;
++	}
++	OSObject *v = ent->dict->getObject(name);
++	OSString *s = OSDynamicCast(OSString, v);
++	if (s != NULL) {
++		return s->isEqualTo(value);
++	}
++	OSArray *a = OSDynamicCast(OSArray, v);
++	for (unsigned int i = 0; a != NULL && i < a->getCount(); i++) {
++		s = OSDynamicCast(OSString, a->getObject(i));
++		if (s != NULL && s->isEqualTo(value)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Number of entitlements. */
++unsigned int
++dtv_entitlements_count(const void *obj)
++{
++	DtvEntitlements *ent = dtv_ent(obj);
++	return ent != NULL ? ent->dict->getCount() : 0;
++}
++
++/* The value of name, or NULL.  Retained. */
++void *
++dtv_entitlements_copy_object(const void *obj, const char *name)
++{
++	DtvEntitlements *ent = dtv_ent(obj);
++	OSObject *v = ent != NULL ? ent->dict->getObject(name) : NULL;
++	if (v != NULL) {
++		v->retain();
++	}
++	return v;
++}
++}
++#endif /* BCM2837 || BCM2712 */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 9c865c6..8e82006 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -7,3 +7,4 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
+ iokit/Kernel/arm/BCM2712PlatformExpert.cpp				optional iokitcpp
++iokit/Kernel/arm/DtvEntitlements.cpp                           optional iokitcpp
+-- 
+2.52.0
+

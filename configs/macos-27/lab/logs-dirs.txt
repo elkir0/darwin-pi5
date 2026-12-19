@@ -1,0 +1,14 @@
+# The directories Apple's Data template holds under /Library/Logs, and /Library/CoreAnalytics
+# (to merge into --dirs; the owners and modes are in logs-owners.tsv).
+# ReportCrash writes nothing without the first two: the root had no /Library/Logs
+# ("harvest: missing /Library/Logs", m27-b71), so no crash report ever left the guest, and the
+# log store keeps "<private>" where an exception names a resource (SecurityAgent's image missing
+# from an asset catalog, m27-b72). With them the harvest holds the reports under
+# /Library/Logs/DiagnosticReports, the reason of each exception in plain text. The 13.5 route
+# met the same family: analyticsd aborted on a /Library/CoreAnalytics it could not create
+# (docs/facts.md).
+/Library/Logs
+/Library/Logs/DiagnosticReports
+/Library/Logs/WindowServer
+/Library/Logs/hidfw-crashlogs
+/Library/CoreAnalytics

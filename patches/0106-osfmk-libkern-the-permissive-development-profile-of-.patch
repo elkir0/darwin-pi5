@@ -1,0 +1,271 @@
+From efeecf3d4901d245a4ebe9cfdce102e39d5dc558 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 12 Dec 2026 10:30:29 -0400
+Subject: [PATCH] osfmk, libkern: the permissive development profile of ADR
+ 0019, one switch and one line per relaxation (M5)
+
+Only in the macOS kext ABI variant, only under dtv_permissive=1. The
+start routines of com.apple.kec.corecrypto (its kernel FIPS self-test
+refuses a prelinked image, -2074), com.apple.security.AppleImage4 (it
+asks for a previous splat manifest hash the board does not have and
+panics with ENODEV) and com.apple.driver.AppleMobileFileIntegrity (its
+start writes its mac_policy_conf in its own __DATA_CONST, which this
+kernel makes read-only before any kext starts) are not called; their
+exported symbols stay for the kexts that depend on them. A value of
+ipc_control_port_options other than the default is honoured only under
+the switch, and ignored and said without it. Each relaxation prints
+"dtv: ... permissive (ADR 0019)" once; docs/security-debt.md lists them
+with the test that raises each. The embedded build does not change.
+
+Rebased onto xnu-12377.121.6: xnu-12377 moved the ipc_control_port_options
+tunable to ipc_policy.c with its default written inline, and dropped the
+pinned/immovable consistency checks of ipc_init(); the default is factored
+into IPC_CONTROL_PORT_OPTIONS_DEFAULT in ipc_policy.h (same value, used by
+the tunable) so that the macOS variant's ADR 0019 check in ipc_init() can
+still restore it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ libkern/c++/OSKext.cpp      |  19 +++++++
+ osfmk/conf/files            |   1 +
+ osfmk/ipc/ipc_init.c        |  22 ++++++++
+ osfmk/ipc/ipc_policy.c      |   8 +--
+ osfmk/ipc/ipc_policy.h      |   9 ++++
+ osfmk/kern/dtv_permissive.c | 100 ++++++++++++++++++++++++++++++++++++
+ 6 files changed, 152 insertions(+), 7 deletions(-)
+ create mode 100644 osfmk/kern/dtv_permissive.c
+
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index c3aef9b..76cf795 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -8390,9 +8390,28 @@ OSKext::OSKextLogDriverKitInfoLoad(OSKext *kext)
+ 
+ /*********************************************************************
+ *********************************************************************/
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* osfmk/kern/dtv_permissive.c (ADR 0019) */
++extern "C" int dtv_permissive_skip_kext_start(const char *);
++#endif
++
+ OSReturn
+ OSKext::start(bool startDependenciesFlag)
+ {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * ADR 0019: under dtv_permissive=1, the start of a security kext whose self-test
++	 * refuses a prelinked image is skipped (osfmk/kern/dtv_permissive.c). Its exported
++	 * symbols stay available to the kexts that depend on it; only the start routine,
++	 * which runs the self-test, is not called.
++	 */
++	{
++		if (getIdentifierCString() != NULL &&
++		    dtv_permissive_skip_kext_start(getIdentifierCString())) {
++			return kOSReturnSuccess;
++		}
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	OSReturn                            result = kOSReturnError;
+ 	kern_return_t                       (* startfunc)(kmod_info_t *, void *);
+ 	unsigned int                        i, count;
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 75bbfc1..eba747f 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -192,6 +192,7 @@ osfmk/kern/syscall_subr.c		standard
+ osfmk/kern/syscall_sw.c		standard
+ osfmk/kern/sysdiagnose.c	optional config_sysdiagnose
+ osfmk/kern/task.c			standard
++osfmk/kern/dtv_permissive.c	standard
+ osfmk/kern/task_policy.c	standard
+ osfmk/kern/task_ref.c		standard
+ osfmk/kern/test_lock.c		optional development
+diff --git a/osfmk/ipc/ipc_init.c b/osfmk/ipc/ipc_init.c
+index 10a650d..6304e3b 100644
+--- a/osfmk/ipc/ipc_init.c
++++ b/osfmk/ipc/ipc_init.c
+@@ -99,6 +99,7 @@
+ #include <ipc/ipc_hash.h>
+ #include <ipc/ipc_voucher.h>
+ #include <ipc/ipc_eventlink.h>
++#include <ipc/ipc_policy.h>
+ 
+ #include <mach/machine/ndr_def.h>   /* NDR_record */
+ 
+@@ -150,6 +151,27 @@ ipc_init(void)
+ 	arcade_init();
+ #endif
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * ADR 0019: on the macOS route, control ports other than the default (the
++	 * guard that killed WindowServer with EXC_GUARD, kGUARD_EXC_IMMOVABLE, m5-v19i)
++	 * are a relaxation of the permissive profile: honoured only under
++	 * dtv_permissive=1, and said; without the switch the default stands.
++	 */
++	if (ipc_control_port_options != IPC_CONTROL_PORT_OPTIONS_DEFAULT) {
++		extern int dtv_permissive_on(void);
++
++		if (dtv_permissive_on()) {
++			printf("dtv: Mach control ports (ipc_control_port_options=0x%x) permissive (ADR 0019)\n",
++			    (unsigned int)ipc_control_port_options);
++		} else {
++			printf("dtv: ipc_control_port_options=0x%x ignored without dtv_permissive=1 (ADR 0019)\n",
++			    (unsigned int)ipc_control_port_options);
++			ipc_control_port_options = IPC_CONTROL_PORT_OPTIONS_DEFAULT;
++		}
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ 	ipc_kernel_map = kmem_suballoc(kernel_map, &ipc_kernel_range.min_address,
+ 	    IPC_KERNEL_MAP_SIZE, VM_MAP_CREATE_DEFAULT,
+ 	    VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, KMS_NOFAIL,
+diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
+index 889dac0..cde19c6 100644
+--- a/osfmk/ipc/ipc_policy.c
++++ b/osfmk/ipc/ipc_policy.c
+@@ -81,13 +81,7 @@ static TUNABLE(bool, allow_legacy_mach_msg, "allow_legacy_mach_msg", false);
+ 
+ /* Note: Consider Developer Mode when changing the default. */
+ TUNABLE(ipc_control_port_options_t, ipc_control_port_options,
+-    "ipc_control_port_options",
+-    ICP_OPTIONS_IMMOVABLE_1P_HARD |
+-    ICP_OPTIONS_PINNED_1P_HARD |
+-#if !XNU_TARGET_OS_OSX
+-    ICP_OPTIONS_IMMOVABLE_3P_HARD |
+-#endif
+-    ICP_OPTIONS_PINNED_3P_SOFT);
++    "ipc_control_port_options", IPC_CONTROL_PORT_OPTIONS_DEFAULT);
+ 
+ /* The bootarg to disable ALL ipc policy violation telemetry */
+ TUNABLE(bool, ipcpv_telemetry_enabled, "-ipcpv_telemetry_enabled", true);
+diff --git a/osfmk/ipc/ipc_policy.h b/osfmk/ipc/ipc_policy.h
+index 66937e8..0f2ac68 100644
+--- a/osfmk/ipc/ipc_policy.h
++++ b/osfmk/ipc/ipc_policy.h
+@@ -156,6 +156,15 @@ __options_decl(ipc_control_port_options_t, uint8_t, {
+ 	ICP_OPTIONS_IMMOVABLE_3P_HARD   = 0x20,
+ });
+ 
++/* The default of ipc_control_port_options (ipc_policy.c). */
++#if !XNU_TARGET_OS_OSX
++#define IPC_CONTROL_PORT_OPTIONS_DEFAULT (ICP_OPTIONS_IMMOVABLE_1P_HARD | \
++	ICP_OPTIONS_PINNED_1P_HARD | ICP_OPTIONS_IMMOVABLE_3P_HARD | ICP_OPTIONS_PINNED_3P_SOFT)
++#else
++#define IPC_CONTROL_PORT_OPTIONS_DEFAULT (ICP_OPTIONS_IMMOVABLE_1P_HARD | \
++	ICP_OPTIONS_PINNED_1P_HARD | ICP_OPTIONS_PINNED_3P_SOFT)
++#endif
++
+ /*!
+  * @brief
+  * Policy for task and thread control ports.
+diff --git a/osfmk/kern/dtv_permissive.c b/osfmk/kern/dtv_permissive.c
+new file mode 100644
+index 0000000..ffeff9c
+--- /dev/null
++++ b/osfmk/kern/dtv_permissive.c
+@@ -0,0 +1,100 @@
++/*
++ * The permissive development profile of ADR 0019, on the macOS route: one switch,
++ * dtv_permissive=1, and one line per relaxation, so that a boot says what it skipped.
++ *
++ * Only in the kernel built for macOS's userland (DTV_KEXT_ABI_MACOSX=1); the default
++ * build compiles this file to nothing and the tvOS route never sees it.  A relaxation
++ * acts only when the boot argument is present, the boot that uses it carries the
++ * provenance tag security=PERMISSIVE-ADR0019, and its row in docs/security-debt.md
++ * says what it is and what test raises it.
++ *
++ * The relaxations it carries are the starts of security kexts whose own start routine
++ * refuses this board's boot: corecrypto's kernel FIPS self-test fails in a prelinked
++ * image (-2074, Q110) because the prelinker rewrote that kext's text, and AppleImage4
++ * asks for a "previous splat manifest hash" the board does not have and panics with
++ * ENODEV, and AppleMobileFileIntegrity's own start writes its `mac_policy_conf` in its
++ * `__DATA_CONST`, which this kernel makes read-only with the rest of the static region before any kext
++ * starts ("Unexpected fault in kernel static region", `m5-v21c`).  Their exported symbols stay in the
++ * image and resolve for the kexts that depend on them; only the routines that run those checks are not
++ * called.  Each row of
++ * docs/security-debt.md names one, with the test that will let it be raised.
++ */
++
++#include <string.h>
++#include <mach/boolean.h>
++#include <pexpert/pexpert.h>
++#include <kern/misc_protos.h>
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* libkern/c++/OSKext.cpp, in OSKext::start() */
++__private_extern__ int dtv_permissive_skip_kext_start(const char *identifier);
++/* osfmk/ipc/ipc_init.c, for the control ports' boot argument */
++__private_extern__ int dtv_permissive_on(void);
++
++/*
++ * The kexts whose start the profile does not call, and what its line says: corecrypto's
++ * own kernel FIPS self-test refuses a prelinked image (Q110); AppleImage4's start asks
++ * for a "previous splat manifest hash" that this board does not have and panics with
++ * ENODEV.
++ */
++struct dtv_permissive_kext {
++	const char *identifier;
++	const char *what;
++	int         announced;
++};
++
++static struct dtv_permissive_kext dtv_permissive_kexts[] = {
++	{ "com.apple.kec.corecrypto", "corecrypto's kernel FIPS self-test", 0 },
++	{ "com.apple.security.AppleImage4", "AppleImage4's manifest hash", 0 },
++	{ "com.apple.driver.AppleMobileFileIntegrity", "AppleMobileFileIntegrity's policy registration", 0 },
++};
++
++static int dtv_permissive_state;                /* 0 unread, 1 off, 2 on */
++
++static int
++dtv_permissive_enabled(void)
++{
++	if (__improbable(dtv_permissive_state == 0)) {
++		int value = 1;
++
++		dtv_permissive_state = PE_parse_boot_argn("dtv_permissive", &value,
++		    sizeof(value)) && value != 0 ? 2 : 1;
++		if (dtv_permissive_state == 2) {
++			printf("dtv: permissive development profile on (ADR 0019)\n");
++		}
++	}
++	return dtv_permissive_state == 2;
++}
++
++/* Whether the profile is on: dtv_permissive=1 on the boot command line. */
++__private_extern__ int
++dtv_permissive_on(void)
++{
++	return dtv_permissive_enabled();
++}
++
++/*
++ * Asked by OSKext::start() before it calls a kext's start routine: true when the
++ * start must be skipped under the profile.  Every skip says it once.
++ */
++__private_extern__ int
++dtv_permissive_skip_kext_start(const char *identifier)
++{
++	if (identifier == NULL || !dtv_permissive_enabled()) {
++		return 0;
++	}
++	for (size_t i = 0; i < sizeof(dtv_permissive_kexts) / sizeof(dtv_permissive_kexts[0]); i++) {
++		if (strcmp(identifier, dtv_permissive_kexts[i].identifier) == 0) {
++			if (!dtv_permissive_kexts[i].announced) {
++				dtv_permissive_kexts[i].announced = 1;
++				printf("dtv: %s permissive (ADR 0019)\n",
++				    dtv_permissive_kexts[i].what);
++			}
++			return 1;
++		}
++	}
++	return 0;
++}
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-- 
+2.52.0
+

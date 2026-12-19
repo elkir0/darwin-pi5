@@ -1,0 +1,56 @@
+From 517e2ee1d905818be54bcd563f072fa15dc601ac Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 18:29:29 -0400
+Subject: [PATCH 142/143] vm: apple_protect_pager_create takes a reference on
+ the pager that won the race
+
+When apple_protect_pager_create() finds, after dropping and retaking the
+lock, that another thread queued a pager for the same backing object and
+range, it frees its own and returns the winner. It returned the winner
+without the reference its caller owns: apple_protect_pager_setup() hands
+the pager to vm_map_apple_protected(), which drops that reference once
+the mapping is made, and so dropped the cache's reference instead. The
+race needs two mappings of the same protected range at once, which is
+rare while only FairPlay-encrypted segments use the pager; with the PAC
+pager of ADR 0023 every executable mapping of Apple's text goes through
+it, and the race becomes ordinary. The winner is now retained before the
+lock is released, as the lookup path of apple_protect_pager_setup()
+retains the pager it finds.
+
+The same path also leaked the caller's pager_crypt_info when the loser
+had switched to the crypt_info of a matching pager: the success path
+deallocates it in that case, the race path now does the same.
+
+Assisted-by: Antigravity (Gemini Neon), reviewed by Claude
+Signed-off-by: x <x@x>
+---
+ osfmk/vm/vm_apple_protect.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/vm/vm_apple_protect.c b/osfmk/vm/vm_apple_protect.c
+index fcfde92..28f72f0 100644
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -1120,7 +1120,8 @@ apple_protect_pager_create(
+ 	}
+ 	if (!queue_end(&apple_protect_pager_queue,
+ 	    (queue_entry_t) pager2)) {
+-		/* we lost the race, down with the loser... */
++		/* we lost the race, retain winner before unlocking, down with the loser... */
++		os_ref_retain_locked_raw(&pager2->ap_pgr_hdr_ref, NULL);
+ 		lck_mtx_unlock(&apple_protect_pager_lock);
+ 		vm_object_deallocate(pager->backing_object);
+ 		pager->backing_object = VM_OBJECT_NULL;
+@@ -1132,6 +1133,9 @@ apple_protect_pager_create(
+ #endif /* CRYPT_INFO_DEBUG */
+ 		crypt_info_deallocate(pager->crypt_info);
+ 		pager->crypt_info = NULL;
++		if (old_crypt_info != NULL && old_crypt_info != crypt_info) {
++			crypt_info_deallocate(crypt_info);
++		}
+ 		kfree_type(struct apple_protect_pager, pager);
+ 		/* ... and go with the winner */
+ 		pager = pager2;
+-- 
+2.52.0
+

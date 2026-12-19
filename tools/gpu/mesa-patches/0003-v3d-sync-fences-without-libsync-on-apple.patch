@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Tue, 8 Dec 2026 02:00:00 -0400
+Subject: [PATCH 3/3] v3d: handle fences without Linux libsync on Apple
+
+Darwin/tvOS has no Linux sync_file or <libsync.h>, and DarwinTV's
+DtvV3D kernel interface executes submissions synchronously. Guard
+<libsync.h> and sync_accumulate() on __APPLE__, and let v3d_pipe_flush()
+and v3d_fence_wait() complete fences via syncobj wait without calling
+drmSyncobjExportSyncFile()/drmSyncobjImportSyncFile().
+
+Generated-by: LLM
+---
+ src/gallium/drivers/v3d/v3d_context.c |  7 +++++++
+ src/gallium/drivers/v3d/v3d_fence.c   | 25 ++++++++++++++++++++++++-
+ src/gallium/drivers/v3d/v3d_job.c     |  2 ++
+ 3 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/v3d/v3d_context.c b/src/gallium/drivers/v3d/v3d_context.c
+index 0000000..1111111 100644
+--- a/src/gallium/drivers/v3d/v3d_context.c
++++ b/src/gallium/drivers/v3d/v3d_context.c
+@@ -61,6 +61,12 @@ v3d_pipe_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
+         v3d_flush(pctx);
+ 
+         if (fence) {
++#ifdef __APPLE__
++                struct pipe_screen *screen = pctx->screen;
++                struct v3d_fence *f = v3d_fence_create(v3d, -1);
++                screen->fence_reference(screen, fence, NULL);
++                *fence = (struct pipe_fence_handle *)f;
++#else
+                 int fd = -1;
+                 /* Snapshot the last V3D rendering's out fence.  We'd rather
+                  * have another syncobj instead of a sync file, but this is all
+@@ -78,6 +84,7 @@ v3d_pipe_flush(struct pipe_context *pctx, struct pipe_fence_handle **fence,
+                 struct v3d_fence *f = v3d_fence_create(v3d, fd);
+                 screen->fence_reference(screen, fence, NULL);
+                 *fence = (struct pipe_fence_handle *)f;
++#endif
+         }
+ }
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_fence.c b/src/gallium/drivers/v3d/v3d_fence.c
+index 0000000..1111111 100644
+--- a/src/gallium/drivers/v3d/v3d_fence.c
++++ b/src/gallium/drivers/v3d/v3d_fence.c
+@@ -34,7 +34,9 @@
+  * fired off as our fence marker.
+  */
+ #include <fcntl.h>
++#ifndef __APPLE__
+ #include <libsync.h>
++#endif
+ 
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_inlines.h"
+@@ -59,7 +61,8 @@ v3d_fence_reference(struct pipe_screen *pscreen,
+ 
+         if (pipe_reference(old ? &old->reference : NULL,
+                            f ? &f->reference : NULL)) {
+-                close(old->fd);
++                if (old->fd >= 0)
++                        close(old->fd);
+                 free(old);
+         }
+         *p = f;
+@@ -86,6 +89,20 @@ v3d_fence_wait(struct v3d_screen *screen,
+ 
+         MESA_TRACE_FUNC();
+ 
++#ifdef __APPLE__
++        ret = drmSyncobjCreate(screen->fd, DRM_SYNCOBJ_CREATE_SIGNALED, &syncobj);
++        if (ret) {
++                mesa_loge("Failed to create syncobj to wait on: %d", ret);
++                return false;
++        }
++        uint64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
++        if (abs_timeout == OS_TIMEOUT_INFINITE)
++                abs_timeout = INT64_MAX;
++        ret = drmSyncobjWait(screen->fd, &syncobj, 1, abs_timeout, 0, NULL);
++        drmSyncobjDestroy(screen->fd, syncobj);
++        return ret >= 0;
++#else
++
+         ret = drmSyncobjCreate(screen->fd, 0, &syncobj);
+         if (ret) {
+                 mesa_loge("Failed to create syncobj to wait on: %d", ret);
+@@ -107,6 +124,7 @@ v3d_fence_wait(struct v3d_screen *screen,
+         drmSyncobjDestroy(screen->fd, syncobj);
+ 
+         return ret >= 0;
++#endif
+ }
+ 
+ static bool
+@@ -156,7 +174,10 @@ v3d_fence_server_sync(struct pipe_context *pctx,
+ 
+         MESA_TRACE_FUNC();
+ 
++#ifndef __APPLE__
+         sync_accumulate("v3d", &v3d->in_fence_fd, fence->fd);
++#endif
++        (void)v3d; (void)fence;
+ }
+ 
+ static int
+@@ -166,6 +187,8 @@ v3d_fence_get_fd(struct pipe_screen *screen, struct pipe_fence_handle *pfence)
+ 
+         MESA_TRACE_FUNC();
+ 
++        if (fence->fd < 0)
++                return -1;
+         return fcntl(fence->fd, F_DUPFD_CLOEXEC, 3);
+ }
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index 0000000..1111111 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -27,7 +27,9 @@
+  */
+ 
+ #include <xf86drm.h>
++#ifndef __APPLE__
+ #include <libsync.h>
++#endif
+ #include "v3d_context.h"
+ /* The OQ/semaphore packets are the same across V3D versions. */
+ #define V3D_VERSION 42
+-- 
+2.39.0

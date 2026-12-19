@@ -1,0 +1,62 @@
+# The core of a macOS 27 root (guest paths, read from Apple's system volume by scripts/mkroot-macos.sh).
+# launchd and what it runs before any service: dyld, xpcproxy, the version plists, the root's links,
+# the programs of launchd's boot tasks (its __TEXT,__config plist; measured on 27.2.1, 26B131), and the
+# mount and fsck helpers of HFS+ and APFS. The services' programs and bundles come from
+# tools.rootimage.closure over /System/Library/LaunchDaemons; trees are in include-trees.txt.
+/System/Cryptexes/App
+/System/Cryptexes/OS
+/System/Library/CoreServices/SystemVersion.plist
+/System/Library/CoreServices/rc.trampoline
+/etc
+/sbin/fsck
+/sbin/fsck_apfs
+/sbin/fsck_hfs
+/sbin/launchd
+/sbin/mount
+/sbin/mount_apfs
+/sbin/mount_devfs
+/sbin/mount_hfs
+/sbin/umount
+/tmp
+/usr/lib/dyld
+/usr/lib/libobjc-trampolines.dylib
+/usr/libexec/MobileAssetEarlyBootTask
+/usr/libexec/UserEventAgent
+/usr/libexec/aidearlyboot
+/usr/libexec/applekeystored
+/usr/libexec/cc_fips_test
+/usr/libexec/configd
+/usr/libexec/dirhelper
+/usr/libexec/dirs_cleaner
+/usr/libexec/diskarbitrationd
+/usr/libexec/endpointsecurityd
+/usr/libexec/init_data_protection
+/usr/libexec/init_exclavekit
+/usr/libexec/init_featureflags
+/usr/libexec/logd
+/usr/libexec/mobile_obliterator
+/usr/libexec/opendirectoryd
+/usr/libexec/prng_seedctl
+/usr/libexec/rootless-init
+/usr/libexec/sysstatuscheck
+/usr/libexec/systemstats_boot
+/usr/libexec/tzinit
+/usr/libexec/usermanagerd
+/usr/libexec/xpcproxy
+/usr/libexec/xpcroleaccountd
+/usr/sbin/BootCacheControl
+/usr/sbin/cfprefsd
+/usr/sbin/distnoted
+/usr/sbin/notifyd
+/usr/sbin/spindump
+/usr/sbin/syslogd
+/var
+# the system keychain check runs a bash script with these (the 13.5 route's m5-v25o)
+/usr/libexec/security-checksystem
+/usr/bin/security
+/usr/bin/logger
+/usr/bin/grep
+/bin/bash
+# /bin/sh execs the shell /private/var/select/sh names; the LaunchDaemons of ours run under it (m27-b29: exit(78) without it)
+/bin/sh
+/bin/launchctl

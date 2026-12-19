@@ -1,0 +1,459 @@
+From 3092af1b3d8daf9e65084e7fff3b4ca160925548 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 22:54:45 -0400
+Subject: [PATCH] pexpert/arm: GICv2 brings the timer's interrupt to
+ rtclock_intr()
+
+XNU programs the architectural timer itself: ml_set_decrementer()
+writes CNTV_TVAL_EL0 and rtclock_intr() serves the interrupt.  What no
+code of this release does on the BCM2712 is carry the timer's signal
+from the interrupt controller to that function: on Apple's SoCs that
+is the FIQ path of the kexts.  The BCM2712 has an ARM Generic
+Interrupt Controller of architecture version 2 (ARM IHI 0048B.b), a
+GIC-400: a Distributor (GICD) every CPU shares and a CPU interface
+(GICC) per CPU.
+
+pexpert/arm/pe_gicv2.c enables the timer's interrupt for the boot CPU
+and routes every IRQ to one handler, given to
+ml_install_interrupt_handler(): it reads GICC_IAR, runs rtclock_intr()
+for the timer's ID and writes GICC_EOIR.  pe_arm_init_interrupts()
+calls it once the controller is mapped.  Nothing changes in osfmk.
+
+The interrupt is delivered as an IRQ, not a FIQ.  The timer is left in
+Group 0 and FIQEn stays 0, so the CPU interface signals it on its IRQ
+line (IHI 0048B.b, Table 4-31) and fleh_irq() calls the handler that
+osfmk/arm64/sleh.c already dispatches.  A FIQ would go through
+sleh_fiq(), which knows Apple's controllers only: the acknowledge and
+the end of interrupt would have to be written inside osfmk/arm64.  In
+a Non-secure view of a controller with the Security Extensions the
+group register ignores the write (section 4.3.4) and bit 0 of each
+control register enables Group 1 (Tables 4-4 and 4-29): the same
+writes serve both views.  The IOKit interrupt controller of the
+xnu-on-pi port would attach at the same point and publish the
+interrupts to drivers.  Nothing needs that before drivers, which is
+why it is not added here.
+
+Nothing in the file is an address or an interrupt number.  The
+register blocks come from the reg property of the node marked as the
+master interrupt controller: pe_arm_map_interrupt_controller() maps
+the first block, the Distributor; this file maps the second, the CPU
+interface.  The interrupt comes from the timer node, in the three
+cells of its interrupt parent: type 1, a private peripheral
+interrupt, number 11, which the GIC numbers ID 27 (IHI 0048B.b,
+section 2.2.1).  The timer node has no reg property, because the
+architectural timer has no register block.  Left as it is,
+pe_arm_map_interrupt_controller() would map the Distributor a second
+time as the timer base: SecureDTGetProperty() leaves its outputs
+alone when the property is missing, and the pointer still names the
+controller's reg property.  For this board it maps no timer; the
+timer node is read, and a missing one is a panic, in pe_gicv2.c.
+Register offsets are those of Tables 4-1 and 4-2, the per-interrupt
+registers indexed as sections 4.3.x describe.
+
+Under QEMU (virt machine, gic-version=2) the kernel prints, before
+its banner:
+
+  BCM2712: GICv2 distributor 0x8000000, CPU interface 0x8010000: up
+  to 288 interrupts, 4 CPU interfaces, security extensions 0; timer
+  interrupt 27 on the IRQ line
+
+and takes timer interrupts.  QEMU's own exception log (-d int) shows
+them, each through ExceptionVectorsBase + 128: one or two before the
+panic that ends the boot, the first right after
+ml_set_interrupts_enabled() unmasks IRQs.  Read through the debugger
+at that panic: timer_irqs 1, spurious_irqs 0, unexpected_irqs 0, and
+in the kernel's own cpu_stat of the boot CPU irq_ex_cnt 1 and
+timer_cnt 1.  With deadlines of 10 ms and 20 ms programmed through
+the debugger in the panic loop, the interrupts came 10.02 ms and
+20.02 ms later, each with the chain sleh_irq() <-
+gicv2_interrupt() <- rtclock_intr().
+
+The boot still ends where it ended without this change, at the
+pthread kext that is not there:
+
+  panic(cpu 0 caller 0xfffffff007591130): pthread kernel extension
+  not loaded (function table is NULL). @pthread_shims.c:318
+
+What this does not give: only the boot CPU's interface is brought up,
+only the timer's interrupt is enabled, and a spurious interrupt
+(ID 1020-1023) is counted, not acknowledged, since there is nothing
+to end.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ pexpert/arm/pe_gicv2.c            | 298 ++++++++++++++++++++++++++++++
+ pexpert/arm/pe_identify_machine.c |  13 ++
+ pexpert/conf/files.arm64          |   1 +
+ pexpert/pexpert/arm/protos.h      |   1 +
+ 4 files changed, 313 insertions(+)
+ create mode 100644 pexpert/arm/pe_gicv2.c
+
+diff --git a/pexpert/arm/pe_gicv2.c b/pexpert/arm/pe_gicv2.c
+new file mode 100644
+index 0000000..cff6bcb
+--- /dev/null
++++ b/pexpert/arm/pe_gicv2.c
+@@ -0,0 +1,298 @@
++/*
++ * GICv2 for the BCM2712: the interrupt controller's part in the timer.
++ *
++ * The BCM2712 takes its interrupts through an ARM Generic Interrupt
++ * Controller of architecture version 2 (ARM IHI 0048B.b), a GIC-400: a
++ * Distributor (GICD) that every CPU shares and a CPU interface (GICC) per
++ * CPU.  XNU programs the architectural timer itself (CNTV_TVAL_EL0, in
++ * osfmk/arm64/machine_routines.c) and serves it in rtclock_intr().  What no
++ * code of this release does on this board is carry the timer's signal to
++ * that function.  That is what this file adds, for one interrupt: the
++ * timer's, which the SoC gives each CPU as a private peripheral interrupt.
++ *
++ * It is delivered as an IRQ.  FIQEn is left at 0, so the CPU interface
++ * signals the interrupt on its IRQ line (IHI 0048B.b, Table 4-31);
++ * fleh_irq() calls the handler that ml_install_interrupt_handler() stored
++ * (osfmk/arm64/locore.s, osfmk/arm64/sleh.c); the handler acknowledges the
++ * interrupt at the CPU interface, runs rtclock_intr() and writes end of
++ * interrupt.  Nothing changes in osfmk.  The other way, a FIQ through
++ * sleh_fiq() as on Apple's controllers, needs that acknowledge and that end
++ * of interrupt inside sleh_fiq() itself.
++ *
++ * Nothing here is an address or an interrupt number: the register blocks
++ * come from the interrupt-controller node of the device tree and the
++ * interrupt from its timer node.  Register offsets and bit meanings cite
++ * ARM IHI 0048B.b.
++ */
++
++#include <stdint.h>
++#include <kern/debug.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/arm64/board_config.h>
++#include <machine/machine_routines.h>
++
++#if defined(BCM2712)
++
++/* Mapped by pe_arm_map_interrupt_controller() (pe_identify_machine.c). */
++extern vm_offset_t gPicBase;
++
++/* osfmk/arm/rtclock.h, which pexpert does not get. */
++extern void rtclock_intr(unsigned int is_user_context);
++
++/*
++ * Register offsets: ARM IHI 0048B.b, Table 4-1 for the Distributor and
++ * Table 4-2 for the CPU interface.  The registers that hold one bit, or one
++ * field, per interrupt are indexed by the interrupt: the register number is
++ * the interrupt ID divided by the number of interrupts a register holds, and
++ * its offset is that number times four.
++ */
++enum {
++	GICD_CTLR       = 0x000,  /* Distributor Control Register */
++	GICD_TYPER      = 0x004,  /* Interrupt Controller Type Register */
++	GICD_IGROUPR    = 0x080,  /* Interrupt Group Registers, 32 interrupts each */
++	GICD_ISENABLER  = 0x100,  /* Interrupt Set-Enable Registers, 32 interrupts each */
++	GICD_ICENABLER  = 0x180,  /* Interrupt Clear-Enable Registers, 32 interrupts each */
++	GICD_ICPENDR    = 0x280,  /* Interrupt Clear-Pending Registers, 32 interrupts each */
++	GICD_ICACTIVER  = 0x380,  /* Interrupt Clear-Active Registers, 32 interrupts each */
++	GICD_IPRIORITYR = 0x400,  /* Interrupt Priority Registers, 4 interrupts each */
++	GICD_ICFGR      = 0xC00,  /* Interrupt Configuration Registers, 16 interrupts each */
++	GICD_PIDR2      = 0xFE8,  /* Peripheral ID2 Register (Table 4-25) */
++
++	GICC_CTLR       = 0x000,  /* CPU Interface Control Register */
++	GICC_PMR        = 0x004,  /* Interrupt Priority Mask Register */
++	GICC_BPR        = 0x008,  /* Binary Point Register */
++	GICC_IAR        = 0x00C,  /* Interrupt Acknowledge Register */
++	GICC_EOIR       = 0x010,  /* End of Interrupt Register */
++};
++
++/* GICD_TYPER, Table 4-6 */
++#define GICD_TYPER_ITLINES_MASK      0x1Fu         /* [4:0]: at most 32 x (value + 1) interrupts */
++#define GICD_TYPER_CPUNUMBER_SHIFT   5             /* [7:5]: value + 1 CPU interfaces */
++#define GICD_TYPER_SECURITYEXTN      (1u << 10)    /* [10]: the Security Extensions are implemented */
++
++/* GICD_CTLR, Tables 4-4 and 4-5; GICC_CTLR, Tables 4-29 to 4-31 */
++#define GIC_CTLR_ENABLE              (1u << 0)
++
++/* GICD_PIDR2, Table 4-26 */
++#define GICD_PIDR2_ARCHREV_SHIFT     4             /* [7:4]: 2 for GICv2 */
++#define GIC_ARCHREV_V2               2u
++
++/* GICC_IAR and GICC_EOIR: the interrupt ID in bits [9:0] */
++#define GICC_IAR_INTID_MASK          0x3FFu
++#define GIC_INTID_SPECIAL_FIRST      1020u         /* Section 3.2.5: 1020-1023 are special IDs */
++
++/* Section 2.2.1: the IDs of the interrupts private to a CPU interface */
++#define GIC_INTID_PPI_FIRST          16u
++#define GIC_INTID_PPI_LAST           31u
++
++#define GIC_INTID_OFFSET(id, per)    (4u * ((id) / (per)))
++#define GIC_INTID_BIT(id, per)       (1u << ((id) % (per)))
++
++#define GIC_TIMER_PRIORITY           0x80u
++#define GICC_PMR_LOWEST_PRIORITY     0xFFu
++
++static vm_offset_t        gicd_base;
++static vm_offset_t        gicc_base;
++static uint32_t           timer_intid;
++
++/* Interrupts this file routed and interrupts it did not expect, for whoever asks through the debugger. */
++static uint32_t           timer_irqs;
++static uint32_t           spurious_irqs;
++static uint32_t           unexpected_irqs;
++
++static uint32_t
++gicd_read32(vm_offset_t offset)
++{
++	return *(volatile uint32_t *)(gicd_base + offset);
++}
++
++static void
++gicd_write32(vm_offset_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(gicd_base + offset) = value;
++}
++
++static uint32_t
++gicc_read32(vm_offset_t offset)
++{
++	return *(volatile uint32_t *)(gicc_base + offset);
++}
++
++static void
++gicc_write32(vm_offset_t offset, uint32_t value)
++{
++	*(volatile uint32_t *)(gicc_base + offset) = value;
++}
++
++/* A property of at least `size` bytes of `entry`, or a panic that names it. */
++static void const *
++gicv2_property(DTEntry entry, const char * name, unsigned int size)
++{
++	void const *   prop;
++	unsigned int   prop_size;
++
++	if (SecureDTGetProperty(entry, name, &prop, &prop_size) != kSuccess || prop_size < size) {
++		panic("BCM2712: GICv2: the device tree gives no %s property of %u bytes or more", name, size);
++	}
++	return prop;
++}
++
++/*
++ * The handler of every IRQ the CPU interface signals: osfmk/arm64/sleh.c
++ * sleh_irq() calls it with interrupts masked.
++ */
++static void
++gicv2_interrupt(void * target __unused, void * refCon __unused, void * nub __unused, int source __unused)
++{
++	uint32_t   iar = gicc_read32(GICC_IAR);
++	uint32_t   intid = iar & GICC_IAR_INTID_MASK;
++
++	if (intid == timer_intid) {
++		timer_irqs++;
++		rtclock_intr(FALSE);
++	} else if (intid >= GIC_INTID_SPECIAL_FIRST) {
++		/* Nothing was acknowledged: there is nothing to end. */
++		spurious_irqs++;
++		return;
++	} else {
++		unexpected_irqs++;
++	}
++
++	/* For every valid interrupt ID read, a matching write (IHI 0048B.b, GICC_EOIR). */
++	gicc_write32(GICC_EOIR, iar);
++}
++
++/*
++ * Bring up the controller for the boot CPU and route the timer interrupt.
++ * Runs from PE_init_platform(TRUE, &BootCpuData), with interrupts masked and
++ * the Distributor mapped: the IRQs start at the first spllo().
++ */
++void
++pe_gicv2_init(void)
++{
++	DTEntry             gic;
++	DTEntry             timer;
++	uint64_t const *    reg;
++	uint32_t const *    cells;
++	uint64_t            soc_phys;
++	vm_offset_t         gicd_phys;
++	vm_offset_t         gicc_phys;
++	uint32_t            phandle;
++	uint32_t            typer;
++	uint32_t            pidr2;
++	uint32_t            registers;
++	uint32_t            offset;
++	uint32_t            shift;
++	uint32_t            n;
++
++	if (gicd_base != 0) {
++		panic("BCM2712: GICv2: brought up twice");
++	}
++
++	/*
++	 * The controller is the node marked as the master interrupt
++	 * controller, as pe_arm_map_interrupt_controller() finds it.  Its
++	 * reg property lists its register blocks in order: the Distributor,
++	 * then the CPU interface, then what this file does not use (the
++	 * gicv2 node of the BCM2712 DTS; tools/adt/adt.py).
++	 */
++	if (SecureDTFindEntry("interrupt-controller", "master", &gic) != kSuccess ||
++	    SecureDTFindEntry("device_type", "timer", &timer) != kSuccess) {
++		panic("BCM2712: GICv2: no interrupt-controller or no timer in the device tree");
++	}
++
++	reg = gicv2_property(gic, "reg", 4 * sizeof(uint64_t));
++	soc_phys = pe_arm_get_soc_base_phys();
++	gicd_phys = soc_phys + reg[0];
++	gicc_phys = soc_phys + reg[2];
++	gicd_base = gPicBase;
++	gicc_base = ml_io_map(gicc_phys, (vm_size_t)reg[3]);
++	if (gicd_base == 0 || gicc_base == 0) {
++		panic("BCM2712: GICv2: cannot map the Distributor at 0x%lx or the CPU interface at 0x%lx",
++		    (unsigned long)gicd_phys, (unsigned long)gicc_phys);
++	}
++
++	pidr2 = gicd_read32(GICD_PIDR2);
++	if (((pidr2 >> GICD_PIDR2_ARCHREV_SHIFT) & 0xFu) != GIC_ARCHREV_V2) {
++		panic("BCM2712: GICv2: the interrupt controller at 0x%lx is not a GICv2 (PIDR2 0x%x)",
++		    (unsigned long)gicd_phys, pidr2);
++	}
++	typer = gicd_read32(GICD_TYPER);
++
++	/*
++	 * The timer node names its interrupt in the cells of its interrupt
++	 * parent, the controller: three of them, the first saying that the
++	 * interrupt is private to a CPU, the second giving its number among
++	 * those.  The GIC numbers the interrupts private to a CPU interface
++	 * ID16-ID31.
++	 */
++	phandle = *(uint32_t const *)gicv2_property(gic, "AAPL,phandle", sizeof(uint32_t));
++	if (*(uint32_t const *)gicv2_property(gic, "#interrupt-cells", sizeof(uint32_t)) != 3 ||
++	    *(uint32_t const *)gicv2_property(timer, "interrupt-parent", sizeof(uint32_t)) != phandle) {
++		panic("BCM2712: GICv2: the timer does not name its interrupts in the controller's cells");
++	}
++	cells = gicv2_property(timer, "interrupts", 3 * sizeof(uint32_t));
++	if (cells[0] != 1 || cells[1] > GIC_INTID_PPI_LAST - GIC_INTID_PPI_FIRST) {
++		panic("BCM2712: GICv2: the timer interrupt <%u, %u, %#x> is not a private interrupt",
++		    cells[0], cells[1], cells[2]);
++	}
++	timer_intid = GIC_INTID_PPI_FIRST + cells[1];
++
++	/* Nothing reaches a CPU while the controller is programmed. */
++	gicc_write32(GICC_CTLR, 0);
++	gicd_write32(GICD_CTLR, 0);
++
++	/* Whatever a firmware left enabled stays off: only the timer comes back. */
++	registers = (typer & GICD_TYPER_ITLINES_MASK) + 1;
++	for (n = 0; n < registers; n++) {
++		gicd_write32(GICD_ICENABLER + 4 * n, 0xFFFFFFFFu);
++		gicd_write32(GICD_ICPENDR + 4 * n, 0xFFFFFFFFu);
++		gicd_write32(GICD_ICACTIVER + 4 * n, 0xFFFFFFFFu);
++	}
++
++	/*
++	 * The timer is left in Group 0, and signalled as an IRQ because FIQEn
++	 * is 0 (Tables 4-31 and 4-5).  A Non-secure access only ever gets
++	 * Group 1 interrupts, and there the group register ignores the write
++	 * (section 4.3.4) while bit 0 of each control register is what
++	 * enables Group 1 (Tables 4-4 and 4-29): the writes below serve both.
++	 */
++	gicd_write32(GICD_IGROUPR + GIC_INTID_OFFSET(timer_intid, 32),
++	    gicd_read32(GICD_IGROUPR + GIC_INTID_OFFSET(timer_intid, 32)) & ~GIC_INTID_BIT(timer_intid, 32));
++
++	/* Level-sensitive, as the signal of a timer is (section 4.3.13). */
++	offset = GICD_ICFGR + GIC_INTID_OFFSET(timer_intid, 16);
++	shift = 2 * (timer_intid % 16) + 1;
++	gicd_write32(offset, gicd_read32(offset) & ~(1u << shift));
++
++	/* A priority above the mask below (section 4.3.11). */
++	offset = GICD_IPRIORITYR + GIC_INTID_OFFSET(timer_intid, 4);
++	shift = 8 * (timer_intid % 4);
++	gicd_write32(offset, (gicd_read32(offset) & ~(0xFFu << shift)) | (GIC_TIMER_PRIORITY << shift));
++
++	gicd_write32(GICD_ISENABLER + GIC_INTID_OFFSET(timer_intid, 32), GIC_INTID_BIT(timer_intid, 32));
++
++	/* Every priority passes the mask (GICC_PMR); the handler is in place before the line lives. */
++	gicc_write32(GICC_PMR, GICC_PMR_LOWEST_PRIORITY);
++	gicc_write32(GICC_BPR, 0);
++	ml_install_interrupt_handler(NULL, 0, NULL, gicv2_interrupt, NULL);
++	gicd_write32(GICD_CTLR, GIC_CTLR_ENABLE);
++	gicc_write32(GICC_CTLR, GIC_CTLR_ENABLE);
++
++	if ((gicd_read32(GICD_ISENABLER + GIC_INTID_OFFSET(timer_intid, 32)) & GIC_INTID_BIT(timer_intid, 32)) == 0 ||
++	    (gicd_read32(GICD_CTLR) & GIC_CTLR_ENABLE) == 0 ||
++	    (gicc_read32(GICC_CTLR) & GIC_CTLR_ENABLE) == 0) {
++		panic("BCM2712: GICv2: the controller at 0x%lx did not take the timer interrupt %u",
++		    (unsigned long)gicd_phys, timer_intid);
++	}
++
++	printf("BCM2712: GICv2 distributor 0x%lx, CPU interface 0x%lx: up to %u interrupts, %u CPU interfaces, security extensions %u; timer interrupt %u on the IRQ line\n",
++	    (unsigned long)gicd_phys, (unsigned long)gicc_phys,
++	    32 * registers,
++	    ((typer >> GICD_TYPER_CPUNUMBER_SHIFT) & 0x7u) + 1,
++	    (typer & GICD_TYPER_SECURITYEXTN) != 0,
++	    timer_intid);
++}
++
++#endif /* BCM2712 */
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index 937ce42..45bc635 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -214,6 +214,14 @@ pe_arm_map_interrupt_controller(void)
+ 		return 0;
+ 	}
+ 
++#if defined(BCM2712)
++	/*
++	 * The timer of this board is the architectural timer, which the kernel
++	 * programs through system registers: its node has no register block to
++	 * map, only the interrupt it sends through the controller, which
++	 * pexpert/arm/pe_gicv2.c reads there, and panics if the node is missing.
++	 */
++#else
+ 	if (SecureDTFindEntry("device_type", "timer", &entryP) == kSuccess) {
+ 		kprintf("pe_arm_map_interrupt_controller: found timer\n");
+ 		SecureDTGetProperty(entryP, "reg", (void const **)&reg_prop, &prop_size);
+@@ -224,6 +232,7 @@ pe_arm_map_interrupt_controller(void)
+ 		kprintf("pe_arm_map_interrupt_controller: failed to find the timer.\n");
+ 		return 0;
+ 	}
++#endif
+ 
+ 	return 1;
+ }
+@@ -238,6 +247,10 @@ pe_arm_init_interrupts(void *args)
+ 		if (!pe_arm_map_interrupt_controller()) {
+ 			return 0;
+ 		}
++#if defined(BCM2712)
++		/* The controller of the boot CPU, and the handler of its IRQs. */
++		pe_gicv2_init();
++#endif
+ 	}
+ 
+ 	return pe_arm_init_timer(args);
+diff --git a/pexpert/conf/files.arm64 b/pexpert/conf/files.arm64
+index 9191100..78abc45 100644
+--- a/pexpert/conf/files.arm64
++++ b/pexpert/conf/files.arm64
+@@ -1,6 +1,7 @@
+ pexpert/arm/pe_bootargs.c              standard
+ pexpert/arm/pe_consistent_debug.c      standard
+ pexpert/arm/pe_fiq.c                   standard
++pexpert/arm/pe_gicv2.c                  standard
+ pexpert/arm/pe_identify_machine.c      standard
+ pexpert/arm/pe_init.c                  standard
+ pexpert/arm/pe_kprintf.c               standard
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index f8fcbc2..c935a99 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -37,6 +37,7 @@ void uart_putc_options(char, bool);
+ int uart_getc(void);
+ 
+ void pe_init_fiq(void);
++void pe_gicv2_init(void);
+ 
+ #ifdef PRIVATE
+ /**
+-- 
+2.52.0
+

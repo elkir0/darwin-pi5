@@ -1,0 +1,273 @@
+# Third-party licenses
+
+darwin-pi5 does not vendor third-party source trees. The table records the upstreams it
+fetches, patches, references, copies files from, or ports code from; the licence of a ported
+patch or of copied files is reproduced below the table.
+
+| Upstream | License | How it is used |
+|---|---|---|
+| [apple-oss-distributions/xnu](https://github.com/apple-oss-distributions/xnu) | APSL-2.0 | Fetched at a pinned tag; `patches/` are applied to it |
+| [tansanrao/xnu](https://github.com/tansanrao/xnu) | XNU is APSL-2.0; the port commits of the `xnu-on-pi` branch state no licence | Research reference for non-Apple arm64, GICv2 and timer work; no code is copied |
+| [tansanrao/xnu-on-pi](https://github.com/tansanrao/xnu-on-pi) | No explicit license | Design reference only; no code is copied |
+| [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) | MIT (`LICENSE`, Copyright (c) 2026 dipa-studio; corrected 2026-12-06, this table said none) | Same XNU tag as here. Its kernel patches are ported into `patches/` from `0035`, each with its upstream number and notice (ADR 0010), and each has a row in the provenance table of `patches/README.md`; the first is `0036`, from its `0014-sweet-kernel-hmac-prng.patch` (text below) |
+| [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) | MIT for its own work, APSL-2.0 for what extends XNU and for HakiOS's user space (`NOTICE.md`); each imported file names its licence in its header | Files imported from `e72c3ed`, with HakiOS's notices kept (the list, the exceptions and the licence texts below): `tools/gpu/air/`, the AIR-to-NIR frontend and `libdtv-air` (MIT, `Copyright © 2026 HakiOS contributors`); `tools/gpu/metal/`, the Metal device bundle (APSL-2.0, `Copyright (c) 2026 HakiOS contributors; modifications (c) 2026 DarwinTV contributors`; its `air_metal.h` is MIT); patch `0071`, the class `IOAcceleratorES` (APSL-2.0, as its header says). Also a research reference for the loader, drivers, bench tooling and userland bring-up |
+| [Mesa](https://gitlab.freedesktop.org/mesa/mesa) | MIT (its core and every file changed here; `docs/license.rst`) | Fetched at a pinned commit (`bad94c3`, `scripts/fetch-mesa.sh`) into `third_party/mesa/`, which is not committed. `tools/gpu/mesa-patches/` are patches of ours to it: they state no licence of their own, change MIT files of Mesa (its `meson.build` files, the Gallium `v3d` and `softpipe` drivers) and add one file of ours, `src/broadcom/clif/dtv_clif_replay.c` (MIT, `Copyright © 2026 DarwinTV contributors`); `tools/gpu/air/` is copied into its tree at build time. Patch `0069` adds `iokit/Kernel/arm/dtv_v3d_drm.h`, a subset of Mesa's `include/drm-uapi/v3d_drm.h`, which is the Linux kernel's DRM uapi header: MIT, `Copyright © 2014-2018 Broadcom`, its notice kept whole |
+| [apple-oss-distributions/msdosfs](https://github.com/apple-oss-distributions/msdosfs) | APSL-2.0. Ten of the thirteen files imported also carry the 4-clause BSD notice of Wolfgang Solfrank and TooLs GmbH (with its advertising clause), and twelve the notice of Paul Popelka | Patch `0034` adds the kernel sources of `msdosfs.kext` at `msdosfs-529.80.4` under `bsd/msdosfs/`: 13 files as Apple published them but for one include, with Apple's notices and the older ones kept. The wrappers under `bsd/miscfs/msdosfs/` and `msdosfs_mountroot.c` are ours |
+| [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) | BSD-2-Clause-Patent (`LICENSE`) | Research reference for the UEFI road and for the prelinking of Apple's kexts; no code of its own is copied. Two kernel patches of its kit `kits/XnuPrelink` are ported into `patches/` as `0037` and `0038` (ADR 0011, gate B0) |
+| [UniXNU/XnuPrelink](https://github.com/UniXNU/XnuPrelink) | BSD-2-Clause-Patent (`LICENSE`) | The kit of UniXNU, its submodule `kits/XnuPrelink`: it prelinks the kexts of a kernelcache into a kernel built from source. Its two kernel patches are ported into `patches/` as `0037` and `0038`, each with its upstream name and notice (ADR 0010, point 4), and each has a row in the provenance table of `patches/README.md` (text below) |
+| [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) | BSD-2-Clause-Patent (`LICENSE`, Copyright (c) 2026 yzddMr6 and contributors) for its own work; APSL-2.0 for its kernel patches, derived from XNU (`NOTICE`) | Same XNU tag as the macOS 27 route (`xnu-12377.121.6`), read at `5c7882b` in the clone `third_party/refs/yzddmr6_onepluspad-2pro-macos-5c7882b` (ADR 0023, point 5). Four of its kernel patches are ported as `0137` to `0140` (APSL-2.0), each with its upstream number and a row in the provenance table of `patches/README.md`; `tools/prelink` adapts three mechanisms of its builder (the FIPS re-seal, the pointer rebinds, interior pointers), and `kexts/DtvGraphics/DtvVirtioBlock.cpp` follows its `IOBlockStorageDevice` subclass pattern; each place carries an `Upstream:` line (text below) |
+| [Cam396/ProjectMalum](https://github.com/Cam396/ProjectMalum) | MIT (`LICENSE`, Copyright (c) 2026 cam396) for its own tooling and documentation; its patches of third-party projects keep their upstream licences (`THIRD_PARTY_NOTICES.md`) | Read at `fbeba67` in the clone `third_party/refs/cam396_projectmalum-fbeba67` (ADR 0023, point 5; the author agreed with cam396 that its work is reused with credit). `tools/trustcache` clears the constraint category as its packer `pr13_malum_pack.py` does; `scripts/mkapfs-macos.sh` prints the volume-group bind after its `malum-xlate/apfs_grow.c`; `DtvVirtioBlock.cpp` takes the `IOStorageCompletion` layout its `malum-kext/vma2_kpi.hpp` checked on macOS 27; `tools/adt/nvram.py` carries its `malum-xlate/nvram.py`, the empty CHRP bank of `/chosen/nvram-proxy-data`; patch `0143` takes the placement of its Big Sur PAC design (after validation), not its code. Each place names it (text below) |
+| [Inokinoki/xnu-bcm2711-hackintosh](https://github.com/Inokinoki/xnu-bcm2711-hackintosh) | Apache-2.0 | Research reference on the same XNU tag; no code is copied |
+| [Raspberry Pi Linux](https://github.com/raspberrypi/linux) | GPL-2.0 | Device-tree facts and hardware addresses; no code is copied |
+| [Raspberry Pi documentation](https://www.raspberrypi.com/documentation/) | CC BY-SA 4.0 / custom | Hardware and boot-flow reference |
+
+## dipa-studio/ios-sweet
+
+The `LICENSE` of the repository at `45263be`, as it is:
+
+```text
+MIT License
+
+Copyright (c) 2026 dipa-studio
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## oosexgang/hakios-xnu-kernel
+
+What is imported, read at `e72c3ed` in the clone `third_party/refs/oosexgang__hakios-xnu-kernel`
+(`make refs`). Each file keeps the notice it was given; the READMEs of the two directories say what
+changed.
+
+- `tools/gpu/air/`, from `components/metal/tools/mesa/air/`: `air_bitcode.c`, `air_bitcode.h`,
+  `air_module.c`, `air_module.h`, `air_private.h`, `air_to_nir.c`, `air_print.c`,
+  `air_metallib.c`, `nir_air.h`, `air_run.c`, `air_metal_test.c`, `air_metal.c`, `air_metal.h`,
+  `air2nir.c`, `air_layout.c`, `air_intrinsics.c` and `meson.build`. Sixteen of them say, upstream
+  and here, `Copyright © 2026 HakiOS contributors` and `SPDX-License-Identifier: MIT`.
+  `air_metal.h` has no header upstream; here it carries the header of its copy in
+  `tools/gpu/metal/` (MIT, Copyright (c) 2026 HakiOS contributors). `air_metal.c`, `air_to_nir.c`
+  and `air_metal.h` are changed here, the others are as they are upstream. Seven test shaders of
+  `tools/gpu/air/tests/` (`argbuf_set.ll`, `argbuf_direct.ll`, `fragpos.ll`, `rast_frag.ll`,
+  `rgb9e5.ll`, `buffer_compare.ll`, `irem.ll`) come unchanged from `components/metal/tools/air/`;
+  they carry no header, upstream or here, and `tools/gpu/air/tests/README.md` records them as MIT,
+  Copyright (c) 2026 HakiOS contributors.
+- `tools/gpu/metal/`: `DtvMetalDevice.m` (from `components/metal/src/metal_driver.m`), `drawable.h`
+  (from `userland/userland/src/board/drawable.h`), `drawable.m` (from
+  `userland/userland/src/drawable.m`), `rw_null.metal` (from `components/metal/src/rw_null.metal`)
+  and `dtv_metal_probe.m` (adapted from `components/metal/src/metal_props.c`), each under
+  `SPDX-License-Identifier: APSL-2.0` and `Copyright (c) 2026 HakiOS contributors; modifications
+  (c) 2026 DarwinTV contributors` (`©` in `dtv_metal_probe.m`); `air_metal.h`, copied from
+  `components/metal/tools/mesa/air/air_metal.h`, under MIT, Copyright (c) 2026 HakiOS contributors.
+  `tools/gpu/metal/README.md` gives each file's origin and licence.
+- Patch `0071`: `iokit/Kernel/arm/DtvAccelerator.cpp`, the class `IOAcceleratorES`, ported from
+  `drivers/iokit/MiniIOMobileFramebuffer.cpp` under APSL-2.0. Its header says so; it carries no
+  copyright line.
+
+Upstream, the files these come from under `components/metal/src/`, `userland/` and `drivers/iokit/`
+carry no notice of their own: HakiOS's `NOTICE.md` puts what extends XNU, and what came from its
+`userland/` and `darwin/` (the Metal device among them), under APSL-2.0, and lets the files with an
+`SPDX-License-Identifier` say their own.
+
+The MIT licence, the `License-Text` of `LICENSES/preferred/MIT` at `e72c3ed`, as it is (the file
+headers name the holders `HakiOS contributors`):
+
+```text
+MIT License
+
+Copyright (c) 2026 the hakios-arm64e-renoir contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+The APSL-2.0: HakiOS's copy is `LICENSES/other/APSL-2.0`. Its text, as Apple ships it with XNU, is in
+`LICENSE.APSL`; Apple's copy is at
+<https://opensource.apple.com/license/apsl/> (SPDX: <https://spdx.org/licenses/APSL-2.0.html>).
+
+## UniXNU/XnuPrelink
+
+The `LICENSE` of the kit at `34c8064`, the submodule `kits/XnuPrelink` of
+`UniXNU/UniXNU` at `f383c9f`, as it is:
+
+```text
+Copyright (c) 2026, UniXNU contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```
+
+If you believe a file is missing an attribution, open an issue and it will be
+fixed.
+
+## yzddmr6/onepluspad-2pro-macos
+
+The `LICENSE` of the repository at `5c7882b`, as it is. Its kernel patches, ported as `0137` to `0140`,
+are under APSL-2.0, the licence of XNU they derive from (its `NOTICE`, "kernel/patches (XNU-derived)
+APSL-2.0").
+
+```text
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+Subject to the terms and conditions of this license, each copyright holder
+and contributor hereby grants to those receiving rights under this license
+a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+(except for failure to satisfy the conditions of this license) patent
+license to make, have made, use, offer to sell, sell, import, and otherwise
+transfer this software, where such license applies only to those patent
+claims, already acquired or hereafter acquired, licensable by such copyright
+holder or contributor that are necessarily infringed by:
+
+(a) their Contribution(s) (the licensed copyrights of copyright holders and
+    non-copyrightable additions of contributors, in source or binary form)
+    alone; or
+
+(b) combination of their Contribution(s) with the work of authorship to
+    which such Contribution(s) was added by such copyright holder or
+    contributor, if, at the time the Contribution is added, such addition
+    causes such combination to be necessarily infringed. The patent license
+    shall not apply to any other combinations which include the
+    Contribution.
+
+Except as expressly stated above, no rights or licenses from any copyright
+holder or contributor is granted under this license, whether expressly, by
+implication, estoppel or otherwise.
+
+DISCLAIMER
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDERS OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```
+
+## Cam396/ProjectMalum
+
+The `LICENSE` of the repository at `fbeba67`, as it is:
+
+```text
+MIT License
+
+Copyright (c) 2026 cam396
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Note: The MIT License above applies to original tooling, build/test harnesses,
+and documentation authored in this lab repository. Patches and separate source
+forks derived from upstream third-party projects remain under their respective
+upstream licenses as documented in THIRD_PARTY_NOTICES.md.
+```

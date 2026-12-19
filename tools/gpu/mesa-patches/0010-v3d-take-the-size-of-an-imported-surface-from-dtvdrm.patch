@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Tue, 8 Dec 2026 19:00:00 -0400
+Subject: [PATCH 10/10] v3d: take the size of an imported surface from dtvdrm
+
+On DarwinTV, resource_from_handle(WINSYS_HANDLE_TYPE_FD) hands
+v3d_bo_open_dmabuf() the ID of an IOSurface, not a dmabuf file
+descriptor. dtvdrm's drmPrimeFDToHandle() asks the kernel to map the
+surface's memory in the GPU as a BO (DtvV3D selector 8), so that the
+GPU renders into the surface in place instead of a private texture
+copied in and out around every draw. lseek(fd, 0, SEEK_END) on that
+number measures whatever file descriptor happens to share it, or
+fails. Take the size of the BO from dtvdrm_bo_size(), which recorded
+what the kernel answered; an error takes the same failure path as a
+failed lseek() today. Other systems keep lseek().
+
+Generated-by: LLM
+---
+ src/gallium/drivers/v3d/v3d_bufmgr.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/src/gallium/drivers/v3d/v3d_bufmgr.c b/src/gallium/drivers/v3d/v3d_bufmgr.c
+index 92fe9ec..aedc041 100644
+--- a/src/gallium/drivers/v3d/v3d_bufmgr.c
++++ b/src/gallium/drivers/v3d/v3d_bufmgr.c
+@@ -421,12 +421,26 @@ v3d_bo_open_dmabuf(struct v3d_screen *screen, int fd)
+         }
+ 
+         /* Determine the size of the bo we were handed. */
++#ifdef __APPLE__
++        /* On DarwinTV the "dmabuf" is the ID of an IOSurface, not a file:
++         * dtvdrm recorded the size of the BO the kernel made of it.
++         */
++        uint64_t size64 = 0;
++        if (dtvdrm_bo_size(screen->fd, handle, &size64) != 0 ||
++            size64 == 0 || size64 > INT32_MAX) {
++                mesa_loge("Couldn't get size of the BO of surface %d.", fd);
++                mtx_unlock(&screen->bo_handles_mutex);
++                return NULL;
++        }
++        size = (int)size64;
++#else
+         size = lseek(fd, 0, SEEK_END);
+         if (size == -1) {
+                 mesa_loge("Couldn't get size of dmabuf fd %d.", fd);
+                 mtx_unlock(&screen->bo_handles_mutex);
+                 return NULL;
+         }
++#endif
+ 
+         return v3d_bo_open_handle(screen, handle, size);
+ }
+-- 
+2.39.0

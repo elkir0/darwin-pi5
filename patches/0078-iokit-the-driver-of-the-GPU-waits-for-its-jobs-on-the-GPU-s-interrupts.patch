@@ -1,0 +1,526 @@
+From 73db971a9431cc7f0173efa49fade5cc1a7749da Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:26:51 -0400
+Subject: [PATCH] iokit: the driver of the GPU waits for its jobs on the GPU's
+ interrupts
+
+The bin, the render and the TFU were waited for by polling: spins of
+10 us, then IOSleep(1) steps. The GPU has two lines, read on the Pi 5
+(Q57): the hub's, SPI 250 (INTID 282), and the core's, SPI 249 (INTID
+281), level-sensitive; DarwinTV's ADT now carries them in a node
+/arm-io/gpu (brcm,2712-v3d), which pe_gicv2_configure() (0041) reads.
+
+- dtv_v3d_hw_irq(), for the handler: the pending, unmasked bits of the
+  core's and the hub's INT_STS are masked at the source, so the level
+  line drops; the status is left to the waiter, which reads and clears
+  it as it did when it polled.
+- The waits of the bin (FLDONE, OUTOMEM), the render (FRDONE) and the
+  TFU (TFUC) assert a wait, unmask exactly those bits, read the status
+  once more (a bit already set cancels the wait), and sleep until the
+  handler wakes them, 2 ms at most; then they go on as before. Every
+  source is masked while nobody waits.
+- DtvV3D installs one handler for both lines (thread_wakeup() on its
+  event), and the waits are assert_wait_timeout()/thread_block()/
+  clear_wait(). dtvgpu_irq=0, or any failure to take the lines, keeps
+  the polling exactly as it was. Counters every 1000 submissions.
+
+Written by AGY Neon from a brief of Claude, reviewed. On the Pi 5
+(logs/uart_20261208-205615.log, -211247.log in DarwinTV): three
+interrupts a frame with the TFU, two with the CPU's copy, the jobs
+ending on them, no abort in 600 s; the cadence of the window server does
+not move on one CPU (52.5 and 56.0 swaps a second against 51.2 and 56.3
+polled), and the TFU's copy of a frame takes 8 ms of its own. Under QEMU
+(no GPU node) nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvV3D.cpp   | 128 +++++++++++++++++++++++++++++++-
+ iokit/Kernel/arm/dtv_v3d_hw.c | 135 ++++++++++++++++++++++++++++++++--
+ iokit/Kernel/arm/dtv_v3d_hw.h |  23 ++++++
+ 3 files changed, 276 insertions(+), 10 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index ccba8f0..d07c1eb 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -39,8 +39,12 @@
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/system.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
+ #include <libkern/OSAtomic.h>
++#include <pexpert/arm/gicv2.h>
+ #include <pexpert/arm/protos.h>
++#include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+ #include <stdarg.h>
+ #include <string.h>
+@@ -85,6 +89,7 @@ struct dtv_v3d_bo {
+ static struct dtv_v3d_hw dtv_v3d_hw_state;
+ static struct dtv_v3d_bo dtv_v3d_bo_table[DTV_V3D_MAX_BOS];
+ static DtvV3D * volatile dtv_v3d_service;
++static int dtv_v3d_wait_event;
+ 
+ /* --------------------------------------------------------------------------
+  * Hardware core ops callbacks for XNU arm64
+@@ -231,6 +236,34 @@ dtv_v3d_kern_free_contig(void *ctx __unused, struct dtv_v3d_contig *buf)
+ 	}
+ }
+ 
++static void
++dtv_v3d_kern_wait_prepare(void *ctx __unused, uint32_t timeout_us)
++{
++	(void)assert_wait_timeout((event_t)&dtv_v3d_wait_event, THREAD_UNINT,
++	    timeout_us, (uint32_t)NSEC_PER_USEC);
++}
++
++static bool
++dtv_v3d_kern_wait_block(void *ctx __unused)
++{
++	return thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED;
++}
++
++static void
++dtv_v3d_kern_wait_cancel(void *ctx __unused)
++{
++	(void)clear_wait(current_thread(), THREAD_AWAKENED);
++}
++
++static void
++dtv_v3d_irq_handler(void *target __unused, void *refCon __unused,
++    void *nub __unused, int source __unused)
++{
++	if (dtv_v3d_hw_irq(&dtv_v3d_hw_state) != 0u) {
++		thread_wakeup((event_t)&dtv_v3d_wait_event);
++	}
++}
++
+ static const struct dtv_v3d_ops dtv_v3d_kern_ops = {
+ 	dtv_v3d_kern_read32,
+ 	dtv_v3d_kern_write32,
+@@ -240,6 +273,23 @@ static const struct dtv_v3d_ops dtv_v3d_kern_ops = {
+ 	dtv_v3d_kern_free_contig,
+ 	dtv_v3d_kern_log,
+ 	dtv_v3d_kern_barrier,
++	dtv_v3d_kern_wait_prepare,
++	dtv_v3d_kern_wait_block,
++	dtv_v3d_kern_wait_cancel,
++};
++
++static const struct dtv_v3d_ops dtv_v3d_kern_ops_poll = {
++	dtv_v3d_kern_read32,
++	dtv_v3d_kern_write32,
++	dtv_v3d_kern_delay_us,
++	dtv_v3d_kern_now_us,
++	dtv_v3d_kern_alloc_contig,
++	dtv_v3d_kern_free_contig,
++	dtv_v3d_kern_log,
++	dtv_v3d_kern_barrier,
++	NULL,
++	NULL,
++	NULL,
+ };
+ 
+ static IOReturn
+@@ -385,12 +435,15 @@ class DtvV3D : public IOService
+ 	IOLock            *fJobLock;
+ 	bool               fHasFb;
+ 	struct dtv_v3d_fb  fFbInfo;
++	uint32_t           fHubIntid;           /* GICv2 INTID of hub IRQ; 0 when polling */
++	uint32_t           fCoreIntid;          /* GICv2 INTID of core0 IRQ; 0 when polling */
+ 	uint32_t           fFlushSeq;           /* the last cache maintenance pass (fBoLock) */
+ 	uint64_t           fSubmits;            /* submissions (fJobLock) */
+ 	uint64_t           fImportSubmits;      /* of them, those naming an imported surface */
+ 	uint64_t           fFlushedBytes;       /* bytes cleaned and invalidated for them */
+ 
+ 	void setupFramebuffer(void);
++	void setupIrq(void);
+ 	bool findImportLocked(DtvV3DUserClient *client, DtvSurface *surface,
+ 	    struct dtv_v3d_import_surface *req);
+ 	uint64_t flushImports(DtvV3DUserClient *client, const uint32_t *handles,
+@@ -512,11 +565,55 @@ DtvV3D::setupFramebuffer(void)
+ 	    width, height, stride, (unsigned long long)fb_size);
+ }
+ 
++void
++DtvV3D::setupIrq(void)
++{
++	DTEntry node = NULL;
++	uint32_t hub_intid = 0;
++	uint32_t core_intid = 0;
++
++	/* Leave irq_mode false until both GIC lines are configured and enabled. */
++	dtv_v3d_hw_state.irq_mode = false;
++
++	if (SecureDTFindEntry("compatible", "brcm,2712-v3d", &node) != kSuccess) {
++		dtv_v3d_hw_set_irq_mode(&dtv_v3d_hw_state, false);
++		IOLog("dtv gpu: polling mode (no brcm,2712-v3d node in device tree)\n");
++		return;
++	}
++	if (pe_gicv2_configure(node, 0, GICV2_PRIORITY_DEFAULT, &hub_intid) != KERN_SUCCESS ||
++	    pe_gicv2_configure(node, 1, GICV2_PRIORITY_DEFAULT, &core_intid) != KERN_SUCCESS) {
++		dtv_v3d_hw_set_irq_mode(&dtv_v3d_hw_state, false);
++		IOLog("dtv gpu: polling mode (gicv2 configure failed)\n");
++		return;
++	}
++
++	pe_gicv2_install(hub_intid, NULL, 0, NULL, dtv_v3d_irq_handler, NULL);
++	pe_gicv2_install(core_intid, NULL, 1, NULL, dtv_v3d_irq_handler, NULL);
++
++	if (pe_gicv2_enable(hub_intid) != KERN_SUCCESS) {
++		dtv_v3d_hw_set_irq_mode(&dtv_v3d_hw_state, false);
++		IOLog("dtv gpu: polling mode (gicv2 enable hub INTID %u failed)\n", hub_intid);
++		return;
++	}
++	if (pe_gicv2_enable(core_intid) != KERN_SUCCESS) {
++		pe_gicv2_disable(hub_intid);
++		dtv_v3d_hw_set_irq_mode(&dtv_v3d_hw_state, false);
++		IOLog("dtv gpu: polling mode (gicv2 enable core INTID %u failed)\n", core_intid);
++		return;
++	}
++
++	fHubIntid = hub_intid;
++	fCoreIntid = core_intid;
++	dtv_v3d_hw_state.irq_mode = true;
++	IOLog("dtv gpu: irq mode (hub INTID %u, core INTID %u)\n", fHubIntid, fCoreIntid);
++}
++
+ bool
+ DtvV3D::start(IOService *provider)
+ {
+ 	static bool logged_off = false;
+ 	uint32_t enable = 0;
++	uint32_t use_irq = 1;
+ 	struct dtv_v3d_bases bases;
+ 	int rc;
+ 
+@@ -532,6 +629,7 @@ DtvV3D::start(IOService *provider)
+ 		}
+ 		return false;
+ 	}
++	PE_parse_boot_argn("dtvgpu_irq", &use_irq, sizeof(use_irq));
+ 
+ 	fBoLock = IOLockAlloc();
+ 	fJobLock = IOLockAlloc();
+@@ -543,6 +641,8 @@ DtvV3D::start(IOService *provider)
+ 	bzero(dtv_v3d_bo_table, sizeof(dtv_v3d_bo_table));
+ 	fHasFb = false;
+ 	bzero(&fFbInfo, sizeof(fFbInfo));
++	fHubIntid = 0;
++	fCoreIntid = 0;
+ 	fFlushSeq = 0;
+ 	fSubmits = 0;
+ 	fImportSubmits = 0;
+@@ -562,12 +662,19 @@ DtvV3D::start(IOService *provider)
+ 		return false;
+ 	}
+ 
+-	rc = dtv_v3d_hw_start(&dtv_v3d_hw_state, &dtv_v3d_kern_ops, NULL, &bases);
++	rc = dtv_v3d_hw_start(&dtv_v3d_hw_state,
++	    use_irq != 0 ? &dtv_v3d_kern_ops : &dtv_v3d_kern_ops_poll, NULL, &bases);
+ 	if (rc != DTV_V3D_OK) {
+ 		IOLog("dtv gpu: hardware start failed (%d)\n", rc);
+ 		return false;
+ 	}
+ 
++	if (use_irq != 0) {
++		setupIrq();
++	} else {
++		IOLog("dtv gpu: polling mode (dtvgpu_irq=0)\n");
++	}
++
+ 	setupFramebuffer();
+ 
+ 	__asm__ volatile("dmb ishst" ::: "memory");
+@@ -593,6 +700,14 @@ DtvV3D::free(void)
+ 			dtv_v3d_bo_table[i].in_use = false;
+ 		}
+ 	}
++	if (fHubIntid != 0) {
++		pe_gicv2_disable(fHubIntid);
++		fHubIntid = 0;
++	}
++	if (fCoreIntid != 0) {
++		pe_gicv2_disable(fCoreIntid);
++		fCoreIntid = 0;
++	}
+ 	dtv_v3d_hw_stop(&dtv_v3d_hw_state);
+ 	if (fJobLock != NULL) {
+ 		IOLockFree(fJobLock);
+@@ -974,6 +1089,7 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	uint32_t imports_after = 0;
+ 	uint64_t flushed = 0;
+ 	uint64_t submits, import_submits, total_flushed;
++	uint64_t irqs, woken, timed_out;
+ 	bool first_import = false;
+ 	int rc;
+ 
+@@ -1010,6 +1126,9 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	submits = fSubmits;
+ 	import_submits = fImportSubmits;
+ 	total_flushed = fFlushedBytes;
++	irqs = dtv_v3d_hw_state.irq_count;
++	woken = dtv_v3d_hw_state.wait_woken;
++	timed_out = dtv_v3d_hw_state.wait_timeout;
+ 	IOLockUnlock(fJobLock);
+ 
+ 	if (handles != NULL) {
+@@ -1023,9 +1142,12 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	}
+ 	if (submits % DTV_V3D_LOG_SUBMITS_EVERY == 0) {
+ 		IOLog("dtv gpu: %llu submissions, %llu naming imported surfaces, "
+-		    "%llu bytes of their caches cleaned and invalidated\n",
++		    "%llu bytes of their caches cleaned and invalidated "
++		    "(irqs=%llu woken=%llu timeout=%llu)\n",
+ 		    (unsigned long long)submits, (unsigned long long)import_submits,
+-		    (unsigned long long)total_flushed);
++		    (unsigned long long)total_flushed,
++		    (unsigned long long)irqs, (unsigned long long)woken,
++		    (unsigned long long)timed_out);
+ 	}
+ 	return dtv_v3d_status_to_ioreturn(rc);
+ }
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 11f6ce3..3af91d6 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -18,6 +18,7 @@
+ #define DTV_MMU_FLUSH_TIMEOUT_US    100000u  /* 100 ms: L/drivers/gpu/drm/v3d/v3d_mmu.c:51,61 */
+ #define DTV_CACHE_CLEAN_TIMEOUT_US  100000u  /* 100 ms: L/drivers/gpu/drm/v3d/v3d_gem.c:233,242 */
+ #define DTV_TFU_TIMEOUT_US          100000u  /* 100 ms TFU copy and reset bound */
++#define DTV_IRQ_WAIT_TIMEOUT_US     2000u    /* 2 ms safety timeout per IRQ wait */
+ #define DTV_JOB_SPIN_POLLS          200u     /* fast-path short polls before 1 ms sleeps */
+ 
+ static inline uint32_t
+@@ -719,6 +720,21 @@ dtv_v3d_overflow_init(struct dtv_v3d_hw *hw)
+ 	return DTV_V3D_OK;
+ }
+ 
++static bool
++dtv_v3d_ops_has_wait(const struct dtv_v3d_ops *ops)
++{
++	return ops != NULL &&
++	    ops->wait_prepare != NULL &&
++	    ops->wait_block != NULL &&
++	    ops->wait_cancel != NULL;
++}
++
++static inline bool
++dtv_v3d_use_irq(const struct dtv_v3d_hw *hw)
++{
++	return hw->irq_mode && dtv_v3d_ops_has_wait(hw->ops);
++}
++
+ /* Enable GPU-side interrupt sources as Linux does (L/drivers/gpu/drm/v3d/v3d_irq.c:304-321).
+  * The GIC distributor is deliberately left unconfigured so lines stay pending for Q57. */
+ static void
+@@ -734,6 +750,91 @@ dtv_v3d_irq_masks_enable(struct dtv_v3d_hw *hw)
+ 	hub_wr(hw, DTV_V3D_HUB_INT_MSK_CLR, DTV_V3D_HUB_IRQS_V71);
+ }
+ 
++/* Mask every core and hub interrupt source so nothing fires while nobody waits. */
++static void
++dtv_v3d_irq_masks_disable(struct dtv_v3d_hw *hw)
++{
++	core_wr(hw, DTV_V3D_CORE_INT_CLR, DTV_V3D_CORE_IRQS_V71);
++	hub_wr(hw, DTV_V3D_HUB_INT_CLR, DTV_V3D_HUB_IRQS_V71);
++
++	core_wr(hw, DTV_V3D_CORE_INT_MSK_SET, ~0u);
++	hub_wr(hw, DTV_V3D_HUB_INT_MSK_SET, ~0u);
++}
++
++uint32_t
++dtv_v3d_hw_irq(struct dtv_v3d_hw *hw)
++{
++	uint32_t core_pending;
++	uint32_t hub_pending;
++
++	if (hw == NULL || !hw->started) {
++		return 0u;
++	}
++
++	core_pending = core_rd(hw, DTV_V3D_CORE_INT_STS) &
++	    ~core_rd(hw, DTV_V3D_CORE_INT_MSK_STS);
++	if (core_pending != 0u) {
++		core_wr(hw, DTV_V3D_CORE_INT_MSK_SET, core_pending);
++	}
++
++	hub_pending = hub_rd(hw, DTV_V3D_HUB_INT_STS) &
++	    ~hub_rd(hw, DTV_V3D_HUB_INT_MSK_STS);
++	if (hub_pending != 0u) {
++		hub_wr(hw, DTV_V3D_HUB_INT_MSK_SET, hub_pending);
++	}
++
++	if ((core_pending | hub_pending) != 0u) {
++		hw->ops->barrier(hw->ctx);
++		hw->irq_count++;
++	}
++	return core_pending | hub_pending;
++}
++
++void
++dtv_v3d_hw_set_irq_mode(struct dtv_v3d_hw *hw, bool enable)
++{
++	if (hw == NULL || !hw->started) {
++		return;
++	}
++	if (enable && dtv_v3d_ops_has_wait(hw->ops)) {
++		dtv_v3d_irq_masks_disable(hw);
++		hw->irq_mode = true;
++	} else {
++		hw->irq_mode = false;
++		dtv_v3d_irq_masks_enable(hw);
++	}
++}
++
++static void
++dtv_v3d_wait_irq(struct dtv_v3d_hw *hw, bool is_hub, uint32_t bits)
++{
++	uint32_t sts;
++
++	hw->ops->wait_prepare(hw->ctx, DTV_IRQ_WAIT_TIMEOUT_US);
++
++	if (is_hub) {
++		hub_wr(hw, DTV_V3D_HUB_INT_MSK_CLR, bits);
++		sts = hub_rd(hw, DTV_V3D_HUB_INT_STS);
++	} else {
++		core_wr(hw, DTV_V3D_CORE_INT_MSK_CLR, bits);
++		sts = core_rd(hw, DTV_V3D_CORE_INT_STS);
++	}
++
++	if ((sts & bits) != 0u) {
++		hw->ops->wait_cancel(hw->ctx);
++	} else if (hw->ops->wait_block(hw->ctx)) {
++		hw->wait_woken++;
++	} else {
++		hw->wait_timeout++;
++	}
++
++	if (is_hub) {
++		hub_wr(hw, DTV_V3D_HUB_INT_MSK_SET, bits);
++	} else {
++		core_wr(hw, DTV_V3D_CORE_INT_MSK_SET, bits);
++	}
++}
++
+ int
+ dtv_v3d_hw_start(struct dtv_v3d_hw *hw, const struct dtv_v3d_ops *ops, void *ctx,
+     const struct dtv_v3d_bases *bases)
+@@ -789,7 +890,12 @@ dtv_v3d_hw_start(struct dtv_v3d_hw *hw, const struct dtv_v3d_ops *ops, void *ctx
+ 		return rc;
+ 	}
+ 
+-	dtv_v3d_irq_masks_enable(hw);
++	if (dtv_v3d_ops_has_wait(ops)) {
++		hw->irq_mode = true;
++		dtv_v3d_irq_masks_disable(hw);
++	} else {
++		dtv_v3d_irq_masks_enable(hw);
++	}
+ 	hw->ops->log(hw->ctx, "dtv gpu: ready\n");
+ 	return DTV_V3D_OK;
+ }
+@@ -1260,8 +1366,14 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 				dtv_v3d_log_cle_state(hw, "bin timeout");
+ 				return DTV_V3D_ERR_TIMEOUT;
+ 			}
+-			polls++;
+-			hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++			if (dtv_v3d_use_irq(hw)) {
++				dtv_v3d_wait_irq(hw, false,
++				    DTV_V3D_CORE_IRQ_FLDONE | DTV_V3D_CORE_IRQ_OUTOMEM);
++			} else {
++				polls++;
++				hw->ops->delay_us(hw->ctx,
++				    polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++			}
+ 		}
+ 	}
+ 
+@@ -1298,8 +1410,13 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 				dtv_v3d_log_cle_state(hw, "render timeout");
+ 				return DTV_V3D_ERR_TIMEOUT;
+ 			}
+-			polls++;
+-			hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++			if (dtv_v3d_use_irq(hw)) {
++				dtv_v3d_wait_irq(hw, false, DTV_V3D_CORE_IRQ_FRDONE);
++			} else {
++				polls++;
++				hw->ops->delay_us(hw->ctx,
++				    polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++			}
+ 		}
+ 	}
+ 
+@@ -1412,8 +1529,12 @@ dtv_v3d_hw_tfu_copy(struct dtv_v3d_hw *hw, uint32_t src_gpu, uint32_t src_stride
+ 		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_TFU_TIMEOUT_US) {
+ 			break;
+ 		}
+-		polls++;
+-		hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++		if (dtv_v3d_use_irq(hw)) {
++			dtv_v3d_wait_irq(hw, true, DTV_V3D_HUB_IRQ_TFUC);
++		} else {
++			polls++;
++			hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++		}
+ 	}
+ 
+ 	if (!done) {
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index e5b8538..9e163f6 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -319,6 +319,10 @@ struct dtv_v3d_ops {
+ 	void     (*free_contig)(void *ctx, struct dtv_v3d_contig *buf);
+ 	void     (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+ 	void     (*barrier)(void *ctx);
++	/* Optional interrupt-wait callbacks; NULL callbacks mean polling. */
++	void     (*wait_prepare)(void *ctx, uint32_t timeout_us);
++	bool     (*wait_block)(void *ctx);
++	void     (*wait_cancel)(void *ctx);
+ };
+ 
+ struct dtv_v3d_va_range {
+@@ -338,9 +342,14 @@ struct dtv_v3d_hw {
+ 	struct dtv_v3d_bases      bases;
+ 
+ 	bool                      started;
++	bool                      irq_mode;
+ 	bool                      q57_logged;
+ 	bool                      q57_hub_logged; /* Q57 read after the first TFU job */
+ 
++	uint64_t                  irq_count;      /* interrupts taken by dtv_v3d_hw_irq() */
++	uint64_t                  wait_woken;     /* IRQ waits ended by an interrupt */
++	uint64_t                  wait_timeout;   /* IRQ waits ended by the safety timeout */
++
+ 	uint32_t                  ver;
+ 	uint32_t                  pa_width;
+ 	uint32_t                  va_width;
+@@ -370,6 +379,20 @@ int dtv_v3d_hw_start(struct dtv_v3d_hw *hw, const struct dtv_v3d_ops *ops, void
+ /* Tear down MMU allocations and overflow buffers owned by the core. */
+ void dtv_v3d_hw_stop(struct dtv_v3d_hw *hw);
+ 
++/*
++ * Primary interrupt handler for the GPU's core and hub lines.
++ * Reads core and hub INT_STS, masks any pending unmasked bits via INT_MSK_SET
++ * (dropping the level-sensitive lines while leaving INT_STS for the waiter),
++ * counts, and returns non-zero when at least one pending unmasked bit was seen.
++ */
++uint32_t dtv_v3d_hw_irq(struct dtv_v3d_hw *hw);
++
++/*
++ * Switch between IRQ-driven waits (when wait_* callbacks are present) and
++ * polling, updating the core and hub interrupt masks accordingly.
++ */
++void dtv_v3d_hw_set_irq_mode(struct dtv_v3d_hw *hw, bool enable);
++
+ /* Flush MMUC and clear the GPU MMU TLB. */
+ int dtv_v3d_hw_mmu_flush(struct dtv_v3d_hw *hw);
+ 
+-- 
+2.52.0
+

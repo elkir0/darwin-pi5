@@ -1,0 +1,242 @@
+From 44d3806ebba1015b5e93706800083fe445447cc5 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 12 Dec 2026 12:14:09 -0400
+Subject: [PATCH] osfmk, libkern, bsd: the macOS variant says which kexts of a
+ prelinked collection load and which start, and can start one that nothing
+ matches (M5)
+
+Diagnostics of the macOS kext ABI variant, off unless their boot
+argument is given; the embedded build does not change.
+
+dtvkexts=1 prints "dtv: kext load <id> created <n> loaded <n>" for every
+module a prelinked collection adds, and "dtv: kext start <id> result
+<code>" for every start. dtvkextspike=1, asked from bsdinit_task() once
+IOKit's matching pass has run, starts IOGraphicsFamily,
+IOMobileGraphicsFamily and IOGPUFamily by identifier
+(OSKext::startIdentifierForDiagnostics()); dtvkextforce=1 does the same
+through OSKext::load() (loadIdentifierForDiagnostics()), which loads the
+placed image and its dependencies without asking a personality to match.
+Both then print the metaclasses of IOMobileFramebufferLegacy,
+IOMobileFramebuffer and IOGPU. They found that the display families are
+never loaded on this board, and that loading them panics on the tvOS
+stand-in AppleM2ScalerCSCDriver, a class name the kernel already has.
+
+Rebased onto xnu-12377.121.6: only context changed: the two diagnostics
+declarations follow xnu-12377's new OSKext::driverkitEnabled() in OSKext.h.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ bsd/kern/bsd_init.c          |  13 ++++
+ libkern/c++/OSKext.cpp       | 138 +++++++++++++++++++++++++++++++++++
+ libkern/libkern/c++/OSKext.h |  10 +++
+ 3 files changed, 161 insertions(+)
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index c6940c8..89e9384 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1129,6 +1129,19 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * Diagnostic, not a relaxation, off unless dtvkextspike=1 (libkern/c++/OSKext.cpp): every
++	 * prelinked kext is loaded and IOKit has run its matching pass by now, so this is the first
++	 * point at which a kext that nothing matches can be started by hand.
++	 */
++	{
++		extern void dtv_kext_start_spike(void);
++
++		dtv_kext_start_spike();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index 76cf795..e4055cd 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -8565,9 +8565,117 @@ OSKext::start(bool startDependenciesFlag)
+ 	}
+ 
+ finish:
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * Diagnostic, not a relaxation: dtvkexts=1 lists every kext start with its
++	 * result, so a prelinked closure that registers no IOService can still be
++	 * proved to have been started. Off unless the boot argument is given.
++	 */
++	{
++		static int dtvkexts = -1;
++
++		if (dtvkexts < 0) {
++			dtvkexts = 0;
++			(void)PE_parse_boot_argn("dtvkexts", &dtvkexts,
++			    sizeof(dtvkexts));
++		}
++		if (dtvkexts != 0) {
++			printf("dtv: kext start %s result 0x%x\n",
++			    getIdentifierCString() != NULL ?
++			    getIdentifierCString() : "(no identifier)", result);
++		}
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return result;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * Diagnostic of the macOS variant: IOKit starts a kext when one of its personalities matches a
++ * service, so a prelinked kext that carries only personalities of hardware this board does not
++ * have is never started and the classes it registers never exist.  This is the way to ask
++ * whether it can start at all; see OSKext.h.
++ */
++OSReturn
++OSKext::startIdentifierForDiagnostics(const char * kextIdentifier)
++{
++	OSSharedPtr<OSKext> kext = lookupKextWithIdentifier(kextIdentifier);
++
++	if (!kext) {
++		printf("dtv spike: %s not loaded\n", kextIdentifier);
++		return kOSKextReturnNotFound;
++	}
++	OSReturn started = kext->start(true);
++
++	printf("dtv spike: %s start 0x%x\n", kextIdentifier, started);
++	return started;
++}
++
++/*
++ * dtvkextforce=1: the same, but through load() instead of start(), so that a prelinked kext which no
++ * personality of which matches anything this board has is loaded from its placed image and started,
++ * and the boot says whether the classes it carries appear.
++ */
++OSReturn
++OSKext::loadIdentifierForDiagnostics(const char * kextIdentifier)
++{
++	OSSharedPtr<OSKext> kext = lookupKextWithIdentifier(kextIdentifier);
++
++	if (!kext) {
++		printf("dtv force: %s not found\n", kextIdentifier);
++		return kOSKextReturnNotFound;
++	}
++	OSReturn result = kext->load(kOSKextExcludeNone, kOSKextExcludeAll);
++
++	printf("dtv force: %s load 0x%x loaded %d started %d\n", kextIdentifier, result,
++	    kext->isLoaded() ? 1 : 0, kext->isStarted() ? 1 : 0);
++	return result;
++}
++
++/*
++ * dtvkextspike=1: asked from bsd_init (bsd/kern/bsd_init.c) once every prelinked kext is loaded
++ * and IOKit's matching pass has run.  A kext whose personalities name only hardware this board
++ * does not have is never started, so the classes it registers never exist; starting it here asks
++ * whether the display families of macOS can start on this kernel at all, and whether the class
++ * Apple's display base class then answers to a name a kernel class could inherit.
++ */
++extern "C" void dtv_kext_start_spike(void);
++
++extern "C" void
++dtv_kext_start_spike(void)
++{
++	static const char * const identifiers[] = {
++		"com.apple.iokit.IOGraphicsFamily",
++		"com.apple.iokit.IOMobileGraphicsFamily",
++		"com.apple.iokit.IOGPUFamily",
++	};
++	int spike = 0;
++
++	if (PE_parse_boot_argn("dtvkextforce", &spike, sizeof(spike)) && spike != 0) {
++		for (size_t i = 0; i < sizeof(identifiers) / sizeof(identifiers[0]); i++) {
++			(void)OSKext::loadIdentifierForDiagnostics(identifiers[i]);
++		}
++	} else if (PE_parse_boot_argn("dtvkextspike", &spike, sizeof(spike)) && spike != 0) {
++		for (size_t i = 0; i < sizeof(identifiers) / sizeof(identifiers[0]); i++) {
++			(void)OSKext::startIdentifierForDiagnostics(identifiers[i]);
++		}
++	} else {
++		return;
++	}
++	OSSharedPtr<const OSSymbol> legacyName =
++	    OSSymbol::withCStringNoCopy("IOMobileFramebufferLegacy");
++	OSSharedPtr<const OSSymbol> framebufferName =
++	    OSSymbol::withCStringNoCopy("IOMobileFramebuffer");
++	OSSharedPtr<const OSSymbol> gpuName = OSSymbol::withCStringNoCopy("IOGPU");
++	const OSMetaClass *legacy = OSMetaClass::getMetaClassWithName(legacyName.get());
++	const OSMetaClass *framebuffer = OSMetaClass::getMetaClassWithName(framebufferName.get());
++	const OSMetaClass *gpu = OSMetaClass::getMetaClassWithName(gpuName.get());
++
++	printf("dtv spike: metaclasses IOMobileFramebufferLegacy %p, "
++	    "IOMobileFramebuffer %p, IOGPU %p\n", legacy, framebuffer, gpu);
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ /*********************************************************************
+ *********************************************************************/
+ /* static */
+@@ -11009,7 +11117,37 @@ OSKext::addKextsFromKextCollection(kernel_mach_header_t *mh,
+ 		 * explicitly removed.  Any creation/registration failures are
+ 		 * already logged for us.
+ 		 */
++#if !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		withPrelinkedInfoDict(kextDict, (kaslrOffsets ? TRUE : FALSE), type);
++#else
++		OSSharedPtr<OSKext> created =
++		    withPrelinkedInfoDict(kextDict, (kaslrOffsets ? TRUE : FALSE), type);
++
++		/*
++		 * Diagnostic, not a relaxation: with dtvkexts=1, every module of a
++		 * prelinked collection is named as it is created, so "loaded but
++		 * never started" can be told from "not loaded", the two states a
++		 * kext with no matching service leaves behind.
++		 */
++		{
++			static int dtvkexts = -1;
++
++			if (dtvkexts < 0) {
++				dtvkexts = 0;
++				(void)PE_parse_boot_argn("dtvkexts", &dtvkexts,
++				    sizeof(dtvkexts));
++			}
++			if (dtvkexts != 0) {
++				OSString *ident = OSDynamicCast(OSString,
++				    kextDict->getObject(kCFBundleIdentifierKey));
++
++				printf("dtv: kext load %s created %d loaded %d\n",
++				    ident != NULL ? ident->getCStringNoCopy() : "(no identifier)",
++				    created != NULL ? 1 : 0,
++				    created != NULL && created->isLoaded() ? 1 : 0);
++			}
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
+ 
+ 	/*
+diff --git a/libkern/libkern/c++/OSKext.h b/libkern/libkern/c++/OSKext.h
+index 406be04..8be9b23 100644
+--- a/libkern/libkern/c++/OSKext.h
++++ b/libkern/libkern/c++/OSKext.h
+@@ -403,6 +403,16 @@ public:
+ 	static void OSKextLogDriverKitInfoLoad(OSKext *kext);
+ 	static bool iokitDaemonAvailable(void);
+ 	static bool driverkitEnabled(void);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * Diagnostic of the macOS variant: start a prelinked kext by identifier, for a
++	 * kext whose personalities match nothing this board has and that IOKit therefore
++	 * never starts.  Nothing else in the kernel calls it; the callers gate it on a
++	 * boot argument of their own.
++	 */
++	static OSReturn       startIdentifierForDiagnostics(const char * kextIdentifier);
++	static OSReturn       loadIdentifierForDiagnostics(const char * kextIdentifier);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #endif /* XNU_KERNEL_PRIVATE */
+ 
+ private:
+-- 
+2.52.0
+

@@ -1,0 +1,7 @@
+# Owners and modes of logs-dirs.txt (scripts/mkroot-macos.sh --owners), as this Mac's Data template has them
+# (ls -ldn, 2026-12-15). PATH<TAB>UID<TAB>GID<TAB>MODE.
+/Library/Logs	0	80	0755
+/Library/Logs/DiagnosticReports	0	80	0750
+/Library/Logs/WindowServer	88	88	0755
+/Library/Logs/hidfw-crashlogs	88	88	0755
+/Library/CoreAnalytics	0	80	0755

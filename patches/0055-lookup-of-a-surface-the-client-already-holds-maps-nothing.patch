@@ -1,0 +1,116 @@
+From 3f8a745c3e4dba03d6411ec32b7335f4b47de322 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:48:38 -0400
+Subject: [PATCH] iokit: a lookup of a surface the client already holds maps
+ nothing
+
+Upstream: ios-sweet 0068, "sweet-surface-lookup-cached"
+(dipa-studio/ios-sweet, xnu/patches/0068-sweet-surface-lookup-cached.patch,
+at 45263be), MIT, Copyright (c) 2026 dipa-studio:
+iokit/Kernel/arm/SweetSurface.cpp.
+
+IOSurface.framework looks a surface up again for each IOSurfaceClient it
+builds.  The root counted that lookup and mapped the surface a second
+time; the framework then built a second client for the same id, and
+releasing it (traps 4 + 5) unmapped the memory under the first: on the
+phone of ios-sweet, backboardd crashed in CGDataProviderCreateWithData.
+
+A lookup of a surface the connection already holds now maps nothing and
+counts nothing: the lock result carries base address ~0 at +0, and the
+framework reuses the client it cached.  On an error in that case nothing
+is released: the caller never learned an id.
+
+For BCM2712 and tvOS: the code is that of ios-sweet under the names of
+this tree (DtvSurfaceUserClient::addRef).
+
+Under QEMU (virt machine), 2026-12-07: built with the series; not
+exercised: surfaces are created by backboardd since the root is
+read-write (four, ids 2 to 5), but no lookup (selectors 4 and 34) was
+logged in the boots.
+On the board: pending.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvSurface.cpp | 26 +++++++++++++++++++++-----
+ 1 file changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvSurface.cpp b/iokit/Kernel/arm/DtvSurface.cpp
+index d5baa34..78b3298 100644
+--- a/iokit/Kernel/arm/DtvSurface.cpp
++++ b/iokit/Kernel/arm/DtvSurface.cpp
+@@ -29,6 +29,10 @@
+  * dipa-studio): iokit/Kernel/arm/SweetSurface.cpp.  For this tree the
+  * classes and functions are named dtv/Dtv; the root is registered under
+  * the name IOCoreSurfaceRoot, which is what the framework looks up.
++ *
++ * ios-sweet 0068, sweet-surface-lookup-cached (MIT, Copyright (c) 2026
++ * dipa-studio): a lookup of a surface the client already holds maps
++ * nothing (DtvSurfaceUserClient::addRef).
+  */
+ #include "DtvSurface.h"
+ 
+@@ -423,7 +427,7 @@ class DtvSurfaceUserClient : public IOUserClient {
+ 
+ 	DtvSurfaceRef *findRef(uint32_t id, unsigned int *index);
+ 	void logCall(const char *what, uint32_t n);
+-	IOReturn addRef(DtvSurface *s, DtvSurfaceRef **refOut);
++	IOReturn addRef(DtvSurface *s, DtvSurfaceRef **refOut, bool *existing);
+ 	IOReturn returnSurface(DtvSurface *s, IOExternalMethodArguments *args);
+ 	IOReturn create(IOExternalMethodArguments *args);
+ 
+@@ -527,17 +531,25 @@ DtvSurfaceUserClient::findRef(uint32_t id, unsigned int *index)
+ /*
+  * Count one more create/lookup of s by this client, mapping it into the
+  * task the first time. Takes over the caller's user count on s.
++ *
++ * A lookup of a surface this client already has maps nothing and counts
++ * nothing (*existing): IOSurface.framework then gets base address -1 in
++ * the lock result and reuses the IOSurfaceClient it cached.  Counting it
++ * instead made the framework build a second client for the same id;
++ * releasing that one (traps 4 + 5) unmapped the memory under the first
++ * (ios-sweet 0068: crash of backboardd in CGDataProviderCreateWithData).
+  */
+ IOReturn
+-DtvSurfaceUserClient::addRef(DtvSurface *s, DtvSurfaceRef **refOut)
++DtvSurfaceUserClient::addRef(DtvSurface *s, DtvSurfaceRef **refOut, bool *existing)
+ {
++	*existing = false;
+ 	IOLockLock(fLock);
+ 	DtvSurfaceRef *ref = findRef(s->id, NULL);
+ 	if (ref != NULL && ref->surface == s) {
+-		ref->count++;
+ 		IOLockUnlock(fLock);
+ 		dtv_surface_put(s);
+ 		*refOut = ref;
++		*existing = true;
+ 		return kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(fLock);
+@@ -647,7 +659,8 @@ IOReturn
+ DtvSurfaceUserClient::returnSurface(DtvSurface *s, IOExternalMethodArguments *args)
+ {
+ 	DtvSurfaceRef *ref = NULL;
+-	IOReturn ret = addRef(s, &ref);
++	bool existing = false;
++	IOReturn ret = addRef(s, &ref, &existing);
+ 	if (ret != kIOReturnSuccess) {
+ 		return ret;
+ 	}
+@@ -656,10 +669,13 @@ DtvSurfaceUserClient::returnSurface(DtvSurface *s, IOExternalMethodArguments *ar
+ 		ret = kIOReturnNoMemory;
+ 	} else {
+ 		dtv_surface_fill_result(s, ref, out);
++		if (existing) {
++			put64(out, 0x00, ~0ULL);        /* "already yours": use the cached client */
++		}
+ 		ret = dtv_struct_out(args, out, DTV_SURFACE_RESULT_SIZE);
+ 		IOFreeData(out, DTV_SURFACE_RESULT_SIZE);
+ 	}
+-	if (ret != kIOReturnSuccess) {
++	if (ret != kIOReturnSuccess && !existing) {
+ 		/* The caller never learns the id: undo this create/lookup. */
+ 		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
+ 	}
+-- 
+2.52.0
+

@@ -1,0 +1,70 @@
+From f98fae5b707ab3f16322cf8263ca83f5df02e6c2 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:49:14 -0400
+Subject: [PATCH] IOKit: a RAM disk root when no platform expert has matched
+
+IOSecureBSDRoot() asks the platform expert, through SecureRootName,
+whether the root it is given is secure, and drops every memory device
+if the answer is "not privileged".  It waits up to 30 seconds for an
+IOPlatformExpert in the matched state and then calls through the
+pointer it got: assert(pe) is the only check, which a release kernel
+does not make.  A NULL one is a data abort.  The first root mount on
+BCM2712 ends there:
+
+  IOSecureBSDRoot (IOKitBSDInit.cpp:1027)
+  Kernel data abort, far 0x0
+
+The wait comes back empty on a board that has no platform expert, and
+on one whose has not matched in time.  Either way nobody answers, so
+nobody vouches for the root.  The kernel now says so and stops there,
+unless the root is a memory device that the boot args name (rd= or
+rootdev=), which bsd_init() already leaves unsealed for the same
+reason (bsd_rooted_ramdisk()): that root is mounted, with a line in
+the log saying that it is not authenticated.  Any other root is a
+panic that names the reason.  Where a platform expert has matched,
+nothing changes.
+
+Limit: on BCM2837 and BCM2712 the RAM disk of rd=md0 is never
+authenticated.  It is whatever the loader copied, checked by a CRC32
+where iBoot would have verified a signature before placing it.
+
+Under QEMU (virt machine) the root is mounted, devfs starts mounting
+and stops at the next crypto call, which is the next patch.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/bsddev/IOKitBSDInit.cpp | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 2bbd161..cac6107 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -1052,6 +1052,24 @@ IOSecureBSDRoot(const char * rootName)
+ 	pe = (IOPlatformExpert *) IOService::waitForMatchingService(matching, 30ULL * kSecondScale);
+ 	matching->release();
+ 	assert(pe);
++
++	if (pe == NULL) {
++		/*
++		 * The wait found no platform expert in the matched state: a board
++		 * that has none (none of the kexts), or one whose has not matched.
++		 * Nobody answers SecureRootName, so nobody vouches for the root.  A
++		 * memory device that the boot args name is the operator's choice,
++		 * the root bsd_init() leaves unsealed for the same reason
++		 * (bsd_rooted_ramdisk()).  It is mounted, not authenticated, and the
++		 * log says so.  Any other root stops here.
++		 */
++		if (IORamDiskBSDRoot() && (strncmp(rootName, "md", 2) == 0)) {
++			IOLog("IOSecureBSDRoot: no platform expert has matched; the root device %s is not authenticated\n", rootName);
++			functionName->release();
++			return;
++		}
++		panic("IOSecureBSDRoot: no platform expert has matched to authenticate the root device %s", rootName);
++	}
+ 	// Returns kIOReturnNotPrivileged is the root device is not secure.
+ 	// Returns kIOReturnUnsupported if "SecureRootName" is not implemented.
+ 	result = pe->callPlatformFunction(functionName, false, (void *)rootName, (void *)NULL, (void *)NULL, (void *)NULL);
+-- 
+2.52.0
+

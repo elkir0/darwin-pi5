@@ -1,0 +1,66 @@
+From 298feeca9ede5da12dbddfaae8bde0f3497b67c1 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 17:21:17 -0400
+Subject: [PATCH] osfmk, arm64: the EL0 fallback takes sb, which the A76 does
+ not have (M27)
+
+FEAT_SB (the speculation barrier `sb`, 0xd50330ff) is ARMv8.5; the
+Cortex-A76 of BCM2712 takes the word as an undefined instruction.  macOS
+27.2.1's dyld runs it with no feature check, in
+_timingsafe_enable_if_supported (`mrs x8, DIT`; `msr DIT, #1`; `sb`; `ret`),
+and the census of macOS 27.0.1's shared cache finds it in seven images
+(dyld, libcorecrypto, libMobileGestalt, ...).  The static rewrite of
+tools/pacstrip already turns the DIT accesses into a move and a no-op, and
+patch 0092 answers them at EL0; sb was left to SIGILL.
+
+The fallback now takes it as a no-op: the trap and the return from it are
+context synchronization events, the barrier a core without FEAT_SB offers
+there.  dtvtrap=1 counts it in its own class, "sb".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/arm64/sleh.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index d877a6f..eed6737 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1203,6 +1203,7 @@ enum dtv_trap_class {
+ 	DTV_TRAP_LDAPUR,      /* ldapur, ldapurb, ldapurh, ldapursb, ldapursh */
+ 	DTV_TRAP_STLUR,       /* stlur, stlurb, stlurh */
+ 	DTV_TRAP_PSTATE,      /* mrs/msr of the S3_3_c4_c2_5/6/7 state */
++	DTV_TRAP_SB,          /* sb, the speculation barrier (FEAT_SB) */
+ 	DTV_TRAP_UNKNOWN,     /* not emulated: becomes SIGILL */
+ 	DTV_TRAP_COUNT
+ };
+@@ -1220,6 +1221,7 @@ static const char * const dtv_trap_names[DTV_TRAP_COUNT] = {
+ 	"ldapur",
+ 	"stlur",
+ 	"mrs/msr state",
++	"sb",
+ 	"sigill"
+ };
+ 
+@@ -1457,6 +1459,17 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 	} else if ((instr & 0xFFFFC000) == 0xDAC10000 || (instr & 0xFFFFF800) == 0xDAC14000) {
+ 		/* pac/aut/xpac register forms: keys disabled, the identity */
+ 		cls = DTV_TRAP_PAC_REG;
++	} else if (instr == 0xD50330FF) {
++		/*
++		 * sb -> nothing more than the trap itself (DarwinTV, M27).  FEAT_SB
++		 * is ARMv8.5 and the Cortex-A76 takes the word as undefined; macOS
++		 * 27's dyld runs it with no feature check, after `msr DIT, #1`, in
++		 * _timingsafe_enable_if_supported.  Taking this exception and
++		 * returning from it are context synchronization events, the
++		 * barrier a core without FEAT_SB offers at this point; whether that
++		 * stops speculation as SB does is the core's, not this fallback's.
++		 */
++		cls = DTV_TRAP_SB;
+ 	} else {
+ 		return FALSE;
+ 	}
+-- 
+2.52.0
+

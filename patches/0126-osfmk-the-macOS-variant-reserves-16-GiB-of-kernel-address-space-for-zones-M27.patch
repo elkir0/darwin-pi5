@@ -1,0 +1,53 @@
+From 87fd0bbe023724b590a2d1348131a498595effcd Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 18:41:39 -0400
+Subject: [PATCH] osfmk: the macOS variant reserves 16 GiB of kernel address
+ space for zones (M27)
+
+The macOS variant is a kernel of the embedded platform: its kernel address
+space runs from -128 GiB to -16 GiB and holds the physical aperture, which is
+as large as the RAM.  The zones claim ZONE_MAP_VA_SIZE (24 GiB) of it at
+start-up.  A QEMU guest that carries macOS 27.2.1's root as a RAM disk (its
+shared cache alone is 7.2 GB) needs about 13 GiB of RAM; then 20 GiB of
+address space is left and the claim panics:
+
+  kmem_range_init: vm_map_store_lookup_hole() failing for claim zones,
+  hole 0x4b7fdc000 < size 0x600000000 (m27-b1)
+
+In the macOS variant the claim is 16 GiB, still twice the memory the zones
+may wire (ZONE_MAP_MAX, 8 GiB).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/kern/zalloc.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+index 9edf8c5..2952412 100644
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -172,8 +172,20 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
+ #define ZONE_MAP_VA_SIZE        (128ULL << 30)
+ #else
+ #define ZONE_MAP_MAX            (8ULL << 30)
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV, the macOS 27 route: the macOS variant is an embedded kernel, whose
++ * kernel address space (-128 GiB to -16 GiB) also holds the physical aperture,
++ * as large as the RAM.  A guest with a RAM disk large enough for macOS 27's
++ * root (13 GiB) leaves 20 GiB of it, and the 24 GiB claim of the zones panics
++ * in kmem_range_init() (m27-b1).  16 GiB of address space is still twice the
++ * memory the zones may wire (ZONE_MAP_MAX).
++ */
++#define ZONE_MAP_VA_SIZE        (16ULL << 30)
++#else
+ #define ZONE_MAP_VA_SIZE        (24ULL << 30)
+ #endif
++#endif
+ 
+ __enum_closed_decl(zm_len_t, uint16_t, {
+ 	ZM_CHUNK_FREE           = 0x0,
+-- 
+2.52.0
+

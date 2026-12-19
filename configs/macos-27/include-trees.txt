@@ -1,0 +1,176 @@
+# Whole trees a macOS 27 root carries (tools.rootimage.closure --include-file; a trailing / is a tree).
+# opendirectoryd cannot open /Local/Default without its modules and configurations (m27-b9, m27-b10).
+/System/Library/OpenDirectory/
+# the mount helpers' bundles (mount_hfs, mount_apfs, fsck)
+/System/Library/Filesystems/hfs.fs/
+/System/Library/Filesystems/apfs.fs/
+# the directory's PlistFile module formats numbers through ICU; without its data no lookup answered, not even
+# root's (m27-b23; with it and the next two, m27-b24: every getpwnam answers, the ten exit(78) services run)
+/usr/share/icu/
+# Open Directory's account-policy helper (the 13.5 route's m5-v25c: no authentication without it)
+/System/Library/PrivateFrameworks/AccountPolicy.framework/
+# the login chain the 13.5 route opened a session with (m5-v25p, m5-v25q): PAM's modules, the SecurityAgent
+# mechanisms, LoginUIKit and the authorization database
+/usr/lib/pam/
+/System/Library/CoreServices/SecurityAgentPlugins/
+/System/Library/PrivateFrameworks/LoginUIKit.framework/
+/System/Library/Security/
+# the time zones and the bundle the Dock force-unwraps (m5-v25v)
+/usr/share/zoneinfo.default/
+/usr/share/zoneinfo
+/System/Library/LocationBundles/TimeZone.bundle/
+# the sandbox profiles: WindowServer's set-up enters com.apple.WindowServer.sb (which imports system.sb) before
+# _SLXServer and exits 1 when sandbox_init_with_parameters fails (the 13.5 route's m5-v19g; m27-b28)
+/System/Library/Sandbox/Profiles/
+/usr/share/sandbox/
+# CoreAnimation's shaders: WindowServer's render server makes its Metal context from QuartzCore's
+# Resources/default.metallib and asserts "metallib_url != nil" (ogl_metal.mm:4076) when the file is not on disk;
+# QuartzCore's code is in the dyld cache, its framework directory is not (m27-b59, m27-b60: 16 SIGABRT, Q144).
+# The volume's copy and the cryptex's share the same AIR slice (cputype 0x1000017), the one our device compiles.
+/System/Library/Frameworks/QuartzCore.framework/
+# the MPS bundles' default.metallib: SkyLight's window effects abort in MPSDevice::GetLibrary without them
+# (the 13.5 route's m5-v25v)
+/System/Library/Frameworks/MetalPerformanceShaders.framework/
+# AppKit's built-in appearances (Aqua.car, the SystemAppearance catalogue): +[NSAppearance _initializeCoreUI]
+# raises "Critical error: required built-in appearance SystemAppearance not found" without them, and loginwindow
+# aborts on the uncaught NSInternalInconsistencyException (m27-b61: 16 SIGABRT)
+/System/Library/CoreServices/SystemAppearance.bundle/
+# CoreFoundation's own bundle directory: lsd (19 times) and systemstatusd (twice) die of SIGSEGV in every boot
+# without it, at CoreFoundation+0x15c384 under _CFBundleGetInfoDictionary, from _CFBundleCopyBundleLocalizations
+# (LaunchServices in lsd, Foundation's resource lookup in systemstatusd): CF builds a bundle from that path
+# for its localizations and dereferences the null result; its code is in the dyld cache, the directory is not
+# (m27-b63, m27-b64; the 13.5 route's m5-v25, lsd and UVCAssistant)
+/System/Library/Frameworks/CoreFoundation.framework/
+# LaunchServices' default icons and document types: lsd answers "Error -43 registering path
+# /System/Library/CoreServices/CoreTypes.bundle" and cannot read its Exceptions.plist at every start (m27-b64),
+# and the 13.5 route's SecurityAgent aborted in NSISIconImageRepGetCGImage without it (m5-v22z)
+/System/Library/CoreServices/CoreTypes.bundle/
+# The bundle directories of the frameworks a daemon looks up by identifier at run time. Inside storagekitd,
+# -[DMManager initWithSK_DM_Delegate:] (DiskManagement+0x42e98) keeps its direct session only when
+# getUserCurrentLocalization() answers, which needs +[NSBundle bundleWithIdentifier:@"com.apple.DiskManagement"]
+# to find the framework's Info.plist; without it the framework opens an XPC session to
+# com.apple.storagekitd.dm, the daemon's own endpoint, storagekitd waits for itself, and every other client of
+# that endpoint waits with it (loginwindow's UserInfo, authd: no authentication ever started). -[SKBaseManager
+# init] asks the same way for "com.apple.Cocoa". Their code is in the dyld cache, their directories are not
+# (m27-b66, m27-b67; read in the cache and compared with the journal of a 27.0.1 host)
+/System/Library/Frameworks/Cocoa.framework/
+/System/Library/PrivateFrameworks/DiskManagement.framework/
+/System/Library/PrivateFrameworks/StorageKit.framework/
+# The bundle directories of the frameworks the login screen links. SecurityAgent, which authd launches for
+# loginwindow's first authentication, aborts a second after its start (m27-b68, 16 times) in AppKit's
+# _NSLocateKitBundle: +[NSBundle bundleWithIdentifier:@"com.apple.AppKit"] answers nil, no candidate loads, and
+# AppKit fails with "Can't find AppKit resources." (NSApplication.m:8364; read in the cache at the frames of the
+# crash). None of the eighteen directories was in the root; the seventeen after AppKit are the frameworks in
+# SecurityAgent's load commands whose Resources the volume holds (28 MiB together)
+/System/Library/Frameworks/AppKit.framework/
+/System/Library/Frameworks/Foundation.framework/
+/System/Library/Frameworks/Carbon.framework/
+/System/Library/Frameworks/CoreGraphics.framework/
+/System/Library/Frameworks/DirectoryService.framework/
+/System/Library/Frameworks/IOKit.framework/
+/System/Library/Frameworks/OpenDirectory.framework/
+/System/Library/Frameworks/SecurityInterface.framework/
+/System/Library/Frameworks/UniformTypeIdentifiers.framework/
+/System/Library/PrivateFrameworks/BiomeLibrary.framework/
+/System/Library/PrivateFrameworks/IconServices.framework/
+/System/Library/PrivateFrameworks/LocalAuthenticationCredentialServices.framework/
+/System/Library/PrivateFrameworks/LocalAuthenticationUI.framework/
+/System/Library/PrivateFrameworks/MobileKeyBag.framework/
+/System/Library/PrivateFrameworks/PlatformSSO.framework/
+/System/Library/PrivateFrameworks/Sharing.framework/
+/System/Library/PrivateFrameworks/SoftLinking.framework/
+/System/Library/PrivateFrameworks/login.framework/
+# The wallpaper of a session on macOS 27: the Dock no longer draws it, WallpaperAgent has it drawn by an
+# ExtensionKit extension, and has "No valid extension" without WallpaperImageExtension.appex; the default image
+# is DefaultDesktop.heic, a link to an HEVC aerial (.default/DefaultAerial.heic) that VCPHEVC.bundle decodes in
+# software; WallpaperExtensionKit.framework holds a default.metallib, as QuartzCore's does. The seven frameworks'
+# code is in the dyld cache, their directories are not (read in the binaries' strings; the lab/paths.txt names
+# the two image files)
+/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/
+/System/Library/Video/Plug-Ins/VCPHEVC.bundle/
+/System/Library/PrivateFrameworks/Wallpaper.framework/
+/System/Library/PrivateFrameworks/WallpaperAnalytics.framework/
+/System/Library/PrivateFrameworks/WallpaperExtensionKit.framework/
+/System/Library/PrivateFrameworks/WallpaperFoundation.framework/
+/System/Library/PrivateFrameworks/WallpaperServices.framework/
+/System/Library/PrivateFrameworks/WallpaperSettingsUI.framework/
+/System/Library/PrivateFrameworks/WallpaperTypes.framework/
+# SF Symbols' catalog: the login screen of macOS 27 (LoginUIKit's LUI2NetworkStatusViewController) asks for the
+# system image of the network status; SFSymbols writes "has no CoreGlyphs bundle" and AppKit asserts "NSImage
+# requested a variant from a symbol that wasn't found in the asset catalog" (SecurityAgent, 7 SIGABRT in m27-b72).
+# The two links of CoreServices are how the rest of the system names the bundles; the framework's code is in the
+# dyld cache, its Resources are not
+/System/Library/PrivateFrameworks/SFSymbols.framework/
+/System/Library/CoreServices/CoreGlyphs.bundle
+/System/Library/CoreServices/CoreGlyphsPrivate.bundle
+# The avatar of a user on the login screen of macOS 27: LoginUIKit draws it with AvatarKit, which loads the
+# Memoji poses and materials from the Resources of AvatarKitContent (bundle "com.apple.AvatarKitContent", its
+# `_memojiAssetsURL`) and renders them with VFX (its default.metallib, the BRDF and the lighting it names in
+# its own Resources). Without the five directories AvatarKit writes "`contentFrameworkBundle` is NULL",
+# "`_contentFrameworkResourcesURL` is NULL" and "`_memojiAssetsURL` is NULL", launchd taints VFX's bundle
+# "missing root", and SecurityAgent dies of SIGSEGV 35 seconds after "Showing user list and focusing on user",
+# releasing a nil object in swift_release under VFX (m27-b74). Their code is in the dyld cache, 68 MiB of
+# Resources are not. With them the agent still dies there, four seconds after the user list, after AvatarKit's
+# "[Cache] Shared cache is not writable" (m27-b75): Q158 stays open; the trees are what AvatarKit reads
+/System/Library/PrivateFrameworks/AvatarKit.framework/
+/System/Library/PrivateFrameworks/AvatarKitContent.framework/
+/System/Library/PrivateFrameworks/VFX.framework/
+/System/Library/PrivateFrameworks/VFXAssets.framework/
+/System/Library/PrivateFrameworks/VFXBase.framework/
+# xprotectd, which launchd keeps alive, loads DataDetectorsCore softly and writes "The DataDetectorsCore
+# framework's library couldn't be loaded from (null)" twenty seconds into each of its runs, then exits with 1
+# (28 launches in ten minutes of m27-b78). The framework's code is in the dyld cache, its directory is not in
+# the root; the tree is its Resources (the detector caches), PlugIns and XPCServices
+/System/Library/PrivateFrameworks/DataDetectorsCore.framework/
+# coreduetd aborts at each of its launches on "-[NSURL initFileURLWithPath:]: nil string parameter" (17 in
+# m27-b78, 15 in m27-b79): it asks its own framework's bundle for the system's event streams
+# ([NSBundle bundleForClass:] pathForResource:ofType:, CoreDuet+0x527c, then fileURLWithPath: at +0x52a0) and logs
+# "Unable to determine system event stream plist path." when the bundle's Resources are not on disk. The tree
+# /System/Library/DuetKnowledgeBase, which CoreDuet also names, changed nothing (m27-b79). The framework's code
+# is in the dyld cache; its Resources (com.apple.coreduet.systemevents.plist, Policies/, the data models) are not
+/System/Library/PrivateFrameworks/CoreDuet.framework/
+# coreduetd's last abort follows the fault "(PeopleSuggester) Failed to stat plist named
+# com.apple.PeopleSuggester.Config.Default" (m27-b80, 04:33:11): the file is a resource of another framework (2.2 MiB
+# with its models), on the volume and not in the root
+/System/Library/PrivateFrameworks/PeopleSuggester.framework/
+# The Dock logs "CoreUI: -[CUIDesignLibraryCatalog catalogForDesignSystem:colorScheme:contrast:styling:]
+# Couldn't locate catalog at path '/System/Library/CoreServices/DesignLibrary-macOS.bundle'" (the path of Q162, which
+# no volume holds: m27-b84, m27-b85). The catalogue is a resource of CoreUI itself,
+# PrivateFrameworks/CoreUI.framework/Versions/A/Resources/DesignLibrary-macOS.bundle (1 MiB, 20 files with the
+# framework's plists and its metallib), on the volume and not in the root: the framework's code is in the dyld cache
+/System/Library/PrivateFrameworks/CoreUI.framework/
+# WallpaperAgent dies of SIGABRT on a Swift cast, "Could not cast value of type '_NSXPCDistantObject' to
+# 'ExtensionFoundation._EXDiscoveryServiceProtocol'" (m27-b85, 07:53:31): the framework's bundle holds the XPC service
+# that answers it (XPCServices/extensionkitservice.xpc, "Discovery" in its Info.plist), and launchd registers the
+# services of a bundle only when the bundle is in the root (its "bundle … tainted with reason missing root" lines).
+# PrivateFrameworks/ExtensionFoundation.framework is a link to this tree
+/System/Library/Frameworks/ExtensionFoundation.framework/
+# containermanagerd answered 149 (INVALID_CONFIG_FILE) to every container query of m27-b78 and m27-b79 (114 of the
+# 25 minutes), which libsystem_secinit does not survive: WallpaperAgent exits with 1 from its own start (ten times
+# in m27-b79, Q164). The daemon reads the classes of containers from configuration plists (Containers.plist,
+# Container.Class.*, Container.Global.*) that it looks for in a directory it names itself,
+# "/System/Library/PrivateFrameworks/ContainerManagerCommon.framework/Versions/A/Resources" (+0x7caa8), and
+# "Config file invalid" is built with the type 149 (+0x69ca4). The framework's code is in the dyld cache; its 31
+# configuration plists (120 KiB) are not
+/System/Library/PrivateFrameworks/ContainerManagerCommon.framework/
+# WallpaperAgent finds no extension to draw the desktop with: "Found 0 Wallpaper extensions at initialization time"
+# after "The connection to service with pid -1 named (null) was invalidated" (m27-b86, 08:37:27, four minutes after
+# it connected to ExtensionFoundation's discovery service), although WallpaperImageExtension.appex is in the root
+# (above); the wallpaper is never drawn. The root holds none of the 67 descriptors of ExtensionKit's extension
+# points (.appexpt files, 0.3 MiB), data the closure does not follow; the tree is here for a boot to measure
+/System/Library/ExtensionKit/ExtensionPoints/
+# dmd, launched since m27-b86 for the Dock's look-ups of com.apple.dmd.policy, ends on each request with SIGABRT:
+# "CoreData: Cannot load NSManagedObjectModel. nil is an illegal URL parameter" (twice in m27-b86). Its two models
+# are resources of DeviceManagement.framework (Versions/A/Resources/DMDConfigurationDatabaseModel.momd and
+# DMDEffectivePolicies.momd, 12 files with the framework's, 0.2 MiB), whose code is in the dyld cache
+/System/Library/PrivateFrameworks/DeviceManagement.framework/
+# iconservicesagent fails a precondition of RenderBox and aborts (SIGABRT) right after "[IconRendering:ICREnvironment]
+# Could not retrieve bundle version for IconRendering!" (m27-b84 to m27-b86, at the Dock's first request of an icon,
+# which then logs "Failed to generate image" and "DockUtilCreateImageFromBinding: CGImageForImageDescriptor failed").
+# The code of IconRendering, RenderBox, IconFoundation and IconServices is in the dyld cache; their directories are
+# not in the root: the metallibs of the first two (WindowServer asserted on QuartzCore's the same way, m27-b59) and
+# the Assets.car of the third
+/System/Library/PrivateFrameworks/IconRendering.framework/
+/System/Library/PrivateFrameworks/RenderBox.framework/
+/System/Library/PrivateFrameworks/IconFoundation.framework/
+/System/Library/PrivateFrameworks/IconServices.framework/

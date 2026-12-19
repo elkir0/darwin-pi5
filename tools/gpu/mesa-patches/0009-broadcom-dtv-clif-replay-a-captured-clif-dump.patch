@@ -1,0 +1,642 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Tue, 8 Dec 2026 17:45:00 -0400
+Subject: [PATCH 9/9] broadcom: add dtv-clif host tool to replay captured CLIF dumps
+
+Add a `dtv-clif` choice to the `tools` option so a softpipe-only host
+build can build the Broadcom CLE decoder, per-version CLIF packet
+dumpers (V3D 4.2 and 7.1), `clif_dump.c`, and a standalone replay tool
+`src/broadcom/clif/dtv_clif_replay.c` without enabling the rest of
+`src/broadcom` or requiring libdrm.
+
+`dtv-clif` parses a CLIF dump (either stripped or directly from a raw
+UART log with `MESA: info: ` lines interleaved with console noise),
+reconstructs the BOs and `drm_v3d_submit_cl` in memory, and invokes
+Mesa's own `clif_dump()` with a real XML packet spec to decode V3D
+control lists offline.
+
+Generated-by: LLM
+---
+diff --git a/meson.build b/meson.build
+index ea86c99..8f422e2 100644
+--- a/meson.build
++++ b/meson.build
+@@ -122,6 +122,7 @@ if with_tools.contains('all')
+     'asahi',
+     'dlclose-skip',
+     'drm-shim',
++    'dtv-clif',
+     'etnaviv',
+     'freedreno',
+     'glsl',
+diff --git a/meson.options b/meson.options
+index f3b9e88..539f9e0 100644
+--- a/meson.options
++++ b/meson.options
+@@ -564,7 +564,7 @@ option(
+   'tools',
+   type : 'array',
+   value : [],
+-  choices : ['amd', 'asahi', 'dlclose-skip', 'drm-shim', 'etnaviv', 'freedreno',  
++  choices : ['amd', 'asahi', 'dlclose-skip', 'drm-shim', 'dtv-clif', 'etnaviv', 'freedreno',  
+              'gamma', 'glsl', 'imagination', 'intel', 'intel-ui', 'lima', 'nir',
+              'nouveau', 'panfrost', 'zink', 'all'],
+   description : 'List of tools to build. (Note: `intel-ui` selects `intel`)',
+diff --git a/src/broadcom/clif/dtv_clif_replay.c b/src/broadcom/clif/dtv_clif_replay.c
+new file mode 100644
+index 0000000..da797b5
+--- /dev/null
++++ b/src/broadcom/clif/dtv_clif_replay.c
+@@ -0,0 +1,433 @@
++/*
++ * Copyright © 2026 DarwinTV contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++
++#include <ctype.h>
++#include <errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "drm-uapi/v3d_drm.h"
++#include "broadcom/clif/clif_dump.h"
++#include "broadcom/common/v3d_device_info.h"
++#include "util/log.h"
++
++struct replay_bo {
++        char *name;
++        uint32_t offset, cap, max_end;
++        uint8_t *data;
++};
++
++struct replay_job {
++        struct replay_bo *bos, *cur_bo;
++        size_t count, cap;
++        uint32_t cur_off;
++        bool in_binary, has_add_bin;
++        int add_mode, add_step; /* 0 = none, 1 = bin, 2 = render */
++        struct drm_v3d_submit_cl submit;
++};
++
++static const char *
++skip_ws(const char *s)
++{
++        while (*s == ' ' || *s == '\t') s++;
++        return s;
++}
++
++static bool
++parse_u32(const char *s, const char *end, int base, uint32_t *out)
++{
++        if (end <= s) return false;
++        uint64_t val = 0;
++        for (const char *p = s; p < end; p++) {
++                unsigned char c = (unsigned char)*p;
++                unsigned d = (c >= '0' && c <= '9') ? (unsigned)(c - '0')
++                           : (base == 16 && (c | 32) >= 'a' && (c | 32) <= 'f') ? (unsigned)((c | 32) - 'a' + 10)
++                           : 99u;
++                if (d >= (unsigned)base || (val = val * (unsigned)base + d) > UINT32_MAX) return false;
++        }
++        *out = (uint32_t)val;
++        return true;
++}
++
++static struct replay_bo *
++job_find_bo(const struct replay_job *job, const char *name, size_t len)
++{
++        for (size_t i = 0; i < job->count; i++)
++                if (strlen(job->bos[i].name) == len && memcmp(job->bos[i].name, name, len) == 0)
++                        return &job->bos[i];
++        return NULL;
++}
++
++static bool
++bo_ensure_cap(struct replay_bo *bo, uint32_t need)
++{
++        if (need <= bo->cap) return true;
++        uint64_t ncap = bo->cap ? bo->cap : 4096u;
++        while (ncap < need) ncap *= 2;
++        if (ncap > UINT32_MAX) ncap = need;
++        uint8_t *p = realloc(bo->data, (size_t)ncap);
++        if (!p) return false;
++        memset(p + bo->cap, 0, (size_t)(ncap - bo->cap));
++        bo->data = p;
++        bo->cap = (uint32_t)ncap;
++        return true;
++}
++
++static void
++job_free(struct replay_job *job)
++{
++        for (size_t i = 0; i < job->count; i++) { free(job->bos[i].name); free(job->bos[i].data); }
++        free(job->bos);
++        memset(job, 0, sizeof(*job));
++}
++
++static bool
++try_write_data_line(struct replay_job *job, const char *s, size_t lineno)
++{
++        for (const char *p = skip_ws(s); *p; p = skip_ws(p)) {
++                if (p[0] != '0' || p[1] != 'x') return true;
++                const char *st = p + 2;
++                p = st;
++                while (isxdigit((unsigned char)*p)) p++;
++                if ((p - st != 8 && p - st != 2) || (*p && *p != ' ' && *p != '\t')) return true;
++        }
++        if (!job->cur_bo || !job->in_binary) return true;
++        struct replay_bo *bo = job->cur_bo;
++        for (const char *p = skip_ws(s); *p; p = skip_ws(p)) {
++                const char *st = p + 2;
++                p = st;
++                while (isxdigit((unsigned char)*p)) p++;
++                uint32_t val = 0, n = (p - st == 8) ? 4u : 1u;
++                if (!parse_u32(st, p, 16, &val) || job->cur_off > UINT32_MAX - n ||
++                    !bo_ensure_cap(bo, job->cur_off + n)) {
++                        fprintf(stderr, "dtv-clif: line %zu: data write failed\n", lineno);
++                        return false;
++                }
++                for (uint32_t i = 0; i < n; i++)
++                        bo->data[job->cur_off + i] = (uint8_t)((val >> (8 * i)) & 0xffu);
++                job->cur_off += n;
++                if (job->cur_off > bo->max_end) bo->max_end = job->cur_off;
++        }
++        return true;
++}
++
++static bool
++parse_address(const struct replay_job *job, const char *s, uint32_t *out)
++{
++        if (strcmp(s, "[null]") == 0) { *out = 0; return true; }
++        if (strncmp(s, "/* XXX: BO unknown */", 21) == 0) {
++                const char *p = skip_ws(s + 21);
++                return p[0] == '0' && p[1] == 'x' && parse_u32(p + 2, p + strlen(p), 16, out);
++        }
++        const char *rb = (*s == '[') ? strchr(s + 1, ']') : NULL;
++        const char *plus = rb ? strstr(s + 1, "+0x") : NULL;
++        struct replay_bo *bo = (rb && plus && plus < rb)
++                ? job_find_bo(job, s + 1, (size_t)(plus - (s + 1))) : NULL;
++        uint32_t off = 0, caddr = 0;
++        if (!bo || !parse_u32(plus + 3, rb, 16, &off) || (uint64_t)bo->offset + off > UINT32_MAX)
++                return false;
++        uint32_t addr = bo->offset + off;
++        const char *p = skip_ws(rb + 1);
++        if (*p) {
++                if (p[0] != '/' || p[1] != '*') return false;
++                p = skip_ws(p + 2);
++                if (p[0] != '0' || p[1] != 'x') return false;
++                const char *st = p + 2, *e = st;
++                while (isxdigit((unsigned char)*e)) e++;
++                p = skip_ws(e);
++                if (!parse_u32(st, e, 16, &caddr) || p[0] != '*' || p[1] != '/' ||
++                    *skip_ws(p + 2) || caddr != addr)
++                        return false;
++        }
++        *out = addr;
++        return true;
++}
++
++static bool
++parse_bracket_comment(const char *p, const char *bo_name, const char **off_s, const char **rb_out)
++{
++        p = skip_ws(p);
++        if (p[0] != '/' || p[1] != '*') return false;
++        p = skip_ws(p + 2);
++        const char *rb = (*p == '[') ? strchr(p + 1, ']') : NULL;
++        const char *plus = rb ? strstr(p + 1, "+0x") : NULL;
++        if (!rb || !plus || plus >= rb) return false;
++        size_t nlen = (size_t)(plus - (p + 1));
++        const char *tail = skip_ws(rb + 1);
++        if (strlen(bo_name) != nlen || memcmp(bo_name, p + 1, nlen) != 0 ||
++            tail[0] != '*' || tail[1] != '/' || *skip_ws(tail + 2))
++                return false;
++        *off_s = plus + 3;
++        *rb_out = rb;
++        return true;
++}
++
++static bool
++dump_job(struct replay_job *job, int job_idx, uint8_t ver, bool pretty, bool nobin)
++{
++        for (size_t i = 0; i < job->count; i++) {
++                struct replay_bo *bo = &job->bos[i];
++                uint64_t sz = ((bo->max_end < 4096u ? 4096ull : bo->max_end) + 4095ull) & ~4095ull;
++                if (sz > UINT32_MAX || !bo_ensure_cap(bo, (uint32_t)sz)) {
++                        fprintf(stderr, "dtv-clif: job %d: out of memory\n", job_idx);
++                        return false;
++                }
++                bo->max_end = (uint32_t)sz;
++        }
++        printf("# job %d\n", job_idx);
++        fflush(stdout);
++        struct v3d_device_info devinfo = { .ver = ver };
++        struct log_stream *stream = mesa_log_streami();
++        struct clif_dump *clif = clif_dump_init(&devinfo, stream, pretty, nobin);
++        for (size_t i = 0; i < job->count; i++)
++                clif_dump_add_bo(clif, job->bos[i].name, job->bos[i].offset,
++                                 job->bos[i].max_end, job->bos[i].data);
++        clif_dump(clif, &job->submit);
++        clif_dump_destroy(clif);
++        mesa_log_stream_destroy(stream);
++        return true;
++}
++
++static char *
++read_all(const char *path)
++{
++        FILE *fp = strcmp(path, "-") == 0 ? stdin : fopen(path, "rb");
++        if (!fp) { fprintf(stderr, "dtv-clif: cannot open %s: %s\n", path, strerror(errno)); return NULL; }
++        size_t cap = 65536, len = 0;
++        char *buf = malloc(cap);
++        while (buf) {
++                if (len + 4097 > cap) {
++                        char *nb = realloc(buf, cap *= 2);
++                        if (!nb) { free(buf); buf = NULL; break; }
++                        buf = nb;
++                }
++                size_t n = fread(buf + len, 1, 4096, fp);
++                len += n;
++                if (n < 4096) { if (ferror(fp)) { free(buf); buf = NULL; } break; }
++        }
++        if (fp != stdin) fclose(fp);
++        if (!buf) { fprintf(stderr, "dtv-clif: failed reading %s\n", path); return NULL; }
++        /* A UART capture can hold NUL bytes (the line noise of a power-on):
++         * make them visible characters so that the line walk does not stop
++         * at the first one. */
++        for (size_t i = 0; i < len; i++)
++                if (buf[i] == '\0') buf[i] = '?';
++        buf[len] = '\0';
++        return buf;
++}
++
++static bool
++err_line(size_t lineno, const char *msg)
++{
++        fprintf(stderr, "dtv-clif: line %zu: %s\n", lineno, msg);
++        return false;
++}
++
++int
++main(int argc, char **argv)
++{
++        uint8_t ver = 71;
++        int target_job = -1;
++        bool pretty = true, nobin = false;
++        const char *path = NULL;
++
++        for (int i = 1; i < argc; i++) {
++                if (strcmp(argv[i], "--ver") == 0 && i + 1 < argc) {
++                        const char *v = argv[++i];
++                        if (strcmp(v, "42") == 0) ver = 42;
++                        else if (strcmp(v, "71") == 0) ver = 71;
++                        else { fprintf(stderr, "dtv-clif: unsupported --ver %s\n", v); return 2; }
++                } else if (strcmp(argv[i], "--job") == 0 && i + 1 < argc) {
++                        uint32_t j = 0;
++                        const char *s = argv[++i];
++                        if (!parse_u32(s, s + strlen(s), 10, &j) || j > INT32_MAX) {
++                                fprintf(stderr, "dtv-clif: invalid --job %s\n", s); return 2;
++                        }
++                        target_job = (int)j;
++                } else if (strcmp(argv[i], "--clif") == 0) pretty = false;
++                else if (strcmp(argv[i], "--nobin") == 0) nobin = true;
++                else if ((argv[i][0] == '-' && argv[i][1] != '\0') || path) { path = NULL; break; }
++                else path = argv[i];
++        }
++        if (!path) {
++                fprintf(stderr, "Usage: dtv-clif [--ver 42|71] [--job N] [--clif] [--nobin] FILE\n");
++                return 2;
++        }
++
++        setenv("MESA_LOG", "file", 1);
++        setenv("MESA_LOG_FILE", "/dev/fd/1", 1);
++        setenv("MESA_LOG_PREFIX", "", 1);
++        setenv("MESA_LOG_LEVEL", "info", 1);
++        unsetenv("MESA_LOG_FILE_AUTO");
++
++        char *raw = read_all(path);
++        if (!raw) return 1;
++
++        bool has_mesa = strstr(raw, "MESA: info: ") != NULL, in_job = false;
++        struct replay_job job = {0};
++        int job_idx = 0, decoded = 0, rc = 1;
++        size_t lineno = 0;
++
++        for (char *cur = raw; *cur; ) {
++                lineno++;
++                char *nl = strchr(cur, '\n'), *line = cur;
++                cur = nl ? (*nl = '\0', nl + 1) : cur + strlen(cur);
++                if (has_mesa) {
++                        char *tag = strstr(line, "MESA: info: ");
++                        if (!tag) continue;
++                        line = tag + 12;
++                }
++                size_t len = strlen(line);
++                while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ' || line[len - 1] == '\t'))
++                        line[--len] = '\0';
++                const char *s = skip_ws(line);
++                if (!*s || *s == '#') continue;
++
++                if (in_job && job.add_mode) {
++                        uint32_t v = 0;
++                        bool ok = (job.add_mode == 1 && job.add_step == 3)
++                                ? parse_u32(s, s + strlen(s), 10, &v)
++                                : parse_address(&job, s, &v);
++                        if (!ok) { err_line(lineno, "malformed submit value"); goto out; }
++                        if (job.add_mode == 1) {
++                                uint32_t *dst[5] = { &job.submit.bcl_start, &job.submit.bcl_end,
++                                                     &job.submit.qma, &job.submit.qms, &job.submit.qts };
++                                *dst[job.add_step++] = v;
++                                if (job.add_step == 5) { job.has_add_bin = true; job.add_mode = 0; }
++                        } else {
++                                if (job.add_step == 0) job.submit.rcl_start = v;
++                                else if (job.add_step == 1) job.submit.rcl_end = v;
++                                else {
++                                        if (job.has_add_bin && v != job.submit.qma) {
++                                                err_line(lineno, "render qma mismatch"); goto out;
++                                        }
++                                        job.submit.qma = v;
++                                        job.add_mode = 0;
++                                }
++                                job.add_step++;
++                        }
++                        continue;
++                }
++                if (*s != '@') {
++                        if (in_job && !try_write_data_line(&job, s, lineno)) goto out;
++                        continue;
++                }
++
++                if (strncmp(s, "@createbuf_aligned", 18) == 0 && (s[18] == ' ' || s[18] == '\t')) {
++                        const char *p = skip_ws(s + 18), *ae = p;
++                        while (*ae && *ae != ' ' && *ae != '\t') ae++;
++                        const char *name = skip_ws(ae), *last = NULL;
++                        uint32_t align = 0, off = 0;
++                        for (const char *q = name; (q = strstr(q, "_0x")) != NULL; q += 3) last = q;
++                        if (!parse_u32(p, ae, 10, &align) || !align || !*name || strpbrk(name, " \t") ||
++                            !last || !parse_u32(last + 3, name + strlen(name), 16, &off)) {
++                                err_line(lineno, "malformed @createbuf_aligned"); goto out;
++                        }
++                        if (!in_job) { job_free(&job); in_job = true; }
++                        if (job_find_bo(&job, name, strlen(name))) {
++                                err_line(lineno, "duplicate buffer"); goto out;
++                        }
++                        if (job.count == job.cap) {
++                                size_t ncap = job.cap ? job.cap * 2 : 16;
++                                struct replay_bo *nb = realloc(job.bos, ncap * sizeof(*nb));
++                                if (!nb) goto out;
++                                job.bos = nb;
++                                job.cap = ncap;
++                        }
++                        struct replay_bo *bo = &job.bos[job.count++];
++                        *bo = (struct replay_bo){ .name = strdup(name), .offset = off };
++                        if (!bo->name) goto out;
++                        job.cur_bo = NULL;
++                        job.in_binary = false;
++                } else if (!in_job) {
++                        err_line(lineno, "directive outside job"); goto out;
++                } else if (strncmp(s, "@buffer", 7) == 0 && (s[7] == ' ' || s[7] == '\t')) {
++                        const char *name = skip_ws(s + 7);
++                        job.cur_bo = (*name && !strpbrk(name, " \t")) ? job_find_bo(&job, name, strlen(name)) : NULL;
++                        if (!job.cur_bo) { err_line(lineno, "unknown @buffer"); goto out; }
++                        job.in_binary = false;
++                } else if (strncmp(s, "@format binary", 14) == 0 && (s[14] == ' ' || s[14] == '\t')) {
++                        const char *os = NULL, *rb = NULL;
++                        uint32_t off = 0;
++                        if (!job.cur_bo || !parse_bracket_comment(s + 14, job.cur_bo->name, &os, &rb) ||
++                            !parse_u32(os, rb, 16, &off)) {
++                                err_line(lineno, "malformed @format binary"); goto out;
++                        }
++                        job.cur_off = off;
++                        job.in_binary = true;
++                } else if (strncmp(s, "@format blank", 13) == 0 && (s[13] == ' ' || s[13] == '\t')) {
++                        const char *p = skip_ws(s + 13), *ne = p, *os = NULL, *rb = NULL, *dots = NULL;
++                        while (*ne >= '0' && *ne <= '9') ne++;
++                        uint32_t cnt = 0, a = 0, b = 0;
++                        if (!job.cur_bo || !parse_u32(p, ne, 10, &cnt) ||
++                            !parse_bracket_comment(ne, job.cur_bo->name, &os, &rb) ||
++                            !(dots = strstr(os, "..0x")) || dots >= rb ||
++                            !parse_u32(os, dots, 16, &a) || !parse_u32(dots + 4, rb, 16, &b) ||
++                            b < a || (uint64_t)(b - a) + 1ull != cnt || b == UINT32_MAX) {
++                                err_line(lineno, "malformed @format blank"); goto out;
++                        }
++                        uint32_t end = b + 1u;
++                        if (a < job.cur_bo->cap)
++                                memset(job.cur_bo->data + a, 0, (end < job.cur_bo->cap ? end : job.cur_bo->cap) - a);
++                        if (end > job.cur_bo->max_end) job.cur_bo->max_end = end;
++                        job.in_binary = false;
++                } else if ((strncmp(s, "@format ctrllist", 16) == 0 && (!s[16] || s[16] == ' ' || s[16] == '\t')) ||
++                           strncmp(s, "@format shadrec_", 16) == 0 || strcmp(s, "@wait_bin_all_cores") == 0) {
++                        job.in_binary = false;
++                } else if (strncmp(s, "@add_bin", 8) == 0 && strcmp(skip_ws(s + 8), "0") == 0) {
++                        job.in_binary = false; job.add_mode = 1; job.add_step = 0;
++                } else if (strncmp(s, "@add_render", 11) == 0 && strcmp(skip_ws(s + 11), "0") == 0) {
++                        job.in_binary = false; job.add_mode = 2; job.add_step = 0;
++                } else if (strcmp(s, "@wait_render_all_cores") == 0) {
++                        job.in_binary = false;
++                        if (target_job < 0 || job_idx == target_job) {
++                                if (!dump_job(&job, job_idx, ver, pretty, nobin)) goto out;
++                                decoded++;
++                        }
++                        job_free(&job);
++                        in_job = false;
++                        job_idx++;
++                } else {
++                        err_line(lineno, "unknown or malformed directive"); goto out;
++                }
++        }
++
++        /* A capture that stops in the middle of a dump (the run's time limit)
++         * leaves its last job open: say so, and keep the jobs decoded before. */
++        if (in_job)
++                fprintf(stderr, "dtv-clif: job %d is incomplete at the end of the input, not decoded\n",
++                        job_idx);
++        if (decoded == 0) {
++                if (target_job >= 0) fprintf(stderr, "dtv-clif: job %d not found\n", target_job);
++                else fprintf(stderr, "dtv-clif: no jobs found\n");
++                goto out;
++        }
++        rc = 0;
++out:
++        job_free(&job);
++        free(raw);
++        return rc;
++}
+diff --git a/src/broadcom/meson.build b/src/broadcom/meson.build
+index 03c854b..e4a6014 100644
+--- a/src/broadcom/meson.build
++++ b/src/broadcom/meson.build
+@@ -8,23 +8,6 @@ subdir('cle')
+ v3d_versions = ['42', '71']
+ v3d_libs = []
+ 
+-dep_v3d_hw = dependency('v3d_hw', required: false)
+-with_v3d_hw = dep_v3d_hw.found()
+-v3d_simulator_arg = '-DUSE_V3D_SIMULATOR=@0@'.format(with_v3d_hw.to_int())
+-
+-if with_gallium_v3d or with_broadcom_vk
+-  subdir('compiler')
+-  subdir('qpu')
+-endif
+-
+-if with_v3d_hw
+-  subdir('simulator')
+-endif
+-
+-if with_tools.contains('drm-shim')
+-  subdir('drm-shim')
+-endif
+-
+ per_version_libs = []
+ foreach ver : v3d_versions
+   per_version_libs += static_library(
+@@ -40,45 +23,80 @@ foreach ver : v3d_versions
+   )
+ endforeach
+ 
+-v3d_args = ['-DV3D_BUILD_NEON']
++if with_any_broadcom
++  dep_v3d_hw = dependency('v3d_hw', required: false)
++  with_v3d_hw = dep_v3d_hw.found()
++  v3d_simulator_arg = '-DUSE_V3D_SIMULATOR=@0@'.format(with_v3d_hw.to_int())
+ 
+-v3d_neon_c_args = []
+-if host_machine.cpu_family() == 'arm'
+-    v3d_neon_c_args = '-mfpu=neon'
+-endif
++  if with_gallium_v3d or with_broadcom_vk
++    subdir('compiler')
++    subdir('qpu')
++  endif
++
++  if with_v3d_hw
++    subdir('simulator')
++  endif
++
++  if with_tools.contains('drm-shim')
++    subdir('drm-shim')
++  endif
++
++  v3d_args = ['-DV3D_BUILD_NEON']
++
++  v3d_neon_c_args = []
++  if host_machine.cpu_family() == 'arm'
++      v3d_neon_c_args = '-mfpu=neon'
++  endif
++
++  libv3d_neon = static_library(
++    'v3d_neon',
++    'common/v3d_tiling.c',
++    include_directories : [
++      inc_src, inc_include, inc_broadcom,
++    ],
++    c_args : [v3d_args, v3d_neon_c_args],
++    gnu_symbol_visibility : 'hidden',
++    dependencies : [dep_libdrm, dep_valgrind, idep_nir_headers, idep_mesautil],
++  )
++
++  libbroadcom_v3d = static_library(
++    'broadcom_v3d',
++    [
++      files('common/v3d_debug.c', 'common/v3d_device_info.c', 'common/v3d_submit_util.c', 'clif/clif_dump.c', 'common/v3d_util.c'),
++      v3d_xml_pack,
++    ],
++    include_directories : [inc_include, inc_src, inc_broadcom],
++    c_args : [no_override_init_args, v3d_simulator_arg],
++    gnu_symbol_visibility : 'hidden',
++    link_whole : v3d_libs + per_version_libs,
++    link_with: [libv3d_neon],
++    build_by_default : false,
++    dependencies: [dep_valgrind, dep_thread, idep_mesautil, dep_libdrm],
++  )
++
++  subdir('perfcntrs')
+ 
+-libv3d_neon = static_library(
+-  'v3d_neon',
+-  'common/v3d_tiling.c',
+-  include_directories : [
+-    inc_src, inc_include, inc_broadcom,
+-  ],
+-  c_args : [v3d_args, v3d_neon_c_args],
+-  gnu_symbol_visibility : 'hidden',
+-  dependencies : [dep_libdrm, dep_valgrind, idep_nir_headers, idep_mesautil],
+-)
+-
+-libbroadcom_v3d = static_library(
+-  'broadcom_v3d',
+-  [
+-    files('common/v3d_debug.c', 'common/v3d_device_info.c', 'common/v3d_submit_util.c', 'clif/clif_dump.c', 'common/v3d_util.c'),
+-    v3d_xml_pack,
+-  ],
+-  include_directories : [inc_include, inc_src, inc_broadcom],
+-  c_args : [no_override_init_args, v3d_simulator_arg],
+-  gnu_symbol_visibility : 'hidden',
+-  link_whole : v3d_libs + per_version_libs,
+-  link_with: [libv3d_neon],
+-  build_by_default : false,
+-  dependencies: [dep_valgrind, dep_thread, idep_mesautil, dep_libdrm],
+-)
+-
+-subdir('perfcntrs')
+-
+-if with_perfetto and (with_datasources.contains('v3d') or with_datasources.contains('auto'))
+-  subdir('ds')
++  if with_perfetto and (with_datasources.contains('v3d') or with_datasources.contains('auto'))
++    subdir('ds')
++  endif
++
++  if with_broadcom_vk
++    subdir('vulkan')
++  endif
+ endif
+ 
+-if with_broadcom_vk
+-  subdir('vulkan')
++if with_tools.contains('dtv-clif')
++  dtv_clif = executable(
++    'dtv-clif',
++    [
++      files('clif/dtv_clif_replay.c', 'clif/clif_dump.c'),
++      v3d_xml_pack,
++    ],
++    include_directories : [inc_include, inc_src, inc_broadcom],
++    c_args : [no_override_init_args],
++    link_with : [per_version_libs, libbroadcom_cle],
++    dependencies : [idep_mesautil, dep_thread, dep_m],
++    build_by_default : false,
++    install : false,
++  )
+ endif
+diff --git a/src/meson.build b/src/meson.build
+index a011502..ada9ce1 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -86,7 +86,7 @@ endif
+ if with_gallium_radeonsi or with_amd_vk or with_gallium_r300 or with_gallium_r600
+   subdir('amd')
+ endif
+-if with_any_broadcom
++if with_any_broadcom or with_tools.contains('dtv-clif')
+   subdir('broadcom')
+ endif
+ if with_gallium_etnaviv

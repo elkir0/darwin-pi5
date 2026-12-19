@@ -1,0 +1,61 @@
+From bb43cb232a85425a5e692cebc6fcd4b7060611be Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:17:45 -0400
+Subject: [PATCH] iokit: dtvmetal=2 publishes the names of our Metal device at
+ start
+
+With dtvmetal=1, IOAcceleratorES takes MetalPluginName and
+MetalPluginClassName from user space; nothing sets them before
+backboardd asks Metal for its device at its first launch, so the window
+server never had ours. dtvmetal=2 sets the two names at start, before
+launchd is born, and still lets user space change them as dtvmetal=1
+does. It is meant with the device's own dtvmetal_procs= (the programs it
+is offered to): without it, every program that asks Metal takes a
+device that may not build its pipelines yet, HakiOS's loop.
+
+The registration line says the value and, with 2, the names published.
+Booted under QEMU (backboardd composes through the device:
+logs/qemu_20261208-g2b-l-scaler.log in DarwinTV) and on the Pi 5
+(logs/uart_20261208-165646.log: the boot screen of tvOS through v3d).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvAccelerator.cpp | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvAccelerator.cpp b/iokit/Kernel/arm/DtvAccelerator.cpp
+index 09bf5f0..a36cc95 100644
+--- a/iokit/Kernel/arm/DtvAccelerator.cpp
++++ b/iokit/Kernel/arm/DtvAccelerator.cpp
+@@ -69,10 +69,25 @@ IOAcceleratorES::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
+-	fTakesProperties = PE_parse_boot_argn("dtvmetal", &metal, sizeof(metal)) && metal == 1;
++	if (!PE_parse_boot_argn("dtvmetal", &metal, sizeof(metal))) {
++		metal = 0;
++	}
++	fTakesProperties = metal == 1 || metal == 2;
++	/*
++	 * dtvmetal=2 publishes the two names from the start, before launchd and backboardd are
++	 * born, so that the window server takes our device at its first launch. Pair it with the
++	 * device's dtvmetal_procs= (the programs it is offered to): without it every program that
++	 * asks Metal takes a device that may not build its pipelines yet, which is HakiOS's loop.
++	 */
++	if (metal == 2) {
++		setProperty(kDtvAcceleratorPluginNameKey, kDtvAcceleratorPluginName);
++		setProperty(kDtvAcceleratorPluginClassNameKey, kDtvAcceleratorPluginClassName);
++	}
+ 	setName("IOAcceleratorES");
+ 	registerService();
+-	IOLog("dtv metal: IOAcceleratorES registered (dtvmetal=%d)\n", fTakesProperties ? 1 : 0);
++	IOLog("dtv metal: IOAcceleratorES registered (dtvmetal=%u)%s\n", metal,
++	    metal == 2 ? ": " kDtvAcceleratorPluginNameKey "=" kDtvAcceleratorPluginName " and "
++	    kDtvAcceleratorPluginClassNameKey "=" kDtvAcceleratorPluginClassName " published" : "");
+ 	return true;
+ }
+ 
+-- 
+2.52.0
+

@@ -1,0 +1,195 @@
+From bd463dd0a317a94efacaa17131e52b502fdbceb8 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:48:11 -0400
+Subject: [PATCH] iokit: the log of the surface root names each connection
+
+The serial line is the only witness of a boot under QEMU: the root of tvOS
+is mounted read-only, so no crash report is written.  The framebuffer and
+the surface root logged each selector once for the whole boot, so the
+lives of a daemon that crashes and restarts (backboardd, eleven times)
+were told by its first life only.
+
+Each connection (IOUserClient) now holds the name of the process that
+opened it and counts the calls of each selector and trap: the first four
+(for the framebuffer) or two (for the surface root) are logged with that
+name, then "(then quiet)"; a connection logs its opening and the
+framebuffer one its closing; the first 32 creates of a connection are
+logged.
+
+Under QEMU (virt machine), 2026-12-07: "dtv fb: MobileGestaltHelper
+opened the display", "dtv fb: MobileGestaltHelper sel 8 in 0/0 out 2/0
+-> 0x0", "dtv fb: MobileGestaltHelper closed the display".  With the
+root read-write and /chosen/display-scale = 1 (log
+qemu_20261207-s3d-d8-b.log): "dtv fb: backboardd opened the display",
+its first selectors logged (57, 15, 22, 8, 28, 29, 33, 79, 74, 12, 79,
+6, 27, 17, 84, 50), then those of the swaps (4, 52, 5, 6, 68), "dtv surface:
+backboardd opened the surface root", "dtv surface: backboardd sel 13",
+"create id 2 1920x1080 fmt 0x42475241 bpe 4 bpr 7680 planes 0 size
+8306688 keys 10", "sel 9", "sel 27", "sel 5", "trap 2", "trap 3".
+
+The counter of the framebuffer is a byte and wrapped at 256: 380 lines
+of "sel 4" in a boot where backboardd swaps at 60 Hz (log
+qemu_20261207-s3d-d8-a.log), against 5 in the boot after the fix
+(qemu_20261207-s3d-d8-b.log).  It stops at its limit now.
+On the board: pending.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvSurface.cpp | 62 +++++++++++++++++++++------------
+ 1 file changed, 40 insertions(+), 22 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvSurface.cpp b/iokit/Kernel/arm/DtvSurface.cpp
+index dcca676..d5baa34 100644
+--- a/iokit/Kernel/arm/DtvSurface.cpp
++++ b/iokit/Kernel/arm/DtvSurface.cpp
+@@ -76,7 +76,6 @@ static IOLock       *dtv_surface_lock;
+ static DtvSurface *dtv_surface_table[DTV_SURFACE_MAX_ID];
+ static uint32_t      dtv_surface_users[DTV_SURFACE_MAX_ID];
+ static uint32_t      dtv_surface_next_id = 1;
+-static uint32_t      dtv_surface_creates_logged;
+ static uint64_t      dtv_surface_wired;       /* bytes of buffer surfaces */
+ #define DTV_SURFACE_WIRED_MAX         (1536ull << 20)
+ 
+@@ -417,8 +416,13 @@ class DtvSurfaceUserClient : public IOUserClient {
+ 	task_t   fTask;
+ 	IOLock  *fLock;
+ 	OSArray *fRefs;
++	char     fName[24];        /* the process that opened, for the log */
++	uint8_t  fCalls[64];       /* calls of each selector on this connection */
++	uint8_t  fTraps[16];       /* calls of each trap on this connection */
++	uint32_t fCreates;         /* creates of this connection already logged */
+ 
+ 	DtvSurfaceRef *findRef(uint32_t id, unsigned int *index);
++	void logCall(const char *what, uint32_t n);
+ 	IOReturn addRef(DtvSurface *s, DtvSurfaceRef **refOut);
+ 	IOReturn returnSurface(DtvSurface *s, IOExternalMethodArguments *args);
+ 	IOReturn create(IOExternalMethodArguments *args);
+@@ -440,19 +444,30 @@ public:
+ 
+ OSDefineMetaClassAndStructors(DtvSurfaceUserClient, IOUserClient);
+ 
+-static uint64_t dtv_surf_logged;      /* selectors / traps already logged (< 64) */
++/*
++ * The serial line is the only witness of a boot under QEMU: the first calls
++ * of each selector and trap on a connection are logged, with the name of the
++ * process, so that each life of a daemon that crashes and restarts (it opens
++ * again) reads in full.
++ */
++#define DTV_SURFACE_LOG_CALLS      2
++#define DTV_SURFACE_LOG_TRAPS      2
++#define DTV_SURFACE_LOG_CREATES    32
+ 
+-static void
+-dtv_surf_log_once(const char *what, uint32_t n)
++/* The first calls of a selector ("sel") or a trap ("trap") on this connection. */
++void
++DtvSurfaceUserClient::logCall(const char *what, uint32_t n)
+ {
+-	uint32_t bit = (what[0] == 't' ? 48 : 0) + n;
+-	if (bit >= 64 || (dtv_surf_logged & (1ULL << bit))) {
++	uint32_t limit = what[0] == 't' ? DTV_SURFACE_LOG_TRAPS : DTV_SURFACE_LOG_CALLS;
++	uint32_t count = what[0] == 't' ? sizeof(fTraps) : sizeof(fCalls);
++	uint8_t *calls = what[0] == 't' ? fTraps : fCalls;
++
++	/* The counter stops at its limit: a byte that wraps would log again. */
++	if (n >= count || calls[n] >= limit) {
+ 		return;
+ 	}
+-	dtv_surf_logged |= 1ULL << bit;
+-	char name[32];
+-	proc_selfname(name, sizeof(name));
+-	IOLog("dtv surface: %s %s %u\n", name, what, n);
++	calls[n]++;
++	IOLog("dtv surface: %s %s %u%s\n", fName, what, n, calls[n] == limit ? " (then quiet)" : "");
+ }
+ 
+ bool
+@@ -464,6 +479,11 @@ DtvSurfaceUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 t
+ 	fTask = owningTask;
+ 	fLock = IOLockAlloc();
+ 	fRefs = OSArray::withCapacity(16);
++	bzero(fCalls, sizeof(fCalls));
++	bzero(fTraps, sizeof(fTraps));
++	fCreates = 0;
++	proc_selfname(fName, sizeof(fName));
++	IOLog("dtv surface: %s opened the surface root\n", fName);
+ 	return fLock != NULL && fRefs != NULL;
+ }
+ 
+@@ -703,12 +723,10 @@ DtvSurfaceUserClient::create(IOExternalMethodArguments *args)
+ 			}
+ 		}
+ 	}
+-	if (ret != kIOReturnSuccess || dtv_surface_creates_logged < 64) {
+-		char name[32];
+-		proc_selfname(name, sizeof(name));
+-		dtv_surface_creates_logged++;
++	if (ret != kIOReturnSuccess || fCreates < DTV_SURFACE_LOG_CREATES) {
++		fCreates++;
+ 		IOLog("dtv surface: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
+-		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
++		    fName, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
+ 		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
+ 	}
+ 	props->release();
+@@ -734,7 +752,7 @@ DtvSurfaceUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		put32(limits, 0x0, DTV_SURFACE_ROW_ALIGN - 1);
+ 		put32(limits, 0x4, DTV_SURFACE_ROW_ALIGN - 1);
+ 		limits[0x16] = 1;
+-		dtv_surf_log_once("sel", selector);
++		logCall("sel", selector);
+ 		return dtv_struct_out(args, limits, sizeof(limits));
+ 	}
+ 	case kDtvSurfaceCreate:
+@@ -746,7 +764,7 @@ DtvSurfaceUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 			ret = dtv_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
+ 			s->release();
+ 		}
+-		dtv_surf_log_once("sel", selector);
++		logCall("sel", selector);
+ 		return ret;
+ 	}
+ 	case kDtvSurfaceLookupFromPort: {
+@@ -757,7 +775,7 @@ DtvSurfaceUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 			ret = (s != NULL && dtv_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
+ 		}
+ 		OSSafeReleaseNULL(obj);
+-		dtv_surf_log_once("sel", selector);
++		logCall("sel", selector);
+ 		return ret;
+ 	}
+ 	case kDtvSurfaceCreatePort: {
+@@ -769,7 +787,7 @@ DtvSurfaceUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		args->scalarOutput[0] = dtv_surface_port_in_task(s, fTask);
+ 		args->scalarOutputCount = 1;
+ 		s->release();
+-		dtv_surf_log_once("sel", selector);
++		logCall("sel", selector);
+ 		return kIOReturnSuccess;
+ 	}
+ 	default:
+@@ -780,7 +798,7 @@ DtvSurfaceUserClient::externalMethod(uint32_t selector, IOExternalMethodArgument
+ 		if (args->structureOutput != NULL) {
+ 			bzero(args->structureOutput, args->structureOutputSize);
+ 		}
+-		dtv_surf_log_once("sel", selector);
++		logCall("sel", selector);
+ 		return kIOReturnSuccess;
+ 	}
+ }
+@@ -874,10 +892,10 @@ IOExternalTrap *
+ DtvSurfaceUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
+ {
+ 	if (index >= sizeof(dtv_surface_traps) / sizeof(dtv_surface_traps[0])) {
+-		dtv_surf_log_once("trap", index);
++		logCall("trap", index);
+ 		return NULL;
+ 	}
+-	dtv_surf_log_once("trap", index);
++	logCall("trap", index);
+ 	*targetP = this;
+ 	return &dtv_surface_traps[index];
+ }
+-- 
+2.52.0
+

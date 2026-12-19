@@ -1,0 +1,10 @@
+# Lab workaround (boot tag push=OFF-LAB), not a fix: apsd and mobileactivationd left out of the image. Read by
+# tools.rootimage.plistedit (scripts/mkroot-macos.sh --plist-edit).
+# apsd aborts at each of its launches, 9 in m27-b76: "*** Terminating app due to uncaught exception
+# 'NSInvalidArgumentException', reason: '*** -[__NSDictionaryM setObject:forKey:]: object cannot be nil (key:
+# ProductType)'" -- it asks the machine for what ours does not say.  mobileactivationd traps at its start (a brk at
+# mh+0x5a404, 15 in m27-b76; Q91 on the 13.5 route).  launchd relaunches each at every request, and B3 wants no
+# relaunch loop.  Both are clients of Apple's servers (push, activation), which nothing the image runs may talk to;
+# under QEMU the route has no network anyway.
+drop /System/Library/LaunchDaemons/com.apple.apsd.plist
+drop /System/Library/LaunchDaemons/com.apple.mobileactivationd.plist

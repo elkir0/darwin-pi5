@@ -1,0 +1,580 @@
+From 97d389a3e6b79d41d6563218a48f24f0404ab22a Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 18 Dec 2026 11:28:26 -0400
+Subject: [PATCH] iokit: DtvV3D on the macOS route: a faulted job is waited
+ for, the GPU is reset after a job it did not finish, each MMU violation is
+ placed in a BO, Apple IOSurface imports are refused cleanly
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+macOS kext ABI only (DARWIN_TV_KEXT_ABI_MACOSX); the default target is unchanged (unifdef -UDARWIN_TV_KEXT_ABI_MACOSX
+of each file equals the same of HEAD).
+
+The first macOS boot on the V3D (Pi 5, set m27-desk-5) froze the render thread after the first MMU violation: a
+violation returned at once while the job was still on the GPU, userspace freed its BOs and the next job started over
+it, and a timeout returned without any reset (78 render timeouts, rfc stuck at 11). Now:
+- a job that faulted is waited for at most 500 ms more (Linux's job timeout);
+- a job the GPU did not finish triggers dtv_v3d_hw_reset(): SMS reset, then the L2T bounds, the MMU and the interrupt
+  masks programmed again (the PM block, which this driver never writes, is left alone);
+- each violation is logged with its place: in a BO, in one of the last 64 freed BOs, or in no mapping, with the
+  nearest BO below it;
+- importSurface, which only knows the tvOS route's DtvSurface, answers kIOReturnUnsupported on the macOS route with one
+  line, so the library copies Apple's IOSurfaces instead.
+
+Seen on the Pi 5 (set m27-desk-6, by netboot): `violation at 0x6596ba00 … in no BO, nor in the last 7 freed: the
+nearest below is BO 19 …`, imports refused with kIOReturnUnsupported, 0 render timeout, 0 panic.
+
+Signed-off-by: x <x@x>
+---
+ iokit/Kernel/arm/DtvV3D.cpp   | 186 ++++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.c | 175 ++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.h |  31 ++++++
+ 3 files changed, 392 insertions(+)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index d07c1eb..7e34ba9 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -408,6 +408,147 @@ dtv_v3d_may_log(volatile SInt32 *logged, bool *last)
+ 	*last = n == DTV_V3D_LOG_IMPORTS - 1;
+ 	return n < DTV_V3D_LOG_IMPORTS;
+ }
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/*
++ * What an MMU violation's address was. m27-desk-5 (logs/uart_20261218-094012.log)
++ * logged ten L2T violations at 0x66359a00, 0x12170000, 0x3335e200... and nothing
++ * said whether they were in a BO, past the end of one, in one just freed, or in
++ * no mapping ever made. The BOs freed last are kept here (under fBoLock), and the
++ * first violation of a submission is placed against them and against the table.
++ */
++#define DTV_V3D_FREED_RING          64u
++
++struct dtv_v3d_freed {
++	uint64_t when_us;
++	uint32_t gpu_offset;
++	uint32_t npages;
++	uint32_t handle;
++	bool     is_import;
++	bool     by_owner;    /* FREE_BO by its owner; else the close of its connection */
++};
++
++static struct dtv_v3d_freed dtv_v3d_freed_ring[DTV_V3D_FREED_RING];
++static uint32_t dtv_v3d_freed_next;
++static volatile SInt32 dtv_v3d_violation_logged;
++
++static uint64_t
++dtv_v3d_now_us(void)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000ULL;
++}
++
++/* A BO leaves the table: its range, kept for dtv_v3d_attribute_violation(). fBoLock held. */
++static void
++dtv_v3d_note_freed(const struct dtv_v3d_bo *slot, uint32_t handle, bool by_owner)
++{
++	struct dtv_v3d_freed *f = &dtv_v3d_freed_ring[dtv_v3d_freed_next % DTV_V3D_FREED_RING];
++
++	f->when_us = dtv_v3d_now_us();
++	f->gpu_offset = slot->gpu_offset;
++	f->npages = slot->npages;
++	f->handle = handle;
++	f->is_import = slot->is_import;
++	f->by_owner = by_owner;
++	dtv_v3d_freed_next++;
++}
++
++/*
++ * The first MMU violation of a submission by client, placed: in a BO of the table
++ * (which, whose, named by the job or not), else in a BO freed lately (how long
++ * ago), else nowhere near (the nearest BOs below and above, and how high the
++ * mappings reach). fBoLock held. At most DTV_V3D_LOG_IMPORTS lines a boot.
++ */
++static void
++dtv_v3d_attribute_violation(void *client, uint64_t addr, uint32_t axi_id, uint32_t vios,
++    const uint32_t *handles, uint32_t count, int rc)
++{
++	char name[24];
++	bool last = false;
++	uint32_t in_h = 0, below_h = 0, above_h = 0, in_use = 0;
++	uint64_t below_end = 0, above_start = ~0ULL, highest = 0;
++	bool named = false;
++
++	if (!dtv_v3d_may_log(&dtv_v3d_violation_logged, &last)) {
++		return;
++	}
++	proc_selfname(name, (int)sizeof(name));
++
++	for (uint32_t h = 1; h < DTV_V3D_MAX_BOS; h++) {
++		const struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
++		if (!slot->in_use) {
++			continue;
++		}
++		uint64_t start = slot->gpu_offset;
++		uint64_t end = start + ((uint64_t)slot->npages << DTV_V3D_PAGE_SHIFT);
++		in_use++;
++		if (end > highest) {
++			highest = end;
++		}
++		if (addr >= start && addr < end) {
++			in_h = h;
++		} else if (end <= addr && end > below_end) {
++			below_end = end;
++			below_h = h;
++		} else if (start > addr && start < above_start) {
++			above_start = start;
++			above_h = h;
++		}
++	}
++	if (in_h != 0) {
++		for (uint32_t i = 0; i < count; i++) {
++			if (handles[i] == in_h) {
++				named = true;
++				break;
++			}
++		}
++		const struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[in_h];
++		IOLog("dtv gpu: violation at 0x%llx (axi 0x%x, %u in this job, %d, %s): in BO %u "
++		    "[0x%08x..0x%08llx) %s of %s, %s by this job's %u handles%s\n",
++		    (unsigned long long)addr, axi_id, vios, rc, name, in_h, slot->gpu_offset,
++		    (unsigned long long)slot->gpu_offset +
++		    ((uint64_t)slot->npages << DTV_V3D_PAGE_SHIFT),
++		    slot->is_fb ? "the framebuffer" : slot->is_import ? "an import" : "a BO",
++		    slot->is_fb ? "all" : slot->owner == client ? "this connection" :
++		    "another connection", named ? "named" : "NOT named", count,
++		    last ? " (then quiet)" : "");
++		return;
++	}
++
++	/* the newest freed range that holds it */
++	uint64_t now = dtv_v3d_now_us();
++	uint32_t seen = dtv_v3d_freed_next < DTV_V3D_FREED_RING ?
++	    dtv_v3d_freed_next : DTV_V3D_FREED_RING;
++	for (uint32_t k = 1; k <= seen; k++) {
++		const struct dtv_v3d_freed *f =
++		    &dtv_v3d_freed_ring[(dtv_v3d_freed_next - k) % DTV_V3D_FREED_RING];
++		uint64_t start = f->gpu_offset;
++		uint64_t end = start + ((uint64_t)f->npages << DTV_V3D_PAGE_SHIFT);
++		if (addr >= start && addr < end) {
++			IOLog("dtv gpu: violation at 0x%llx (axi 0x%x, %u in this job, %d, %s): in no "
++			    "BO -- in BO %u [0x%08llx..0x%08llx) (%s), freed %llu ms ago by %s, the "
++			    "%u'th free back%s\n", (unsigned long long)addr, axi_id, vios, rc, name,
++			    f->handle, (unsigned long long)start, (unsigned long long)end,
++			    f->is_import ? "an import" : "a BO",
++			    (unsigned long long)((now - f->when_us) / 1000ULL),
++			    f->by_owner ? "FREE_BO" : "the close of its connection", k,
++			    last ? " (then quiet)" : "");
++			return;
++		}
++	}
++
++	IOLog("dtv gpu: violation at 0x%llx (axi 0x%x, %u in this job, %d, %s): in no BO, nor in "
++	    "the last %u freed: the nearest below is BO %u ending at 0x%08llx (0x%llx short of it), "
++	    "the nearest above BO %u at 0x%08llx; %u BOs mapped, the highest ending at 0x%08llx; "
++	    "the job names %u handles%s\n", (unsigned long long)addr, axi_id, vios, rc, name,
++	    seen, below_h, (unsigned long long)below_end,
++	    below_h != 0 ? (unsigned long long)(addr - below_end) : 0ULL, above_h,
++	    above_h != 0 ? (unsigned long long)above_start : 0ULL, in_use,
++	    (unsigned long long)highest, count, last ? " (then quiet)" : "");
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ static void
+ dtv_v3d_log_refusal(uint32_t surface_id, const char *why)
+@@ -859,8 +1000,28 @@ DtvV3D::importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *r
+ 	}
+ 	surface = dtv_surface_copy(req->surface_id);
+ 	if (surface == NULL) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		/*
++		 * On the macOS route the surfaces are Apple's IOSurfaces (com.apple.iokit.IOSurface),
++		 * never DtvSurfaces: none is found here, and looking one up in IOSurfaceRoot takes
++		 * the kext (IOSurfaceRoot::lookupSurface is not the kernel's to call). The answer is
++		 * the one of a kernel that imports no surface (kIOReturnUnsupported, as ABI version
++		 * 1): dtvdrm remembers it and libdtv-air copies every surface at once
++		 * (dtvdrm_surface_import_unsupported), where m27-desk-5 asked for each of them.
++		 */
++		bool last = false;
++		if (dtv_v3d_may_log(&dtv_v3d_refusal_logged, &last)) {
++			char name[24];
++			proc_selfname(name, (int)sizeof(name));
++			IOLog("dtv gpu: import of surface %u by %s: not on the macOS route (Apple's "
++			    "IOSurfaces are not DtvSurfaces); kIOReturnUnsupported, the surface is copied%s\n",
++			    req->surface_id, name, last ? " (then quiet)" : "");
++		}
++		return kIOReturnUnsupported;
++#else
+ 		dtv_v3d_log_refusal(req->surface_id, "no such surface");
+ 		return kIOReturnNotFound;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
+ 	md = surface->memory;
+ 	width = surface->width;
+@@ -997,6 +1158,9 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ 		ret = kIOReturnNotPermitted;
+ 	} else {
+ 		(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state, slot->gpu_offset, slot->npages);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		dtv_v3d_note_freed(slot, handle, true);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		to_release = slot->memory;
+ 		surface = slot->surface;
+ 		bzero(slot, sizeof(*slot));
+@@ -1114,6 +1278,25 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 		flushed = flushImports(client, handles, count, &imports);
+ 	}
+ 	rc = dtv_v3d_hw_submit_cl(&dtv_v3d_hw_state, args);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * Under fBoLock: the table stays still while the violation is placed, and no
++	 * map or unmap flushes the MMU while the reset programs it again. A job the
++	 * GPU did not finish is never left on it: the next submission, and the BOs
++	 * userspace frees once this one returns, would meet it (m27-desk-5).
++	 */
++	if (dtv_v3d_hw_state.job_vios != 0u || dtv_v3d_hw_state.reset_wanted) {
++		IOLockLock(fBoLock);
++		if (dtv_v3d_hw_state.job_vios != 0u) {
++			dtv_v3d_attribute_violation(client, dtv_v3d_hw_state.job_vio_addr,
++			    dtv_v3d_hw_state.job_vio_id, dtv_v3d_hw_state.job_vios, handles, count, rc);
++		}
++		if (dtv_v3d_hw_state.reset_wanted) {
++			(void)dtv_v3d_hw_reset(&dtv_v3d_hw_state);
++		}
++		IOLockUnlock(fBoLock);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (imports > 0) {
+ 		flushed += flushImports(client, handles, count, &imports_after);
+ 	}
+@@ -1400,6 +1583,9 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 			if (slot->in_use && !slot->is_fb && slot->owner == client) {
+ 				(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state,
+ 				    slot->gpu_offset, slot->npages);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				dtv_v3d_note_freed(slot, h, false);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 				to_release = slot->memory;
+ 				surface = slot->surface;
+ 				bzero(slot, sizeof(*slot));
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 3af91d6..3c4b70b 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -20,6 +20,21 @@
+ #define DTV_TFU_TIMEOUT_US          100000u  /* 100 ms TFU copy and reset bound */
+ #define DTV_IRQ_WAIT_TIMEOUT_US     2000u    /* 2 ms safety timeout per IRQ wait */
+ #define DTV_JOB_SPIN_POLLS          200u     /* fast-path short polls before 1 ms sleeps */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* A job that met an MMU violation may still finish; it gets the job timeout of
++ * Linux's scheduler, no more, before the GPU is reset: L/drivers/gpu/drm/v3d/v3d_sched.c:892 */
++#define DTV_FAULT_GRACE_US          500000u
++
++/* After the first MMU violation of a job, its deadline: DTV_FAULT_GRACE_US from
++ * now, or the one it had if that comes first. */
++static uint64_t
++dtv_v3d_fault_deadline(struct dtv_v3d_hw *hw, uint64_t deadline_us)
++{
++	uint64_t grace = hw->ops->now_us(hw->ctx) + DTV_FAULT_GRACE_US;
++
++	return grace < deadline_us ? grace : deadline_us;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ static inline uint32_t
+ reg_rd(const struct dtv_v3d_hw *hw, uintptr_t base, uint32_t off)
+@@ -1187,6 +1202,12 @@ dtv_v3d_check_hub_errors(struct dtv_v3d_hw *hw)
+ 		/* Write back MMU_CTL to acknowledge the latched fault bits.
+ 		 * L/drivers/gpu/drm/v3d/v3d_irq.c:202 */
+ 		hub_wr(hw, DTV_V3D_MMU_CTL, hub_rd(hw, DTV_V3D_MMU_CTL));
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (hw->job_vios++ == 0u) {
++			hw->job_vio_addr = vio_addr;
++			hw->job_vio_id = vio_id & 0x7fu;
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 		hw->ops->log(hw->ctx,
+ 		    "dtv gpu: mmu violation hub_sts=0x%08x client=%s (0x%x) addr=0x%llx%s%s%s\n",
+@@ -1284,6 +1305,17 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 	uint64_t deadline_us;
+ 	struct dtv_v3d_q57_snap q57;
+ 	int rc;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * An MMU violation does not end the wait: the job is still on the GPU, and a
++	 * return now would let the caller free the BOs it reads and start the next job
++	 * over it (m27-desk-5, logs/uart_20261218-094012.log: the render thread stayed at
++	 * the same address through the 78 render timeouts that followed). The job is waited for, at most
++	 * DTV_FAULT_GRACE_US more, and the submission then answers ERR_IO; a job that
++	 * does not end asks for a reset (reset_wanted).
++	 */
++	bool faulted = false;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	if (hw == NULL || !hw->started || args == NULL) {
+ 		return DTV_V3D_ERR_INVAL;
+@@ -1303,6 +1335,11 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 
+ 	memset(&q57, 0, sizeof(q57));
+ 	hw->overflow_used = 0u;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	hw->job_vios = 0u;
++	hw->job_vio_id = 0u;
++	hw->job_vio_addr = 0u;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	deadline_us = hw->ops->now_us(hw->ctx) +
+ 	    (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL;
+ 
+@@ -1332,10 +1369,17 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 			uint32_t csts;
+ 			uint32_t bin_bits;
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++			if (dtv_v3d_check_hub_errors(hw) != DTV_V3D_OK && !faulted) {
++				faulted = true;
++				deadline_us = dtv_v3d_fault_deadline(hw, deadline_us);
++			}
++#else
+ 			rc = dtv_v3d_check_hub_errors(hw);
+ 			if (rc != DTV_V3D_OK) {
+ 				return rc;
+ 			}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 			csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
+ 			bin_bits = csts &
+@@ -1350,6 +1394,10 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 						hw->ops->log(hw->ctx,
+ 						    "dtv gpu: binner OOM pool exhausted (%u/%u)\n",
+ 						    hw->overflow_used, DTV_V3D_OVERFLOW_COUNT);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++						/* the binner still waits for memory */
++						hw->reset_wanted = true;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 						return DTV_V3D_ERR_NOMEM;
+ 					}
+ 					ov = &hw->overflow[hw->overflow_used++];
+@@ -1363,7 +1411,13 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 			}
+ 
+ 			if (hw->ops->now_us(hw->ctx) >= deadline_us) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				dtv_v3d_log_cle_state(hw, faulted ?
++				    "bin timeout after an mmu violation" : "bin timeout");
++				hw->reset_wanted = true;
++#else
+ 				dtv_v3d_log_cle_state(hw, "bin timeout");
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 				return DTV_V3D_ERR_TIMEOUT;
+ 			}
+ 			if (dtv_v3d_use_irq(hw)) {
+@@ -1390,10 +1444,17 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 		for (;;) {
+ 			uint32_t csts;
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++			if (dtv_v3d_check_hub_errors(hw) != DTV_V3D_OK && !faulted) {
++				faulted = true;
++				deadline_us = dtv_v3d_fault_deadline(hw, deadline_us);
++			}
++#else
+ 			rc = dtv_v3d_check_hub_errors(hw);
+ 			if (rc != DTV_V3D_OK) {
+ 				return rc;
+ 			}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 			csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
+ 			if ((csts & DTV_V3D_CORE_IRQ_FRDONE) != 0u) {
+@@ -1407,7 +1468,13 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 			}
+ 
+ 			if (hw->ops->now_us(hw->ctx) >= deadline_us) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				dtv_v3d_log_cle_state(hw, faulted ?
++				    "render timeout after an mmu violation" : "render timeout");
++				hw->reset_wanted = true;
++#else
+ 				dtv_v3d_log_cle_state(hw, "render timeout");
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 				return DTV_V3D_ERR_TIMEOUT;
+ 			}
+ 			if (dtv_v3d_use_irq(hw)) {
+@@ -1424,14 +1491,122 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 	if ((args->flags & DRM_V3D_SUBMIT_CL_FLUSH_CACHE) != 0u) {
+ 		rc = dtv_v3d_clean_caches(hw);
+ 		if (rc != DTV_V3D_OK) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++			hw->reset_wanted = true;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 			return rc;
+ 		}
+ 	}
+ 
+ 	/* Log Q57 once after the first completed job. */
+ 	dtv_v3d_q57_log_once(hw, &q57);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (faulted) {
++		/* finished, after a violation it may have read past */
++		return DTV_V3D_ERR_IO;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return DTV_V3D_OK;
+ }
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* --------------------------------------------------------------------------
++ * GPU reset after a job the GPU did not finish (V3D 7.1)
++ * L/drivers/gpu/drm/v3d/v3d_gem.c:113-152 (v3d_reset_sms, v3d_reset),
++ * L/drivers/gpu/drm/v3d/v3d_gem.c:20-36,276-280 (v3d_init_core, v3d_init_hw_state),
++ * L/drivers/gpu/drm/v3d/v3d_mmu.c (v3d_mmu_set_page_table),
++ * L/drivers/gpu/drm/v3d/v3d_irq.c:304-345 (v3d_irq_enable, v3d_irq_disable)
++ *
++ * Linux resets the GPU from its scheduler's timeout: interrupts off, the SMS
++ * reset, the block's reset line (on BCM2712, through the PM block, which this
++ * driver does not write: docs/facts.md), then the L2T flush bounds, the MMU and
++ * the interrupts programmed again. This does the same without the PM block.
++ * -------------------------------------------------------------------------- */
++
++int
++dtv_v3d_hw_reset(struct dtv_v3d_hw *hw)
++{
++	uint64_t t0;
++	uint32_t ree = 0u;
++	bool ok = false;
++	int rc;
++
++	if (hw == NULL || !hw->started || hw->pt.virt == NULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	hw->reset_wanted = false;
++	hw->reset_count++;
++
++	/* Nothing fires while the core goes away: every source masked, the
++	 * pending ones cleared (v3d_irq_disable). */
++	dtv_v3d_irq_masks_disable(hw);
++
++	/* The SMS reset, as at start (dtv_v3d_sms_init; v3d_reset_sms). */
++	sms_wr(hw, DTV_V3D_SMS_REE_CS, DTV_V3D_SMS_STATE_RESET_CMD);
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		uint32_t st;
++
++		ree = sms_rd(hw, DTV_V3D_SMS_REE_CS);
++		st = ree & DTV_V3D_SMS_STATE_MASK;
++		if (st != DTV_V3D_SMS_STATE_ISO_RST && st != DTV_V3D_SMS_STATE_RESETTING) {
++			ok = true;
++			break;
++		}
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_SMS_TIMEOUT_US) {
++			break;
++		}
++		hw->ops->delay_us(hw->ctx, 10u);
++	}
++	if (!ok) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: reset #%llu: sms reset timeout (ree_cs=0x%08x)\n",
++		    (unsigned long long)hw->reset_count, ree);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	/* What the reset cleared. The L2T flush bounds (v3d_init_core). */
++	core_wr(hw, DTV_V3D_CORE_L2TFLSTA, 0u);
++	core_wr(hw, DTV_V3D_CORE_L2TFLEND, ~0u);
++
++	/* The MMU over the same page table, as dtv_v3d_mmu_init() programs it
++	 * (v3d_mmu_set_page_table). */
++	hub_wr(hw, DTV_V3D_MMU_PT_PA_BASE, (uint32_t)(hw->pt.phys >> DTV_V3D_PAGE_SHIFT));
++	hub_wr(hw, DTV_V3D_MMU_CTL,
++	    DTV_V3D_MMU_CTL_EN |
++	    DTV_V3D_MMU_CTL_PTI_EN |
++	    DTV_V3D_MMU_CTL_PTI_ABORT |
++	    DTV_V3D_MMU_CTL_PTI_INT |
++	    DTV_V3D_MMU_CTL_WRV_ABORT |
++	    DTV_V3D_MMU_CTL_WRV_INT |
++	    DTV_V3D_MMU_CTL_CAP_ABORT |
++	    DTV_V3D_MMU_CTL_CAP_INT);
++	hub_wr(hw, DTV_V3D_MMU_ILLEGAL_ADDR,
++	    (uint32_t)(hw->scratch.phys >> DTV_V3D_PAGE_SHIFT) | DTV_V3D_MMU_ILLEGAL_EN);
++	hub_wr(hw, DTV_V3D_MMUC_CTL, DTV_V3D_MMUC_ENABLE);
++	rc = dtv_v3d_hw_mmu_flush(hw);
++
++	/* The interrupt masks of the current mode (v3d_irq_reset; as
++	 * dtv_v3d_hw_start() and dtv_v3d_hw_set_irq_mode() leave them). */
++	if (dtv_v3d_use_irq(hw)) {
++		dtv_v3d_irq_masks_disable(hw);
++	} else {
++		dtv_v3d_irq_masks_enable(hw);
++	}
++	hw->overflow_used = 0u;
++
++	hw->ops->log(hw->ctx,
++	    "dtv gpu: reset #%llu after a job the GPU did not finish: sms ree_cs=0x%08x, "
++	    "mmu %s, ct0ca=0x%08x ct1ca=0x%08x ct1cs=0x%08x bfc=%u rfc=%u\n",
++	    (unsigned long long)hw->reset_count, ree,
++	    rc == DTV_V3D_OK ? "programmed" : "flush timeout",
++	    core_rd(hw, DTV_V3D_CLE_CT0CA), core_rd(hw, DTV_V3D_CLE_CT1CA),
++	    core_rd(hw, DTV_V3D_CLE_CT1CS), core_rd(hw, DTV_V3D_CLE_BFC),
++	    core_rd(hw, DTV_V3D_CLE_RFC));
++	return rc;
++}
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /* --------------------------------------------------------------------------
+  * Synchronous raster-to-raster TFU copy (V3D 7.1, 4-byte texels)
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 9e163f6..4ec7ec7 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -361,6 +361,25 @@ struct dtv_v3d_hw {
+ 
+ 	struct dtv_v3d_va_range   va_ranges[DTV_V3D_VA_MAX_RANGES];
+ 	uint32_t                  va_range_count;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * The MMU violations of the current submission, as dtv_v3d_check_hub_errors()
++	 * logs them: how many, and the first one's address and AXI client, for the
++	 * caller to say what the address was (DtvV3D::submitCL). Zeroed at the start
++	 * of each dtv_v3d_hw_submit_cl().
++	 */
++	uint32_t                  job_vios;
++	uint32_t                  job_vio_id;
++	uint64_t                  job_vio_addr;
++	/*
++	 * Set when a submission returns while the GPU may still be in it (a bin or
++	 * render timeout, the binner's overflow pool exhausted, a cache clean that
++	 * did not finish): the caller resets the GPU with dtv_v3d_hw_reset() before
++	 * anything else is submitted, under the locks that keep the page table still.
++	 */
++	bool                      reset_wanted;
++	uint64_t                  reset_count;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+ /*
+@@ -415,6 +434,18 @@ int dtv_v3d_hw_get_param(struct dtv_v3d_hw *hw, struct drm_v3d_get_param *param)
+  * by polling the GPU status registers. Callers must serialize concurrent calls.
+  */
+ int dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/*
++ * Reset the GPU after a submission it did not finish (hw->reset_wanted): every
++ * interrupt masked, the SMS reset of V3D 7.1, then what the reset cleared
++ * programmed again -- the L2T flush bounds, the MMU's page table base, controls
++ * and illegal-address page, the MMU cache, the interrupt masks of the current
++ * mode. The page table and the BOs it maps are memory and survive. Callers
++ * serialize it against submissions and against map/unmap (the MMU flush).
++ */
++int dtv_v3d_hw_reset(struct dtv_v3d_hw *hw);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+  * Copy a 2D raster image of 4-byte texels from src_gpu to dst_gpu using the
+-- 
+2.52.0
+

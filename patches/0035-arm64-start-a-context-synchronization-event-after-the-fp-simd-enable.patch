@@ -1,0 +1,61 @@
+From a093e44a9b401f529c3fac7223aa6294bd5f0b9e Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:14:02 -0400
+Subject: [PATCH] arm64/start: a context synchronization event after the
+ FP/SIMD enable
+
+The kernel enables FP/SIMD with one write to CPACR_EL1 in common_start,
+on the boot CPU and on every CPU that start_cpu brings up, and goes on
+without a context synchronization event.  The architecture guarantees
+the write for the instructions that follow only after such an event.
+
+In the image before this patch, six instructions follow the write, the
+last the return to arm_init(), and the C code uses FP/SIMD registers:
+arm_init() itself reaches movi d0 134 instructions in.  The event goes
+right after the write, inside the block that makes it.
+
+On the Pi 5 the kernel of patches 0001-0030 printed nothing in nine
+boots on 2026-12-06.  The memory dumps of the night put the fault on
+the first FP or SIMD instruction, which is a cause read from the dumps,
+not a captured trap: the trap itself was never seen (docs/facts.md,
+"FP/SIMD at the kernel's entry", confidence B).  Since bcf4ffc the
+loader makes the write itself, with an isb, before the jump, and the
+same kernel boots.  The kernel now does what the loader does.
+
+QEMU cannot validate this: it takes the write without the event, and
+the kernel boots there with or without it.  The boot reported with this
+patch proves no regression; the board decides, with a loader that
+leaves FP/SIMD disabled.  A secondary CPU takes the same path
+(start_cpu branches to common_start) with the CPACR_EL1 of its own, so
+the workaround of the loader covers the boot CPU alone.
+
+Under QEMU (virt machine, cortex-a76) the kernel boots to the shell of
+the RAM disk, as before.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm64/start.s | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 6aa6fe4..10e104d 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -768,6 +768,14 @@ common_start:
+ 	// Enable NEON
+ 	mov		x0, #(CPACR_FPEN_ENABLE)
+ 	msr		CPACR_EL1, x0
++	/*
++	 * The write is guaranteed to be in effect for the instructions that
++	 * follow only after a context synchronization event, and the C code
++	 * uses FP/SIMD registers. QEMU takes the write at once, so a boot
++	 * there shows nothing: without the event, the Cortex-A76 of BCM2712
++	 * printed no line in nine boots.
++	 */
++	isb		sy
+ #endif
+ 
+ 	// Clear thread pointer
+-- 
+2.52.0
+

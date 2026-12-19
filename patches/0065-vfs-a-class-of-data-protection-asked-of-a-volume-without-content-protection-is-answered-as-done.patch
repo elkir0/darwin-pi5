@@ -1,0 +1,148 @@
+From e24ec1b3291dd1270a2112d69dd1183417caf244 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:19:16 -0400
+Subject: [PATCH] vfs: a class of data protection asked of a volume without
+ content protection is answered as done
+
+Apple's daemons ask for a class (fcntl F_SETPROTECTIONCLASS, or
+ATTR_CMN_DATA_PROTECT_FLAGS of setattrlist) on the directories of their
+data, and stop when it fails: installcoordinationd aborted at each
+launch on "Failed to setclass(4) on directory ...: Operation not
+supported", ENOTSUP from Apple's HFS+, whose volume has no content
+protection (MNT_CPROTECT clear): our roots are HFS+ images with no key
+store under them. On such a volume nothing is encrypted, whatever the
+class: dtv_protect_answer() answers the request as done, from the fcntl
+and from vnode_setattr(), and says the first sixteen on the console.
+The class is not kept: F_GETPROTECTIONCLASS still says ENOTSUP. A volume
+with content protection keeps its own answer.
+
+Under QEMU (logs/qemu_20261207-s4c-l-owners-protect.log), with a root
+whose owners are those of the system volume: keybagd, dirs_cleaner,
+tzinit and containermanagerd ask a class and are answered;
+installcoordinationd, which died 64 times in fifteen minutes before,
+does not die in 374 s.
+
+Ours; no reference has it.
+
+Built on xnu-12377.121.6: the answer is in F_SETPROTECTIONCLASS again,
+after xnu-12377's new mac_vnode_check_dataprotect_set(), so a MAC policy
+still decides first.  Pass 1 had put the block in F_GETPROTECTIONCLASS,
+whose context is the same and where tmp is never set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/kern/kern_descrip.c  | 10 ++++++++++
+ bsd/sys/vnode_internal.h |  6 ++++++
+ bsd/vfs/kpi_vfs.c        | 10 ++++++++++
+ bsd/vfs/vfs_subr.c       | 37 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 63 insertions(+)
+
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+index fac307f..97f84c0 100644
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -4534,6 +4534,16 @@ dropboth:
+ 		tmp = (int)dataprotect_class;
+ #endif
+ 
++		/*
++		 * DarwinTV: on a file system without content protection, the class
++		 * is answered as done (dtv_protect_answer(), bsd/vfs/vfs_subr.c).
++		 */
++		if (dtv_protect_answer(vp, (int)tmp)) {
++			vnode_put(vp);
++			error = 0;
++			break;
++		}
++
+ 		VATTR_INIT(&va);
+ 		VATTR_SET(&va, va_dataprotect_class, tmp);
+ 
+diff --git a/bsd/sys/vnode_internal.h b/bsd/sys/vnode_internal.h
+index cd061a6..37914a9 100644
+--- a/bsd/sys/vnode_internal.h
++++ b/bsd/sys/vnode_internal.h
+@@ -713,4 +713,10 @@ bool vfs_context_allow_fs_blksize_nocache_write(vfs_context_t);
+ 
+ bool vnode_hold_smr(vnode_t);
+ 
++/*
++ * DarwinTV: whether a class of data protection asked of vp is answered as done,
++ * its file system having no content protection (bsd/vfs/vfs_subr.c).
++ */
++bool dtv_protect_answer(vnode_t vp, int dp_class);
++
+ #endif /* !_SYS_VNODE_INTERNAL_H_ */
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index c1c1e72..307bf55 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -3175,6 +3175,16 @@ vnode_setattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+ 		goto out;
+ 	}
+ 
++	/*
++	 * DarwinTV: a class of data protection asked of a file system without
++	 * content protection is answered as done (dtv_protect_answer()).
++	 */
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class) &&
++	    dtv_protect_answer(vp, (int)vap->va_dataprotect_class)) {
++		VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
++		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
++	}
++
+ #if DEVELOPMENT || DEBUG
+ 	/*
+ 	 * XXX VSWAP: Check for entitlements or special flag here
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index a250c32..60f11db 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1197,6 +1197,43 @@ extern bool bsd_rooted_ramdisk(void);
+ /* Whether a device is the disk of DarwinTV with what is written kept in memory (bsd/dev/dtv_disk.c). */
+ extern bool dtv_disk_writable_in_memory(dev_t device);
+ 
++/*
++ * DarwinTV: a class of data protection asked of a file system without content
++ * protection is answered as done.
++ *
++ * Apple's daemons ask for a class (fcntl F_SETPROTECTIONCLASS, or
++ * ATTR_CMN_DATA_PROTECT_FLAGS of setattrlist) on the directories of their data,
++ * and stop when it fails: under QEMU and on the board, installcoordinationd
++ * aborts at each launch on "Failed to setclass(4) on directory ...: Operation not
++ * supported", ENOTSUP from Apple's HFS+, whose volume has no content protection
++ * (MNT_CPROTECT clear: our roots are HFS+ images with no key store under them).
++ * On such a volume nothing is encrypted, whatever the class: the request is
++ * answered as done and the class is not kept, so a later F_GETPROTECTIONCLASS
++ * still says ENOTSUP.  A volume with content protection keeps its own answer.
++ * The first answers are said on the console.
++ */
++#define DTV_PROTECT_LOG_MAX     16
++static uint32_t dtv_protect_logged;
++
++bool
++dtv_protect_answer(vnode_t vp, int dp_class)
++{
++	mount_t mp = vnode_mount(vp);
++
++	if (mp == NULL || (vfs_flags(mp) & MNT_CPROTECT)) {
++		return false;
++	}
++	if (os_atomic_inc_orig(&dtv_protect_logged, relaxed) < DTV_PROTECT_LOG_MAX) {
++		char name[MAXCOMLEN + 1];
++
++		proc_selfname(name, sizeof(name));
++		printf("dtv protect: %s asked class %d on %s, a volume without content "
++		    "protection: answered as done\n", name, dp_class,
++		    vfs_statfs(mp)->f_mntonname);
++	}
++	return true;
++}
++
+ /* What dtv_root_rw=1 mounts read-write: nothing, a RAM disk, the disk over its layer. */
+ #define DTV_ROOT_RW_NONE        0
+ #define DTV_ROOT_RW_RAMDISK     1
+-- 
+2.52.0
+

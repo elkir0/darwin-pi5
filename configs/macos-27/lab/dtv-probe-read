@@ -1,0 +1,109 @@
+#!/bin/sh
+# dtv-probe-read: the logread of the multi-user route (configs/macos-27/lab): the newest pass that
+# `dtv-probe` wrote, whole, or the lines of it a pattern matches. The guest of that route has no
+# shell, so this reads the passes harvested from /private/var/tmp/dtv-probe after a boot, or any
+# copy of that directory made on the bench's Mac.
+#
+#   dtv-probe-read [--grep PATTERN] [DIRECTORY]
+#
+# A pass is a file passage-*.txt; the newest by its date is the one read, byte for byte as the guest
+# wrote it. --grep keeps the lines `grep -E` matches, an extended regular expression (the pass is
+# plain text, so a title, a line of `ps` or an error is found the same way).
+#
+# Exit status: 0 when a pass was printed; 1 when the directory holds no pass, or when the pattern
+# matches nothing; 2 when the command line is not one this reads.
+set -u
+
+program=dtv-probe-read
+dir=/private/var/tmp/dtv-probe
+pattern=
+given=
+
+usage() {
+    /bin/cat <<EOF
+usage: $program [--grep PATTERN] [DIRECTORY]
+
+Prints the newest pass of DIRECTORY, whole, or the lines of it that match PATTERN.
+
+  --grep PATTERN   keep the lines that match PATTERN, an extended regular expression
+  DIRECTORY        the directory of the passes (default: $dir)
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --grep)
+            if [ "$#" -lt 2 ]; then
+                printf '%s: --grep needs a pattern\n' "$program" >&2
+                usage >&2
+                exit 2
+            fi
+            pattern=$2
+            shift 2
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            printf '%s: unknown option: %s\n' "$program" "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            if [ -n "$given" ]; then
+                printf '%s: one directory only, not %s too\n' "$program" "$1" >&2
+                exit 2
+            fi
+            dir=$1
+            given=1
+            shift
+            ;;
+    esac
+done
+
+# what -- left behind it: at most one directory
+for rest in "$@"; do
+    if [ -n "$given" ]; then
+        printf '%s: one directory only, not %s too\n' "$program" "$rest" >&2
+        exit 2
+    fi
+    dir=$rest
+    given=1
+done
+
+if [ ! -d "$dir" ]; then
+    printf '%s: no such directory: %s\n' "$program" "$dir" >&2
+    exit 1
+fi
+
+# newer CANDIDATE THAN: whether CANDIDATE is the pass to print rather than THAN. The date of the
+# file decides; two files of the same date (a copy of the directory need not keep the dates) leave
+# it to the names, which each carry the stamp of their pass: `expr` compares them as strings, in the
+# C collation, a POSIX `sh` having no lexicographical comparison of its own.
+newer() {
+    [ "$1" -nt "$2" ] && return 0
+    [ "$2" -nt "$1" ] && return 1
+    LC_ALL=C /bin/expr "$1" \> "$2" >/dev/null
+}
+
+last=
+for candidate in "$dir"/passage-*.txt; do
+    [ -f "$candidate" ] || continue
+    if [ -z "$last" ] || newer "$candidate" "$last"; then
+        last=$candidate
+    fi
+done
+if [ -z "$last" ]; then
+    printf '%s: no pass (passage-*.txt) in %s\n' "$program" "$dir" >&2
+    exit 1
+fi
+
+if [ -z "$pattern" ]; then
+    exec /bin/cat "$last"
+fi
+exec /usr/bin/grep -E -e "$pattern" "$last"

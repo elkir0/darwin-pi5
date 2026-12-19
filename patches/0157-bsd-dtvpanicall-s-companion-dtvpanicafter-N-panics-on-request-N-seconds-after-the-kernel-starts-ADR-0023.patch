@@ -1,0 +1,95 @@
+From 77f95f6a40a44db72d8803d48dadda5cda4d1d4f Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 157/157] bsd: dtvpanicall's companion dtvpanicafter=N panics
+ on request N seconds after the kernel starts (ADR 0023)
+
+A hang without a timeout never panics, so the stacks of dtvpanicall=1
+are never printed. dtvpanicafter=N (seconds, 0 the default: nothing)
+enters one thread call from bsdinit_task() whose deadline is N seconds
+after the start of the kernel, and its callout panics "dtv: panic on
+request after N s (dtvpanicafter)"; setting it up prints "dtv:
+dtvpanicafter=N, panic scheduled (ADR 0023)". Under
+DARWIN_TV_KEXT_ABI_MACOSX.
+
+Built in kernel w15 and later; not yet exercised by a boot.
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/bsd_init.c | 43 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index df25d92..56c7a82 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -180,9 +180,12 @@
+ 
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #include <string.h>                        /* strcmp() in bsdinit_task() */
++#include <kern/thread_call.h>              /* dtvpanicafter= in bsdinit_task() */
+ /* osfmk/kern/dtv_permissive.c (ADR 0023): bit 8 of dtvapplesec= asks for Apple's AMFI */
+ #define DTV_APPLESEC_AMFI 0x8u
+ extern int dtv_applesec_on(unsigned int bit);
++/* defined in this file, called in bsdinit_task() */
++extern void dtv_panic_after_setup(void);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #include <machine/exec.h>
+@@ -1141,6 +1144,43 @@ bsd_init(void)
+ 	bsd_init_kprintf("done\n");
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV (ADR 0023): dtvpanicafter=N, in seconds, 0 the default and no panic: at N seconds
++ * after the kernel started, panic on request, to see where a thread is stuck (with
++ * dtvpanicall=1, the panic of osfmk/kern/debug.c then prints the stacks of all the threads).
++ * The thread_call system is up from the THREAD_CALL startup stage, well before bsdinit_task();
++ * the call is allocated and entered once.  mach_absolute_time() counts from the boot, so the
++ * deadline is absolute: N seconds after the start of the kernel (a deadline already past at
++ * setup fires immediately).
++ */
++static void __attribute__((noreturn))
++dtv_panic_after_callout(__unused void *param0, void *param1)
++{
++	panic("dtv: panic on request after %u s (dtvpanicafter)", (unsigned int)(uintptr_t)param1);
++}
++
++void
++dtv_panic_after_setup(void)
++{
++	static int dtv_panic_after_done;
++	unsigned int seconds = 0;
++	uint64_t deadline;
++
++	if (dtv_panic_after_done) {
++		return;
++	}
++	dtv_panic_after_done = 1;
++	if (!PE_parse_boot_argn("dtvpanicafter", &seconds, sizeof(seconds)) || seconds == 0) {
++		return;
++	}
++	nanoseconds_to_absolutetime((uint64_t)seconds * NSEC_PER_SEC, &deadline);
++	thread_call_enter1_delayed(thread_call_allocate(dtv_panic_after_callout, NULL),
++	    (thread_call_param_t)(uintptr_t)seconds, deadline);
++	printf("dtv: dtvpanicafter=%u, panic scheduled (ADR 0023)\n", seconds);
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ void
+ bsdinit_task(void)
+ {
+@@ -1197,6 +1237,9 @@ bsdinit_task(void)
+ 		extern void dtv_trust_cache_late_init(void);
+ 		extern void dtv_static_data_lockdown(void);
+ 
++		/* DarwinTV (ADR 0023): dtvpanicafter=N, once, independent of the bits above. */
++		dtv_panic_after_setup();
++
+ 		if (dtv_applesec_on(DTV_APPLESEC_AMFI)) {
+ #if CONFIG_MACF
+ 			int amfi_registered = 0;
+-- 
+2.52.0
+

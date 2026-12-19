@@ -1,0 +1,42 @@
+From 87f0815f375a054aa858124255576990d621f84f Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 11 Dec 2026 23:11:48 -0400
+Subject: [PATCH] config: audit in the macOS kext ABI variant (M5)
+
+macOS 13.5's launchd joins the root audit session for the services it
+treats as system services (audit_session_join), and exits, pid 1 with it,
+on "could not re-join root audit session" when the kernel answers ENOSYS.
+Apple's own arm64 macOS configuration (MASTER.arm64.MacOSX) carries
+config_audit in SECURITY; the variant built for macOS's userland
+(DTV_KEXT_ABI_MACOSX=1) now does too, the embedded build does not change.
+
+With it, the stand-ins of the BCM boards for setaudit_addr() and
+audit_session_self() (patch 0086) are compiled out of the variant: the real
+audit subsystem answers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+Signed-off-by: x <x@x>
+---
+ config/MASTER.arm64.bcm2712 | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/config/MASTER.arm64.bcm2712 b/config/MASTER.arm64.bcm2712
+index 8438165..b6d847c 100644
+--- a/config/MASTER.arm64.bcm2712
++++ b/config/MASTER.arm64.bcm2712
+@@ -88,7 +88,11 @@
+ #  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal ]
+ #  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tbi]
++#if DTV_KEXT_ABI_MACOSX
++#  SECURITY_BASE =     [ config_macf config_audit kernel_integrity config_secure_bsd_root ]
++#else
+ #  SECURITY_BASE =     [ config_macf kernel_integrity config_secure_bsd_root ]
++#endif
+ #  SECURITY_RELEASE = [ SECURITY_BASE ]
+ #  SECURITY_DEV =     [ SECURITY_BASE config_setuid config_kas_info ]
+ #  SECURITY_DEBUG =   [ SECURITY_BASE config_setuid config_kas_info ]
+-- 
+2.52.0
+

@@ -1,0 +1,345 @@
+From 466ab52e607a342da1f8f0d983d6d67f47cd4f41 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 23:37:02 -0400
+Subject: [PATCH] bsd/dev: the card read by CMD18 with Auto CMD12, up to 64 KiB
+ a command (M4)
+
+The driver of the card (0050) read one block of 512 bytes by CMD17 and
+waited for each command: 4.01 MiB/s on the board, and the root of the
+interface comes up minutes after hello. dtv_sdhci_read() now reads runs
+of up to DTV_SDHCI_MULTI_MAX blocks (128: 64 KiB) by one CMD18, the
+Block Count register set and Auto CMD12 asked in the Transfer Mode
+register, still by PIO through the Buffer Data Port register (one
+Buffer Read Ready a block, Transfer Complete after the last block and
+the automatic CMD12); a single block left is read by CMD17. A CMD18
+that fails is recovered as a CMD17 is (CMD12 and the resets of the
+lines, an Auto CMD error resetting the CMD line too) and its run is read
+again block by block by CMD17, the ladder of the configurations of the
+bus unchanged. #define DTV_SDHCI_MULTI_MAX 1 restores the reads of one
+block. No DMA and no high speed yet.
+
+Tested on the host with the fake controller and card of the third
+session, extended to CMD18, Block Count and Auto CMD12: 416 checks, 0
+failed (runs of 1, 2, 127, 128, 129, 300 blocks; a CRC error in the
+middle of a CMD18; an Auto CMD12 error; a card addressed by bytes); the
+file compiled alone with the warning flags of the kernel. Under QEMU the
+controller is not modelled: the board says the rest.
+
+Written by AGY Neon (Gemini 4 Neon) from a brief of Claude; reviewed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/dev/dtv_sdhci.c | 170 ++++++++++++++++++++++++++++++++++++++------
+ bsd/dev/dtv_sdhci.h |  21 +++++-
+ 2 files changed, 168 insertions(+), 23 deletions(-)
+
+diff --git a/bsd/dev/dtv_sdhci.c b/bsd/dev/dtv_sdhci.c
+index a5f5e04..f040dd7 100644
+--- a/bsd/dev/dtv_sdhci.c
++++ b/bsd/dev/dtv_sdhci.c
+@@ -10,12 +10,14 @@
+  * CMD3, CMD9, CMD7 (3.6).  It is prepared for reads in a configuration
+  * of the bus, the best first: four bits (ACMD6, then the Host Control 1
+  * register: 3.4) at the clock of the default speed, and blocks of 512
+- * bytes (CMD16).  A read is one block by CMD17, through the Buffer Data
+- * Port register: the PIO of 3.7.2.1.  A card that is not read in a
+- * configuration is identified again in the next: the board says which
+- * one it carries, and the log tells.  No DMA, no transfer of several
+- * blocks, no high speed: those are the next step (M4), and nothing here
+- * would have to be unwound for them.
++ * bytes (CMD16).  A read is one block by CMD17 or up to
++ * DTV_SDHCI_MULTI_MAX blocks by CMD18 with Auto CMD12, through the
++ * Buffer Data Port register: the PIO of 3.7.2.1.  A card that is not
++ * read in a configuration is identified again in the next: the board
++ * says which one it carries, and the log tells.  Several blocks are now
++ * read by CMD18 with Auto CMD12, still by PIO; no DMA and no high speed
++ * yet: those remain for the next step (M4), and nothing here would have
++ * to be unwound for them.
+  *
+  * How the driver waits: on a bit of the status of the controller, the
+  * one the sequence it follows names (Command Complete, Buffer Read
+@@ -413,9 +415,10 @@ dtv_sdhci_wait_inhibit(const struct dtv_sdhci_host * host, uint32_t bits)
+  * Issues a command (3.7.1).  `kind` is the two bits of the response type
+  * of the Command register, with DTV_SDHCI_COMMAND_IS_ABORT for CMD12,
+  * DTV_SDHCI_COMMAND_NO_CHECKS for R3 and R4 and DTV_SDHCI_COMMAND_QUIET
+- * when an error is possible and not worth a line.  The command of a
+- * transfer, CMD17, has its own function, for its Transfer Mode register
+- * goes between the argument and the command (3.7.2.1).  `response` receives the four Response
++ * when an error is possible and not worth a line.  The commands of a
++ * transfer, CMD17 and CMD18, have their own functions, for their
++ * Transfer Mode register goes between the argument and the command
++ * (3.7.2.1).  `response` receives the four Response
+  * registers; it may be NULL.  Returns 0, EIO when the controller reports
+  * an error (the status is in host->last_status), ETIMEDOUT or EBUSY
+  * when a wait runs out.
+@@ -574,8 +577,8 @@ dtv_sdhci_recover(struct dtv_sdhci_host * host, uint32_t status)
+ 	host->identified = false;
+ 
+ 	/* (2) to (9): the status is cleared as it is taken.  (1) and (18): the signal of the errors stays
+-	 * off: no wait is running. */
+-	if ((status & DTV_SDHCI_ERROR_COMMAND_LINE) != 0) {
++	 * off: no wait is running.  3.10.2: an Auto CMD12 error also resets the CMD line before an abort. */
++	if ((status & (DTV_SDHCI_ERROR_COMMAND_LINE | DTV_SDHCI_ERROR_AUTO_CMD)) != 0) {
+ 		(void)dtv_sdhci_reset(host, DTV_SDHCI_RESET_CMD);
+ 	}
+ 	if ((status & DTV_SDHCI_ERROR_DATA_LINE) != 0) {
+@@ -737,14 +740,14 @@ dtv_sdhci_log_csd(struct dtv_sdhci_host * host)
+  * does not carry a configuration tells why here.
+  */
+ static void
+-dtv_sdhci_log_failed_block(struct dtv_sdhci_host * host, uint32_t before)
++dtv_sdhci_log_failed_block(struct dtv_sdhci_host * host, const char * command, uint32_t before)
+ {
+ 	uint32_t        now = dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE);
+ 	uint32_t        words[4];
+ 	unsigned int    i;
+ 
+-	DTV_SDHCI_LOG(host, "dtv_sdhci: CMD17: present state 0x%08x before the command, "
+-	    "0x%08x at the error: DAT[3:0] 0x%x then 0x%x", before, now,
++	DTV_SDHCI_LOG(host, "dtv_sdhci: %s: present state 0x%08x before the command, "
++	    "0x%08x at the error: DAT[3:0] 0x%x then 0x%x", command, before, now,
+ 	    (before & DTV_SDHCI_STATE_DAT_LINE_LEVEL_MASK) >> DTV_SDHCI_STATE_DAT_LINE_LEVEL_SHIFT,
+ 	    (now & DTV_SDHCI_STATE_DAT_LINE_LEVEL_MASK) >> DTV_SDHCI_STATE_DAT_LINE_LEVEL_SHIFT);
+ 	if ((now & DTV_SDHCI_STATE_BUFFER_READ_ENABLE) != 0) {
+@@ -874,7 +877,7 @@ dtv_sdhci_read_block(struct dtv_sdhci_host * host, uint32_t * words, uint32_t ar
+ 		host->last_status = status & DTV_SDHCI_ERROR_ANY;
+ 		if (host->errors <= DTV_SDHCI_ERRORS_LOGGED) {
+ 			dtv_sdhci_log_error(host, "CMD17 data", status);
+-			dtv_sdhci_log_failed_block(host, before);
++			dtv_sdhci_log_failed_block(host, "CMD17", before);
+ 		}
+ 		return EIO;
+ 	}
+@@ -906,6 +909,116 @@ dtv_sdhci_read_block(struct dtv_sdhci_host * host, uint32_t * words, uint32_t ar
+ 	return ETIMEDOUT;
+ }
+ 
++/*
++ * `count` blocks (2 <= count <= DTV_SDHCI_MULTI_MAX) by CMD18 with Auto
++ * CMD12, a multiple transfer (3.7.2.1 and Table 2-8): the driver reads
++ * each block from the Buffer Data Port register as Buffer Read Ready is
++ * raised, then waits for Transfer Complete after the last block and the
++ * automatic CMD12.
++ */
++static int
++dtv_sdhci_read_blocks(struct dtv_sdhci_host * host, uint32_t * words, uint32_t argument,
++    uint32_t count)
++{
++	uint32_t        status, before;
++	uint32_t        block;
++	unsigned int    i;
++	int             error;
++
++	/* (1) the block size, in the Block Size register (2.2.2); (2) the block count, in the Block Count
++	 * register (2.2.3).  3.7.1.1, (1) and (4): the lines are free. */
++	dtv_sdhci_wr2(host, DTV_SDHCI_BLOCK_SIZE, DTV_SDHCI_BLOCK_SIZE_512);
++	dtv_sdhci_wr2(host, DTV_SDHCI_BLOCK_COUNT, (uint16_t)count);
++	error = dtv_sdhci_wait_inhibit(host,
++	    DTV_SDHCI_STATE_CMD_INHIBIT_CMD | DTV_SDHCI_STATE_CMD_INHIBIT_DAT);
++	if (error != 0) {
++		return error;
++	}
++	dtv_sdhci_drop_status(host);
++
++	/* (3) the argument; (4) the transfer mode (2.2.5): a read, several blocks, block count enabled,
++	 * Auto CMD12, no DMA; (5) the command. */
++	before = dtv_sdhci_rd4(host, DTV_SDHCI_PRESENT_STATE);
++	dtv_sdhci_wr4(host, DTV_SDHCI_ARGUMENT_1, argument);
++	dtv_sdhci_wr2(host, DTV_SDHCI_TRANSFER_MODE,
++	    DTV_SDHCI_TRANSFER_READ | DTV_SDHCI_TRANSFER_MULTIPLE |
++	    DTV_SDHCI_TRANSFER_BLOCK_COUNT_ENABLE | DTV_SDHCI_TRANSFER_AUTO_CMD12);
++	dtv_sdhci_wr2(host, DTV_SDHCI_COMMAND,
++	    (uint16_t)(DTV_SD_CMD_READ_MULTIPLE_BLOCK << DTV_SDHCI_COMMAND_INDEX_SHIFT) |
++	    DTV_SDHCI_COMMAND_DATA_PRESENT | DTV_SDHCI_COMMAND_INDEX_CHECK | DTV_SDHCI_COMMAND_CRC_CHECK |
++	    DTV_SDHCI_RESPONSE_48);
++
++	/* (6) to (8): the command complete, the bit cleared, the answer read. */
++	status = dtv_sdhci_wait(host, DTV_SDHCI_INT_COMMAND_COMPLETE, DTV_SDHCI_COMMAND_STEPS);
++	if ((status & DTV_SDHCI_ERROR_ANY) != 0) {
++		host->errors++;
++		host->last_status = status & DTV_SDHCI_ERROR_ANY;
++		if (host->errors <= DTV_SDHCI_ERRORS_LOGGED) {
++			dtv_sdhci_log_error(host, "CMD18", status);
++		}
++		return EIO;
++	}
++	if ((status & DTV_SDHCI_INT_COMMAND_COMPLETE) == 0) {
++		DTV_SDHCI_LOG(host, "dtv_sdhci: CMD18: no command complete in 100 ms\n");
++		return ETIMEDOUT;
++	}
++	error = dtv_sdhci_card_status(host, DTV_SD_CMD_READ_MULTIPLE_BLOCK,
++	    dtv_sdhci_rd4(host, DTV_SDHCI_RESPONSE_0));
++	if (error != 0) {
++		return error;
++	}
++
++	/* (14) to (18): for each block, Buffer Read Ready, the bit cleared, and the block read whole in
++	 * words of four bytes (1.7.1). */
++	for (block = 0; block < count; block++) {
++		status = dtv_sdhci_wait(host, DTV_SDHCI_INT_BUFFER_READ_READY, DTV_SDHCI_DATA_STEPS);
++		if ((status & DTV_SDHCI_ERROR_ANY) != 0) {
++			host->errors++;
++			host->last_status = status & DTV_SDHCI_ERROR_ANY;
++			if (host->errors <= DTV_SDHCI_ERRORS_LOGGED) {
++				dtv_sdhci_log_error(host, "CMD18 data", status);
++				dtv_sdhci_log_failed_block(host, "CMD18", before);
++				if ((status & DTV_SDHCI_ERROR_AUTO_CMD) != 0) {
++					DTV_SDHCI_LOG(host, "dtv_sdhci: CMD18: auto CMD error status 0x%04x\n",
++					    dtv_sdhci_rd2(host, DTV_SDHCI_AUTO_CMD_ERROR_STATUS));
++				}
++			}
++			return EIO;
++		}
++		if ((status & DTV_SDHCI_INT_BUFFER_READ_READY) == 0) {
++			DTV_SDHCI_LOG(host, "dtv_sdhci: CMD18: no block in the buffer in one second\n");
++			return ETIMEDOUT;
++		}
++		for (i = 0; i < DTV_SDHCI_WORDS_PER_BLOCK; i++) {
++			words[i] = dtv_sdhci_rd4(host, DTV_SDHCI_BUFFER_DATA_PORT);
++		}
++		words += DTV_SDHCI_WORDS_PER_BLOCK;
++	}
++
++	/* (19) and (20): the transfer complete, the bit cleared, after the last block and Auto CMD12.
++	 * Transfer Complete has the priority over a data timeout (2.2.17), not over an Auto CMD error. */
++	status = dtv_sdhci_wait(host, DTV_SDHCI_INT_TRANSFER_COMPLETE, DTV_SDHCI_DATA_STEPS);
++	if ((status & DTV_SDHCI_ERROR_ANY) != 0 &&
++	    ((status & DTV_SDHCI_INT_TRANSFER_COMPLETE) == 0 ||
++	    (status & DTV_SDHCI_ERROR_ANY) != DTV_SDHCI_ERROR_DATA_TIMEOUT)) {
++		host->errors++;
++		host->last_status = status & DTV_SDHCI_ERROR_ANY;
++		if (host->errors <= DTV_SDHCI_ERRORS_LOGGED) {
++			dtv_sdhci_log_error(host, "CMD18 end", status);
++			if ((status & DTV_SDHCI_ERROR_AUTO_CMD) != 0) {
++				DTV_SDHCI_LOG(host, "dtv_sdhci: CMD18: auto CMD error status 0x%04x\n",
++				    dtv_sdhci_rd2(host, DTV_SDHCI_AUTO_CMD_ERROR_STATUS));
++			}
++		}
++		return EIO;
++	}
++	if ((status & DTV_SDHCI_INT_TRANSFER_COMPLETE) != 0) {
++		return 0;
++	}
++	DTV_SDHCI_LOG(host, "dtv_sdhci: CMD18: no transfer complete in one second\n");
++	return ETIMEDOUT;
++}
++
+ int
+ dtv_sdhci_identify(struct dtv_sdhci_host * host, const struct dtv_sdhci_bus * bus,
+     uint32_t base_clock_hz, uint32_t min_clock_hz)
+@@ -1256,7 +1369,8 @@ dtv_sdhci_read(struct dtv_sdhci_host * host, void * buffer, uint64_t first_block
+ {
+ 	uint32_t *      words = buffer;
+ 	uint64_t        end = first_block + block_count;
+-	uint32_t        argument;
++	uint64_t        single_end = 0;
++	uint32_t        argument, run;
+ 	bool            changed = false;
+ 	int             error;
+ 
+@@ -1276,13 +1390,27 @@ dtv_sdhci_read(struct dtv_sdhci_host * host, void * buffer, uint64_t first_block
+ 				return error;
+ 			}
+ 		}
+-		/* An SDHC or SDXC card takes a block as the argument of CMD17; an SDSC card takes a byte (the
+-		 * card specification, 4.7.4). */
++		/* An SDHC or SDXC card takes a block as the argument of CMD17 and CMD18; an SDSC card takes
++		 * a byte (the card specification, 4.7.4). */
+ 		argument = host->block_addressed ? (uint32_t)first_block :
+ 		    (uint32_t)(first_block * DTV_SDHCI_BYTES_PER_BLOCK);
+-		error = dtv_sdhci_read_block(host, words, argument);
++		if (first_block < single_end) {
++			run = 1;
++		} else {
++			run = (uint32_t)((end - first_block > DTV_SDHCI_MULTI_MAX) ?
++			    DTV_SDHCI_MULTI_MAX : (end - first_block));
++		}
++		if (run >= 2) {
++			error = dtv_sdhci_read_blocks(host, words, argument, run);
++		} else {
++			error = dtv_sdhci_read_block(host, words, argument);
++		}
+ 		if (error != 0) {
+ 			dtv_sdhci_recover(host, (error == EIO) ? host->last_status : 0);
++			if (run >= 2) {
++				/* A failed CMD18 falls back to CMD17 for the same run, block by block. */
++				single_end = first_block + run;
++			}
+ 			if (host->configuration + 1 >= DTV_SDHCI_CONFIGURATIONS) {
+ 				return error;
+ 			}
+@@ -1303,8 +1431,8 @@ dtv_sdhci_read(struct dtv_sdhci_host * host, void * buffer, uint64_t first_block
+ 			dtv_sdhci_log_configuration(host, host->configuration);
+ 			DTV_SDHCI_LOG(host, ": the ones above are left for this boot\n");
+ 		}
+-		words += DTV_SDHCI_WORDS_PER_BLOCK;
+-		first_block++;
++		words += (size_t)run * DTV_SDHCI_WORDS_PER_BLOCK;
++		first_block += run;
+ 	}
+ 	return 0;
+ }
+diff --git a/bsd/dev/dtv_sdhci.h b/bsd/dev/dtv_sdhci.h
+index 96b16f9..7d25cee 100644
+--- a/bsd/dev/dtv_sdhci.h
++++ b/bsd/dev/dtv_sdhci.h
+@@ -15,8 +15,8 @@
+  *
+  * Read-only.  No command of this file writes, erases or locks a card: the
+  * commands issued are those of the identification, those that set the
+- * mode of the bus, CMD13 and CMD17 (and CMD12, to abort a transfer that
+- * failed).
++ * mode of the bus, CMD13, CMD17 and CMD18 (and CMD12, to stop a transfer
++ * of several blocks or abort one that failed).
+  */
+ 
+ #ifndef _BSD_DEV_DTV_SDHCI_H
+@@ -59,6 +59,7 @@ __BEGIN_DECLS
+ #define DTV_SDHCI_ERROR_INT_STATUS_ENABLE  0x36u   /* 2.2.20 */
+ #define DTV_SDHCI_NORMAL_INT_SIGNAL_ENABLE 0x38u   /* 2.2.21 */
+ #define DTV_SDHCI_ERROR_INT_SIGNAL_ENABLE  0x3Au   /* 2.2.22 */
++#define DTV_SDHCI_AUTO_CMD_ERROR_STATUS    0x3Cu   /* 2.2.23 */
+ #define DTV_SDHCI_HOST_CONTROL_2           0x3Eu   /* 2.2.24 */
+ #define DTV_SDHCI_CAPABILITIES             0x40u   /* 2.2.25 */
+ #define DTV_SDHCI_SLOT_INT_STATUS          0xFCu   /* 2.2.33 */
+@@ -178,6 +179,14 @@ __BEGIN_DECLS
+                                              DTV_SDHCI_INT_BUFFER_WRITE_READY | \
+                                              DTV_SDHCI_INT_BUFFER_READ_READY)
+ 
++/* 2.2.23 Auto CMD Error Status. */
++#define DTV_SDHCI_AUTO_CMD_NOT_EXECUTED     0x0001u
++#define DTV_SDHCI_AUTO_CMD_TIMEOUT          0x0002u
++#define DTV_SDHCI_AUTO_CMD_CRC              0x0004u
++#define DTV_SDHCI_AUTO_CMD_END_BIT          0x0008u
++#define DTV_SDHCI_AUTO_CMD_INDEX            0x0010u
++#define DTV_SDHCI_AUTO_CMD_NOT_ISSUED       0x0080u
++
+ /* 2.2.25 Capabilities. */
+ #define DTV_SDHCI_CAP_TIMEOUT_CLOCK_MASK    0x0000003fu
+ #define DTV_SDHCI_CAP_TIMEOUT_CLOCK_MHZ     0x00000080u
+@@ -214,6 +223,7 @@ __BEGIN_DECLS
+ #define DTV_SD_CMD_SEND_STATUS              13
+ #define DTV_SD_CMD_SET_BLOCKLEN             16
+ #define DTV_SD_CMD_READ_SINGLE_BLOCK        17
++#define DTV_SD_CMD_READ_MULTIPLE_BLOCK      18
+ #define DTV_SD_CMD_APP_CMD                  55
+ 
+ /* The argument of CMD8: 2.7-3.6 V (VHS = 1) and the check pattern 0xAA (4.3.13). */
+@@ -266,6 +276,13 @@ __BEGIN_DECLS
+ #define DTV_SDHCI_BYTES_PER_BLOCK           512u
+ #define DTV_SDHCI_WORDS_PER_BLOCK           (DTV_SDHCI_BYTES_PER_BLOCK / 4u)
+ 
++/*
++ * The most blocks read with one CMD18 (64 KiB).  Multi-block reads are
++ * the default; #define DTV_SDHCI_MULTI_MAX 1 restores single-block
++ * CMD17 reads.
++ */
++#define DTV_SDHCI_MULTI_MAX                 128u
++
+ /*
+  * What the driver needs from the outside.  The register accesses go to
+  * the host controller; the rest is what a kernel gives: time, the
+-- 
+2.52.0
+

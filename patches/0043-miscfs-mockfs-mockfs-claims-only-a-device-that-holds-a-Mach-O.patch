@@ -1,0 +1,121 @@
+From 597c1dcc057288d5948d453f2d7618c748f36081 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 21:45:16 -0400
+Subject: [PATCH] miscfs/mockfs: mockfs claims only a device that holds a
+ Mach-O
+
+vfs_mountroot() (bsd/vfs/vfs_subr.c) calls the mountroot routine of
+every file system of vfsconf, in the order they registered, and takes
+the first that answers 0.  mockfs serves the whole root device as one
+executable and accepted any device; its mountroot carried the comment
+"TODO: Validate that the device at least LOOKS like a mach-o".  A file
+system that comes as a kext registers after the ones built into the
+kernel image, so on BCM2712 a memory device that held another file
+system than MS-DOS was mockfs's: under QEMU, a RAM disk holding an HFS+
+volume, with Apple's hfs.kext prelinked into the kernel, gave
+"Process 1 exec of /sbin/launchd failed, errno 8": mockfs had served
+the volume header of the device as the program.
+
+mockfs_mountroot() now reads the first block of the device and answers
+EINVAL unless it begins with the magic of a Mach-O, thin or fat.  The
+block is invalidated before it is released, so that none is left cached
+for the reads of the file system tried next.
+
+Ported from dipa-studio/ios-sweet (MIT licence, Copyright (c) 2026
+dipa-studio): patch 0026, sweet-builtin-hfs, read in a clone at
+45263be.  The function mockfs_check_macho() and its call are theirs.
+
+What changed for BCM2712: nothing in the mechanism.  The rest of their
+patch, Apple's open-source hfs-627.100.6 built into the kernel image,
+is not ported here: the HFS+ of tvOS 16.6 is prelinked from its
+kernelcache instead (ADR 0011).
+
+A memory device that holds a Mach-O is mockfs's, as before.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/miscfs/mockfs/mockfs_vfsops.c | 49 +++++++++++++++++++++++++++++--
+ 1 file changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/miscfs/mockfs/mockfs_vfsops.c b/bsd/miscfs/mockfs/mockfs_vfsops.c
+index 6e23ade..add6171 100644
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -29,10 +29,13 @@
+ #include <kern/assert.h>
+ #include <kern/debug.h>
+ #include <libkern/libkern.h>
++#include <mach-o/fat.h>
++#include <mach-o/loader.h>
+ #include <miscfs/mockfs/mockfs.h>
+ #include <miscfs/mockfs/mockfs_fsnode.h>
+ #include <miscfs/mockfs/mockfs_vnops.h>
+ #include <miscfs/specfs/specdev.h>
++#include <sys/buf.h>
+ #include <sys/disk.h>
+ #include <sys/errno.h>
+ #include <sys/malloc.h>
+@@ -51,6 +54,45 @@ int mockfs_root(mount_t mp, vnode_t * vpp, __unused vfs_context_t ctx);
+ int mockfs_sync(__unused struct mount *mp, __unused int waitfor, __unused vfs_context_t ctx);
+ int mockfs_init(__unused struct vfsconf * vfsc);
+ 
++/*
++ * mockfs_check_macho:
++ *   mockfs serves the whole root device as one executable, so it would claim
++ *   any device. Accept only a Mach-O (thin or fat) image, so that a device
++ *   holding a real filesystem is left to the next filesystem in mountroot.
++ *
++ * ios-sweet 0026, sweet-builtin-hfs (MIT, Copyright (c) 2026 dipa-studio).
++ */
++static int
++mockfs_check_macho(vnode_t rvp)
++{
++	buf_t bp = NULL;
++	uint32_t magic = 0;
++	int error;
++
++	error = (int)buf_meta_bread(rvp, 0, DEV_BSIZE, NOCRED, &bp);
++	if (!error) {
++		memcpy(&magic, (const void *)buf_dataptr(bp), sizeof(magic));
++		switch (magic) {
++		case MH_MAGIC:
++		case MH_CIGAM:
++		case MH_MAGIC_64:
++		case MH_CIGAM_64:
++		case FAT_MAGIC:
++		case FAT_CIGAM:
++			break;
++		default:
++			error = EINVAL;
++			break;
++		}
++	}
++	if (bp) {
++		/* Do not leave a DEV_BSIZE block cached for the next filesystem's reads. */
++		buf_markinvalid(bp);
++		buf_brelse(bp);
++	}
++	return error;
++}
++
+ /*
+  * mockfs_mountroot:
+  *   Given a mount (mp) and a vnode for the root device (rvp), builds a fake filesystem for rvp.  This consists
+@@ -72,9 +114,12 @@ mockfs_mountroot(mount_t mp, __unused vnode_t rvp, __unused vfs_context_t ctx)
+ 	dk_memdev_info_t memdev_info;
+ 
+ 	/*
+-	 * TODO: Validate that the device at least LOOKS like a mach-o (has a sane header); this would prevent us
+-	 *   from causing EBADMACHO panics further along the boot path.
++	 * Validate that the device at least LOOKS like a mach-o (has a sane header); this prevents us from
++	 *   claiming devices that hold real filesystems, and from causing EBADMACHO panics further along the boot path.
+ 	 */
++	if ((rvalue = mockfs_check_macho(rvp))) {
++		return rvalue;
++	}
+ 
+ 	/*
+ 	 * There are no M_MOCKFS* definitions at the moment, just use M_TEMP.
+-- 
+2.52.0
+

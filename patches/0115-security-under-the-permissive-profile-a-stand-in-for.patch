@@ -1,0 +1,153 @@
+From 46c14fd22a82942090aaead430e95c14807624ec Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 00:14:37 -0400
+Subject: [PATCH] security: under the permissive profile, a stand-in for
+ macOS's Quarantine policy (M5, ADR 0019)
+
+macOS loads a MAC policy named "Quarantine" from its own kext; this kernel
+loads none, so every __mac_syscall("Quarantine", ...) failed with
+ENOPOLICY. iconservicesagent asks call 84 for its own quarantine info first
+thing in main and goes on only for ENOATTR: it exited 1 at every launch,
+SecurityAgent's main thread waited forever on IconServices, authd on
+SecurityAgent and loginwindow on authd (m5-v22v, m5-v22y). xpcproxy calls
+responsibility_init(pid), which is call 181, before it executes an XPC
+service of a bundle, and asserts on anything but ESRCH: ColorSync's XPC
+agent never ran and WindowServer's display threads waited on ColorSync
+(m5-v23o, m5-v23p).
+
+In the macOS variant only, security/mac_dtv_quarantine.c registers a
+policy of that name at early boot. Without dtv_permissive=1 every call
+answers ENOPOLICY, as before. Under the profile calls 84 and 85 answer
+ENOATTR, calls 87 and 181 answer 0 and record nothing, every other call
+ENOPOLICY; the first use prints
+"dtv: Quarantine (process info answered empty) permissive (ADR 0019)" and
+each call number is printed once. Nothing is quarantined and no
+responsibility is kept: docs/security-debt.md carries the row.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ security/conf/files           |  1 +
+ security/mac_dtv_quarantine.c | 98 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 99 insertions(+)
+ create mode 100644 security/mac_dtv_quarantine.c
+
+diff --git a/security/conf/files b/security/conf/files
+index a3bd344..58c1b8f 100644
+--- a/security/conf/files
++++ b/security/conf/files
+@@ -11,6 +11,7 @@ security/mac_audit.c					optional config_macf
+ security/mac_base.c					standard
+ security/mac_data.c					optional config_macf
+ security/mac_dtv_rootless.c				optional config_macf
++security/mac_dtv_quarantine.c				optional config_macf
+ security/mac_label.c					optional config_macf
+ security/mac_necp.c					optional config_macf
+ security/mac_process.c					optional config_macf
+diff --git a/security/mac_dtv_quarantine.c b/security/mac_dtv_quarantine.c
+new file mode 100644
+index 0000000..818ccd4
+--- /dev/null
++++ b/security/mac_dtv_quarantine.c
+@@ -0,0 +1,98 @@
++/*
++ * A stand-in for macOS's "Quarantine" MAC policy, in the macOS kext ABI variant and only
++ * under the permissive development profile of ADR 0019 (dtv_permissive=1).
++ *
++ * macOS's iconservicesagent (the job behind com.apple.iconservices) calls
++ * _qtn_proc_init_with_self() first thing in main, which is __mac_syscall("Quarantine", 84):
++ * Apple's Quarantine kext answers ENOATTR for a process that carries no quarantine info,
++ * and main goes on only for that answer. This kernel loads no Quarantine policy, so the
++ * call failed with ENOPOLICY, iconservicesagent logged "Failed to enable quarantine." and
++ * exited 1 at every launch; SecurityAgent's main thread then waited forever on IconServices,
++ * authd on SecurityAgent and loginwindow on authd, and the login panel never came
++ * (m5-v22v samples, static read of iconservicesagent and authd).
++ *
++ * xpcproxy calls responsibility_init(pid) before it executes an XPC service of a bundle, which
++ * is __mac_syscall("Quarantine", 181, {0, pid}) (libquarantine's responsibility_set), and
++ * asserts on any error but ESRCH: with ENOPOLICY, ColorSync's XPC agent never ran, and
++ * WindowServer's display threads waited on ColorSync forever (m5-v23o samples).
++ *
++ * Under the profile: calls 84 and 85 (get the process's quarantine info) answer ENOATTR,
++ * call 87 (set it) and call 181 (set the process responsible for a pid) answer 0 and record
++ * nothing, every other call ENOPOLICY as before. Nothing is quarantined and no
++ * responsibility is kept: the relaxation is a row of docs/security-debt.md. Without
++ * dtv_permissive=1 every call answers ENOPOLICY, as with no policy at all.
++ *
++ * Empty outside the variant; modelled on the policy "Sandbox" of patch 0048
++ * (bsd/kern/amfi_static.c).
++ */
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/errno.h>
++#include <kern/startup.h>
++#include <security/mac_internal.h>
++#include <security/mac_policy.h>
++
++/* osfmk/kern/dtv_permissive.c */
++extern int dtv_permissive_on(void);
++
++static int dtv_quarantine_announced;
++static uint64_t dtv_quarantine_seen[4];      /* the calls 0-255 already printed */
++
++static int
++dtv_quarantine_syscall(struct proc *p, int call, __unused user_addr_t arg)
++{
++	if (!dtv_permissive_on()) {
++		return ENOPOLICY;
++	}
++	if (!dtv_quarantine_announced) {
++		dtv_quarantine_announced = 1;
++		printf("dtv: Quarantine (process info answered empty) permissive (ADR 0019)\n");
++	}
++	if (call >= 0 && call < 256 && !(dtv_quarantine_seen[call / 64] & (1ULL << (call % 64)))) {
++		char name[32];
++
++		dtv_quarantine_seen[call / 64] |= 1ULL << (call % 64);
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("dtv quarantine: %s op %d\n", name, call);
++	}
++	switch (call) {
++	case 84:        /* the process's quarantine info, by the process itself */
++	case 85:        /* the process's quarantine info, by pid */
++		return ENOATTR;
++	case 87:        /* set the process's quarantine info: accepted, nothing recorded */
++	case 181:       /* set the process responsible for a pid: accepted, nothing recorded */
++		return 0;
++	default:
++		return ENOPOLICY;
++	}
++}
++
++static const struct mac_policy_ops dtv_quarantine_mac_ops = {
++	.mpo_policy_syscall = dtv_quarantine_syscall,
++};
++
++/* Neither const nor static, for the reason of amfi_policy_conf (bsd/kern/amfi_static.c). */
++struct mac_policy_conf dtv_quarantine_conf = {
++	.mpc_name = "Quarantine",
++	.mpc_fullname = "DarwinTV: a stand-in for Quarantine under ADR 0019",
++	.mpc_ops = &dtv_quarantine_mac_ops,
++};
++
++/* Before machine_lockdown(), like the "Sandbox" policy. */
++__startup_func
++static void
++dtv_quarantine_policy_start(void)
++{
++	mac_policy_handle_t handle;
++	int error = mac_policy_register(&dtv_quarantine_conf, &handle, NULL);
++
++	printf("dtv quarantine: policy %s (%d)\n", error ? "NOT registered" : "registered", error);
++}
++
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, dtv_quarantine_policy_start);
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-- 
+2.52.0
+

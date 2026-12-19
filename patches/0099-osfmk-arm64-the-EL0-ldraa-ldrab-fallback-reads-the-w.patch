@@ -1,0 +1,82 @@
+From 8f1bdfea30fef9be83cfd850868b9da80e8934f4 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:55:42 -0400
+Subject: [PATCH] osfmk, arm64: the EL0 ldraa/ldrab fallback reads the whole
+ offset and the pre-indexed form (M5)
+
+The macOS 13.5 userland is arm64e.  tools/pacstrip rewrites most of its PAC
+encodings statically; the ones it leaves, and the ones of corecrypto that
+must keep Apple's bytes for the FIPS integrity check, reach this fallback as
+undefined instructions on a core without FEAT_PAuth.
+
+Two defects of the LDRAA/LDRAB case, found on the first boot of the macOS
+root past the EndpointSecurity boot task (tzinit died of SIGILL on
+`ldraa x9, [x8, #32]!`, word 0xf8204d09, in libc++abi):
+
+- the mask asked for bits 11-10 = 01, so the pre-indexed form
+  (`ldraa Xt, [Xn, #simm]!`, bit 11 = W = 1) was never emulated; it now
+  matches bit 10 alone and, for W = 1, writes the address back to Xn;
+- the offset was imm9 (bits 20-12) read as a 9-bit signed value, scaled by 8.
+  The architecture's offset is the 10-bit signed S:imm9 (S is bit 22), scaled
+  by 8: the two agree from -2048 to 2040 bytes and differ beyond.  The sign
+  bit is part of the value now.
+
+The function is static and the change is local to this case: the embedded
+kernel's exported set is unchanged (nm, diff empty).
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm64/sleh.c | 29 ++++++++++++++++++++---------
+ 1 file changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index a2495b5..d877a6f 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1344,23 +1344,34 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 		cls = DTV_TRAP_CALL;
+ 		ss->lr = pc + 4;
+ 		new_pc = ss->x[rn];
+-	} else if ((instr & 0xFF200C00) == 0xF8200400) {
++	} else if ((instr & 0xFF200400) == 0xF8200400) {
+ 		/*
+ 		 * ldraa/ldrab -> an 8-byte load at Xn + simm*8 (keys disabled).
+-		 * The family is bits 31-24 = 0xF8, bit 21 = 1 and bits 11-10 = 01;
+-		 * bit 23 is the key (0 = A, 1 = B) and bit 22 the sign of the
+-		 * offset, so neither may be part of the mask.  Both forms load
+-		 * eight bytes; ldrab is not a byte load.
++		 * The family is bits 31-24 = 0xF8, bit 21 = 1 and bit 10 = 1;
++		 * bit 23 is the key (0 = A, 1 = B), bit 22 the sign S of the
++		 * offset and bit 11 the writeback W, so none of the three may be
++		 * part of the mask.  The offset is the 10-bit signed S:imm9
++		 * (ARM ARM, LDRAA), scaled by 8: reading imm9 alone as a 9-bit
++		 * value, as this fallback did, is right from -2048 to 2040 bytes
++		 * and wrong beyond.  W = 1 is the pre-indexed form,
++		 * `ldraa Xt, [Xn, #simm]!`, where Xn becomes the address; the
++		 * mask used to ask for bit 11 clear and sent it to SIGILL
++		 * (a `ldraa x9, [x8, #32]!` of the C++ runtime, in tzinit).
++		 * Both forms load eight bytes; ldrab is not a byte load.
+ 		 */
+-		int64_t imm9 = (int64_t)(instr >> 12) & 0x1FF;
+-		if (imm9 >= 0x100) {
+-			imm9 -= 0x200;
++		int64_t simm = (int64_t)((((instr >> 22) & 1) << 9) | ((instr >> 12) & 0x1FF));
++		if (simm >= 0x200) {
++			simm -= 0x400;
+ 		}
++		uint64_t address = ss->x[rn] + (uint64_t)(simm * 8);
+ 		uint64_t value = 0;
+-		if (copyin((user_addr_t)(ss->x[rn] + imm9 * 8), &value, sizeof(value)) != KERN_SUCCESS) {
++		if (copyin((user_addr_t)address, &value, sizeof(value)) != KERN_SUCCESS) {
+ 			return FALSE;
+ 		}
+ 		cls = DTV_TRAP_LDRAA;
++		if (instr & 0x800) {
++			ss->x[rn] = address;
++		}
+ 		ss->x[instr & 0x1F] = value;
+ 	} else if ((instr & 0x3F600C00) == 0x19400000 ||
+ 	    (instr & 0x3F600C00) == 0x19000000) {
+-- 
+2.52.0
+

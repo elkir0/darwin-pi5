@@ -1,0 +1,209 @@
+From c78b2a99be8bfbd64176e262e0247c09927a8ca0 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 148/157] kern: with bit 8 of dtvapplesec=, __PLK_DATA_CONST
+ and __DATA_CONST stay writable past machine_lockdown() and are made read-only
+ again before launchd, once Apple's AMFI has registered (ADR 0023)
+
+The IOService start of Apple's AppleMobileFileIntegrity runs after the
+IOBSD resource is published (IOResourceMatch IOBSD in its personality),
+so after machine_lockdown(). The VMA2 kernelcache of 27.2.1 assumes the
+semantics of SPTM and writes into __PLK_DATA_CONST, then into
+__DATA_CONST (zone_security_array), from that start: "Unexpected fault
+in kernel static region" (m27-g3-03, Q172, work/mission-apfs
+reports/q172).
+
+With bit 8 of dtvapplesec=, arm_vm_init.c leaves both segments writable
+at lockdown and says so; dtv_static_data_lockdown() makes them
+read-only once (then dsb and a TLB flush). bsdinit_task() waits, at most
+30 s in 100 ms steps, for the MAC policy named "AMFI" whose full name is
+"Apple Mobile File Integrity" (our syscall stand-in also registers an
+"AMFI", with a "DarwinTV: ..." full name), prints "dtv: Apple's AMFI
+policy registered before launchd: yes after N ms (ADR 0023)", then
+locks, before load_init_program(). Every addition is under
+DARWIN_TV_KEXT_ABI_MACOSX; docs/security-debt.md carries the row of the
+window between lockdown and launchd.
+
+Measured: "Security policy loaded: Apple Mobile File Integrity (AMFI)"
+(m27-g3-11); "dtv: __PLK_DATA_CONST and __DATA_CONST read-only now,
+before launchd (ADR 0023)" (m27-g3-22).
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/bsd_init.c       | 49 ++++++++++++++++++++++++++
+ osfmk/arm64/arm_vm_init.c | 72 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 121 insertions(+)
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 6697e6c..b3d828c 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -178,6 +178,13 @@
+ #include <security/mac_mach_internal.h> /* mac_update_task_label() */
+ #endif
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <string.h>                        /* strcmp() in bsdinit_task() */
++/* osfmk/kern/dtv_permissive.c (ADR 0023): bit 8 of dtvapplesec= asks for Apple's AMFI */
++#define DTV_APPLESEC_AMFI 0x8u
++extern int dtv_applesec_on(unsigned int bit);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ #include <machine/exec.h>
+ 
+ #if CONFIG_NETBOOT
+@@ -1173,6 +1180,48 @@ bsdinit_task(void)
+ 	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): with bit 8 of dtvapplesec=, __PLK_DATA_CONST and __DATA_CONST stayed
++	 * writable past machine_lockdown() for Apple's AMFI start (osfmk/arm64/arm_vm_init.c).
++	 * Wait, at most 30 s, for Apple's AMFI policy to register -- its IOService start runs on
++	 * the IOKit configuration thread and may still be running.  Then make both segments
++	 * read-only again, before launchd.  The policy list is read the
++	 * way the framework itself reads it.  The match is on the full name as well as the short
++	 * one: our own stand-in for AMFI's syscalls also registers a policy named "AMFI"
++	 * (security/mac_dtv_amfi.c), with a "DarwinTV: ..." full name, so the short name alone
++	 * would not prove Apple's.
++	 */
++	{
++		extern void dtv_static_data_lockdown(void);
++
++		if (dtv_applesec_on(DTV_APPLESEC_AMFI)) {
++#if CONFIG_MACF
++			int amfi_registered = 0;
++			unsigned int waited_ms = 0;
++
++			while (waited_ms < 30000 && !amfi_registered) {
++				MAC_POLICY_ITERATE({
++					if (strcmp(mpc->mpc_name, "AMFI") == 0 &&
++					    strcmp(mpc->mpc_fullname, "Apple Mobile File Integrity") == 0) {
++						amfi_registered = 1;
++					}
++				});
++				if (!amfi_registered) {
++					delay(100 * 1000);
++					waited_ms += 100;
++				}
++			}
++			printf("dtv: Apple's AMFI policy registered before launchd: %s after %u ms (ADR 0023)\n",
++			    amfi_registered ? "yes" : "no", amfi_registered ? waited_ms : 30000u);
++#endif /* CONFIG_MACF */
++		}
++		if (dtv_applesec_on(DTV_APPLESEC_AMFI)) {
++			dtv_static_data_lockdown();
++		}
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 3bafdf7..b1f2ede 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1687,6 +1687,23 @@ arm_vm_physmap_init(boot_args *args)
+ 
+ #endif // XNU_MONITOR
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* osfmk/kern/dtv_permissive.c (ADR 0023): bit 8 of dtvapplesec= asks for Apple's AMFI */
++#define DTV_APPLESEC_AMFI 0x8u
++extern int dtv_applesec_on(unsigned int bit);
++extern unsigned int dtv_applesec(void);
++
++/* bsd/kern/bsd_init.c, in bsdinit_task() just before load_init_program() */
++extern void dtv_static_data_lockdown(void);
++
++/*
++ * DarwinTV (ADR 0023): set once __PLK_DATA_CONST and __DATA_CONST have been made read-only,
++ * whether at machine_lockdown() (the default) or, with bit 8 of dtvapplesec=, by
++ * dtv_static_data_lockdown() just before launchd.
++ */
++static int dtv_static_data_locked;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ void
+ arm_vm_prot_finalize(boot_args * args __unused)
+ {
+@@ -1719,7 +1736,27 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 
+ 	/* tighten permissions on kext read only data and code */
+ 	arm_vm_page_granular_RNX(segPRELINKTEXTB, segSizePRELINKTEXT, ARM64_GRANULE_ALLOW_BLOCK);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): with bit 8 of dtvapplesec=, Apple's AMFI starts for real, and its
++	 * IOService start runs on the IOKit configuration thread after bsd_init() -- after this
++	 * lockdown -- and writes its __DATA_CONST, which the prelinker merges into
++	 * __PLK_DATA_CONST, and creates a zone, which makes the kernel write zone_security_array in
++	 * its own __DATA_CONST ("Unexpected fault in kernel static region", Q172, m27-g3-05).
++	 * Keep both segments writable past the lockdown; dtv_static_data_lockdown() makes them
++	 * read-only again just before launchd.  On SPTM Macs these RNXes are not done here at all,
++	 * the SPTM owns the static region.  __PRELINK_TEXT above stays RNX here, as before.
++	 */
++	if (dtv_applesec_on(DTV_APPLESEC_AMFI)) {
++		printf("dtv: __PLK_DATA_CONST and __DATA_CONST stay writable past lockdown, for Apple's AMFI start (dtvapplesec=0x%x, ADR 0023)\n",
++		    dtv_applesec());
++	} else {
++		arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++		dtv_static_data_locked = 1;
++	}
++#else
+ 	arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	cpu_stack_alloc(&BootCpuData);
+ 	arm64_replace_bootstack(&BootCpuData);
+@@ -1789,11 +1826,46 @@ arm_vm_prot_finalize(boot_args * args __unused)
+ 	 */
+ #endif
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* DarwinTV (ADR 0023): with bit 8 of dtvapplesec=, kept writable past the lockdown too, see above. */
++	if (!dtv_applesec_on(DTV_APPLESEC_AMFI)) {
++		arm_vm_page_granular_RNX(segDATACONSTB, segSizeDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++		dtv_static_data_locked = 1;
++	}
++#else
+ 	arm_vm_page_granular_RNX(segDATACONSTB, segSizeDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
++	__builtin_arm_dsb(DSB_ISH);
++	flush_mmu_tlb();
++}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV (ADR 0023): make __PLK_DATA_CONST and __DATA_CONST read-only now, before launchd,
++ * when bit 8 of dtvapplesec= kept them writable past machine_lockdown() for Apple's AMFI
++ * start (see arm_vm_prot_finalize() above).  Called from bsdinit_task() (bsd/kern/bsd_init.c);
++ * does nothing when the RNXes were already applied at the lockdown (bit 8 absent) or both
++ * segments are empty.
++ */
++void
++dtv_static_data_lockdown(void)
++{
++	if (dtv_static_data_locked || (segSizePLKDATACONST == 0 && segSizeDATACONST == 0)) {
++		return;
++	}
++	if (segSizePLKDATACONST != 0) {
++		arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++	}
++	if (segSizeDATACONST != 0) {
++		arm_vm_page_granular_RNX(segDATACONSTB, segSizeDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
++	}
++	dtv_static_data_locked = 1;
+ 	__builtin_arm_dsb(DSB_ISH);
+ 	flush_mmu_tlb();
++	printf("dtv: __PLK_DATA_CONST and __DATA_CONST read-only now, before launchd (ADR 0023)\n");
+ }
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+  * Initialize and enter blank (invalid) page tables in a L1 translation table for a given VA range.
+-- 
+2.52.0
+

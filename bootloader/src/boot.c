@@ -1,0 +1,404 @@
+/*
+ * M2: hand off to the XNU in the payload.
+ *
+ * Physical layout after the copy:
+ *
+ *   phys_base                  the 16 KiB page below the kernel image
+ *   phys_base + 16 KiB         the Mach-O header (the first bytes of __TEXT),
+ *                              then the other segments, contiguously
+ *   end of the last segment    the ADT, copied from the payload and patched
+ *   after the ADT              boot_args
+ *
+ * boot_args names the page below the image, not the header: XNU's start.s
+ * takes the address its header really is at, subtracts physBase, and adds the
+ * difference to virtBase and physBase alike. So the rule is linear: a segment
+ * at vmaddr V lands at phys_base + 16 KiB + (V - virt_base), where virt_base is
+ * the header's own link address, and virtBase = virt_base - 16 KiB. The same
+ * layout as the loader of the xnu-on-pi port.
+ *
+ * deviceTreeP is the one field that is not physical.  XNU keeps that pointer
+ * as it is given and still dereferences it after arm_vm_init() has replaced
+ * the identity map with its own tables, which map the tree at
+ * phys + virtBase - physBase: so it is handed over at that kernel address.
+ *
+ * The loader stays below phys_base. Everything is checked before anything is
+ * written; the kernel image must not reach into the payload it is copied from.
+ *
+ * The window the kernel is given (boot_args.memSize) is the /memory bank it is
+ * loaded in, cut at the first region the firmware reserved above it
+ * (fdt_ram_limit). A payload whose ADT carries /chosen/reserved-ranges asks
+ * for more (Q37): its kernel withholds the RAM it must not use, so the window
+ * goes to the top of the highest bank and the property names what is no RAM
+ * or the firmware's inside it. The image, the ADT and boot_args stay where the
+ * first rule put them, below the first reservation.
+ *
+ * A root image that the firmware loaded behind the payload, in the ramdisk
+ * /chosen/linux,initrd-start names, is not copied: its range goes to
+ * /chosen/memory-map/RAMDisk of the ADT, and XNU mounts it from there as a
+ * memory device (rd=md0). A payload alone ends with its own size; the root
+ * begins at the first 16 KiB boundary past it (fdt_initrd_root). XNU keeps
+ * nothing out of its free memory for /chosen/memory-map: iBoot does that on a
+ * device of Apple's, and the firmware of these boards does not reserve its
+ * ramdisk. So the root is withheld like the RAM that is no RAM, in
+ * /chosen/reserved-ranges: the payload has to carry the property (Q37).
+ */
+
+#include "adt.h"
+#include "board.h"
+#include "boot_args.h"
+#include "fdt.h"
+#include "payload.h"
+#include "pl011.h"
+
+#include <stdint.h>
+
+/* XNU's image starts one 16 KiB page above the base it is given (makedefs:
+ * "Offset image base by page to have iBoot load kernel TEXT correctly"). */
+#define KERNEL_HEADER_OFFSET 0x4000u
+#define PAGE_16K 0x4000u
+/* Largest block XNU maps its image with: an L2 block at 16 KiB pages. */
+#define L2_BLOCK_32M 0x02000000u
+#define BOOT_ARGS_REVISION 2u
+#define BOOT_ARGS_VERSION 2u
+#define RANDOM_SEED_SIZE 256u
+/* /chosen/reserved-ranges: FDT_MAX_WITHHELD pairs of u64, (start, length). */
+#define RESERVED_RANGES_SIZE (FDT_MAX_WITHHELD * 16u)
+
+static void report(const char *label, uint64_t value)
+{
+	pl011_puts(PL011_BASE, label);
+	pl011_put_hex(PL011_BASE, (uintptr_t)value);
+	pl011_puts(PL011_BASE, "\n");
+}
+
+static void fail(const char *message) __attribute__((noreturn));
+static void fail(const char *message)
+{
+	pl011_puts(PL011_BASE, "\nload error: ");
+	pl011_puts(PL011_BASE, message);
+	pl011_puts(PL011_BASE, "\n");
+	for (;;) {
+		__asm__ volatile("wfe");
+	}
+}
+
+static void copy_block(uint8_t *dst, const uint8_t *src, uint64_t length)
+{
+	uint64_t i;
+
+	if ((((uintptr_t)dst | (uintptr_t)src | (uintptr_t)length) & 7u) == 0) {
+		uint64_t *d = (uint64_t *)dst;
+		const uint64_t *s = (const uint64_t *)src;
+
+		if (dst <= src) {
+			for (i = 0; i < length / 8u; i++) {
+				d[i] = s[i];
+			}
+		} else {
+			for (i = length / 8u; i > 0; i--) {
+				d[i - 1] = s[i - 1];
+			}
+		}
+		return;
+	}
+	if (dst <= src) {
+		for (i = 0; i < length; i++) {
+			dst[i] = src[i];
+		}
+	} else {
+		for (i = length; i > 0; i--) {
+			dst[i - 1] = src[i - 1];
+		}
+	}
+}
+
+static void zero_block(uint8_t *dst, uint64_t length)
+{
+	uint64_t i;
+
+	for (i = 0; i < length; i++) {
+		dst[i] = 0;
+	}
+}
+
+static uint64_t align_up(uint64_t value, uint64_t alignment)
+{
+	return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
+static uint64_t virtual_counter(void)
+{
+	uint64_t value;
+
+	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(value));
+	return value;
+}
+
+/* Nothing here is a proper entropy source: the goal is a seed that differs
+ * from boot to boot and from board to board, mixed into XNU's early random. */
+static void random_seed(uint8_t *seed, uint64_t dtb)
+{
+	uint64_t state = virtual_counter() ^ ((uint64_t)(uintptr_t)seed << 17) ^ (dtb >> 3) ^
+			 0x9e3779b97f4a7c15ull;
+	uint32_t i;
+	uint32_t step;
+
+	for (i = 0; i < RANDOM_SEED_SIZE; i++) {
+		for (step = 0; step < 64; step++) {
+			state ^= state << 13;
+			state ^= state >> 7;
+			state ^= state << 17;
+			state += virtual_counter();
+		}
+		seed[i] = (uint8_t)state;
+	}
+}
+
+void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info *info,
+		  const struct fdt_region *initrd) __attribute__((noreturn));
+
+void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info *info,
+		  const struct fdt_region *initrd)
+{
+	const struct payload_header *header = info->header;
+	const uint8_t *payload = info->adt - header->adt_offset;
+	uint64_t phys_base = header->phys_base;
+	uint64_t ram_end;
+	uint64_t kernel_end;
+	uint64_t mem_size;
+	uint64_t adt_pa;
+	uint64_t args_pa;
+	uint64_t entry_pa;
+	uint64_t cntfrq;
+	uint64_t top_of_kernel_data;
+	uint8_t *adt;
+	struct boot_args *args;
+	struct fdt_withheld withheld;
+	struct fdt_framebuffer fb;
+	struct fdt_region root;
+	int have_root;
+	int len;
+	uint32_t i;
+
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+
+	/* 1. Addresses: check every destination before writing anything. */
+	if (header->virt_base > header->entry_va ||
+	    header->virt_base + header->mem_size < header->virt_base ||
+	    (uint64_t)(uintptr_t)payload + header->total_size < (uint64_t)(uintptr_t)payload ||
+	    (header->entry_va - header->virt_base) > header->mem_size) {
+		fail("payload addresses do not fit");
+	}
+	/* XNU maps its image from the block that holds the base, in both spaces.
+	 * The base must sit at the same place in a block on each side, or the
+	 * first blocks do not line up. */
+	if (((phys_base ^ (header->virt_base - KERNEL_HEADER_OFFSET)) & (L2_BLOCK_32M - 1u)) != 0) {
+		fail("kernel base is not aligned like its link address");
+	}
+	/* The RAM the kernel may use ends where the firmware's first reservation
+	 * above the image starts (fdt_ram_limit); nothing of ours goes past it. */
+	ram_end = fdt_ram_limit(fdt, phys_base, header->mem_size);
+	kernel_end = phys_base + KERNEL_HEADER_OFFSET;
+	for (i = 0; i < header->nsegs; i++) {
+		const struct payload_segment *seg = &info->segments[i];
+		uint64_t offset = seg->vmaddr - header->virt_base;
+		uint64_t seg_end = phys_base + KERNEL_HEADER_OFFSET + offset + seg->vmsize;
+
+		if (seg->vmaddr < header->virt_base || seg_end < seg->vmsize || seg_end > ram_end ||
+		    seg->file_size > seg->vmsize) {
+			fail("segment does not fit in RAM");
+		}
+		if (seg_end > kernel_end) {
+			kernel_end = seg_end;
+		}
+	}
+	adt_pa = align_up(kernel_end, PAGE_16K);
+	args_pa = align_up(adt_pa + header->adt_size, PAGE_16K);
+	if (args_pa + sizeof(struct boot_args) > ram_end) {
+		fail("no room for the ADT and boot_args");
+	}
+	if (args_pa + sizeof(struct boot_args) > (uint64_t)(uintptr_t)payload) {
+		fail("kernel image would overwrite the payload");
+	}
+	top_of_kernel_data = align_up(args_pa + sizeof(struct boot_args), PAGE_16K);
+
+	/* The RAM above the bank of the kernel (Q37), for a payload whose ADT
+	 * carries the property: its kernel withholds what the firmware kept, where
+	 * an older one would be handed the hole between two banks. The checks
+	 * above were made against the window of today; the wider one begins where
+	 * it ends, so they hold for it too. A tree that puts a withheld range
+	 * within reach of the kernel's first allocations is refused (fdt_withheld). */
+	withheld.status = FDT_WITHHELD_NONE;
+	withheld.count = 0;
+	if (adt_has_prop(info->adt, "/chosen", "reserved-ranges", RESERVED_RANGES_SIZE)) {
+		fdt_withheld(fdt, phys_base, header->mem_size, top_of_kernel_data, &withheld);
+		if (withheld.status == FDT_WITHHELD_WIDENED) {
+			ram_end = withheld.end;
+		}
+	}
+	/* The image of a root that the firmware loaded behind the payload, in the
+	 * ramdisk it declares: it stays where it is, and the kernel mounts it from
+	 * there. It has to be RAM, inside the window of the kernel. */
+	have_root = initrd != 0 && fdt_initrd_root(initrd, header->total_size, &root);
+	if (have_root) {
+		uint64_t root_end;
+
+		if (root.start > ram_end || root.size > ram_end - root.start) {
+			fail("root image is outside the RAM of the kernel");
+		}
+		for (i = 0; i < (uint32_t)withheld.count; i++) {
+			const struct fdt_region *kept = &withheld.ranges[i];
+
+			if (root.start < kept->start + kept->size &&
+			    kept->start < root.start + root.size) {
+				fail("root image covers RAM the kernel withholds");
+			}
+		}
+		if (!adt_has_prop(info->adt, "/chosen", "reserved-ranges", RESERVED_RANGES_SIZE)) {
+			fail("a root behind the payload asks for /chosen/reserved-ranges in the "
+			     "ADT");
+		}
+		if (withheld.count >= FDT_MAX_WITHHELD) {
+			fail("no range left in /chosen/reserved-ranges for the root image");
+		}
+		/* Whole pages, and the ranges stay sorted by start. */
+		root_end = align_up(root.start + root.size, PAGE_16K);
+		for (i = (uint32_t)withheld.count;
+		     i > 0 && withheld.ranges[i - 1].start > root.start; i--) {
+			withheld.ranges[i] = withheld.ranges[i - 1];
+		}
+		withheld.ranges[i].start = root.start;
+		withheld.ranges[i].size = root_end - root.start;
+		withheld.count++;
+	}
+	mem_size = ram_end - phys_base;
+	/* The framebuffer the bootloader set, read before anything is copied: the
+	 * kernel's console will draw in it if the tree says where it is. */
+	fdt_framebuffer(fdt, ram_end, &withheld, &fb);
+
+	/* 2. The segments, then zero what the file does not provide. */
+	for (i = 0; i < header->nsegs; i++) {
+		const struct payload_segment *seg = &info->segments[i];
+		uint8_t *dst = (uint8_t *)(uintptr_t)(phys_base + KERNEL_HEADER_OFFSET +
+						      (seg->vmaddr - header->virt_base));
+
+		copy_block(dst, payload + seg->file_offset, seg->file_size);
+		zero_block(dst + seg->file_size, seg->vmsize - seg->file_size);
+	}
+
+	/* 3. The ADT, with what only the running board knows. */
+	adt = (uint8_t *)(uintptr_t)adt_pa;
+	copy_block(adt, info->adt, header->adt_size);
+	if (adt_put_u64(adt, "/chosen", "dram-base", phys_base) == 0 ||
+	    adt_put_u64(adt, "/chosen", "dram-size", mem_size) == 0 ||
+	    adt_put_u32(adt, "/cpus/cpu0", "timebase-frequency", (uint32_t)cntfrq) == 0) {
+		fail("ADT lacks a property to patch");
+	}
+	{
+		uint8_t *seed = adt_prop(adt, "/chosen", "random-seed", &len);
+
+		if (seed == 0 || len != (int)RANDOM_SEED_SIZE) {
+			fail("ADT random-seed is not 256 bytes");
+		}
+		random_seed(seed, dtb);
+	}
+	{
+		/* Empty, so that the kernel withholds nothing, unless the window was
+		 * widened: then one pair (start, length) per range, the rest zero. */
+		uint8_t *ranges = adt_prop(adt, "/chosen", "reserved-ranges", &len);
+
+		if (ranges != 0 && len >= (int)RESERVED_RANGES_SIZE) {
+			zero_block(ranges, (uint64_t)len);
+			for (i = 0; i < (uint32_t)withheld.count; i++) {
+				if (adt_put_u64_at(adt, "/chosen", "reserved-ranges", 2u * i,
+						   withheld.ranges[i].start) == 0 ||
+				    adt_put_u64_at(adt, "/chosen", "reserved-ranges", 2u * i + 1u,
+						   withheld.ranges[i].size) == 0) {
+					fail("ADT reserved-ranges is too short");
+				}
+			}
+		}
+	}
+
+	if (have_root &&
+	    (adt_put_u64_at(adt, "/chosen/memory-map", "RAMDisk", 0, root.start) == 0 ||
+	     adt_put_u64_at(adt, "/chosen/memory-map", "RAMDisk", 1, root.size) == 0)) {
+		fail("ADT lacks /chosen/memory-map/RAMDisk of 16 bytes");
+	}
+
+	/* 4. boot_args, right behind the ADT. */
+	if (info->cmdline_size == 0 || info->cmdline_size > BOOT_LINE_LENGTH ||
+	    info->cmdline[info->cmdline_size - 1] != '\0') {
+		fail("payload command line is invalid");
+	}
+	args = (struct boot_args *)(uintptr_t)args_pa;
+	zero_block((uint8_t *)args, sizeof(struct boot_args));
+	args->Revision = BOOT_ARGS_REVISION;
+	args->Version = BOOT_ARGS_VERSION;
+	/* The page below the header: start.s adds (header - physBase) to both. */
+	args->virtBase = header->virt_base - KERNEL_HEADER_OFFSET;
+	args->physBase = phys_base;
+	args->memSize = mem_size;
+	args->topOfKernelData = top_of_kernel_data;
+	/* The kernel address of the tree (see the top of this file).  XNU moves both
+	 * bases to the header before it maps anything, which leaves this sum unchanged. */
+	args->deviceTreeP = adt_pa + args->virtBase - args->physBase;
+	args->deviceTreeLength = (uint32_t)header->adt_size;
+	for (i = 0; i < info->cmdline_size; i++) {
+		args->CommandLine[i] = info->cmdline[i];
+	}
+	args->memSizeActual = mem_size;
+	/* The framebuffer of the bootloader, when the loader knows where it is. Its
+	 * address is physical: bit 0 tells XNU so, whatever the state of its VM
+	 * when it reads the field (initialize_screen, video_console.c), and XNU
+	 * maps the memory itself. No display: that selects the console of text
+	 * over the progress display. XNU sends its console to the screen only when
+	 * the boot line's serial= does not ask for the serial port. */
+	if (fb.status == FDT_FB_OK) {
+		args->Video.v_baseAddr = fb.base | 1u;
+		args->Video.v_rowBytes = fb.stride;
+		args->Video.v_width = fb.width;
+		args->Video.v_height = fb.height;
+		args->Video.v_depth = fb.depth;
+	}
+
+	entry_pa = phys_base + KERNEL_HEADER_OFFSET + (header->entry_va - header->virt_base);
+	report("kernel:  ", phys_base);
+	report("entry:   ", entry_pa);
+	report("mem:     ", mem_size);
+	report("ram end: ", ram_end);
+	fdt_withheld_report(&withheld);
+	fdt_framebuffer_report(&fb);
+	report("adt:     ", adt_pa);
+	report("args:    ", args_pa);
+	if (have_root) {
+		report("root:    ", root.start);
+		report("root end:", root.start + root.size);
+	}
+
+	/* 4b. Floating point and SIMD on, before the kernel enables them itself.
+	 * XNU's start.s enables them with one write to CPACR_EL1 and no context
+	 * synchronization event after it, and the architecture guarantees such a
+	 * change only after one (ARM ARM DDI 0487, "Context synchronization").
+	 * QEMU applies the write at once; the Cortex-A76 of the bench trapped the
+	 * kernel's first SIMD instruction (HIL_JOURNAL.md, E8). FPEN, bits [21:20],
+	 * to 0b11: no trap at EL0 or EL1. The kernel writes the same value. */
+	__asm__ volatile("msr cpacr_el1, %0\n"
+			 "isb"
+			 :
+			 : "r"(UINT64_C(0x300000))
+			 : "memory");
+
+	/* 5. EL1, MMU and caches off: x0 is the physical address of boot_args. */
+	__asm__ volatile("msr daifset, #0xf" : : : "memory");
+	__asm__ volatile("dsb sy; isb" : : : "memory");
+	__asm__ volatile("mov x0, %0\n"
+			 "mov x1, xzr\n"
+			 "mov x2, xzr\n"
+			 "mov x3, xzr\n"
+			 "br %1\n"
+			 :
+			 : "r"(args_pa), "r"(entry_pa)
+			 : "x1", "x2", "x3", "x0", "memory");
+	__builtin_unreachable();
+}

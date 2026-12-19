@@ -1,0 +1,112 @@
+From 2cfd1394eb7630bd29bf28178f5686d8df13f6aa Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 16 Dec 2026 18:27:59 -0400
+Subject: [PATCH 152/157] bsd: syscall 214 is fchflagsat in the macOS variant
+ (ADR 0023)
+
+libsystem_kernel of macOS 27 calls syscall 214 for fchflagsat(), which
+xnu-12377 leaves nosys: cp -Rpn and chflags -R died of SIGSYS in
+_fchflagsat+0x8 (m27-tpl-01, m27-gpu-02), and not in the Quarantine
+stand-in, as the docs first said.
+
+In the kernel built for the macOS userland, 214 is fchflagsat(fd, path,
+flags, atflag): chflags() relative to a descriptor or AT_FDCWD, the
+lookup by nameiat() as fchownat's, the MAC check and audit of chflags1;
+atflag accepts AT_SYMLINK_NOFOLLOW only. The default build keeps nosys.
+
+Measured: chflags uchg/nouchg, cp -Rpn and chflags -R restricted all
+exit 0 in the guest, with the flags in ls -lO (m27-fcf-01).
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/syscalls.master |  7 ++++++
+ bsd/vfs/vfs_syscalls.c   | 54 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+)
+
+diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
+index c08a74c..2cda923 100644
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -309,7 +309,14 @@
+ 212	AUE_NULL	ALL	{ int nosys(void); } { old ATgetrsp }
+ 213	AUE_NULL	ALL	{ int nosys(void); } 	{ Reserved for AppleTalk }
+ 
++; DarwinTV (ADR 0023): in the kernel built for the macOS userland (DTV_KEXT_ABI_MACOSX=1), 214 is
++; fchflagsat, which the libsystem_kernel of macOS 27 calls (cp -Rpn and chflags -R die on SIGSYS
++; when it is nosys, m27-tpl-01/m27-gpu-02).  The default build keeps nosys here.
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++214	AUE_FCHFLAGS	ALL	{ int fchflagsat(int fd, user_addr_t path, int flags, int atflag); }
++#else
+ 214	AUE_NULL	ALL	{ int nosys(void); }
++#endif /* defined(DARWIN_TV_KEXT_ABI_MACOSX) */
+ 215	AUE_NULL	ALL	{ int nosys(void); }
+ 
+ ; System Calls 216 - 230 are reserved for calls to support HFS/HFS Plus
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 2ee7a36..098d78c 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -8007,6 +8007,60 @@ fchflags(__unused proc_t p, struct fchflags_args *uap, __unused int32_t *retval)
+ 	return error;
+ }
+ 
++/*
++ * DarwinTV (ADR 0023): change the flags of a file given a directory descriptor and a path
++ * relative to it, syscall 214 of macOS 27's userland (fchflagsat), which cp -Rpn and chflags -R
++ * of 27.2.1 call and which this XNU leaves nosys (SIGSYS, m27-tpl-01/m27-gpu-02).  Semantics of
++ * chflags()/lchflags() relative to a descriptor: fd, or AT_FDCWD; atflag accepts only
++ * AT_SYMLINK_NOFOLLOW, any other bit is EINVAL.  The lookup is nameiat() as fchownat's, the MAC
++ * check and the audit are chflags()'s (chflags1 -> chflags0, AUDIT_ARG(fflags), AUDITVNPATH1).
++ */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++int
++fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *retval)
++{
++	vnode_t vp;
++	vfs_context_t ctx = vfs_context_current();
++	struct nameidata nd;
++	uint32_t wantparent = 0;
++	int follow;
++	int error;
++
++	if (uap->atflag & ~AT_SYMLINK_NOFOLLOW) {
++		return EINVAL;
++	}
++
++	AUDIT_ARG(fd, uap->fd);
++	AUDIT_ARG(fflags, uap->flags);
++
++	follow = (uap->atflag & AT_SYMLINK_NOFOLLOW) ? NOFOLLOW : FOLLOW;
++
++#if CONFIG_FILE_LEASES
++	wantparent = WANTPARENT;
++#endif
++
++	NDINIT(&nd, LOOKUP, OP_SETATTR, follow | AUDITVNPATH1 | wantparent,
++	    UIO_USERSPACE, uap->path, ctx);
++	error = nameiat(&nd, uap->fd);
++	if (error) {
++		return error;
++	}
++	vp = nd.ni_vp;
++
++#if CONFIG_FILE_LEASES
++	vnode_breakdirlease(nd.ni_dvp, false, O_WRONLY);
++	vnode_put(nd.ni_dvp);
++#endif
++
++	nameidone(&nd);
++
++	/* we don't vnode_put() here because chflags1 does internally */
++	error = chflags1(vp, uap->flags, ctx);
++
++	return error;
++}
++#endif /* defined(DARWIN_TV_KEXT_ABI_MACOSX) */
++
+ /*
+  * Serialize chmod/chown operations to prevent race conditions.
+  * Returns 0 on success, or error from msleep if interrupted.
+-- 
+2.52.0
+

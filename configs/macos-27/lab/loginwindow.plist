@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  The loginwindow plist of the macOS 27 lab root: what tools.rootimage.account merges autoLoginUser and
+  autoLoginUserUID into (the loginwindow plist option of scripts/mkroot-macos.sh, given with its account one).
+  No double hyphen in this comment: plistlib reads the file, and XML forbids it here.
+
+  The two keys are the version stamps of the image's OS, read from its SystemVersion.plist of CoreServices
+  (macOS 27.2.1, build 26B131): loginwindow 27.2.1 reads both (strings of its binary), and the recipe's default
+  plist carries 13.5's.  DarwinKMS's file-only account of macOS 27 writes them too (prior-art.yaml, PA-140).
+
+  No other key, on purpose.  lastUserName, lastUser and SHOWFULLNAME are in the preference table of the
+  loginwindow:login mechanism (27.2.1, strings of the binary), but none of its automatic login conditions names
+  them (docs/facts.md, the login chain; the mechanism's own messages).  Of two prior art forms on macOS 27, the
+  OnePlus Pad 2 Pro port writes autoLoginUser alone (third_party/refs/yzddmr6_onepluspad-2pro-macos-5c7882b,
+  image/seed_settings.py) and DarwinKMS the two stamps.  lastUserName and lastUser are what loginwindow writes
+  itself after a login; a boot of this root is what will say whether either is needed.
+-->
+<dict>
+	<key>SystemVersionStampAsString</key>
+	<string>27.2.1</string>
+	<key>BuildVersionStampAsString</key>
+	<string>26B131</string>
+</dict>
+</plist>

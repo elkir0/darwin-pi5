@@ -1,0 +1,40 @@
+From 6d48b4dd2bf404c3cb9ebdc8691d30fbed8a7a66 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:07:46 -0400
+Subject: [PATCH] bsd, dev/arm: grade an arm64e slice on an ARM64_V8 host (M0)
+
+A host without pointer authentication (the Cortex-A76, QEMU's cortex-a76)
+refused every arm64e slice with EBADARCH before its first instruction.
+Grade CPU_SUBTYPE_ARM64E like CPU_SUBTYPE_ARM64_V8 there: an arm64e binary
+rewritten to arm64 by tools/pacstrip then runs natively; an unrewritten one
+still fails, at its first PAC instruction instead of at exec.
+
+Mission M0 (docs/research/2026-12-09-real-macos-on-pi5.md, section 1.0).
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/dev/arm/kern_machdep.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
+index 58769e0..b1ec28b 100644
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -91,6 +91,14 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
+ 				return 10;
+ 			case CPU_SUBTYPE_ARM64_ALL:
+ 				return 9;
++			case CPU_SUBTYPE_ARM64E:
++				/*
++				 * DarwinTV (M0): the host has no pointer authentication, but an
++				 * arm64e slice rewritten to arm64 (tools/pacstrip) runs natively.
++				 * Grade it like a V8 slice; an unrewritten one still fails, at
++				 * its first PAC instruction instead of here.
++				 */
++				return 10;
+ 			}
+ 			break;
+ 
+-- 
+2.52.0
+

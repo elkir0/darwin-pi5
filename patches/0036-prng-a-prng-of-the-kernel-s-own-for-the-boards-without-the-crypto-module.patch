@@ -1,0 +1,282 @@
+From 876d9c7fca13030cf065dacd27978eda0ac54b7a Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:29:30 -0400
+Subject: [PATCH] prng: a PRNG of the kernel's own, for the boards without the
+ crypto module
+
+read_random() and write_random() go through prng_funcs, the table that
+register_and_init_prng() fills.  On Apple's boards the corecrypto
+module makes that call when it initialises (read_erandom() says so);
+the module is a kext, and nothing in the published tree calls it.  A
+kernel that boots without kexts had no PRNG: since 0020 the early DRBG
+has stood in, with interrupts masked around every call, and
+random_cpu_init() panics on a secondary CPU ("kernel prng has not been
+installed").
+
+Ported from dipa-studio/ios-sweet (MIT licence, Copyright (c) 2026
+dipa-studio): patch 0014, sweet-kernel-hmac-prng, added by the commit
+"xnu: register built-in HMAC-SHA256 PRNG for SWEET" (be61f99), read in
+a clone at 45263be.  The mechanism is theirs: at EARLY_BOOT, first
+rank, the built-in HMAC-SHA256 DRBG is registered as the kernel PRNG
+through register_and_init_prng(), with entropy_provide() as its entropy
+callback, and one mutex serializes generation and reseeding on every
+CPU.
+
+What changed for BCM2712:
+- The code is guarded by the boards that boot without kexts (BCM2837,
+  BCM2712) and not by SWEET; the functions are builtin_prng_*, and the
+  personalization string names this kernel.
+- write_random() and entropy.c keep SHA256_Init() and its siblings,
+  the kernel's own SHA-256 since 0026, where upstream calls the digest
+  directly.
+- The generator index of the generate function is __assert_only: this
+  kernel builds with -Weverything and -Werror, and assert() is empty
+  in RELEASE.
+- The registration prints one line on the console; upstream calls
+  kprintf(), which this kernel does not print.
+- entropy_provide() no longer returns at once on these boards: it
+  waited for crypto_init, which only the module sets.
+
+What it gives: a PRNG is installed, so random_cpu_init() brings a
+secondary CPU in instead of panicking, and read_random() takes a mutex
+instead of masking interrupts for the whole call.  The seed is the one
+of early_random(): the SHA-256 of the 64 bytes the loader puts in
+/chosen/random-seed, with a timebase as nonce.  Two things reseed it.
+One is write_random().  The other is the entropy the kernel collects
+itself, which the early DRBG never saw: entropy_collect() takes a
+timebase sample at the end of every IRQ, and read_random() offers the
+samples to the DRBG through the refresh it does before each
+generation.  Nothing measures how much entropy a timer sample holds on
+this board, and the source of 0042 is not there yet: the seed is worth
+what it was.
+
+Limits, as upstream: one mutex for every CPU, and a failed entropy
+health test is a panic.  The table g_crypto_funcs stays NULL: the
+entry points of 0017 stand, the two that draw going through
+read_frandom() to the kernel PRNG, and cc_rand_generate() still
+answers "no crypto".
+
+0020 is superseded by this patch: the fallbacks it added to
+read_random() and write_random() are dead code from the registration
+on.  It stays in the series for now; it is removed in its own commit,
+with the boot that proves the replacement (ADR 0010).
+
+Under QEMU (virt machine, cortex-a76) the kernel boots to the shell of
+the RAM disk, as before, and prints the line of the PRNG.
+
+Rebased onto xnu-12377.121.6: the builtin PRNG block goes after the erandom
+state, before 12377's early_random_init() and its read_erandom() prototype
+(no static prototype of its own); the entropy.c hunk is dropped because
+12377's entropy_provide() no longer waits for crypto_init. 12377's entropy.c
+and write_random() now hash with SHA-512, which 0026 does not provide
+without the module (pass 2).
+
+Built on xnu-12377.121.6 (2026-12-13, Q138): the lock is a spinlock taken
+with this CPU's interrupts masked, not a mutex.  xnu-12377 asks for random
+numbers with preemption disabled -- vm_guard_object_find_space_anywhere()
+calls crypto_random_uniform() inside a preemption-disabled section, as the
+module's per-CPU generators allow -- and the mutex, when it had to wait,
+blocked there: "thread_invoke: preemption_level 1", intermittent, from
+mach_vm_map() through vm_map_locate_space_anywhere() and
+builtin_prng_generate() (m27-b7 to m27-b18).
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/prng/prng_random.c | 181 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 181 insertions(+)
+
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index 5ed3dd9..c2f9ded 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -197,6 +197,187 @@ static struct {
+ 		     .strictFIPS = 0,
+ 	     }};
+ 
++/*
++ * The kernel PRNG of the boards that boot without kexts, so without the
++ * corecrypto module whose start function calls register_and_init_prng()
++ * and fills prng_funcs.  It is the built-in HMAC-SHA256 DRBG, the one
++ * early_random() uses, under a single spinlock taken with interrupts
++ * masked that serializes generation and reseeding across all CPUs: a
++ * small generator, easy to audit, in place of the per-CPU one of the
++ * module.  Not a mutex: xnu-12377 asks for random numbers with preemption
++ * disabled (vm_guard_object_find_space_anywhere() calls
++ * crypto_random_uniform() inside a preemption-disabled section, as the
++ * module's per-CPU generators allow), and a mutex that had to wait there
++ * blocked with preemption disabled ("thread_invoke: preemption_level 1",
++ * m27-b7 to m27-b18, Q138).  It registers the PRNG alone;
++ * the table g_crypto_funcs stays NULL.
++ *
++ * Ported from patch 0014, sweet-kernel-hmac-prng, of
++ * dipa-studio/ios-sweet at commit 45263be: MIT licence, Copyright (c)
++ * 2026 dipa-studio (the licence text is in THIRD_PARTY_LICENSES.md).
++ * Here the generator is guarded by the boards rather than by SWEET, and
++ * write_random() and entropy.c keep SHA256_Init() and its siblings,
++ * which are the kernel's own without the module.
++ */
++#if defined(BCM2837) || defined(BCM2712)
++#include <kern/startup.h>
++
++static LCK_GRP_DECLARE(builtin_prng_group, "builtin-prng");
++static LCK_SPIN_DECLARE(builtin_prng_lock, &builtin_prng_group);
++
++/* The lock, with this CPU's interrupts masked while it is held. */
++static boolean_t
++builtin_prng_lock_take(void)
++{
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
++
++	lck_spin_lock(&builtin_prng_lock);
++	return istate;
++}
++
++static bool
++builtin_prng_lock_try(boolean_t *istate)
++{
++	*istate = ml_set_interrupts_enabled(FALSE);
++	if (lck_spin_try_lock(&builtin_prng_lock)) {
++		return true;
++	}
++	(void) ml_set_interrupts_enabled(*istate);
++	return false;
++}
++
++static void
++builtin_prng_lock_drop(boolean_t istate)
++{
++	lck_spin_unlock(&builtin_prng_lock);
++	(void) ml_set_interrupts_enabled(istate);
++}
++static struct cckprng_ctx builtin_prng_ctx;
++static const struct ccdrbg_nisthmac_custom builtin_prng_custom = {
++	.di = &ccsha256_ltc_di,
++	.strictFIPS = 0,
++};
++static cckprng_getentropy builtin_getentropy;
++static void *builtin_getentropy_arg;
++static unsigned builtin_max_ngens;
++static bool builtin_generators[MAX_CPUS];
++
++static struct ccdrbg_state *
++builtin_prng_state(struct cckprng_ctx *ctx)
++{
++	return (struct ccdrbg_state *)ctx->drbg_state;
++}
++
++static void
++builtin_prng_check(int status)
++{
++	if (status != CCDRBG_STATUS_OK) {
++		panic("builtin HMAC DRBG error %d", status);
++	}
++}
++
++static void
++builtin_prng_init_with_getentropy(struct cckprng_ctx *ctx, unsigned max_ngens,
++	    size_t seed_nbytes, const void *seed, size_t nonce_nbytes, const void *nonce,
++	    cckprng_getentropy getentropy, void *getentropy_arg)
++{
++	assert(max_ngens > 0 && max_ngens <= MAX_CPUS);
++	ccdrbg_factory_nisthmac(&ctx->drbg_info, &builtin_prng_custom);
++	assert(ctx->drbg_info.size <= sizeof(ctx->drbg_state));
++	const char ps[] = "xnu darwintv kernel random";
++	builtin_prng_check(ccdrbg_init(&ctx->drbg_info, builtin_prng_state(ctx),
++	    seed_nbytes, seed, nonce_nbytes, nonce, sizeof(ps) - 1, ps));
++	builtin_getentropy = getentropy;
++	builtin_getentropy_arg = getentropy_arg;
++	builtin_max_ngens = max_ngens;
++}
++
++static void
++builtin_prng_init(struct cckprng_ctx *ctx, size_t seed_nbytes, const void *seed,
++	    size_t nonce_nbytes, const void *nonce, cckprng_getentropy getentropy,
++	    void *getentropy_arg)
++{
++	builtin_prng_init_with_getentropy(ctx, MAX_CPUS, seed_nbytes, seed,
++	    nonce_nbytes, nonce, getentropy, getentropy_arg);
++}
++
++static void
++builtin_prng_initgen(__unused struct cckprng_ctx *ctx, unsigned gen_idx)
++{
++	boolean_t istate = builtin_prng_lock_take();
++	assert(gen_idx < builtin_max_ngens);
++	assert(!builtin_generators[gen_idx]);
++	builtin_generators[gen_idx] = true;
++	builtin_prng_lock_drop(istate);
++}
++
++static void
++builtin_prng_reseed(struct cckprng_ctx *ctx, size_t nbytes, const void *seed)
++{
++	boolean_t istate = builtin_prng_lock_take();
++	builtin_prng_check(ccdrbg_reseed(&ctx->drbg_info, builtin_prng_state(ctx),
++	    nbytes, seed, 0, NULL));
++	builtin_prng_lock_drop(istate);
++}
++
++static void
++builtin_prng_refresh(struct cckprng_ctx *ctx)
++{
++	/* The entropy callback also uses try-lock; refresh must not wait. */
++	boolean_t istate;
++
++	if (!builtin_prng_lock_try(&istate)) {
++		return;
++	}
++	uint8_t entropy[CCKPRNG_ENTROPY_SIZE];
++	size_t nbytes = sizeof(entropy);
++	int32_t nsamples = builtin_getentropy(&nbytes, entropy, builtin_getentropy_arg);
++	if (nsamples < 0) {
++		panic("builtin PRNG entropy health test failed");
++	}
++	/* 256 is the least number of samples entropy_provide() delivers with. */
++	if (nsamples >= 256) {
++		assert(nbytes >= SEED_SIZE && nbytes <= sizeof(entropy));
++		builtin_prng_check(ccdrbg_reseed(&ctx->drbg_info, builtin_prng_state(ctx),
++		    nbytes, entropy, 0, NULL));
++	}
++	cc_clear(sizeof(entropy), entropy);
++	builtin_prng_lock_drop(istate);
++}
++
++static void
++builtin_prng_generate(struct cckprng_ctx *ctx, __assert_only unsigned gen_idx,
++	    size_t nbytes, void *out)
++{
++	assert(nbytes <= CCKPRNG_GENERATE_MAX_NBYTES);
++	boolean_t istate = builtin_prng_lock_take();
++	assert(gen_idx < builtin_max_ngens && builtin_generators[gen_idx]);
++	builtin_prng_check(ccdrbg_generate(&ctx->drbg_info, builtin_prng_state(ctx),
++	    nbytes, out, 0, NULL));
++	builtin_prng_lock_drop(istate);
++}
++
++__startup_func
++static void
++builtin_prng_start(void)
++{
++	/* Ensure the boot seed exists before registration erases the early DRBG. */
++	(void)early_random();
++	const struct cckprng_funcs funcs = {
++		.init = builtin_prng_init,
++		.initgen = builtin_prng_initgen,
++		.reseed = builtin_prng_reseed,
++		.refresh = builtin_prng_refresh,
++		.generate = builtin_prng_generate,
++		.init_with_getentropy = builtin_prng_init_with_getentropy,
++	};
++	register_and_init_prng(&builtin_prng_ctx, &funcs);
++	printf("kernel PRNG: the HMAC-SHA256 DRBG of the kernel image, under one spinlock\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, builtin_prng_start);
++
++#endif /* BCM2837 || BCM2712 */
++
+ __attribute__((noinline))
+ static void
+ early_random_init(void)
+-- 
+2.52.0
+

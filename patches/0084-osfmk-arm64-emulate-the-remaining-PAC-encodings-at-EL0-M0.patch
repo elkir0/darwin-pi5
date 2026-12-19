@@ -1,0 +1,111 @@
+From 868a62b7e4c22571dc6ad13d0c431c059667d86d Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 16:07:46 -0400
+Subject: [PATCH] osfmk, arm64: emulate the remaining PAC encodings at EL0 (M0)
+
+handle_uncategorized() raised EXC_BAD_INSTRUCTION for every undefined
+instruction from EL0.  On a core without FEAT_PAuth that is where the
+arm64e encodings a static rewrite cannot reach one-for-one land: LDRAA/
+LDRAB with an offset outside the LDUR simm9 range, and any runtime-
+generated PAC code.  Decode the word before the exception is raised and
+emulate it with the keys disabled, the architectural state QEMU's
+pauth_helper.c gives PAC instructions whose key enable bit is clear:
+retaa/retab, braa/brab(+z), blraa/blrab(+z), ldraa/ldrab (an 8-byte
+copyin), pacga (the constant 0, Apple's own fallback in ptrauth.h) and
+the pac/aut/xpac register forms (the identity).  Anything else still
+becomes SIGILL.  Kernel EL1 still panics as before.
+
+Encodings cross-checked against the host clang's assembler; the static
+half of the rewrite is tools/pacstrip.  Mission M0.
+
+Built on xnu-12377.121.6: the saved PC of the user thread is written
+with set_user_saved_state_pc(); xnu-12377 defines set_saved_state_pc()
+only for DTrace and XNUPOST (HAS_SET_SAVED_STATE_PC).
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm64/sleh.c | 61 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 61 insertions(+)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 0554aa8..8229eab 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1177,6 +1177,59 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 	}
+ }
+ 
++#if !defined(HAS_APPLE_PAC)
++/*
++ * DarwinTV (M0): EL0 fallback for the arm64e encodings a static rewrite cannot
++ * reach one-for-one (LDRAA/LDRAB whose offset lies outside the LDUR range) and
++ * for runtime-generated PAC code.  A core without FEAT_PAuth takes these to
++ * EL1 as undefined instructions; emulate them here with the keys disabled,
++ * the architectural state QEMU's pauth_helper.c gives them.  Returns TRUE when
++ * the instruction was emulated and the saved PC advanced (or branched).
++ */
++static boolean_t
++dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
++{
++	arm_saved_state64_t *ss = saved_state64(state);
++	uint64_t pc = get_saved_state_pc(state);
++	uint64_t new_pc = pc + 4;
++	int rn = (instr >> 5) & 0x1F;
++
++	if (instr == 0xD65F0BFF || instr == 0xD65F0FFF) {
++		/* retaa/retab -> ret */
++		new_pc = ss->lr;
++	} else if ((instr & 0xFFFFFC00) == 0xD71F0800 || (instr & 0xFFFFFC00) == 0xD71F0C00 ||
++	    (instr & 0xFFFFFC00) == 0xD61F0800 || (instr & 0xFFFFFC00) == 0xD61F0C00) {
++		/* braa/brab/braaz/brabz -> br Xn */
++		new_pc = ss->x[rn];
++	} else if ((instr & 0xFFFFFC00) == 0xD73F0800 || (instr & 0xFFFFFC00) == 0xD73F0C00 ||
++	    (instr & 0xFFFFFC00) == 0xD63F0800 || (instr & 0xFFFFFC00) == 0xD63F0C00) {
++		/* blraa/blrab/blraaz/blrabz -> blr Xn */
++		ss->lr = pc + 4;
++		new_pc = ss->x[rn];
++	} else if ((instr & 0xFFE00C00) == 0xF8200400 || (instr & 0xFFE00C00) == 0xF8E00400) {
++		/* ldraa/ldrab -> an 8-byte load at Xn + simm*8 (keys disabled) */
++		int64_t imm9 = (int64_t)(instr >> 12) & 0x1FF;
++		if (imm9 >= 0x100) {
++			imm9 -= 0x200;
++		}
++		uint64_t value = 0;
++		if (copyin((user_addr_t)(ss->x[rn] + imm9 * 8), &value, sizeof(value)) != KERN_SUCCESS) {
++			return FALSE;
++		}
++		ss->x[instr & 0x1F] = value;
++	} else if ((instr & 0xFFE0FC00) == 0x9AC03000) {
++		/* pacga -> the constant 0 (Apple's own fallback, ptrauth.h) */
++		ss->x[instr & 0x1F] = 0;
++	} else if ((instr & 0xFFFFC000) == 0xDAC10000 || (instr & 0xFFFFF800) == 0xDAC14000) {
++		/* pac/aut/xpac register forms: keys disabled, the identity */
++	} else {
++		return FALSE;
++	}
++	set_user_saved_state_pc(state, new_pc);
++	return TRUE;
++}
++#endif /* !defined(HAS_APPLE_PAC) */
++
+ /*
+  * Uncategorized exceptions are a catch-all for general execution errors.
+  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
+@@ -1254,6 +1307,14 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		}
+ 	}
+ 
++#if !defined(HAS_APPLE_PAC)
++	/* DarwinTV (M0): emulate the PAC encodings the static rewrite left behind. */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++	    dtv_emulate_pac_at_el0(state, instr)) {
++		return;
++	}
++#endif /* !defined(HAS_APPLE_PAC) */
++
+ 	/*
+ 	 * Check for GDB breakpoint via illegal opcode.
+ 	 */
+-- 
+2.52.0
+

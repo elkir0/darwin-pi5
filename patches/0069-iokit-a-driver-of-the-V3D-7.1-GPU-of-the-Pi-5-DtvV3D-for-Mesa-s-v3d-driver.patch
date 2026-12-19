@@ -1,0 +1,2989 @@
+From f3aa0dec275412a27b62d107c1aff39a98cca7fe Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 06:15:00 -0400
+Subject: [PATCH] iokit: a driver of the V3D 7.1 GPU of the Pi 5, DtvV3D, for
+ Mesa's v3d driver
+
+A service on IOResources, DtvV3D, and its user client, DtvV3DUserClient,
+started only with the boot argument dtvgpu=1. It follows the contract of
+dtv_v3d_abi.h, whose copy in tools/gpu/dtvdrm of DarwinTV is the same
+bytes: the selectors stand for the requests of Mesa's v3d_drm.h (version,
+GET_PARAM, CREATE_BO, FREE_BO, GET_BO_OFFSET, SUBMIT_CL, WAIT_BO) plus
+OPEN_FB, and the structures passed are Mesa's, unchanged.
+
+dtv_v3d_hw.c holds the hardware behind a table of operations, so that it
+builds on the host against a fake GPU: the power domain as the firmware
+leaves it (POWUP, never a write when it is up), the clock of the firmware
+switched on by the mailbox and never given a rate, the SMS woken, the
+identification read (version 71, one core, 36-bit addresses), one GPU
+address space of 4 GiB in 4 KiB pages, buffer objects of contiguous
+memory mapped write-combined into the client, and the submission of a
+bin and a render list, polled to its end (the overflow memory of the
+binner given on OUTOMEM). The framebuffer of the HDMI output is buffer
+object 1. At the end of the first render it says once which lines of
+the GIC are pending (Q57). The mailbox buffer is normal memory without
+the cache, as Linux's coherent buffer: device memory made bzero fault.
+
+Registers and behaviour are cited from Raspberry Pi's Linux (read only,
+never copied) and Mesa's headers; dtv_v3d_drm.h is Mesa's
+include/drm-uapi/v3d_drm.h (MIT, Broadcom). On the board, 2026-12-08:
+Mesa's v3d clears the HDMI frame through it in 7.8 ms (gate G2a).
+
+Written by AGY Neon from a brief of Claude; reviewed, fixed (the mailbox
+memory, the zeroing of uncached memory), built, booted.
+
+Rebased onto xnu-12377.121.6: the DtvFramebuffer personality and
+DtvFramebuffer.cpp line that sat beside the new entries belong to 0052,
+dropped on this branch (dormant tvOS display stand-in), so only the DtvV3D
+personality and the dtv_v3d_hw.c and DtvV3D.cpp lines are added.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvV3D.cpp    |  971 +++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_abi.h |   94 +++
+ iokit/Kernel/arm/dtv_v3d_drm.h |  135 ++++
+ iokit/Kernel/arm/dtv_v3d_hw.c  | 1316 ++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.h  |  358 +++++++++
+ iokit/KernelConfigTables.cpp   |    5 +
+ iokit/conf/files.arm64         |    2 +
+ 7 files changed, 2881 insertions(+)
+ create mode 100644 iokit/Kernel/arm/DtvV3D.cpp
+ create mode 100644 iokit/Kernel/arm/dtv_v3d_abi.h
+ create mode 100644 iokit/Kernel/arm/dtv_v3d_drm.h
+ create mode 100644 iokit/Kernel/arm/dtv_v3d_hw.c
+ create mode 100644 iokit/Kernel/arm/dtv_v3d_hw.h
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+new file mode 100644
+index 0000000..ab1e18a
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -0,0 +1,971 @@
++/*
++ * Built-in V3D 7.1 GPU service (DtvV3D) and user client (DtvV3DUserClient)
++ * for the BCM2712 kernel (Raspberry Pi 5) in DarwinTV.
++ *
++ * Implements the contract in iokit/Kernel/arm/dtv_v3d_abi.h over the
++ * platform-independent hardware core in iokit/Kernel/arm/dtv_v3d_hw.c:
++ *   - gated by boot argument dtvgpu=1 (without it, logs once and does not
++ *     touch hardware);
++ *   - maps the BCM2712 V3D hub, core0, SMS, PM, firmware mailbox, and GIC
++ *     distributor windows via pe_arm_io_map();
++ *   - provides contiguous physical memory (including < 1 GiB uncached memory
++ *     for the firmware mailbox), write-combined BOs backed by
++ *     IOBufferMemoryDescriptor, and the loader's framebuffer as a fixed,
++ *     never-freed BO handle;
++ *   - exposes BOs to userspace via IOUserClient::clientMemoryForType()
++ *     with kIOMapWriteCombineCache, and serializes synchronous CL submissions.
++ *
++ * Sources:
++ *   - iokit/Kernel/arm/dtv_v3d_abi.h (contract with tools/gpu/dtvdrm)
++ *   - iokit/Kernel/arm/dtv_v3d_drm.h (Mesa v3d_drm.h structures, MIT)
++ *   - Raspberry Pi Linux (commit f8b81668, GPL-2.0, read only, never copied)
++ *     for BCM2712 addresses and V3D 7.1 hardware behaviour
++ *   - iokit/Kernel/arm/DtvFramebuffer.cpp, DtvSurface.cpp, DtvKeyStore.cpp,
++ *     DtvWatchdog.cpp for DarwinTV IOKit conventions
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712)
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/system.h>
++#include <kern/clock.h>
++#include <pexpert/arm/protos.h>
++#include <pexpert/pexpert.h>
++#include <stdarg.h>
++#include <string.h>
++
++#include "dtv_v3d_hw.h"
++
++#define DTV_V3D_MAX_BOS             1024u
++#define DTV_V3D_FB_HANDLE           1u
++#define DTV_V3D_FIRST_CLIENT_HANDLE 2u
++#define DTV_V3D_MAX_BO_BYTES        (256ULL << 20)
++
++class DtvV3DUserClient;
++
++struct dtv_v3d_bo {
++	IOMemoryDescriptor *memory;
++	DtvV3DUserClient   *owner;
++	uint32_t            gpu_offset;
++	uint32_t            npages;
++	uint64_t            size;
++	bool                is_fb;
++	bool                in_use;
++};
++
++/*
++ * Singleton hardware state and BO handle table. Kept in static storage rather
++ * than inside class DtvV3D so the IOService instance stays well below XNU's
++ * kalloc_type zone size limit and avoids raw-data allocations of pointer
++ * structs under -Wxnu-typed-allocators.
++ */
++static struct dtv_v3d_hw dtv_v3d_hw_state;
++static struct dtv_v3d_bo dtv_v3d_bo_table[DTV_V3D_MAX_BOS];
++
++/* --------------------------------------------------------------------------
++ * Hardware core ops callbacks for XNU arm64
++ * -------------------------------------------------------------------------- */
++
++static uint32_t
++dtv_v3d_kern_read32(void *ctx __unused, uintptr_t base, uint32_t offset)
++{
++	uint32_t val = *(volatile uint32_t *)(base + offset);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++static void
++dtv_v3d_kern_write32(void *ctx __unused, uintptr_t base, uint32_t offset, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + offset) = val;
++}
++
++static void
++dtv_v3d_kern_barrier(void *ctx __unused)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++dtv_v3d_kern_delay_us(void *ctx __unused, uint32_t us)
++{
++	if (us >= 1000u) {
++		IOSleep(us / 1000u);
++		us %= 1000u;
++	}
++	if (us > 0u) {
++		IODelay(us);
++	}
++}
++
++static uint64_t
++dtv_v3d_kern_now_us(void *ctx __unused)
++{
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000ULL;
++}
++
++static void __attribute__((format(printf, 2, 3)))
++dtv_v3d_kern_log(void *ctx __unused, const char *fmt, ...)
++{
++	va_list ap;
++	va_start(ap, fmt);
++	IOLogv(fmt, ap);
++	va_end(ap);
++}
++
++static int
++dtv_v3d_kern_alloc_contig(void *ctx __unused, size_t size, size_t align,
++    uint64_t phys_mask, bool uncached, struct dtv_v3d_contig *out)
++{
++	size_t alloc_size;
++	IOOptionBits opts;
++	IOBufferMemoryDescriptor *md = NULL;
++	IOByteCount seg_len = 0;
++	addr64_t phys;
++	void *virt;
++
++	if (size == 0 || out == NULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	alloc_size = (size + page_size - 1) & ~(size_t)(page_size - 1);
++	if (phys_mask != 0 && phys_mask < 0xffffffffULL && alloc_size <= page_size) {
++		/*
++		 * IOKernelAllocateWithPhysicalRestrict() downgrades allocations
++		 * of <= 1 page with maxPhys <= 4 GiB to KMA_LOMEM (< 4 GiB)
++		 * rather than calling kmem_alloc_contig() with maxPhys. Using
++		 * 2 pages keeps contiguous=true so sub-4 GiB bounds (such as
++		 * the 1 GiB BCM2712 firmware mailbox window) are enforced.
++		 */
++		alloc_size = page_size * 2;
++	}
++
++	opts = kIODirectionInOut |
++	    kIOMemoryPhysicallyContiguous |
++	    kIOMemoryHostPhysicallyContiguous |
++	    kIOMemoryMapperNone |
++	    (uncached ? kIOMapInhibitCache : kIOMapWriteCombineCache);
++
++	if (phys_mask != 0) {
++		mach_vm_address_t mask = phys_mask;
++		if (align > 1) {
++			mask &= ~((mach_vm_address_t)align - 1);
++		}
++		md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++		    kernel_task, opts, alloc_size, mask);
++	} else {
++		vm_offset_t req_align = align > page_size ? align : page_size;
++		md = IOBufferMemoryDescriptor::inTaskWithOptions(
++		    kernel_task, opts, alloc_size, req_align);
++	}
++
++	if (md == NULL) {
++		return DTV_V3D_ERR_NOMEM;
++	}
++
++	phys = md->getPhysicalSegment(0, &seg_len, kIOMemoryMapperNone);
++	virt = md->getBytesNoCopy();
++	if (phys == 0 || virt == NULL || seg_len < size ||
++	    (align > 1 && (phys & (align - 1)) != 0) ||
++	    (phys_mask != 0 && (phys + size - 1) > phys_mask)) {
++		IOLog("dtv gpu: contig alloc check failed (phys=0x%llx seg=%llu size=%zu mask=0x%llx)\n",
++		    (unsigned long long)phys, (unsigned long long)seg_len, size,
++		    (unsigned long long)phys_mask);
++		md->release();
++		return DTV_V3D_ERR_NOMEM;
++	}
++
++	if (uncached) {
++		/* Device memory: no DC ZVA, no unaligned store (bzero faults there). */
++		volatile uint32_t *w = (volatile uint32_t *)virt;
++		for (size_t i = 0; i < size / sizeof(uint32_t); i++) {
++			w[i] = 0;
++		}
++	} else {
++		bzero(virt, size);
++	}
++	out->virt = virt;
++	out->phys = phys;
++	out->size = size;
++	out->opaque = md;
++	return DTV_V3D_OK;
++}
++
++static void
++dtv_v3d_kern_free_contig(void *ctx __unused, struct dtv_v3d_contig *buf)
++{
++	if (buf != NULL && buf->opaque != NULL) {
++		IOBufferMemoryDescriptor *md = (IOBufferMemoryDescriptor *)buf->opaque;
++		md->release();
++		buf->opaque = NULL;
++		buf->virt = NULL;
++		buf->phys = 0;
++		buf->size = 0;
++	}
++}
++
++static const struct dtv_v3d_ops dtv_v3d_kern_ops = {
++	dtv_v3d_kern_read32,
++	dtv_v3d_kern_write32,
++	dtv_v3d_kern_delay_us,
++	dtv_v3d_kern_now_us,
++	dtv_v3d_kern_alloc_contig,
++	dtv_v3d_kern_free_contig,
++	dtv_v3d_kern_log,
++	dtv_v3d_kern_barrier,
++};
++
++static IOReturn
++dtv_v3d_status_to_ioreturn(int rc)
++{
++	switch (rc) {
++	case DTV_V3D_OK:
++		return kIOReturnSuccess;
++	case DTV_V3D_ERR_INVAL:
++		return kIOReturnBadArgument;
++	case DTV_V3D_ERR_NOMEM:
++		return kIOReturnNoMemory;
++	case DTV_V3D_ERR_TIMEOUT:
++		return kIOReturnTimeout;
++	case DTV_V3D_ERR_UNSUPPORTED:
++		return kIOReturnUnsupported;
++	case DTV_V3D_ERR_NOTFOUND:
++		return kIOReturnNotFound;
++	case DTV_V3D_ERR_IO:
++	default:
++		return kIOReturnIOError;
++	}
++}
++
++/* --------------------------------------------------------------------------
++ * DtvV3D service
++ * -------------------------------------------------------------------------- */
++
++class DtvV3D : public IOService
++{
++	OSDeclareDefaultStructors(DtvV3D);
++
++	IOLock            *fBoLock;
++	IOLock            *fJobLock;
++	bool               fHasFb;
++	struct dtv_v3d_fb  fFbInfo;
++
++	void setupFramebuffer(void);
++
++      public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++
++	IOReturn getParam(struct drm_v3d_get_param *param);
++	IOReturn createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args);
++	IOReturn freeBO(DtvV3DUserClient *client, uint32_t handle);
++	IOReturn getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args);
++	IOReturn submitCL(const struct drm_v3d_submit_cl *args);
++	IOReturn waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args);
++	IOReturn openFB(struct dtv_v3d_fb *out);
++	IOReturn retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
++	    IOMemoryDescriptor **memOut);
++	void releaseClientBOs(DtvV3DUserClient *client);
++};
++
++OSDefineMetaClassAndStructors(DtvV3D, IOService);
++
++void
++DtvV3D::setupFramebuffer(void)
++{
++	PE_Video video;
++	uint64_t phys;
++	uint32_t width, height, stride;
++	uint64_t fb_size;
++	uint32_t npages;
++	uint32_t *pfns;
++	uint32_t gpu_offset = 0;
++	IOMemoryDescriptor *md;
++	int rc;
++
++	bzero(&video, sizeof(video));
++	PE_current_console(&video);
++
++	/* Same physical-address convention as DtvFramebuffer::start():
++	 * bit 0 marks a physical address and the low two bits are flags. */
++	phys = video.v_baseAddr & ~3ULL;
++	width = (uint32_t)video.v_width;
++	height = (uint32_t)video.v_height;
++	stride = (uint32_t)video.v_rowBytes;
++
++	if (phys == 0 || (phys & (DTV_V3D_PAGE_SIZE - 1u)) != 0 ||
++	    width == 0 || height == 0 || stride < width * 4u ||
++	    video.v_depth != 32) {
++		IOLog("dtv gpu: no 32 bpp loader framebuffer available for OPEN_FB\n");
++		return;
++	}
++
++	fb_size = ((uint64_t)stride * height + (DTV_V3D_PAGE_SIZE - 1u)) &
++	    ~(uint64_t)(DTV_V3D_PAGE_SIZE - 1u);
++	npages = (uint32_t)(fb_size >> DTV_V3D_PAGE_SHIFT);
++	if (npages == 0 || (phys >> DTV_V3D_PAGE_SHIFT) + npages > DTV_V3D_PTE_PFN_LIMIT) {
++		IOLog("dtv gpu: framebuffer phys 0x%llx size %llu out of range\n",
++		    (unsigned long long)phys, (unsigned long long)fb_size);
++		return;
++	}
++
++	pfns = (uint32_t *)IOMallocData((vm_size_t)npages * sizeof(uint32_t));
++	if (pfns == NULL) {
++		IOLog("dtv gpu: framebuffer PFN list alloc failed\n");
++		return;
++	}
++	for (uint32_t i = 0; i < npages; i++) {
++		pfns[i] = (uint32_t)((phys >> DTV_V3D_PAGE_SHIFT) + i);
++	}
++
++	/* Carry write-combine cache mode on the physical descriptor so user
++	 * mappings stay uncached/WC even when mapped with default cache flags. */
++	md = IOMemoryDescriptor::withAddressRange(phys, round_page(fb_size),
++	    kIODirectionInOut | ((IOOptionBits)kIOWriteCombineCache << kIOMemoryBufferCacheShift),
++	    TASK_NULL);
++	if (md == NULL) {
++		IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++		IOLog("dtv gpu: framebuffer descriptor creation failed\n");
++		return;
++	}
++
++	IOLockLock(fBoLock);
++	rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, pfns, npages, &gpu_offset);
++	if (rc == DTV_V3D_OK) {
++		struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[DTV_V3D_FB_HANDLE];
++		slot->memory = md;
++		slot->owner = NULL;
++		slot->gpu_offset = gpu_offset;
++		slot->npages = npages;
++		slot->size = fb_size;
++		slot->is_fb = true;
++		slot->in_use = true;
++
++		fFbInfo.handle = DTV_V3D_FB_HANDLE;
++		fFbInfo.offset = gpu_offset;
++		fFbInfo.width = width;
++		fFbInfo.height = height;
++		fFbInfo.stride = stride;
++		fFbInfo.format = DTV_V3D_FORMAT_BGRA8888;
++		fFbInfo.size = fb_size;
++		fHasFb = true;
++	}
++	IOLockUnlock(fBoLock);
++
++	IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++
++	if (rc != DTV_V3D_OK) {
++		md->release();
++		IOLog("dtv gpu: framebuffer GPU mapping failed (%d)\n", rc);
++		return;
++	}
++
++	IOLog("dtv gpu: fb BO handle=%u gpu=0x%08x phys=0x%llx %ux%u stride=%u size=%llu\n",
++	    fFbInfo.handle, fFbInfo.offset, (unsigned long long)phys,
++	    width, height, stride, (unsigned long long)fb_size);
++}
++
++bool
++DtvV3D::start(IOService *provider)
++{
++	static bool logged_off = false;
++	uint32_t enable = 0;
++	struct dtv_v3d_bases bases;
++	int rc;
++
++	if (!IOService::start(provider)) {
++		return false;
++	}
++
++	PE_parse_boot_argn("dtvgpu", &enable, sizeof(enable));
++	if (enable == 0) {
++		if (!logged_off) {
++			logged_off = true;
++			IOLog("dtv gpu: off (dtvgpu=1 to start)\n");
++		}
++		return false;
++	}
++
++	fBoLock = IOLockAlloc();
++	fJobLock = IOLockAlloc();
++	if (fBoLock == NULL || fJobLock == NULL) {
++		IOLog("dtv gpu: lock allocation failed\n");
++		return false;
++	}
++
++	bzero(dtv_v3d_bo_table, sizeof(dtv_v3d_bo_table));
++	fHasFb = false;
++	bzero(&fFbInfo, sizeof(fFbInfo));
++
++	bzero(&bases, sizeof(bases));
++	bases.hub = (uintptr_t)pe_arm_io_map(DTV_V3D_PHYS_HUB, DTV_V3D_SIZE_HUB);
++	bases.core0 = (uintptr_t)pe_arm_io_map(DTV_V3D_PHYS_CORE0, DTV_V3D_SIZE_CORE0);
++	bases.sms = (uintptr_t)pe_arm_io_map(DTV_V3D_PHYS_SMS, DTV_V3D_SIZE_SMS);
++	bases.pm = (uintptr_t)pe_arm_io_map(DTV_V3D_PHYS_PM, DTV_V3D_SIZE_PM);
++	bases.mbox = (uintptr_t)pe_arm_io_map(DTV_V3D_PHYS_MBOX, DTV_V3D_SIZE_MBOX);
++	bases.gicd = (uintptr_t)pe_arm_io_map(DTV_V3D_PHYS_GICD, DTV_V3D_SIZE_GICD);
++
++	if (bases.hub == 0 || bases.core0 == 0 || bases.sms == 0 ||
++	    bases.pm == 0 || bases.mbox == 0 || bases.gicd == 0) {
++		IOLog("dtv gpu: MMIO mapping failed\n");
++		return false;
++	}
++
++	rc = dtv_v3d_hw_start(&dtv_v3d_hw_state, &dtv_v3d_kern_ops, NULL, &bases);
++	if (rc != DTV_V3D_OK) {
++		IOLog("dtv gpu: hardware start failed (%d)\n", rc);
++		return false;
++	}
++
++	setupFramebuffer();
++
++	setProperty(kIOUserClientClassKey, "DtvV3DUserClient");
++	setName(DTV_V3D_SERVICE_CLASS);
++	registerService();
++	return true;
++}
++
++void
++DtvV3D::free(void)
++{
++	for (uint32_t i = 0; i < DTV_V3D_MAX_BOS; i++) {
++		if (dtv_v3d_bo_table[i].in_use && dtv_v3d_bo_table[i].memory != NULL) {
++			dtv_v3d_bo_table[i].memory->release();
++			dtv_v3d_bo_table[i].memory = NULL;
++			dtv_v3d_bo_table[i].in_use = false;
++		}
++	}
++	dtv_v3d_hw_stop(&dtv_v3d_hw_state);
++	if (fJobLock != NULL) {
++		IOLockFree(fJobLock);
++		fJobLock = NULL;
++	}
++	if (fBoLock != NULL) {
++		IOLockFree(fBoLock);
++		fBoLock = NULL;
++	}
++	IOService::free();
++}
++
++IOReturn
++DtvV3D::getParam(struct drm_v3d_get_param *param)
++{
++	return dtv_v3d_status_to_ioreturn(dtv_v3d_hw_get_param(&dtv_v3d_hw_state, param));
++}
++
++IOReturn
++DtvV3D::createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
++{
++	uint64_t size4k;
++	uint32_t npages;
++	IOBufferMemoryDescriptor *md;
++	uint32_t *pfns;
++	uint32_t page_idx = 0;
++	IOByteCount off = 0;
++	uint32_t handle = 0;
++	uint32_t gpu_offset = 0;
++	int rc;
++
++	if (args->flags != 0 || args->size == 0) {
++		return kIOReturnBadArgument;
++	}
++
++	size4k = ((uint64_t)args->size + (DTV_V3D_PAGE_SIZE - 1u)) &
++	    ~(uint64_t)(DTV_V3D_PAGE_SIZE - 1u);
++	if (size4k == 0 || size4k > DTV_V3D_MAX_BO_BYTES) {
++		return kIOReturnNoMemory;
++	}
++	npages = (uint32_t)(size4k >> DTV_V3D_PAGE_SHIFT);
++
++	/*
++	 * Allocate wired pages mapped write-combined for both kernel and user
++	 * (the GPU is non-coherent with CPU caches). Pages need not be
++	 * physically contiguous; we walk segments below to populate 4 KiB PTEs.
++	 */
++	md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMapWriteCombineCache,
++	    (vm_size_t)size4k, page_size);
++	if (md == NULL || md->getBytesNoCopy() == NULL) {
++		if (md != NULL) {
++			md->release();
++		}
++		return kIOReturnNoMemory;
++	}
++	bzero(md->getBytesNoCopy(), md->getLength());
++
++	pfns = (uint32_t *)IOMallocData((vm_size_t)npages * sizeof(uint32_t));
++	if (pfns == NULL) {
++		md->release();
++		return kIOReturnNoMemory;
++	}
++
++	while (off < size4k) {
++		IOByteCount seg_len = 0;
++		addr64_t phys = md->getPhysicalSegment(off, &seg_len, kIOMemoryMapperNone);
++		if (phys == 0 || seg_len == 0 || (phys & (DTV_V3D_PAGE_SIZE - 1u)) != 0) {
++			IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++			md->release();
++			return kIOReturnNoMemory;
++		}
++		IOByteCount remain = (IOByteCount)(size4k - off);
++		if (seg_len > remain) {
++			seg_len = remain;
++		}
++		if ((seg_len & (DTV_V3D_PAGE_SIZE - 1u)) != 0) {
++			IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++			md->release();
++			return kIOReturnNoMemory;
++		}
++		uint32_t seg_pages = (uint32_t)(seg_len >> DTV_V3D_PAGE_SHIFT);
++		uint64_t base_pfn = phys >> DTV_V3D_PAGE_SHIFT;
++		if (base_pfn + seg_pages > DTV_V3D_PTE_PFN_LIMIT) {
++			IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++			md->release();
++			return kIOReturnNoMemory;
++		}
++		for (uint32_t i = 0; i < seg_pages && page_idx < npages; i++) {
++			pfns[page_idx++] = (uint32_t)(base_pfn + i);
++		}
++		off += seg_len;
++	}
++
++	if (page_idx != npages) {
++		IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++		md->release();
++		return kIOReturnNoMemory;
++	}
++
++	IOLockLock(fBoLock);
++	for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
++		if (!dtv_v3d_bo_table[h].in_use) {
++			handle = h;
++			break;
++		}
++	}
++	if (handle == 0) {
++		IOLockUnlock(fBoLock);
++		IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++		md->release();
++		return kIOReturnNoMemory;
++	}
++
++	rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, pfns, npages, &gpu_offset);
++	if (rc == DTV_V3D_OK) {
++		struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[handle];
++		slot->memory = md;
++		slot->owner = client;
++		slot->gpu_offset = gpu_offset;
++		slot->npages = npages;
++		slot->size = size4k;
++		slot->is_fb = false;
++		slot->in_use = true;
++	}
++	IOLockUnlock(fBoLock);
++
++	IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++
++	if (rc != DTV_V3D_OK) {
++		md->release();
++		return dtv_v3d_status_to_ioreturn(rc);
++	}
++
++	args->handle = handle;
++	args->offset = gpu_offset;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
++{
++	IOMemoryDescriptor *to_release = NULL;
++	IOReturn ret = kIOReturnSuccess;
++
++	if (handle == 0 || handle >= DTV_V3D_MAX_BOS) {
++		return kIOReturnNotFound;
++	}
++
++	IOLockLock(fBoLock);
++	struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[handle];
++	if (!slot->in_use) {
++		ret = kIOReturnNotFound;
++	} else if (slot->is_fb) {
++		/* Framebuffer BO is permanent and shared; FREE_BO is a no-op. */
++		ret = kIOReturnSuccess;
++	} else if (slot->owner != client) {
++		ret = kIOReturnNotPermitted;
++	} else {
++		(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state, slot->gpu_offset, slot->npages);
++		to_release = slot->memory;
++		bzero(slot, sizeof(*slot));
++	}
++	IOLockUnlock(fBoLock);
++
++	if (to_release != NULL) {
++		to_release->release();
++	}
++	return ret;
++}
++
++IOReturn
++DtvV3D::getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args)
++{
++	IOReturn ret = kIOReturnSuccess;
++
++	if (args->handle == 0 || args->handle >= DTV_V3D_MAX_BOS) {
++		return kIOReturnNotFound;
++	}
++
++	IOLockLock(fBoLock);
++	struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[args->handle];
++	if (!slot->in_use || (!slot->is_fb && slot->owner != client)) {
++		ret = kIOReturnNotFound;
++	} else {
++		args->offset = slot->gpu_offset;
++	}
++	IOLockUnlock(fBoLock);
++	return ret;
++}
++
++IOReturn
++DtvV3D::submitCL(const struct drm_v3d_submit_cl *args)
++{
++	int rc;
++
++	IOLockLock(fJobLock);
++	rc = dtv_v3d_hw_submit_cl(&dtv_v3d_hw_state, args);
++	IOLockUnlock(fJobLock);
++	return dtv_v3d_status_to_ioreturn(rc);
++}
++
++IOReturn
++DtvV3D::waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args)
++{
++	IOReturn ret = kIOReturnSuccess;
++
++	if (args->pad != 0) {
++		return kIOReturnBadArgument;
++	}
++	if (args->handle == 0 || args->handle >= DTV_V3D_MAX_BOS) {
++		return kIOReturnNotFound;
++	}
++
++	IOLockLock(fBoLock);
++	struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[args->handle];
++	if (!slot->in_use || (!slot->is_fb && slot->owner != client)) {
++		ret = kIOReturnNotFound;
++	}
++	IOLockUnlock(fBoLock);
++
++	/* Submissions are synchronous, so any valid BO is already idle. */
++	return ret;
++}
++
++IOReturn
++DtvV3D::openFB(struct dtv_v3d_fb *out)
++{
++	if (!fHasFb) {
++		return kIOReturnNotFound;
++	}
++	*out = fFbInfo;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++DtvV3D::retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
++    IOMemoryDescriptor **memOut)
++{
++	IOReturn ret = kIOReturnNotFound;
++
++	if (handle == 0 || handle >= DTV_V3D_MAX_BOS) {
++		return kIOReturnNotFound;
++	}
++
++	IOLockLock(fBoLock);
++	struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[handle];
++	if (slot->in_use && slot->memory != NULL &&
++	    (slot->is_fb || slot->owner == client)) {
++		slot->memory->retain();
++		*memOut = slot->memory;
++		ret = kIOReturnSuccess;
++	}
++	IOLockUnlock(fBoLock);
++	return ret;
++}
++
++void
++DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
++{
++	if (client == NULL || fBoLock == NULL) {
++		return;
++	}
++
++	for (;;) {
++		IOMemoryDescriptor *to_release = NULL;
++
++		IOLockLock(fBoLock);
++		for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
++			struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
++			if (slot->in_use && !slot->is_fb && slot->owner == client) {
++				(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state,
++				    slot->gpu_offset, slot->npages);
++				to_release = slot->memory;
++				bzero(slot, sizeof(*slot));
++				break;
++			}
++		}
++		IOLockUnlock(fBoLock);
++
++		if (to_release == NULL) {
++			break;
++		}
++		to_release->release();
++	}
++}
++
++/* --------------------------------------------------------------------------
++ * DtvV3DUserClient
++ * -------------------------------------------------------------------------- */
++
++static IOReturn
++dtv_v3d_copy_in(IOExternalMethodArguments *args, void *dst, uint32_t len)
++{
++	if (args->structureInputDescriptor != NULL) {
++		if (args->structureInputDescriptor->getLength() != len) {
++			return kIOReturnBadArgument;
++		}
++		if (args->structureInputDescriptor->readBytes(0, dst, len) != len) {
++			return kIOReturnBadArgument;
++		}
++		return kIOReturnSuccess;
++	}
++	if (args->structureInput == NULL || args->structureInputSize != len) {
++		return kIOReturnBadArgument;
++	}
++	memcpy(dst, args->structureInput, len);
++	return kIOReturnSuccess;
++}
++
++static IOReturn
++dtv_v3d_copy_out(IOExternalMethodArguments *args, const void *src, uint32_t len)
++{
++	if (args->structureOutputDescriptor != NULL) {
++		if (len > args->structureOutputDescriptor->getLength()) {
++			return kIOReturnNoSpace;
++		}
++		args->structureOutputDescriptor->writeBytes(0, src, len);
++		args->structureOutputDescriptorSize = len;
++		return kIOReturnSuccess;
++	}
++	if (args->structureOutput == NULL || len > args->structureOutputSize) {
++		return kIOReturnNoSpace;
++	}
++	memcpy(args->structureOutput, src, len);
++	args->structureOutputSize = len;
++	return kIOReturnSuccess;
++}
++
++class DtvV3DUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(DtvV3DUserClient);
++
++	DtvV3D *fService;
++
++      public:
++	bool initWithTask(task_t owningTask, void *securityID,
++	    UInt32 type) APPLE_KEXT_OVERRIDE;
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DtvV3DUserClient, IOUserClient);
++
++bool
++DtvV3DUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (type != DTV_V3D_CONNECT_TYPE) {
++		return false;
++	}
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fService = NULL;
++	return true;
++}
++
++bool
++DtvV3DUserClient::start(IOService *provider)
++{
++	if (!IOUserClient::start(provider)) {
++		return false;
++	}
++	fService = OSDynamicCast(DtvV3D, provider);
++	if (fService == NULL) {
++		return false;
++	}
++	return true;
++}
++
++IOReturn
++DtvV3DUserClient::clientClose(void)
++{
++	if (fService != NULL) {
++		fService->releaseClientBOs(this);
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++DtvV3DUserClient::free(void)
++{
++	if (fService != NULL) {
++		fService->releaseClientBOs(this);
++		fService = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++DtvV3DUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
++    IOMemoryDescriptor **memory)
++{
++	if (fService == NULL || options == NULL || memory == NULL) {
++		return kIOReturnBadArgument;
++	}
++
++	IOReturn ret = fService->retainBOMemory(this, (uint32_t)type, memory);
++	if (ret == kIOReturnSuccess) {
++		*options = kIOMapWriteCombineCache;
++	}
++	return ret;
++}
++
++IOReturn
++DtvV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch,
++    __unused OSObject *target, __unused void *reference)
++{
++	if (fService == NULL || args == NULL) {
++		return kIOReturnBadArgument;
++	}
++
++	switch (selector) {
++	case DTV_V3D_SEL_VERSION: {
++		uint32_t ver = DTV_V3D_ABI_VERSION;
++		args->scalarOutputCount = 0;
++		return dtv_v3d_copy_out(args, &ver, sizeof(ver));
++	}
++
++	case DTV_V3D_SEL_GET_PARAM: {
++		struct drm_v3d_get_param req;
++		IOReturn ret = dtv_v3d_copy_in(args, &req, sizeof(req));
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		ret = fService->getParam(&req);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 0;
++		return dtv_v3d_copy_out(args, &req, sizeof(req));
++	}
++
++	case DTV_V3D_SEL_CREATE_BO: {
++		struct drm_v3d_create_bo req;
++		IOReturn ret = dtv_v3d_copy_in(args, &req, sizeof(req));
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		ret = fService->createBO(this, &req);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 0;
++		return dtv_v3d_copy_out(args, &req, sizeof(req));
++	}
++
++	case DTV_V3D_SEL_FREE_BO: {
++		if (args->scalarInputCount != 1) {
++			return kIOReturnBadArgument;
++		}
++		args->scalarOutputCount = 0;
++		if (args->scalarInput[0] >= DTV_V3D_MAX_BOS) {
++			return kIOReturnNotFound;
++		}
++		return fService->freeBO(this, (uint32_t)args->scalarInput[0]);
++	}
++
++	case DTV_V3D_SEL_GET_BO_OFFSET: {
++		struct drm_v3d_get_bo_offset req;
++		IOReturn ret = dtv_v3d_copy_in(args, &req, sizeof(req));
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		ret = fService->getBOOffset(this, &req);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 0;
++		return dtv_v3d_copy_out(args, &req, sizeof(req));
++	}
++
++	case DTV_V3D_SEL_SUBMIT_CL: {
++		struct drm_v3d_submit_cl req;
++		IOReturn ret = dtv_v3d_copy_in(args, &req, sizeof(req));
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 0;
++		return fService->submitCL(&req);
++	}
++
++	case DTV_V3D_SEL_WAIT_BO: {
++		struct drm_v3d_wait_bo req;
++		IOReturn ret = dtv_v3d_copy_in(args, &req, sizeof(req));
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		ret = fService->waitBO(this, &req);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 0;
++		if (args->structureOutputDescriptor != NULL ||
++		    (args->structureOutput != NULL && args->structureOutputSize > 0)) {
++			return dtv_v3d_copy_out(args, &req, sizeof(req));
++		}
++		return kIOReturnSuccess;
++	}
++
++	case DTV_V3D_SEL_OPEN_FB: {
++		struct dtv_v3d_fb fb;
++		IOReturn ret = fService->openFB(&fb);
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 0;
++		return dtv_v3d_copy_out(args, &fb, sizeof(fb));
++	}
++
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++
++#endif /* BCM2712 */
+diff --git a/iokit/Kernel/arm/dtv_v3d_abi.h b/iokit/Kernel/arm/dtv_v3d_abi.h
+new file mode 100644
+index 0000000..720678c
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_v3d_abi.h
+@@ -0,0 +1,94 @@
++/*
++ * dtv_v3d_abi.h: the interface between the GPU service of DarwinTV's kernel
++ * (the IOKit class DtvV3D, whose user client is DtvV3DUserClient) and the
++ * library that stands in for libdrm under Mesa's v3d driver (tools/gpu/dtvdrm).
++ *
++ * This file is the contract: the kernel patch carries an identical copy, and
++ * a test checks that the two are the same bytes. Change both or neither.
++ *
++ * The structures passed are those of Mesa's include/drm-uapi/v3d_drm.h (MIT,
++ * Broadcom), unchanged in layout: the library hands the kernel the very
++ * structure Mesa gave drmIoctl(), with IOConnectCallStructMethod(), and the
++ * kernel copies back the same structure. Only what Mesa's gallium v3d driver
++ * needs to clear and draw is here; every other request answers ENOTSUP in the
++ * library without reaching the kernel.
++ *
++ * The design, for the first gate of the GPU (G2a, NEXT_TASK.md):
++ *   - one GPU address space for every client: a buffer object (BO) is mapped
++ *     in the MMU of the GPU from its creation to its release, and its offset
++ *     in that space is returned at creation, as Linux does;
++ *   - a submission is synchronous: the call returns when the render of the
++ *     job is done (or failed, or timed out), so a sync object of the library
++ *     is always signalled and the wait for a BO returns at once;
++ *   - the memory of a BO is mapped into the caller with
++ *     IOConnectMapMemory64(connection, handle, mach_task_self(), ...): the
++ *     memory type of the mapping is the handle of the BO;
++ *   - the framebuffer the loader hands over (the one on HDMI) can be opened
++ *     as a BO, so that the GPU draws straight into what the screen shows.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef DTV_V3D_ABI_H
++#define DTV_V3D_ABI_H
++
++#include <stdint.h>
++
++/* The class of the service, as IOServiceMatching() takes it. */
++#define DTV_V3D_SERVICE_CLASS "DtvV3D"
++
++/* The type given to IOServiceOpen(). */
++#define DTV_V3D_CONNECT_TYPE 0u
++
++/* The version of this interface, returned by DTV_V3D_SEL_VERSION. */
++#define DTV_V3D_ABI_VERSION 1u
++
++/*
++ * The selectors of DtvV3DUserClient::externalMethod(). "in" and "out" are the
++ * structure input and output of IOConnectCallMethod(); "scalar" is one
++ * 64-bit scalar input. Every call returns kIOReturnSuccess or an IOReturn.
++ */
++enum dtv_v3d_selector {
++	/* out: uint32_t, DTV_V3D_ABI_VERSION. */
++	DTV_V3D_SEL_VERSION = 0,
++	/* in and out: struct drm_v3d_get_param. */
++	DTV_V3D_SEL_GET_PARAM = 1,
++	/* in and out: struct drm_v3d_create_bo (handle and offset filled). */
++	DTV_V3D_SEL_CREATE_BO = 2,
++	/* scalar: the handle of a BO; the BO is unmapped from the GPU and freed
++	 * once no mapping of the caller holds it. */
++	DTV_V3D_SEL_FREE_BO = 3,
++	/* in and out: struct drm_v3d_get_bo_offset. */
++	DTV_V3D_SEL_GET_BO_OFFSET = 4,
++	/* in: struct drm_v3d_submit_cl. Synchronous: returns when the render is
++	 * done; kIOReturnTimeout after DTV_V3D_SUBMIT_TIMEOUT_MS. The fields
++	 * bo_handles and bo_handle_count are ignored (every BO stays mapped). */
++	DTV_V3D_SEL_SUBMIT_CL = 5,
++	/* in and out: struct drm_v3d_wait_bo. Returns at once (submissions are
++	 * synchronous). */
++	DTV_V3D_SEL_WAIT_BO = 6,
++	/* out: struct dtv_v3d_fb. The framebuffer of the loader as a BO; the
++	 * same handle is returned to every caller, and it is never freed. */
++	DTV_V3D_SEL_OPEN_FB = 7,
++	DTV_V3D_SEL_COUNT
++};
++
++/* The bound of one synchronous submission. */
++#define DTV_V3D_SUBMIT_TIMEOUT_MS 2000u
++
++/* The framebuffer as a BO. */
++struct dtv_v3d_fb {
++	uint32_t handle; /* a BO handle, valid for every selector above */
++	uint32_t offset; /* its address in the GPU address space */
++	uint32_t width;  /* pixels */
++	uint32_t height; /* pixels */
++	uint32_t stride; /* bytes from one row to the next */
++	uint32_t format; /* an OSType, as IOSurface gives it: 'BGRA' = 0x42475241 */
++	uint64_t size;   /* bytes of the BO: stride * height, rounded up to 4 KiB */
++};
++
++/* 'BGRA' as an OSType (the IOSurface format of the display, `fmt 0x42475241` in
++ * its log): 32 bits a pixel, blue in the first byte of memory, alpha last. */
++#define DTV_V3D_FORMAT_BGRA8888 0x42475241u
++
++#endif /* DTV_V3D_ABI_H */
+diff --git a/iokit/Kernel/arm/dtv_v3d_drm.h b/iokit/Kernel/arm/dtv_v3d_drm.h
+new file mode 100644
+index 0000000..ac38fa0
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_v3d_drm.h
+@@ -0,0 +1,135 @@
++/*
++ * Copyright © 2014-2018 Broadcom
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
++ * IN THE SOFTWARE.
++ */
++
++/*
++ * Subset of Mesa's include/drm-uapi/v3d_drm.h used by the DarwinTV V3D ABI
++ * (iokit/Kernel/arm/dtv_v3d_abi.h), with identical structure layouts using
++ * fixed-width <stdint.h> types.
++ */
++
++#ifndef DTV_V3D_DRM_H
++#define DTV_V3D_DRM_H
++
++#include <stdint.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++#define DRM_V3D_SUBMIT_CL_FLUSH_CACHE             0x01
++#define DRM_V3D_SUBMIT_EXTENSION                  0x02
++
++/**
++ * struct drm_v3d_submit_cl - ioctl argument for submitting commands to the 3D
++ * engine.
++ *
++ * This asks the kernel to have the GPU execute an optional binner
++ * command list, and a render command list.
++ *
++ * The L1T, slice, L2C, L2T, and GCA caches will be flushed before
++ * each CL executes.  The VCD cache should be flushed (if necessary)
++ * by the submitted CLs.  The TLB writes are guaranteed to have been
++ * flushed by the time the render done IRQ happens, which is the
++ * trigger for out_sync.  Any dirtying of cachelines by the job (only
++ * possible using TMU writes) must be flushed by the caller using the
++ * DRM_V3D_SUBMIT_CL_FLUSH_CACHE flag.
++ */
++struct drm_v3d_submit_cl {
++	uint32_t bcl_start;
++	uint32_t bcl_end;
++	uint32_t rcl_start;
++	uint32_t rcl_end;
++	uint32_t in_sync_bcl;
++	uint32_t in_sync_rcl;
++	uint32_t out_sync;
++	uint32_t qma;
++	uint32_t qms;
++	uint32_t qts;
++	uint64_t bo_handles;
++	uint32_t bo_handle_count;
++	uint32_t flags;
++	uint32_t perfmon_id;
++	uint32_t pad;
++	uint64_t extensions;
++};
++
++/**
++ * struct drm_v3d_wait_bo - ioctl argument for waiting for
++ * completion of the last DRM_V3D_SUBMIT_CL on a BO.
++ */
++struct drm_v3d_wait_bo {
++	uint32_t handle;
++	uint32_t pad;
++	uint64_t timeout_ns;
++};
++
++/**
++ * struct drm_v3d_create_bo - ioctl argument for creating V3D BOs.
++ */
++struct drm_v3d_create_bo {
++	uint32_t size;
++	uint32_t flags;
++	uint32_t handle;
++	uint32_t offset;
++};
++
++enum drm_v3d_param {
++	DRM_V3D_PARAM_V3D_UIFCFG,
++	DRM_V3D_PARAM_V3D_HUB_IDENT1,
++	DRM_V3D_PARAM_V3D_HUB_IDENT2,
++	DRM_V3D_PARAM_V3D_HUB_IDENT3,
++	DRM_V3D_PARAM_V3D_CORE0_IDENT0,
++	DRM_V3D_PARAM_V3D_CORE0_IDENT1,
++	DRM_V3D_PARAM_V3D_CORE0_IDENT2,
++	DRM_V3D_PARAM_SUPPORTS_TFU,
++	DRM_V3D_PARAM_SUPPORTS_CSD,
++	DRM_V3D_PARAM_SUPPORTS_CACHE_FLUSH,
++	DRM_V3D_PARAM_SUPPORTS_PERFMON,
++	DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT,
++	DRM_V3D_PARAM_SUPPORTS_CPU_QUEUE,
++	DRM_V3D_PARAM_MAX_PERF_COUNTERS,
++	DRM_V3D_PARAM_SUPPORTS_SUPER_PAGES,
++	DRM_V3D_PARAM_GLOBAL_RESET_COUNTER,
++	DRM_V3D_PARAM_CONTEXT_RESET_COUNTER,
++	DRM_V3D_PARAM_SUPPORTS_TFU_CCOL,
++};
++
++struct drm_v3d_get_param {
++	uint32_t param;
++	uint32_t pad;
++	uint64_t value;
++};
++
++/**
++ * Returns the offset for the BO in the V3D address space for this DRM fd.
++ */
++struct drm_v3d_get_bo_offset {
++	uint32_t handle;
++	uint32_t offset;
++};
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_V3D_DRM_H */
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+new file mode 100644
+index 0000000..7a139c9
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -0,0 +1,1316 @@
++/*
++ * Hardware core for the BCM2712 V3D 7.1 GPU (Raspberry Pi 5) in DarwinTV.
++ *
++ * See dtv_v3d_hw.h for the ops contract and register map. All hardware
++ * facts cite Raspberry Pi's Linux tree (commit f8b81668, GPL-2.0, read
++ * only, never copied) as L/<path>:<line> or ARM IHI 0048B.b for GICv2.
++ */
++
++#include "dtv_v3d_hw.h"
++
++#include <string.h>
++
++/* Poll bounds in microseconds. */
++#define DTV_PM_POWOK_STEP_US        3u       /* L/drivers/pmdomain/bcm/bcm2835-power.c:245 */
++#define DTV_PM_MRDONE_TIMEOUT_US    100u     /* >= 1 us: L/drivers/pmdomain/bcm/bcm2835-power.c:264 */
++#define DTV_MBOX_TIMEOUT_US         500000u  /* 500 ms firmware transaction bound */
++#define DTV_SMS_TIMEOUT_US          100000u  /* 100 ms: L/drivers/gpu/drm/v3d/v3d_power.c:20 */
++#define DTV_MMU_FLUSH_TIMEOUT_US    100000u  /* 100 ms: L/drivers/gpu/drm/v3d/v3d_mmu.c:51,61 */
++#define DTV_CACHE_CLEAN_TIMEOUT_US  100000u  /* 100 ms: L/drivers/gpu/drm/v3d/v3d_gem.c:233,242 */
++#define DTV_JOB_SPIN_POLLS          200u     /* fast-path short polls before 1 ms sleeps */
++
++static inline uint32_t
++reg_rd(const struct dtv_v3d_hw *hw, uintptr_t base, uint32_t off)
++{
++	return hw->ops->read32(hw->ctx, base, off);
++}
++
++static inline void
++reg_wr(const struct dtv_v3d_hw *hw, uintptr_t base, uint32_t off, uint32_t val)
++{
++	hw->ops->write32(hw->ctx, base, off, val);
++}
++
++static inline uint32_t
++pm_rd(const struct dtv_v3d_hw *hw, uint32_t off)
++{
++	return reg_rd(hw, hw->bases.pm, off);
++}
++
++static inline void
++pm_wr(const struct dtv_v3d_hw *hw, uint32_t off, uint32_t val)
++{
++	/* Every PM register write requires the password in bits 31..24.
++	 * L/drivers/pmdomain/bcm/bcm2835-power.c:102,112 */
++	reg_wr(hw, hw->bases.pm, off, DTV_PM_PASSWORD | (val & 0x00ffffffu));
++}
++
++static inline uint32_t
++hub_rd(const struct dtv_v3d_hw *hw, uint32_t off)
++{
++	return reg_rd(hw, hw->bases.hub, off);
++}
++
++static inline void
++hub_wr(const struct dtv_v3d_hw *hw, uint32_t off, uint32_t val)
++{
++	reg_wr(hw, hw->bases.hub, off, val);
++}
++
++static inline uint32_t
++core_rd(const struct dtv_v3d_hw *hw, uint32_t off)
++{
++	return reg_rd(hw, hw->bases.core0, off);
++}
++
++static inline void
++core_wr(const struct dtv_v3d_hw *hw, uint32_t off, uint32_t val)
++{
++	reg_wr(hw, hw->bases.core0, off, val);
++}
++
++static inline uint32_t
++sms_rd(const struct dtv_v3d_hw *hw, uint32_t off)
++{
++	return reg_rd(hw, hw->bases.sms, off);
++}
++
++static inline void
++sms_wr(const struct dtv_v3d_hw *hw, uint32_t off, uint32_t val)
++{
++	reg_wr(hw, hw->bases.sms, off, val);
++}
++
++static inline uint32_t
++mbox_rd(const struct dtv_v3d_hw *hw, uint32_t off)
++{
++	return reg_rd(hw, hw->bases.mbox, off);
++}
++
++static inline void
++mbox_wr(const struct dtv_v3d_hw *hw, uint32_t off, uint32_t val)
++{
++	reg_wr(hw, hw->bases.mbox, off, val);
++}
++
++/* --------------------------------------------------------------------------
++ * Step 1: PM GRAFX domain power-up and BCM2712 V3D reset deassertion
++ * L/drivers/pmdomain/bcm/bcm2835-power.c:80-112,214-282,301,306,377-384
++ * -------------------------------------------------------------------------- */
++
++static int
++dtv_v3d_pm_power_on(struct dtv_v3d_hw *hw)
++{
++	uint32_t grafx = pm_rd(hw, DTV_PM_GRAFX);
++	uint32_t rst = pm_rd(hw, DTV_PM_GRAFX_2712);
++	bool powered_grafx = false;
++	bool deasserted_rst = false;
++
++	if ((grafx & DTV_PM_POWUP) == 0u) {
++		bool powok = false;
++		uint32_t last = grafx;
++
++		/*
++		 * Ramp the inrush limit from 0 (3.5 mA) up to 3 (20 mA) until
++		 * POWOK asserts. We stop at the first inrush step that achieves
++		 * POWOK; this is gentler than Linux (bcm2835-power.c:236-248),
++		 * which continues stepping through the remaining inrush levels.
++		 */
++		for (uint32_t step = 0u; step <= DTV_PM_INRUSH_MAX; step++) {
++			uint32_t cur = pm_rd(hw, DTV_PM_GRAFX);
++			uint32_t next = (cur & ~DTV_PM_INRUSH_MASK) |
++			    (step << DTV_PM_INRUSH_SHIFT) | DTV_PM_POWUP;
++			uint64_t t0;
++			uint32_t polls = 0u;
++
++			pm_wr(hw, DTV_PM_GRAFX, next);
++			t0 = hw->ops->now_us(hw->ctx);
++			for (;;) {
++				last = pm_rd(hw, DTV_PM_GRAFX);
++				if ((last & DTV_PM_POWOK) != 0u) {
++					powok = true;
++					break;
++				}
++				polls++;
++				if (hw->ops->now_us(hw->ctx) - t0 >= DTV_PM_POWOK_STEP_US ||
++				    polls >= 16u) {
++					break;
++				}
++				hw->ops->delay_us(hw->ctx, 1u);
++			}
++			if (powok) {
++				break;
++			}
++		}
++
++		if (!powok) {
++			hw->ops->log(hw->ctx,
++			    "dtv gpu: pm GRAFX POWOK timeout (last=0x%08x)\n", last);
++			pm_wr(hw, DTV_PM_GRAFX,
++			    pm_rd(hw, DTV_PM_GRAFX) & ~(DTV_PM_POWUP | DTV_PM_INRUSH_MASK));
++			return DTV_V3D_ERR_TIMEOUT;
++		}
++
++		/* Disable electrical isolation. L/drivers/pmdomain/bcm/bcm2835-power.c:257 */
++		pm_wr(hw, DTV_PM_GRAFX, pm_rd(hw, DTV_PM_GRAFX) | DTV_PM_ISPOW);
++
++		/* Trigger memory repair and wait for MRDONE. L/drivers/pmdomain/bcm/bcm2835-power.c:260-270 */
++		pm_wr(hw, DTV_PM_GRAFX, pm_rd(hw, DTV_PM_GRAFX) | DTV_PM_MEMREP);
++		{
++			uint64_t t0 = hw->ops->now_us(hw->ctx);
++			uint32_t polls = 0u;
++			bool mrdone = false;
++			for (;;) {
++				last = pm_rd(hw, DTV_PM_GRAFX);
++				if ((last & DTV_PM_MRDONE) != 0u) {
++					mrdone = true;
++					break;
++				}
++				polls++;
++				if (hw->ops->now_us(hw->ctx) - t0 >= DTV_PM_MRDONE_TIMEOUT_US ||
++				    polls >= 200u) {
++					break;
++				}
++				hw->ops->delay_us(hw->ctx, 1u);
++			}
++			if (!mrdone) {
++				hw->ops->log(hw->ctx,
++				    "dtv gpu: pm GRAFX MRDONE timeout (last=0x%08x)\n", last);
++				pm_wr(hw, DTV_PM_GRAFX, pm_rd(hw, DTV_PM_GRAFX) & ~DTV_PM_ISPOW);
++				pm_wr(hw, DTV_PM_GRAFX,
++				    pm_rd(hw, DTV_PM_GRAFX) & ~(DTV_PM_POWUP | DTV_PM_INRUSH_MASK));
++				return DTV_V3D_ERR_TIMEOUT;
++			}
++		}
++
++		/* Disable functional isolation. L/drivers/pmdomain/bcm/bcm2835-power.c:273 */
++		pm_wr(hw, DTV_PM_GRAFX, pm_rd(hw, DTV_PM_GRAFX) | DTV_PM_ISFUNC);
++		grafx = pm_rd(hw, DTV_PM_GRAFX);
++		powered_grafx = true;
++	}
++
++	/*
++	 * Deassert V3D reset in PM_GRAFX_2712 (bit 6). On BCM2712 the PM node
++	 * has no clock and no ASB bridge, so setting PM_V3DRSTN is the entirety
++	 * of GRAFX_V3D activation. L/drivers/pmdomain/bcm/bcm2835-power.c:301,306,381-383
++	 */
++	if ((rst & DTV_PM_V3DRSTN) == 0u) {
++		hw->ops->delay_us(hw->ctx, 1u);
++		pm_wr(hw, DTV_PM_GRAFX_2712, rst | DTV_PM_V3DRSTN);
++		rst = pm_rd(hw, DTV_PM_GRAFX_2712);
++		deasserted_rst = true;
++	}
++
++	hw->ops->log(hw->ctx, "dtv gpu: pm grafx=0x%08x rst=0x%08x (%s)\n",
++	    grafx, rst, (powered_grafx || deasserted_rst) ? "enabled" : "already on");
++	return DTV_V3D_OK;
++}
++
++/* --------------------------------------------------------------------------
++ * Step 2: Firmware mailbox clock 5 (V3D) query / enable
++ * L/drivers/mailbox/bcm2835-mailbox.c:30-53
++ * L/drivers/firmware/raspberrypi.c:21-24,95-121
++ * L/include/soc/bcm2835/raspberrypi-firmware.h:15-17,30-37,55-56,79,81,170
++ * L/drivers/clk/bcm/clk-raspberrypi.c:40,187-229,292-313
++ * -------------------------------------------------------------------------- */
++
++static int
++dtv_v3d_mbox_prop_clk(struct dtv_v3d_hw *hw, struct dtv_v3d_contig *mbuf,
++    uint32_t tag, uint32_t clk_id, uint32_t in_val, uint32_t *out_val)
++{
++	volatile uint32_t *words = (volatile uint32_t *)mbuf->virt;
++	uint32_t msg = ((uint32_t)mbuf->phys & ~0xfu) | DTV_MBOX_CHAN_PROP;
++	uint64_t t0;
++	uint32_t sta = 0u;
++	bool ok = false;
++
++	/*
++	 * Single-tag property packet: 2-word header + 3-word tag header +
++	 * 2-word payload ({clk_id, value}) + 1-word end tag = 32 bytes.
++	 */
++	words[0] = 32u;
++	words[1] = DTV_FW_STATUS_REQ;
++	words[2] = tag;
++	words[3] = 8u;
++	words[4] = 0u;
++	words[5] = clk_id;
++	words[6] = in_val;
++	words[7] = DTV_FW_TAG_END;
++	hw->ops->barrier(hw->ctx);
++
++	/* Wait for TX FIFO space. L/drivers/mailbox/bcm2835-mailbox.c:46,51,118 */
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		sta = mbox_rd(hw, DTV_MBOX_WRT_STA);
++		if ((sta & DTV_MBOX_STA_FULL) == 0u) {
++			ok = true;
++			break;
++		}
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_MBOX_TIMEOUT_US) {
++			break;
++		}
++		hw->ops->delay_us(hw->ctx, 10u);
++	}
++	if (!ok) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: clock mailbox TX timeout tag=0x%08x (sta=0x%08x)\n", tag, sta);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	mbox_wr(hw, DTV_MBOX_WRT, msg);
++
++	/* Poll RX FIFO for the property-channel response. L/drivers/mailbox/bcm2835-mailbox.c:41,43,52,75-76 */
++	ok = false;
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		sta = mbox_rd(hw, DTV_MBOX_RD_STA);
++		if ((sta & DTV_MBOX_STA_EMPTY) == 0u) {
++			uint32_t reply = mbox_rd(hw, DTV_MBOX_RD);
++			if ((reply & 0xfu) == DTV_MBOX_CHAN_PROP &&
++			    (reply & ~0xfu) == (msg & ~0xfu)) {
++				ok = true;
++				break;
++			}
++		}
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_MBOX_TIMEOUT_US) {
++			break;
++		}
++		hw->ops->delay_us(hw->ctx, 10u);
++	}
++	if (!ok) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: clock mailbox RX timeout tag=0x%08x (sta=0x%08x)\n", tag, sta);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	hw->ops->barrier(hw->ctx);
++
++	if (words[1] != DTV_FW_STATUS_OK) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: clock mailbox tag=0x%08x firmware status=0x%08x\n",
++		    tag, words[1]);
++		return DTV_V3D_ERR_IO;
++	}
++
++	if (out_val != NULL) {
++		*out_val = words[6];
++	}
++	return DTV_V3D_OK;
++}
++
++static int
++dtv_v3d_clock_init(struct dtv_v3d_hw *hw)
++{
++	struct dtv_v3d_contig mbuf;
++	uint32_t state = 0u;
++	uint32_t rate = 0u;
++	uint32_t measured = 0u;
++	bool enabled_now = false;
++	int rc;
++
++	memset(&mbuf, 0, sizeof(mbuf));
++	/*
++	 * Write-combined (normal memory, not cached), as Linux's coherent DMA
++	 * buffer of the mailbox is on arm64: an uncached (device) mapping made
++	 * the kernel's bzero() fault on the board (alignment fault of DC ZVA,
++	 * logs/uart_20261208-022028.log).
++	 */
++	rc = hw->ops->alloc_contig(hw->ctx, DTV_V3D_PAGE_SIZE, DTV_MBOX_ALIGN,
++	    DTV_MBOX_DMA_MASK, false, &mbuf);
++	if (rc != DTV_V3D_OK) {
++		hw->ops->log(hw->ctx, "dtv gpu: clock mailbox buffer alloc failed (%d)\n", rc);
++		return rc;
++	}
++	if (mbuf.virt == NULL || mbuf.phys == 0u ||
++	    (mbuf.phys & (DTV_MBOX_ALIGN - 1u)) != 0u ||
++	    (mbuf.phys + DTV_V3D_PAGE_SIZE - 1ULL) > DTV_MBOX_DMA_MASK) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: clock mailbox buffer invalid phys=0x%llx\n",
++		    (unsigned long long)mbuf.phys);
++		hw->ops->free_contig(hw->ctx, &mbuf);
++		return DTV_V3D_ERR_IO;
++	}
++
++	rc = dtv_v3d_mbox_prop_clk(hw, &mbuf, DTV_FW_TAG_GET_CLK_STATE,
++	    DTV_FW_CLK_V3D, 0u, &state);
++	if (rc != DTV_V3D_OK) {
++		hw->ops->free_contig(hw->ctx, &mbuf);
++		return rc;
++	}
++
++	/*
++	 * Enable clock 5 only if it is currently off. By project rule, we never
++	 * send SET_CLOCK_RATE or any other SET tag: the GPU keeps the clock
++	 * rate selected by the firmware.
++	 */
++	if ((state & DTV_FW_CLK_STATE_ON) == 0u) {
++		uint32_t new_state = 0u;
++		rc = dtv_v3d_mbox_prop_clk(hw, &mbuf, DTV_FW_TAG_SET_CLK_STATE,
++		    DTV_FW_CLK_V3D, DTV_FW_CLK_STATE_ON, &new_state);
++		if (rc != DTV_V3D_OK) {
++			hw->ops->free_contig(hw->ctx, &mbuf);
++			return rc;
++		}
++		state = new_state;
++		enabled_now = true;
++	}
++
++	rc = dtv_v3d_mbox_prop_clk(hw, &mbuf, DTV_FW_TAG_GET_CLK_RATE,
++	    DTV_FW_CLK_V3D, 0u, &rate);
++	if (rc != DTV_V3D_OK) {
++		hw->ops->free_contig(hw->ctx, &mbuf);
++		return rc;
++	}
++
++	rc = dtv_v3d_mbox_prop_clk(hw, &mbuf, DTV_FW_TAG_GET_CLK_MEASURED,
++	    DTV_FW_CLK_V3D, 0u, &measured);
++	if (rc != DTV_V3D_OK) {
++		hw->ops->free_contig(hw->ctx, &mbuf);
++		return rc;
++	}
++
++	hw->ops->free_contig(hw->ctx, &mbuf);
++
++	hw->ops->log(hw->ctx,
++	    "dtv gpu: clock v3d state=0x%x (%s) rate=%u Hz measured=%u Hz\n",
++	    state, enabled_now ? "enabled" : "already on", rate, measured);
++	return DTV_V3D_OK;
++}
++
++/* --------------------------------------------------------------------------
++ * Step 3: SMS wake and reset (V3D 7.1)
++ * L/drivers/gpu/drm/v3d/v3d_power.c:11-28
++ * L/drivers/gpu/drm/v3d/v3d_gem.c:113-127
++ * -------------------------------------------------------------------------- */
++
++static int
++dtv_v3d_sms_init(struct dtv_v3d_hw *hw)
++{
++	uint64_t t0;
++	uint32_t tee = 0u;
++	uint32_t ree = 0u;
++	bool ok = false;
++
++	sms_wr(hw, DTV_V3D_SMS_TEE_CS, DTV_V3D_SMS_CLR_POWER_OFF);
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		tee = sms_rd(hw, DTV_V3D_SMS_TEE_CS);
++		if ((tee & DTV_V3D_SMS_STATE_MASK) == DTV_V3D_SMS_STATE_IDLE) {
++			ok = true;
++			break;
++		}
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_SMS_TIMEOUT_US) {
++			break;
++		}
++		hw->ops->delay_us(hw->ctx, 10u);
++	}
++	if (!ok) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: sms power-up timeout (tee_cs=0x%08x)\n", tee);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	sms_wr(hw, DTV_V3D_SMS_REE_CS, DTV_V3D_SMS_STATE_RESET_CMD);
++	ok = false;
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		uint32_t st;
++
++		ree = sms_rd(hw, DTV_V3D_SMS_REE_CS);
++		st = ree & DTV_V3D_SMS_STATE_MASK;
++		if (st != DTV_V3D_SMS_STATE_ISO_RST && st != DTV_V3D_SMS_STATE_RESETTING) {
++			ok = true;
++			break;
++		}
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_SMS_TIMEOUT_US) {
++			break;
++		}
++		hw->ops->delay_us(hw->ctx, 10u);
++	}
++	if (!ok) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: sms reset timeout (ree_cs=0x%08x)\n", ree);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	hw->ops->log(hw->ctx, "dtv gpu: sms ready (tee_cs=0x%08x ree_cs=0x%08x)\n",
++	    tee, ree);
++	return DTV_V3D_OK;
++}
++
++/* --------------------------------------------------------------------------
++ * Step 4: Identification
++ * L/drivers/gpu/drm/v3d/v3d_drv.c:417-439
++ * -------------------------------------------------------------------------- */
++
++static int
++dtv_v3d_identify(struct dtv_v3d_hw *hw)
++{
++	uint32_t h0 = hub_rd(hw, DTV_V3D_HUB_IDENT0);
++	uint32_t h1 = hub_rd(hw, DTV_V3D_HUB_IDENT1);
++	uint32_t h2 = hub_rd(hw, DTV_V3D_HUB_IDENT2);
++	uint32_t h3 = hub_rd(hw, DTV_V3D_HUB_IDENT3);
++	uint32_t c0 = core_rd(hw, DTV_V3D_CORE_IDENT0);
++	uint32_t c1 = core_rd(hw, DTV_V3D_CORE_IDENT1);
++	uint32_t c2 = core_rd(hw, DTV_V3D_CORE_IDENT2);
++	uint32_t mmu_dbg = hub_rd(hw, DTV_V3D_MMU_DEBUG_INFO);
++
++	uint32_t tver = h1 & 0xfu;                  /* L/drivers/gpu/drm/v3d/v3d_regs.h:48-49 */
++	uint32_t rev = (h1 >> 4) & 0xfu;            /* L/drivers/gpu/drm/v3d/v3d_regs.h:46-47 */
++	uint32_t ver = tver * 10u + rev;            /* L/drivers/gpu/drm/v3d/v3d_drv.c:428-429 */
++	uint32_t pa_width = 30u + ((mmu_dbg >> 8) & 0xfu); /* L/drivers/gpu/drm/v3d/v3d_drv.c:418 */
++	uint32_t va_width = 30u + ((mmu_dbg >> 4) & 0xfu); /* L/drivers/gpu/drm/v3d/v3d_drv.c:425 */
++
++	hw->ver = ver;
++	hw->pa_width = pa_width;
++	hw->va_width = va_width;
++
++	hw->ops->log(hw->ctx,
++	    "dtv gpu: v3d ver %u hub=%08x/%08x/%08x/%08x core0=%08x/%08x/%08x "
++	    "mmu_dbg=0x%08x (pa=%u va=%u)\n",
++	    ver, h0, h1, h2, h3, c0, c1, c2, mmu_dbg, pa_width, va_width);
++
++	if (ver != 71u) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: unsupported v3d version %u (expected 71)\n", ver);
++		return DTV_V3D_ERR_UNSUPPORTED;
++	}
++
++	return DTV_V3D_OK;
++}
++
++/* --------------------------------------------------------------------------
++ * GPU VA first-fit page allocator (4 KiB pages, page 0 never handed out)
++ * -------------------------------------------------------------------------- */
++
++static void
++dtv_v3d_va_init(struct dtv_v3d_hw *hw)
++{
++	/* Reserve GPU page 0 as invalid, matching Linux (v3d_gem.c:321). */
++	hw->va_ranges[0].start = 1u;
++	hw->va_ranges[0].count = DTV_V3D_PT_ENTRIES - 1u;
++	hw->va_range_count = 1u;
++}
++
++static int
++dtv_v3d_va_alloc(struct dtv_v3d_hw *hw, uint32_t npages, uint32_t *page_out)
++{
++	if (npages == 0u || npages >= DTV_V3D_PT_ENTRIES) {
++		return DTV_V3D_ERR_NOMEM;
++	}
++
++	for (uint32_t i = 0u; i < hw->va_range_count; i++) {
++		if (hw->va_ranges[i].count >= npages) {
++			uint32_t start = hw->va_ranges[i].start;
++			hw->va_ranges[i].start += npages;
++			hw->va_ranges[i].count -= npages;
++			if (hw->va_ranges[i].count == 0u) {
++				if (i + 1u < hw->va_range_count) {
++					memmove(&hw->va_ranges[i], &hw->va_ranges[i + 1u],
++					    (hw->va_range_count - i - 1u) *
++					    sizeof(hw->va_ranges[0]));
++				}
++				hw->va_range_count--;
++			}
++			*page_out = start;
++			return DTV_V3D_OK;
++		}
++	}
++
++	return DTV_V3D_ERR_NOMEM;
++}
++
++static void
++dtv_v3d_va_free(struct dtv_v3d_hw *hw, uint32_t start, uint32_t npages)
++{
++	uint32_t idx = 0u;
++	bool merge_left = false;
++	bool merge_right = false;
++
++	if (start == 0u || npages == 0u) {
++		return;
++	}
++
++	while (idx < hw->va_range_count && hw->va_ranges[idx].start < start) {
++		idx++;
++	}
++
++	if (idx > 0u &&
++	    hw->va_ranges[idx - 1u].start + hw->va_ranges[idx - 1u].count == start) {
++		merge_left = true;
++	}
++	if (idx < hw->va_range_count && start + npages == hw->va_ranges[idx].start) {
++		merge_right = true;
++	}
++
++	if (merge_left && merge_right) {
++		hw->va_ranges[idx - 1u].count += npages + hw->va_ranges[idx].count;
++		if (idx + 1u < hw->va_range_count) {
++			memmove(&hw->va_ranges[idx], &hw->va_ranges[idx + 1u],
++			    (hw->va_range_count - idx - 1u) * sizeof(hw->va_ranges[0]));
++		}
++		hw->va_range_count--;
++	} else if (merge_left) {
++		hw->va_ranges[idx - 1u].count += npages;
++	} else if (merge_right) {
++		hw->va_ranges[idx].start = start;
++		hw->va_ranges[idx].count += npages;
++	} else if (hw->va_range_count < DTV_V3D_VA_MAX_RANGES) {
++		if (idx < hw->va_range_count) {
++			memmove(&hw->va_ranges[idx + 1u], &hw->va_ranges[idx],
++			    (hw->va_range_count - idx) * sizeof(hw->va_ranges[0]));
++		}
++		hw->va_ranges[idx].start = start;
++		hw->va_ranges[idx].count = npages;
++		hw->va_range_count++;
++	} else {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: va free-list full, dropping range [%u..%u)\n",
++		    start, start + npages);
++	}
++}
++
++/* --------------------------------------------------------------------------
++ * Step 5: MMU setup and flush
++ * L/drivers/gpu/drm/v3d/v3d_mmu.c:29-30,43-66,82-100
++ * -------------------------------------------------------------------------- */
++
++int
++dtv_v3d_hw_mmu_flush(struct dtv_v3d_hw *hw)
++{
++	uint64_t t0;
++	uint32_t val = 0u;
++	bool ok = false;
++
++	hw->ops->barrier(hw->ctx);
++
++	hub_wr(hw, DTV_V3D_MMUC_CTL, DTV_V3D_MMUC_FLUSH | DTV_V3D_MMUC_ENABLE);
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		val = hub_rd(hw, DTV_V3D_MMUC_CTL);
++		if ((val & DTV_V3D_MMUC_FLUSHING) == 0u) {
++			ok = true;
++			break;
++		}
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_MMU_FLUSH_TIMEOUT_US) {
++			break;
++		}
++		hw->ops->delay_us(hw->ctx, 10u);
++	}
++	if (!ok) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: mmu MMUC flush timeout (mmuc_ctl=0x%08x)\n", val);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	hub_wr(hw, DTV_V3D_MMU_CTL, hub_rd(hw, DTV_V3D_MMU_CTL) | DTV_V3D_MMU_CTL_TLB_CLR);
++	ok = false;
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		val = hub_rd(hw, DTV_V3D_MMU_CTL);
++		if ((val & DTV_V3D_MMU_CTL_TLB_CLRING) == 0u) {
++			ok = true;
++			break;
++		}
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_MMU_FLUSH_TIMEOUT_US) {
++			break;
++		}
++		hw->ops->delay_us(hw->ctx, 10u);
++	}
++	if (!ok) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: mmu TLB clear timeout (mmu_ctl=0x%08x)\n", val);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	return DTV_V3D_OK;
++}
++
++static int
++dtv_v3d_mmu_init(struct dtv_v3d_hw *hw)
++{
++	uint64_t dma_mask = (hw->pa_width >= 64u) ? 0ULL : ((1ULL << hw->pa_width) - 1ULL);
++	uint32_t mmu_ctl;
++	int rc;
++
++	/* Initialize Core0 L2T flush bounds (V3D >= 4.1 skips MISCCFG).
++	 * L/drivers/gpu/drm/v3d/v3d_gem.c:29-36 */
++	core_wr(hw, DTV_V3D_CORE_L2TFLSTA, 0u);
++	core_wr(hw, DTV_V3D_CORE_L2TFLEND, ~0u);
++
++	rc = hw->ops->alloc_contig(hw->ctx, DTV_V3D_PT_BYTES, DTV_V3D_PAGE_SIZE,
++	    dma_mask, false, &hw->pt);
++	if (rc != DTV_V3D_OK) {
++		hw->ops->log(hw->ctx, "dtv gpu: mmu page table alloc failed (%d)\n", rc);
++		return rc;
++	}
++	memset(hw->pt.virt, 0, DTV_V3D_PT_BYTES);
++
++	rc = hw->ops->alloc_contig(hw->ctx, DTV_V3D_PAGE_SIZE, DTV_V3D_PAGE_SIZE,
++	    dma_mask, false, &hw->scratch);
++	if (rc != DTV_V3D_OK) {
++		hw->ops->log(hw->ctx, "dtv gpu: mmu scratch page alloc failed (%d)\n", rc);
++		return rc;
++	}
++	memset(hw->scratch.virt, 0, DTV_V3D_PAGE_SIZE);
++
++	dtv_v3d_va_init(hw);
++
++	hub_wr(hw, DTV_V3D_MMU_PT_PA_BASE, (uint32_t)(hw->pt.phys >> DTV_V3D_PAGE_SHIFT));
++
++	mmu_ctl = DTV_V3D_MMU_CTL_EN |
++	    DTV_V3D_MMU_CTL_PTI_EN |
++	    DTV_V3D_MMU_CTL_PTI_ABORT |
++	    DTV_V3D_MMU_CTL_PTI_INT |
++	    DTV_V3D_MMU_CTL_WRV_ABORT |
++	    DTV_V3D_MMU_CTL_WRV_INT |
++	    DTV_V3D_MMU_CTL_CAP_ABORT |
++	    DTV_V3D_MMU_CTL_CAP_INT;
++	hub_wr(hw, DTV_V3D_MMU_CTL, mmu_ctl);
++
++	hub_wr(hw, DTV_V3D_MMU_ILLEGAL_ADDR,
++	    (uint32_t)(hw->scratch.phys >> DTV_V3D_PAGE_SHIFT) | DTV_V3D_MMU_ILLEGAL_EN);
++	hub_wr(hw, DTV_V3D_MMUC_CTL, DTV_V3D_MMUC_ENABLE);
++
++	rc = dtv_v3d_hw_mmu_flush(hw);
++	if (rc != DTV_V3D_OK) {
++		return rc;
++	}
++
++	hw->ops->log(hw->ctx, "dtv gpu: mmu pt=0x%llx scratch=0x%llx (4 KiB pages)\n",
++	    (unsigned long long)hw->pt.phys, (unsigned long long)hw->scratch.phys);
++	return DTV_V3D_OK;
++}
++
++static int
++dtv_v3d_overflow_init(struct dtv_v3d_hw *hw)
++{
++	uint64_t dma_mask = (hw->pa_width >= 64u) ? 0ULL : ((1ULL << hw->pa_width) - 1ULL);
++	uint32_t pfns[DTV_V3D_OVERFLOW_PAGES];
++
++	for (uint32_t i = 0u; i < DTV_V3D_OVERFLOW_COUNT; i++) {
++		uint64_t base_pfn;
++		int rc = hw->ops->alloc_contig(hw->ctx, DTV_V3D_OVERFLOW_BYTES,
++		    DTV_V3D_PAGE_SIZE, dma_mask, false, &hw->overflow[i].mem);
++		if (rc != DTV_V3D_OK) {
++			hw->ops->log(hw->ctx,
++			    "dtv gpu: overflow BO %u alloc failed (%d)\n", i, rc);
++			return rc;
++		}
++		base_pfn = hw->overflow[i].mem.phys >> DTV_V3D_PAGE_SHIFT;
++		if (base_pfn + DTV_V3D_OVERFLOW_PAGES > DTV_V3D_PTE_PFN_LIMIT) {
++			hw->ops->log(hw->ctx,
++			    "dtv gpu: overflow BO %u phys 0x%llx out of PTE range\n",
++			    i, (unsigned long long)hw->overflow[i].mem.phys);
++			return DTV_V3D_ERR_IO;
++		}
++		for (uint32_t p = 0u; p < DTV_V3D_OVERFLOW_PAGES; p++) {
++			pfns[p] = (uint32_t)(base_pfn + p);
++		}
++		rc = dtv_v3d_hw_map_bo(hw, pfns, DTV_V3D_OVERFLOW_PAGES,
++		    &hw->overflow[i].gpu_offset);
++		if (rc != DTV_V3D_OK) {
++			return rc;
++		}
++		hw->overflow[i].mapped = true;
++	}
++
++	return DTV_V3D_OK;
++}
++
++/* Enable GPU-side interrupt sources as Linux does (L/drivers/gpu/drm/v3d/v3d_irq.c:304-321).
++ * The GIC distributor is deliberately left unconfigured so lines stay pending for Q57. */
++static void
++dtv_v3d_irq_masks_enable(struct dtv_v3d_hw *hw)
++{
++	core_wr(hw, DTV_V3D_CORE_INT_CLR, DTV_V3D_CORE_IRQS_V71);
++	hub_wr(hw, DTV_V3D_HUB_INT_CLR, DTV_V3D_HUB_IRQS_V71);
++
++	core_wr(hw, DTV_V3D_CORE_INT_MSK_SET, ~DTV_V3D_CORE_IRQS_V71);
++	core_wr(hw, DTV_V3D_CORE_INT_MSK_CLR, DTV_V3D_CORE_IRQS_V71);
++
++	hub_wr(hw, DTV_V3D_HUB_INT_MSK_SET, ~DTV_V3D_HUB_IRQS_V71);
++	hub_wr(hw, DTV_V3D_HUB_INT_MSK_CLR, DTV_V3D_HUB_IRQS_V71);
++}
++
++int
++dtv_v3d_hw_start(struct dtv_v3d_hw *hw, const struct dtv_v3d_ops *ops, void *ctx,
++    const struct dtv_v3d_bases *bases)
++{
++	int rc;
++
++	if (hw == NULL || ops == NULL || bases == NULL ||
++	    ops->read32 == NULL || ops->write32 == NULL ||
++	    ops->delay_us == NULL || ops->now_us == NULL ||
++	    ops->alloc_contig == NULL || ops->free_contig == NULL ||
++	    ops->log == NULL || ops->barrier == NULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	memset(hw, 0, sizeof(*hw));
++	hw->ops = ops;
++	hw->ctx = ctx;
++	hw->bases = *bases;
++
++	/* Strict bring-up order: PM -> clock -> SMS -> ident -> MMU -> overflow -> IRQs. */
++	rc = dtv_v3d_pm_power_on(hw);
++	if (rc != DTV_V3D_OK) {
++		return rc;
++	}
++
++	rc = dtv_v3d_clock_init(hw);
++	if (rc != DTV_V3D_OK) {
++		return rc;
++	}
++
++	rc = dtv_v3d_sms_init(hw);
++	if (rc != DTV_V3D_OK) {
++		return rc;
++	}
++
++	rc = dtv_v3d_identify(hw);
++	if (rc != DTV_V3D_OK) {
++		return rc;
++	}
++
++	rc = dtv_v3d_mmu_init(hw);
++	if (rc != DTV_V3D_OK) {
++		dtv_v3d_hw_stop(hw);
++		return rc;
++	}
++
++	/* Temporarily mark started so overflow BO mapping can use dtv_v3d_hw_map_bo. */
++	hw->started = true;
++	rc = dtv_v3d_overflow_init(hw);
++	if (rc != DTV_V3D_OK) {
++		hw->started = false;
++		dtv_v3d_hw_stop(hw);
++		return rc;
++	}
++
++	dtv_v3d_irq_masks_enable(hw);
++	hw->ops->log(hw->ctx, "dtv gpu: ready\n");
++	return DTV_V3D_OK;
++}
++
++void
++dtv_v3d_hw_stop(struct dtv_v3d_hw *hw)
++{
++	if (hw == NULL || hw->ops == NULL) {
++		return;
++	}
++
++	for (uint32_t i = 0u; i < DTV_V3D_OVERFLOW_COUNT; i++) {
++		if (hw->overflow[i].mapped && hw->pt.virt != NULL) {
++			uint32_t start = hw->overflow[i].gpu_offset >> DTV_V3D_PAGE_SHIFT;
++			uint32_t *pt = (uint32_t *)hw->pt.virt;
++			for (uint32_t p = 0u; p < DTV_V3D_OVERFLOW_PAGES; p++) {
++				pt[start + p] = 0u;
++			}
++			dtv_v3d_va_free(hw, start, DTV_V3D_OVERFLOW_PAGES);
++			hw->overflow[i].mapped = false;
++		}
++		if (hw->overflow[i].mem.virt != NULL || hw->overflow[i].mem.opaque != NULL) {
++			hw->ops->free_contig(hw->ctx, &hw->overflow[i].mem);
++			memset(&hw->overflow[i].mem, 0, sizeof(hw->overflow[i].mem));
++		}
++	}
++
++	if (hw->scratch.virt != NULL || hw->scratch.opaque != NULL) {
++		hw->ops->free_contig(hw->ctx, &hw->scratch);
++		memset(&hw->scratch, 0, sizeof(hw->scratch));
++	}
++	if (hw->pt.virt != NULL || hw->pt.opaque != NULL) {
++		hw->ops->free_contig(hw->ctx, &hw->pt);
++		memset(&hw->pt, 0, sizeof(hw->pt));
++	}
++
++	hw->started = false;
++}
++
++/* --------------------------------------------------------------------------
++ * BO page-table mapping and unmapping (4 KiB pages only)
++ * L/drivers/gpu/drm/v3d/v3d_mmu.c:29-30,102-161
++ * -------------------------------------------------------------------------- */
++
++int
++dtv_v3d_hw_map_bo(struct dtv_v3d_hw *hw, const uint32_t *pfns, uint32_t npages,
++    uint32_t *gpu_offset_out)
++{
++	uint32_t start_page = 0u;
++	uint32_t *pt;
++	int rc;
++
++	if (hw == NULL || !hw->started || hw->pt.virt == NULL ||
++	    pfns == NULL || npages == 0u || gpu_offset_out == NULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	for (uint32_t i = 0u; i < npages; i++) {
++		if (pfns[i] >= DTV_V3D_PTE_PFN_LIMIT) {
++			return DTV_V3D_ERR_INVAL;
++		}
++	}
++
++	rc = dtv_v3d_va_alloc(hw, npages, &start_page);
++	if (rc != DTV_V3D_OK) {
++		return rc;
++	}
++
++	/*
++	 * Fill 4 KiB PTEs only (no 64 KiB big pages or 1 MiB super pages):
++	 * simpler page-table management without alignment/splitting complexity.
++	 */
++	pt = (uint32_t *)hw->pt.virt;
++	for (uint32_t i = 0u; i < npages; i++) {
++		pt[start_page + i] = pfns[i] | DTV_V3D_PTE_VALID | DTV_V3D_PTE_WRITEABLE;
++	}
++
++	rc = dtv_v3d_hw_mmu_flush(hw);
++	if (rc != DTV_V3D_OK) {
++		for (uint32_t i = 0u; i < npages; i++) {
++			pt[start_page + i] = 0u;
++		}
++		dtv_v3d_va_free(hw, start_page, npages);
++		return rc;
++	}
++
++	*gpu_offset_out = start_page << DTV_V3D_PAGE_SHIFT;
++	return DTV_V3D_OK;
++}
++
++int
++dtv_v3d_hw_unmap_bo(struct dtv_v3d_hw *hw, uint32_t gpu_offset, uint32_t npages)
++{
++	uint32_t start_page;
++	uint32_t *pt;
++	int rc;
++
++	if (hw == NULL || !hw->started || hw->pt.virt == NULL ||
++	    (gpu_offset & (DTV_V3D_PAGE_SIZE - 1u)) != 0u || npages == 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	start_page = gpu_offset >> DTV_V3D_PAGE_SHIFT;
++	if (start_page == 0u || start_page >= DTV_V3D_PT_ENTRIES ||
++	    npages > DTV_V3D_PT_ENTRIES - start_page) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	pt = (uint32_t *)hw->pt.virt;
++	for (uint32_t i = 0u; i < npages; i++) {
++		pt[start_page + i] = 0u;
++	}
++
++	rc = dtv_v3d_hw_mmu_flush(hw);
++	dtv_v3d_va_free(hw, start_page, npages);
++	return rc;
++}
++
++/* --------------------------------------------------------------------------
++ * GET_PARAM
++ * L/drivers/gpu/drm/v3d/v3d_drv.c:51-138
++ * -------------------------------------------------------------------------- */
++
++int
++dtv_v3d_hw_get_param(struct dtv_v3d_hw *hw, struct drm_v3d_get_param *param)
++{
++	if (hw == NULL || !hw->started || param == NULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if (param->pad != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	switch (param->param) {
++	case DRM_V3D_PARAM_V3D_UIFCFG:
++		param->value = hub_rd(hw, DTV_V3D_HUB_UIFCFG);
++		return DTV_V3D_OK;
++	case DRM_V3D_PARAM_V3D_HUB_IDENT1:
++		param->value = hub_rd(hw, DTV_V3D_HUB_IDENT1);
++		return DTV_V3D_OK;
++	case DRM_V3D_PARAM_V3D_HUB_IDENT2:
++		param->value = hub_rd(hw, DTV_V3D_HUB_IDENT2);
++		return DTV_V3D_OK;
++	case DRM_V3D_PARAM_V3D_HUB_IDENT3:
++		param->value = hub_rd(hw, DTV_V3D_HUB_IDENT3);
++		return DTV_V3D_OK;
++	case DRM_V3D_PARAM_V3D_CORE0_IDENT0:
++		param->value = core_rd(hw, DTV_V3D_CORE_IDENT0);
++		return DTV_V3D_OK;
++	case DRM_V3D_PARAM_V3D_CORE0_IDENT1:
++		param->value = core_rd(hw, DTV_V3D_CORE_IDENT1);
++		return DTV_V3D_OK;
++	case DRM_V3D_PARAM_V3D_CORE0_IDENT2:
++		param->value = core_rd(hw, DTV_V3D_CORE_IDENT2);
++		return DTV_V3D_OK;
++	case DRM_V3D_PARAM_SUPPORTS_CACHE_FLUSH:
++		/* DRM_V3D_SUBMIT_CL_FLUSH_CACHE is implemented below. */
++		param->value = 1u;
++		return DTV_V3D_OK;
++	case DRM_V3D_PARAM_SUPPORTS_TFU:
++	case DRM_V3D_PARAM_SUPPORTS_CSD:
++	case DRM_V3D_PARAM_SUPPORTS_PERFMON:
++	case DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT:
++	case DRM_V3D_PARAM_SUPPORTS_CPU_QUEUE:
++		param->value = 0u;
++		return DTV_V3D_OK;
++	default:
++		return DTV_V3D_ERR_UNSUPPORTED;
++	}
++}
++
++/* --------------------------------------------------------------------------
++ * Caches, violation reporting, CLE diagnostics, Q57, and synchronous SUBMIT_CL
++ * L/drivers/gpu/drm/v3d/v3d_gem.c:188-272
++ * L/drivers/gpu/drm/v3d/v3d_sched.c:223-333
++ * L/drivers/gpu/drm/v3d/v3d_irq.c:38-85,107-249
++ * -------------------------------------------------------------------------- */
++
++static void
++dtv_v3d_invalidate_caches(struct dtv_v3d_hw *hw)
++{
++	/* On V3D 7.1 (ver >= 41), L3/GCA and L2C do not exist; flush L2T then slices.
++	 * L/drivers/gpu/drm/v3d/v3d_gem.c:189-203,251-272 */
++	core_wr(hw, DTV_V3D_CORE_L2TCACTL,
++	    DTV_V3D_L2TCACTL_FLS | DTV_V3D_L2TCACTL_FLM_FLUSH);
++	core_wr(hw, DTV_V3D_CORE_SLCACTL, DTV_V3D_CORE_SLCACTL_ALL);
++}
++
++static int
++dtv_v3d_clean_caches(struct dtv_v3d_hw *hw)
++{
++	uint64_t t0;
++	uint32_t val = 0u;
++	bool ok = false;
++
++	/* Flush TMU write combiner first (V3D 7.1 skips GFXH-1897 pre-wait).
++	 * L/drivers/gpu/drm/v3d/v3d_gem.c:224-244 */
++	core_wr(hw, DTV_V3D_CORE_L2TCACTL, DTV_V3D_L2TCACTL_TMUWCF);
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		val = core_rd(hw, DTV_V3D_CORE_L2TCACTL);
++		if ((val & DTV_V3D_L2TCACTL_TMUWCF) == 0u) {
++			ok = true;
++			break;
++		}
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_CACHE_CLEAN_TIMEOUT_US) {
++			break;
++		}
++		hw->ops->delay_us(hw->ctx, 10u);
++	}
++	if (!ok) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: cache clean TMUWCF timeout (l2tcactl=0x%08x)\n", val);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	core_wr(hw, DTV_V3D_CORE_L2TCACTL,
++	    DTV_V3D_L2TCACTL_FLS | DTV_V3D_L2TCACTL_FLM_CLEAN);
++	ok = false;
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		val = core_rd(hw, DTV_V3D_CORE_L2TCACTL);
++		if ((val & DTV_V3D_L2TCACTL_FLS) == 0u) {
++			ok = true;
++			break;
++		}
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_CACHE_CLEAN_TIMEOUT_US) {
++			break;
++		}
++		hw->ops->delay_us(hw->ctx, 10u);
++	}
++	if (!ok) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: cache clean L2T timeout (l2tcactl=0x%08x)\n", val);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	return DTV_V3D_OK;
++}
++
++static const char *
++dtv_v3d_v71_client_name(uint32_t axi_id)
++{
++	/* V3D 7.1 AXI client ID ranges: L/drivers/gpu/drm/v3d/v3d_irq.c:188-198 */
++	uint32_t id = axi_id & 0x7fu;
++
++	if (id < 0x30u) {
++		return "L2T";
++	} else if (id < 0x38u) {
++		return "CLE";
++	} else if (id == 0x38u) {
++		return "PTB";
++	} else if (id == 0x39u) {
++		return "PSE";
++	} else if (id == 0x3au) {
++		return "CSD";
++	} else if (id >= 0x40u && id < 0x60u) {
++		return "TLB";
++	} else if (id >= 0x60u && id < 0x70u) {
++		return "MMU";
++	} else if (id >= 0x7cu && id < 0x7eu) {
++		return "TFU";
++	} else if (id == 0x7fu) {
++		return "GMP";
++	}
++	return "?";
++}
++
++static int
++dtv_v3d_check_hub_errors(struct dtv_v3d_hw *hw)
++{
++	uint32_t hub_sts = hub_rd(hw, DTV_V3D_HUB_INT_STS);
++	uint32_t mmu_bits = DTV_V3D_HUB_IRQ_MMU_WRV | DTV_V3D_HUB_IRQ_MMU_PTI |
++	    DTV_V3D_HUB_IRQ_MMU_CAP;
++	uint32_t err_bits = mmu_bits | DTV_V3D_HUB_IRQ_GMPV_V71;
++
++	if ((hub_sts & err_bits) == 0u) {
++		return DTV_V3D_OK;
++	}
++
++	hub_wr(hw, DTV_V3D_HUB_INT_CLR, hub_sts & err_bits);
++
++	if ((hub_sts & mmu_bits) != 0u) {
++		uint32_t vio_id = hub_rd(hw, DTV_V3D_MMU_VIO_ID);
++		uint32_t vio_raw = hub_rd(hw, DTV_V3D_MMU_VIO_ADDR);
++		uint32_t shift = (hw->va_width > 32u) ? (hw->va_width - 32u) : 0u;
++		uint64_t vio_addr = (uint64_t)vio_raw << shift;
++
++		/* Write back MMU_CTL to acknowledge the latched fault bits.
++		 * L/drivers/gpu/drm/v3d/v3d_irq.c:202 */
++		hub_wr(hw, DTV_V3D_MMU_CTL, hub_rd(hw, DTV_V3D_MMU_CTL));
++
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: mmu violation hub_sts=0x%08x client=%s (0x%x) addr=0x%llx%s%s%s\n",
++		    hub_sts, dtv_v3d_v71_client_name(vio_id), vio_id & 0x7fu,
++		    (unsigned long long)vio_addr,
++		    (hub_sts & DTV_V3D_HUB_IRQ_MMU_WRV) ? " wrv" : "",
++		    (hub_sts & DTV_V3D_HUB_IRQ_MMU_PTI) ? " pti" : "",
++		    (hub_sts & DTV_V3D_HUB_IRQ_MMU_CAP) ? " cap" : "");
++	}
++
++	if ((hub_sts & DTV_V3D_HUB_IRQ_GMPV_V71) != 0u) {
++		uint32_t gmp_addr = hub_rd(hw, DTV_V3D_GMP_VIO_ADDR_V71);
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: gmp violation hub_sts=0x%08x addr=0x%08x\n",
++		    hub_sts, gmp_addr);
++	}
++
++	return DTV_V3D_ERR_IO;
++}
++
++static void
++dtv_v3d_log_cle_state(struct dtv_v3d_hw *hw, const char *reason)
++{
++	uint32_t ct0cs = core_rd(hw, DTV_V3D_CLE_CT0CS);
++	uint32_t ct0ca = core_rd(hw, DTV_V3D_CLE_CT0CA);
++	uint32_t ct0ea = core_rd(hw, DTV_V3D_CLE_CT0EA);
++	uint32_t ct0ra = core_rd(hw, DTV_V3D_CLE_CT0RA);
++	uint32_t ct1cs = core_rd(hw, DTV_V3D_CLE_CT1CS);
++	uint32_t ct1ca = core_rd(hw, DTV_V3D_CLE_CT1CA);
++	uint32_t ct1ea = core_rd(hw, DTV_V3D_CLE_CT1EA);
++	uint32_t ct1ra = core_rd(hw, DTV_V3D_CLE_CT1RA);
++	uint32_t pcs = core_rd(hw, DTV_V3D_CLE_PCS);
++	uint32_t bfc = core_rd(hw, DTV_V3D_CLE_BFC);
++	uint32_t rfc = core_rd(hw, DTV_V3D_CLE_RFC);
++	uint32_t csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
++	uint32_t hsts = hub_rd(hw, DTV_V3D_HUB_INT_STS);
++	uint32_t err = core_rd(hw, DTV_V3D_ERR_STAT);
++
++	hw->ops->log(hw->ctx,
++	    "dtv gpu: %s ct0(cs=%08x ca=%08x ea=%08x ra=%08x) "
++	    "ct1(cs=%08x ca=%08x ea=%08x ra=%08x) "
++	    "pcs=%08x bfc=%u rfc=%u sts(core=%08x hub=%08x) err=%08x\n",
++	    reason, ct0cs, ct0ca, ct0ea, ct0ra,
++	    ct1cs, ct1ca, ct1ea, ct1ra,
++	    pcs, bfc, rfc, csts, hsts, err);
++}
++
++struct dtv_v3d_q57_snap {
++	bool     valid;
++	uint32_t core_sts;
++	uint32_t hub_sts;
++	uint32_t pending_bits[5]; /* INTIDs 280..284 */
++};
++
++static void
++dtv_v3d_q57_capture(struct dtv_v3d_hw *hw, uint32_t core_sts,
++    struct dtv_v3d_q57_snap *snap)
++{
++	snap->valid = true;
++	snap->core_sts = core_sts;
++	snap->hub_sts = hub_rd(hw, DTV_V3D_HUB_INT_STS);
++
++	for (uint32_t i = 0u; i < 5u; i++) {
++		uint32_t intid = 280u + i;
++		if (hw->bases.gicd != 0u) {
++			/* GICD_ISPENDR[n/32] at GICD + 0x200 + 4*(n/32), bit n%32
++			 * (ARM IHI 0048B.b Table 4-1). */
++			uint32_t off = DTV_GICD_ISPENDR_BASE + 4u * (intid / 32u);
++			uint32_t word = reg_rd(hw, hw->bases.gicd, off);
++			snap->pending_bits[i] = (word >> (intid % 32u)) & 1u;
++		} else {
++			snap->pending_bits[i] = 0u;
++		}
++	}
++}
++
++static void
++dtv_v3d_q57_log_once(struct dtv_v3d_hw *hw, const struct dtv_v3d_q57_snap *snap)
++{
++	if (!snap->valid || hw->q57_logged) {
++		return;
++	}
++	hw->q57_logged = true;
++	hw->ops->log(hw->ctx,
++	    "dtv gpu: Q57 core_sts=0x%08x hub_sts=0x%08x "
++	    "gicd_ispendr 280=%u 281=%u 282=%u 283=%u 284=%u\n",
++	    snap->core_sts, snap->hub_sts,
++	    snap->pending_bits[0], snap->pending_bits[1], snap->pending_bits[2],
++	    snap->pending_bits[3], snap->pending_bits[4]);
++}
++
++int
++dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args)
++{
++	uint64_t deadline_us;
++	struct dtv_v3d_q57_snap q57;
++	int rc;
++
++	if (hw == NULL || !hw->started || args == NULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if (args->pad != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if ((args->flags & ~((uint32_t)DRM_V3D_SUBMIT_CL_FLUSH_CACHE)) != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if (args->perfmon_id != 0u) {
++		return DTV_V3D_ERR_UNSUPPORTED;
++	}
++	if (args->rcl_start == args->rcl_end) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	memset(&q57, 0, sizeof(q57));
++	hw->overflow_used = 0u;
++	deadline_us = hw->ops->now_us(hw->ctx) +
++	    (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL;
++
++	/* --- Bin stage (optional: skipped when bcl_start == bcl_end) --- */
++	if (args->bcl_start != args->bcl_end) {
++		uint32_t polls = 0u;
++
++		/* Clear previous overflow allocation, then invalidate caches.
++		 * L/drivers/gpu/drm/v3d/v3d_sched.c:243-246 */
++		core_wr(hw, DTV_V3D_PTB_BPOS, 0u);
++		dtv_v3d_invalidate_caches(hw);
++
++		/* Program bin registers in Linux's order; CT0QEA starts the job.
++		 * L/drivers/gpu/drm/v3d/v3d_sched.c:265-275 */
++		if (args->qma != 0u) {
++			core_wr(hw, DTV_V3D_CLE_CT0QMA, args->qma);
++			core_wr(hw, DTV_V3D_CLE_CT0QMS, args->qms);
++		}
++		if (args->qts != 0u) {
++			core_wr(hw, DTV_V3D_CLE_CT0QTS, DTV_V3D_CLE_CT0QTS_EN | args->qts);
++		}
++		core_wr(hw, DTV_V3D_CLE_CT0QBA, args->bcl_start);
++		hw->ops->barrier(hw->ctx);
++		core_wr(hw, DTV_V3D_CLE_CT0QEA, args->bcl_end);
++
++		for (;;) {
++			uint32_t csts;
++			uint32_t bin_bits;
++
++			rc = dtv_v3d_check_hub_errors(hw);
++			if (rc != DTV_V3D_OK) {
++				return rc;
++			}
++
++			csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
++			bin_bits = csts &
++			    (DTV_V3D_CORE_IRQ_OUTOMEM | DTV_V3D_CORE_IRQ_FLDONE);
++			if (bin_bits != 0u) {
++				core_wr(hw, DTV_V3D_CORE_INT_CLR, bin_bits);
++
++				if ((bin_bits & DTV_V3D_CORE_IRQ_OUTOMEM) != 0u) {
++					struct dtv_v3d_overflow_bo *ov;
++
++					if (hw->overflow_used >= DTV_V3D_OVERFLOW_COUNT) {
++						hw->ops->log(hw->ctx,
++						    "dtv gpu: binner OOM pool exhausted (%u/%u)\n",
++						    hw->overflow_used, DTV_V3D_OVERFLOW_COUNT);
++						return DTV_V3D_ERR_NOMEM;
++					}
++					ov = &hw->overflow[hw->overflow_used++];
++					core_wr(hw, DTV_V3D_PTB_BPOA, ov->gpu_offset);
++					core_wr(hw, DTV_V3D_PTB_BPOS, DTV_V3D_OVERFLOW_BYTES);
++				}
++
++				if ((bin_bits & DTV_V3D_CORE_IRQ_FLDONE) != 0u) {
++					break;
++				}
++			}
++
++			if (hw->ops->now_us(hw->ctx) >= deadline_us) {
++				dtv_v3d_log_cle_state(hw, "bin timeout");
++				return DTV_V3D_ERR_TIMEOUT;
++			}
++			polls++;
++			hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++		}
++	}
++
++	/* --- Render stage --- */
++	/* Invalidate caches, then program CT1QBA and CT1QEA (starts render).
++	 * L/drivers/gpu/drm/v3d/v3d_sched.c:304,325-326 */
++	dtv_v3d_invalidate_caches(hw);
++	core_wr(hw, DTV_V3D_CLE_CT1QBA, args->rcl_start);
++	hw->ops->barrier(hw->ctx);
++	core_wr(hw, DTV_V3D_CLE_CT1QEA, args->rcl_end);
++
++	{
++		uint32_t polls = 0u;
++		for (;;) {
++			uint32_t csts;
++
++			rc = dtv_v3d_check_hub_errors(hw);
++			if (rc != DTV_V3D_OK) {
++				return rc;
++			}
++
++			csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
++			if ((csts & DTV_V3D_CORE_IRQ_FRDONE) != 0u) {
++				/* Capture Q57 GIC pending state BEFORE clearing CTL_INT_CLR
++				 * so level-sensitive SPI lines are still asserted. */
++				if (!hw->q57_logged) {
++					dtv_v3d_q57_capture(hw, csts, &q57);
++				}
++				core_wr(hw, DTV_V3D_CORE_INT_CLR, DTV_V3D_CORE_IRQ_FRDONE);
++				break;
++			}
++
++			if (hw->ops->now_us(hw->ctx) >= deadline_us) {
++				dtv_v3d_log_cle_state(hw, "render timeout");
++				return DTV_V3D_ERR_TIMEOUT;
++			}
++			polls++;
++			hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++		}
++	}
++
++	/* --- Optional cache clean --- */
++	if ((args->flags & DRM_V3D_SUBMIT_CL_FLUSH_CACHE) != 0u) {
++		rc = dtv_v3d_clean_caches(hw);
++		if (rc != DTV_V3D_OK) {
++			return rc;
++		}
++	}
++
++	/* Log Q57 once after the first completed job. */
++	dtv_v3d_q57_log_once(hw, &q57);
++	return DTV_V3D_OK;
++}
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+new file mode 100644
+index 0000000..9459cfa
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -0,0 +1,358 @@
++/*
++ * Hardware core for the BCM2712 V3D 7.1 GPU (Raspberry Pi 5) in DarwinTV.
++ *
++ * This header and its companion dtv_v3d_hw.c own the hardware bring-up
++ * (GRAFX power domain, V3D reset, firmware mailbox clock query/enable,
++ * SMS wake/reset, identification), the single 4 GiB GPU MMU page table,
++ * BO page-table mapping/unmapping, GET_PARAM queries, and synchronous
++ * polled CL submission.
++ *
++ * Every register access, delay, timestamp, contiguous allocation, memory
++ * barrier, and log line goes through struct dtv_v3d_ops so the core can be
++ * compiled and exercised on the host against a fake GPU.
++ *
++ * Hardware facts (register offsets, bit positions, and sequences) were
++ * learned from Raspberry Pi's Linux tree (commit f8b81668, GPL-2.0, read
++ * only, never copied) and ARM IHI 0048B.b (GICv2). Citations below use
++ * L/<path>:<line> for Linux references.
++ */
++
++#ifndef DTV_V3D_HW_H
++#define DTV_V3D_HW_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "dtv_v3d_abi.h"
++#include "dtv_v3d_drm.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/*
++ * BCM2712 CPU physical addresses and register window sizes.
++ * L/arch/arm64/boot/dts/broadcom/bcm2712.dtsi:199,239,256,333,652-654
++ */
++#define DTV_V3D_PHYS_HUB            0x1002000000ULL
++#define DTV_V3D_SIZE_HUB            0x4000u
++#define DTV_V3D_PHYS_CORE0          0x1002008000ULL
++#define DTV_V3D_SIZE_CORE0          0x6000u
++#define DTV_V3D_PHYS_SMS            0x1002030800ULL
++#define DTV_V3D_SIZE_SMS            0x700u
++#define DTV_V3D_PHYS_PM             0x107d200000ULL
++#define DTV_V3D_SIZE_PM             0x604u
++#define DTV_V3D_PHYS_MBOX           0x107c013880ULL
++#define DTV_V3D_SIZE_MBOX           0x40u
++#define DTV_V3D_PHYS_GICD           0x107fff9000ULL
++#define DTV_V3D_SIZE_GICD           0x1000u
++
++/*
++ * PM block registers and bits.
++ * L/drivers/pmdomain/bcm/bcm2835-power.c:81-102
++ */
++#define DTV_PM_GRAFX                0x10cu          /* L/drivers/pmdomain/bcm/bcm2835-power.c:81 */
++#define DTV_PM_GRAFX_2712           0x304u          /* L/drivers/pmdomain/bcm/bcm2835-power.c:83 */
++#define DTV_PM_PASSWORD             0x5a000000u     /* L/drivers/pmdomain/bcm/bcm2835-power.c:102 */
++#define DTV_PM_POWUP                (1u << 0)       /* L/drivers/pmdomain/bcm/bcm2835-power.c:94 */
++#define DTV_PM_POWOK                (1u << 1)       /* L/drivers/pmdomain/bcm/bcm2835-power.c:93 */
++#define DTV_PM_ISPOW                (1u << 2)       /* L/drivers/pmdomain/bcm/bcm2835-power.c:92 */
++#define DTV_PM_MEMREP               (1u << 3)       /* L/drivers/pmdomain/bcm/bcm2835-power.c:91 */
++#define DTV_PM_MRDONE               (1u << 4)       /* L/drivers/pmdomain/bcm/bcm2835-power.c:90 */
++#define DTV_PM_ISFUNC               (1u << 5)       /* L/drivers/pmdomain/bcm/bcm2835-power.c:89 */
++#define DTV_PM_V3DRSTN              (1u << 6)       /* L/drivers/pmdomain/bcm/bcm2835-power.c:88 */
++#define DTV_PM_INRUSH_SHIFT         13u             /* L/drivers/pmdomain/bcm/bcm2835-power.c:95 */
++#define DTV_PM_INRUSH_MASK          (3u << 13)      /* L/drivers/pmdomain/bcm/bcm2835-power.c:100 */
++#define DTV_PM_INRUSH_MAX           3u              /* L/drivers/pmdomain/bcm/bcm2835-power.c:99 */
++
++/*
++ * Firmware mailbox registers and property channel tags.
++ * L/drivers/mailbox/bcm2835-mailbox.c:32-52
++ * L/drivers/firmware/raspberrypi.c:21-24,115-118
++ * L/include/soc/bcm2835/raspberrypi-firmware.h:15-17,37,55-56,79,81,170
++ * L/drivers/clk/bcm/clk-raspberrypi.c:40
++ */
++#define DTV_MBOX_RD                 0x00u           /* L/drivers/mailbox/bcm2835-mailbox.c:41 */
++#define DTV_MBOX_RD_STA             0x18u           /* L/drivers/mailbox/bcm2835-mailbox.c:43 */
++#define DTV_MBOX_WRT                0x20u           /* L/drivers/mailbox/bcm2835-mailbox.c:45 */
++#define DTV_MBOX_WRT_STA            0x38u           /* L/drivers/mailbox/bcm2835-mailbox.c:46 */
++#define DTV_MBOX_STA_FULL           (1u << 31)      /* L/drivers/mailbox/bcm2835-mailbox.c:51 */
++#define DTV_MBOX_STA_EMPTY          (1u << 30)      /* L/drivers/mailbox/bcm2835-mailbox.c:52 */
++#define DTV_MBOX_CHAN_PROP          8u              /* L/drivers/firmware/raspberrypi.c:24 */
++#define DTV_MBOX_DMA_MASK           0x3fffffffULL   /* < 1 GiB: L/arch/arm64/boot/dts/broadcom/bcm2712.dtsi:193 */
++#define DTV_MBOX_ALIGN              16u             /* low 4 bits carry channel: L/drivers/firmware/raspberrypi.c:21 */
++
++#define DTV_FW_STATUS_REQ           0x00000000u     /* L/include/soc/bcm2835/raspberrypi-firmware.h:15 */
++#define DTV_FW_STATUS_OK            0x80000000u     /* L/include/soc/bcm2835/raspberrypi-firmware.h:16 */
++#define DTV_FW_TAG_END              0x00000000u     /* L/include/soc/bcm2835/raspberrypi-firmware.h:37 */
++#define DTV_FW_TAG_GET_CLK_STATE    0x00030001u     /* L/include/soc/bcm2835/raspberrypi-firmware.h:55 */
++#define DTV_FW_TAG_GET_CLK_RATE     0x00030002u     /* L/include/soc/bcm2835/raspberrypi-firmware.h:56 */
++#define DTV_FW_TAG_GET_CLK_MEASURED 0x00030047u     /* L/include/soc/bcm2835/raspberrypi-firmware.h:79 */
++#define DTV_FW_TAG_SET_CLK_STATE    0x00038001u     /* L/include/soc/bcm2835/raspberrypi-firmware.h:81 */
++#define DTV_FW_CLK_V3D              5u              /* L/include/soc/bcm2835/raspberrypi-firmware.h:170 */
++#define DTV_FW_CLK_STATE_ON         (1u << 0)       /* L/drivers/clk/bcm/clk-raspberrypi.c:40 */
++
++/*
++ * SMS registers and states (V3D 7.1).
++ * L/drivers/gpu/drm/v3d/v3d_regs.h:518-542
++ * L/drivers/gpu/drm/v3d/v3d_drv.h:297-301
++ */
++#define DTV_V3D_SMS_REE_CS          0x000u          /* L/drivers/gpu/drm/v3d/v3d_regs.h:518 */
++#define DTV_V3D_SMS_TEE_CS          0x400u          /* L/drivers/gpu/drm/v3d/v3d_regs.h:519 */
++#define DTV_V3D_SMS_CLR_POWER_OFF   (1u << 29)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:522 */
++#define DTV_V3D_SMS_STATE_MASK      0x0000000fu     /* L/drivers/gpu/drm/v3d/v3d_regs.h:541 */
++#define DTV_V3D_SMS_STATE_IDLE      0x0u            /* L/drivers/gpu/drm/v3d/v3d_drv.h:297 */
++#define DTV_V3D_SMS_STATE_RESET_CMD 0x4u            /* L/drivers/gpu/drm/v3d/v3d_gem.c:119 */
++#define DTV_V3D_SMS_STATE_ISO_RST   0xau            /* L/drivers/gpu/drm/v3d/v3d_drv.h:298 */
++#define DTV_V3D_SMS_STATE_RESETTING 0xbu            /* L/drivers/gpu/drm/v3d/v3d_drv.h:299 */
++#define DTV_V3D_SMS_STATE_POWER_OFF 0xdu            /* L/drivers/gpu/drm/v3d/v3d_drv.h:301 */
++
++/*
++ * V3D Hub registers (V3D 7.1).
++ * L/drivers/gpu/drm/v3d/v3d_regs.h:34-74,154-215,400
++ */
++#define DTV_V3D_HUB_UIFCFG          0x0004u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:34 */
++#define DTV_V3D_HUB_IDENT0          0x0008u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:35 */
++#define DTV_V3D_HUB_IDENT1          0x000cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:37 */
++#define DTV_V3D_HUB_IDENT2          0x0010u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:51 */
++#define DTV_V3D_HUB_IDENT3          0x0014u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:56 */
++
++#define DTV_V3D_HUB_INT_STS         0x0050u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:62 */
++#define DTV_V3D_HUB_INT_CLR         0x0058u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:64 */
++#define DTV_V3D_HUB_INT_MSK_STS     0x005cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:65 */
++#define DTV_V3D_HUB_INT_MSK_SET     0x0060u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:66 */
++#define DTV_V3D_HUB_INT_MSK_CLR     0x0064u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:67 */
++#define DTV_V3D_HUB_IRQ_TFUC        (1u << 1)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:73 */
++#define DTV_V3D_HUB_IRQ_MMU_CAP     (1u << 3)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:71 */
++#define DTV_V3D_HUB_IRQ_MMU_PTI     (1u << 4)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:70 */
++#define DTV_V3D_HUB_IRQ_MMU_WRV     (1u << 5)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:69 */
++#define DTV_V3D_HUB_IRQ_GMPV_V71    (1u << 6)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:68 */
++#define DTV_V3D_HUB_IRQS_V71        (DTV_V3D_HUB_IRQ_TFUC | DTV_V3D_HUB_IRQ_MMU_CAP | \
++                                     DTV_V3D_HUB_IRQ_MMU_PTI | DTV_V3D_HUB_IRQ_MMU_WRV | \
++                                     DTV_V3D_HUB_IRQ_GMPV_V71) /* L/drivers/gpu/drm/v3d/v3d_irq.c:29-33 */
++
++#define DTV_V3D_GMP_VIO_ADDR_V71    0x0608u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:400 */
++
++#define DTV_V3D_MMUC_CTL            0x1000u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:154 */
++#define DTV_V3D_MMUC_ENABLE         (1u << 0)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:158 */
++#define DTV_V3D_MMUC_FLUSH          (1u << 1)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:157 */
++#define DTV_V3D_MMUC_FLUSHING       (1u << 2)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:156 */
++#define DTV_V3D_MMUC_CLEAR_V71      (1u << 11)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:155 */
++
++#define DTV_V3D_MMU_CTL             0x1200u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:160 */
++#define DTV_V3D_MMU_CTL_EN          (1u << 0)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:178 */
++#define DTV_V3D_MMU_CTL_TLB_CLR     (1u << 2)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:176 */
++#define DTV_V3D_MMU_CTL_TLB_CLRING  (1u << 7)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:174 */
++#define DTV_V3D_MMU_CTL_WRV_INT     (1u << 10)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:172 */
++#define DTV_V3D_MMU_CTL_WRV_ABORT   (1u << 11)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:171 */
++#define DTV_V3D_MMU_CTL_PTI_EN      (1u << 16)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:169 */
++#define DTV_V3D_MMU_CTL_PTI_INT     (1u << 18)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:167 */
++#define DTV_V3D_MMU_CTL_PTI_ABORT   (1u << 19)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:166 */
++#define DTV_V3D_MMU_CTL_CAP_INT     (1u << 25)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:163 */
++#define DTV_V3D_MMU_CTL_CAP_ABORT   (1u << 26)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:162 */
++
++#define DTV_V3D_MMU_PT_PA_BASE      0x1204u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:180 */
++#define DTV_V3D_MMU_VIO_ID          0x122cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:200 */
++#define DTV_V3D_MMU_ILLEGAL_ADDR    0x1230u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:203 */
++#define DTV_V3D_MMU_ILLEGAL_EN      (1u << 31)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:204 */
++#define DTV_V3D_MMU_VIO_ADDR        0x1234u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:207 */
++#define DTV_V3D_MMU_DEBUG_INFO      0x1238u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:209 */
++
++/*
++ * V3D Core0 registers (V3D 7.1).
++ * L/drivers/gpu/drm/v3d/v3d_regs.h:219-342,500
++ */
++#define DTV_V3D_CORE_IDENT0         0x0000u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:219 */
++#define DTV_V3D_CORE_IDENT1         0x0004u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:223 */
++#define DTV_V3D_CORE_IDENT2         0x0008u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:238 */
++
++#define DTV_V3D_CORE_SLCACTL        0x0024u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:251 */
++#define DTV_V3D_CORE_SLCACTL_ALL    0x0f0f0f0fu     /* L/drivers/gpu/drm/v3d/v3d_gem.c:253-257 */
++
++#define DTV_V3D_CORE_L2TCACTL       0x0030u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:261 */
++#define DTV_V3D_L2TCACTL_FLS        (1u << 0)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:271 */
++#define DTV_V3D_L2TCACTL_FLM_FLUSH  (0u << 1)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:264 */
++#define DTV_V3D_L2TCACTL_FLM_CLEAN  (2u << 1)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:268 */
++#define DTV_V3D_L2TCACTL_TMUWCF     (1u << 8)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:262 */
++#define DTV_V3D_CORE_L2TFLSTA       0x0034u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:272 */
++#define DTV_V3D_CORE_L2TFLEND       0x0038u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:273 */
++
++#define DTV_V3D_CORE_INT_STS        0x0050u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:275 */
++#define DTV_V3D_CORE_INT_CLR        0x0058u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:277 */
++#define DTV_V3D_CORE_INT_MSK_STS    0x005cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:278 */
++#define DTV_V3D_CORE_INT_MSK_SET    0x0060u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:279 */
++#define DTV_V3D_CORE_INT_MSK_CLR    0x0064u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:280 */
++#define DTV_V3D_CORE_IRQ_FRDONE     (1u << 0)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:290 */
++#define DTV_V3D_CORE_IRQ_FLDONE     (1u << 1)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:289 */
++#define DTV_V3D_CORE_IRQ_OUTOMEM    (1u << 2)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:288 */
++#define DTV_V3D_CORE_IRQ_CSDDONE71  (1u << 6)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:283 */
++#define DTV_V3D_CORE_IRQS_V71       (DTV_V3D_CORE_IRQ_FRDONE | DTV_V3D_CORE_IRQ_FLDONE | \
++                                     DTV_V3D_CORE_IRQ_OUTOMEM | DTV_V3D_CORE_IRQ_CSDDONE71) /* L/drivers/gpu/drm/v3d/v3d_irq.c:23-27 */
++
++#define DTV_V3D_CLE_CT0CS           0x0100u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:292 */
++#define DTV_V3D_CLE_CT1CS           0x0104u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:293 */
++#define DTV_V3D_CLE_CT0EA           0x0108u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:295 */
++#define DTV_V3D_CLE_CT1EA           0x010cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:296 */
++#define DTV_V3D_CLE_CT0CA           0x0110u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:298 */
++#define DTV_V3D_CLE_CT1CA           0x0114u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:299 */
++#define DTV_V3D_CLE_CT0RA           0x0118u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:301 */
++#define DTV_V3D_CLE_CT1RA           0x011cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:302 */
++#define DTV_V3D_CLE_PCS             0x0130u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:308 */
++#define DTV_V3D_CLE_BFC             0x0134u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:309 */
++#define DTV_V3D_CLE_RFC             0x0138u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:310 */
++
++#define DTV_V3D_CLE_CT0QTS          0x015cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:319 */
++#define DTV_V3D_CLE_CT0QTS_EN       (1u << 1)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:320 */
++#define DTV_V3D_CLE_CT0QBA          0x0160u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:321 */
++#define DTV_V3D_CLE_CT1QBA          0x0164u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:322 */
++#define DTV_V3D_CLE_CT0QEA          0x0168u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:324 */
++#define DTV_V3D_CLE_CT1QEA          0x016cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:325 */
++#define DTV_V3D_CLE_CT0QMA          0x0170u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:327 */
++#define DTV_V3D_CLE_CT0QMS          0x0174u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:328 */
++
++#define DTV_V3D_PTB_BPOA            0x0308u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:341 */
++#define DTV_V3D_PTB_BPOS            0x030cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:342 */
++#define DTV_V3D_ERR_STAT            0x0f20u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:500 */
++
++/*
++ * MMU geometry and page-table entry bits (4 KiB pages only).
++ * L/drivers/gpu/drm/v3d/v3d_gem.c:285,321
++ * L/drivers/gpu/drm/v3d/v3d_mmu.c:29-30
++ */
++#define DTV_V3D_PAGE_SHIFT          12u
++#define DTV_V3D_PAGE_SIZE           4096u
++#define DTV_V3D_PT_BYTES            (4096u * 1024u) /* 4 MiB for 4 GiB GPU VA space */
++#define DTV_V3D_PT_ENTRIES          (DTV_V3D_PT_BYTES / 4u)
++#define DTV_V3D_PTE_VALID           (1u << 28)      /* L/drivers/gpu/drm/v3d/v3d_mmu.c:30 */
++#define DTV_V3D_PTE_WRITEABLE       (1u << 29)      /* L/drivers/gpu/drm/v3d/v3d_mmu.c:29 */
++#define DTV_V3D_PTE_PFN_LIMIT       (1u << 28)
++
++/*
++ * GIC-400 distributor ISPENDR base offset (ARM IHI 0048B.b Table 4-1).
++ * Offset for INTID n is 0x200 + 4 * (n / 32), bit (n % 32).
++ */
++#define DTV_GICD_ISPENDR_BASE       0x200u
++
++/* Pre-allocated binner overflow BOs (256 KiB each, L/drivers/gpu/drm/v3d/v3d_irq.c:44). */
++#define DTV_V3D_OVERFLOW_COUNT      4u
++#define DTV_V3D_OVERFLOW_BYTES      (256u * 1024u)
++#define DTV_V3D_OVERFLOW_PAGES      (DTV_V3D_OVERFLOW_BYTES >> DTV_V3D_PAGE_SHIFT)
++
++/* Capacity of the sorted free-range table for the first-fit GPU page allocator. */
++#define DTV_V3D_VA_MAX_RANGES       1024u
++
++enum dtv_v3d_status {
++	DTV_V3D_OK = 0,
++	DTV_V3D_ERR_INVAL = -1,
++	DTV_V3D_ERR_NOMEM = -2,
++	DTV_V3D_ERR_TIMEOUT = -3,
++	DTV_V3D_ERR_UNSUPPORTED = -4,
++	DTV_V3D_ERR_IO = -5,
++	DTV_V3D_ERR_NOTFOUND = -6,
++};
++
++struct dtv_v3d_contig {
++	void     *virt;
++	uint64_t  phys;
++	size_t    size;
++	void     *opaque;
++};
++
++struct dtv_v3d_bases {
++	uintptr_t hub;
++	uintptr_t core0;
++	uintptr_t sms;
++	uintptr_t pm;
++	uintptr_t mbox;
++	uintptr_t gicd;
++};
++
++struct dtv_v3d_ops {
++	uint32_t (*read32)(void *ctx, uintptr_t base, uint32_t offset);
++	void     (*write32)(void *ctx, uintptr_t base, uint32_t offset, uint32_t val);
++	void     (*delay_us)(void *ctx, uint32_t us);
++	uint64_t (*now_us)(void *ctx);
++	int      (*alloc_contig)(void *ctx, size_t size, size_t align, uint64_t phys_mask,
++	             bool uncached, struct dtv_v3d_contig *out);
++	void     (*free_contig)(void *ctx, struct dtv_v3d_contig *buf);
++	void     (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
++	void     (*barrier)(void *ctx);
++};
++
++struct dtv_v3d_va_range {
++	uint32_t start;
++	uint32_t count;
++};
++
++struct dtv_v3d_overflow_bo {
++	struct dtv_v3d_contig mem;
++	uint32_t              gpu_offset;
++	bool                  mapped;
++};
++
++struct dtv_v3d_hw {
++	const struct dtv_v3d_ops *ops;
++	void                     *ctx;
++	struct dtv_v3d_bases      bases;
++
++	bool                      started;
++	bool                      q57_logged;
++
++	uint32_t                  ver;
++	uint32_t                  pa_width;
++	uint32_t                  va_width;
++
++	struct dtv_v3d_contig     pt;
++	struct dtv_v3d_contig     scratch;
++	struct dtv_v3d_overflow_bo overflow[DTV_V3D_OVERFLOW_COUNT];
++	uint32_t                  overflow_used;
++
++	struct dtv_v3d_va_range   va_ranges[DTV_V3D_VA_MAX_RANGES];
++	uint32_t                  va_range_count;
++};
++
++/*
++ * Initialize the state structure and bring up the GPU hardware:
++ *   1. PM GRAFX power domain + BCM2712 V3D reset deassert
++ *   2. Firmware clock 5 query/enable (never sets clock rate)
++ *   3. SMS wake + reset
++ *   4. Hardware identification (requires V3D 7.1)
++ *   5. Core0 L2T flush bounds + 4 MiB MMU setup & flush
++ *   6. Pre-allocated binner overflow BOs
++ *   7. GPU interrupt mask enable (GIC left disabled for Q57 observation)
++ */
++int dtv_v3d_hw_start(struct dtv_v3d_hw *hw, const struct dtv_v3d_ops *ops, void *ctx,
++    const struct dtv_v3d_bases *bases);
++
++/* Tear down MMU allocations and overflow buffers owned by the core. */
++void dtv_v3d_hw_stop(struct dtv_v3d_hw *hw);
++
++/* Flush MMUC and clear the GPU MMU TLB. */
++int dtv_v3d_hw_mmu_flush(struct dtv_v3d_hw *hw);
++
++/*
++ * Allocate a contiguous GPU VA range of `npages` 4 KiB pages (never page 0),
++ * write 4 KiB PTEs for the supplied physical frame numbers, and flush the MMU.
++ * Returns the byte offset (`page << 12`) in `*gpu_offset_out`.
++ */
++int dtv_v3d_hw_map_bo(struct dtv_v3d_hw *hw, const uint32_t *pfns, uint32_t npages,
++    uint32_t *gpu_offset_out);
++
++/* Zero the PTEs for a mapped BO, flush the MMU, and release its GPU VA range. */
++int dtv_v3d_hw_unmap_bo(struct dtv_v3d_hw *hw, uint32_t gpu_offset, uint32_t npages);
++
++/* Answer DRM_V3D_GET_PARAM from the hardware and supported feature set. */
++int dtv_v3d_hw_get_param(struct dtv_v3d_hw *hw, struct drm_v3d_get_param *param);
++
++/*
++ * Execute one synchronous bin+render (or render-only) command list submission
++ * by polling the GPU status registers. Callers must serialize concurrent calls.
++ */
++int dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_V3D_HW_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index fe94622..6e21328 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -56,6 +56,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = IOWatchdog;"
+     "   },"
++    "   {"
++    "     'IOClass'         = DtvV3D;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = DtvV3D;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 41148fa..021a6bb 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -11,3 +11,5 @@ iokit/Kernel/arm/DtvEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/DtvKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/DtvWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/DtvSurface.cpp                               optional iokitcpp
++iokit/Kernel/arm/dtv_v3d_hw.c                                  optional iokitcpp
++iokit/Kernel/arm/DtvV3D.cpp                                    optional iokitcpp
+-- 
+2.52.0
+

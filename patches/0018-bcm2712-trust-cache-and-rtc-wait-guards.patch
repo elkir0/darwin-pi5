@@ -1,0 +1,65 @@
+From 555c09fe74e866b1f958306c623f0d872b8fbfd6 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:43:16 -0400
+Subject: [PATCH] BCM2712: skip the trust cache runtime and the RTC wait, like
+ BCM2837
+
+trust_cache_runtime_init() panics with "image4 interface not
+available" (kern_trustcache.c): the image4 and AMFI interfaces are
+registered by kexts this board boots without, as on BCM2837.
+
+IOKitInitializeTime() waits 30 s for the IORTC resource, which nothing
+publishes on a board without an RTC driver.
+
+Rebased onto xnu-12377.121.6: xnu-12377 no longer guards either call for
+BCM2837 (the board is gone), so the two guards are added around 12377's
+trust_cache_runtime_init()/load_static_trust_cache() and IORTC wait, for
+BCM2712 alone.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/IOStartIOKit.cpp | 3 +++
+ osfmk/kern/startup.c          | 4 ++++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index 95553a0..eee2f13 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -77,8 +77,11 @@ IOKitInitializeTime( void )
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
+ 
++// RTC is not present on this target
++#if !defined(BCM2712)
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IORTC"), &t );
++#endif
+ #if defined(__i386__) || defined(__x86_64__)
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IONVRAM"), &t );
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index c977c98..09476b6 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -861,6 +861,9 @@ kernel_bootstrap_thread(void)
+ 	csm_initialize_provisioning_profiles();
+ #endif
+ 
++/* The boards that boot without the kexts that bring the image4 and AMFI
++ * interfaces have no trust cache runtime to initialise. */
++#if !defined(BCM2712)
+ 	kernel_bootstrap_log("trust_cache_init");
+ 
+ 	/* Initialize the runtime for the trust cache interface */
+@@ -868,6 +871,7 @@ kernel_bootstrap_thread(void)
+ 
+ 	/* Load the static and engineering trust caches */
+ 	load_static_trust_cache();
++#endif
+ 
+ 	kernel_startup_initialize_upto(STARTUP_SUB_LOCKDOWN);
+ 
+-- 
+2.52.0
+

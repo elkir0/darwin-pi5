@@ -1,0 +1,10 @@
+# Lab workaround (boot tag nsurlsessiond=THROTTLED-LAB), not a fix: launchd waits an hour between two launches
+# of nsurlsessiond's privileged daemon. Read by tools.rootimage.plistedit (scripts/mkroot-macos.sh --plist-edit).
+# On this root the daemon exits with 1 eight seconds after each of its launches: it issues itself a sandbox
+# extension on the mds folder of its cache (/private/var/folders/zz/zyxvpxvq6csfxvn_n00000y800007k/C/
+# com.apple.nsurlsessiond/mds) and the kernel answers ENOENT ("sandbox_extension_issue_file_to_self failed ...:
+# 2 (No such file or directory)"), whether or not the folder was laid in the image (m27-b78, m27-b79: 114
+# launches in 25 minutes). Its clients ask again at once, and launchd relaunches it every ten seconds, its
+# default throttle. Left out of the image instead, the service made cloudd retry its look-up 8161 times in
+# twenty minutes (m27-b78). ThrottleInterval is 10 by default in launchd; the plist has no such key.
+set /System/Library/LaunchDaemons/com.apple.nsurlsessiond.plist ThrottleInterval integer 3600

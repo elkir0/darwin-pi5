@@ -1,0 +1,58 @@
+From 3e73a50da36349a2da03e620a67b303ff85c27ef Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 17 Dec 2026 17:35:11 -0400
+Subject: [PATCH 168/170] iokit: DtvXHCI waits for a transfer on the clock, not
+ on a timer
+
+Ported from DarwinTV patch 0112 (L35).
+
+iokit/Kernel/arm/DtvXHCI.cpp: a delay under a millisecond spins on
+mach_absolute_time() until its deadline; a millisecond and more still
+sleeps, as before.  The five call sites of the delay are bounded waits
+(a poll step, a transfer, power, recovery, TEST UNIT READY): none polls
+forever.  IODelay() blocks on this kernel: ml_delay_should_spin() answers
+no while cpu_idle_latency is 0 (osfmk/arm64/cpu.c clears it and nothing
+of ours sets it), so the thread waits for a timer interrupt and is
+changed in twice for a delay of ten microseconds.
+
+Signed-off-by: x <x@x>
+---
+ iokit/Kernel/arm/DtvXHCI.cpp | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index 0e45630..32aa3c4 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -296,14 +296,27 @@ static void dtv_xhci_kern_dma_from_device(void *ctx __unused, const void *va __u
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/*
++ * A delay under a millisecond spins on the clock.  IODelay() would block the thread on a timer:
++ * cpu_idle_latency is 0 on this kernel (osfmk/arm64/cpu.c clears it, and nothing of ours sets it),
++ * so ml_delay_should_spin() answers no, and each poll of a transfer waits for a timer interrupt
++ * and two changes of context.  Measured under QEMU 11.1.0 (hvf), a boot from the USB disk: 38,001
++ * to 48,999 timer interrupts on CPU 0 in the first thirty seconds with IODelay(), 1,576 to 2,828
++ * with this loop.  The polls of the transfers are of 10 and 100 microseconds.
++ */
+ static void dtv_xhci_kern_delay_us(void *ctx __unused, uint32_t us)
+ {
++	uint64_t deadline;
++
+ 	if (us >= 1000u) {
+ 		IOSleep(us / 1000u);
+ 		us %= 1000u;
+ 	}
+ 	if (us > 0u) {
+-		IODelay(us);
++		clock_interval_to_deadline(us, kMicrosecondScale, &deadline);
++		while (mach_absolute_time() < deadline) {
++			/* The clock is read again at each turn: the comparison is the whole wait. */
++		}
+ 	}
+ }
+ 
+-- 
+2.52.0
+

@@ -1,0 +1,147 @@
+# darwin-pi5 status
+
+**2026-12-19: the complete macOS 27.2.1 desktop, drawn by the Pi 5's GPU.** Wallpaper, windows, text, shadows, the Dock
+and its glass, about 285 s after power-on, with no MMU violation and no panic (`m27-desk-14`, one boot of this image; the
+previous image reached the desktop in three boots of three). The USB keyboard opens Spotlight and System Settings. About 2
+images a second change on HDMI while it is used, 4 at most. Missing: the clock and Control Center (Q182), the disk icon's
+image (Q180), the mouse of a composite USB receiver, the bright colours of some icons. What comes next is in
+[`NEXT_TASK.md`](https://github.com/elkir0/darwin-pi5/blob/main/NEXT_TASK.md).
+The rest of this page is the log of how it got there, newest first; each entry was true on its date.
+
+**2026-12-18, afternoon: the desktop rendered by the Pi 5's GPU.** With WindowServer's Metal on Mesa's v3d (`V3D 7.1.10.2`, `dtvgpu=1`, four cores, SSD base gpu11), the macOS desktop is on HDMI from about 12 min after power-on, in two boots (`m27-desk-7c`, `m27-desk-7`; `HIL_JOURNAL.md`); WindowServer no longer crashes (compute dispatches refused), but the texture unit still faults (MMU violations, client L2T) and compute is not run yet.
+
+**Snapshot:** 2026-12-15 · **Phase:** pre-alpha · **The 13.5 route: frozen at its QEMU state**
+(tag `macos-13.5-frozen`, [ADR 0022](decisions/0022-macos-27-on-xnu-12377-on-a-branch.md)).
+
+This repository was imported on 2026-12-11 from DarwinTV at commit `4b3aaca` to carry the macOS
+route on its own ([ADR 0016](decisions/0016-a-repository-for-the-macos-route.md)). DarwinTV,
+the tvOS 16.6 port on the same board, is paused: its sessions' narrative, its tvOS gates and its
+tooling are in DarwinTV's archive.
+
+**2026-12-18: the macOS 27.2.1 desktop runs on the Pi 5.** From the USB SSD (the author wrote the `gpu7c` image on
+it), with prelink `g1-hq4` and the boot line of QEMU's `m27-mu-58`, the board mounts the root through `DtvUSBBlock`
+and draws a macOS desktop on HDMI: a wallpaper drawn by macOS, the Finder's menu bar with Spotlight, the Dock with five
+icons, the « Macintosh HD » label, the cursor, and the Keyboard Setup Assistant opened for the USB keyboard — held
+19 min on one core (`m27-desk-3`) and 23 min on four (`m27-desk-4`: `DtvCPU: 4 of 4 CPUs running`, the Dock 5 min
+00.7 s after the first WindowServer's spawn against 8 min 55.6 s on one core), 0 panic. Still missing: the clock and
+Control Center (Q182), the disk icon's image (Q180), and input from the bench (there is no HID link to the board).
+**Next:** Metal on the V3D through Mesa instead of softpipe on the board, then software Metal against V3D on the
+Pi 5; under QEMU, `dtvmetal_async` on four vCPUs (Q183): 0 panic and a desktop forming at T+55, but slower than one vCPU (Dock 35 min 54 s after the first WindowServer vs about 24 min) and command buffers up to 554 s behind their commit: no gain under TCG, the mode stays opt-in. Details: `configs/macos-27/lab/README.md`,
+« The desktop on the Pi 5 »; facts in `docs/facts.md`; Q186 answered.
+
+## What works (under QEMU, on our own kernel, 2026-12-15)
+
+- **The session of uid 501 of macOS 27.2.1 opens on our kernel and lives without a crash (branch `macos-27`,
+  2026-12-15, `m27-b87`):** with a local account laid in as files and the `Resources` the login chain asks for,
+  `loginwindow` goes to the end of the login (the keychain and the keybag unlocked, the login transition complete)
+  and launchd spawns under uid 501 `Dock`, `Finder`, `SystemUIServer`, `ControlCenter` and `WallpaperAgent`, once
+  each: in `m27-b87` no exit and no crash of theirs, of `WindowServer` (one pid), of `loginwindow`, of `dmd` or of
+  `iconservicesagent` in the whole boot. The kernel is the series through patch 0136 under `dtv_permissive=1`
+  (ADR 0019: launchd's check-ins, an exit of status 0 traced, the SHA-3 group emulated, AMFI's code requirement, and
+  the Sandbox stand-in's issue and consumption of an extension: the two patches 0135 and 0136 that let `cfprefsd`
+  and `secinitd` work). The display is never put to sleep and the screen saver never starts (two lab preferences,
+  tags `displaysleep=OFF-LAB` and `screensaver=OFF-LAB`). **No desktop is drawn yet:** the verifier answers
+  `not-desktop` on every boot; in `m27-b84` to `m27-b86` a line at the top right came at T+20 to T+31 and the
+  Dock's band at T+27, in `m27-b87` the frame stayed black (the session was slower: opened at T+15 min, the Dock
+  had asked for no icon at T+23, Q168). **The work is paused since 2026-12-15 at `m27-b87`;** the exact state and
+  the commands are in `NEXT_TASK.md`. B1 to B4 of the desktop are open.
+  **2026-12-17:** the first desktop of macOS 27.2.1 is drawn (`m27-mu-37`, recipe in
+  `configs/macos-27/lab/README.md`), and the full-desktop mission that followed it (`m27-mu-38` to `m27-mu-49`)
+  is documented in the same file, with Q179–Q181 updated and Q182/Q183 opened in `docs/open-questions.md`.
+  Outcome partial: the wallpaper extensions live and the `gpu5` store is accepted, four cores start, the
+  `m27-mu-40` regression is fixed — but no wallpaper, no menu-bar right side, no Dock background, and the disk
+  icon seen once (`m27-mu-47` T+35), not held. The reproduction boot `m27-mu-50` did not reproduce it
+  (first WindowServer `SIGTRAP` at T+20, no session, white screen): the recipe is not stable yet.
+  **2026-12-18 (night):** the usable-desktop mission (`m27-mu-51` to `m27-mu-59`, same file) named the two causes
+  of `m27-mu-50` and took both out of the recipe (a void return in the Metal plug-in, fixed; `audiomxd`'s no-user
+  loop starving the first WindowServer, hidden), drew the Dock's five tiles (`m27-mu-52`, `m27-mu-53`, `m27-mu-58`),
+  and brought a working mouse to the desktop: USB HID (patch 0171, the kext `DtvUSBHID`) plus a hardware cursor plane
+  (commit `78ab3af`) — in the best boot `m27-mu-58` macOS's cursor follows the injected move and a hover over the
+  Finder in the Dock shows its label; tccd now attributes requests (patch 0172). Still no wallpaper, no clock or
+  Control Center, no disk image, and the keyboard's reports reach IOHIDFamily with no visible effect. The
+  reproduction of `m27-mu-58` (`m27-mu-59`): **not reproduced** (WindowServer fell back to the software cursor, `failed set_cursor_surface`; 23 040 full-frame swaps, black desktop at T+45; Q184).
+  **Next:** why the keyboard has no effect, WallpaperAgent's in-process fallback (Q179), the ControlCenter restart
+  test for the menu bar (Q182).
+- **The macOS 27 route (branch `macos-27`, 2026-12-14, `m27-b57` to `m27-b60`):** the launchd services' check-ins
+  are accepted again (patch 0131, under the permissive profile: 0 bogus check-ins, `runningboardd`'s handshake
+  succeeds — Q140 and Q142 answered), and the boot's `os_log` is read after the boot (`scripts/harvest-boot.sh`
+  with `tools.qemuboot harvest|logarchive` and `tools.uuidtext`, Q143).
+- **The route's first frames** (`m27-b61`, 2026-12-14): with QuartzCore's shaders in the root (the recipe's
+  `include-trees.txt`) and the 13.5 route's `dtvmetal_software=1`, `WindowServer` presents frames through
+  `DtvMobileFramebuffer` (#1 to #18900 in 660 s), one process for the whole boot — Q144 answered: the aborts of
+  `m27-b59`/`m27-b60` were QuartzCore asserting "metallib_url != nil", not BoardServices. The frame is black: no
+  client draws yet. With AppKit's `SystemAppearance.bundle` in the root `loginwindow` no longer aborts but draws
+  nothing after its set-up (`m27-b63`, Q145). `IOTimeSyncClockManager` registers with our `DtvNullEthernet`
+  (`m27-b64`, Q141 answered; `clocksyncd` is still left out of the lab root).
+- **The login window and an open session of macOS 13.5** (`m5-v24n`, then `m5-v25u` to `m5-v26z`):
+  the user `dtv` logged in, with `WindowServer`, the Dock, the Finder, the menu bar and the
+  desktop picture drawn on the framebuffer (`root-mac-v54.img`, kernel variant through patch
+  0118, booted with `dtv_permissive=1` and the tags `security=PERMISSIVE-ADR0019`).
+- **The walls of the session's daemons answered:** Q120 to Q129 (the entitlements of a process
+  without `CS_VALID` — patch 0112, since raised by the reverting patch 0119; Quarantine — patch
+  0115; the crash-looping daemons and geod — image files; the sleep panic and the pre-2001 clock
+  — patches 0118 and the `--sleep-disabled` / `--host-time` options; the desktop picture —
+  patch 0117, direct reads, code signatures, the HEVC decode; the Dock — the MPS framework tree
+  and the `MTLCommandBuffer` conformance).
+- **Open:** Q130, memory pressure — jetsam kills daemons and the Dock in loops in the 10 GiB
+  guest whose RAM-disk root takes about 6 GiB.
+- **The platform, verified on the bench unit** (Pi 5 Model B, 4 GB, rev `c04171`): the loader,
+  XNU `xnu-8796.141.3` + `patches/` (0001–0119) to a root shell on the board (2026-12-06, 09:43),
+  the card's driver, Apple's HFS+ as a root, the GPU through Mesa's `v3d` (gates G2a and G2b,
+  2026-12-08), four CPUs by PSCI `CPU_ON`, network boot by TFTP.
+
+## What does not work (the board)
+
+- **No frame on the board's HDMI from macOS**, no GPU path through Mesa's `v3d` for the macOS
+  route, no USB input: on the real Pi 5 the route stands at a root of macOS 13.5 out of the card
+  to a shell (2026-12-11, 05:52, `logs/uart_20261211-055243.log`) and the multi-user boot of the
+  same card running twenty `launchd` boot tasks before stopping at `EndpointSecurity` (06:13,
+  `logs/uart_20261211-061256.log`).
+- **The macOS 27 route on the board (2026-12-18):** the macOS 27 kernel boots on the Pi 5 from the network set and
+  its RP1 USB stack finds a USB keyboard and the SSD (`docs/facts.md`, « The macOS 27.2.1 set on the bench unit »);
+  since the author wrote the `gpu7c` image on the SSD, the board mounts the macOS 27.2.1 root from it and draws the
+  desktop (top of this page). What the board does not have yet: Metal on its GPU (softpipe only), the clock and
+  Control Center, the disk icon's image, input from the bench.
+- **The image is finished by hand** (`root-mac-v54.img` changed in place), not end to end by the
+  recipe `scripts/mkroot-macos.sh`.
+
+## Security debt
+
+The relaxations of the permissive development profile of
+[ADR 0019](decisions/0019-permissive-development-profile.md) — implemented from patch 0106 — are
+each a row of [`docs/security-debt.md`](security-debt.md), with their state and the test that will
+raise them. One is raised (the 0112 entitlements row, removed by patch 0119); the rest are active.
+
+## The freeze and the next route
+
+- **The 13.5 route is frozen now, at its QEMU state** (ADR 0022, accepted 2026-12-13): its last
+  state on `main` is tagged `macos-13.5-frozen`; it gets no new features, `main` takes only fixes
+  to its documents until the next route replaces it.
+- **The next route is macOS 27.2.1 (26B131) on `xnu-12377.121.6`**, on the branch `macos-27` (the
+  kernel tree `third_party/xnu` on the branch `darwintv-12377`, cut from the tag `xnu-12377.121.6`); on the
+  branch, the macOS kernel variant is the only kernel. ADR 0021's proof-of-concept criteria and
+  the publication move to that route. The analysis is
+  [the next-route note](research/2026-12-13-next-route-macos-27.md); the first steps are ADR
+  0022's Consequences: measure macOS 27's cache, build Apple's `xnu-12377.121.6` without our patches (its VMAPPLE configuration) and count what
+  breaks, rebase the patches in three groups, teach `tools.pacstrip.cache` and the prelinker the
+  new layouts, boot under QEMU to the shell then to `WindowServer`.
+
+## Read next
+
+1. `NEXT_TASK.md` — the state of the freeze and the next route.
+2. `docs/facts.md` — what is known, with sources and confidence.
+3. `docs/open-questions.md` — what is not known and how to answer it (Q130 above all).
+4. `docs/ai-handoff.md` — how to continue without guessing.
+5. `docs/patches.md` — the kernel patch plan.
+6. [ADR 0022](decisions/0022-macos-27-on-xnu-12377-on-a-branch.md) and
+   [the next-route note](research/2026-12-13-next-route-macos-27.md) — the freeze and the branch.
+
+## Confidence legend
+
+Used in `docs/facts.md` and `docs/open-questions.md`:
+
+- **A — primary source.** Datasheet, DTS line, XNU source, measured on hardware, or a directly
+  inspected file (e.g. IPSW central directory).
+- **B — strong secondary source.** Documentation, upstream project behavior, or a well-supported
+  inference from an A fact.
+- **C — unverified assumption.** Must be checked before it is relied on.

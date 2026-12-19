@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Tue, 8 Dec 2026 14:40:00 -0400
+Subject: [PATCH 7/7] v3d: render and sample the 5551 formats with alpha on top
+
+QuartzCore on tvOS builds a render pipeline into MTLPixelFormatBGR5A1Unorm
+(Gallium's R5G5B5A1_UNORM) at its start. The gallium v3d table has only
+A1B5G5R5 and X1B5G5R5, so is_format_supported() declines it as a render
+target, the pipeline is refused, and backboardd aborts.
+
+The hardware has the layout: v3dv serves VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR
+(Gallium's R5G5B5A1) and VK_FORMAT_A1R5G5B5_UNORM_PACK16 (Gallium's
+B5G5R5A1) through the RGBA5551 output format and the A1_RGB5 texture
+format. Add the same two entries here. The internal type and bpp come
+from the default case (8, 32), as for ABGR1555, and the TLB swaps red and
+blue for B5G5R5A1 through v3d_format_needs_tlb_rb_swap().
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3dx_format_table.c b/src/gallium/drivers/v3d/v3dx_format_table.c
+index 2348fa1..1cf4906 100644
+--- a/src/gallium/drivers/v3d/v3dx_format_table.c
++++ b/src/gallium/drivers/v3d/v3dx_format_table.c
+@@ -79,6 +79,12 @@ static const struct v3d_format format_table[] = {
+ 
+         FORMAT(A1B5G5R5_UNORM,    ABGR1555,     RGB5_A1,     SWIZ_XYZW, 16, 0, true),
+         FORMAT(X1B5G5R5_UNORM,    ABGR1555,     RGB5_A1,     SWIZ_XYZ1, 16, 0, true),
++        /* Alpha in the top bit, as v3dv serves VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR
++         * and VK_FORMAT_A1R5G5B5_UNORM_PACK16; the TLB swaps red and blue for
++         * B5G5R5A1 through v3d_format_needs_tlb_rb_swap().
++         */
++        FORMAT(R5G5B5A1_UNORM,    RGBA5551,     A1_RGB5,     SWIZ_XYZW, 16, 0, true),
++        FORMAT(B5G5R5A1_UNORM,    RGBA5551,     A1_RGB5,     SWIZ_ZYXW, 16, 0, true),
+         FORMAT(B5G6R5_UNORM,      BGR565,       RGB565,      SWIZ_XYZ1, 16, 0, true),
+ 
+         FORMAT(R8_UNORM,          R8,           R8,          SWIZ_X001, 16, 0, true),

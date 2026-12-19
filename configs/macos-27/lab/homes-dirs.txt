@@ -1,0 +1,38 @@
+# Lab directories: the home folders of the system accounts (boot tag homes=DATA-HOMES-LAB), with homes-owners.tsv.
+# A Mac's Data volume holds the home of each of its 40 accounts under /var/db; the root had 12 of them.  The 28
+# others are this Mac's (dscl . -read /Users/NAME, ls -ldn, 2026-12-15), each with the record the root already
+# has (dslocal/nodes/Default/users/NAME.plist, the same uid and gid).  Without them a daemon that sandboxes
+# exits with 1 before it answers, again at every request: analyticsd 117 times and nsurlsessiond as often in
+# m27-b76 ("[Sandboxing] failed to resolve user's home directory: [2: No such file or directory]"), which left
+# the synchronous call of ASL's MessageTracer without an answer, ASL's lock held, and loginwindow's main thread
+# blocked on its next syslog (the login never reached the user's session); and SecurityAgent could not make the
+# caches of its avatar (Q158: "GetUserDomainRootRef: Failed looking up user domain root;
+# url='file:///var/db/securityagent/'").
+/private/var/db/accessoryupdater
+/private/var/db/analyticsd
+/private/var/db/appinstalld
+/private/var/db/applepay
+/private/var/db/biome
+/private/var/db/cmiodalassistants
+/private/var/db/coreml
+/private/var/db/ctkd
+/private/var/db/darwindaemon
+/private/var/db/datadetectors
+/private/var/db/diskimagesiod
+/private/var/db/fpsd
+/private/var/db/geod
+/private/var/db/hidd
+/private/var/db/installcoordinationd
+/private/var/db/knowledgegraphd
+/private/var/db/locationd
+/private/var/db/lockdown
+/private/var/db/mmaintenanced
+/private/var/db/modelmanagerd
+/private/var/db/nearbyd
+/private/var/db/nsurlsessiond
+/private/var/db/reportmemoryexception
+/private/var/db/rmd
+/private/var/db/securityagent
+/private/var/db/spinandd
+/private/var/db/terminus
+/private/var/db/timed

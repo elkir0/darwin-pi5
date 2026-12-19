@@ -1,0 +1,84 @@
+From e8c08d11d9b5f1c4ebc00d847046572e286d444c Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:49:14 -0400
+Subject: [PATCH] mockfs: no memory-backed shortcut on a 64-bit kernel
+
+mockfs_mountroot() asks the root device for DKIOCGETMEMDEVINFO and,
+for a memory device, has mockfs_fsnode_vnode() point the file's pager
+at the memory of the device: fictitious pages, no copying.  The
+address it uses is mockfs_memdev_base << PAGE_SHIFT, mi_base for the
+base.  That is 32 bits of the device's kernel virtual address in
+4 KiB pages (bsd/dev/memdev.c): the whole address on the 32-bit
+kernel with 4 KiB pages this was written for, the top 16 bits short
+of one on LP64, and the wrong unit where pages are 16 KiB.  On BCM2712
+the first lookup of /sbin/launchd ends in
+
+  panic: mockfs_fsnode_vnode failed to create fictitious pages for a
+  memory-backed device; rvalue = 5 @mockfs_fsnode.c:351
+
+which is KERN_FAILURE from pmap_find_phys() on that address.  The
+shortcut is now built only for the kernel it was written for.
+Elsewhere the pages of the file come from the device through the
+buffer cache, the path mockfs_pagein() takes: cluster_pagein(),
+mockfs_blockmap(), the device's strategy.  rvp, which only the
+shortcut used, is marked unused.
+
+Under QEMU (virt machine) the exec of /sbin/launchd gets into the
+loader, which refuses the program: the next patch.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/miscfs/mockfs/mockfs_vfsops.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/miscfs/mockfs/mockfs_vfsops.c b/bsd/miscfs/mockfs/mockfs_vfsops.c
+index 325bb06..6e23ade 100644
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -41,7 +41,7 @@
+ 
+ static LCK_GRP_DECLARE(mockfs_mtx_grp, "mockfs-mutex");
+ 
+-int mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx);
++int mockfs_mountroot(mount_t mp, __unused vnode_t rvp, __unused vfs_context_t ctx);
+ 
+ /*
+  * Functions that are part of the mockfs_vfsops structure.
+@@ -62,7 +62,7 @@ int mockfs_init(__unused struct vfsconf * vfsc);
+  * Returns 0 on success, or an error.
+  */
+ int
+-mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
++mockfs_mountroot(mount_t mp, __unused vnode_t rvp, __unused vfs_context_t ctx)
+ {
+ 	int rvalue = 0;
+ 	mockfs_fsnode_t root_fsnode = NULL;
+@@ -94,9 +94,17 @@ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 	 * If rvp is a memory device (with a few caveats), we can point to the same physical memory as the device
+ 	 *   and avoid pointless paging/copying; query the device node for the information we need to determine
+ 	 *   if we can do this.
++	 *
++	 * That takes the device's kernel virtual address back from mi_base: the low 32 bits of that address
++	 *   in 4 KiB pages, which is the whole address on the 32-bit kernel with 4 KiB pages this was written
++	 *   for.  On a 64-bit kernel the top of the address is gone, and the pages may not be 4 KiB either;
++	 *   mockfs_fsnode_vnode() would map fictitious pages at an address that is not the device's and panic
++	 *   when the mapping is not found.  There the pages of the file come from the device through the
++	 *   buffer cache (mockfs_pagein()).
+ 	 */
+ 	bzero(&memdev_info, sizeof(memdev_info));
+ 
++#if !defined(__LP64__) && (PAGE_SIZE == 4096)
+ 	if (!VNOP_IOCTL(rvp, DKIOCGETMEMDEVINFO, (caddr_t)&memdev_info, 0, NULL)) {
+ 		/*
+ 		 * For the moment, we won't try to optimize when mi_phys is true.
+@@ -108,6 +116,7 @@ mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 			mockfs_mount_data->mockfs_memdev_size = memdev_info.mi_size;
+ 		}
+ 	}
++#endif /* !__LP64__ && PAGE_SIZE == 4096 */
+ 
+ 	lck_mtx_init(&mockfs_mount_data->mockfs_mnt_mtx, &mockfs_mtx_grp, LCK_ATTR_NULL);
+ 
+-- 
+2.52.0
+

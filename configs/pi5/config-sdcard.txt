@@ -1,0 +1,28 @@
+# DarwinTV — Raspberry Pi 5, the SD card of the bench (HIL).
+# The copy on the card is this file; keep both alike.
+
+# Stock firmware path, without the VideoCore firmware: the EEPROM bootloader
+# loads kernel8.img itself, at 0x80000, and hands the firmware device tree in
+# x0 (measured on the bench, HIL_JOURNAL.md, 2026-12-05). kernel_address is not
+# written here: the firmware does not apply it on this path.
+
+arm_64bit=1
+kernel=kernel8.img
+
+# The payload comes as a ramdisk: the loader takes it where the firmware says,
+# /chosen/linux,initrd-start.  0x06000000 leaves 2 MiB above boot_args, and the
+# device tree of the firmware, at 0x2efec200, is the ceiling: 653 MiB of room
+# for a payload followed by the image of a root (HIL_JOURNAL.md, 2026-12-07,
+# 06:25).  The firmware accepts that address; it refuses its tree anywhere
+# higher.
+ramfsfile=payload.bin
+ramfsaddr=0x06000000
+
+# Print the firmware's second-stage log on the debug UART.
+uart_2ndstage=1
+
+# The framebuffer of the bootloader, as on the network path: the loader
+# describes it to the kernel (docs/facts.md, "Display on the Pi 5").
+framebuffer_width=1920
+framebuffer_height=1080
+framebuffer_depth=32

@@ -1,0 +1,138 @@
+<div align="center">
+  <img src="assets/logo.svg" alt="darwin-pi5 logo" width="110">
+  <h1>darwin-pi5</h1>
+  <p><strong>The macOS 27.2.1 desktop on a Raspberry Pi 5, on an XNU kernel built from source.</strong></p>
+  <p>
+    <img alt="status" src="https://img.shields.io/badge/status-research%2C%20pre--alpha-orange">
+    <img alt="license" src="https://img.shields.io/badge/license-MIT%20%2B%20APSL--2.0-blue">
+    <img alt="platform" src="https://img.shields.io/badge/platform-Raspberry%20Pi%205-c51a4a">
+    <img alt="XNU" src="https://img.shields.io/badge/XNU-xnu--12377.121.6-lightgrey">
+  </p>
+</div>
+
+![The macOS 27.2.1 desktop on a Raspberry Pi 5, captured on HDMI](docs/assets/screens/2026-12-19-desktop.jpg)
+
+This is an HDMI capture of a Raspberry Pi 5. The kernel under it is not Apple's binary: it is Apple's published XNU
+source, with the patches of this repository, compiled with Xcode. The userland is macOS 27.2.1 (26B131), from your own
+copy. The GPU draws Apple's own CoreAnimation shaders, compiled for the Pi through Mesa.
+
+To our knowledge, it is the first macOS desktop on a Raspberry Pi 5 over a kernel built from source.
+If you know of an earlier one, open an issue and this sentence will change.
+
+> [!WARNING]
+> Research code. It is slow, it is incomplete, and it turns off or stands in for several of macOS's protections
+> ([the list](docs/security-debt.md)). Run it on a board that holds nothing you care about.
+
+## The kernel
+
+Apple has not published macOS 27's kernel source. The newest tag is `xnu-12377.121.6`, the macOS 26 generation.
+This repository makes that kernel run macOS 27's userland on a board Apple never supported:
+
+- **About 160 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
+  explained in [`docs/patches.md`](docs/patches.md).
+- **A board configuration for the BCM2712**: GIC-400, the architectural timer, PL011, PCIe and the RP1, USB (xHCI), SD card,
+  four cores by PSCI.
+- **No pointer authentication on the Cortex-A76**: Apple's PAC instructions are rewritten as pages come in, after their
+  signature has been checked ([ADR 0023](docs/decisions/0023-whole-system-on-apfs-apple-security-pac-after-validation.md)).
+- **Apple's own kexts on top**, linked against our kernel by a prelinker of ours ([`tools/prelink/`](tools/prelink/)).
+- **A driver for the V3D 7.1 GPU**, in the kernel, for Mesa.
+
+Because it is source, you can read it, change it, add a `printf` and rebuild it in a couple of minutes on a Mac.
+
+## Where it stands (19 December 2026)
+
+| | On a real Pi 5 (4 GB) |
+|---|---|
+| Boot to the desktop from a USB SSD | works, 4 to 5 minutes |
+| Wallpaper, windows, text, shadows, Dock, glass | works, drawn by the GPU |
+| Four cores | works |
+| USB keyboard | works: Spotlight and System Settings were opened with it |
+| Mouse of a combined keyboard and mouse receiver | **not yet**: only its first interface is bound |
+| Speed | **slow**: about 2 images a second measured on HDMI, 4 at most |
+| Clock and Control Center, the disk's icon | **missing** |
+| Bright colours of some icons | **wrong**, they saturate |
+| Network, sound, Wi-Fi, App Store, Apple ID | not there |
+
+Three boots of the previous image out of three reached the desktop. The image of the capture above has been booted to the
+desktop once, with no GPU fault and no panic. The journal of every run is [`HIL_JOURNAL.md`](HIL_JOURNAL.md), failures
+included.
+
+| | |
+|---|---|
+| ![Spotlight](docs/assets/screens/2026-12-19-spotlight.jpg) | ![System Settings](docs/assets/screens/2026-12-19-settings.jpg) |
+
+## How it fits together
+
+```text
+Raspberry Pi 5 firmware
+  └─ TF-A armstub (EL3 → EL2)
+      └─ bootloader/        our loader: device tree, boot arguments, hands over to XNU at EL1
+          └─ XNU            xnu-12377.121.6 + patches/, with Apple's kexts and ours (kexts/) prelinked
+              ├─ APFS root on a USB SSD: your macOS 27.2.1
+              └─ WindowServer
+                  └─ Metal plug-in (tools/gpu/metal)
+                      └─ Apple's AIR shaders → Mesa NIR (tools/gpu/air) → v3d → the Pi's GPU
+```
+
+| Path | What |
+|---|---|
+| [`patches/`](patches/) | the kernel: the series on Apple's XNU |
+| [`bootloader/`](bootloader/) | the bare-metal loader |
+| [`kexts/`](kexts/) | display, USB disk and USB input kexts |
+| [`tools/gpu/`](tools/gpu/) | Metal plug-in, AIR to NIR compiler, Mesa patches, a dry run of the GPU on a Mac |
+| [`tools/`](tools/) | device tree, prelinker, PAC rewriter, root image, trust cache |
+| [`docs/`](docs/) | facts with their sources, open questions, decisions, research notes |
+| [`hil_tools/`](hil_tools/) | the bench: power, serial console, HDMI captures |
+| [`tests/`](tests/) | about 1,800 tests that run without a board |
+
+## Try it
+
+You need an Apple silicon Mac with Xcode. The kernel and the loader build from a clean checkout:
+
+```sh
+./scripts/bootstrap.sh && source .venv/bin/activate
+make check                  # lint, tests, documentation
+make loader BOARD=pi5
+
+./scripts/fetch-xnu.sh      # Apple's source, from Apple's GitHub
+./scripts/apply-patches.sh
+```
+
+[`docs/building-xnu.md`](docs/building-xnu.md) has the kernel build.
+**There is no installer, and no image to download.** Making the whole macOS disk takes your own restore image and the
+recipe of [`configs/macos-27/lab/README.md`](configs/macos-27/lab/README.md), which is a lab notebook more than a guide.
+
+## Other projects, and what this one owes them
+
+- [Project Malum](https://github.com/Cam396/ProjectMalum) runs the same macOS on the same board by the other road: it
+  translates Apple's own kernel binary. It is faster than this and does more (mouse, network, NVMe). **If you want to use
+  macOS on a Pi 5 today, go there.** Several fixes here come from it.
+- [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel): the AIR to NIR compiler and the Metal plug-in started there.
+- [ios-sweet](https://github.com/dipa-studio/ios-sweet), [UniXNU](https://github.com/UniXNU/UniXNU) and
+  [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos), which runs macOS on an XNU built from source
+  on a tablet: kernel patches ported from each.
+- [xnu-on-pi](https://github.com/tansanrao/xnu-on-pi) had an XNU built from source on the Pi 4 and the Pi 5 first, with a
+  userland of its own.
+- [DarwinTV](https://github.com/Vincas94/darwintv), the tvOS port this repository comes from, and
+  [Mesa](https://www.mesa3d.org/), whose `v3d` driver does the drawing.
+
+What was taken from whom, patch by patch: [`patches/README.md`](patches/README.md) and
+[`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+
+## How it was made
+
+Most of the code and of the notes were written with AI assistants, directed and tested on real hardware by the author.
+Each hardware claim has a source and a confidence in [`docs/facts.md`](docs/facts.md). Treat what is not there as
+provisional. The history before this publication is not included; some research notes are in French.
+
+## Licence
+
+Several licences apply, and [`REUSE.toml`](REUSE.toml) says which covers each file:
+
+- the original code and documentation: **MIT** ([`LICENSE`](LICENSE));
+- the kernel patches, and the Metal plug-in imported from HakiOS: **APSL-2.0** ([`LICENSE.APSL`](LICENSE.APSL));
+- the AIR compiler and the Mesa patches: **MIT**.
+
+No Apple firmware, kernel binary, framework or disk image is in this repository. You bring your own macOS.
+The captures show macOS's interface, which is Apple's. darwin-pi5 is not affiliated with or endorsed by Apple or
+Raspberry Pi. Nothing here is meant to bypass activation or DRM.

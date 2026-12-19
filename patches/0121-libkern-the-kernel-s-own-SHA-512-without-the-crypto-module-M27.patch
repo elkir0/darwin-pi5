@@ -1,0 +1,110 @@
+From cbf59b044db2c1f914c0f67643d882c756fd3d57 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 16:53:22 -0400
+Subject: [PATCH] libkern: the kernel's own SHA-512 without the crypto module
+ (M27)
+
+xnu-12377 hashes its entropy with SHA-512: entropy_init() and
+entropy_provide() (osfmk/prng/entropy.c) feed and extract the pool with
+SHA512_Init(), SHA512_Update() and SHA512_Final(), and write_random()
+(osfmk/prng/prng_random.c) hashes a long seed the same way.  xnu-8796 used
+SHA-256 in both places, which the kernel's own SHA-256 of patch 0026 covers
+when no crypto module is registered.  In libkern/crypto/corecrypto_sha2.c
+the three SHA-512 functions go through g_crypto_funcs, which is NULL on a
+board that boots without kexts: as soon as the kernel's own PRNG of patch
+0036 registers and entropy_init() runs, the kernel would read the NULL
+table.
+
+Without a table the digest now comes from ccsha512_di(), the SHA-512 of
+osfmk/corecrypto, which xnu-12377 compiles into every kernel (conf/files,
+standard).  The same bytes are hashed on the same context (SHA512_CTX is
+declared for CCSHA512_STATE_SIZE and CCSHA512_BLOCK_SIZE), so the value is
+the one the module would have given; with a table the module is asked, as
+before.  SHA-384 still has no implementation in the kernel image
+(ccsha384_di() is not built) and still needs the module.
+
+The comment of patch 0036 that says which hash write_random() and
+entropy.c keep is brought up to date.
+
+Signed-off-by: x <x@x>
+---
+ libkern/crypto/corecrypto_sha2.c | 25 ++++++++++++++++++++++---
+ osfmk/prng/prng_random.c         |  5 +++--
+ 2 files changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/libkern/crypto/corecrypto_sha2.c b/libkern/crypto/corecrypto_sha2.c
+index 479d0bf..3711cfc 100644
+--- a/libkern/crypto/corecrypto_sha2.c
++++ b/libkern/crypto/corecrypto_sha2.c
+@@ -40,9 +40,13 @@
+  * module's table.  A kernel that boots without kexts has no table
+  * (g_crypto_funcs is NULL), and its own SHA-256 stands in: ccsha256_di(), the
+  * digest of osfmk/corecrypto that every kernel of this release carries for
+- * early_random().  It is the same function, on the same context.  SHA-384 and
+- * SHA-512 have no implementation in the kernel image; those still need the
+- * module.
++ * early_random().  It is the same function, on the same context.
++ *
++ * SHA512_Init(), SHA512_Update() and SHA512_Final() do the same with
++ * ccsha512_di(), the SHA-512 of osfmk/corecrypto that the kernel image carries
++ * as well: xnu-12377's entropy pool (osfmk/prng/entropy.c) and write_random()
++ * hash with SHA-512.  SHA-384 has no implementation in the kernel image; it
++ * still needs the module.
+  */
+ 
+ void
+@@ -129,6 +133,11 @@ void
+ SHA512_Init(SHA512_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		ccdigest_init(ccsha512_di(), ctx->ctx);
++		return;
++	}
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+ 	/* Make sure the context size for the digest info fits in the one we have */
+@@ -143,6 +152,11 @@ void
+ SHA512_Update(SHA512_CTX *ctx, const void *data, size_t len)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		ccdigest_update(ccsha512_di(), ctx->ctx, len, data);
++		return;
++	}
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+ 	g_crypto_funcs->ccdigest_update_fn(di, ctx->ctx, len, data);
+@@ -152,6 +166,11 @@ void
+ SHA512_Final(void *digest, SHA512_CTX *ctx)
+ {
+ 	const struct ccdigest_info *di;
++
++	if (g_crypto_funcs == NULL) {
++		ccdigest_final(ccsha512_di(), ctx->ctx, digest);
++		return;
++	}
+ 	di = g_crypto_funcs->ccsha512_di;
+ 
+ 	ccdigest_final(di, ctx->ctx, digest);
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+index c2f9ded..a26fbe0 100644
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -216,8 +216,9 @@ static struct {
+  * dipa-studio/ios-sweet at commit 45263be: MIT licence, Copyright (c)
+  * 2026 dipa-studio (the licence text is in THIRD_PARTY_LICENSES.md).
+  * Here the generator is guarded by the boards rather than by SWEET, and
+- * write_random() and entropy.c keep SHA256_Init() and its siblings,
+- * which are the kernel's own without the module.
++ * write_random() and entropy.c keep SHA512_Init() and its siblings,
++ * which are the kernel's own without the module
++ * (libkern/crypto/corecrypto_sha2.c).
+  */
+ #if defined(BCM2837) || defined(BCM2712)
+ #include <kern/startup.h>
+-- 
+2.52.0
+

@@ -1,0 +1,103 @@
+From 873f4ef1c5c92a1a5510cc576074cf5303bcce49 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 14:07:38 -0400
+Subject: [PATCH] config: quota in the macOS kext ABI variant (M5)
+
+The HFS+ kext of macOS 13.5 binds fifteen names of the quota subsystem
+(_dqfileclose, _dqfileinit, _dqfileopen, _dqflush, _dqget, _dqhashinit,
+_dqisinitialized, _dqlock, _dqreclaim, _dqrele, _dqsync, _dqsync_orphans,
+_dqunlock, _qf_get, _qf_put).  bsd/vfs/vfs_quota.c is "optional quota"
+(bsd/conf/files:135) and this board's configuration sets no `quota`, where
+Apple's own MASTER.arm64.MacOSX has it in FILESYS_BASE (line 27); the
+prelinker of M4 therefore measured those 15 names as unresolved.
+
+SETUP/config/doconf now hands DTV_KEXT_ABI_MACOSX to unifdef as -D (when make
+passes DTV_KEXT_ABI_MACOSX=1, which csh imports from the environment) or -U
+(otherwise: unifdef leaves a conditional alone when its symbol is unknown, so
+the default has to say "undefined" out loud).  config/MASTER.arm64.bcm2712
+adds `quota` to FILESYS_BASE under that symbol only, and the variant's export
+list names the fifteen.  The default build reads the same configuration it
+read before.
+
+Measured: the variant exports 6,276 names, the 6,261 it had plus exactly
+these fifteen; the default build's exported set is unchanged (see the commit
+that follows in docs/patches.md for the diff).
+
+Rebased onto xnu-12377.121.6: xnu-12377's doconf initialises DEF_EXCLAVES,
+DEF_SPTM, DEF_BUILD and DEF_TAG after DEF_SEED (all passed to unifdef); only
+DEF_SEED's initial value is replaced by the DTV_KEXT_ABI_MACOSX choice, the
+others stay as 12377 sets them.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ SETUP/config/doconf                   |  8 +++++++-
+ config/MASTER.arm64.bcm2712           |  4 ++++
+ config/Private.arm64.darwintv.exports | 20 ++++++++++++++++++++
+ 3 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/SETUP/config/doconf b/SETUP/config/doconf
+index 296699b..efe836c 100755
+--- a/SETUP/config/doconf
++++ b/SETUP/config/doconf
+@@ -73,7 +73,13 @@ set SOURCEDIR=.
+ set CONFIG_DIR=$OBJROOT/SETUP/config
+ set MASTER_CONF_DIR=.
+ 
+-set DEF_SEED=""
++set DEF_SEED="-UDTV_KEXT_ABI_MACOSX"
++# DarwinTV: a build that passes DTV_KEXT_ABI_MACOSX=1 to make (csh imports the environment
++# make exports) lets the MASTER files branch on it, which unifdef needs defined or undefined,
++# never unknown.
++if ($?DTV_KEXT_ABI_MACOSX) then
++    if ("$DTV_KEXT_ABI_MACOSX" == "1") set DEF_SEED="-DDTV_KEXT_ABI_MACOSX"
++endif
+ set DEF_EXCLAVES="-UMASTER_CONFIG_ENABLE_EXCLAVES"
+ set DEF_SPTM="-UMASTER_CONFIG_ENABLE_SPTM"
+ set DEF_BUILD=""
+diff --git a/config/MASTER.arm64.bcm2712 b/config/MASTER.arm64.bcm2712
+index 3b474be..8438165 100644
+--- a/config/MASTER.arm64.bcm2712
++++ b/config/MASTER.arm64.bcm2712
+@@ -43,7 +43,11 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_kprintf_str secure_kernel ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
++#if DTV_KEXT_ABI_MACOSX
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs quota]
++#else
+ #  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs]
++#endif
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE config_union_mounts fdesc ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE config_union_mounts fdesc ]
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index c584b42..40c14f5 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -440,3 +440,23 @@ _csproc_mark_invalid_allowed
+ # osfmk/kern/kalloc.c --  the names macOS's kernel carries for its two halves.
+ _kalloc:_kalloc_external
+ _kfree:_kfree_external
++
++# bsd/vfs/vfs_quota.c - the quota subsystem that macOS's HFS+ kext binds to.
++# The variant's configuration (config/MASTER.arm64.bcm2712) compiles it, as
++# Apple's own macOS configuration does, and the names are the ones that
++# config/Private.arm64.MacOSX.exports lists.
++_dqfileclose
++_dqfileinit
++_dqfileopen
++_dqflush
++_dqget
++_dqhashinit
++_dqisinitialized
++_dqlock
++_dqreclaim
++_dqrele
++_dqsync
++_dqsync_orphans
++_dqunlock
++_qf_get
++_qf_put
+-- 
+2.52.0
+

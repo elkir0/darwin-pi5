@@ -1,0 +1,55 @@
+From bd572a49cdf16b3736fe58e47e8c70b2a804cd78 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:19:41 -0400
+Subject: [PATCH] bsd, security: setaudit_addr() succeeds on the BCM boards
+ (M1)
+
+A macOS launchd calls setaudit_addr() in its first second, and asserts on
+the error; with pid 1 gone the kernel panics (M1, launchd + 89116, errno
+0x4e = ENOSYS).  Apple's arm64 SECURITY_BASE does not carry config_audit,
+so no audit trail exists in this kernel to put the record in; the MacOSX
+platform configuration is the one that has the subsystem.
+
+Accept the record and record nothing, on the two BCM boards only: the
+same kind of stand-in as the AMFI policy (0047) and the software key
+store (0062), and the marker of the W3 work of the report (a kernel
+built as MacOSX).  Every other board keeps ENOSYS.
+
+Built on xnu-12377.121.6: pass 1 had put the stand-in in
+getaudit_addr(), whose stub has the same body; it is in setaudit_addr()
+again.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/security/audit/audit_syscalls.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/bsd/security/audit/audit_syscalls.c b/bsd/security/audit/audit_syscalls.c
+index afc613c..ce470f0 100644
+--- a/bsd/security/audit/audit_syscalls.c
++++ b/bsd/security/audit/audit_syscalls.c
+@@ -1300,7 +1300,21 @@ setaudit_addr(proc_t p, struct setaudit_addr_args *uap, int32_t *retval)
+ {
+ #pragma unused(p, uap, retval)
+ 
++#if defined(BCM2837) || defined(BCM2712)
++	/*
++	 * DarwinTV (M1): a macOS launchd calls setaudit_addr() in its first
++	 * second and asserts on a failure, which takes pid 1 and the machine
++	 * down.  Apple's arm64 configuration (SECURITY_BASE of
++	 * config/MASTER.arm64) does not carry config_audit, so this kernel
++	 * builds no audit trail to put the record in — the MacOSX platform
++	 * configuration is the one that does.  Accept the record, record
++	 * nothing: a stand-in of the same kind as the AMFI and key store ones,
++	 * until the kernel is built as MacOSX (the report's W3).
++	 */
++	return 0;
++#else
+ 	return ENOSYS;
++#endif
+ }
+ 
+ int
+-- 
+2.52.0
+

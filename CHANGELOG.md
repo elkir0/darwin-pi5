@@ -1,0 +1,922 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### The black wallpaper and the ten-minute wait on the V3D (2026-12-19, `m27-desk-11` and `m27-desk-12`)
+
+- **Fixed:** `[[vertex_id]]` and `[[instance_id]]` reach the vertex stages of the Pi 5's V3D. `libdtv-air` names the
+  system values a stage reads, and gives a stage without attributes a vertex state of no elements. CoreAnimation's
+  generic pipeline drew from a vertex number that nothing had loaded: lost layers, and the MMU violations of every V3D
+  boot. After Project Malum's `f2e64b4` and `ffacb84` (MIT).
+- **Faster:** Mesa patches 0013 and 0014, from Project Malum and Pectin (MIT): that pipeline's fragment shader compiles in
+  2.3 s instead of 38 s on the Mac. On the Pi 5 it took about 200 s, twice a boot.
+- **Faster:** the plug-in writes a surface back once a command buffer, where it did once a draw.
+- Seen on the Pi 5 (gpu18, three boots): no MMU violation, the wallpaper each time, that shader in 15 to 19 s instead of
+  200, and the desktop 4 to 5 minutes after power-on instead of 11 (`HIL_JOURNAL.md`, 2026-12-19 15:55Z).
+
+### CoreAnimation's shaders that blend by themselves, and the start of the cores (2026-12-19)
+
+The shaders are not seen on the board yet; the cores are (`m27-desk-14`).
+
+- **Fixed:** the plug-in gives CoreAnimation's fragment shaders `fc_framebuffer_fetch` true. Those that blend by
+  themselves, the generic one among them, or whose image is what they draw over, returned NaN: black boxes for the text
+  and title bars drawn while their own pipeline was being made, and the black band under the menu bar.
+  `dtvmetal_fetch=0` turns it off.
+- **Faster:** the generic shader is compiled for each draw's configuration instead of whole: a few hundred instructions
+  instead of 45,000, and no 15 to 19 s wait. `dtvmetal_inline=0` turns it off.
+- **Fixed:** in `libdtv-air`, a half that goes through a vector, a copy or a select stays a half. It was taken for an
+  integer, and the generic vertex stage's colour was 0. Checked against Apple's GPU on the Mac, configuration by
+  configuration.
+- **Fixed:** kernel patch 0175: the boot CPU may signal a core before its own registration (a panic at the start of the
+  cores, 2 boots of 8 on the Pi 5). Ten boots of ten with it.
+- **Added:** `scripts/build-mesa.sh --host-v3d` and `v3d-dryrun` (`tools/gpu/dryrun`): the Pi 5's shaders and command
+  lists on the Mac, with no GPU.
+
+### WindowServer's compute, right on the V3D (2026-12-18, `m27-desk-9` and `m27-desk-10`)
+
+- **Fixed:** on a Gallium driver that cannot store to an image without a format (Mesa's `v3d`), `libdtv-air` gives a
+  compute state's image loads and stores the format of the image bound at the dispatch. WindowServer's
+  `sum_rgba_columns` and `sum_rgba_rows` wrote only the red of their RGBA32Float image; they now write all four channels
+  on the Pi 5. `RWA_FORMAT_IMAGES=0|1` forces it off or on. Render pipelines that store to an image are not covered.
+- **Added:** the compute trace, off by default: `dtvmetal_ctrace=N`, `dtvmetal_ctrace_dump=1` and
+  `dtvmetal_print_cs=SUBSTR` (`tools/gpu/metal/README.md`).
+- The desktop on HDMI is not settled by the fix: the same SSD and set draw the wallpaper in some boots and black in
+  others, and the window's text likewise; one boot had both (`HIL_JOURNAL.md`, 2026-12-19 10:58Z). See the entry
+  above for the cause.
+
+### The desktop on the Pi 5 (2026-12-18, `m27-desk-3` and `m27-desk-4`; Q186 answered)
+
+The first macOS 27.2.1 desktop on the real board, from the USB SSD, on one core and then on four. The recipe, the
+commands, the 1-core/4-core table and the criteria are in `configs/macos-27/lab/README.md`, « The desktop on the
+Pi 5 »; the runs in `HIL_JOURNAL.md` (entries of 2026-12-18 09:47Z and 10:28Z); the board facts in `docs/facts.md`.
+
+- **The SSD written by the author** (09:30Z): `dd` of `apfs/ssd-27.2.1-gpu7c.img`, a clone of the `gpu7c` base
+  (69 258 444 800 bytes, 390 MB/s), on the HIKVISION PSSD (128 GB).
+- **`m27-desk-3`, one core** (prelink `g1-hq4`, kernel `w28`, ADT `--pcie-brcm`, the boot line of QEMU's
+  `m27-mu-58`, `cpus=1`; `logs/uart_20261218-054710.log`): `Got boot device = …DtvUSBBlock…HIKVISION
+  PSSD…Container@2/…/Macintosh HD@1`, the APFS System volume as the root, `/sbin/launchd` at +85 s; the first
+  WindowServer takes its early exit after 27 s; the Dock 8 min 55.6 s after the first WindowServer's spawn,
+  WallpaperAgent 7 s after the Dock, the Keyboard Setup Assistant 1 min 21 s after it; 0 panic. **On HDMI, the same
+  frame on six byte-identical captures over 19 min** (`logs/screen_desk3_t20.jpg` to `t40`): a desktop with a still
+  Apple wallpaper drawn by macOS (a Golden Gate photograph, likely the Aerials still), the Finder's menu bar with
+  Spotlight (no clock, no Control Center), the Dock with five icons (the Finder's whole, unlike QEMU's), the
+  « Macintosh HD » label without its icon, the cursor, and the Keyboard Setup Assistant macOS opened for the USB
+  keyboard. Criteria on the board: (a) yes, (b) partly, (c) five icons (the Dock's background not assessed), (d) the
+  label only, (e) not injectable from the bench (macOS reacted to the physical USB keyboard).
+- **`m27-desk-4`, four cores** (the same set with `cpus=4 ml-timeout-lock-scale=100
+  ml-timeout-ticket-lock-scale=100`; the SSD's second boot, the first login's work already done;
+  `logs/uart_20261218-062802.log`): `DtvCPU: 4 of 4 CPUs running` at +88 s, 0 panic; the first WindowServer keeps the
+  session and draws (no early exit); the Dock 5 min 00.7 s after its spawn (one core: 8 min 55.6 s); the same desktop
+  on HDMI from the capture 12 min 17 s after the run's start (one core: 16 min 28 s) to the end, 23 min.
+- **`docs/facts.md`:** three rows in « The macOS 27.2.1 set on the bench unit » — the macOS root mounted from the USB
+  SSD through `DtvUSBBlock`, four cores started on the board under the macOS 27 kernel, and the serial console's lag
+  with `launchd_log_serial=1` (none at launchd's first lines, ≈ 16 min at the Dock's spawn line in `m27-desk-3`, ≈ 36
+  s in `m27-desk-4`; the HIL journal's "about ten minutes" is the same effect): times are read from launchd's stamps.
+- **`docs/open-questions.md`:** Q186 answered; Q183 gains the Pi 5 four-core run (the report `reports/smp-q183` had
+  already answered it in part: the kernel's SMP is sound, the cost is the plug-in's synchronous `-commit`, and the
+  opt-in `dtvmetal_async=1|2`); its QEMU four-vCPU boot with `dtvmetal_async=2`: 0 panic and a desktop forming at T+55, but slower than one vCPU (Dock 35 min 54 s after the first WindowServer vs about 24 min) and command buffers up to 554 s behind their commit: no gain under TCG, the mode stays opt-in. Q179
+  and Q180 note the board's wallpaper and its whole Finder tile.
+- **Bench-side only:** `work/mission-apfs/pi5/mk-pi5-set.sh` takes `CPUS=` and `HIDEPATH=`; the sets
+  `build/netboot/m27-desk-3` and `m27-desk-4`.
+
+### The usable desktop mission (night of 2026-12-18, `m27-mu-51` to `m27-mu-59`, partial — not reproduced in `m27-mu-59`)
+
+One night (01:36Z to 09:36Z) to turn the `m27-mu-49` frame into a desktop one can use under QEMU — (a) wallpaper,
+(b) clock and Control Center, (c) the Dock's background and ≥ 3 icons, (d) the disk icon and its label, (e) an
+injected keyboard and mouse that change the frame, held 10 min and reproduced on a new clone — then on the Pi 5. The
+mission state and the worker reports are in the bench tree (`~/dev/darwintv-apple/macos27/work/mission-apfs/`:
+`ETAT.md`, section « Mission bureau utilisable (nuit) », `reports/night-*`); the recipe, the per-boot table, the input
+injection and the bench sequence are in `configs/macos-27/lab/README.md`. **Outcome at writing: partial** — (c) the
+Dock's five tiles are drawn (`m27-mu-52`, `m27-mu-53`, `m27-mu-58`; held 15 min in `m27-mu-53`), its background is
+not; (e) the mouse works on the captures of the best boot `m27-mu-58` (macOS's cursor follows the injected move, a
+hover over the Finder in the Dock shows its label), the keyboard's reports reach IOHIDFamily with no visible effect;
+(a), (b) and (d) not reached. The reproduction of `m27-mu-58` on a new clone (`m27-mu-59`): **not reproduced** (WindowServer fell back to the software cursor, `failed set_cursor_surface`; 23 040 full-frame swaps, black desktop at T+45; Q184). On the Pi 5
+the macOS 27 kernel boots and its USB stack finds a keyboard and the SSD; the SSD does not hold the root yet —
+writing it is the author's step (done that morning: the entry above).
+
+- **`tools.qemuboot --input` / `--qmp` and `tools.qemuinput`** (commit `a17d48a`): `--input` attaches QEMU's
+  `usb-kbd` (port 2) and `usb-tablet` (port 3) on one `qemu-xhci`, sets `highmem=on` and the payload's PCIe ECAM, and
+  opens a QMP socket (`<work>/<NAME>.qmp.sock`, the `# qmp:` line of `NAME.meta.txt`); `python -m tools.qemuinput
+  --sock S click X Y | move X Y | key COMBO | type TEXT` drives them (an absolute pointer scaled from the framebuffer
+  to 0..32767). The default argv is unchanged. Tests: `tests/test_qemuinput.py`, `tests/test_qemuboot.py`.
+- **Patch 0171, USB HID over the xHCI core** (`ed0ed4d`, kernel `w27`, macOS kext ABI only): the core binds a HID
+  interface on its interrupt IN endpoint (its own ring, the report descriptor read with `GET_DESCRIPTOR(0x22)`), keeps
+  several devices addressed, never resets a port a HID device holds, queues each unit's reports, and exports the
+  resource `DtvUSBHID` and `dtv_usb_hid_units/info/descriptor/register/unregister` for a kext. Seen under QEMU
+  (`m27-mu-52`: keyboard and tablet bound, the injected reports delivered to the kext) and on the Pi 5 (a
+  `045e:0745` keyboard bound on RP1's DWC3).
+- **`kexts/DtvGraphics/DtvUSBHID.cpp`** (`a5e130b`): each unit becomes an IOHIDDevice with the device's own report
+  descriptor; QEMU's absolute tablet goes through `DtvUSBHIDPointer`, an `IOHIDEventDriver` subclass that calls
+  `dispatchAbsolutePointerEvent` (`dtvhid_ptr=2/3/0` as fallbacks). `m27-mu-52` had no event driver because
+  `IOHIDDevice::_MatchPropertyTable` rejects a personality carrying `HIDDefaultBehavior` when the device has none
+  (`reports/night-d2`, D2b): the personalities drop the key and the device sets it. In `m27-mu-54` the keyboard's
+  `IOHIDEventDriver` and the tablet's `DtvUSBHIDPointer` attach, WindowServer adds their services, and an injected
+  move gives `absolute pointer event 1 (x 16396, y 16404)` and takes the cursor out of its corner.
+- **`tools/gpu/metal/DtvMetalDevice.m`** (`23599ff`): the `SIGTRAP` of `m27-mu-50`'s first WindowServer was the
+  tolerant forwarder setting a return value for `-[DtvMetalTexture didModifyData]`, a `void` method (`brk #1` in
+  CoreFoundation, `reports/night-a`): a return value is now set only for a non-void signature, and `didModifyData` is
+  implemented; `copyFromBuffer:` refreshes a no-copy buffer from the caller's pages first (a client-storage texture
+  stayed frozen as it was made); `dtvmetal_xrclamp=1` (opt-in) takes the negative and NaN half floats of an
+  RGBA16Float upload as 0 — it fired in `m27-mu-52` and the Finder's Dock tile is still half black (Q180); the surface
+  hash covers the whole row of an 8-byte-per-pixel surface. No WindowServer `SIGTRAP` in `m27-mu-52`.
+- **`kexts/DtvGraphics/DtvMobileFramebuffer.cpp`** (`dae51cf`), all off by default: `dtvswapexact=1` completes at
+  once a swap that presents nothing on layer 0 (as Apple's paravirtual display does), `dtvswapexact=2` keeps the
+  engine and adds measurement lines (`reports/night-a`: our swap accounting is innocent of the stalls); `dtvfbpid=1`
+  publishes `ProductID` as the 64-bit number `0x3141` (« A1 »): WindowServer's `Using Gestalt Model ID` 3 → 0
+  (`m27-mu-52`), the display still `(primary, Unknown)`; `dtvfbuuid=2` publishes `IOMFBUUID` as a 36-character
+  string plus a 128-byte `IODisplayEDID`: the panel is kept (`m27-mu-53`, unlike the 16-byte `dtvfbuuid=1`) and
+  CoreAnimation takes our uuid, but MenuBarAgent refuses it as it refused the fallback (Q182).
+- **The cursor plane, `dtvfbcursor=1`** (same file, commit `78ab3af`, prelink `g1-hq4`, Q184 answered): publishes
+  `CursorPlane` = 1, completes cursor-only swaps at once, and blends layer 1's BGRA cursor over the console frame with
+  a save-under, every console access one aligned 32-bit load or store — against the swap storm of `m27-mu-54`
+  (42 060 full-frame swaps once a pointer exists). Its first form (`g1-hq3`) panicked `m27-mu-56` right after swap #2
+  (`Unaligned kernel data abort`, esr `0x96000021`, a `memcpy` to the console's device memory at an unaligned
+  address). With the fix, `m27-mu-58`: 0 panic, ~9 400 swaps at T+30, almost all cursor-only and completed at once,
+  the desktop at T+40 (the Finder's bar, Dock 5 icons, the disk label), macOS's cursor following the injected move
+  and the Dock's « Finder » label on hover.
+- **Patch 0172** (`f208481`, kernel `w28`, ADR 0019, the Quarantine row of `docs/security-debt.md`): the Quarantine
+  stand-in of 0115 answered `ENOPOLICY` to libquarantine's responsibility calls — tccd's call 182 for every TCC
+  request (`(#103) Policy not found` 302 times from 67 processes in `m27-mu-52`) and WindowServer's call 180
+  (`reports/night-q`); under `dtv_permissive=1` it now answers that a process is its own responsible process, in
+  libquarantine's argument shapes only. In `m27-mu-54`: tccd's `#103` 302 → 206, and WallpaperAgent goes past TCC to
+  its store, its override probe and its extension catalog (Q179).
+- **`audiomxd` hidden in the recipe** (boot-arg only, from `m27-mu-54`, Q185):
+  `dtvhidepath=/System/Library/CoreServices/UserAccountUpdater,/usr/libexec/audiomxd` (patch 0159) — before a console
+  user exists `audiomxd` loops without pause on `No user logged in` (366 738 turns in `m27-mu-50`) and, when it starts
+  during the first WindowServer's initialization, starves it on the one vCPU and decides the boot (`reports/night-a`,
+  `night-a2`; Q183 updated).
+- **`tools.adt` / `tools.payload pack --pcie-brcm`** (`4789576`): the `/arm-io/pcie2` node (`brcm,bcm2712-pcie`, the
+  values of `bcm2712.dtsi:591-638`) that the import of 2026-12-11 had dropped; without it `DtvPCIe` says
+  `no brcm,bcm2712-pcie node, off` on the board. Off by default, every existing tree byte-identical. Tests:
+  `tests/test_adt.py`, `tests/test_payload.py`.
+- **`HIL_JOURNAL.md`** (`32d496b`) **and `docs/facts.md`:** the first two bench runs of the macOS 27.2.1 set on the
+  Pi 5 — `m27-desk-1` (the XNU banner of the macOS 27 kernel at +71.0 s, its console on HDMI, no PCIe node in the ADT)
+  and `m27-desk-2` (PCIe2 at gen2 x4 with `pciex4_reset=0`, RP1 `chip_id 0x20001927`, the two DWC3 xHCI 1.10 with 3
+  ports and 64 slots, a USB keyboard and the SSD found, the firmware honouring `ramfsaddr=0x10000000` for a 75 MB
+  payload); five rows under « The macOS 27.2.1 set on the bench unit ». The root wait ends in a panic because the
+  SSD does not hold the image: writing it is the author's step (Q186, answered in the entry above).
+- **`docs/open-questions.md`:** Q179, Q180, Q182 and Q183 updated; Q184 (the cursor plane and the swap storm), Q185
+  (`audiomxd`'s no-user loop and hiding it) and Q186 (the first macOS root on the board) opened.
+- **Bench-side only** (not in the repository): the `gpu6` base (`gpu5` + the managed `com.apple.desktop.plist` with
+  `override-picture-path`, `mission-apfs/gpu6/`) and the `gpu7c` base (`gpu6` + the DtvMetal bundle of `night-c` +
+  `dtv`'s Dock preferences with `static-only = false` and three persistent apps, `mission-apfs/gpu7c/`); the kernels
+  `w26` to `w28` and the prelinks `g1-z7`, `g1-hid1`, `g1-hid2`, `g1-hq2`, `g1-hq3`, `g1-hq4` (`g1-q1` and `g1-hq1`,
+  with Apple's Quarantine and Sandbox rooted in, built and not bootable); `work/inject-e.sh`, `work/inject-e2.sh` and
+  `work/fbshot.py`
+  (criterion (e) and its full-size captures); the Pi 5 set builder `mission-apfs/pi5/mk-pi5-set.sh` (the loader with
+  a 128 MiB payload cap, `ramfsaddr=0x10000000`, `pciex4_reset=0`, `--pcie-brcm`) and the SSD procedure
+  `mission-apfs/pi5/WRITE-SSD.md`.
+- **What failed:** `m27-mu-55` and `m27-mu-57` were stopped early (T+6, T+13) to free the QEMU slot for a newer
+  prelink, with no result; `m27-mu-56` panicked in the first cursor plane (fixed, above); the keyboard's reports
+  (Cmd-Space, letters) reach `handleReport` in `m27-mu-58` with no visible effect (no Spotlight); the managed preference is not seen as forced on 27.2.1 (`IS NOT forced`: ManagedClient never
+  populates the MCX layer, `reports/night-b10`); WallpaperAgent's catalog walk launches its eleven extensions one
+  after the other, 1 min 35 s to 3 min 45 s each, and the boot ended at six, none asked for content (Q179);
+  `dtvfbuuid=2` keeps the panel but changes nothing for MenuBarAgent, and Spotlight was lost in `m27-mu-53` to a late
+  session agent (Q182); with a pointer, WindowServer composed the cursor into full frames and starved the vCPU
+  (`m27-mu-54`, Q184); Apple's Quarantine kext cannot replace our stand-in (it needs Apple's Sandbox, and both would
+  panic on `EEXIST`, `reports/night-q`); the Finder's tile stays half black with `dtvmetal_xrclamp=1` and the disk
+  icon's image is lost in every boot (Q180).
+
+### The full desktop mission (2026-12-17, `m27-mu-38` to `m27-mu-49`, partial — the reproduction boot `m27-mu-50` is pending)
+
+Twelve boots that tried to complete the `m27-mu-37` frame (wallpaper, menu bar right side, Dock background and
+icons, « Macintosh HD » icon); the mission state and the worker reports are in the bench tree
+(`~/dev/darwintv-apple/macos27/work/mission-apfs/`: `ETAT.md`, `reports/desk-a`/`desk-b`/`desk-c`/`desk-d`/`desk-r`,
+`gpu4/RUN.md`, `gpu5/README.md`), the recipe and the per-boot table in `configs/macos-27/lab/README.md`. All the
+code changes below are **uncommitted** at writing. One entry per change. **Outcome of the four criteria:
+partial** — (a) wallpaper, (b) clock + Control Center, (c) Dock background + 3 icons: not reached; (d) the disk
+icon's image seen once (`m27-mu-47` T+35) and not held. Milestones reached: the wallpaper extensions live
+(Q179's crash fixed), the `gpu5` store is accepted, four cores start (Q181, in part), the `m27-mu-40` session
+regression fixed. The reproduction boot `m27-mu-50`: not reproduced: the first WindowServer did not take its early exit (Q153's clientless countdown), died of `SIGTRAP` at T+20, and its successors never got a user session (no Dock, no Finder); from T+30 to T+50 the framebuffer is uniformly white (`surface 7 … written back: bytes on average 255 255 255 255`); 0 `Will Dim`, 0 loginwindow crash, 0 jetsam. The `m27-mu-49` recipe is not stable: whether the first WindowServer exits early decides the boot.
+
+- **`tools.qemuboot --dtb-cpus N`** (Q181): the dumped machine DTB is dumped with `-cpu cortex-a76 -smp N` (file
+  names get a `-cN` suffix) and the kernel line's `cpus=` is set to N; `--smp < --dtb-cpus` is refused; the default 1
+  keeps the previous dump command, names and line byte for byte (8 new tests, 71 pass in `tests/test_qemuboot.py`).
+  With it, `m27-mu-41`/`45`/`46` start all four cores (`DtvCPU: 4 of 4 CPUs running`).
+- **xnu `iokit/Kernel/arm/DtvCPU.cpp`, the three SMP panics fixed** (macOS variant only; `unifdef
+  -UDARWIN_TV_KEXT_ABI_MACOSX` of the file is identical to `HEAD`): `m27-mu-39` `processor_start failed: 5` — on
+  BCM2712 the core is already booted at `ml_processor_register()` and `processor_start()` from a kext is the no-op
+  alias returning KERN_FAILURE, so `startAll()` no longer calls it and skips the cores that did not come up
+  (`w23`); `m27-mu-42`/`43` `the device tree names no PSCI conduit` — the `/psci` conduit is now looked up lazily
+  and atomically (`dtv_psci_conduit_get()`, `w24`); `m27-mu-41` `Ticket spinlock … timeout` is the kernel's
+  `ticket-lock` machine timeout under TCG, raised with `ml-timeout-lock-scale=100
+  ml-timeout-ticket-lock-scale=100` (no code; the machine-timeout boot-args of `osfmk/kern/machine.c` are
+  documented in the mission section of the lab README).
+- **xnu `bsd/kern/amfi_static.c`, `dtvsbcheck=1`** (patch 0160, Q179; ADR 0019 row already in
+  `docs/security-debt.md`): Sandbox call 2 — libxpc's `sandbox_check(getpid(), NULL, 1)`, the trap that killed the
+  seven wallpaper `.appex` of `m27-mu-37` (`brk #1`, `Configuration error: XPC service requested sandbox, but is
+  not sandboxed!`) — answers verdict 1 only for a process both entitled `com.apple.security.app-sandbox` and
+  whose executable lies in an `.appex/` or `/XPCServices/` bundle, and only under `dtv_permissive=1` with
+  `dtvsbcheck=1`. Measured in `m27-mu-40`: one `dtv: sandbox_check answered 1 …` line, 0 `dtv crash: Wallpaper*`;
+  the unrestricted verdict (which stalled the session 33 min late, `reports/desk-r`) is why the path condition
+  exists. In `m27-mu-47` the restricted verdict also removed the regression (Dock at T+20, not T+49). The
+  wallpaper itself is still not rendered: `m27-mu-49` accepts the `gpu5` store (0 `Unable to read Index`) but
+  the image extension never receives a content request (`Extension View Model Query` → `WallpaperExtensionError
+  (3)`, `reports/desk-b`) — Q179's next experiment is the `override-picture-path` managed preference.
+- **`kexts/DtvGraphics/DtvMobileFramebuffer.cpp`:** `ProductID`/`SerialNumber` 1 in `dtvAnnounceDisplayMode`
+  (an identity ours to choose; cosmetic — the display uuid did not move in `m27-mu-40`), and the display identity
+  `IOMFBUUID` (16 bytes, `d77d15b0-0001-4000-8000-000000000001`) under `dtvfbuuid=1` plus `DisplayContainerID`
+  under `dtvfbcontainer=1` (Q182): CoreAnimation otherwise computes its own fallback uuid
+  (`8859EB0C-…` in eleven boots) which `MenuBarAgent` refuses with `Unknown Display ID` ×26 per boot; with both
+  properties set at once, WindowServer disables the panel and brings up a 1920×1080 virtual display instead
+  (`m27-mu-44`/`45`), so the two boot-args are split in prelink `g1-z6`. **`m27-mu-48` closed the `IOMFBUUID`
+  route:** `dtvfbuuid=1` alone (split `g1-z6`) still disables the panel (36 lines at 1920×1080, console frozen
+  to T+30) — Q182 stays open; the final recipe (`m27-mu-49`, `g1-z6` with both gates off) keeps 1280×800.
+- **`tools/gpu/metal/DtvMetalDevice.m` — `newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:`**
+  (Q180): CoreAnimation's bufferless « client storage texture » (the 64×64 desktop icon, lost at `nil client storage
+  texture from buffer` in `m27-mu-37`) is now implemented over a no-copy buffer of the caller's pages
+  (`DtvMetalDevice.m:2339-2367`). Proof in `m27-mu-47`: 0 `nil client storage texture` (2 in `m27-mu-37`) and
+  `client storage texture 256x1 bpr 2048: …` — the path answers; the icon's image showed at T+35 but was lost at
+  T+40 for the hash reason below.
+- **`tools/gpu/metal/DtvMetalDevice.m`, `-[DtvMetalTexture copyFromBuffer:offset:bytesPerRow:]`:** the
+  buffer→texture copy now hashes every word (`rw_bytes_hash_all`) instead of a sampled one (`rw_bytes_hash`) —
+  in `m27-mu-47` the sampled hash missed the 64×64 icon's update at the window-11 recompose and the texture kept
+  an empty first copy (`reports/desk-c`, « m27-mu-47 »). Bundle C3, staged by the `gpu5` pass; in `m27-mu-49` the
+  label is drawn without the image (the icon's result on the `gpu5` base is not yet held past T+40).
+- **Bench-side only** (not in the repository): the `gpu4` base (one guest pass laying the wallpaper store
+  `Index.plist` → `Mac Blue.heic`, the per-user icon-store directories and the rebuilt arm64e `DtvMetal.bundle`,
+  `gpu4/RUN.md`), the `gpu5` base (a clone of `gpu4` plus the pass `m27-gpu5-01`: a wallpaper store whose `Files`
+  elements are dictionaries — `m27-mu-47` showed the agent decodes a dictionary there and rejects a string —
+  with `relative` = `file:///System/Library/Desktop%20Pictures/Mac%20Blue.heic`, `com.apple.wallpaper.plist` with
+  `SonomaFirstRunMigrationPerformed = true` / `StoreIndexMigrationVersion = 10` so the one-time Sonoma migration
+  cannot overwrite the store again, and the DtvMetal bundle C3; `gpu5/README.md`, `gpu5/run-gpu5.sh`), the prelink
+  builder `work/prelink/mkprelink.sh` (reproduces `g1-x.macho` at sha256 `daac0c06…` from `g1-x.json`, so
+  `g1-z5`/`g1-z6` = kernel `w25` + the rebuilt kext), the measurement tool `work/deskcheck.py` (criteria a–d on
+  the captures), and the harvest pitfall: use the full uuidtext store `work/uuidtext-27.2.1` (the `-apple` one
+  has 3 entries and leaves the composed log full of `<compose failure [UUID]>`).
+- **What failed:** four cores run stably after the `DtvCPU` fixes but the first WindowServer never exits and
+  renders nothing (the single softpipe context serialized by `rw_pipe_lock`, `DtvMetalDevice.m:169-195`:
+  command buffers of 161–288 s, `timed out fence`) — Q183 opened, the SMP route was set aside for this mission
+  (`m27-mu-47` on one core). `dtvfbuuid=1` disables the panel even alone (`m27-mu-48`) — the `IOMFBUUID` route
+  dropped, Q182 open. The `gpu4` wallpaper store was rejected (`Files[0]` must be a dictionary;
+  `DecodingError.typeMismatch`, then rewritten to `Provider = default` by the Sonoma migration, `m27-mu-47`);
+  the `gpu5` store is accepted (`m27-mu-49`: 0 `Unable to read Index`) but the extension walk fails
+  (`WallpaperExtensionError (3)` after 2–4 min) and the desktop stays black — Q179's next experiment is
+  `/Library/Managed Preferences/com.apple.desktop.plist` with `override-picture-path`. The final recipe is
+  `m27-mu-49` (base `gpu5`, prelink `g1-z6`, `dtvsbcheck=1`, one core, 55 min); its reproduction on a new clone of
+  `gpu5` is `m27-mu-50`: not reproduced: the first WindowServer did not take its early exit (Q153's clientless countdown), died of `SIGTRAP` at T+20, and its successors never got a user session (no Dock, no Finder); from T+30 to T+50 the framebuffer is uniformly white (`surface 7 … written back: bytes on average 255 255 255 255`); 0 `Will Dim`, 0 loginwindow crash, 0 jetsam. The `m27-mu-49` recipe is not stable: whether the first WindowServer exits early decides the boot.
+
+### The first desktop (2026-12-17, branch `macos-27`, Q168 answered, QEMU only)
+
+- **The first desktop of macOS 27.2.1 on our kernel is drawn** (`m27-mu-37`, base
+  `base-27.2.1-gpt-gpu3.img`, kernel `w20`, prelink `g1-x`, 1280×800, one core, 3600 s): at T+55 min the
+  framebuffer holds the Finder's menu bar, the « Macintosh HD » label and the Dock with the Finder and the
+  Trash on a black background (capture `m27-mu-37-t055.png`, bench tree, outside the repository). The recipe
+  is in `configs/macos-27/lab/README.md`. The chain of causes, each fixed and measured in one boot:
+  - **vnodes and jetsam:** the `xsmall` board configuration caps the vnode pool at `CONFIG_VNODES=1024` and
+    vnode jetsam killed daemons in a loop (388 `OS_REASON_JETSAM` code 3 in `m27-mu-30`); the new
+    `tools.qemuboot --max-vnodes N` (→ `tools.payload pack --max-vnodes` → `/defaults/kern.maxvnodes`, read
+    by `unix_startup.c` before its own cap) gives 132 096 and 0 jetsam (`m27-mu-31`).
+  - **`UserAccountUpdater` waited forever:** `loginwindow` spawns it at the session switch and waits with
+    `waitpid()` + `dispatch_semaphore_wait(DISPATCH_TIME_FOREVER)` (`reports/q168b`/`q168c`); its main thread
+    sleeps in a `mach_msg2` receive in its last plug-in (`m27-mu-33`, dumped with the new patch 0158
+    `dtvpanicname=`, `reports/q168d`). Patch **0159** `dtvhidepath=` (ADR 0019, row of
+    `docs/security-debt.md`) answers `ENOENT` to the spawn and the Dock starts (`m27-mu-34`).
+  - **WindowServer's color-matrix loop:** slot 343 `swap_set_color_matrix` answered the base class's
+    `kIOReturnUnsupported`, retried at ~50 Hz (30 195 lines in `m27-mu-33`); the rebuilt `DtvMobileFramebuffer`
+    keeps the matrix and answers success as `AppleParavirtDisplay` does: 5 lines, 567 presents in 60 min
+    (`m27-mu-35`, prelink `g1-x`).
+  - **`loginwindow` with Metal:** 2 crashes in `m27-mu-35`; `dtvmetal_procs=WindowServer` gives 0
+    (`m27-mu-36`).
+  - **display sleep:** the lab power/screen-saver preferences laid on Data by the `gpu3` guest pass keep the
+    display awake (`m27-mu-36`: `Will Dim`/`Will Sleep`; `m27-mu-37`: none).
+- **Patches 0158 and 0159 exported** (`darwintv-12377` `285c896` and `5478bd0`): `dtvpanicname=SUBSTR`
+  filters the `dtvpanicall=1` dump to the tasks of that name and prints each user thread's user pc/lr/fp
+  (0158); under `dtv_permissive=1`, `dtvhidepath=P1,P2` makes `posix_spawn()`/`execve()` of those exact paths
+  answer `ENOENT` (0159, ADR 0019).
+- **Still missing from the frame** (opened as Q179 to Q181): the wallpaper (the `WallpaperAerials`/`Dynamic`/
+  `Gradient` extensions die of `SIGTRAP` in `libxpc _xpc_main+0x450`, `reports/q168f`), the Dock's background and
+  the disk icon, and the guest still runs on one core (the loader's DTB describes only a `cpu@0` while QEMU
+  starts four, `reports/q168e`).
+
+### The screen first (2026-12-16 evening, branch `macos-27`, Q168)
+
+- **G3 is set aside, the screen comes first:** the next goal is a visible result, WindowServer composing onto
+  the framebuffer (Q168), then HID to the login window.
+- **`DtvMobileFramebuffer` measures what it presents:** `dtvPresent` logs the surface's ID, its lock and
+  unlock seeds and the number of non-black pixels among 1024 sampled (`present #N surface ID seed L/U … nonblack
+  K/1024 sample 0xRRGGBB skipped M`, IOSurface's `getSurfaceID`, `getLockSeed`, `getUnlockSeed` of 27.2.1),
+  and skips the copy of a frame whose surface, seeds and samples are unchanged. Measured with prelink `g1-u`
+  (`m27-mu-29`): 11 160 presents, all `nonblack 0/1024`, 11 137 copies skipped — the black is in what
+  CoreAnimation renders, not in the copy (`m27-mu-22`: 16 020 frames copied; `m27-mu-28`, 35 min: black, no
+  session, `SecurityAgent` refused the front).
+
+### The relaunch of 2026-12-16: the iSC container on a GPT disk — M2, M3 and M4 passed, the per-bit half of G3 measured to its walls (branch `macos-27`, ADR 0023, QEMU only)
+
+- **The wall of `mount-phase-1` is crossed (M2, `m27-mu-04` and `m27-mu-06`):** the disassembly of 27.2.1's
+  `apfs_boot_util` shows `mount_phase_one` mounts xART (role `0x100`, `/System/Volumes/xarts`) unconditionally
+  and aborts if it fails, ignoring FactoryLogs, iSC Preboot and Hardware; the iSC is an `AppleAPFSContainer` on
+  a GPT partition of type `69646961-6700-11AA-AA11-00306543ECAC` (the iBoot System Container, Q169 and Q170
+  answered). The lab now gives the disk a real iSC: `base-27.2.1-gpt.img` — p1 the iSC with a volume whose xART
+  role is set offline by `tools.rootimage/apfsrole`, p2 our container, built by `tools.rootimage/gptdisk.py`.
+  The kernel reads the GPT (`IOGUIDPartitionScheme`, `Container@2`), the guest sees `"Role" = ("xART")`,
+  `"RoleValue" = 256`, and the multiuser boot mounts xART then Data, with no panic in 12 min, `loginwindow`
+  alive, Data at `/System/Volumes/Data` (`m27-mu-06`).
+- **M3 passed (`m27-mu-04`):** `fipspost_post:229: all tests PASSED (1313 ms)`, 24 PASSED, 0 FAILED, in the
+  multiuser boot under `dtvpacpager=1`.
+- **Two more walls passed on the way to M2:** `tzinit` (`/private/var/db/timezone`, from the Data template
+  `/System/Library/Templates/Data`, copied by `pax -rw -pe -k` after `cp -Rpn` died on SIGSYS in `_fchflagsat+0x8`
+  — syscall 214 `fchflagsat`, `nosys` in `xnu-12377`, proved on `chflags` in `m27-gpu-02`; the preceding
+  `dtv quarantine: cp op 82` line was a coincidence, `m27-tpl-01`/`m27-tpl-02`; patch 0152 adds
+  syscall 214 in kernel `w12`, **exercised and proved in the guest in `m27-fcf-01` (kernel `w14`, tag
+  `pass=FCHFLAGSAT-CHECK`): `chflags uchg` → 0 with `uchg` in `ls -lO`, `chflags nouchg` → 0, `cp -Rpn` of
+  `/Library/GPUBundles` → 0, `chflags -R restricted` → 0 with `restricted` on `DtvMetal.bundle`, no
+  SIGSYS**), then opendirectoryd (`/Local/Default`
+  users/groups, owners from the template via `owners-data-dirs.tsv`, `m27-mu-05`/`m27-own-01`).
+- **G3, bit by bit, to its walls (`m27-g3-05` to `m27-g3-14`):** `/options` + the NVRAM image in the ADT start
+  AppleImage4 (`m27-g3-09`, Q171 answered; the NVRAM image is required or the boot panics
+  `IONVRAMCHRPHandler creation failed`); with bit 8 the lockdown of `__PLK_DATA_CONST`/`__DATA_CONST` is
+  deferred to just before `launchd` and Apple's own AMFI policy registers (`m27-g3-11`, Q172's state; our
+  `mac_dtv_amfi` stand-in is off under the same bit); the trust cache runtime moved after Apple's AMFI comes
+  up (`m27-g3-14`) and the AMFI kext then faults on our xnu-8796 trust cache (Q173, then answered, below).
+  `libignition` blocks when AppleImage4 runs (`m27-g3-10`, Q174, then answered, below).
+- **G3 complete, evening of 2026-12-16 (`m27-g3-16` to `m27-g3-22`, `m27-mu-14` to `m27-mu-18`):** Q173 is
+  answered (kernels `w13`/`w15`, patch 0156): query types 0 to 3 are passed to Apple's AMFI in
+  `bsd/kern/kern_trustcache.c` and `osfmk/arm/pmap/pmap.c` — the AMFI of 27.2.1 asks a type 3 the KDK header
+  ignores — and `m27-g3-22` (kernel `w16`, `dtvapplesec=14`) prints `loaded external trust cache module: 0`,
+  `__PLK_DATA_CONST and __DATA_CONST read-only now, before launchd`, and `dtv: trust cache query type 3 passed
+  to Apple's AMFI (ADR 0023)` (`m27-g3-19` to `m27-g3-21`, kernel `w14`, had answered `invalid query type: 3`
+  themselves). Q174 is answered (`reports/q174`, bench tree): `libignition` is linked into `/usr/lib/dyld`
+  and makes a single `sysctlbyname("security.mac.img4.ignition_blob")` before its first step; AppleImage4
+  registers the OID but publishes the 132-byte blob only with an iBoot manifest, its `start` stops at `root
+  power domain not yet available: 19`, and its handler would wait forever (`lck_mtx_gate_wait` with no
+  deadline, then `while (!flag) IOSleep(1)`). Provisional patch 0154 (kernel `w16`,
+  `bsd/kern/kern_newsysctl.c` `name2oid()`, a row of `docs/security-debt.md`) hides the one name under
+  `dtv_permissive=1` and `dtvignitionblob=0` (default): `m27-g3-22` prints
+  `dtv: security.mac.img4.ignition_blob hidden: …` then `libignition: 1: ignition blob not available`. **G3's
+  kernel half is complete in single-user** (`m27-g3-22`, `w16`, mask 14, `dtvpanicall=1`): root mounted, trust
+  cache up, both static segments read-only again before `launchd`, `libignition` through (steps `hello`,
+  `preboot`, `cryptex1 sniff: ignition failed: 8` as without G3), `launchd` `hello`, `*** Single-user boot ***`.
+  **G3 multi-user (`dtvapplesec=15`) is proved to `loginwindow`** (`m27-mu-17`, kernel `w17`, prelink `g1-r`):
+  `loginwindow[106]` spawned 11:37:52, alive at `launchd`'s last line 11:51:25 (13 min 33 s), probe pass
+  `20261216T194308Z` reports pid 106 `etime 08:27`. Under the same mask `WindowServer` (uid 88) crashed in a
+  loop in `m27-mu-16` (9 times in 200 s, SIGSEGV `far 0x10` in `_work_interval_instance_alloc+0x4c` ← SkyLight
+  `_SLXServer+0x440`, after `priv_check_cred(PRIV_WORK_INTERVAL)`): Apple's AMFI 27.2.1 has **no** `mpo_priv_grant`
+  — on macOS the grant of `com.apple.private.kernel.work-interval` lives in Apple's `sandbox` kext
+  (`reports/g3-privgrant`, bench tree) — and our grant lived in our AMFI policy, which bit 8 turns off.
+  Provisional patch 0155 (kernel `w18`, `bsd/kern/amfi_static.c`) carries `mpo_priv_grant` on our Sandbox policy
+  and reads the entitlement through `IOCurrentTaskHasEntitlement`; **proved and reproduced**: `m27-mu-18` (kernel
+  `w18`, mask 15) prints `dtv: privilege 1008 granted to WindowServer by com.apple.private.kernel.work-interval`,
+  then `dtvmetal[WindowServer 108]` and `[208]`; probe pass: `loginwindow` pid 105 `etime 11:22`, `WindowServer` pid
+  208 `etime 08:56`, no exit, no crash. Reproduced in `m27-mu-22` (`WindowServer[210]` from 12:27:03, alive
+  14 min 45 s at `launchd`'s last line 12:41:48; `loginwindow[105]` 17 min 18 s; 247 `dtvmetal` lines);
+  non-regression without G3 on the same kernel `w18` in `m27-mu-20`. **WindowServer under full G3, with Metal:
+  proved.** **Q177 answered** — the root-mount race is a deadlock in the `IOBSD` matching pass: APFS's
+  `is_arv_enabled()`, at the iSC container's start, waits `resourceMatching("IOBSD")` with no timeout **while
+  holding APFS's global mutex**, and the `IOResources` pass triggered by `IOBSD` starts its candidates (all of
+  null score, catalog order) `AppleMobileFileIntegrity`, then `com_apple_filesystems_apfs` (whose `start` →
+  `apfs_sysctl_register` takes that mutex), `IOSurfaceRoot`, `AppleImage4`…; under G3 the AMFI and AppleImage4
+  of Apple lengthen the pass, and if the container takes the mutex before APFS's `start` the cycle closes
+  (`!BSD`, `Still waiting for root device`, panic `Failed to mount root device` in `m27-g3-16/17/18`,
+  `m27-mu-14/15/19/21`). Settled by the `dtvpanicall=1` dump of `m27-mu-19` (50 threads, patch 0153 in `w17`;
+  `reports/q177/RAPPORT.md`, bench tree). **No kernel patch for Q177: the fix is the order of the pass** — the new
+  `tools.prelink --probe-score BUNDLE_ID:IOClass=N` poses `IOProbeScore` in one personality (IOKit sorts the
+  candidates by descending score); prelink `g1-t` = `g1-s` + `--probe-score
+  com.apple.filesystems.apfs:com_apple_filesystems_apfs=1000`. **Measured:** before, 4 G3 multiuser boots of 8
+  blocked (`m27-mu-14`, `15`, `19`, `21`); after, `m27-mu-23` to `m27-mu-27`: root mounted **5 of 5**,
+  `apfs_sysctl_register` before `is_arv_enabled` in all five, 4 reaching `loginwindow` with the grant and
+  `DtvMetal`. The fifth (`m27-mu-24`) panicked **after** the root mount on `Non-monotonic time: last_dispatch …
+  @sched_prim.c:813`, a first in the lab's logs, while the host ran a prelink and tests: **Q178 opened** (watch;
+  hypothesis: host load with `-smp 4`).
+- **`tools.prelink --probe-score BUNDLE_ID:IOClass=N`** (2026-12-16, for Q177): poses `IOProbeScore = N` in
+  that one personality of the emitted `__PRELINK_INFO` (repeatable; a triple that matches no personality is an
+  error, like `--drop-personality`), so IOKit sorts the candidates of one matching pass by descending probe
+  score. Six tests in `tests/test_prelink_probe_score.py`, the report key `probe_scores`.
+- **M4 proved and reproduced (`m27-mu-12`, `m27-mu-13`, Q175 answered):** Metal 27.2.1 discovers
+  `IOServiceMatching("IOAccelerator")` → `MetalPluginName` → `_gpu_bundle_find_trusted`
+  (`/Library/GPUBundles/<name>.bundle` then `/System/Library/Extensions`) and requires
+  `rootless_check_trusted_class(path, "KernelExtensionManagement")` via `__mac_syscall("Sandbox", 2)`
+  (`security/mac_dtv_rootless.c`); our silent "not trusted" answer kept Metal from trying the bundle
+  (`m27-mu-08`, `m27-mu-09`). With kernel `w12` (patch 0151, row in `docs/security-debt.md`), under
+  `dtv_permissive_on()`, paths under `/Library/GPUBundles/` or `/System/Volumes/Data/Library/GPUBundles/` answer
+  trusted (`dtv: rootless KernelExtensionManagement answered trusted for /Library/GPUBundles (ADR 0019)`). On
+  `base-27.2.1-gpt-gpu2.img` (`DtvMetal.bundle` in `/Library/GPUBundles`, `libdtv-air` in `/usr/local/lib`,
+  1280×800, `dtvmetal_software=1 dtvmetal_generic=1 dtvmetal_fc=1`), `DtvMetal` loads in `WindowServer` and
+  compiles CoreAnimation pipelines on softpipe (`com.apple.coreanimation.PBGRA_…`: `fixed_vert_lph_*` +
+  `fixed_frag_lph_cpf`, specialised): in `m27-mu-12` `WindowServer[108]` exits 0 after 59 s (Q153),
+  `WindowServer[206]` lives 11 min 05 s (315 `dtvmetal` lines with 108) and `loginwindow[105]` 13 min 32 s, with
+  no exit and no `dtv crash`; reproduced in `m27-mu-13` (18 min: `WindowServer[108]` then `[233]`, 90 `dtvmetal`
+  lines each; probe `20261216T182428Z`: `loginwindow` pid 104 `etime 07:07`, `WindowServer` pid 233 `etime 03:59`;
+  at `launchd`'s last line, 12 min 22 s and 15 min 32 s, no exit or crash). The screen stays **black** (all zeroes
+  at RAM-file offset `0x23f000000 − 0x40000000 = 0x1ff000000`, Q176 partially answered, `qemufb read` not fixed
+  yet; Q168 remains open).
+- **Committed on 2026-12-16:** the kernel changes as patches 0148-0157 (`darwintv-12377` `c78b2a9..77f95f6`: the deferred
+  lockdown and the AMFI wait, `mac_dtv_amfi` off under bit 8, the early trust cache runtime with deferred
+  interface checks and static cache load, `mac_dtv_rootless` approving `/Library/GPUBundles` under
+  `dtv_permissive`, syscall 214 `fchflagsat`, `dtvpanicall=1` (its first draft fixed in `w17`), the
+  `security.mac.img4.ignition_blob` OID hidden under `dtv_permissive` (0154), `mpo_priv_grant` carried by our
+  Sandbox policy (0155), trust-cache query types 0 to 3 passed to Apple's AMFI (0156), and `dtvpanicafter=N` (0157);
+  kernels w7-w18, prelinks g1-h to g1-t) and the
+  host tools `tools/rootimage/gptdisk.py`, `tools/rootimage/apfsrole.py`, `tools/adt/nvram.py` with their tests.
+  The lab scripts of the relaunch stay in the bench tree (`work/mission-apfs/`, `work/`), cited in
+  `configs/macos-27/lab/README.md`.
+
+### The volume group of APFS, the wall of `mount-phase-1`, the `dtvapplesec` mask (2026-12-16, branch `macos-27`, ADR 0023, M1 and the per-bit half of G3)
+
+- **Reached under QEMU (`m27-vg-08`, `m27-g3-01` to `m27-g3-04`, `m27-mp-04`):** the System and Data volumes of
+  the 27.2.1 restore image are one APFS volume group, bound in the guest by our user client's
+  `methodContainerVolumeGroupAdd` (selector 41) and checked file by file on the host — and Apple's own corecrypto
+  kext starts in our prelinked kernel, its FIPS self-test too, the boot reaching the shell with no `-2074`.
+- **The volume group (M1, `m27-vg-08`):** `scripts/apfs-guest-pass.sh` clones the image (`cp -c`), stages
+  `dtv-apfsvg` into `Preboot/<GROUP>/dtv/`, runs `getrole 0`/`getrole 1` (roles 1 and 64), `vgadd` (`kr=0x0`,
+  group UUID `2729E29D-DF02-4E4B-89CF-6E5159EA36B6` — the group takes the Data volume's UUID), the `chown`s of the
+  36 manifest paths and the Preboot group directory, then `halt`. The check reads the result back with
+  `diskutil mount readOnly -mountOptions owners`; all 36 entries are as asked (`/Applications`, `/Users`,
+  `/private`, `/Library`, `/System/Library/*`, `/usr/local` at `0:0 0755`; the account's tree at `501:20`; the
+  kext's cache and `com.apple.SetupAssistant.plist` at `0:0`). Without `-mountOptions owners` the check is a lie:
+  APFS mounts `noowners` and every file reports the mounting user.
+- **M2 is blocked, and the log says where:** `launchd`'s boot task `mount-phase-1` (`/sbin/mount -P 1`, Apple's
+  `apfs_boot_mount`) mounts Preboot, then fails on the Update volume at role `c0` (ignored) and dies on the xART
+  volume: `get_apfs_node:351: Timed out waiting for node with role 5 on
+  69646961-6700-11AA-AA11-00306543ECAC`, `mount_by_role:409: failed to get path for role 256 on iSC`, then
+  `SIGABRT` and a kernel panic on the boot task's failure (`m27-mu-01` to `m27-mu-03`). The registry of a boot
+  says the volumes *are* published with their roles (`Role` `("System")`/`("Data")`, `RoleValue` `1`/`64`,
+  `m27-mp-04`), so the step needs the internal storage controller's APFS partition, not the root device (Q169,
+  Q170).
+- **The `dtvapplesec=` mask, bit by bit (patch 0147):** bit 1 lets corecrypto's kext start — its FIPS
+  self-test runs in the prelinked image and the boot goes on (`m27-g3-01`); bit 2 lets AppleImage4's kext start,
+  which registers its policy and then takes a null read (`m27-g3-02`); bit 8 makes both AMFI stand-ins stand down
+  and Apple's own start then faults in the kernel's static region (`m27-g3-03`, Q172); bit 4 alone panics
+  `image4 interface not available` in the trust cache's runtime (`m27-g3-04`, Q173). The full G3 gate stays open:
+  it needs the multiuser boot that M2 blocks.
+- **Also in the tree:** `CONFIG_FIRMLINKS=1` for the macOS variant only (patch 0146) — without it the
+  guest's mount of Data panicked on `vnode_setasfirmlink`'s `ENOTSUP` (`m27-vg-04`); `/chosen/osenvironment = main`
+  in `tools/adt`'s list for Apple's kexts (it removes `hw.osenvironment`'s `EINVAL` lines, nothing else).
+
+### Apple's whole system on APFS boots to a shell, the PAC traps down by 99.7% (2026-12-15, branch `macos-27`, ADR 0023, gates G1 and G2)
+
+- **Reached under QEMU, in single-user mode (`m27-g1-07`, `m27-g2-01`):** Apple's APFS mounts the System volume of
+  the 27.2.1 restore image, unmodified, read-only, from our virtio disk (`DtvVirtioBlock`, a kext of ours),
+  `launchd` mounts Preboot, dyld maps the shared cache of the OS cryptex, and the shell answers: `sw_vers` gives
+  27.2.1 (26B131). With `dtvpacpager=1` (patch 0143) the first report of the trap counters gives 5,402 PAC traps
+  against 1,925,072 without it, the disk keeping Apple's bytes. Data is not mounted yet (no volume group), so the
+  boot stops at single-user.
+- **What it took:** the virtio-mmio register table of `DtvVirtioBlock` set to the specification's modern layout
+  (the features were refused, `m27-g1-02`) and the capacity read in two 32-bit words under `ConfigGeneration`;
+  patch 0144, the unsealed System volume mounted with `rootauth=0` and `CSR_ALLOW_UNAUTHENTICATED_ROOT` (a row of
+  the security debt; `m27-g1-03` panicked); patch 0145, macOS's Preboot path for the shared cache (`m27-g1-05`);
+  the Preboot volume's group directory, which libignition opens, now made by `scripts/mkapfs-macos.sh`
+  (`apfsdisk volume-uuid`, key `preboot_group_uuid`).
+- **Read along the way:** Apple's Sandbox cannot be a root while our stand-ins run: its start calls Apple's AMFI,
+  which registers the AMFI interface our stand-in already holds ("AppleMobileFileIntegrity interface already set",
+  `m27-g1-01`); the G1 prelink leaves Sandbox and Quarantine out.
+
+### macOS 27's login completed, the Sandbox stand-in's extensions, the display that slept (2026-12-15, branch
+`macos-27`, L9's eighth increment)
+
+- **Reached under QEMU (`m27-b79` to `m27-b87`):** `WindowServer` keeps one pid for the whole boot with `-debug`
+  (Q153), the screen saver's timer is disarmed and `loginwindow` no longer dies on the lock screen (Q163, Q167's
+  first half). `containermanagerd` answers its clients once the configuration plists of `ContainerManagerCommon`
+  are in the root (Q164, `823f532`). The kernel's policy named "Sandbox" is a stand-in that answered `ENOENT` to the
+  issue of an extension, then to its consumption: patches 0135 (`93bc7c2`) and 0136 (`7e579b5`) answer both with a
+  token of ours under the permissive profile (ADR 0019, two rows of the security debt; Q166). From `m27-b83` the
+  automatic login goes to the end and the session of uid 501 opens; from `m27-b84` the root is 500 MiB larger and
+  the boot's unified log is whole. `xprotectd`, `nsurlsessiond` and `coreduetd` no longer loop (Q165). From
+  `m27-b85` the wallpaper's agent starts with the session and from `m27-b86` it lives to the end of the boot, the
+  services the session asks for answer (linkd, dmd, FileProvider, fontd), and the Dock finds its design library.
+  From `m27-b87` the root holds the 33 fonts of a Latin desktop, ExtensionKit's extension points, the models of
+  `dmd` and the directories of the four frameworks of the icons: `Finder` no longer dies on a font, `dmd` and
+  `iconservicesagent` no longer abort, and the five agents and `WindowServer` keep one pid without a crash record.
+  **B1 to B4 of the desktop are still open:** the verifier answers `not-desktop`; under TCG the session's agents
+  have not drawn by T+35 (`m27-b87`), the bands of the Dock and a line of text being the most drawn so far
+  (`m27-b84` to `m27-b86`, Q168). **The work is paused since 2026-12-15 (`NEXT_TASK.md`).**
+- **Read along the way:** `copyinstr` of this xnu stores through its last argument before anything else (the first
+  kernel of 0136 panicked in `m27-b82`); SkyLight's display power policy sleeps the display ten minutes after the
+  last input (Q167); the closure follows code, so a framework's `Resources` are not in the root unless a tree asks
+  for them (ContainerManagerCommon, CoreDuet, PeopleSuggester, CoreUI, ExtensionFoundation, the fonts, the extension
+  points, the icons' frameworks).
+- **Lab workarounds, each a boot tag:** `windowserver-debug.edits` (`wsdebug=NO-COUNTDOWN-LAB`), `prefs/`
+  (`screensaver=OFF-LAB`, `displaysleep=OFF-LAB`), `xprotectd.edits` (`xprotectd=NO-RELAUNCH-LAB`, a row of the
+  security debt), `nsurlsessiond.edits` (`nsurlsessiond=THROTTLED-LAB`), the trees of `include-trees.txt`
+  (`coreduet=TREES-LAB`, `cmconfig=TREES-LAB`, `peoplesuggester=TREES-LAB`), the session probe without the images of
+  `opendirectoryd` and with `df` (`odimages=OFF-DF-LAB`), the root's size (`rootsize=10400M-LAB`),
+  `wallpaperagent.edits` (`wallpaperagent=RUNATLOAD-LAB`), the trees of CoreUI and ExtensionFoundation
+  (`designlib=TREES-LAB`), the five LaunchAgents (`agents=LINKD-USERACTIVITYD-DMD-FILEPROVIDER-FONTD-LAB`),
+  `fonts.txt` (`fonts=LATIN-33-LAB`), the extension points and `DeviceManagement` (`appexpt=TREES-LAB`,
+  `dmd=TREES-LAB`) and the four frameworks of the icons (`icons=TREES-LAB`).
+
+### macOS 27's first session of a user, and what keeps the desktop from drawing (2026-12-15, branch `macos-27`, L9's
+sixth and seventh increments)
+
+- **Reached under QEMU (`m27-b76`, `m27-b77`, `m27-b78`):** Q157 is answered: with three words of the recipe in the
+  PlistFile module of Open Directory (`sepguard.edits`, under `dtv_permissive=1`) `opendirectoryd` survives the
+  verification of the password. Q160's cause: the lab root had 12 of the 40 home folders a Mac's Data volume holds
+  for its system accounts, and a daemon without a home exits before it answers, which left ASL's synchronous
+  MessageTracer call without a reply and `loginwindow` on ASL's lock; with the 28 folders (`68345f5`) and the
+  account's `Library/Keychains` (`a0abf4d`), `m27-b77` opens the session of uid 501. Q162: `Dock`, `AirPlayXPChelper`
+  and `analyticsd` aborted on libxpc's code requirement check because no policy named "AMFI" answered
+  `__mac_syscall`; patch 0134 (`ae17e6b`) stands in, and in `m27-b78` `Dock`, `Finder`, `SystemUIServer` and
+  `ControlCenter` run for the whole session with one pid each. **B1 to B4 of the desktop are still open:** the frame
+  stays black, `WallpaperAgent` exits with 1 (Q164), and the screen saver's idle timer locks the session after
+  twenty minutes without input (Q163).
+- **Read in `m27-b78`:** `SkyLight` arms its 5 s countdown only without `-debug` (Q153's lever, `windowserver-debug.edits`);
+  `loginwindow` takes the idle time from `com.apple.screensaver` and arms no timer for 0; a daemon left out of the
+  image moves its loop to its client (`cloudd` retried `nsurlsessiond` 8161 times); Q165 lists the daemons launchd
+  relaunches on this root and what each lacks.
+- **Lab workarounds, each a boot tag:** `push-off.edits` (`7341edd`: `apsd`, `mobileactivationd`), `loops-off.edits`
+  (`66bcc1c`, `a6b5cbd`: `contextstored`, `airportd`, `digest-service`), `windowserver-debug.edits` (`a6b5cbd`),
+  `prefs/` (`a6b5cbd`, the screen saver off); patch 0134 and the SEP guard are rows of the security debt.
+- **Tools:** `tools.rootimage.plistedit` appends to an array (`append`, `28a427f`).
+
+### macOS 27's login window: the agent Apple signed, an account, an automatic login that verifies its password
+(2026-12-14/15, branch `macos-27`, L9's third to fifth increments)
+
+- **Reached under QEMU (`m27-b65` to `m27-b74`):** `storagekitd` initialises its manager, `loginwindow` starts
+  `SecurityAgent` (Q146), the agent finds AppKit's resources (Q150), `authd` accepts the agent and `authorizationhost`
+  because the recipe keeps Apple's signature on their three trees (Q151), `AppSSODaemon` no longer aborts (Q152:
+  `/chosen/boot-uuid` in the payload, `tools.qemuboot --boot-uuid`), the login screen finds SF Symbols (Q154), and the
+  agent tries the automatic login: `authorizationhost` verifies the password of `dtv` ("Authentication succeeded").
+  **No session opens yet:** `opendirectoryd` dies once of SIGSEGV in every boot that reaches the mechanism (Q157) and
+  the agent then dies in the avatar of the user list (Q158).
+- **Read in `m27-b75`:** Q157's cause. The daemon dies the moment a password is verified: on a root that is not
+  APFS the SecureToken context of the PlistFile module is NULL ("SecureTokens are not supported for
+  '/private/var/db/dslocal/nodes/Default' (root_device), requires APFS") and the module's
+  `_sepCredential_list_credentials` ends with a tail call on it without a NULL check; PAM answers 10002 and the
+  automatic login loses its reply. The kernel's exec loads the arm64e slice of subtype 2 of a universal file, never
+  its `arm64e.x1` slice: a reading tool that took the last arm64 slice had hidden three real frames.
+- **Added:** `--code-edits` in `scripts/mkroot-macos.sh`, `tools.rootimage/codeedit.py` and
+  `configs/macos-27/lab/sepguard.edits` (`9dd240a`): a lab workaround of Q157 (tag
+  `sepcredentials=NULL-GUARD-LAB`), three instruction words written by the recipe between the rewrite and the
+  signature, only where Apple's words are as the file says; the password is verified as Apple's code verifies it.
+  To measure in `m27-b76`. The avatar's five trees do not lift Q158: in `m27-b75` the agent dies of the same
+  SIGSEGV four seconds after the user list, after AvatarKit's "Shared cache is not writable" and
+  "`perAppCacheIsWriteable` failed".
+- **Added:** patch 0133 — with `dtvsha3=1`, `eor3`, `bcax`, `rax1` and `xar` of FEAT_SHA3 are emulated at EL0 on a
+  core without the feature (QEMU's `cortex-a76`; whether the Pi 5's A76 has it is Q102). `SecurityAgent` of 27.2.1
+  died of SIGILL on `eor3.16b` in `vImage` (Q155).
+- **Added:** patch 0132 — with `dtvexit0=1` the exits of status 0 are traced for `dtvexit` and `dtvtrace`: the early
+  `exit(0)` of `WindowServer` is SkyLight's own five-second countdown (Q153, open: B3 wants one pid).
+- **Added:** `--apple-signed` in `scripts/mkroot-macos.sh` and `configs/macos-27/apple-signed-trees.txt` (`6028155`,
+  `064421f`); `tools.qemuboot --boot-uuid` (`1a4c116`); `tools.payload pack --boot-uuid` and
+  `scripts/mkcard-macos.sh --boot-uuid` (`d4de5b4`).
+- **Changed:** `configs/macos-27/include-trees.txt` names more directories whose code is in the dyld cache and whose
+  `Resources` are not: the AccountPolicy helper, `AccountPolicy.framework` (the authentication allowed, as on the
+  13.5 route), AppKit and seventeen frameworks the agent links (`f19a0c7`), `Cocoa`, `DiskManagement` and
+  `StorageKit` (`190ab93`), `SFSymbols.framework` with the two `CoreGlyphs` links (`edd62fc`), and the avatar's five
+  trees, `AvatarKit`, `AvatarKitContent`, `VFX`, `VFXAssets`, `VFXBase` (`f658198`).
+- **Added:** `configs/macos-27/lab/logs-dirs.txt` and `logs-owners.tsv`: the Data template's directories under
+  `/Library/Logs` and `/Library/CoreAnalytics` in the lab root (`1b23579`); the lab README's merge commands read with
+  `grep -h` (`5c5e27b`, with a test).
+- **Fixed:** the session probe wrote one pass per boot from `m27-b70` to `m27-b74`, cut after `vm_stat`, because
+  `sysctl hw.memsize vm.swapusage` never returns (Q156): the summary of the watched processes now comes before the
+  measures, which are limited to five seconds each, and the probe writes the images mapped in `opendirectoryd`
+  (`4367f0f`).
+
+### macOS 27's first kernel: `xnu-12377.121.6` to the `launchd` of macOS 27.2.1 (2026-12-13, branch `macos-27`)
+
+- **Reached under QEMU (L9, `m27-b61`):** the route's first frames — `WindowServer` presents through
+  `DtvMobileFramebuffer` (#1 to #18900 in 660 s) and no longer aborts. Q144 answered: QuartzCore asserted
+  "metallib_url != nil" (`ogl_metal.mm`:4076) because its `default.metallib` was not in the root; the recipe's
+  `configs/macos-27/include-trees.txt` now carries `QuartzCore.framework/` and `MetalPerformanceShaders.framework/`,
+  and the lab line the 13.5 route's `dtvmetal_software=1 dtvmetal_generic=1 dtvmetal_fc=1`.
+- **Reached under QEMU (`m27-b63`, `m27-b64`):** `loginwindow` passes AppKit's appearances (`SystemAppearance.bundle`
+  in `include-trees.txt`; Q145 opens on what it waits for next), and `IOTimeSyncClockManager` registers (Q141
+  answered).
+- **Added:** `DtvNullEthernet`, a third class of `kexts/DtvGraphics` — an `IOEthernetController` with no device behind
+  it, a locally administered MAC (`dtvether_mac=`), `kIONetworkFeatureNoBSDWait`; `tools.kexthdr generate
+  --pure-name SLOT=SYMBOL` (tests in `tests/test_kexthdr.py`) for a pure slot no Apple subclass implements.
+- **Reached under QEMU (L9, resumed, `m27-b57` to `m27-b60`):** the check-ins to the launchd services are
+  accepted again — patch 0131 (macOS variant, under `dtv_permissive=1`, ADR 0019: `mach_port_is_connection_for_service`
+  answers "nothing to check" while no Sandbox message filter is registered) gives 0 bogus check-ins, 0 handshake
+  failures and "Handshake successful with 105" (`m27-b59`, `m27-b60`); Q140 and Q142 answered, the lab workaround
+  `membership-off.edits` removed. `WindowServer` reaches "initialization complete", activates the Metal
+  compositor (`DtvMetal`) and calls `swap_begin_gated` four times — the route's first swaps — but submits none
+  and aborts on its own HID services (Q144). The boot's `os_log` is read after the boot (Q143).
+- **Added:** `scripts/harvest-boot.sh` with `python -m tools.qemuboot harvest|logarchive` (tests
+  `tests/test_qemuboot_harvest.py`) and patch 0130 (`dtv_mock_rw=1`, QEMU only: the RAM disk is written in place
+  in QEMU's RAM file, and the host reads the root the guest wrote — as a `.logarchive` for `log show --archive`);
+  `python -m tools.uuidtext build|lookup` (tests `tests/test_uuidtext.py`), which generates the unified log's
+  format-string store from macOS's own files (on `m27-b57`'s archive, the uncomposed messages fall from 735738 to
+  1928); `tools.rootimage.plistedit` with `scripts/mkroot-macos.sh --plist-edit`/`--owners` (tests
+  `tests/test_rootimage_plistedit.py`) and the lab inputs of `configs/macos-27/lab/`: no root image is changed by
+  hand any more.
+- **Changed:** the prelink closure of `kexts/README.md` adds `--root com.apple.plugin.IOgPTPPlugin` (33 modules,
+  0 unresolved) — `IOTimeSyncDaemonService` lives in that plug-in, not in `IOTimeSyncFamily` (Q141's first cause).
+- **Reached under QEMU (L9, first increment):** 27.2.1's graphics families, `IOTimeSyncFamily` and our
+  `DtvGraphics` (ported to 27's collection) load and start under our kernel with no panic, and `WindowServer` opens
+  our display and reads its mode (`m27-b52`); it then waits on `runningboardd`. Two lab workarounds made that boot
+  (Q140, `opendirectoryd`'s membership; Q141, TimeSync's clock manager); neither is in the recipe.
+- **Paused (L9):** `WindowServer` then waits on RunningBoard's handshake (Q142), and no way to read the daemons'
+  `os_log` works yet (Q143); the next session starts with the logs and one hypothesis common to Q140 and Q142.
+- **Added:** `tools.prelink --data-word` (a word of `__text` read as data, copied unchanged); patch 0129 (twelve
+  kernel names 27.2.1's kexts bind that xnu-12377 has not, as stand-ins that answer as an absent feature).
+- **Changed:** `kexts/DtvGraphics` targets macOS 27.2.1's collection (slots and offsets read again;
+  `tools/kexthdr check` 0 mismatches); `scripts/build-kext.sh` passes `-DPRIVATE`; patch 0105 quotes the path of
+  the `*at` calls; `configs/macos-27` carries the sandbox profiles and `/bin/sh`.
+- **Reached under QEMU:** our patched `xnu-12377.121.6` mounts a macOS 27.2.1 root (the restore RAM disk's
+  tree, rewritten for no PAC, on HFS+) and starts its `launchd`, which runs its boot tasks and spawns
+  `syslogd` and `restored_external` (`m27-a5`). Note:
+  [docs/research/2026-12-13-macos-27-first-kernel.md](docs/research/2026-12-13-macos-27-first-kernel.md).
+- **Changed:** the patch series is rebased onto `xnu-12377.121.6` (clone branch `darwintv-12377`): 104
+  patches carried under their numbers, 15 not carried (their reasons in `docs/patches.md`), and new
+  patches 0120 to 0124 (the published pmap's missing prototype, a SHA-512 of the kernel's own,
+  `security.mac.lockdown_mode_state_public`, `sb` at EL0, the whole user space of the pmaps in the variant).
+  `scripts/build-xnu.sh`, `scripts/xnu/deps.sh`, `scripts/fetch-xnu.sh` and the Makefile's `XNU_VERSION`
+  target `xnu-12377.121.6`, with a platform switch (MacOSX for Apple's configurations, iPhoneOS for ours)
+  and stand-ins for the headers only the KDK ships; its dependencies live in `third_party/xnu-deps-12377`.
+- **Added:** `python -m tools.pacstrip.cache --layout` and an extended `--census`
+  (`tools/pacstrip/census.py`) for macOS 27's cache of 80 files and slide info 5; the reader, the rewrite
+  and `tools.pacstrip.codesign` work on that layout (a copy of macOS 27.0.1's cache rewritten and re-hashed).
+- **Fixed:** `tools.qemuboot`'s kernel window left out the top GiB of the guest's RAM (Q134).
+- **Reached under QEMU, on 27.2.1's system volume** (after the author allowed the AEA key, Q132): a root made
+  by `scripts/mkroot-macos.sh` from the decrypted system volume and cryptex; `dyld` maps 27.2.1's 7.18 GiB
+  cache in the variant's 8 GiB region, `launchd` lives (`m27-b4`), every boot task passes, and the core
+  daemons run for 15 minutes with no panic (`m27-b11`). New patches 0125 (8 GiB shared region), 0126 (16 GiB
+  of kernel address space for zones), 0127 (authenticated pointers of the cache slid without ptrauth); 0124
+  now gives the whole 39-bit user space of BCM2712's pmaps. Questions Q137 to Q139.
+- **Fixed:** the intermittent "thread_invoke: preemption_level 1" panic (Q138): patch 0036's kernel PRNG
+  took a mutex where `xnu-12377` draws random numbers with preemption disabled; it now takes a spinlock with
+  interrupts masked. Patch 0128 makes a panic print the panicking thread's backtrace; the dormant stand-in of
+  0087 calls `ipc_port_alloc()` with `xnu-12377`'s prototype.
+- **Added:** `tools.rootimage.datatemplate` (the Data template's files, the local directory node and
+  `/etc/master.passwd` as reconstructions, Q139, and the `/sbin/mount` stand-in) and
+  `configs/macos-27/launchagents.txt` (20 LaunchAgents of a session): the root of `m27-b27` is made by the
+  repository's tools alone and behaves as the lab's. The agents wait for a session (`WindowServer`).
+- **Changed:** patch 0128 prints the panic backtrace only with `dtvcrash=1`; without it the panic path is
+  Apple's (`m27-b25`, `m27-b26`; a row of `docs/security-debt.md`).
+- **Added:** `tools.rootimage.closure --also-root --cache` (lot L8, second increment): the SystemOS cryptex's
+  files beside the volume's, and every listed Mach-O's dylib dependencies the dyld cache does not hold. With
+  them and `configs/macos-27`'s new trees (ICU, AccountPolicy, the login chain), every account lookup answers,
+  the ten `exit(78)` services spawn and `loginwindow` stays up (`m27-b24`; `/etc/master.passwd`, like the
+  local node, is a reconstruction, Q139). The next wall is `WindowServer`.
+- **Added:** `tools.rootimage.closure` (the files a root needs for its launchd services) and
+  `configs/macos-27/` (lot L8, first increment): with all LaunchDaemons' programs and bundles, 69 services
+  run (`m27-b19`).
+- **Measured:** macOS 27.0.1's cache asks for 6.90 GiB of shared region (7.40 with its slide) against
+  `xnu-12377`'s 6 GiB, and the variant's region is to grow to 8 GiB (Q133); the instructions the A76
+  lacks, counted; Apple's published VMAPPLE configuration compiles but does not link without the KDK's
+  binary library; 27.2.1's system volume and cache are AEA-encrypted (Q132: the author allowed the key).
+
+### The 13.5 route frozen, the next route opened (2026-12-13)
+
+- **Decided:** [ADR 0022](docs/decisions/0022-macos-27-on-xnu-12377-on-a-branch.md) — the 13.5 route frozen at
+  its QEMU state (tag `macos-13.5-frozen`); the next route is macOS 27.2.1 on `xnu-12377.121.6`, on the branch
+  `macos-27`; points 1 to 4 of ADR 0021 amended. The analysis behind it:
+  `docs/research/2026-12-13-next-route-macos-27.md`.
+- **Removed:** patch 0112, by its revert, patch 0119 (its row of `docs/security-debt.md` raised; the session
+  still opens without it, `m5-v27a`; the default build 0148 unchanged against `kernel.default-0140`); the
+  tvOS-only Metal build (`scripts/build-metal.sh`, its test, `tools/gpu/metal/Info.plist` and the triangle
+  test); the old bench scripts (`publish-netboot.sh`, `flash-payload.sh`, `power-cycle.sh`,
+  `serial-capture.sh`) and the Makefile targets `publish-netboot` and `hw-smoke`; `scripts/build-loader.sh`;
+  `configs/pi5/config-payload.txt`, `configs/pi5/eeprom-netboot.conf`; `.env.example`.
+- **Changed:** the tvOS route's pages moved to `docs/archive/`, with the `NEXT_TASK.md` boxes of 2026-12-11 to
+  2026-12-13; ADR 0003 and ADR 0011 superseded by ADR 0016; `docs/ipsw.md` rewritten for macOS 13.5's
+  restore image; the bench pages point at `hil_tools`; `README.md`, `STATUS.md`, `ROADMAP.md`,
+  `ARCHITECTURE.md`, `docs/ai-handoff.md`, `docs/index.md` and `NEXT_TASK.md` describe the freeze; ADR 0019's
+  status says it is implemented.
+- **Fixed:** `README.md` and `docs/ai-handoff.md` no longer say that no security subsystem is made permissive
+  (ADR 0019 does, each relaxation listed); `THIRD_PARTY_LICENSES.md` and `NOTICE` state what is imported from
+  HakiOS (its MIT licence reproduced), Mesa and Apple's msdosfs; `tools/gpu/air/air_metal.h` carries its notice;
+  the links to `Vincas94/darwintv` are gone from `pyproject.toml` and the docs, and `CITATION.cff` credits
+  DarwinTV as a reference.
+
+### Mission 3, the open session (2026-12-13, QEMU only)
+
+- **Added:** `tools.rootimage.account` (with its tests) and `configs/macos-account.conf`, writing the lab
+  account `dtv` (a dslocal record, a home folder, automatic login through `com.apple.loginwindow.plist` and
+  `/private/etc/kcpassword`) via `scripts/mkroot-macos.sh --account` (Q124; row in `docs/security-debt.md`);
+  the Data template `System/Library/Templates/Data` as an overlay source of the recipe, after the OS volume;
+  the `AccountPolicy.framework` bundle tree added with `--account`; patch 0116 (the macOS variant's Sandbox
+  stand-in publishes `security.mac.sandbox.sentinel`; not a relaxation, no row of `docs/security-debt.md`).
+- **Fixed:** securityd's MDS — every atomic write of Security.framework failed for want of the sandbox sentinel
+  (`_amkrtemp` returns NULL with ENOENT without `security.mac.sandbox.sentinel`), securityd aborted at start
+  with `load cssm failed: -2147414013/-1`; with patch 0116, 0 crashes (`m5-v25n`). The login chain's walls:
+  Open Directory's refusal without the AccountPolicy helper (`m5-v25c` to `m5-v25d`), the system keychain
+  check (`/usr/libexec/security-checksystem` and its four programs, `m5-v25o` to `m5-v25p`), PAM's modules
+  and `pam.d` (`m5-v25p`).
+- **Result:** the user `dtv` logged in, the frame showing the Finder's menu bar, the startup volume's label
+  "DarwinTV" on the desktop and a Finder alert (`m5-v25u`; image `root-mac-v52.img`, kernel `kext-0139a.macho`;
+  Q124 answered, Q125 and Q126 opened; the PNG stays outside the repository). Dock and ControlCenter still loop
+  on SIGTRAP.
+- **Fixed:** `WindowServer`'s abort and then SIGSEGV in MetalPerformanceShaders once the Dock is alive: the
+  whole `MetalPerformanceShaders.framework` tree of the OS volume in the image (its `default.metallib` files are
+  not in the dyld cache), and `DtvMetalCommandBuffer` declaring `MTLCommandBuffer` at load time so MPS accepts
+  our command buffers (`m5-v25v` to `m5-v25y`; Q125 answered).
+- **Result:** `m5-v25y` — no `WindowServer` crash and no exit in 7 minutes, 10,020 presents, and the Dock drawn
+  (Finder's menu bar, ControlCenter's clock, the pointer, the Dock with "?" placeholders for the default Dock
+  apps; image `root-mac-v54.img`, kernel `kext-0139a.macho`; Q125 answered, Q127 opened; the PNG stays outside
+  the repository).
+- **Fixed:** patch 0117, `dtv_disk_strategy()` in `bsd/dev/dtv_disk.c`: a direct transfer of the cluster
+  layer (B_PHYS on a B_CLUSTER buffer with a UPL and a data pointer of 0) was sent to `copyout()` at
+  address 0, so every uncached read (`F_NOCACHE`) that missed the page cache failed with EFAULT — the
+  code-signature checks of Security.framework among them, so no code signature of the root validated,
+  VideoToolbox found no HEVC decoder in the software plug-in and the HEIC desktop picture decoded black;
+  now only a buffer without a UPL takes the bounce path. With it, uncached reads, signature checks and
+  the software HEVC decode work (`m5-v26o`); the driver is shared by both builds (default 0142: 5,815
+  exported names, empty diff against `kernel.default-0140`, same size; not a relaxation, no row of
+  `docs/security-debt.md`).
+- **Result:** `m5-v26u` — the Ventura desktop picture drawn by the Dock on screen about eight minutes
+  after boot, with the translucent menu bar tinted by it, the Finder alert with its text, the Dock with
+  its icons ("?" for the default apps the image lacks) and its translucent bar, ControlCenter's menu
+  extras and clock; no panic in 18 minutes (kernel `kext-0141a.macho`, image `root-mac-v54.img` with
+  `VCPHEVC.bundle`, the trustd agent plist, the power-management plist and the Dock's jetsam limit raised to
+  1024 MB; Q127 answered, Q128 and Q129 opened; the PNG stays outside the repository).
+- **Added:** the options `sleep_disabled` / `--sleep-disabled` and `utc_time` / `--utc-time` / `--host-time`
+  of `tools.adt` (`build_adt`), `tools.payload` (`pack`), `tools.qemuboot` and `scripts/mkcard-macos.sh`
+  (with their tests), writing `/defaults/sleep-disabled` and `/chosen/dtv-boot-utc` in the payload's ADT
+  on request, off by default; `/defaults` is now one node of the tree.
+- **Fixed:** the sleep panic of every long boot (Q128): on these boards there is no `IOCPU` object (the
+  prelinker drops the `AppleARMPlatform:AppleARMCPU` personalities), so `IOCPUSleepKernel()` halted a null
+  `bootCPU` and the kernel aborted; with `/defaults/sleep-disabled`, `checkSystemSleepAllowed()` refuses
+  every system sleep. ControlCenter's trap in the open session (Q129): its Wi-Fi scanning animation indexed
+  its frames with a negative number before 2001, the guest's clock being at 1969-12-31 (no `IORTC`); patch
+  0118 starts the calendar at `/chosen/dtv-boot-utc`, the host's time when the payload was packed.
+- **Result:** `m5-v26v` — booted with `--sleep-disabled --host-time` (kernel `kext-0143a.macho`, variant
+  0143 = patches through 0118; image `root-mac-v54.img` without the power-management plist), 18 minutes
+  with no "IOCPUSleepKernel", no "PM notification timeout", no panic, launchd's logs dated 2026-12-13, the
+  menu bar's clock at 08:02, ControlCenter not trapping once (50 traps in `m5-v26u`), the desktop picture,
+  the Finder alert and the Dock on screen; Q128 and Q129 answered (the PNG stays outside the repository).
+- **Fixed:** the crash-looping daemons of the open session (Q123) and geod, by image changes only (listed in
+  the path file `paths-login.txt`, outside the repository): the LaunchAgents `com.apple.secinitd` and
+  `com.apple.containermanagerd` (geod's SIGTRAP in `libsystem_secinit.dylib` under libSystem's initializer — a
+  sandboxed app asks `com.apple.secinitd` for its profile and is stopped on purpose when the lookup or the
+  reply fails), `/usr/share/langid/langid.inv` (mDNSResponder's SIGABRT in `liblangid.dylib`'s
+  `langid_env_create`, reached from `CFStringTokenizerCreate`), `/Library/CoreAnalytics` from Apple's Data
+  template (analyticsd's SIGSEGV, `pathCATasking` nil), and `/private/var/db/CoreDuet` plus
+  `System/Library/PrivateFrameworks/PeopleSuggester.framework` (coreduetd's SIGABRT on a nil path in
+  `-[NSURL initFileURLWithPath:]` from PeopleSuggester's missing resources).
+- **Result:** `m5-v26z` — 15 minutes with no crash of geod, coreduetd, mDNSResponder or analyticsd (in
+  `m5-v26v`, 18 minutes: 64, 61 and 56 crash lines for the last three and 12 geod traps; about 60 crashes each
+  in 25 minutes in `m5-v23y`), one crash of UpdateSettingsTool, no panic (kernel `kext-0143a.macho`, image
+  `root-mac-v54.img` changed in place, booted with `--sleep-disabled --host-time`; Q123 answered, Q130
+  opened: jetsam kills daemons and the Dock in loops under memory pressure).
+
+### Mission 3, the login chain (2026-12-13, QEMU only)
+
+- **Added:** `tools.pacstrip.codesign` (the page hashes of the rewritten cache, called by
+  `scripts/mkroot-macos.sh` after corecrypto; Q120 answered); `tools.rootimage.owners` (Apple's owners and
+  modes into the root image, offline, with its `manifest` subcommand; called by `scripts/mkroot-macos.sh` after
+  the overlay, which refuses to run when Apple's OS volume is not mounted with owners on); patch 0115, a stand-in
+  for macOS's `Quarantine` MAC policy under ADR 0019 (row in `docs/security-debt.md`);
+  `configs/macos-root/private/var/db/com.apple.xpc.launchd/disabled.plist` (ReportCrash off, Q123).
+- **Changed:** `com.darwintv.librarycaches` (numeric ids; creates `/Library/Caches` `0:80 1777` and the IconServices
+  store `240:80 0711`, logs to `/private/var/log/com.darwintv.librarycaches.log`).
+- **Fixed:** `DtvMobileFramebuffer::swap_begin_gated` no longer cancels the retire timer of a swap in flight (a swap
+  queued within 16 ms of the previous one left that one in flight for ever and SkyLight found the display "stuck");
+  it also logs the swaps it takes (the first 24, then one in 60).
+- **Result:** loginwindow's panel in QEMU's frame (`m5-v24n`; image `root-mac-v39.img`, kernel `kext-0137e.macho`;
+  Q121 answered). Patch 0112 is dormant since the cache re-hash (`m5-v23w`, `m5-v24j`).
+
+### Mission 3, the display through our own kext (2026-12-12, night)
+
+- Patch 0110: the macOS variant leaves out the tvOS display stand-ins `DtvFramebuffer` (class
+  `IOMobileFramebuffer`) and `DtvScaler` (class `AppleM2ScalerCSCDriver`) and their personalities; the
+  default build is unchanged (5,815 names, same size).
+- `tools.prelink` refuses a closure module that defines a metaclass the kernel already defines
+  (`--allow-class-collision` emits anyway; report keys `class_collisions`, `class_collision_scope`), and
+  `--kernel-symbols` gives it the unstripped kernel of the same link (`LC_UUID` checked). Nine tests.
+- **J1 (`m5-v22a`):** the families' closure loads and starts on the variant, and the metaclasses of
+  `IOMobileFramebufferLegacy`, `IOMobileFramebuffer` and `IOGPU` are registered, no panic.
+- Patch 0111 answers Q114: the macOS variant lets a task set its own role, as macOS does. `WindowServer`
+  sets `TASK_GRAPHICS_SERVER`, SkyLight's session block then gets its `MPO_TG_BLOCK_TRACKING` port, and the
+  freed session it faulted on is gone (`m5-v22b`). Read statically in SkyLight by an Opus sub-agent.
+- ADR 0020: our kexts are built here, linked by `ld -kext` at addresses `tools.prelink` plans, and
+  placed by it; Apple's classes are declared by a header generated at build time.
+- **J2 and J3:** `kexts/DtvGraphics` (`DtvMetalAccelerator` under `IOAccelerator`, `DtvMobileFramebuffer` under
+  `IOMobileFramebufferLegacy`), `scripts/build-kext.sh`, `make kext`; the kext loads the families as its libraries
+  (`m5-v22c`) and `WindowServer` opens Apple's user client on our display (`m5-v22d`).
+- `DtvMetal.bundle` and `libdtv-air.dylib` for the macOS guest (arm64e, `build-metal-macos.sh`,
+  `build-mesa.sh --macos-guest`); Metal accepts the device and `WindowServer` stays alive (`m5-v22e`).
+- Patch 0112 (ADR 0019): `csops` answers the entitlements of a process that lost `CS_VALID`; its row in
+  `docs/security-debt.md`.
+- **J4 (`m5-v22s`):** WindowServer's boot progress screen in QEMU's frame, through Apple's `IOMobileFramebufferLegacy`,
+  our `DtvMobileFramebuffer` and our Metal device (`softpipe`). Patches 0113 (a 32-bit page shift truncated pages above
+  4 GiB) and 0114 (a backtrace in the illegal-PA panic); the display's stubs answer as `AppleParavirtDisplay`'s; the
+  guest's Mesa and Metal bundle built for the A76 (`-mcpu=cortex-a76+pauth`); the root image gains AppKit's resources,
+  base fonts, `libobjc-trampolines.dylib` and `.AppleSetupDone`.
+- `docs/research/2026-12-12-macos-display-supervisor.md`.
+
+### Mission 2, the display through Apple's families (2026-12-12, evening)
+
+- `tools.prelink --drop-personality BUNDLE_ID:IOClass`: one IOKit personality out of the emitted
+  `__PRELINK_INFO`, the module's code and symbols kept; a pair that matches nothing is an error. Two
+  tests in `tests/test_prelink_emit.py`, the report key `dropped_personalities`.
+- The families' closure (`IOGPUFamily`, `IOMobileGraphicsFamily`, `IOSurface`, `IOHIDFamily`, HFS+) is
+  prelinked from `kc-vma2.bin`: 28 modules, 0 unresolved, 34,272 branches, 67,443 PAC words.
+- Patch 0106 extended: `com.apple.driver.AppleMobileFileIntegrity` joins the permissive
+  profile, after `m5-v21c` showed its `mac_policy_conf` written into a `__DATA_CONST` this kernel
+  protects before any kext starts.
+- Patch 0109, diagnostics of the macOS variant: `dtvkexts=1` names every module of a prelinked
+  collection as it is created and every start with its result, and `dtvkextspike=1` starts by hand a
+  kext whose personalities match nothing (`OSKext::startIdentifierForDiagnostics`).
+- What the diagnostics measured: the two display families are loaded and **never started** (28 modules
+  and 7 kernel interfaces created, 15 started, 13 not), so no `IOMobileFramebuffer` and no `IOGPU`
+  service exists and `WindowServer` still dies at Q114's site; `IOMobileFramebufferLegacy`'s 447-slot
+  vtable and its nine pure virtuals read out of the collection for the driver that comes next.
+- `docs/research/2026-12-12-macos-display-mission.md`.
+
+### Mission WindowServer, first session (2026-12-12)
+
+- Patches 0101 (macOS's rootless check answered from `SF_RESTRICTED`, ADR 0017), 0102 (audit in the macOS variant),
+  0103 (`dtvexit=` diagnostic), 0104 (macOS's userland file-system options in the variant).
+- `tools/rootimage/restrict.py` and `scripts/mkroot-macos.sh --restrict-system`: `SF_RESTRICTED` on the system tree
+  of an unmounted image; the fingerprint says whether it is set.
+- `tools/qemuboot`: the RAM disk is withheld again when QEMU's tree has no `reserved-memory` node; two faults of
+  `patch_dts` fixed (6 GiB ramdisk node).
+- Apple's `IOSurface` prelinked alone on the macOS variant after the author's answer to Q112 (ADR 0018's amendment):
+  `IOSurfaceRoot` registers in the guest, no client yet.
+- `tools.qemuboot --machine-identifier`: the payload's ADT carries `/chosen/unique-chip-id` and `chip-id`; Q113's
+  cause (`gethostuuid` waiting on `IOPlatformUUID`) found with it.
+- ADR 0019, the permissive development profile, as a project rule (`AGENTS.md`), with `docs/security-debt.md`; no
+  relaxation implemented yet.
+- ADR 0017, ADR 0018 (the author's choice for the display), the state of the art and `prior-art.yaml` (written in a
+  side session), Q112, Q113.
+
+### Mission WindowServer, second session (2026-12-12, evening)
+
+- The port guard that killed `WindowServer` and other daemons decoded (`EXC_GUARD`, namespace 23,
+  `kGUARD_EXC_IMMOVABLE`, the task's own `ipc_control_port_options`); `ipc_control_port_options=0` lifts it, a new
+  row of `docs/security-debt.md`.
+- Proposed patch 0108: the static AMFI answers `mpo_priv_grant` from the entitlement of the calling process, so a
+  uid 88 `WindowServer` gets `PRIV_WORK_INTERVAL` (`com.apple.private.kernel.work-interval`); before it, the process
+  kept the NULL handle of `work_interval_create` and died at `work_interval_instance_alloc`.
+- Proposed patch 0105: `dtvtrace=` prints its ring at a fault as well as at a failed `exit()`; `dtvcrashscan=` reads
+  the heap of a process that dies of `SIGABRT`. Proposed patch 0106: the permissive profile of ADR 0019 (corecrypto,
+  `AppleImage4`). Proposed patch 0107: the display user client logs what a client asks of it.
+- `configs/macos-root/.../com.darwintv.usertemp.plist`: the reproducible repair of wall 1 (the per-user
+  temporary tree of `/var/folders/zz` left world-writable before `WindowServer` starts), laid in by
+  `scripts/mkroot-macos.sh --extra configs/macos-root`.
+- `WindowServer` now opens our display and drives `DtvFramebuffer` (509 `dtv fb:` lines over 59 openings in
+  `m5-v19p`), and dies in SkyLight's own display set-up: `SkyLight+0x319a28`, `far 0x4b`, `x0 == 0x33`, the same
+  fault 21 times of 25. No drawing: the frame holds the kernel console's text (`work/m5-v19p-fb.png`).
+- Q114 to Q117; facts on the work-interval privilege, the guard, the object graph and the selectors of the display
+  user client; `docs/research/2026-12-12-macos-boot-mission.md` extended.
+
+### Imported (2026-12-11)
+
+- darwin-pi5 was **imported on 2026-12-11 from DarwinTV at commit `4b3aaca`**, in a single commit
+  with a fresh history: neither a fork nor a filtered copy of the branch that carried both routes
+  ([ADR 0016](docs/decisions/0016-a-repository-for-the-macos-route.md)). DarwinTV, the tvOS 16.6
+  port on the same Raspberry Pi 5, is paused, not abandoned, and keeps the whole history.
+- **What came:** the board's platform as it was — the loader, the kernel patches 0001 to 0097,
+  the drivers, the GPU through Mesa (`tools/gpu`), QEMU, the card and payload tools, the
+  prelinker, the bench tools, the tests — and the notes and decisions, as history.
+- **What stayed in DarwinTV:** the tvOS root's tooling and its how-to, the bench journal before
+  2026-12-11, the tvOS missions, and Q40.
+- DarwinTV's changelog before the import is in DarwinTV's archive.
+
+### The macOS route, mission M5 (2026-12-11)
+
+- **Added:** `tools/qemuboot` (the QEMU runner of the macOS route: provenance header, `--fb`, a boot-log
+  report); `tools/rootimage/{neutralise,neutralise_image,overlay,corecrypto}.py` and
+  `scripts/mkroot-macos.sh` (ADR 0015's one switch, Apple's programs overlaid onto a new volume,
+  corecrypto's bytes put back in the rewritten cache); `configs/macos-root` (LaunchDaemons of ours that
+  report on the console); `tools/prelink` shared `__PLK_LINKEDIT`, `--rewrite-pac` and direct-branch
+  relocation; kernel patches 0098 (quota in the macOS variant), 0099 (the EL0 `ldraa` fallback), 0100
+  (`IOPOL_SCOPE_DARWIN_BG`).
+- **Fixed:** `tools/pacstrip` rewrote `ldraa`/`ldrab` with the scaled offset copied as bytes since M2, and
+  missed the pre-indexed forms; its tests had the same error. Re-signing Apple's programs now keeps their
+  entitlements and identifier, not the signature flags.
+- **Result:** the gate of M4 is passed under QEMU; the multi-user boot runs past `EndpointSecurity`
+  to 57 services and holds ten minutes. Not done: `WindowServer` (blocked behind `notifyd`), the board.
+  See [the M5 note](docs/research/2026-12-11-m5-macos-beyond-endpointsecurity.md).
+
+### The macOS route before the import (M0 to M4)
+
+- **2026-12-09 — the report** ([docs/research/2026-12-09-real-macos-on-pi5.md](docs/research/2026-12-09-real-macos-on-pi5.md)):
+  a real macOS on the Pi 5 is possible; PAC is the central wall, crossable only by rewriting
+  Apple's arm64e code, and macOS 13.5 is the least walled target because its kernel source is the
+  tree this project already builds.
+- **2026-12-10, M0** ([docs/research/2026-12-10-m0-first-attempt.md](docs/research/2026-12-10-m0-first-attempt.md)):
+  `tools/pacstrip` reproduces the report's counts on the three 13.5 binaries; patches 0082–0084
+  let the kernel grade arm64e and emulate the leftover PAC encodings; a rewritten `/bin/ls` is
+  accepted and the rewritten dyld runs under QEMU (S1, S2 passed, S3 blocked).
+- **2026-12-10, M1** ([docs/research/2026-12-10-m1-shared-cache-and-launchd.md](docs/research/2026-12-10-m1-shared-cache-and-launchd.md)):
+  the 13.5 dyld shared cache rewritten in place (13,630,305 PAC encodings, audit at zero) and
+  mapped by the kernel; `/bin/ls` of macOS 13.5 prints and exits 0; Apple's `/sbin/launchd` of
+  13.5 is pid 1 and gives a root shell.
+- **2026-12-10, M2** ([docs/research/2026-12-10-m2-multiuser.md](docs/research/2026-12-10-m2-multiuser.md)):
+  without `-s`, `launchd` runs eleven boot tasks and panics at `fips`.
+- **2026-12-10, M2r, the review** ([docs/research/2026-12-10-m2r-review.md](docs/research/2026-12-10-m2r-review.md)):
+  the FIPS failure was the rewrite, measured this time (`fipspost_post_integrity` passes in
+  2 ms on Apple's own corecrypto text, patches 0091 and 0092); the wall moved to
+  `EndpointSecurity`; the tvOS root still boots at its G1b point.
+- **2026-12-11, M3** ([docs/research/2026-12-11-m3-macos-card.md](docs/research/2026-12-11-m3-macos-card.md),
+  [bench procedure](docs/research/2026-12-11-m3-bench-procedure.md)): Q106 closed (`serial=` is a
+  mask, the bench's line is `serial=3`); patch 0093 ends the `IODTResolveAddressCell` walk on a
+  null parent; `tools/cardimage` and `scripts/mkcard-macos.sh` write the card of macOS; on the
+  board at 05:52 a root of macOS 13.5 out of the card to `-sh-3.2#`, and at 06:13 the multi-user
+  boot ran twenty boot tasks and stopped at `EndpointSecurity`.
+- **2026-12-11, the review of M3**: the 151 `_RESERVED*` slots are macOS's vtable ABI, the
+  seventeen entry points an export patch and two shims, `availability.pl` was in the bench's
+  overlay SDK; Q107 now names road (a′).
+- **2026-12-11, M4** ([docs/research/2026-12-11-m4-macos-kext-abi.md](docs/research/2026-12-11-m4-macos-kext-abi.md)):
+  Q108 closed (`dtv_cow=1 dtv_root_rw=1` decide the mount's writability, and the boot ends at
+  `keybag`, not `fsck`); a kernel build variant at the macOS kext ABI (`DTV_KEXT_ABI_MACOSX=1`,
+  patches 0095–0097) boots under QEMU to a shell; `tools/prelink/` is written (the
+  `EndpointSecurity` closure: 18,088 sites, 0 unresolved) and its gate — macOS's own HFS+ on the
+  padded kernel — is not passed (the closure's shared `__LINKEDIT` is not placed in
+  `__PLK_LINKEDIT`; 15 quota names unresolved).
+- **2026-12-11, two kernel roads** ([docs/research/2026-12-11-two-kernel-roads.md](docs/research/2026-12-11-two-kernel-roads.md)):
+  Apple's binary `vma2` kernel against our source-built XNU, the `VMAPPLE` middle road the tree
+  already holds, and the resilient path to a graphical macOS (measure past `EndpointSecurity`,
+  `WindowServer` on the Metal device, the durable road, then the exit of ADR 0015).
+- **2026-12-11, ADR 0015** ([docs/decisions/0015-endpointsecurity-boot-task-neutralised-locally.md](docs/decisions/0015-endpointsecurity-boot-task-neutralised-locally.md)):
+  on the macOS route, the `EndpointSecurity` boot task may be neutralised locally, reversibly and
+  visibly, until the durable road (a′) replaces it; no stand-in, no AMFI or Sandbox loaded or made
+  permissive.

@@ -1,0 +1,238 @@
+From 0d4ec70855fdbc3ed1c4742756e297d576ab4af4 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 14 Dec 2026 08:53:17 -0400
+Subject: [PATCH] osfmk: the macOS variant stands in for the kernel names macOS
+ 27.2.1's kexts bind that xnu-12377 has not (M27)
+
+The kexts of macOS 27.2.1's kernel collection were linked against Apple's
+xnu-13432.41.4. Their base classes match this kernel slot for slot (OSObject,
+IORegistryEntry, IOService, IOUserClient and twenty more, measured), but the
+closure of IOMobileGraphicsFamily, IOGPUFamily and IOAVFamily binds eleven
+names that xnu-12377.121.6 does not define: five code-signing and trust-cache
+calls of AppleMobileFileIntegrity (csblob_get_cdhash_with_length,
+query_trust_cache_with_length and the three *_cdhash_with_length of the
+compilation service and local signing), Image4's version-2 interface
+(image4_v2_interface_register and four calls behind it) and
+IOService::CallPlatformFunction, the DriverKit-style method that
+AppleARMPlatform binds; IOTimeSyncFamily, which clocksyncd waits for, brings
+IOSkywalkFamily and a twelfth, ifnet_enable_synchronous_input. Left
+unresolved, com.apple.security.Image4's start called
+image4_v2_interface_register at the collection's address and the kernel
+panicked on an instruction fetch there (m27-b46).
+
+osfmk/kern/dtv_kpi_stand_ins.c, in the build that passes
+DTV_KEXT_ABI_MACOSX=1 only, defines the twelve, and
+config/Private.arm64.darwintv.exports exports them. Each answers as an absent
+feature would: no hash, not found, no match, not supported; the registration
+is accepted and kept nowhere, since nothing in this kernel calls through that
+interface. None grants anything: the code-signing and trust-cache names give
+the stricter answer. Each says so on the console the first time it is
+called (m27-b47: only image4_v2_interface_register is reached; the families
+load and start, and DtvGraphics's two classes start under them).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ config/Private.arm64.darwintv.exports |  12 ++
+ osfmk/conf/files                      |   1 +
+ osfmk/kern/dtv_kpi_stand_ins.c        | 156 ++++++++++++++++++++++++++
+ 3 files changed, 169 insertions(+)
+ create mode 100644 osfmk/kern/dtv_kpi_stand_ins.c
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 40c14f5..7407439 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -460,3 +460,15 @@ _dqsync_orphans
+ _dqunlock
+ _qf_get
+ _qf_put
++__ZN9IOService20CallPlatformFunctionEP8OSStringbP12OSDictionaryPS3_PFiP15OSMetaClassBase5IORPCE
++_csblob_get_cdhash_with_length
++_ifnet_enable_synchronous_input
++_image4_v2_interface_register
++_image4_v2_load_diavlo_root_ca
++_image4_v2_load_local_policy
++_image4_v2_roll_nonce
++_image4_v2_set_nonce_digest
++_match_compilation_service_cdhash_with_length
++_query_trust_cache_with_length
++_set_compilation_service_cdhash_with_length
++_unrestrict_local_signing_cdhash_with_length
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index eba747f..b7274d8 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -193,6 +193,7 @@ osfmk/kern/syscall_sw.c		standard
+ osfmk/kern/sysdiagnose.c	optional config_sysdiagnose
+ osfmk/kern/task.c			standard
+ osfmk/kern/dtv_permissive.c	standard
++osfmk/kern/dtv_kpi_stand_ins.c	standard
+ osfmk/kern/task_policy.c	standard
+ osfmk/kern/task_ref.c		standard
+ osfmk/kern/test_lock.c		optional development
+diff --git a/osfmk/kern/dtv_kpi_stand_ins.c b/osfmk/kern/dtv_kpi_stand_ins.c
+new file mode 100644
+index 0000000..e268e0e
+--- /dev/null
++++ b/osfmk/kern/dtv_kpi_stand_ins.c
+@@ -0,0 +1,156 @@
++/*
++ * Stand-ins for the kernel names that macOS 27.2.1's kexts link against and xnu-12377 does not have.
++ *
++ * Only in the kernel built for macOS's userland (DTV_KEXT_ABI_MACOSX=1); the default build compiles this
++ * file to nothing.  The kexts of macOS 27.2.1's kernel collection were linked against Apple's
++ * xnu-13432.41.4; their base classes match this kernel slot for slot, but eleven of the names they bind
++ * are newer than xnu-12377.121.6 (twelve with IOSkywalkFamily, which IOTimeSyncFamily brings) (m27-b46: com.apple.security.Image4's start calls
++ * image4_v2_interface_register, which the prelinker had left at the collection's address, and the
++ * kernel panicked on an instruction fetch there).  Each stand-in answers as an absent feature would:
++ * nothing found, nothing matched, not supported, or no hash; the one registration is accepted and
++ * kept nowhere, since nothing in this kernel calls through Image4's version-2 interface.  Each says so
++ * on the console the first time it is called, so a boot shows which of them its kexts reach.
++ *
++ * None of them grants anything: the trust-cache and code-signing names answer "not found" or "no",
++ * which a caller treats as the stricter answer.  The signatures are not published for xnu-13432; the
++ * stand-ins take no argument they read and return a value of the width a caller reads (a pointer, an
++ * int, a bool or a kern_return_t, by the name's family in xnu-12377).
++ */
++
++#include <kern/misc_protos.h>
++#include <mach/kern_return.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <sys/errno.h>
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++#define DTV_KPI_STAND_INS 12
++
++static uint32_t dtv_kpi_said;
++
++static void
++dtv_kpi_say(unsigned int bit, const char *name, const char *answer)
++{
++	if (!(dtv_kpi_said & (1u << bit))) {
++		dtv_kpi_said |= 1u << bit;
++		printf("dtv: %s called, a stand-in of this kernel (xnu-12377 has none) answers %s\n",
++		    name, answer);
++	}
++}
++
++/* Code signing and the trust cache (com.apple.driver.AppleMobileFileIntegrity). */
++
++const uint8_t *csblob_get_cdhash_with_length(void);
++const uint8_t *
++csblob_get_cdhash_with_length(void)
++{
++	dtv_kpi_say(0, "csblob_get_cdhash_with_length", "no hash (NULL)");
++	return NULL;
++}
++
++kern_return_t query_trust_cache_with_length(void);
++kern_return_t
++query_trust_cache_with_length(void)
++{
++	dtv_kpi_say(1, "query_trust_cache_with_length", "KERN_NOT_FOUND");
++	return KERN_NOT_FOUND;
++}
++
++bool match_compilation_service_cdhash_with_length(void);
++bool
++match_compilation_service_cdhash_with_length(void)
++{
++	dtv_kpi_say(2, "match_compilation_service_cdhash_with_length", "false");
++	return false;
++}
++
++kern_return_t set_compilation_service_cdhash_with_length(void);
++kern_return_t
++set_compilation_service_cdhash_with_length(void)
++{
++	dtv_kpi_say(3, "set_compilation_service_cdhash_with_length", "KERN_NOT_SUPPORTED");
++	return KERN_NOT_SUPPORTED;
++}
++
++kern_return_t unrestrict_local_signing_cdhash_with_length(void);
++kern_return_t
++unrestrict_local_signing_cdhash_with_length(void)
++{
++	dtv_kpi_say(4, "unrestrict_local_signing_cdhash_with_length", "KERN_NOT_SUPPORTED");
++	return KERN_NOT_SUPPORTED;
++}
++
++/* Image4's version-2 interface (com.apple.security.Image4). */
++
++int image4_v2_interface_register(void);
++int
++image4_v2_interface_register(void)
++{
++	dtv_kpi_say(5, "image4_v2_interface_register", "0 (registration accepted, kept nowhere)");
++	return 0;
++}
++
++int image4_v2_load_diavlo_root_ca(void);
++int
++image4_v2_load_diavlo_root_ca(void)
++{
++	dtv_kpi_say(6, "image4_v2_load_diavlo_root_ca", "ENOTSUP");
++	return ENOTSUP;
++}
++
++int image4_v2_load_local_policy(void);
++int
++image4_v2_load_local_policy(void)
++{
++	dtv_kpi_say(7, "image4_v2_load_local_policy", "ENOTSUP");
++	return ENOTSUP;
++}
++
++int image4_v2_roll_nonce(void);
++int
++image4_v2_roll_nonce(void)
++{
++	dtv_kpi_say(8, "image4_v2_roll_nonce", "ENOTSUP");
++	return ENOTSUP;
++}
++
++int image4_v2_set_nonce_digest(void);
++int
++image4_v2_set_nonce_digest(void)
++{
++	dtv_kpi_say(9, "image4_v2_set_nonce_digest", "ENOTSUP");
++	return ENOTSUP;
++}
++
++/*
++ * IOService::CallPlatformFunction(OSString *, bool, OSDictionary *, OSDictionary **, OSDispatchMethod),
++ * the DriverKit-style method xnu-13432 adds to IOService (bound by com.apple.driver.AppleARMPlatform).
++ * A non-virtual member: the base classes' vtables are unchanged, so a C function under its mangled name
++ * stands in.  kIOReturnUnsupported.
++ */
++int dtv_ioservice_call_platform_function(void)
++__asm__("__ZN9IOService20CallPlatformFunctionEP8OSStringbP12OSDictionaryPS3_PFiP15OSMetaClassBase5IORPCE");
++int
++dtv_ioservice_call_platform_function(void)
++{
++	dtv_kpi_say(10, "IOService::CallPlatformFunction", "kIOReturnUnsupported");
++	return (int)0xe00002c7; /* kIOReturnUnsupported */
++}
++
++/*
++ * ifnet_enable_synchronous_input(), which com.apple.iokit.IOSkywalkFamily binds (it comes with
++ * IOTimeSyncFamily, m27-b49).  These boards have no network interface under QEMU; an interface that
++ * asks for synchronous input is told the kernel does not support it.  ENOTSUP.
++ */
++int ifnet_enable_synchronous_input(void);
++int
++ifnet_enable_synchronous_input(void)
++{
++	dtv_kpi_say(11, "ifnet_enable_synchronous_input", "ENOTSUP");
++	return ENOTSUP;
++}
++
++_Static_assert(DTV_KPI_STAND_INS <= 32, "one bit of dtv_kpi_said per stand-in");
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-- 
+2.52.0
+

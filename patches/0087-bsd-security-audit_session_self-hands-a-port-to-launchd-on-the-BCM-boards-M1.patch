@@ -1,0 +1,151 @@
+From 0a566b44e76efc1f9fd3b389103e8f0543bc6d31 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:33:52 -0400
+Subject: [PATCH] bsd, security: audit_session_self() hands a port to launchd
+ on the BCM boards (M1)
+
+After patch 0086 accepts setaudit_addr(), a macOS launchd asks for the
+root audit session port and, without one, exits at once:
+
+  pid 1 exited -- exit reason namespace 7 subcode 0x1, description
+    could not obtain root audit session port
+
+With no audit session in this kernel there is nothing to hand out, so
+the call gives the process a port of its own: a valid name, a receive
+right nobody sends to.  Same stand-in class as 0086, same W3 marker; the
+other boards keep ENOSYS.
+
+ipc_port_alloc() hands that port back locked, and a system call must not
+return to user space holding it: the port lock is a spinlock, so the
+thread carried a raised preemption count out of the kernel and the next
+user page it faulted was refused by vm_fault() with KERN_FAILURE --
+
+  panic(cpu 0): vm_fault() KERN_FAILURE from user fault on thread ...
+    @sleh.c:1477
+
+found on the bench by naming the system call (428) that left the count
+raised.  bsd files have no <ipc/ipc_port.h> in their include graph, so
+ipc_port_unlock() is exported for them; with the port released, launchd
+of macOS 13.5 runs its whole boot-task list and gives a root shell on
+the serial line (single-user, M1c).
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/security/audit/audit_session.c | 38 ++++++++++++++++++++++++++++++
+ osfmk/ipc/ipc_port.c               | 27 +++++++++++++++++++++
+ osfmk/ipc/ipc_port.h               |  5 ++++
+ 3 files changed, 70 insertions(+)
+
+diff --git a/bsd/security/audit/audit_session.c b/bsd/security/audit/audit_session.c
+index 5b36841..738303a 100644
+--- a/bsd/security/audit/audit_session.c
++++ b/bsd/security/audit/audit_session.c
+@@ -2040,6 +2040,43 @@ audit_sdev_init(void)
+ 
+ #else
+ 
++#if defined(BCM2837) || defined(BCM2712)
++/* the port of the stand-in below: the declarations bsd files see */
++extern kern_return_t ipc_port_alloc_with_send_right(ipc_space_t, mach_port_name_t *);
++extern ipc_space_t get_task_ipcspace(task_t);
++/*
++ * DarwinTV (M1): a macOS launchd asks for the root audit session port in its
++ * first second and exits with "could not obtain root audit session port" when
++ * it cannot have one, which takes pid 1 and the machine down.  There is no
++ * audit session here to hand out (setaudit_addr() of patch 0086 accepts the
++ * record and records nothing), so this hands out a port of the process's own:
++ * a valid name, a receive right that nobody sends to.  The same stand-in
++ * class as 0086, and the same W3 marker.
++ */
++int
++audit_session_self(proc_t p, struct audit_session_self_args *uap,
++    mach_port_name_t *ret_port)
++{
++#pragma unused(uap)
++	kern_return_t kr;
++
++	/*
++	 * The port is made and unlocked in osfmk, with ipc_port_alloc()'s own
++	 * prototype: the four-argument call of xnu-8796 that this stand-in made
++	 * until 2026-12-13 compiled against a local declaration and, on
++	 * xnu-12377 (five arguments, a label by value), would pass garbage for
++	 * the flags and the port, then unlock whatever came back.  (This branch
++	 * of CONFIG_AUDIT is not compiled in the macOS variant, where patch 0102
++	 * turns audit on.)
++	 */
++	kr = ipc_port_alloc_with_send_right(get_task_ipcspace(proc_task(p)), ret_port);
++	if (kr != KERN_SUCCESS) {
++		*ret_port = MACH_PORT_NULL;
++		return ENOMEM;
++	}
++	return 0;
++}
++#else /* !defined(BCM2837) && !defined(BCM2712) */
+ int
+ audit_session_self(proc_t p, struct audit_session_self_args *uap,
+     mach_port_name_t *ret_port)
+@@ -2048,6 +2085,7 @@ audit_session_self(proc_t p, struct audit_session_self_args *uap,
+ 
+ 	return ENOSYS;
+ }
++#endif /* defined(BCM2837) || defined(BCM2712) */
+ 
+ int
+ audit_session_join(proc_t p, struct audit_session_join_args *uap,
+diff --git a/osfmk/ipc/ipc_port.c b/osfmk/ipc/ipc_port.c
+index e30f90c..7493593 100644
+--- a/osfmk/ipc/ipc_port.c
++++ b/osfmk/ipc/ipc_port.c
+@@ -944,6 +944,33 @@ ipc_port_alloc(
+ 	return KERN_SUCCESS;
+ }
+ 
++/*
++ *	Routine:	ipc_port_alloc_with_send_right
++ *	Purpose:
++ *		Allocate a receive right with a send right in the space and return its
++ *		name, the port unlocked, for the bsd callers that do not have
++ *		<ipc/ipc_port.h> in their include graph (the audit session stand-in of
++ *		bsd/security/audit/audit_session.c, DarwinTV).
++ *	Conditions:
++ *		Nothing locked.
++ */
++kern_return_t
++ipc_port_alloc_with_send_right(
++	ipc_space_t             space,
++	mach_port_name_t       *namep)
++{
++	ipc_port_t port = IPC_PORT_NULL;
++	kern_return_t kr;
++
++	kr = ipc_port_alloc(space, IPC_OBJECT_LABEL(IOT_PORT),
++	    IP_INIT_MAKE_SEND_RIGHT, namep, &port);
++	if (kr == KERN_SUCCESS) {
++		/* ipc_port_alloc() hands the port back locked */
++		ip_mq_unlock(port);
++	}
++	return kr;
++}
++
+ /*
+  *	Routine:	ipc_port_alloc_name
+  *	Purpose:
+diff --git a/osfmk/ipc/ipc_port.h b/osfmk/ipc/ipc_port.h
+index b4293ab..e28884e 100644
+--- a/osfmk/ipc/ipc_port.h
++++ b/osfmk/ipc/ipc_port.h
+@@ -639,6 +639,11 @@ extern kern_return_t ipc_port_alloc(
+ 	mach_port_name_t       *namep,
+ 	ipc_port_t             *portp);
+ 
++/* A receive right with a send right, the port unlocked, for bsd callers (DarwinTV, M1) */
++extern kern_return_t ipc_port_alloc_with_send_right(
++	ipc_space_t             space,
++	mach_port_name_t       *namep);
++
+ /* Allocate a port, with a specific name */
+ extern kern_return_t ipc_port_alloc_name(
+ 	ipc_space_t             space,
+-- 
+2.52.0
+

@@ -1,0 +1,1858 @@
+From 33a21b61469705a03c22a6714d830ddd6c0ffb9b Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 18:30:04 -0400
+Subject: [PATCH 143/143] vm: with dtvpacpager=1, Apple's PAC words are
+ rewritten after their pages are validated (ADR 0023)
+
+The Cortex-A76 has no FEAT_PAuth. Apple's arm64e text runs on it because
+the kernel emulates each PAC word that traps at EL0 (patches 0084, 0099,
+0123), and tools/pacstrip rewrote the root's files offline. ADR 0023
+puts Apple's whole system, unmodified, on APFS: the offline rewrite would
+break the volume's code signatures, and the trap alone costs too much
+(693 million braa/brab traps in m27-b87). This patch rewrites the words
+in memory, after the page's code signature is checked, so the disk keeps
+Apple's bytes and the process runs rewritten ones.
+
+It reuses the pager XNU already has for that shape of work:
+vm_map_apple_protected() switches a mapping onto an apple_protect_pager
+whose page_decrypt is dtv_pac_page_transform() (patch 0141's table). The
+pager reads the pristine page from the vnode, validates it through
+vm_page_validate_cs_mapped() and carries the validated/tainted bits to the
+destination page, copies it and rewrites the words of the instruction
+ranges only; pages are clean and are re-made on the next fault. The cached
+dtv_pac_ops (the ranges of one file) is shared by every process, so one
+pager and one set of rewritten pages serve them all.
+
+Where mappings are switched:
+- map_segment() in mach_loader.c: the main executable and dyld
+  (executable, non-writable, non-DSMOS segments);
+- mmap() with PROT_EXEC and without PROT_WRITE, of a regular file: the
+  dylibs and bundles dyld loads outside the shared cache;
+- mprotect() adding PROT_EXEC without PROT_WRITE, for the vnode-backed
+  entries of the range;
+- vm_shared_region_map_file_setup(): the executable mappings of the dyld
+  shared cache, once per cache, with the ranges of every image's
+  instruction sections and of the text-stubs sub-caches.
+Raw mach_vm_protect()/vm_map_remap() from userland and anonymous or JIT
+memory stay on the EL0 trap, which remains the fallback for any page the
+pager does not cover.
+
+What is never rewritten: data in __TEXT (only sections marked
+S_ATTR_PURE_INSTRUCTIONS or S_ATTR_SOME_INSTRUCTIONS, and the text-stubs
+mappings, are ranges), and libcorecrypto, as a file or as an image of the
+shared cache: its FIPS self-test hashes its own text in memory, so it
+keeps Apple's bytes and its PAC words keep trapping. Files without a code
+signature or that are not arm64e are refused.
+
+The switch is off by default: dtvpacpager=1 turns it on and prints
+"dtv: PAC rewrite after validation (pager) on". sysctl kern.dtv_pac_pager
+reports the pages transformed, the words rewritten, the mappings switched
+by site and the mappings refused by reason. ubc_cs_free_and_vnode_unlock()
+drops a vnode's cached ranges with its code signature.
+
+Prior art: ProjectMalum (cam396, MIT) hooked vm_fault after
+cs_validate_page in its Big Sur design (76.2M traps down to 464k); this
+patch takes that placement after validation, with XNU's own pager instead
+of a fault hook, and does not take Malum's macOS 27 method (patching the
+shared physical page in place, with the taint check off).
+
+Assisted-by: Antigravity (Gemini Neon), reviewed by Claude
+Signed-off-by: x <x@x>
+---
+ bsd/conf/files              |    1 +
+ bsd/kern/bsd_init.c         |    6 +
+ bsd/kern/dtv_pac_pager.c    | 1553 +++++++++++++++++++++++++++++++++++
+ bsd/kern/kern_mman.c        |   19 +
+ bsd/kern/mach_loader.c      |   18 +
+ bsd/kern/ubc_subr.c         |    5 +
+ osfmk/vm/vm_apple_protect.c |   13 +
+ osfmk/vm/vm_shared_region.c |   14 +
+ 8 files changed, 1629 insertions(+)
+ create mode 100644 bsd/kern/dtv_pac_pager.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 0053b93..882a9b2 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -413,6 +413,7 @@ bsd/kern/kern_cs.c			standard
+ bsd/kern/amfi_static.c			standard
+ bsd/kern/dtv_sample.c			standard
+ bsd/kern/dtv_trace.c			standard
++bsd/kern/dtv_pac_pager.c		standard
+ bsd/kern/kern_csr.c			optional config_csr
+ bsd/kern/kern_csr_nvram.c		standard
+ bsd/kern/kern_debug.c			standard
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 89e9384..88f683c 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -340,6 +340,9 @@ static boolean_t bsdmgroot_bootable(void);
+ bool bsd_rooted_ramdisk(void);
+ #if defined(BCM2712)
+ extern void dtv_sample_start(void);
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++extern void dtv_pac_pager_init(void);
++#endif
+ #endif
+ 
+ /* Whether a device is the disk of DarwinTV (bsd/dev/dtv_disk.c). */
+@@ -1071,6 +1074,9 @@ bsd_init(void)
+ 
+ #if defined(BCM2712)
+ 	dtv_sample_start();             /* the sampler, when dtvsample names a process */
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++	dtv_pac_pager_init();           /* post-validation PAC pager, when dtvpacpager=1 */
++#endif
+ #endif
+ 
+ 	pal_kernel_announce();
+diff --git a/bsd/kern/dtv_pac_pager.c b/bsd/kern/dtv_pac_pager.c
+new file mode 100644
+index 0000000..e422ed7
+--- /dev/null
++++ b/bsd/kern/dtv_pac_pager.c
+@@ -0,0 +1,1553 @@
++/*
++ * DarwinTV (ADR 0023): post-validation PAC rewrite pager.
++ *
++ * On Cortex-A76 (no FEAT_PAuth), userland arm64e binaries either trap into
++ * osfmk/arm64/sleh.c on every PAC instruction or had to be rewritten offline
++ * (breaking Apple's code signatures).  When booted with dtvpacpager=1, this
++ * module attaches XNU's apple_protect pager with dtv_pac_page_transform() as
++ * page_decrypt to executable mappings of code-signed arm64e files and the
++ * dyld shared cache:
++ *
++ *   1. Apple's vnode page stays pristine in the unified buffer cache; read(),
++ *      mmap(PROT_READ) and F_NOCACHE never see rewritten words.
++ *   2. apple_protect_pager_data_request() faults and code-signature-validates
++ *      the pristine source page, transfers vmp_cs_{validated,tainted,nx} to
++ *      the destination page, and calls dtv_pac_page_transform() per 4 KiB.
++ *   3. Only words inside parsed instruction ranges (S_ATTR_PURE_INSTRUCTIONS /
++ *      S_ATTR_SOME_INSTRUCTIONS sections and shared-cache text-stubs mappings)
++ *      are rewritten.  Data in __TEXT, libcorecrypto images (whose FIPS
++ *      self-test MACs its own code), non-arm64e slices, anonymous memory and
++ *      JIT mappings are left untouched and continue to use the EL0 fallback.
++ *
++ * Off unless dtvpacpager=1 is passed on the boot command line; without it
++ * every hook returns immediately with no behaviour change.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/bsdtask_info.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <sys/uio.h>
++#include <sys/ubc.h>
++#include <sys/ubc_internal.h>
++#include <sys/codesign.h>
++#include <sys/mman_private.h>
++#include <sys/sysctl.h>
++#include <sys/queue.h>
++
++#include <mach/machine.h>
++#include <mach/vm_prot.h>
++#include <mach/vm_types.h>
++#include <mach-o/loader.h>
++
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/page_decrypt.h>
++#include <os/atomic_private.h>
++#include <os/overflow.h>
++#include <pexpert/pexpert.h>
++#include <vm/vm_map.h>
++#include <vm/vm_protos.h>
++#include <vm/vm_shared_region.h>
++
++#include <arm64/dtv_pac.h>
++
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++
++/* --- Boot switch and counters ------------------------------------------------------------- */
++
++static int dtv_pac_pager_state; /* 0 unread, 1 off, 2 on */
++
++static struct {
++	uint64_t mappings_switched;
++	uint64_t switched_exec;
++	uint64_t switched_mmap;
++	uint64_t switched_mprotect;
++	uint64_t switched_shared_region;
++
++	uint64_t mappings_refused;
++	uint64_t refused_not_codesigned;
++	uint64_t refused_not_arm64e;
++	uint64_t refused_corecrypto;
++	uint64_t refused_no_ranges;
++	uint64_t refused_parse_error;
++	uint64_t refused_remap_error;
++	uint64_t refused_not_vnode;
++	uint64_t refused_writable;
++
++	uint64_t cache_corecrypto_skipped;
++	uint64_t cache_stub_ranges;
++} dtv_pac_stats;
++
++enum dtv_pac_refuse_reason {
++	DTV_PAC_OK = 0,
++	DTV_PAC_REFUSE_NOT_CODESIGNED,
++	DTV_PAC_REFUSE_NOT_ARM64E,
++	DTV_PAC_REFUSE_CORECRYPTO,
++	DTV_PAC_REFUSE_NO_RANGES,
++	DTV_PAC_REFUSE_PARSE_ERROR,
++	DTV_PAC_REFUSE_REMAP_ERROR,
++	DTV_PAC_REFUSE_NOT_VNODE,
++	DTV_PAC_REFUSE_WRITABLE,
++};
++
++static void
++dtv_pac_note_switched(enum dtv_pac_site site)
++{
++	os_atomic_add(&dtv_pac_stats.mappings_switched, 1, relaxed);
++	switch (site) {
++	case DTV_PAC_SITE_EXEC:
++		os_atomic_add(&dtv_pac_stats.switched_exec, 1, relaxed);
++		break;
++	case DTV_PAC_SITE_MMAP:
++		os_atomic_add(&dtv_pac_stats.switched_mmap, 1, relaxed);
++		break;
++	case DTV_PAC_SITE_MPROTECT:
++		os_atomic_add(&dtv_pac_stats.switched_mprotect, 1, relaxed);
++		break;
++	case DTV_PAC_SITE_SHARED_REGION:
++		os_atomic_add(&dtv_pac_stats.switched_shared_region, 1, relaxed);
++		break;
++	}
++}
++
++static void
++dtv_pac_note_refused(enum dtv_pac_refuse_reason reason)
++{
++	os_atomic_add(&dtv_pac_stats.mappings_refused, 1, relaxed);
++	switch (reason) {
++	case DTV_PAC_REFUSE_NOT_CODESIGNED:
++		os_atomic_add(&dtv_pac_stats.refused_not_codesigned, 1, relaxed);
++		break;
++	case DTV_PAC_REFUSE_NOT_ARM64E:
++		os_atomic_add(&dtv_pac_stats.refused_not_arm64e, 1, relaxed);
++		break;
++	case DTV_PAC_REFUSE_CORECRYPTO:
++		os_atomic_add(&dtv_pac_stats.refused_corecrypto, 1, relaxed);
++		break;
++	case DTV_PAC_REFUSE_NO_RANGES:
++		os_atomic_add(&dtv_pac_stats.refused_no_ranges, 1, relaxed);
++		break;
++	case DTV_PAC_REFUSE_PARSE_ERROR:
++		os_atomic_add(&dtv_pac_stats.refused_parse_error, 1, relaxed);
++		break;
++	case DTV_PAC_REFUSE_REMAP_ERROR:
++		os_atomic_add(&dtv_pac_stats.refused_remap_error, 1, relaxed);
++		break;
++	case DTV_PAC_REFUSE_NOT_VNODE:
++		os_atomic_add(&dtv_pac_stats.refused_not_vnode, 1, relaxed);
++		break;
++	case DTV_PAC_REFUSE_WRITABLE:
++		os_atomic_add(&dtv_pac_stats.refused_writable, 1, relaxed);
++		break;
++	case DTV_PAC_OK:
++		break;
++	}
++}
++
++void
++dtv_pac_pager_init(void)
++{
++	int cur = os_atomic_load(&dtv_pac_pager_state, acquire);
++
++	if (cur != 0) {
++		return;
++	}
++	int val = 0;
++	int next = (PE_parse_boot_argn("dtvpacpager", &val, sizeof(val)) && val != 0) ? 2 : 1;
++
++	if (os_atomic_cmpxchg(&dtv_pac_pager_state, 0, next, acq_rel) && next == 2) {
++		printf("dtv: PAC rewrite after validation (pager) on\n");
++	}
++}
++
++bool
++dtv_pac_pager_enabled(void)
++{
++	int state = os_atomic_load(&dtv_pac_pager_state, relaxed);
++
++	if (__improbable(state == 0)) {
++		dtv_pac_pager_init();
++		state = os_atomic_load(&dtv_pac_pager_state, acquire);
++	}
++	return state == 2;
++}
++
++/* --- dtv_pac_ops lifetime ----------------------------------------------------------------- */
++
++static struct dtv_pac_ops *
++dtv_pac_ops_alloc(const struct dtv_pac_range *ranges, uint32_t nranges)
++{
++	struct dtv_pac_ops   *ops;
++	struct dtv_pac_range *copy = NULL;
++
++	if (nranges == 0) {
++		return NULL;
++	}
++	ops = kalloc_type(struct dtv_pac_ops, Z_WAITOK | Z_ZERO);
++	if (ops == NULL) {
++		return NULL;
++	}
++	copy = kalloc_data((size_t)nranges * sizeof(*copy), Z_WAITOK);
++	if (copy == NULL) {
++		kfree_type(struct dtv_pac_ops, ops);
++		return NULL;
++	}
++	bcopy(ranges, copy, (size_t)nranges * sizeof(*copy));
++	ops->refcnt = 1;
++	ops->nranges = nranges;
++	ops->ranges = copy;
++	return ops;
++}
++
++void
++dtv_pac_ops_retain(void *crypt_ops)
++{
++	struct dtv_pac_ops *ops = (struct dtv_pac_ops *)crypt_ops;
++
++	if (ops != NULL) {
++		os_atomic_add(&ops->refcnt, 1, relaxed);
++	}
++}
++
++void
++dtv_pac_ops_release(void *crypt_ops)
++{
++	struct dtv_pac_ops *ops = (struct dtv_pac_ops *)crypt_ops;
++
++	if (ops == NULL) {
++		return;
++	}
++	if (os_atomic_sub(&ops->refcnt, 1, acq_rel) == 0) {
++		if (ops->ranges != NULL && ops->nranges > 0) {
++			kfree_data(ops->ranges, (size_t)ops->nranges * sizeof(*ops->ranges));
++		}
++		kfree_type(struct dtv_pac_ops, ops);
++	}
++}
++
++static void
++dtv_pac_ops_crypt_end(void *crypt_ops)
++{
++	dtv_pac_ops_release(crypt_ops);
++}
++
++/* --- Range vector, iterative heapsort, and coalescing ------------------------------------- */
++
++#define DTV_PAC_MAX_RANGES (1u << 18)
++
++struct dtv_pac_rvec {
++	struct dtv_pac_range *items;
++	uint32_t              count;
++	uint32_t              cap;
++};
++
++static void
++dtv_pac_rvec_free(struct dtv_pac_rvec *v)
++{
++	if (v->items != NULL && v->cap > 0) {
++		kfree_data(v->items, (size_t)v->cap * sizeof(*v->items));
++	}
++	v->items = NULL;
++	v->count = 0;
++	v->cap = 0;
++}
++
++static bool
++dtv_pac_rvec_push(struct dtv_pac_rvec *v, uint64_t start, uint64_t end)
++{
++	if (start >= end) {
++		return true;
++	}
++	if (v->count >= v->cap) {
++		uint32_t              new_cap = (v->cap == 0) ? 16u : (v->cap * 2u);
++		struct dtv_pac_range *new_items;
++
++		if (new_cap > DTV_PAC_MAX_RANGES) {
++			return false;
++		}
++		new_items = kalloc_data((size_t)new_cap * sizeof(*new_items), Z_WAITOK);
++		if (new_items == NULL) {
++			return false;
++		}
++		if (v->items != NULL) {
++			bcopy(v->items, new_items, (size_t)v->count * sizeof(*new_items));
++			kfree_data(v->items, (size_t)v->cap * sizeof(*v->items));
++		}
++		v->items = new_items;
++		v->cap = new_cap;
++	}
++	v->items[v->count].start = start;
++	v->items[v->count].end = end;
++	v->count++;
++	return true;
++}
++
++static bool
++dtv_pac_range_less(const struct dtv_pac_range *a, const struct dtv_pac_range *b)
++{
++	if (a->start != b->start) {
++		return a->start < b->start;
++	}
++	return a->end < b->end;
++}
++
++static void
++dtv_pac_range_sift_down(struct dtv_pac_range *a, uint32_t root, uint32_t end)
++{
++	while (root * 2u + 1u < end) {
++		uint32_t child = root * 2u + 1u;
++		uint32_t swap = root;
++
++		if (dtv_pac_range_less(&a[swap], &a[child])) {
++			swap = child;
++		}
++		if (child + 1u < end && dtv_pac_range_less(&a[swap], &a[child + 1u])) {
++			swap = child + 1u;
++		}
++		if (swap == root) {
++			return;
++		}
++		struct dtv_pac_range tmp = a[root];
++
++		a[root] = a[swap];
++		a[swap] = tmp;
++		root = swap;
++	}
++}
++
++static void
++dtv_pac_rvec_sort_coalesce(struct dtv_pac_rvec *v)
++{
++	uint32_t n = v->count;
++
++	if (n <= 1) {
++		return;
++	}
++	for (uint32_t i = n / 2u; i > 0; i--) {
++		dtv_pac_range_sift_down(v->items, i - 1u, n);
++	}
++	for (uint32_t end = n; end > 1u; end--) {
++		struct dtv_pac_range tmp = v->items[0];
++
++		v->items[0] = v->items[end - 1u];
++		v->items[end - 1u] = tmp;
++		dtv_pac_range_sift_down(v->items, 0, end - 1u);
++	}
++
++	uint32_t out = 0;
++	for (uint32_t i = 1; i < n; i++) {
++		if (v->items[i].start <= v->items[out].end) {
++			if (v->items[i].end > v->items[out].end) {
++				v->items[out].end = v->items[i].end;
++			}
++		} else {
++			out++;
++			v->items[out] = v->items[i];
++		}
++	}
++	v->count = out + 1u;
++}
++
++static bool
++dtv_pac_ops_overlaps(const struct dtv_pac_ops *ops, uint64_t start, uint64_t end)
++{
++	if (ops == NULL || ops->nranges == 0 || start >= end) {
++		return false;
++	}
++	uint32_t lo = 0;
++	uint32_t hi = ops->nranges;
++
++	while (lo < hi) {
++		uint32_t mid = lo + ((hi - lo) >> 1);
++
++		if (ops->ranges[mid].end <= start) {
++			lo = mid + 1;
++		} else {
++			hi = mid;
++		}
++	}
++	return lo < ops->nranges && ops->ranges[lo].start < end;
++}
++
++/* --- String helper (corecrypto exclusion) ------------------------------------------------- */
++
++static bool
++dtv_pac_is_corecrypto_name(const char *s)
++{
++	if (s == NULL || s[0] == '\0') {
++		return false;
++	}
++	return strnstr(s, "corecrypto", MAXPATHLEN) != NULL;
++}
++
++/* --- Per-vnode/blob Mach-O range cache ---------------------------------------------------- */
++
++#define DTV_PAC_CACHE_BUCKETS 256u
++#define DTV_PAC_CACHE_MAX     1024u
++
++struct dtv_pac_cache_entry {
++	vnode_t                    vp;
++	uint32_t                   vid;
++	off_t                      base_offset;
++	struct dtv_pac_ops        *ops;    /* NULL when status != DTV_PAC_OK */
++	enum dtv_pac_refuse_reason status;
++	LIST_ENTRY(dtv_pac_cache_entry)  hash_link;
++	TAILQ_ENTRY(dtv_pac_cache_entry) lru_link;
++};
++
++static LCK_GRP_DECLARE(dtv_pac_lck_grp, "dtv_pac_pager");
++static LCK_MTX_DECLARE(dtv_pac_cache_lock, &dtv_pac_lck_grp);
++
++static LIST_HEAD(, dtv_pac_cache_entry) dtv_pac_buckets[DTV_PAC_CACHE_BUCKETS];
++TAILQ_HEAD(dtv_pac_lru_head, dtv_pac_cache_entry);
++static struct dtv_pac_lru_head dtv_pac_lru = TAILQ_HEAD_INITIALIZER(dtv_pac_lru);
++static uint32_t dtv_pac_cache_count;
++
++static uint32_t
++dtv_pac_cache_hash(vnode_t vp, uint32_t vid, off_t base_offset)
++{
++	uintptr_t h = ((uintptr_t)vp >> 6) ^ (uintptr_t)vid ^ (uintptr_t)(base_offset >> 12);
++
++	return (uint32_t)(h & (DTV_PAC_CACHE_BUCKETS - 1u));
++}
++
++void
++dtv_pac_pager_vnode_invalidate(struct vnode *vp)
++{
++	struct dtv_pac_lru_head dead = TAILQ_HEAD_INITIALIZER(dead);
++	struct dtv_pac_cache_entry *e, *next;
++
++	if (vp == NULL || os_atomic_load(&dtv_pac_pager_state, relaxed) != 2) {
++		return;
++	}
++
++	lck_mtx_lock(&dtv_pac_cache_lock);
++	TAILQ_FOREACH_SAFE(e, &dtv_pac_lru, lru_link, next) {
++		if (e->vp == vp) {
++			LIST_REMOVE(e, hash_link);
++			TAILQ_REMOVE(&dtv_pac_lru, e, lru_link);
++			dtv_pac_cache_count--;
++			TAILQ_INSERT_TAIL(&dead, e, lru_link);
++		}
++	}
++	lck_mtx_unlock(&dtv_pac_cache_lock);
++
++	TAILQ_FOREACH_SAFE(e, &dead, lru_link, next) {
++		dtv_pac_ops_release(e->ops);
++		kfree_type(struct dtv_pac_cache_entry, e);
++	}
++}
++
++/* --- Mach-O load-command parser for regular files ----------------------------------------- */
++
++#define DTV_PAC_MAX_CMDS_SIZE (1024u * 1024u)
++
++static enum dtv_pac_refuse_reason
++dtv_pac_parse_macho_file(vnode_t vp, off_t base_offset, struct dtv_pac_ops **ops_out)
++{
++	vfs_context_t       ctx = vfs_context_current();
++	off_t               file_size = 0;
++	struct mach_header_64 hdr;
++	int                 resid = 0;
++	int                 err;
++	uint8_t            *cmds = NULL;
++	size_t              cmds_size = 0;
++	struct dtv_pac_rvec rvec = { 0 };
++	enum dtv_pac_refuse_reason reason = DTV_PAC_OK;
++
++	*ops_out = NULL;
++	if (base_offset < 0) {
++		return DTV_PAC_REFUSE_PARSE_ERROR;
++	}
++	err = vnode_size(vp, &file_size, ctx);
++	if (err != 0 || file_size < (off_t)sizeof(hdr) || base_offset > file_size - (off_t)sizeof(hdr)) {
++		return DTV_PAC_REFUSE_PARSE_ERROR;
++	}
++
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)&hdr, (int)sizeof(hdr), base_offset,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (err != 0 || resid != 0) {
++		return DTV_PAC_REFUSE_PARSE_ERROR;
++	}
++	if (hdr.magic != MH_MAGIC_64) {
++		return DTV_PAC_REFUSE_NOT_ARM64E;
++	}
++	if (hdr.cputype != CPU_TYPE_ARM64 ||
++	    (hdr.cpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) {
++		return DTV_PAC_REFUSE_NOT_ARM64E;
++	}
++	if (hdr.sizeofcmds == 0 || hdr.sizeofcmds > DTV_PAC_MAX_CMDS_SIZE) {
++		return DTV_PAC_REFUSE_PARSE_ERROR;
++	}
++
++	uint64_t cmds_off = (uint64_t)base_offset + sizeof(hdr);
++	uint64_t cmds_end = 0;
++	if (os_add_overflow(cmds_off, (uint64_t)hdr.sizeofcmds, &cmds_end) ||
++	    cmds_end > (uint64_t)file_size) {
++		return DTV_PAC_REFUSE_PARSE_ERROR;
++	}
++
++	cmds_size = hdr.sizeofcmds;
++	cmds = kalloc_data(cmds_size, Z_WAITOK);
++	if (cmds == NULL) {
++		return DTV_PAC_REFUSE_PARSE_ERROR;
++	}
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)cmds, (int)cmds_size, (off_t)cmds_off,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	if (err != 0 || resid != 0) {
++		reason = DTV_PAC_REFUSE_PARSE_ERROR;
++		goto out;
++	}
++
++	size_t pos = 0;
++	for (uint32_t i = 0; i < hdr.ncmds; i++) {
++		if (pos + sizeof(struct load_command) > cmds_size) {
++			reason = DTV_PAC_REFUSE_PARSE_ERROR;
++			goto out;
++		}
++		struct load_command lc;
++		bcopy(cmds + pos, &lc, sizeof(lc));
++		if (lc.cmdsize < sizeof(struct load_command) ||
++		    lc.cmdsize > cmds_size - pos) {
++			reason = DTV_PAC_REFUSE_PARSE_ERROR;
++			goto out;
++		}
++		if (lc.cmd == LC_SEGMENT_64 && lc.cmdsize >= sizeof(struct segment_command_64)) {
++			struct segment_command_64 seg;
++			bcopy(cmds + pos, &seg, sizeof(seg));
++			size_t avail = lc.cmdsize - sizeof(struct segment_command_64);
++
++			if ((uint64_t)seg.nsects * sizeof(struct section_64) > avail) {
++				reason = DTV_PAC_REFUSE_PARSE_ERROR;
++				goto out;
++			}
++			for (uint32_t s = 0; s < seg.nsects; s++) {
++				struct section_64 sec;
++				size_t            soff = pos + sizeof(struct segment_command_64) +
++				    (size_t)s * sizeof(struct section_64);
++
++				bcopy(cmds + soff, &sec, sizeof(sec));
++				if (sec.size == 0 || sec.offset == 0) {
++					continue;
++				}
++				if ((sec.flags & SECTION_TYPE) == S_ZEROFILL) {
++					continue;
++				}
++				if ((sec.flags &
++				    (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) == 0) {
++					continue;
++				}
++				uint64_t start = 0;
++				uint64_t end = 0;
++				if (os_add_overflow((uint64_t)base_offset, (uint64_t)sec.offset, &start) ||
++				    os_add_overflow(start, sec.size, &end) ||
++				    end > (uint64_t)file_size) {
++					continue;
++				}
++				/* Only word-aligned instruction ranges. */
++				start = (start + 3ULL) & ~3ULL;
++				end &= ~3ULL;
++				if (start < end && !dtv_pac_rvec_push(&rvec, start, end)) {
++					reason = DTV_PAC_REFUSE_PARSE_ERROR;
++					goto out;
++				}
++			}
++		}
++		pos += lc.cmdsize;
++	}
++
++	if (rvec.count == 0) {
++		reason = DTV_PAC_REFUSE_NO_RANGES;
++		goto out;
++	}
++	dtv_pac_rvec_sort_coalesce(&rvec);
++	*ops_out = dtv_pac_ops_alloc(rvec.items, rvec.count);
++	if (*ops_out == NULL) {
++		reason = DTV_PAC_REFUSE_PARSE_ERROR;
++	}
++
++out:
++	dtv_pac_rvec_free(&rvec);
++	if (cmds != NULL) {
++		kfree_data(cmds, cmds_size);
++	}
++	return reason;
++}
++
++static enum dtv_pac_refuse_reason
++dtv_pac_get_vnode_ops(vnode_t vp, struct cs_blob *blob, struct dtv_pac_ops **ops_out)
++{
++	uint32_t                   vid = vnode_vid(vp);
++	off_t                      base_offset = blob->csb_base_offset;
++	uint32_t                   bucket = dtv_pac_cache_hash(vp, vid, base_offset);
++	struct dtv_pac_cache_entry *e;
++	struct dtv_pac_ops         *ops = NULL;
++	enum dtv_pac_refuse_reason  status;
++
++	*ops_out = NULL;
++
++	/* Fast lookup under lock. */
++	lck_mtx_lock(&dtv_pac_cache_lock);
++	LIST_FOREACH(e, &dtv_pac_buckets[bucket], hash_link) {
++		if (e->vp == vp && e->vid == vid && e->base_offset == base_offset) {
++			TAILQ_REMOVE(&dtv_pac_lru, e, lru_link);
++			TAILQ_INSERT_HEAD(&dtv_pac_lru, e, lru_link);
++			status = e->status;
++			if (status == DTV_PAC_OK && e->ops != NULL) {
++				dtv_pac_ops_retain(e->ops);
++				*ops_out = e->ops;
++			}
++			lck_mtx_unlock(&dtv_pac_cache_lock);
++			return status;
++		}
++	}
++	lck_mtx_unlock(&dtv_pac_cache_lock);
++
++	/* Exclude libcorecrypto standalone dylibs before doing any I/O. */
++	if (dtv_pac_is_corecrypto_name(vp->v_name) ||
++	    dtv_pac_is_corecrypto_name(csblob_get_identity(blob))) {
++		status = DTV_PAC_REFUSE_CORECRYPTO;
++	} else if (blob->csb_cpu_type != 0 && blob->csb_cpu_type != -1 &&
++	    (blob->csb_cpu_type != CPU_TYPE_ARM64 ||
++	    blob->csb_cpu_subtype != CPU_SUBTYPE_ARM64E)) {
++		status = DTV_PAC_REFUSE_NOT_ARM64E;
++	} else {
++		status = dtv_pac_parse_macho_file(vp, base_offset, &ops);
++	}
++
++	/* Insert into cache (or adopt a racing thread's entry so pagers share one ops). */
++	struct dtv_pac_cache_entry *fresh = kalloc_type(struct dtv_pac_cache_entry, Z_WAITOK | Z_ZERO);
++	struct dtv_pac_cache_entry *evict = NULL;
++
++	lck_mtx_lock(&dtv_pac_cache_lock);
++	LIST_FOREACH(e, &dtv_pac_buckets[bucket], hash_link) {
++		if (e->vp == vp && e->vid == vid && e->base_offset == base_offset) {
++			TAILQ_REMOVE(&dtv_pac_lru, e, lru_link);
++			TAILQ_INSERT_HEAD(&dtv_pac_lru, e, lru_link);
++			status = e->status;
++			if (status == DTV_PAC_OK && e->ops != NULL) {
++				dtv_pac_ops_retain(e->ops);
++				*ops_out = e->ops;
++			}
++			lck_mtx_unlock(&dtv_pac_cache_lock);
++			dtv_pac_ops_release(ops);
++			if (fresh != NULL) {
++				kfree_type(struct dtv_pac_cache_entry, fresh);
++			}
++			return status;
++		}
++	}
++
++	if (fresh != NULL) {
++		if (dtv_pac_cache_count >= DTV_PAC_CACHE_MAX) {
++			evict = TAILQ_LAST(&dtv_pac_lru, dtv_pac_lru_head);
++			if (evict != NULL) {
++				LIST_REMOVE(evict, hash_link);
++				TAILQ_REMOVE(&dtv_pac_lru, evict, lru_link);
++				dtv_pac_cache_count--;
++			}
++		}
++		fresh->vp = vp;
++		fresh->vid = vid;
++		fresh->base_offset = base_offset;
++		fresh->ops = ops; /* cache takes ownership of initial ref if ops != NULL */
++		fresh->status = status;
++		LIST_INSERT_HEAD(&dtv_pac_buckets[bucket], fresh, hash_link);
++		TAILQ_INSERT_HEAD(&dtv_pac_lru, fresh, lru_link);
++		dtv_pac_cache_count++;
++		if (ops != NULL) {
++			dtv_pac_ops_retain(ops); /* caller's ref */
++			*ops_out = ops;
++		}
++	} else {
++		/* Allocation failed for cache node: hand ops directly to caller. */
++		*ops_out = ops;
++	}
++	lck_mtx_unlock(&dtv_pac_cache_lock);
++
++	if (evict != NULL) {
++		dtv_pac_ops_release(evict->ops);
++		kfree_type(struct dtv_pac_cache_entry, evict);
++	}
++	return status;
++}
++
++/* --- Mach-O insertion points: map_segment, mmap, mprotect --------------------------------- */
++
++void
++dtv_pac_pager_attach_vnode(
++	struct _vm_map    *map,
++	uint64_t           vm_start,
++	uint64_t           vm_end,
++	struct vnode      *vp,
++	int64_t            file_offset,
++	enum dtv_pac_site  site)
++{
++	struct cs_blob          *blob;
++	struct dtv_pac_ops      *ops = NULL;
++	enum dtv_pac_refuse_reason reason;
++	struct pager_crypt_info  crypt_info;
++	kern_return_t            kr;
++
++	if (!dtv_pac_pager_enabled()) {
++		return;
++	}
++	if (map == NULL || vm_end <= vm_start || vp == NULL || vp->v_type != VREG ||
++	    file_offset < 0) {
++		dtv_pac_note_refused(DTV_PAC_REFUSE_NOT_VNODE);
++		return;
++	}
++
++	blob = ubc_cs_blob_get(vp, -1, -1, (off_t)file_offset);
++	if (blob == NULL) {
++		dtv_pac_note_refused(DTV_PAC_REFUSE_NOT_CODESIGNED);
++		return;
++	}
++
++	reason = dtv_pac_get_vnode_ops(vp, blob, &ops);
++	if (reason != DTV_PAC_OK || ops == NULL) {
++		dtv_pac_note_refused(reason != DTV_PAC_OK ? reason : DTV_PAC_REFUSE_NO_RANGES);
++		dtv_pac_ops_release(ops);
++		return;
++	}
++
++	uint64_t map_len = vm_end - vm_start;
++	uint64_t file_end = 0;
++	if (os_add_overflow((uint64_t)file_offset, map_len, &file_end) ||
++	    !dtv_pac_ops_overlaps(ops, (uint64_t)file_offset, file_end)) {
++		dtv_pac_ops_release(ops);
++		dtv_pac_note_refused(DTV_PAC_REFUSE_NO_RANGES);
++		return;
++	}
++
++	crypt_info.page_decrypt = dtv_pac_page_transform;
++	crypt_info.crypt_end = dtv_pac_ops_crypt_end;
++	crypt_info.crypt_ops = ops;
++	crypt_info.crypt_refcnt = 0;
++
++	kr = vm_map_apple_protected(map,
++	    (vm_map_offset_t)vm_start,
++	    (vm_map_offset_t)vm_end,
++	    (vm_object_offset_t)-1,
++	    &crypt_info,
++	    CRYPTID_APP_ENCRYPTION);
++	dtv_pac_ops_release(ops);
++
++	if (kr == KERN_SUCCESS) {
++		dtv_pac_note_switched(site);
++	} else {
++		dtv_pac_note_refused(DTV_PAC_REFUSE_REMAP_ERROR);
++	}
++}
++
++void
++dtv_pac_pager_mprotect(
++	struct proc    *p,
++	struct _vm_map *map,
++	uint64_t        vm_start,
++	uint64_t        vm_end)
++{
++	uint64_t cursor = vm_start;
++	bool     found_vnode = false;
++
++	if (!dtv_pac_pager_enabled() || p == NULL || map == NULL || vm_end <= vm_start) {
++		return;
++	}
++
++	/*
++	 * Walk only vnode-backed entries in [vm_start, vm_end).
++	 * fill_procregioninfo_onlymappedvnodes() matches vnode_pager_ops alone,
++	 * so anonymous/JIT regions and entries already backed by
++	 * apple_protect_pager are skipped without double-wrapping.
++	 */
++	while (cursor < vm_end) {
++		struct proc_regioninfo_internal pinfo;
++		uintptr_t vnodeaddr = 0;
++		uint32_t  vid = 0;
++
++		bzero(&pinfo, sizeof(pinfo));
++		if (!fill_procregioninfo_onlymappedvnodes(proc_task(p), cursor,
++		    &pinfo, &vnodeaddr, &vid)) {
++			break;
++		}
++		if (pinfo.pri_address >= vm_end || pinfo.pri_size == 0) {
++			break;
++		}
++		uint64_t entry_end = 0;
++		if (os_add_overflow(pinfo.pri_address, pinfo.pri_size, &entry_end)) {
++			break;
++		}
++		uint64_t seg_start = (cursor > pinfo.pri_address) ? cursor : pinfo.pri_address;
++		uint64_t seg_end = (vm_end < entry_end) ? vm_end : entry_end;
++
++		if (seg_start < seg_end && vnodeaddr != 0) {
++			found_vnode = true;
++			if (pinfo.pri_protection & VM_PROT_WRITE) {
++				dtv_pac_note_refused(DTV_PAC_REFUSE_WRITABLE);
++			} else if (pinfo.pri_protection & VM_PROT_EXECUTE) {
++				vnode_t vp = (vnode_t)vnodeaddr;
++				uint64_t seg_off = pinfo.pri_offset + (seg_start - pinfo.pri_address);
++
++				if (vnode_getwithvid(vp, vid) == 0) {
++					dtv_pac_pager_attach_vnode(map, seg_start, seg_end,
++					    vp, (int64_t)seg_off, DTV_PAC_SITE_MPROTECT);
++					vnode_put(vp);
++				}
++			}
++		}
++		if (seg_end <= cursor) {
++			break;
++		}
++		cursor = seg_end;
++	}
++
++	if (!found_vnode) {
++		dtv_pac_note_refused(DTV_PAC_REFUSE_NOT_VNODE);
++	}
++}
++
++/* --- Dyld shared cache parser and insertion point ----------------------------------------- */
++
++/*
++ * On-disk dyld shared cache header layout offsets (dyld's cache-format.h;
++ * mirrors tools/pacstrip/cache.py).
++ */
++#define DTV_CACHE_HDR_READ_SIZE     0x400u
++#define DTV_CACHE_OFF_MAPPING       0x10u
++#define DTV_CACHE_OFF_IMAGES_OLD    0x18u
++#define DTV_CACHE_OFF_SLIDE_MAPPING 0x138u
++#define DTV_CACHE_OFF_IMAGES        0x1C0u
++
++#define DTV_CACHE_FLAG_TEXT_STUBS   0x8ULL
++#define DTV_CACHE_MAX_IMAGES        65536u
++#define DTV_CACHE_MAX_MAPPINGS      4096u
++#define DTV_CACHE_MAX_PATH_BLOCK    (2u * 1024u * 1024u)
++
++struct dtv_cache_mapping_disk {
++	uint64_t address;
++	uint64_t size;
++	uint64_t file_offset;
++	uint32_t max_prot;
++	uint32_t init_prot;
++};
++
++struct dtv_cache_mapping_slide_disk {
++	uint64_t address;
++	uint64_t size;
++	uint64_t file_offset;
++	uint64_t slide_info_offset;
++	uint64_t slide_info_size;
++	uint64_t flags;
++	uint32_t max_prot;
++	uint32_t init_prot;
++};
++
++struct dtv_cache_image_disk {
++	uint64_t address;
++	uint64_t mod_time;
++	uint64_t inode;
++	uint32_t path_offset;
++	uint32_t pad;
++};
++
++struct dtv_cache_map_entry {
++	uint64_t address;
++	uint64_t end;
++	uint64_t file_offset;
++	uint32_t file_idx;
++};
++
++static uint32_t
++dtv_rd_u32(const uint8_t *buf, size_t off)
++{
++	uint32_t v;
++
++	bcopy(buf + off, &v, sizeof(v));
++	return v;
++}
++
++static void
++dtv_cache_map_sift_down(struct dtv_cache_map_entry *a, uint32_t root, uint32_t end)
++{
++	while (root * 2u + 1u < end) {
++		uint32_t child = root * 2u + 1u;
++		uint32_t swap = root;
++
++		if (a[swap].address < a[child].address) {
++			swap = child;
++		}
++		if (child + 1u < end && a[swap].address < a[child + 1u].address) {
++			swap = child + 1u;
++		}
++		if (swap == root) {
++			return;
++		}
++		struct dtv_cache_map_entry tmp = a[root];
++
++		a[root] = a[swap];
++		a[swap] = tmp;
++		root = swap;
++	}
++}
++
++static void
++dtv_cache_map_sort(struct dtv_cache_map_entry *a, uint32_t n)
++{
++	if (n <= 1) {
++		return;
++	}
++	for (uint32_t i = n / 2u; i > 0; i--) {
++		dtv_cache_map_sift_down(a, i - 1u, n);
++	}
++	for (uint32_t end = n; end > 1u; end--) {
++		struct dtv_cache_map_entry tmp = a[0];
++
++		a[0] = a[end - 1u];
++		a[end - 1u] = tmp;
++		dtv_cache_map_sift_down(a, 0, end - 1u);
++	}
++}
++
++static bool
++dtv_cache_translate(
++	const struct dtv_cache_map_entry *maps,
++	uint32_t                          nmaps,
++	uint64_t                          addr,
++	uint64_t                          size,
++	uint32_t                         *file_idx_out,
++	uint64_t                         *file_off_out)
++{
++	uint64_t end = 0;
++
++	if (nmaps == 0 || size == 0 || os_add_overflow(addr, size, &end)) {
++		return false;
++	}
++	uint32_t lo = 0;
++	uint32_t hi = nmaps;
++
++	while (lo < hi) {
++		uint32_t mid = lo + ((hi - lo) >> 1);
++
++		if (maps[mid].address <= addr) {
++			lo = mid + 1;
++		} else {
++			hi = mid;
++		}
++	}
++	if (lo == 0) {
++		return false;
++	}
++	const struct dtv_cache_map_entry *m = &maps[lo - 1u];
++
++	if (end > m->end) {
++		return false;
++	}
++	*file_idx_out = m->file_idx;
++	*file_off_out = m->file_offset + (addr - m->address);
++	return true;
++}
++
++static bool
++dtv_cache_read_bytes(vnode_t vp, off_t off, void *buf, size_t len, vfs_context_t ctx)
++{
++	int resid = 0;
++	int err;
++
++	if (len == 0 || len > INT_MAX) {
++		return false;
++	}
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)len, off,
++	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	return err == 0 && resid == 0;
++}
++
++void
++dtv_pac_pager_shared_region(
++	struct _vm_map           *sr_map,
++	uint64_t                  sr_base_address,
++	int                       sr_file_mappings_count,
++	struct _sr_file_mappings *sr_file_mappings)
++{
++	vfs_context_t               ctx = vfs_context_current();
++	struct dtv_pac_rvec        *per_file = NULL;
++	struct dtv_cache_map_entry *cache_maps = NULL;
++	uint32_t                    cache_maps_count = 0;
++	uint32_t                    cache_maps_cap = 0;
++	int                         main_f = -1;
++	uint32_t                    main_images_off = 0;
++	uint32_t                    main_images_cnt = 0;
++	struct dtv_cache_image_disk *images = NULL;
++	size_t                      images_bytes = 0;
++	char                       *path_block = NULL;
++	uint64_t                    path_block_off = 0;
++	size_t                      path_block_len = 0;
++	uint8_t                    *hdr_buf = NULL;
++	size_t                      hdr_buf_cap = 0;
++	uint8_t                    *cache_hdr = NULL;
++
++	if (!dtv_pac_pager_enabled()) {
++		return;
++	}
++	if (sr_map == NULL || sr_file_mappings == NULL || sr_file_mappings_count <= 0) {
++		return;
++	}
++
++	size_t nfiles = (size_t)sr_file_mappings_count;
++	per_file = kalloc_data(nfiles * sizeof(*per_file), Z_WAITOK | Z_ZERO);
++	cache_hdr = kalloc_data(DTV_CACHE_HDR_READ_SIZE, Z_WAITOK);
++	if (per_file == NULL || cache_hdr == NULL) {
++		dtv_pac_note_refused(DTV_PAC_REFUSE_PARSE_ERROR);
++		goto out;
++	}
++
++	/*
++	 * Pass 1: read every cache file's dyld_cache_header to build the
++	 * unslid-address -> (file, file_offset) map table, locate the main
++	 * cache's image table, and collect text-stubs (flag 0x8) ranges.
++	 */
++	for (int f = 0; f < sr_file_mappings_count; f++) {
++		struct _sr_file_mappings *srfmp = &sr_file_mappings[f];
++		char                      magic[17];
++
++		if (srfmp->fd == -1 || srfmp->vp == NULL || srfmp->mappings_count == 0) {
++			continue;
++		}
++		if (srfmp->file_size < 0x20) {
++			continue;
++		}
++		size_t read_len = (srfmp->file_size < DTV_CACHE_HDR_READ_SIZE) ?
++		    (size_t)srfmp->file_size : DTV_CACHE_HDR_READ_SIZE;
++		bzero(cache_hdr, DTV_CACHE_HDR_READ_SIZE);
++		if (!dtv_cache_read_bytes(srfmp->vp, 0, cache_hdr, read_len, ctx)) {
++			continue;
++		}
++		bcopy(cache_hdr, magic, 16);
++		magic[16] = '\0';
++		if (strncmp(magic, "dyld_v1", 7) != 0) {
++			continue;
++		}
++		if (strnstr(magic, "arm64e", sizeof(magic) - 1u) == NULL) {
++			dtv_pac_note_refused(DTV_PAC_REFUSE_NOT_ARM64E);
++			continue;
++		}
++
++		uint32_t mapping_off = dtv_rd_u32(cache_hdr, DTV_CACHE_OFF_MAPPING);
++		uint32_t mapping_cnt = dtv_rd_u32(cache_hdr, DTV_CACHE_OFF_MAPPING + 4u);
++		uint32_t slide_off = 0;
++		uint32_t slide_cnt = 0;
++
++		if (mapping_off >= DTV_CACHE_OFF_SLIDE_MAPPING + 8u &&
++		    read_len >= DTV_CACHE_OFF_SLIDE_MAPPING + 8u) {
++			slide_off = dtv_rd_u32(cache_hdr, DTV_CACHE_OFF_SLIDE_MAPPING);
++			slide_cnt = dtv_rd_u32(cache_hdr, DTV_CACHE_OFF_SLIDE_MAPPING + 4u);
++		}
++
++		if (main_f < 0) {
++			uint32_t img_off = 0;
++			uint32_t img_cnt = 0;
++
++			if (mapping_off >= DTV_CACHE_OFF_IMAGES + 8u &&
++			    read_len >= DTV_CACHE_OFF_IMAGES + 8u) {
++				img_off = dtv_rd_u32(cache_hdr, DTV_CACHE_OFF_IMAGES);
++				img_cnt = dtv_rd_u32(cache_hdr, DTV_CACHE_OFF_IMAGES + 4u);
++			}
++			if (img_cnt == 0) {
++				img_off = dtv_rd_u32(cache_hdr, DTV_CACHE_OFF_IMAGES_OLD);
++				img_cnt = dtv_rd_u32(cache_hdr, DTV_CACHE_OFF_IMAGES_OLD + 4u);
++			}
++			if (img_cnt > 0 && img_cnt <= DTV_CACHE_MAX_IMAGES) {
++				main_f = f;
++				main_images_off = img_off;
++				main_images_cnt = img_cnt;
++			}
++		}
++
++		/* Read mapping-with-slide table (preferred on macOS 27) or plain table. */
++		uint32_t use_cnt = (slide_cnt > 0) ? slide_cnt : mapping_cnt;
++		if (use_cnt == 0 || use_cnt > DTV_CACHE_MAX_MAPPINGS) {
++			continue;
++		}
++		if (cache_maps_count + use_cnt > cache_maps_cap) {
++			uint32_t new_cap = (cache_maps_cap == 0) ? 256u : cache_maps_cap;
++
++			while (new_cap < cache_maps_count + use_cnt) {
++				new_cap *= 2u;
++			}
++			if (new_cap > DTV_CACHE_MAX_MAPPINGS) {
++				continue;
++			}
++			struct dtv_cache_map_entry *nm = kalloc_data(
++			    (size_t)new_cap * sizeof(*nm), Z_WAITOK);
++			if (nm == NULL) {
++				goto out;
++			}
++			if (cache_maps != NULL) {
++				bcopy(cache_maps, nm, (size_t)cache_maps_count * sizeof(*nm));
++				kfree_data(cache_maps, (size_t)cache_maps_cap * sizeof(*cache_maps));
++			}
++			cache_maps = nm;
++			cache_maps_cap = new_cap;
++		}
++
++		if (slide_cnt > 0) {
++			size_t tbl_bytes = (size_t)slide_cnt * sizeof(struct dtv_cache_mapping_slide_disk);
++			uint64_t tbl_end = 0;
++
++			if (os_add_overflow((uint64_t)slide_off, (uint64_t)tbl_bytes, &tbl_end) ||
++			    tbl_end > srfmp->file_size) {
++				continue;
++			}
++			struct dtv_cache_mapping_slide_disk *tbl = kalloc_data(tbl_bytes, Z_WAITOK);
++			if (tbl == NULL) {
++				goto out;
++			}
++			if (dtv_cache_read_bytes(srfmp->vp, (off_t)slide_off, tbl, tbl_bytes, ctx)) {
++				for (uint32_t m = 0; m < slide_cnt; m++) {
++					uint64_t addr_end = 0;
++					uint64_t f_end = 0;
++
++					if (tbl[m].size == 0 ||
++					    os_add_overflow(tbl[m].address, tbl[m].size, &addr_end) ||
++					    os_add_overflow(tbl[m].file_offset, tbl[m].size, &f_end) ||
++					    f_end > srfmp->file_size) {
++						continue;
++					}
++					cache_maps[cache_maps_count].address = tbl[m].address;
++					cache_maps[cache_maps_count].end = addr_end;
++					cache_maps[cache_maps_count].file_offset = tbl[m].file_offset;
++					cache_maps[cache_maps_count].file_idx = (uint32_t)f;
++					cache_maps_count++;
++
++					if (tbl[m].flags & DTV_CACHE_FLAG_TEXT_STUBS) {
++						uint64_t s = (tbl[m].file_offset + 3ULL) & ~3ULL;
++						uint64_t e = f_end & ~3ULL;
++
++						if (s < e && dtv_pac_rvec_push(&per_file[f], s, e)) {
++							os_atomic_add(&dtv_pac_stats.cache_stub_ranges,
++							    1, relaxed);
++						}
++					}
++				}
++			}
++			kfree_data(tbl, tbl_bytes);
++		} else {
++			size_t tbl_bytes = (size_t)mapping_cnt * sizeof(struct dtv_cache_mapping_disk);
++			uint64_t tbl_end = 0;
++
++			if (os_add_overflow((uint64_t)mapping_off, (uint64_t)tbl_bytes, &tbl_end) ||
++			    tbl_end > srfmp->file_size) {
++				continue;
++			}
++			struct dtv_cache_mapping_disk *tbl = kalloc_data(tbl_bytes, Z_WAITOK);
++			if (tbl == NULL) {
++				goto out;
++			}
++			if (dtv_cache_read_bytes(srfmp->vp, (off_t)mapping_off, tbl, tbl_bytes, ctx)) {
++				for (uint32_t m = 0; m < mapping_cnt; m++) {
++					uint64_t addr_end = 0;
++					uint64_t f_end = 0;
++
++					if (tbl[m].size == 0 ||
++					    os_add_overflow(tbl[m].address, tbl[m].size, &addr_end) ||
++					    os_add_overflow(tbl[m].file_offset, tbl[m].size, &f_end) ||
++					    f_end > srfmp->file_size) {
++						continue;
++					}
++					cache_maps[cache_maps_count].address = tbl[m].address;
++					cache_maps[cache_maps_count].end = addr_end;
++					cache_maps[cache_maps_count].file_offset = tbl[m].file_offset;
++					cache_maps[cache_maps_count].file_idx = (uint32_t)f;
++					cache_maps_count++;
++				}
++			}
++			kfree_data(tbl, tbl_bytes);
++		}
++	}
++
++	if (main_f < 0 || cache_maps_count == 0) {
++		goto out;
++	}
++	dtv_cache_map_sort(cache_maps, cache_maps_count);
++
++	/*
++	 * Pass 2: walk every image listed in the main cache file, skip
++	 * libcorecrypto images (FIPS self-test hashes its own code), and
++	 * collect S_ATTR_PURE_INSTRUCTIONS / S_ATTR_SOME_INSTRUCTIONS sections.
++	 */
++	struct _sr_file_mappings *main_srfmp = &sr_file_mappings[main_f];
++	uint64_t                  imgs_end = 0;
++
++	images_bytes = (size_t)main_images_cnt * sizeof(*images);
++	if (os_add_overflow((uint64_t)main_images_off, (uint64_t)images_bytes, &imgs_end) ||
++	    imgs_end > main_srfmp->file_size) {
++		dtv_pac_note_refused(DTV_PAC_REFUSE_PARSE_ERROR);
++		goto out;
++	}
++	images = kalloc_data(images_bytes, Z_WAITOK);
++	if (images == NULL ||
++	    !dtv_cache_read_bytes(main_srfmp->vp, (off_t)main_images_off, images, images_bytes, ctx)) {
++		dtv_pac_note_refused(DTV_PAC_REFUSE_PARSE_ERROR);
++		goto out;
++	}
++
++	/* Read all image path strings in one I/O when they live in a bounded header span. */
++	uint64_t min_poff = UINT64_MAX;
++	uint64_t max_poff = 0;
++
++	for (uint32_t idx = 0; idx < main_images_cnt; idx++) {
++		uint64_t po = images[idx].path_offset;
++
++		if (po < main_srfmp->file_size) {
++			if (po < min_poff) {
++				min_poff = po;
++			}
++			if (po > max_poff) {
++				max_poff = po;
++			}
++		}
++	}
++	if (min_poff < UINT64_MAX) {
++		uint64_t span_end = max_poff + 512ULL;
++
++		if (span_end > main_srfmp->file_size) {
++			span_end = main_srfmp->file_size;
++		}
++		if (span_end > min_poff && (span_end - min_poff) <= DTV_CACHE_MAX_PATH_BLOCK) {
++			path_block_off = min_poff;
++			path_block_len = (size_t)(span_end - min_poff);
++			path_block = kalloc_data(path_block_len + 1u, Z_WAITOK);
++			if (path_block != NULL) {
++				if (dtv_cache_read_bytes(main_srfmp->vp, (off_t)path_block_off,
++				    path_block, path_block_len, ctx)) {
++					path_block[path_block_len] = '\0';
++				} else {
++					kfree_data(path_block, path_block_len + 1u);
++					path_block = NULL;
++					path_block_len = 0;
++				}
++			}
++		}
++	}
++
++	hdr_buf_cap = 8192u;
++	hdr_buf = kalloc_data(hdr_buf_cap, Z_WAITOK);
++	if (hdr_buf == NULL) {
++		dtv_pac_note_refused(DTV_PAC_REFUSE_PARSE_ERROR);
++		goto out;
++	}
++
++	for (uint32_t idx = 0; idx < main_images_cnt; idx++) {
++		char        path_tmp[256];
++		const char *img_path = NULL;
++		uint64_t    po = images[idx].path_offset;
++
++		if (path_block != NULL && po >= path_block_off &&
++		    po < path_block_off + path_block_len) {
++			img_path = path_block + (size_t)(po - path_block_off);
++		} else if (po < main_srfmp->file_size) {
++			size_t avail = (size_t)MIN((uint64_t)(sizeof(path_tmp) - 1u),
++			    main_srfmp->file_size - po);
++
++			if (avail > 0 && dtv_cache_read_bytes(main_srfmp->vp, (off_t)po,
++			    path_tmp, avail, ctx)) {
++				path_tmp[avail] = '\0';
++				img_path = path_tmp;
++			}
++		}
++
++		if (dtv_pac_is_corecrypto_name(img_path)) {
++			os_atomic_add(&dtv_pac_stats.cache_corecrypto_skipped, 1, relaxed);
++			continue;
++		}
++
++		uint32_t img_f = 0;
++		uint64_t img_off = 0;
++		if (!dtv_cache_translate(cache_maps, cache_maps_count,
++		    images[idx].address, sizeof(struct mach_header_64), &img_f, &img_off)) {
++			continue;
++		}
++		vnode_t  img_vp = sr_file_mappings[img_f].vp;
++		uint64_t img_fsize = sr_file_mappings[img_f].file_size;
++
++		if (img_off >= img_fsize) {
++			continue;
++		}
++		size_t first_read = (size_t)MIN((uint64_t)hdr_buf_cap, img_fsize - img_off);
++		if (first_read < sizeof(struct mach_header_64) ||
++		    !dtv_cache_read_bytes(img_vp, (off_t)img_off, hdr_buf, first_read, ctx)) {
++			continue;
++		}
++
++		struct mach_header_64 mh;
++		bcopy(hdr_buf, &mh, sizeof(mh));
++		if (mh.magic != MH_MAGIC_64 || mh.cputype != CPU_TYPE_ARM64 ||
++		    mh.sizeofcmds == 0 || mh.sizeofcmds > DTV_PAC_MAX_CMDS_SIZE) {
++			continue;
++		}
++		size_t total_needed = sizeof(struct mach_header_64) + (size_t)mh.sizeofcmds;
++		if (total_needed > img_fsize - img_off) {
++			continue;
++		}
++		if (total_needed > first_read) {
++			if (total_needed > hdr_buf_cap) {
++				size_t   new_cap = total_needed;
++				uint8_t *nb = kalloc_data(new_cap, Z_WAITOK);
++
++				if (nb == NULL) {
++					continue;
++				}
++				kfree_data(hdr_buf, hdr_buf_cap);
++				hdr_buf = nb;
++				hdr_buf_cap = new_cap;
++			}
++			if (!dtv_cache_read_bytes(img_vp, (off_t)img_off, hdr_buf,
++			    total_needed, ctx)) {
++				continue;
++			}
++		}
++
++		size_t pos = sizeof(struct mach_header_64);
++		for (uint32_t c = 0; c < mh.ncmds; c++) {
++			if (pos + sizeof(struct load_command) > total_needed) {
++				break;
++			}
++			struct load_command lc;
++			bcopy(hdr_buf + pos, &lc, sizeof(lc));
++			if (lc.cmdsize < sizeof(struct load_command) ||
++			    lc.cmdsize > total_needed - pos) {
++				break;
++			}
++			if (lc.cmd == LC_SEGMENT_64 &&
++			    lc.cmdsize >= sizeof(struct segment_command_64)) {
++				struct segment_command_64 seg;
++				bcopy(hdr_buf + pos, &seg, sizeof(seg));
++				size_t avail = lc.cmdsize - sizeof(struct segment_command_64);
++
++				if ((uint64_t)seg.nsects * sizeof(struct section_64) > avail) {
++					break;
++				}
++				for (uint32_t s = 0; s < seg.nsects; s++) {
++					struct section_64 sec;
++					size_t            soff = pos +
++					    sizeof(struct segment_command_64) +
++					    (size_t)s * sizeof(struct section_64);
++
++					bcopy(hdr_buf + soff, &sec, sizeof(sec));
++					if (sec.size == 0 || (sec.size & 3ULL) != 0) {
++						continue;
++					}
++					if ((sec.flags & SECTION_TYPE) == S_ZEROFILL) {
++						continue;
++					}
++					if ((sec.flags & (S_ATTR_PURE_INSTRUCTIONS |
++					    S_ATTR_SOME_INSTRUCTIONS)) == 0) {
++						continue;
++					}
++					uint32_t sec_f = 0;
++					uint64_t sec_off = 0;
++					if (!dtv_cache_translate(cache_maps, cache_maps_count,
++					    sec.addr, sec.size, &sec_f, &sec_off)) {
++						continue;
++					}
++					uint64_t start = (sec_off + 3ULL) & ~3ULL;
++					uint64_t end = (sec_off + sec.size) & ~3ULL;
++					if (start < end) {
++						(void)dtv_pac_rvec_push(&per_file[sec_f], start, end);
++					}
++				}
++			}
++			pos += lc.cmdsize;
++		}
++	}
++
++	/*
++	 * Pass 3: switch each executable, code-signed shared-cache mapping in
++	 * sr_map onto apple_protect_pager backed by its file's coalesced ranges.
++	 */
++	vm_map_offset_t sr_mask = vm_map_page_mask(sr_map);
++
++	for (int f = 0; f < sr_file_mappings_count; f++) {
++		struct _sr_file_mappings *srfmp = &sr_file_mappings[f];
++
++		if (srfmp->fd == -1 || srfmp->vp == NULL || per_file[f].count == 0) {
++			continue;
++		}
++		dtv_pac_rvec_sort_coalesce(&per_file[f]);
++
++		struct dtv_pac_ops *ops = dtv_pac_ops_alloc(per_file[f].items, per_file[f].count);
++		if (ops == NULL) {
++			dtv_pac_note_refused(DTV_PAC_REFUSE_PARSE_ERROR);
++			continue;
++		}
++
++		for (uint32_t m = 0; m < srfmp->mappings_count; m++) {
++			struct shared_file_mapping_slide_np *mp = &srfmp->mappings[m];
++
++			if (mp->sms_size == 0 || (mp->sms_init_prot & VM_PROT_ZF)) {
++				continue;
++			}
++			if (!(mp->sms_init_prot & VM_PROT_EXECUTE)) {
++				continue;
++			}
++			if (mp->sms_init_prot & VM_PROT_WRITE) {
++				dtv_pac_note_refused(DTV_PAC_REFUSE_WRITABLE);
++				continue;
++			}
++			if (ubc_cs_blob_get(srfmp->vp, -1, -1, (off_t)mp->sms_file_offset) == NULL) {
++				dtv_pac_note_refused(DTV_PAC_REFUSE_NOT_CODESIGNED);
++				continue;
++			}
++			uint64_t file_end = 0;
++			if (os_add_overflow(mp->sms_file_offset, mp->sms_size, &file_end) ||
++			    !dtv_pac_ops_overlaps(ops, mp->sms_file_offset, file_end)) {
++				dtv_pac_note_refused(DTV_PAC_REFUSE_NO_RANGES);
++				continue;
++			}
++
++			vm_map_offset_t target_addr = 0;
++			if (os_sub_overflow(mp->sms_address, sr_base_address, &target_addr)) {
++				dtv_pac_note_refused(DTV_PAC_REFUSE_REMAP_ERROR);
++				continue;
++			}
++			vm_map_size_t map_size = vm_map_round_page(mp->sms_size, sr_mask);
++
++			struct pager_crypt_info crypt_info = {
++				.page_decrypt = dtv_pac_page_transform,
++				.crypt_end = dtv_pac_ops_crypt_end,
++				.crypt_ops = ops,
++				.crypt_refcnt = 0,
++			};
++			kern_return_t kr = vm_map_apple_protected(sr_map,
++			    target_addr,
++			    target_addr + map_size,
++			    (vm_object_offset_t)-1,
++			    &crypt_info,
++			    CRYPTID_APP_ENCRYPTION);
++			if (kr == KERN_SUCCESS) {
++				dtv_pac_note_switched(DTV_PAC_SITE_SHARED_REGION);
++			} else {
++				dtv_pac_note_refused(DTV_PAC_REFUSE_REMAP_ERROR);
++			}
++		}
++
++		dtv_pac_ops_release(ops);
++	}
++
++out:
++	if (hdr_buf != NULL) {
++		kfree_data(hdr_buf, hdr_buf_cap);
++	}
++	if (path_block != NULL) {
++		kfree_data(path_block, path_block_len + 1u);
++	}
++	if (images != NULL) {
++		kfree_data(images, images_bytes);
++	}
++	if (cache_maps != NULL) {
++		kfree_data(cache_maps, (size_t)cache_maps_cap * sizeof(*cache_maps));
++	}
++	if (cache_hdr != NULL) {
++		kfree_data(cache_hdr, DTV_CACHE_HDR_READ_SIZE);
++	}
++	if (per_file != NULL) {
++		for (int f = 0; f < sr_file_mappings_count; f++) {
++			dtv_pac_rvec_free(&per_file[f]);
++		}
++		kfree_data(per_file, nfiles * sizeof(*per_file));
++	}
++}
++
++/* --- sysctl kern.dtv_pac_pager ------------------------------------------------------------ */
++
++static int
++sysctl_dtv_pac_pager SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char buf[512];
++
++	snprintf(buf, sizeof(buf),
++	    "enabled=%u pages_transformed=%llu words_rewritten=%llu "
++	    "mappings_switched=%llu (exec=%llu mmap=%llu mprotect=%llu shared_region=%llu) "
++	    "mappings_refused=%llu (not_codesigned=%llu not_arm64e=%llu corecrypto=%llu "
++	    "no_ranges=%llu parse_error=%llu remap_error=%llu not_vnode=%llu writable=%llu) "
++	    "cache_corecrypto_skipped=%llu cache_stub_ranges=%llu",
++	    dtv_pac_pager_enabled() ? 1u : 0u,
++	    os_atomic_load(&dtv_pac_pages_transformed, relaxed),
++	    os_atomic_load(&dtv_pac_words_rewritten, relaxed),
++	    os_atomic_load(&dtv_pac_stats.mappings_switched, relaxed),
++	    os_atomic_load(&dtv_pac_stats.switched_exec, relaxed),
++	    os_atomic_load(&dtv_pac_stats.switched_mmap, relaxed),
++	    os_atomic_load(&dtv_pac_stats.switched_mprotect, relaxed),
++	    os_atomic_load(&dtv_pac_stats.switched_shared_region, relaxed),
++	    os_atomic_load(&dtv_pac_stats.mappings_refused, relaxed),
++	    os_atomic_load(&dtv_pac_stats.refused_not_codesigned, relaxed),
++	    os_atomic_load(&dtv_pac_stats.refused_not_arm64e, relaxed),
++	    os_atomic_load(&dtv_pac_stats.refused_corecrypto, relaxed),
++	    os_atomic_load(&dtv_pac_stats.refused_no_ranges, relaxed),
++	    os_atomic_load(&dtv_pac_stats.refused_parse_error, relaxed),
++	    os_atomic_load(&dtv_pac_stats.refused_remap_error, relaxed),
++	    os_atomic_load(&dtv_pac_stats.refused_not_vnode, relaxed),
++	    os_atomic_load(&dtv_pac_stats.refused_writable, relaxed),
++	    os_atomic_load(&dtv_pac_stats.cache_corecrypto_skipped, relaxed),
++	    os_atomic_load(&dtv_pac_stats.cache_stub_ranges, relaxed));
++
++	return sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, dtv_pac_pager,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY,
++    0, 0, sysctl_dtv_pac_pager, "A",
++    "DarwinTV post-validation PAC rewrite pager counters");
++
++#else /* !(defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION) */
++
++void
++dtv_pac_pager_init(void)
++{
++}
++
++bool
++dtv_pac_pager_enabled(void)
++{
++	return false;
++}
++
++void
++dtv_pac_ops_retain(void *crypt_ops __unused)
++{
++}
++
++void
++dtv_pac_ops_release(void *crypt_ops __unused)
++{
++}
++
++void
++dtv_pac_pager_attach_vnode(struct _vm_map *map __unused, uint64_t vm_start __unused,
++    uint64_t vm_end __unused, struct vnode *vp __unused, int64_t file_offset __unused,
++    enum dtv_pac_site site __unused)
++{
++}
++
++void
++dtv_pac_pager_mprotect(struct proc *p __unused, struct _vm_map *map __unused,
++    uint64_t vm_start __unused, uint64_t vm_end __unused)
++{
++}
++
++void
++dtv_pac_pager_shared_region(struct _vm_map *sr_map __unused, uint64_t sr_base_address __unused,
++    int sr_file_mappings_count __unused, struct _sr_file_mappings *sr_file_mappings __unused)
++{
++}
++
++void
++dtv_pac_pager_vnode_invalidate(struct vnode *vp __unused)
++{
++}
++
++#endif /* defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION */
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+index d3d9993..9b81b70 100644
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -117,6 +117,9 @@
+ #include <mach/vm_types_unsafe.h>
+ 
+ #include <machine/machine_routines.h>
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++#include <arm64/dtv_pac.h>
++#endif
+ 
+ #include <kern/cpu_number.h>
+ #include <kern/host.h>
+@@ -914,6 +917,16 @@ map_file_retry:
+ 			user_addr = vm_map_page_size(user_map);
+ 			goto map_file_retry;
+ 		}
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++		if (result == KERN_SUCCESS && !vnode_isswap(vp) &&
++		    (prot & VM_PROT_EXECUTE) && !(prot & VM_PROT_WRITE) &&
++		    !((flags & MAP_SHARED) && (maxprot & VM_PROT_WRITE))) {
++			dtv_pac_pager_attach_vnode(user_map, user_addr,
++			    user_addr + user_size, vp,
++			    (int64_t)vm_map_trunc_page(file_pos, user_mask),
++			    DTV_PAC_SITE_MMAP);
++		}
++#endif
+ 	}
+ 
+ 	if (!mapanon) {
+@@ -1275,6 +1288,12 @@ mprotect(__unused proc_t p, struct mprotect_args *uap, __unused int32_t *retval)
+ 
+ 	result = mach_vm_protect(user_map, user_addr, user_size,
+ 	    false, prot);
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++	if (result == KERN_SUCCESS && (prot & VM_PROT_EXECUTE) &&
++	    !(prot & VM_PROT_WRITE) && user_size > 0) {
++		dtv_pac_pager_mprotect(p, user_map, user_addr, user_end_aligned);
++	}
++#endif
+ 	switch (result) {
+ 	case KERN_SUCCESS:
+ 		return 0;
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index ba91ced..db3bca1 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -102,6 +102,9 @@
+ 
+ #if __arm64__
+ #include <arm64/x86_64_compat.h>
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++#include <arm64/dtv_pac.h>
++#endif
+ 
+ #if DEVELOPMENT || DEBUG
+ /*
+@@ -2310,6 +2313,7 @@ map_segment(
+ 	vm_map_offset_t         vm_end,
+ 	vm_map_kernel_flags_t   vmk_flags,
+ 	memory_object_control_t control,
++	struct vnode            *vp,
+ 	vm_map_offset_t         file_start,
+ 	vm_map_offset_t         file_end,
+ 	vm_prot_t               initprot,
+@@ -2378,7 +2382,18 @@ map_segment(
+ 			TRUE, /* copy */
+ 			initprot, maxprot,
+ 			VM_INHERIT_DEFAULT);
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++		if (ret == KERN_SUCCESS && vp != NULL &&
++		    (initprot & VM_PROT_EXECUTE) && !(initprot & VM_PROT_WRITE)) {
++			dtv_pac_pager_attach_vnode(map, vm_start,
++			    vm_start + (file_end - file_start), vp,
++			    (int64_t)file_start, DTV_PAC_SITE_EXEC);
++		}
++#else
++		(void)vp;
++#endif
+ 	} else {
++		(void)vp;
+ 		ret = mach_vm_map_kernel(
+ 			map,
+ 			&vm_start,
+@@ -2635,6 +2650,7 @@ load_segment(
+ 				    tmp_end,
+ 				    vmk_flags,
+ 				    MEMORY_OBJECT_CONTROL_NULL,
++				    NULL,
+ 				    0,
+ 				    tmp_end - tmp_start,
+ 				    scp->initprot,
+@@ -2777,6 +2793,7 @@ load_segment(
+ 		    vm_end,
+ 		    vmk_flags,
+ 		    control,
++		    (scp->flags & SG_PROTECTED_VERSION_1) ? NULL : vp,
+ 		    file_start,
+ 		    file_end,
+ 		    initprot,
+@@ -2848,6 +2865,7 @@ load_segment(
+ 		    tmp_end,
+ 		    vmk_flags,
+ 		    MEMORY_OBJECT_CONTROL_NULL,
++		    NULL,
+ 		    0,
+ 		    delta_size,
+ 		    scp->initprot,
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 79bf0cb..fe43e3a 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -5563,6 +5563,11 @@ ubc_cs_free_and_vnode_unlock(
+ 
+ 	vnode_unlock(vp);
+ 
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++	extern void dtv_pac_pager_vnode_invalidate(struct vnode *);
++	dtv_pac_pager_vnode_invalidate(vp);
++#endif
++
+ 	for (blob = cs_blobs;
+ 	    blob != NULL;
+ 	    blob = next_blob) {
+diff --git a/osfmk/vm/vm_apple_protect.c b/osfmk/vm/vm_apple_protect.c
+index 28f72f0..786a188 100644
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -59,6 +59,9 @@
+ #include <vm/vm_ubc.h>
+ #include <vm/vm_page_internal.h>
+ #include <vm/vm_object_internal.h>
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC)
++#include <arm64/dtv_pac.h>
++#endif
+ 
+ /*
+  * APPLE PROTECT MEMORY PAGER
+@@ -1311,6 +1314,16 @@ apple_protect_pager_setup(
+ 			new_crypt_info = kalloc_type(struct pager_crypt_info, Z_WAITOK);
+ 			*new_crypt_info = *crypt_info;
+ 			new_crypt_info->crypt_refcnt = 1;
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC)
++			/*
++			 * DarwinTV (ADR 0023): each pager_crypt_info group owns one
++			 * reference on dtv_pac_ops, released in crypt_end when
++			 * crypt_refcnt drops to 0.
++			 */
++			if (new_crypt_info->page_decrypt == dtv_pac_page_transform) {
++				dtv_pac_ops_retain(new_crypt_info->crypt_ops);
++			}
++#endif
+ #if CRYPT_INFO_DEBUG
+ 			printf("CRYPT_INFO %s: "
+ 			    "will use new_crypt_info %p for new pager\n",
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 177beea..4ff49a7 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -78,6 +78,9 @@
+ #if defined(__arm64__)
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
++#if !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++#include <arm64/dtv_pac.h>
++#endif
+ #endif
+ 
+ /*
+@@ -1923,6 +1926,17 @@ vm_shared_region_map_file_setup(
+ 		return kr;
+ 	}
+ 
++#if defined(__arm64__) && !defined(HAS_APPLE_PAC) && CONFIG_CODE_DECRYPTION
++	/*
++	 * DarwinTV (ADR 0023): with dtvpacpager=1, switch executable shared-cache
++	 * mappings onto apple_protect_pager with dtv_pac_page_transform() once
++	 * per cache (instruction sections and text-stubs only; libcorecrypto
++	 * excluded).  Failure leaves the direct mapping intact (EL0 trap fallback).
++	 */
++	dtv_pac_pager_shared_region(sr_map, sr_base_address,
++	    sr_file_mappings_count, sr_file_mappings);
++#endif
++
+ 	*lowest_unnestable_addr_ptr = lowest_unnestable_addr;
+ 	*sr_map_ptr = sr_map;
+ 	return KERN_SUCCESS;
+-- 
+2.52.0
+

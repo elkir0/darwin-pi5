@@ -1,0 +1,35 @@
+# Lab workaround of Q157 (boot tag sepcredentials=NULL-GUARD-LAB), not a fix: opendirectoryd survives the
+# verification of a password on a root that is not APFS. Read by tools.rootimage.codeedit
+# (scripts/mkroot-macos.sh --code-edits), after the pointer-authentication rewrite and before the ad hoc
+# signature; nothing is written unless every word below is where Apple ships it.
+#
+# Open Directory's PlistFile module lists the SEP credentials of a user after its password is verified
+# (m27-b75, the last sample before the crash and the symbols of the module): _odm_RecordVerifyPassword calls
+# __plistfile_verify_password_and_update_record, which calls _sepCredential_list_credentials; on the path
+# taken when the os_feature flag AppleKeyStore/oti is off (no plist of the OS defines it) that function
+# ends with a tail call to _securetoken_helpers_list_unlockrecords on the context at +0x8 of its argument,
+# without a NULL check.  On a root that is not APFS the context is NULL: three lines before the first
+# verification the daemon logs "SecureTokens are not supported for '/private/var/db/dslocal/nodes/Default'
+# (root_device), requires APFS", "While initializing SecureToken data: failed to get token path" and "Failed to
+# create valid SecureToken context for path /var/db/dslocal/nodes/Default".  The daemon then dies of SIGSEGV
+# in os_unfair_lock_lock (a zero lock) the moment a password is verified (m27-b70 to m27-b75: the automatic
+# login's, "Authentication succeeded", "Post-authentication ...: Adding SRP hash", then the crash; PAM answers
+# 10002 and no session opens).  The root of this route is HFS+ on the bench and on the board.
+#
+# The three words make that tail call answer NULL when the context is NULL, what the function answers for a
+# NULL argument and what its caller handles ("not adding first user SEP credential", then the rest of the
+# post-authentication).  They replace the return address check of that epilogue (eor, tbz, and the branch
+# that follows the brk), which is dead here: autibsp is a no-op on a core without FEAT_PAuth and the
+# rewrite turns retab into ret.  The brk at 0x30a8c stays, unreachable.
+#
+#   offset    Apple ships                    written
+#   0x30a84   eor x16, x30, x30, lsl #1      cbz x0, 0x30a90          the context NULL: return
+#   0x30a88   tbz x16, #62, 0x30a90         b _securetoken_helpers_list_unlockrecords (0x2a2c0)
+#   0x30a90   b 0x2a2c0                     ret                      NULL (x0 unchanged)
+#
+# The password is verified as Apple's code verifies it: the edit relaxes nothing, it keeps the daemon
+# alive.  The paths of the root of the 13.5 route's m5-v25c and of macOS 27 met the same family with
+# AccountPolicy (docs/facts.md).
+/System/Library/OpenDirectory/Modules/PlistFile.bundle/Contents/MacOS/PlistFile	0x30a84	0xca1e07d0	0xb4000060
+/System/Library/OpenDirectory/Modules/PlistFile.bundle/Contents/MacOS/PlistFile	0x30a88	0xb6f00050	0x17ffe60e
+/System/Library/OpenDirectory/Modules/PlistFile.bundle/Contents/MacOS/PlistFile	0x30a90	0x17ffe60c	0xd65f03c0

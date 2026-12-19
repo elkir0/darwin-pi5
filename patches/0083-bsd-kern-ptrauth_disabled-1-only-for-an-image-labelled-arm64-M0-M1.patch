@@ -1,0 +1,77 @@
+From 673523406e416aae8319940aeda7d37589f15ec8 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 20:11:32 -0400
+Subject: [PATCH] bsd, kern: ptrauth_disabled=1 only for an image labelled
+ arm64 (M0, M1)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Upstream passes the flag when it runs an arm64e image as arm64
+(is_arm64e_running_as_arm64(), IMGPF_NOJOP, HAS_APPLE_PAC); a kernel
+built without ptrauth compiles that path out, and M0 passed the flag to
+every exec instead.
+
+Mission M1 found what an unconditional flag costs: dyld turns its keys
+off, treats the process as arm64, and then reads the threaded bind
+opcodes of Apple's arm64e /bin/ls as bad opcodes ("bad bind opcode
+0x5A", the uleb of the threaded preamble) and aborts.  The label of the
+image is what dyld acts on, so the flag now follows it: an image
+labelled arm64e keeps the arm64e ABI — the shared cache is arm64e, its
+images are arm64e, and their bind streams are threaded — while a file
+relabelled arm64 (tools/pacstrip --mark-arm64) gets the keys-off rules
+dyld applies to that ABI.
+
+No change for the programs of tools/init (thin arm64): they get the
+flag as before.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/kern/kern_exec.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2467b24..d2fd3cf 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6993,6 +6993,10 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, exe_boothash_salt_generate);
+ #if __has_feature(ptrauth_calls)
+ #define PTRAUTH_DISABLED_FLAG "ptrauth_disabled=1"
+ #endif /* __has_feature(ptrauth_calls) */
++#if !defined(HAS_APPLE_PAC)
++/* DarwinTV (M0): our kernel is built without ptrauth; it still needs the flag. */
++#define PTRAUTH_DISABLED_FLAG "ptrauth_disabled=1"
++#endif
+ #define MAIN_TH_PORT_KEY "th_port="
+ 
+ #define FSID_MAX_STRING "0x1234567890abcdef,0x1234567890abcdef"
+@@ -7252,6 +7256,26 @@ exec_add_apple_strings(struct image_params *imgp,
+ 		imgp->ip_applec++;
+ 	}
+ #endif /* __has_feature(ptrauth_calls) */
++#if !defined(HAS_APPLE_PAC)
++	/*
++	 * DarwinTV (M0): on a host without pointer authentication the keys of an
++	 * arm64e image are off, and dyld has to be told so — the flag upstream
++	 * passes when it runs arm64e as arm64.  It follows the ABI label of the
++	 * image, because that label is what dyld acts on: an image labelled
++	 * arm64e keeps the arm64e ABI (the shared cache is arm64e, and its bind
++	 * streams are the threaded ones an arm64 process reads as bad opcodes),
++	 * while a file relabelled arm64 with tools/pacstrip --mark-arm64 gets
++	 * the keys-off rules dyld applies to that ABI.
++	 */
++	if ((imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(PTRAUTH_DISABLED_FLAG), UIO_SYSSPACE, FALSE);
++		if (error) {
++			goto bad;
++		}
++
++		imgp->ip_applec++;
++	}
++#endif /* !defined(HAS_APPLE_PAC) */
+ 
+ 	/*
+ 	 * Add main thread mach port name
+-- 
+2.52.0
+

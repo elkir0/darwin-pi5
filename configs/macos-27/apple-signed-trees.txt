@@ -1,0 +1,14 @@
+# Trees the root keeps as Apple signed them (scripts/mkroot-macos.sh --apple-signed). Every other Mach-O
+# of the root has its arm64e pointer authentication rewritten and is re-signed ad hoc. macOS 27's authd
+# sets on its connections to SecurityAgent and authorizationhost a code requirement it hard-codes,
+# `identifier "com.apple.SecurityAgent" and anchor apple` (and the same for com.apple.authorizationhost):
+# an ad hoc copy is refused, "the responder does not satisfy the required code identity"
+# (xpc_support_check_token, -67050), no mechanism ever answers, and loginwindow exits with
+# "AuthorizationRef doesn't have a username" (m27-b69). 13.5's authd has neither requirement.
+# The files of these trees are copied as they are, and the kernel emulates the instructions the rewrite
+# would have replaced (patches 0084 to 0099, 0123): in the 19 Mach-O, retaa/retab, braa/blraa and the
+# register forms of pac/aut/xpac only. A bundle keeps its seal only whole, and the closure lists the
+# three whole (SecurityAgent.bundle, 46 files; authorizationhost.bundle, 17; SecurityAgentPlugins, 75).
+/System/Library/Frameworks/Security.framework/Versions/A/MachServices/SecurityAgent.bundle/
+/System/Library/Frameworks/Security.framework/Versions/A/MachServices/authorizationhost.bundle/
+/System/Library/CoreServices/SecurityAgentPlugins/

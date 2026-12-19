@@ -1,0 +1,160 @@
+From 2b8438009e24c246469b38f30df003550c5411fc Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 01:55:34 -0400
+Subject: [PATCH] arm64: with dtvsha3=1, eor3, bcax, rax1 and xar of FEAT_SHA3
+ are emulated at EL0 (L9)
+
+Every core Apple ships macOS on has the SHA-3 group since the A12, and the userland of macOS 27 runs it with no feature check: the cache holds 1,059 words of it in libvMisc, WebCore and corecrypto alone. The Cortex-A76 takes the group as an option. ID_AA64ISAR0.SHA3 is 0 in QEMU's model of it and the word is undefined there; the kernel publishes kHasFeatSHA3 = 0, which vImage does not ask: the converter it creates for CoreGraphics, in the SecurityAgent of m27-b73, dies of SIGILL on eor3.16b v0.16b, v1.16b, v0.16b, v2.16b (0xce000820).
+
+With the boot argument dtvsha3=1 the four words are computed on the thread's saved vector registers, which SPILL_REGISTERS saves at every exception and the return path reloads; the encodings are QEMU's a64.decode and the operations its gengvec64.c. A core that has the group never traps them and never runs this. The class sha3 joins the table of dtvtrap=1.
+
+Signed-off-by: x <x@x>
+---
+ osfmk/arm64/sleh.c | 110 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 110 insertions(+)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index eed6737..76c3860 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1204,6 +1204,7 @@ enum dtv_trap_class {
+ 	DTV_TRAP_STLUR,       /* stlur, stlurb, stlurh */
+ 	DTV_TRAP_PSTATE,      /* mrs/msr of the S3_3_c4_c2_5/6/7 state */
+ 	DTV_TRAP_SB,          /* sb, the speculation barrier (FEAT_SB) */
++	DTV_TRAP_SHA3,        /* eor3, bcax, rax1, xar, with dtvsha3=1 */
+ 	DTV_TRAP_UNKNOWN,     /* not emulated: becomes SIGILL */
+ 	DTV_TRAP_COUNT
+ };
+@@ -1222,6 +1223,7 @@ static const char * const dtv_trap_names[DTV_TRAP_COUNT] = {
+ 	"stlur",
+ 	"mrs/msr state",
+ 	"sb",
++	"sha3",
+ 	"sigill"
+ };
+ 
+@@ -1314,6 +1316,108 @@ dtv_trap_note(enum dtv_trap_class cls, uint32_t instr, uint64_t pc)
+ 	}
+ }
+ 
++/*
++ * DarwinTV (L9): eor3, bcax, rax1 and xar, the SHA-3 group of FEAT_SHA3, for a
++ * core that has none.  Every core Apple ships macOS on has the group since the
++ * A12; the userland of macOS 27 runs it with no feature check, as it runs `sb`,
++ * and the cache holds 1,059 words of it in libvMisc, WebCore and corecrypto
++ * alone.  The Cortex-A76 takes the group as an option: ID_AA64ISAR0.SHA3 is 0
++ * in QEMU's model of it and the word is undefined there (the kernel then
++ * publishes kHasFeatSHA3 = 0, which vImage does not ask: the converter it
++ * creates for CoreGraphics, in the SecurityAgent of m27-b73, dies on `eor3.16b
++ * v0.16b, v1.16b, v0.16b, v2.16b`, 0xce000820).  With the boot argument
++ * dtvsha3=1 the four are computed here on the thread's saved vector registers:
++ * SPILL_REGISTERS saves the thirty-two of them, FPSR and FPCR at every
++ * exception, and the return path reloads them, so a word written here is what
++ * EL0 sees next.  On a core that has the group they never trap and none of
++ * this runs.  Returns TRUE when the instruction was emulated.
++ *
++ * The words are those of QEMU's a64.decode and the operations those of its
++ * gengvec64.c, which follow the ARM ARM:  the three-register forms are
++ * `1100 1110 00a rm 0 ra rn rd` (a = 0 eor3, 1 bcax), rax1 is
++ * `1100 1110 011 rm 100011 rn rd` and xar is `1100 1110 100 rm imm6 rn rd`;
++ * eor3 answers n ^ m ^ a, bcax n ^ (m & ~a), and the two others work a 64-bit
++ * lane at a time: rax1 answers n ^ rol(m, 1) and xar ror(n ^ m, imm6).
++ */
++union dtv_q {
++	uint128_t q;
++	uint64_t d[2];
++};
++
++static int dtv_sha3_state;       /* 0: not read, 1: off, 2: on */
++
++static boolean_t
++dtv_sha3_enabled(void)
++{
++	if (__improbable(dtv_sha3_state == 0)) {
++		int value = 0;
++
++		dtv_sha3_state = PE_parse_boot_argn("dtvsha3", &value, sizeof(value)) && value ? 2 : 1;
++		if (dtv_sha3_state == 2) {
++			printf("dtv: eor3, bcax, rax1 and xar of FEAT_SHA3 emulated at EL0 (dtvsha3=1)\n");
++		}
++	}
++	return dtv_sha3_state == 2;
++}
++
++static void
++dtv_q_read(arm_neon_saved_state_t *ns, unsigned regno, union dtv_q *out)
++{
++	bcopy(&ns->ns_64.v.q[regno], &out->q, sizeof(out->q));
++}
++
++static boolean_t
++dtv_emulate_sha3_at_el0(arm_saved_state_t *state, uint32_t instr)
++{
++	arm_neon_saved_state_t *ns = current_thread()->machine.uNeon;
++	union dtv_q nd, md, ad, dd;
++	unsigned int rd = instr & 0x1F, rn = (instr >> 5) & 0x1F, rm = (instr >> 16) & 0x1F;
++	unsigned int i;
++
++	if (ns == NULL || !is_saved_state64(state)) {
++		return FALSE;
++	}
++	if ((instr & 0xFFC08000u) == 0xCE000000u) {
++		/* eor3 (bit 21 clear) and bcax (bit 21 set): 0xce000000, bit 15 clear */
++		dtv_q_read(ns, rn, &nd);
++		dtv_q_read(ns, rm, &md);
++		dtv_q_read(ns, (instr >> 10) & 0x1F, &ad);
++		for (i = 0; i < 2; i++) {
++			uint64_t m = md.d[i];
++
++			if (instr & 0x200000u) {
++				m &= ~ad.d[i];
++			} else {
++				m ^= ad.d[i];
++			}
++			dd.d[i] = nd.d[i] ^ m;
++		}
++	} else if ((instr & 0xFFE0FC00u) == 0xCE608C00u) {
++		/* rax1: n ^ rol(m, 1), a 64-bit lane at a time */
++		dtv_q_read(ns, rn, &nd);
++		dtv_q_read(ns, rm, &md);
++		for (i = 0; i < 2; i++) {
++			dd.d[i] = nd.d[i] ^ ((md.d[i] << 1) | (md.d[i] >> 63));
++		}
++	} else if ((instr & 0xFFE00000u) == 0xCE800000u) {
++		/* xar: ror(n ^ m, imm6), a 64-bit lane at a time */
++		unsigned int imm = (instr >> 10) & 0x3F;
++
++		dtv_q_read(ns, rn, &nd);
++		dtv_q_read(ns, rm, &md);
++		for (i = 0; i < 2; i++) {
++			uint64_t t = nd.d[i] ^ md.d[i];
++
++			dd.d[i] = imm == 0 ? t : (t >> imm) | (t << (64 - imm));
++		}
++	} else {
++		return FALSE;
++	}
++	bcopy(&dd.q, &ns->ns_64.v.q[rd], sizeof(dd.q));
++	set_user_saved_state_pc(state, get_saved_state_pc(state) + 4);
++	return TRUE;
++}
++
+ /*
+  * DarwinTV (M0): EL0 fallback for the arm64e encodings a static rewrite cannot
+  * reach one-for-one (LDRAA/LDRAB whose offset lies outside the LDUR range) and
+@@ -1557,6 +1661,12 @@ handle_uncategorized(arm_saved_state_t *state)
+ 	}
+ 
+ #if !defined(HAS_APPLE_PAC)
++	/* DarwinTV (L9): with dtvsha3=1, the SHA-3 group a core without FEAT_SHA3 takes as undefined. */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && dtv_sha3_enabled() &&
++	    dtv_emulate_sha3_at_el0(state, instr)) {
++		dtv_trap_note(DTV_TRAP_SHA3, instr, get_saved_state_pc(state) - 4);
++		return;
++	}
+ 	/* DarwinTV (M0): emulate the PAC encodings the static rewrite left behind. */
+ 	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
+ 		if (dtv_emulate_pac_at_el0(state, instr)) {
+-- 
+2.52.0
+

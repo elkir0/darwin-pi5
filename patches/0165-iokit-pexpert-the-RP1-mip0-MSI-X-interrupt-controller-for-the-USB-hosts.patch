@@ -1,0 +1,1462 @@
+From 6d7c4665cf09c608608e0e13da3e50303dee8cdf Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 17 Dec 2026 17:31:35 -0400
+Subject: [PATCH 165/170] iokit, pexpert: the RP1 mip0 MSI-X interrupt
+ controller for the USB hosts
+
+Ported from DarwinTV patch 0107 (G3b) without its DtvEthernet hunks:
+patch 0106 (the RP1 Cadence GEM and en0) is not ported, so nothing here
+registers the Ethernet vector.
+
+- pexpert/arm/pe_gicv2.c, pexpert/pexpert/arm/gicv2.h: pe_gicv2_configure_spi()
+  configures a shared peripheral interrupt directly by SPI number (rising
+  edge, a priority, the boot CPU, pending cleared), for the BCM2712 mip0
+  SPIs (128..188) that RP1's MSI-X raises.
+- iokit/Kernel/arm/dtv_rp1_irq.c/.h (new): a freestanding plain-C core for
+  the mip0 (0x10_00130000) plus RP1 PCIE_APBS plus BAR0 MSI-X table
+  controller: probe, init, enable_vec, disable_vec, ack_vec, and the
+  register/rearm/count API the drivers call.
+- iokit/Kernel/arm/dtv_pcie_brcm.c/.h: a guarded cfg_wr32, an inbound BAR
+  size encoder and set_inbound_win (for in[bar3]: PCIe 0xff_fffff000 ->
+  CPU 0x10_00130000, 4 KiB), and disable_internal_msi.
+- iokit/Kernel/arm/DtvPCIe.cpp: a read-only mip0/APBS/RC-MSI snapshot
+  (dtvrp1_irq_probe=1 stops read-only; dtvrp1_irq=0 keeps polling), the
+  in[bar3] programming, GICv2 dispatch, and dtv_rp1_irq_register().
+- iokit/Kernel/arm/dtv_xhci.c/.h, DtvXHCI.cpp: the interrupter's IMOD is
+  cleared when irq=true so the Synopsys DWC3 raises immediate interrupts;
+  RP1 vectors 31/36 (USBHOST0/1) are registered edge->GIC INTID 191/196,
+  and the thread sleeps on assert_wait_deadline instead of polling every
+  8 ms when every controller got its MSI-X vector.  The QEMU ECAM backend
+  stays in polling mode.
+
+Signed-off-by: x <x@x>
+
+On xnu-12377 pe_gicv2_configure_spi() drops DarwinTV's gicv3_taken guard,
+which this tree's pe_gicv2.c does not have; gicd_base == 0 covers the
+uninitialized case.
+
+Signed-off-by: x <x@x>
+---
+ iokit/Kernel/arm/DtvPCIe.cpp     | 282 ++++++++++++++++++++++++++++---
+ iokit/Kernel/arm/DtvXHCI.cpp     |  96 ++++++++++-
+ iokit/Kernel/arm/dtv_pcie_brcm.c | 161 +++++++++++++-----
+ iokit/Kernel/arm/dtv_pcie_brcm.h |  25 +++
+ iokit/Kernel/arm/dtv_pcie_rp1.h  |  29 +++-
+ iokit/Kernel/arm/dtv_rp1_irq.c   | 183 ++++++++++++++++++++
+ iokit/Kernel/arm/dtv_rp1_irq.h   | 149 ++++++++++++++++
+ iokit/Kernel/arm/dtv_xhci.c      |   5 +-
+ iokit/Kernel/arm/dtv_xhci.h      |   1 +
+ iokit/conf/files.arm64           |   4 +-
+ pexpert/arm/pe_gicv2.c           |  48 ++++++
+ pexpert/pexpert/arm/gicv2.h      |   8 +
+ 12 files changed, 917 insertions(+), 74 deletions(-)
+ create mode 100644 iokit/Kernel/arm/dtv_rp1_irq.c
+ create mode 100644 iokit/Kernel/arm/dtv_rp1_irq.h
+
+diff --git a/iokit/Kernel/arm/DtvPCIe.cpp b/iokit/Kernel/arm/DtvPCIe.cpp
+index 49c887a..23d3437 100644
+--- a/iokit/Kernel/arm/DtvPCIe.cpp
++++ b/iokit/Kernel/arm/DtvPCIe.cpp
+@@ -24,6 +24,8 @@
+ #if defined(BCM2712)
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
++#include <libkern/OSAtomic.h>
++#include <pexpert/arm/gicv2.h>
+ #include <pexpert/arm/protos.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+@@ -31,26 +33,38 @@
+ 
+ #include "dtv_pcie_brcm.h"
+ #include "dtv_pcie_rp1.h"
++#include "dtv_rp1_irq.h"
+ 
+ #define DTV_PCIE_SYSINFO_MAP_BYTES 0x4000u /* one 16 KiB page covers SYSINFO (+0x00, +0x04) */
++#define DTV_PCIE_BAR0_MAP_BYTES 0x4000u	   /* BAR0 MSI-X table + PBA */
++
++struct dtv_rp1_irq_slot {
++	dtv_rp1_irq_fn fn;
++	void *ctx;
++	uint32_t intid;
++	volatile SInt64 count;
++};
+ 
+ static struct dtv_rp1_info dtv_rp1_state;
+ static vm_offset_t dtv_pcie_rc_va;
++static vm_offset_t dtv_mip0_va;
++static vm_offset_t dtv_rp1_bar0_va;
++static vm_offset_t dtv_rp1_apbs_va;
++static struct dtv_rp1_irq_ctrl dtv_rp1_irq_ctrl_state;
++static struct dtv_rp1_irq_slot dtv_rp1_irq_slots[DTV_RP1_MAX_IRQS];
+ 
+ /* --------------------------------------------------------------------------
+  * Root-complex MMIO ops
+  * -------------------------------------------------------------------------- */
+ 
+-static uint32_t
+-dtv_pcie_kern_rd32(void *ctx, uint32_t off)
++static uint32_t dtv_pcie_kern_rd32(void *ctx, uint32_t off)
+ {
+ 	uint32_t val = *(volatile uint32_t *)((uintptr_t)ctx + off);
+ 	__asm__ volatile("dmb oshld" ::: "memory");
+ 	return val;
+ }
+ 
+-static void
+-dtv_pcie_kern_wr32(void *ctx, uint32_t off, uint32_t val)
++static void dtv_pcie_kern_wr32(void *ctx, uint32_t off, uint32_t val)
+ {
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+ 	*(volatile uint32_t *)((uintptr_t)ctx + off) = val;
+@@ -63,8 +77,7 @@ static const struct dtv_pcie_brcm_ops dtv_pcie_kern_ops = {
+     dtv_pcie_kern_wr32,
+ };
+ 
+-extern "C" bool
+-dtv_pcie_get_rp1_info(struct dtv_rp1_info *out)
++extern "C" bool dtv_pcie_get_rp1_info(struct dtv_rp1_info *out)
+ {
+ 	if (!dtv_rp1_state.ready) {
+ 		return false;
+@@ -75,12 +88,156 @@ dtv_pcie_get_rp1_info(struct dtv_rp1_info *out)
+ 	return true;
+ }
+ 
++/* --------------------------------------------------------------------------
++ * RP1 mip0 + MSI-X interrupt controller (gate G3b)
++ * -------------------------------------------------------------------------- */
++
++static uint32_t dtv_rp1_mip_rd32(void *ctx __unused, uint32_t off)
++{
++	return dtv_pcie_kern_rd32((void *)dtv_mip0_va, off);
++}
++
++static void dtv_rp1_mip_wr32(void *ctx __unused, uint32_t off, uint32_t val)
++{
++	dtv_pcie_kern_wr32((void *)dtv_mip0_va, off, val);
++}
++
++static uint32_t dtv_rp1_apbs_rd32(void *ctx __unused, uint32_t off)
++{
++	return dtv_pcie_kern_rd32((void *)dtv_rp1_apbs_va, off);
++}
++
++static void dtv_rp1_apbs_wr32(void *ctx __unused, uint32_t off, uint32_t val)
++{
++	dtv_pcie_kern_wr32((void *)dtv_rp1_apbs_va, off, val);
++}
++
++static uint32_t dtv_rp1_msix_rd32(void *ctx __unused, uint32_t off)
++{
++	return dtv_pcie_kern_rd32((void *)dtv_rp1_bar0_va, off);
++}
++
++static void dtv_rp1_msix_wr32(void *ctx __unused, uint32_t off, uint32_t val)
++{
++	dtv_pcie_kern_wr32((void *)dtv_rp1_bar0_va, off, val);
++}
++
++static int dtv_rp1_ep_cfg_rd32(void *ctx __unused, uint32_t reg, uint32_t *out)
++{
++	return dtv_pcie_brcm_cfg_rd32(&dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va,
++				      dtv_rp1_state.rp1_bus, dtv_rp1_state.rp1_dev,
++				      dtv_rp1_state.rp1_fn, reg, out);
++}
++
++static int dtv_rp1_ep_cfg_wr32(void *ctx __unused, uint32_t reg, uint32_t val)
++{
++	return dtv_pcie_brcm_cfg_wr32(&dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va,
++				      dtv_rp1_state.rp1_bus, dtv_rp1_state.rp1_dev,
++				      dtv_rp1_state.rp1_fn, reg, val);
++}
++
++static const struct dtv_rp1_irq_ops dtv_rp1_irq_kern_ops = {
++    .mip_rd32 = dtv_rp1_mip_rd32,
++    .mip_wr32 = dtv_rp1_mip_wr32,
++    .apbs_rd32 = dtv_rp1_apbs_rd32,
++    .apbs_wr32 = dtv_rp1_apbs_wr32,
++    .msix_rd32 = dtv_rp1_msix_rd32,
++    .msix_wr32 = dtv_rp1_msix_wr32,
++    .ep_cfg_rd32 = dtv_rp1_ep_cfg_rd32,
++    .ep_cfg_wr32 = dtv_rp1_ep_cfg_wr32,
++};
++
++static void dtv_rp1_gic_handler(void *target __unused, void *refCon, void *nub __unused,
++				int source __unused)
++{
++	uint32_t vec = (uint32_t)(uintptr_t)refCon;
++	if (vec >= DTV_RP1_MAX_IRQS) {
++		return;
++	}
++	OSIncrementAtomic64(&dtv_rp1_irq_slots[vec].count);
++	dtv_rp1_irq_fn fn = dtv_rp1_irq_slots[vec].fn;
++	if (fn != NULL) {
++		fn(dtv_rp1_irq_slots[vec].ctx, vec);
++	}
++}
++
++extern "C" bool dtv_rp1_irq_is_ready(void)
++{
++	return dtv_rp1_state.irq_ready;
++}
++
++extern "C" int dtv_rp1_irq_register(uint32_t vec, bool level_triggered, dtv_rp1_irq_fn fn,
++				    void *ctx, uint32_t *intid_out)
++{
++	uint32_t spi;
++	uint32_t intid = 0u;
++	kern_return_t kr;
++	int rc;
++
++	if (!dtv_rp1_state.irq_ready || vec >= dtv_rp1_irq_ctrl_state.num_vectors || fn == NULL) {
++		return DTV_RP1_IRQ_EINVAL;
++	}
++
++	spi = dtv_rp1_irq_to_spi(&dtv_rp1_irq_ctrl_state, vec);
++	kr = pe_gicv2_configure_spi(spi, 1 /* rising edge from mip0 */, GICV2_PRIORITY_DEFAULT,
++				    &intid);
++	if (kr != KERN_SUCCESS) {
++		IOLog("dtv pcie: pe_gicv2_configure_spi(spi=%u) failed (%d)\n", (unsigned)spi,
++		      (int)kr);
++		return DTV_RP1_IRQ_ENODEV;
++	}
++
++	dtv_rp1_irq_slots[vec].fn = fn;
++	dtv_rp1_irq_slots[vec].ctx = ctx;
++	dtv_rp1_irq_slots[vec].intid = intid;
++	dtv_rp1_irq_slots[vec].count = 0;
++
++	pe_gicv2_install(intid, NULL, (int)vec, NULL, dtv_rp1_gic_handler, (void *)(uintptr_t)vec);
++	kr = pe_gicv2_enable(intid);
++	if (kr != KERN_SUCCESS) {
++		IOLog("dtv pcie: pe_gicv2_enable(intid=%u) failed (%d)\n", (unsigned)intid,
++		      (int)kr);
++		return DTV_RP1_IRQ_ENODEV;
++	}
++
++	rc = dtv_rp1_irq_enable_vec(&dtv_rp1_irq_ctrl_state, vec, level_triggered);
++	if (rc != DTV_RP1_IRQ_OK) {
++		pe_gicv2_disable(intid);
++		return rc;
++	}
++
++	if (intid_out != NULL) {
++		*intid_out = intid;
++	}
++	IOLog("dtv pcie: RP1 IRQ vec %u (%s) -> mip0 SPI %u (GIC INTID %u) enabled\n",
++	      (unsigned)vec, level_triggered ? "level/IACK" : "edge", (unsigned)spi,
++	      (unsigned)intid);
++	return DTV_RP1_IRQ_OK;
++}
++
++extern "C" void dtv_rp1_irq_rearm(uint32_t vec)
++{
++	dtv_rp1_irq_ack_vec(&dtv_rp1_irq_ctrl_state, vec);
++}
++
++extern "C" uint64_t dtv_rp1_irq_count(uint32_t vec)
++{
++	if (vec >= DTV_RP1_MAX_IRQS) {
++		return 0u;
++	}
++	return (uint64_t)OSAddAtomic64(0, &dtv_rp1_irq_slots[vec].count);
++}
++
++extern "C" int dtv_rp1_irq_self_test(uint32_t vec)
++{
++	return dtv_rp1_irq_trigger_test(&dtv_rp1_irq_ctrl_state, vec);
++}
++
+ /* --------------------------------------------------------------------------
+  * Device-tree helpers
+  * -------------------------------------------------------------------------- */
+ 
+-static bool
+-dtv_pcie_dt_u64(DTEntry node, const char *name, uint64_t *out)
++static bool dtv_pcie_dt_u64(DTEntry node, const char *name, uint64_t *out)
+ {
+ 	void const *prop = NULL;
+ 	unsigned int size = 0;
+@@ -93,8 +250,7 @@ dtv_pcie_dt_u64(DTEntry node, const char *name, uint64_t *out)
+ 	return true;
+ }
+ 
+-static bool
+-dtv_pcie_dt_u32(DTEntry node, const char *name, uint32_t *out)
++static bool dtv_pcie_dt_u32(DTEntry node, const char *name, uint32_t *out)
+ {
+ 	void const *prop = NULL;
+ 	unsigned int size = 0;
+@@ -121,8 +277,7 @@ class DtvPCIe : public IOService
+ 
+ OSDefineMetaClassAndStructors(DtvPCIe, IOService);
+ 
+-bool
+-DtvPCIe::start(IOService *provider)
++bool DtvPCIe::start(IOService *provider)
+ {
+ 	static bool attempted = false;
+ 	uint32_t enable = 1;
+@@ -240,8 +395,8 @@ DtvPCIe::start(IOService *provider)
+ 		      (unsigned)target_bus, (unsigned)target_bus);
+ 	}
+ 
+-	rc = dtv_pcie_brcm_read_endpoint(&dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va, target_bus,
+-					 0u, 0u, &ep);
++	rc = dtv_pcie_brcm_read_endpoint(&dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va, target_bus, 0u,
++					 0u, &ep);
+ 	if (rc != DTV_PCIE_BRCM_OK) {
+ 		uint32_t raw_id = 0;
+ 		(void)dtv_pcie_brcm_cfg_rd32(&dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va, target_bus,
+@@ -281,8 +436,8 @@ DtvPCIe::start(IOService *provider)
+ 
+ 	if (ep.vendor != DTV_RP1_VENDOR_ID || ep.device != DTV_RP1_DEVICE_ID) {
+ 		IOLog("dtv pcie: expected RP1 (%04x:%04x), found %04x:%04x\n",
+-		      (unsigned)DTV_RP1_VENDOR_ID, (unsigned)DTV_RP1_DEVICE_ID,
+-		      (unsigned)ep.vendor, (unsigned)ep.device);
++		      (unsigned)DTV_RP1_VENDOR_ID, (unsigned)DTV_RP1_DEVICE_ID, (unsigned)ep.vendor,
++		      (unsigned)ep.device);
+ 		return false;
+ 	}
+ 
+@@ -325,7 +480,6 @@ DtvPCIe::start(IOService *provider)
+ 	}
+ 
+ 	memset(&dtv_rp1_state, 0, sizeof(dtv_rp1_state));
+-	dtv_rp1_state.ready = true;
+ 	dtv_rp1_state.rc_phys = reg_base;
+ 	dtv_rp1_state.rc_size = reg_size;
+ 	dtv_rp1_state.rc_va = (uintptr_t)dtv_pcie_rc_va;
+@@ -346,8 +500,98 @@ DtvPCIe::start(IOService *provider)
+ 	memcpy(dtv_rp1_state.out_wins, out_wins, sizeof(out_wins));
+ 	memcpy(dtv_rp1_state.in_wins, in_wins, sizeof(in_wins));
+ 
+-	IOLog("dtv pcie: RP1 ready (chip_id 0x%08x, BAR1 cpu 0x%llx)\n", (unsigned)chip_id,
+-	      (unsigned long long)bar1_cpu);
++	/*
++	 * Gate G3b: probe mip0 + RP1 PCIE_APBS + BAR0 MSI-X table (read-only first), then
++	 * program pcie2 inbound BAR3 (4 KiB PCIe 0xff_fffff000 -> CPU mip0) and enable MSI-X
++	 * unless dtvrp1_irq=0 or dtvrp1_irq_probe=1.
++	 */
++	uint32_t irq_enable = 1u;
++	uint32_t irq_probe = 0u;
++	PE_parse_boot_argn("dtvrp1_irq", &irq_enable, sizeof(irq_enable));
++	PE_parse_boot_argn("dtvrp1_irq_probe", &irq_probe, sizeof(irq_probe));
++
++	if (ep.msix.present && ep.bars[0].present && mip_base != 0u && mip_msi_addr != 0u) {
++		uint64_t bar0_cpu = 0u;
++		if (dtv_pcie_brcm_pcie_to_cpu(out_wins, DTV_BRCM_NUM_OUT_WINS, ep.bars[0].pcie_addr,
++					      DTV_PCIE_BAR0_MAP_BYTES, &bar0_cpu,
++					      NULL) == DTV_PCIE_BRCM_OK) {
++			dtv_rp1_state.bar0_pcie = ep.bars[0].pcie_addr;
++			dtv_rp1_state.bar0_cpu = bar0_cpu;
++			dtv_mip0_va = pe_arm_io_map(
++			    (vm_offset_t)mip_base,
++			    (vm_size_t)round_page(mip_size ? mip_size : DTV_MIP_SIZE));
++			dtv_rp1_bar0_va =
++			    pe_arm_io_map((vm_offset_t)(bar0_cpu + ep.msix.table_offset),
++					  DTV_PCIE_BAR0_MAP_BYTES);
++			dtv_rp1_apbs_va =
++			    pe_arm_io_map((vm_offset_t)(bar1_cpu + DTV_RP1_PCIE_APBS_OFFSET),
++					  DTV_RP1_PCIE_APBS_SIZE);
++
++			if (dtv_mip0_va != 0 && dtv_rp1_bar0_va != 0 && dtv_rp1_apbs_va != 0) {
++				struct dtv_rp1_irq_probe_info ip;
++				uint32_t msi_lo = dtv_pcie_kern_rd32((void *)dtv_pcie_rc_va,
++								     DTV_BRCM_MSI_BAR_CFG_LO);
++				uint32_t msi_hi = dtv_pcie_kern_rd32((void *)dtv_pcie_rc_va,
++								     DTV_BRCM_MSI_BAR_CFG_HI);
++				(void)dtv_rp1_irq_probe(&dtv_rp1_irq_kern_ops, NULL,
++							ep.msix.cap_offset, &ip);
++				IOLog("dtv pcie: mip0 @ 0x%llx cfg=%08x:%08x mask_h=%08x:%08x "
++				      "mask_v=%08x:%08x sts_h=%08x:%08x rc_msi=%08x:%08x\n",
++				      (unsigned long long)mip_base, ip.mip_cfgh_host,
++				      ip.mip_cfgl_host, ip.mip_maskh_host, ip.mip_maskl_host,
++				      ip.mip_maskh_vpu, ip.mip_maskl_vpu, ip.mip_statush_host,
++				      ip.mip_statusl_host, msi_hi, msi_lo);
++				IOLog("dtv pcie: APBS intstat=%08x:%08x cfg[eth6]=0x%08x "
++				      "cfg[usb31]=0x%08x cfg[usb36]=0x%08x msix_cap=0x%08x\n",
++				      ip.apbs_intstath, ip.apbs_intstatl, ip.apbs_cfg_eth,
++				      ip.apbs_cfg_usb0, ip.apbs_cfg_usb1, ip.msix_cap_word);
++
++				if (irq_probe != 0u) {
++					IOLog("dtv pcie: mip0/MSI-X read-only probe complete "
++					      "(dtvrp1_irq_probe=1)\n");
++				} else if (irq_enable != 0u) {
++					uint32_t nvec = ep.msix.table_size;
++					if (nvec > DTV_RP1_MAX_IRQS) {
++						nvec = DTV_RP1_MAX_IRQS;
++					}
++					dtv_pcie_brcm_disable_internal_msi(&dtv_pcie_kern_ops,
++									   (void *)dtv_pcie_rc_va);
++					rc = dtv_pcie_brcm_set_inbound_win(
++					    &dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va, 3u,
++					    mip_msi_addr, mip_base, 0x1000ULL);
++					if (rc == DTV_PCIE_BRCM_OK) {
++						rc = dtv_rp1_irq_init(
++						    &dtv_rp1_irq_ctrl_state, &dtv_rp1_irq_kern_ops,
++						    NULL, mip_msi_addr, ep.msix.cap_offset, nvec,
++						    mip_spi_base);
++					}
++					if (rc == DTV_RP1_IRQ_OK) {
++						dtv_rp1_state.irq_ready = true;
++						IOLog("dtv pcie: mip0 + RP1 MSI-X initialized "
++						      "(in[bar3] 0x%llx -> 0x%llx, %u vectors, "
++						      "SPI %u..%u)\n",
++						      (unsigned long long)mip_msi_addr,
++						      (unsigned long long)mip_base, (unsigned)nvec,
++						      (unsigned)mip_spi_base,
++						      (unsigned)(mip_spi_base + nvec - 1u));
++					} else {
++						IOLog("dtv pcie: mip0/MSI-X init failed (%d), "
++						      "drivers will poll\n",
++						      rc);
++					}
++				} else {
++					IOLog("dtv pcie: RP1 MSI-X off (dtvrp1_irq=0), polling\n");
++				}
++			}
++		}
++	}
++
++	/* Publish ready LAST after MSI-X init so downstream drivers see irq_ready atomically. */
++	__asm__ volatile("dmb ishst" ::: "memory");
++	dtv_rp1_state.ready = true;
++
++	IOLog("dtv pcie: RP1 ready (chip_id 0x%08x, BAR1 cpu 0x%llx, irq=%u)\n", (unsigned)chip_id,
++	      (unsigned long long)bar1_cpu, dtv_rp1_state.irq_ready ? 1u : 0u);
+ 
+ 	setName("DtvPCIe");
+ 	registerService();
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index 84f841f..46ff769 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -1,8 +1,8 @@
+ /*
+  * Built-in xHCI host service (DtvXHCI) for the BCM2712 kernel in darwin-pi5:
+  * the kernel glue that runs the controller-agnostic xHCI core of
+- * iokit/Kernel/arm/dtv_xhci.c.  Ported from DarwinTV patch 0105, whose
+- * keyboard feed (hid/dtv_hid.h, dtv_hid_keyboard_event) is not ported.
++ * iokit/Kernel/arm/dtv_xhci.c.  Ported from DarwinTV patches 0105 and 0107,
++ * whose keyboard feed (hid/dtv_hid.h, dtv_hid_keyboard_event) is not ported.
+  *
+  * Two host backends, selected by the device tree:
+  *   1. QEMU `virt` (`pci-host-ecam-generic`): maps bus 0 ECAM, finds class
+@@ -34,7 +34,9 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/system.h>
+ #include <kern/clock.h>
++#include <kern/sched_prim.h>
+ #include <kern/thread.h>
++#include <libkern/OSAtomic.h>
+ #include <pexpert/arm/protos.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+@@ -45,6 +47,7 @@
+ #include "dtv_pcie_brcm.h"
+ #include "dtv_pcie_ecam.h"
+ #include "dtv_pcie_rp1.h"
++#include "dtv_rp1_irq.h"
+ #include "dtv_xhci.h"
+ 
+ #define DTV_XHCI_ECAM_BUS0_BYTES 0x100000u /* 1 MiB per bus (E/§7.2.2) */
+@@ -67,7 +70,22 @@ static struct dtv_xhci_hc_ctx dtv_xhci_ctxs[DTV_XHCI_MAX_HC];
+ static uint32_t dtv_xhci_num_hc;
+ static bool dtv_xhci_is_rp1;
+ static bool dtv_xhci_probe_only;
++static bool dtv_xhci_use_irq;
+ static volatile bool dtv_xhci_stop_flag;
++static volatile SInt64 dtv_xhci_irq_hits[DTV_XHCI_MAX_HC];
++static volatile SInt64 dtv_xhci_irq_total;
++static uint32_t dtv_xhci_irq_event;
++
++static void dtv_xhci_rp1_isr(void *ctx, uint32_t vec __unused)
++{
++	uint32_t idx = (uint32_t)(uintptr_t)ctx;
++	if (idx < DTV_XHCI_MAX_HC) {
++		dtv_xhci_ack_irq(&dtv_xhci_states[idx]);
++		OSIncrementAtomic64(&dtv_xhci_irq_hits[idx]);
++		OSIncrementAtomic64(&dtv_xhci_irq_total);
++		thread_wakeup((event_t)&dtv_xhci_irq_event);
++	}
++}
+ 
+ /* One DMA allocation: its descriptor, kept so dma_free can release it. */
+ struct dtv_xhci_dma_slot {
+@@ -393,6 +411,13 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 			return;
+ 		}
+ 
++		static const uint32_t rp1_usb_vecs[DTV_XHCI_MAX_HC] = {
++		    DTV_RP1_INT_USBHOST0,
++		    DTV_RP1_INT_USBHOST1,
++		};
++		bool want_irq = dtv_rp1_irq_is_ready();
++		uint32_t irq_bound = 0u;
++
+ 		dtv_xhci_num_hc = DTV_XHCI_MAX_HC;
+ 		for (i = 0; i < DTV_XHCI_MAX_HC; i++) {
+ 			uint64_t phys = rp1.bar1_cpu + rp1_offsets[i];
+@@ -422,8 +447,20 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 				      (unsigned)i, drc);
+ 				continue;
+ 			}
++
++			bool hc_irq = false;
++			uint32_t intid = 0u;
++			if (want_irq) {
++				dtv_xhci_irq_hits[i] = 0;
++				if (dtv_rp1_irq_register(rp1_usb_vecs[i], false /* edge */,
++							 dtv_xhci_rp1_isr, (void *)(uintptr_t)i,
++							 &intid) == DTV_RP1_IRQ_OK) {
++					hc_irq = true;
++				}
++			}
++
+ 			int rc = dtv_xhci_start(&dtv_xhci_states[i], &dtv_xhci_kern_ops,
+-						&dtv_xhci_ctxs[i], false);
++						&dtv_xhci_ctxs[i], hc_irq);
+ 			if (rc != DTV_XHCI_OK) {
+ 				IOLog("dtv xhci[%u]: start failed (%d)\n", (unsigned)i, rc);
+ 				continue;
+@@ -435,7 +472,22 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 				dtv_xhci_stop(&dtv_xhci_states[i]);
+ 				continue;
+ 			}
+-			IOLog("dtv xhci[%u]: NO OP command ok (DMA verified)\n", (unsigned)i);
++			if (hc_irq) {
++				/* Wait briefly if the MSI-X edge arrives just after ring poll. */
++				for (uint32_t w = 0u;
++				     w < 10u && OSAddAtomic64(0, &dtv_xhci_irq_hits[i]) == 0; w++) {
++					IOSleep(1);
++				}
++				IOLog("dtv xhci[%u]: NO OP command ok (DMA verified, "
++				      "MSI-X irq=%llu, vec=%u, INTID=%u)\n",
++				      (unsigned)i,
++				      (unsigned long long)OSAddAtomic64(0, &dtv_xhci_irq_hits[i]),
++				      (unsigned)rp1_usb_vecs[i], (unsigned)intid);
++				irq_bound++;
++			} else {
++				IOLog("dtv xhci[%u]: NO OP command ok (DMA verified)\n",
++				      (unsigned)i);
++			}
+ 			started[i] = true;
+ 			active_count++;
+ 		}
+@@ -447,7 +499,14 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 			IOLog("dtv xhci: no RP1 controller started, the thread ends\n");
+ 			return;
+ 		}
+-		IOLog("dtv xhci: %u RP1 controller(s) started, polling\n", (unsigned)active_count);
++		dtv_xhci_use_irq = (irq_bound == active_count && irq_bound > 0u);
++		if (dtv_xhci_use_irq) {
++			IOLog("dtv xhci: %u RP1 controller(s) started, MSI-X IRQ\n",
++			      (unsigned)active_count);
++		} else {
++			IOLog("dtv xhci: %u RP1 controller(s) started, polling\n",
++			      (unsigned)active_count);
++		}
+ 	} else {
+ 		int rc = dtv_xhci_start(&dtv_xhci_states[0], &dtv_xhci_kern_ops, &dtv_xhci_ctxs[0],
+ 					false);
+@@ -461,6 +520,7 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 	}
+ 
+ 	while (!dtv_xhci_stop_flag) {
++		SInt64 seen_irq = OSAddAtomic64(0, &dtv_xhci_irq_total);
+ 		bool any_present = false;
+ 		uint64_t now = dtv_xhci_kern_now_us(NULL);
+ 
+@@ -471,6 +531,10 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 			struct dtv_xhci *hc = &dtv_xhci_states[i];
+ 
+ 			if (!hc->device_present) {
++				/* Drain port-change events so ERDP advances and interrupts stay armed. */
++				if (dtv_xhci_use_irq) {
++					(void)dtv_xhci_poll(hc);
++				}
+ 				if (now < next_retry_us[i]) {
+ 					continue;
+ 				}
+@@ -482,11 +546,12 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 					if (rc != last_err[i]) {
+ 						last_err[i] = rc;
+ 						IOLog("dtv xhci[%u]: no device yet (%d), "
+-						      "retrying every %u ms\n",
+-						      (unsigned)i, rc, (unsigned)DTV_XHCI_RETRY_MS);
++						      "waiting on %s\n",
++						      (unsigned)i, rc,
++						      dtv_xhci_use_irq ? "MSI-X IRQ" : "poll");
+ 					}
+ 					next_retry_us[i] = dtv_xhci_kern_now_us(NULL) +
+-							   (uint64_t)DTV_XHCI_RETRY_MS * 1000ULL;
++								   (uint64_t)DTV_XHCI_RETRY_MS * 1000ULL;
+ 				}
+ 			} else {
+ 				any_present = true;
+@@ -505,7 +570,20 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 			}
+ 		}
+ 
+-		IOSleep(any_present ? DTV_XHCI_POLL_MS : 50u);
++		if (dtv_xhci_use_irq) {
++			/* Sleep until MSI-X IRQ arrives (1 s periodic fallback for
++			 * hotplug/watchdog). */
++			uint64_t deadline = 0u;
++			clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
++			assert_wait_deadline((event_t)&dtv_xhci_irq_event, THREAD_UNINT, deadline);
++			if (OSAddAtomic64(0, &dtv_xhci_irq_total) != seen_irq) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			} else {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		} else {
++			IOSleep(any_present ? DTV_XHCI_POLL_MS : 50u);
++		}
+ 	}
+ 
+ 	for (i = 0; i < dtv_xhci_num_hc; i++) {
+diff --git a/iokit/Kernel/arm/dtv_pcie_brcm.c b/iokit/Kernel/arm/dtv_pcie_brcm.c
+index b9616d9..4499105 100644
+--- a/iokit/Kernel/arm/dtv_pcie_brcm.c
++++ b/iokit/Kernel/arm/dtv_pcie_brcm.c
+@@ -9,15 +9,14 @@
+ #include <string.h>
+ 
+ #define DTV_PCI_VENDOR_NONE 0xffffu
+-#define DTV_PCI_BAR_IO      0x1u
++#define DTV_PCI_BAR_IO 0x1u
+ #define DTV_PCI_BAR_TYPE_64 0x4u
+-#define DTV_PCI_BAR_PREF    0x8u
++#define DTV_PCI_BAR_PREF 0x8u
+ #define DTV_PCI_BAR_MEM_MSK 0xfffffff0u
+-#define DTV_PCI_BAR_IO_MSK  0xfffffffcu
+-#define DTV_PCI_CAP_MAX     48u /* bound capability list walk against cycles */
++#define DTV_PCI_BAR_IO_MSK 0xfffffffcu
++#define DTV_PCI_CAP_MAX 48u /* bound capability list walk against cycles */
+ 
+-static uint32_t
+-bar_cfg_offset(uint8_t bar_num)
++static uint32_t bar_cfg_offset(uint8_t bar_num)
+ {
+ 	/* R/drivers/pci/controller/pcie-brcmstb.c:1312-1318 */
+ 	if (bar_num <= 3u) {
+@@ -26,8 +25,7 @@ bar_cfg_offset(uint8_t bar_num)
+ 	return DTV_BRCM_RC_BAR4_CFG_LO + 8u * (uint32_t)(bar_num - 4u);
+ }
+ 
+-static uint32_t
+-ubus_remap_offset(uint8_t bar_num)
++static uint32_t ubus_remap_offset(uint8_t bar_num)
+ {
+ 	/* R/drivers/pci/controller/pcie-brcmstb.c:1320-1326 */
+ 	if (bar_num <= 3u) {
+@@ -36,8 +34,7 @@ ubus_remap_offset(uint8_t bar_num)
+ 	return DTV_BRCM_UBUS_BAR4_REMAP + 8u * (uint32_t)(bar_num - 4u);
+ }
+ 
+-bool
+-dtv_pcie_brcm_link_up(const struct dtv_pcie_brcm_ops *ops, void *ctx)
++bool dtv_pcie_brcm_link_up(const struct dtv_pcie_brcm_ops *ops, void *ctx)
+ {
+ 	uint32_t st;
+ 
+@@ -49,9 +46,8 @@ dtv_pcie_brcm_link_up(const struct dtv_pcie_brcm_ops *ops, void *ctx)
+ 	       ((st & DTV_BRCM_PCIE_STATUS_PHYLINKUP) != 0u);
+ }
+ 
+-int
+-dtv_pcie_brcm_read_status(const struct dtv_pcie_brcm_ops *ops, void *ctx,
+-			  struct dtv_pcie_brcm_status *out)
++int dtv_pcie_brcm_read_status(const struct dtv_pcie_brcm_ops *ops, void *ctx,
++			      struct dtv_pcie_brcm_status *out)
+ {
+ 	uint32_t lnk_dword;
+ 
+@@ -91,9 +87,8 @@ dtv_pcie_brcm_read_status(const struct dtv_pcie_brcm_ops *ops, void *ctx,
+ 	return DTV_PCIE_BRCM_OK;
+ }
+ 
+-int
+-dtv_pcie_brcm_read_outbound_wins(const struct dtv_pcie_brcm_ops *ops, void *ctx,
+-				 struct dtv_pcie_brcm_out_win wins[DTV_BRCM_NUM_OUT_WINS])
++int dtv_pcie_brcm_read_outbound_wins(const struct dtv_pcie_brcm_ops *ops, void *ctx,
++				     struct dtv_pcie_brcm_out_win wins[DTV_BRCM_NUM_OUT_WINS])
+ {
+ 	uint32_t w;
+ 
+@@ -141,8 +136,7 @@ dtv_pcie_brcm_read_outbound_wins(const struct dtv_pcie_brcm_ops *ops, void *ctx,
+ 	return DTV_PCIE_BRCM_OK;
+ }
+ 
+-uint64_t
+-dtv_pcie_brcm_decode_ibar_size(uint8_t code)
++uint64_t dtv_pcie_brcm_decode_ibar_size(uint8_t code)
+ {
+ 	/* Inverse of brcm_pcie_encode_ibar_size (R/pcie-brcmstb.c:509-521). */
+ 	if (code >= 0x1cu && code <= 0x1fu) {
+@@ -154,9 +148,74 @@ dtv_pcie_brcm_decode_ibar_size(uint8_t code)
+ 	return 0u;
+ }
+ 
+-int
+-dtv_pcie_brcm_read_inbound_wins(const struct dtv_pcie_brcm_ops *ops, void *ctx,
+-				struct dtv_pcie_brcm_in_win wins[DTV_BRCM_NUM_IN_WINS])
++uint8_t dtv_pcie_brcm_encode_ibar_size(uint64_t size)
++{
++	unsigned log2_in = 0u;
++	uint64_t tmp = size;
++
++	if (size == 0u || (size & (size - 1u)) != 0u) {
++		return 0u;
++	}
++	while (tmp > 1u) {
++		tmp >>= 1;
++		log2_in++;
++	}
++	if (log2_in >= 12u && log2_in <= 15u) {
++		return (uint8_t)((log2_in - 12u) + 0x1cu);
++	}
++	if (log2_in >= 16u && log2_in <= 36u) {
++		return (uint8_t)(log2_in - 15u);
++	}
++	return 0u;
++}
++
++int dtv_pcie_brcm_set_inbound_win(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bar_num,
++				  uint64_t pcie_addr, uint64_t cpu_addr, uint64_t size)
++{
++	uint8_t code;
++	uint32_t bar_off;
++	uint32_t remap_off;
++	uint32_t blo;
++	uint32_t rlo;
++
++	if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL || bar_num < 1u ||
++	    bar_num > DTV_BRCM_NUM_IN_WINS) {
++		return DTV_PCIE_BRCM_EINVAL;
++	}
++	code = dtv_pcie_brcm_encode_ibar_size(size);
++	if (code == 0u || (pcie_addr & (size - 1u)) != 0u || (cpu_addr & 0xfffu) != 0u) {
++		return DTV_PCIE_BRCM_EINVAL;
++	}
++	bar_off = bar_cfg_offset(bar_num);
++	remap_off = ubus_remap_offset(bar_num);
++
++	blo = ((uint32_t)(pcie_addr & 0xffffffffu) & ~DTV_BRCM_RC_BAR_SIZE_MASK) | (uint32_t)code;
++	ops->wr32(ctx, bar_off, blo);
++	ops->wr32(ctx, bar_off + 4u, (uint32_t)(pcie_addr >> 32));
++
++	rlo = ((uint32_t)(cpu_addr & 0xffffffffu) & ~0xfffu) | DTV_BRCM_UBUS_REMAP_ACCESS_EN;
++	ops->wr32(ctx, remap_off, rlo);
++	ops->wr32(ctx, remap_off + 4u, (uint32_t)(cpu_addr >> 32));
++	(void)ops->rd32(ctx, remap_off);
++	return DTV_PCIE_BRCM_OK;
++}
++
++void dtv_pcie_brcm_disable_internal_msi(const struct dtv_pcie_brcm_ops *ops, void *ctx)
++{
++	uint32_t lo;
++
++	if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL) {
++		return;
++	}
++	lo = ops->rd32(ctx, DTV_BRCM_MSI_BAR_CFG_LO);
++	if ((lo & 1u) != 0u) {
++		ops->wr32(ctx, DTV_BRCM_MSI_BAR_CFG_LO, lo & ~1u);
++		(void)ops->rd32(ctx, DTV_BRCM_MSI_BAR_CFG_LO);
++	}
++}
++
++int dtv_pcie_brcm_read_inbound_wins(const struct dtv_pcie_brcm_ops *ops, void *ctx,
++				    struct dtv_pcie_brcm_in_win wins[DTV_BRCM_NUM_IN_WINS])
+ {
+ 	uint8_t idx;
+ 
+@@ -191,10 +250,9 @@ dtv_pcie_brcm_read_inbound_wins(const struct dtv_pcie_brcm_ops *ops, void *ctx,
+ 	return DTV_PCIE_BRCM_OK;
+ }
+ 
+-int
+-dtv_pcie_brcm_pcie_to_cpu(const struct dtv_pcie_brcm_out_win *wins, size_t nwins,
+-			  uint64_t pcie_addr, uint64_t len, uint64_t *cpu_addr_out,
+-			  uint64_t *avail_out)
++int dtv_pcie_brcm_pcie_to_cpu(const struct dtv_pcie_brcm_out_win *wins, size_t nwins,
++			      uint64_t pcie_addr, uint64_t len, uint64_t *cpu_addr_out,
++			      uint64_t *avail_out)
+ {
+ 	size_t i;
+ 
+@@ -228,9 +286,8 @@ dtv_pcie_brcm_pcie_to_cpu(const struct dtv_pcie_brcm_out_win *wins, size_t nwins
+ 	return DTV_PCIE_BRCM_ENODEV;
+ }
+ 
+-int
+-dtv_pcie_brcm_cpu_to_pcie_dma(const struct dtv_pcie_brcm_in_win *wins, size_t nwins,
+-			      uint64_t cpu_addr, uint64_t len, uint64_t *pcie_addr_out)
++int dtv_pcie_brcm_cpu_to_pcie_dma(const struct dtv_pcie_brcm_in_win *wins, size_t nwins,
++				  uint64_t cpu_addr, uint64_t len, uint64_t *pcie_addr_out)
+ {
+ 	size_t i;
+ 
+@@ -259,8 +316,8 @@ dtv_pcie_brcm_cpu_to_pcie_dma(const struct dtv_pcie_brcm_in_win *wins, size_t nw
+ 	return DTV_PCIE_BRCM_ENODEV;
+ }
+ 
+-int
+-dtv_pcie_brcm_ensure_sec_bus(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t *sec_bus_out)
++int dtv_pcie_brcm_ensure_sec_bus(const struct dtv_pcie_brcm_ops *ops, void *ctx,
++				 uint8_t *sec_bus_out)
+ {
+ 	uint32_t bus_num;
+ 	uint8_t sec;
+@@ -284,9 +341,8 @@ dtv_pcie_brcm_ensure_sec_bus(const struct dtv_pcie_brcm_ops *ops, void *ctx, uin
+ 	return (sec != 0u) ? DTV_PCIE_BRCM_OK : DTV_PCIE_BRCM_ENODEV;
+ }
+ 
+-int
+-dtv_pcie_brcm_cfg_rd32(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus, uint8_t dev,
+-		       uint8_t fn, uint32_t reg, uint32_t *val_out)
++int dtv_pcie_brcm_cfg_rd32(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus, uint8_t dev,
++			   uint8_t fn, uint32_t reg, uint32_t *val_out)
+ {
+ 	uint32_t idx;
+ 
+@@ -295,7 +351,8 @@ dtv_pcie_brcm_cfg_rd32(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t b
+ 		return DTV_PCIE_BRCM_EINVAL;
+ 	}
+ 
+-	/* Root bus 0: only 0:00.0 (the RC itself) exists, mapped directly at base + reg (:916-917). */
++	/* Root bus 0: only 0:00.0 (the RC itself) exists, mapped directly at base + reg (:916-917).
++	 */
+ 	if (bus == 0u) {
+ 		if (dev != 0u || fn != 0u) {
+ 			return DTV_PCIE_BRCM_ENODEV;
+@@ -318,9 +375,34 @@ dtv_pcie_brcm_cfg_rd32(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t b
+ 	return DTV_PCIE_BRCM_OK;
+ }
+ 
+-static void
+-read_msix_cap(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus, uint8_t dev, uint8_t fn,
+-	      struct dtv_pcie_brcm_endpoint *ep)
++int dtv_pcie_brcm_cfg_wr32(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus, uint8_t dev,
++			   uint8_t fn, uint32_t reg, uint32_t val)
++{
++	uint32_t idx;
++
++	if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL || dev >= 32u || fn >= 8u ||
++	    reg >= 0x1000u || (reg & 3u) != 0u) {
++		return DTV_PCIE_BRCM_EINVAL;
++	}
++	if (bus == 0u) {
++		if (dev != 0u || fn != 0u) {
++			return DTV_PCIE_BRCM_ENODEV;
++		}
++		ops->wr32(ctx, reg, val);
++		return DTV_PCIE_BRCM_OK;
++	}
++	if (!dtv_pcie_brcm_link_up(ops, ctx)) {
++		return DTV_PCIE_BRCM_ENOLINK;
++	}
++	idx = ((uint32_t)bus << 20) | ((uint32_t)dev << 15) | ((uint32_t)fn << 12);
++	ops->wr32(ctx, DTV_BRCM_EXT_CFG_INDEX, idx);
++	ops->wr32(ctx, DTV_BRCM_EXT_CFG_DATA + reg, val);
++	(void)ops->rd32(ctx, DTV_BRCM_EXT_CFG_DATA + reg);
++	return DTV_PCIE_BRCM_OK;
++}
++
++static void read_msix_cap(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus, uint8_t dev,
++			  uint8_t fn, struct dtv_pcie_brcm_endpoint *ep)
+ {
+ 	uint32_t cap_ptr_dword = 0u;
+ 	uint8_t ptr;
+@@ -373,9 +455,8 @@ read_msix_cap(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus, uint8
+ 	}
+ }
+ 
+-int
+-dtv_pcie_brcm_read_endpoint(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus,
+-			    uint8_t dev, uint8_t fn, struct dtv_pcie_brcm_endpoint *out)
++int dtv_pcie_brcm_read_endpoint(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus,
++				uint8_t dev, uint8_t fn, struct dtv_pcie_brcm_endpoint *out)
+ {
+ 	uint32_t id = 0u;
+ 	uint32_t cmd_sts = 0u;
+diff --git a/iokit/Kernel/arm/dtv_pcie_brcm.h b/iokit/Kernel/arm/dtv_pcie_brcm.h
+index 21cac93..8f62b93 100644
+--- a/iokit/Kernel/arm/dtv_pcie_brcm.h
++++ b/iokit/Kernel/arm/dtv_pcie_brcm.h
+@@ -49,6 +49,8 @@ extern "C" {
+ #define DTV_BRCM_RC_BAR1_CFG_LO           0x402cu /* :123; bars 1..3 stride 8 (:1314-1315) */
+ #define DTV_BRCM_RC_BAR_SIZE_MASK         0x1fu   /* :124 */
+ #define DTV_BRCM_RC_BAR4_CFG_LO           0x40d4u /* :126; bars 4..10 stride 8 (:1317) */
++#define DTV_BRCM_MSI_BAR_CFG_LO           0x4044u /* :129: internal MSI target (bit 0 = enable) */
++#define DTV_BRCM_MSI_BAR_CFG_HI           0x4048u /* :130 */
+ 
+ #define DTV_BRCM_PCIE_CTRL                0x4064u /* :136 */
+ #define DTV_BRCM_PCIE_CTRL_PERSTB         0x00000004u /* :138: 1 = PERST# released */
+@@ -278,6 +280,29 @@ int dtv_pcie_brcm_cfg_rd32(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8
+ int dtv_pcie_brcm_read_endpoint(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus,
+ 				uint8_t dev, uint8_t fn, struct dtv_pcie_brcm_endpoint *out);
+ 
++/*
++ * Guarded 32-bit configuration space write (same link-up guard as dtv_pcie_brcm_cfg_rd32).
++ */
++int dtv_pcie_brcm_cfg_wr32(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bus, uint8_t dev,
++			   uint8_t fn, uint32_t reg, uint32_t val);
++
++/*
++ * Encode an inbound BAR window size (4 KiB..32 KiB or 64 KiB..64 GiB power of two) into the
++ * 5-bit size field of PCIE_MISC_RC_BAR*_CONFIG_LO (R/pcie-brcmstb.c:509-521); 0 on invalid.
++ */
++uint8_t dtv_pcie_brcm_encode_ibar_size(uint64_t size);
++
++/*
++ * Program one BCM2712 (BCM7712) PCIe->CPU inbound BAR window (bar_num 1..10, e.g. BAR3 for the
++ * 4 KiB mip0 MSI-X window at PCIe 0xff_fffff000 -> CPU 0x10_00130000).
++ */
++int dtv_pcie_brcm_set_inbound_win(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bar_num,
++				  uint64_t pcie_addr, uint64_t cpu_addr, uint64_t size);
++
++/* Disable the RC's internal MSI catcher (PCIE_MISC_MSI_BAR_CONFIG_LO bit 0 = 0) so MSI-X writes
++ * route through the inbound mip0 window instead. */
++void dtv_pcie_brcm_disable_internal_msi(const struct dtv_pcie_brcm_ops *ops, void *ctx);
++
+ #if defined(__cplusplus)
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/dtv_pcie_rp1.h b/iokit/Kernel/arm/dtv_pcie_rp1.h
+index 8fa46f9..45849dd 100644
+--- a/iokit/Kernel/arm/dtv_pcie_rp1.h
++++ b/iokit/Kernel/arm/dtv_pcie_rp1.h
+@@ -1,6 +1,6 @@
+ /*
+- * Shared RP1 coordinates published by DtvPCIe (patch 0104) for downstream RP1 drivers
+- * (DtvXHCI in G3d, DtvGEM in G3c, mip0/MSI-X in G3b).
++ * Shared RP1 coordinates and MSI-X interrupt API published by DtvPCIe (patches 0104, 0107)
++ * for downstream RP1 drivers (DtvXHCI in G3d, DtvEthernet in G3c, mip0/MSI-X in G3b).
+  */
+ 
+ #ifndef DTV_PCIE_RP1_H
+@@ -22,6 +22,8 @@ struct dtv_rp1_info {
+ 	uint64_t mip_phys;
+ 	uint64_t mip_size;
+ 	uint64_t mip_msi_addr;
++	uint64_t bar0_pcie;
++	uint64_t bar0_cpu;
+ 	uint64_t bar1_pcie;
+ 	uint64_t bar1_cpu;
+ 	uint64_t bar1_window_avail;
+@@ -36,11 +38,34 @@ struct dtv_rp1_info {
+ 	uint8_t rp1_dev;
+ 	uint8_t rp1_fn;
+ 	bool ready;
++	bool irq_ready;
+ };
+ 
++typedef void (*dtv_rp1_irq_fn)(void *ctx, uint32_t vec);
++
+ /* Returns true and copies the verified RP1 state once DtvPCIe has probed RP1. */
+ bool dtv_pcie_get_rp1_info(struct dtv_rp1_info *out);
+ 
++/* Returns true when mip0 + RP1 MSI-X interrupt delivery is initialized and enabled. */
++bool dtv_rp1_irq_is_ready(void);
++
++/*
++ * Register a hard-IRQ handler for RP1 interrupt vector `vec` (0..60), wire it to BCM2712
++ * GICv2 SPI (mip_spi_base + vec) via mip0, and unmask/enable it in RP1's BAR0 MSI-X table
++ * and PCIE_APBS.  `intid_out` (optional) receives the GIC INTID (32 + spi).
++ */
++int dtv_rp1_irq_register(uint32_t vec, bool level_triggered, dtv_rp1_irq_fn fn, void *ctx,
++			 uint32_t *intid_out);
++
++/* Re-arm level-triggered RP1 vector via PCIE_APBS MSIX_CFG_IACK (no-op for edge vectors). */
++void dtv_rp1_irq_rearm(uint32_t vec);
++
++/* Total hard interrupts observed for RP1 vector `vec`. */
++uint64_t dtv_rp1_irq_count(uint32_t vec);
++
++/* Trigger one synthetic MSI-X interrupt on `vec` via PCIE_APBS MSIX_CFG_TEST. */
++int dtv_rp1_irq_self_test(uint32_t vec);
++
+ #if defined(__cplusplus)
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/dtv_rp1_irq.c b/iokit/Kernel/arm/dtv_rp1_irq.c
+new file mode 100644
+index 0000000..d53edbf
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_rp1_irq.c
+@@ -0,0 +1,183 @@
++/*
++ * dtv_rp1_irq.c: BCM2712 mip0 + RP1 PCIe MSI-X plain-C interrupt controller core (gate G3b).
++ */
++
++#include "dtv_rp1_irq.h"
++
++#include <string.h>
++
++static inline uint32_t lo32(uint64_t v)
++{
++	return (uint32_t)(v & 0xffffffffu);
++}
++
++static inline uint32_t hi32(uint64_t v)
++{
++	return (uint32_t)(v >> 32);
++}
++
++int dtv_rp1_irq_probe(const struct dtv_rp1_irq_ops *ops, void *ctx, uint32_t msix_cap_off,
++		      struct dtv_rp1_irq_probe_info *out)
++{
++	if (ops == NULL || ops->mip_rd32 == NULL || ops->apbs_rd32 == NULL ||
++	    ops->ep_cfg_rd32 == NULL || out == NULL) {
++		return DTV_RP1_IRQ_EINVAL;
++	}
++	memset(out, 0, sizeof(*out));
++
++	out->mip_cfgl_host = ops->mip_rd32(ctx, DTV_MIP_INT_CFGL_HOST);
++	out->mip_cfgh_host = ops->mip_rd32(ctx, DTV_MIP_INT_CFGH_HOST);
++	out->mip_maskl_host = ops->mip_rd32(ctx, DTV_MIP_INT_MASKL_HOST);
++	out->mip_maskh_host = ops->mip_rd32(ctx, DTV_MIP_INT_MASKH_HOST);
++	out->mip_maskl_vpu = ops->mip_rd32(ctx, DTV_MIP_INT_MASKL_VPU);
++	out->mip_maskh_vpu = ops->mip_rd32(ctx, DTV_MIP_INT_MASKH_VPU);
++	out->mip_statusl_host = ops->mip_rd32(ctx, DTV_MIP_INT_STATUSL_HOST);
++	out->mip_statush_host = ops->mip_rd32(ctx, DTV_MIP_INT_STATUSH_HOST);
++
++	out->apbs_intstatl = ops->apbs_rd32(ctx, DTV_RP1_APBS_INTSTATL);
++	out->apbs_intstath = ops->apbs_rd32(ctx, DTV_RP1_APBS_INTSTATH);
++	out->apbs_cfg_eth = ops->apbs_rd32(ctx, DTV_RP1_MSIX_CFG(DTV_RP1_INT_ETH));
++	out->apbs_cfg_usb0 = ops->apbs_rd32(ctx, DTV_RP1_MSIX_CFG(DTV_RP1_INT_USBHOST0));
++	out->apbs_cfg_usb1 = ops->apbs_rd32(ctx, DTV_RP1_MSIX_CFG(DTV_RP1_INT_USBHOST1));
++
++	if (msix_cap_off != 0u) {
++		(void)ops->ep_cfg_rd32(ctx, msix_cap_off, &out->msix_cap_word);
++	}
++	return DTV_RP1_IRQ_OK;
++}
++
++int dtv_rp1_irq_init(struct dtv_rp1_irq_ctrl *c, const struct dtv_rp1_irq_ops *ops, void *ctx,
++		     uint64_t msi_addr, uint32_t msix_cap_off, uint32_t num_vectors,
++		     uint32_t spi_base)
++{
++	uint32_t cap = 0u;
++	uint32_t i;
++	int rc;
++
++	if (c == NULL || ops == NULL || ops->mip_rd32 == NULL || ops->mip_wr32 == NULL ||
++	    ops->apbs_rd32 == NULL || ops->apbs_wr32 == NULL || ops->msix_rd32 == NULL ||
++	    ops->msix_wr32 == NULL || ops->ep_cfg_rd32 == NULL || ops->ep_cfg_wr32 == NULL ||
++	    msi_addr == 0u || msix_cap_off == 0u || num_vectors == 0u ||
++	    num_vectors > DTV_RP1_MAX_IRQS) {
++		return DTV_RP1_IRQ_EINVAL;
++	}
++
++	memset(c, 0, sizeof(*c));
++	c->ops = ops;
++	c->ctx = ctx;
++	c->msi_addr = msi_addr;
++	c->msix_cap_off = msix_cap_off;
++	c->num_vectors = num_vectors;
++	c->spi_base = spi_base;
++
++	/*
++	 * 1. Initialize BCM2712 mip0 (mirrors Linux mip_hw_init):
++	 *    all 64 MSIs unmasked for host, masked for VPU, edge-triggered.
++	 */
++	ops->mip_wr32(ctx, DTV_MIP_INT_MASKL_HOST, 0u);
++	ops->mip_wr32(ctx, DTV_MIP_INT_MASKH_HOST, 0u);
++	ops->mip_wr32(ctx, DTV_MIP_INT_MASKL_VPU, 0xffffffffu);
++	ops->mip_wr32(ctx, DTV_MIP_INT_MASKH_VPU, 0xffffffffu);
++	ops->mip_wr32(ctx, DTV_MIP_INT_CFGL_HOST, 0xffffffffu);
++	ops->mip_wr32(ctx, DTV_MIP_INT_CFGH_HOST, 0xffffffffu);
++	(void)ops->mip_rd32(ctx, DTV_MIP_INT_MASKL_HOST);
++
++	/*
++	 * 2. Mask every RP1 MSI-X table entry and disable every APBS MSIX_CFG slot
++	 *    before enabling MSI-X globally on RP1.
++	 */
++	for (i = 0u; i < num_vectors; i++) {
++		uint32_t base = i * DTV_MSIX_ENTRY_SIZE;
++		ops->apbs_wr32(ctx, DTV_RP1_APBS_REG_CLR + DTV_RP1_MSIX_CFG(i),
++			       DTV_RP1_MSIX_CFG_ENABLE | DTV_RP1_MSIX_CFG_IACK_EN);
++		ops->msix_wr32(ctx, base + DTV_MSIX_ENTRY_CTRL, DTV_MSIX_ENTRY_CTRL_MASK);
++		ops->msix_wr32(ctx, base + DTV_MSIX_ENTRY_ADDR_LO, lo32(msi_addr));
++		ops->msix_wr32(ctx, base + DTV_MSIX_ENTRY_ADDR_HI, hi32(msi_addr));
++		ops->msix_wr32(ctx, base + DTV_MSIX_ENTRY_DATA, i);
++	}
++	(void)ops->apbs_rd32(ctx, DTV_RP1_MSIX_CFG(0u));
++
++	/* 3. Enable MSI-X in RP1's PCIe capability (set Enable, clear Function Mask). */
++	rc = ops->ep_cfg_rd32(ctx, msix_cap_off, &cap);
++	if (rc != 0) {
++		return rc;
++	}
++	cap = (cap & ~DTV_MSIX_CAP_CTRL_FMASK) | DTV_MSIX_CAP_CTRL_ENABLE;
++	rc = ops->ep_cfg_wr32(ctx, msix_cap_off, cap);
++	if (rc != 0) {
++		return rc;
++	}
++
++	c->initialized = true;
++	return DTV_RP1_IRQ_OK;
++}
++
++int dtv_rp1_irq_enable_vec(struct dtv_rp1_irq_ctrl *c, uint32_t vec, bool level_triggered)
++{
++	uint32_t base;
++
++	if (c == NULL || !c->initialized || vec >= c->num_vectors) {
++		return DTV_RP1_IRQ_EINVAL;
++	}
++
++	base = vec * DTV_MSIX_ENTRY_SIZE;
++	/* Program address + data while masked, then unmask table entry. */
++	c->ops->msix_wr32(c->ctx, base + DTV_MSIX_ENTRY_CTRL, DTV_MSIX_ENTRY_CTRL_MASK);
++	c->ops->msix_wr32(c->ctx, base + DTV_MSIX_ENTRY_ADDR_LO, lo32(c->msi_addr));
++	c->ops->msix_wr32(c->ctx, base + DTV_MSIX_ENTRY_ADDR_HI, hi32(c->msi_addr));
++	c->ops->msix_wr32(c->ctx, base + DTV_MSIX_ENTRY_DATA, vec);
++	c->ops->msix_wr32(c->ctx, base + DTV_MSIX_ENTRY_CTRL, 0u);
++	(void)c->ops->msix_rd32(c->ctx, base + DTV_MSIX_ENTRY_CTRL);
++
++	c->level_mode[vec] = level_triggered;
++	if (level_triggered) {
++		c->ops->apbs_wr32(c->ctx, DTV_RP1_APBS_REG_SET + DTV_RP1_MSIX_CFG(vec),
++				  DTV_RP1_MSIX_CFG_IACK_EN | DTV_RP1_MSIX_CFG_ENABLE |
++				      DTV_RP1_MSIX_CFG_IACK);
++	} else {
++		c->ops->apbs_wr32(c->ctx, DTV_RP1_APBS_REG_CLR + DTV_RP1_MSIX_CFG(vec),
++				  DTV_RP1_MSIX_CFG_IACK_EN);
++		c->ops->apbs_wr32(c->ctx, DTV_RP1_APBS_REG_SET + DTV_RP1_MSIX_CFG(vec),
++				  DTV_RP1_MSIX_CFG_ENABLE);
++	}
++	(void)c->ops->apbs_rd32(c->ctx, DTV_RP1_MSIX_CFG(vec));
++	c->enabled[vec] = true;
++	return DTV_RP1_IRQ_OK;
++}
++
++int dtv_rp1_irq_disable_vec(struct dtv_rp1_irq_ctrl *c, uint32_t vec)
++{
++	uint32_t base;
++
++	if (c == NULL || !c->initialized || vec >= c->num_vectors) {
++		return DTV_RP1_IRQ_EINVAL;
++	}
++	base = vec * DTV_MSIX_ENTRY_SIZE;
++	c->ops->apbs_wr32(c->ctx, DTV_RP1_APBS_REG_CLR + DTV_RP1_MSIX_CFG(vec),
++			  DTV_RP1_MSIX_CFG_ENABLE);
++	c->ops->msix_wr32(c->ctx, base + DTV_MSIX_ENTRY_CTRL, DTV_MSIX_ENTRY_CTRL_MASK);
++	(void)c->ops->msix_rd32(c->ctx, base + DTV_MSIX_ENTRY_CTRL);
++	c->enabled[vec] = false;
++	return DTV_RP1_IRQ_OK;
++}
++
++void dtv_rp1_irq_ack_vec(const struct dtv_rp1_irq_ctrl *c, uint32_t vec)
++{
++	if (c == NULL || !c->initialized || vec >= c->num_vectors || !c->level_mode[vec]) {
++		return;
++	}
++	c->ops->apbs_wr32(c->ctx, DTV_RP1_APBS_REG_SET + DTV_RP1_MSIX_CFG(vec),
++			  DTV_RP1_MSIX_CFG_IACK);
++	(void)c->ops->apbs_rd32(c->ctx, DTV_RP1_MSIX_CFG(vec));
++}
++
++int dtv_rp1_irq_trigger_test(const struct dtv_rp1_irq_ctrl *c, uint32_t vec)
++{
++	if (c == NULL || !c->initialized || vec >= c->num_vectors) {
++		return DTV_RP1_IRQ_EINVAL;
++	}
++	c->ops->apbs_wr32(c->ctx, DTV_RP1_APBS_REG_SET + DTV_RP1_MSIX_CFG(vec),
++			  DTV_RP1_MSIX_CFG_TEST);
++	(void)c->ops->apbs_rd32(c->ctx, DTV_RP1_MSIX_CFG(vec));
++	return DTV_RP1_IRQ_OK;
++}
+diff --git a/iokit/Kernel/arm/dtv_rp1_irq.h b/iokit/Kernel/arm/dtv_rp1_irq.h
+new file mode 100644
+index 0000000..6a88ddc
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_rp1_irq.h
+@@ -0,0 +1,149 @@
++/*
++ * dtv_rp1_irq.h: BCM2712 mip0 + RP1 PCIe MSI-X plain-C interrupt controller core (gate G3b).
++ *
++ * No XNU or IOKit headers: compiles both inside XNU and standalone on the host against
++ * tests/dtv_rp1_irq_host.c with -Weverything -Werror.
++ *
++ * Register offsets and bitfields are cited from Linux drivers/irqchip/irq-bcm2712-mip.c,
++ * drivers/mfd/rp1.c, include/dt-bindings/mfd/rp1.h, and arch/arm64/boot/dts/broadcom/bcm2712.dtsi
++ * (raspberrypi/linux f8b81668, read only).
++ */
++
++#ifndef DTV_RP1_IRQ_H
++#define DTV_RP1_IRQ_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* BCM2712 MIP0 register offsets (0x10_00130000, size 0xc0). */
++#define DTV_MIP_INT_RAISE 0x00u
++#define DTV_MIP_INT_CLEAR 0x10u
++#define DTV_MIP_INT_CFGL_HOST 0x20u
++#define DTV_MIP_INT_CFGH_HOST 0x30u
++#define DTV_MIP_INT_MASKL_HOST 0x40u
++#define DTV_MIP_INT_MASKH_HOST 0x50u
++#define DTV_MIP_INT_MASKL_VPU 0x60u
++#define DTV_MIP_INT_MASKH_VPU 0x70u
++#define DTV_MIP_INT_STATUSL_HOST 0x80u
++#define DTV_MIP_INT_STATUSH_HOST 0x90u
++#define DTV_MIP_INT_STATUSL_VPU 0xa0u
++#define DTV_MIP_INT_STATUSH_VPU 0xb0u
++#define DTV_MIP_SIZE 0xc0u
++
++/* RP1 PCIE_APBS registers (BAR1 + 0x108000, size 0x1000). */
++#define DTV_RP1_PCIE_APBS_OFFSET 0x108000u
++#define DTV_RP1_PCIE_APBS_SIZE 0x1000u
++#define DTV_RP1_APBS_REG_RW 0x000u
++#define DTV_RP1_APBS_REG_SET 0x800u
++#define DTV_RP1_APBS_REG_CLR 0xc00u
++#define DTV_RP1_MSIX_CFG(vec) (0x008u + 4u * (vec))
++#define DTV_RP1_MSIX_CFG_ENABLE (1u << 0)
++#define DTV_RP1_MSIX_CFG_TEST (1u << 1)
++#define DTV_RP1_MSIX_CFG_IACK (1u << 2)
++#define DTV_RP1_MSIX_CFG_IACK_EN (1u << 3)
++#define DTV_RP1_APBS_INTSTATL 0x108u
++#define DTV_RP1_APBS_INTSTATH 0x10cu
++
++/* RP1 MSI-X table entry layout in BAR0 (16 bytes per entry, PCIe spec §7.7.2). */
++#define DTV_MSIX_ENTRY_SIZE 16u
++#define DTV_MSIX_ENTRY_ADDR_LO 0x00u
++#define DTV_MSIX_ENTRY_ADDR_HI 0x04u
++#define DTV_MSIX_ENTRY_DATA 0x08u
++#define DTV_MSIX_ENTRY_CTRL 0x0cu
++#define DTV_MSIX_ENTRY_CTRL_MASK (1u << 0)
++
++/* PCIe MSI-X capability control register bits (upper 16 bits of cap dword 0). */
++#define DTV_MSIX_CAP_CTRL_FMASK (1u << 30)  /* bit 14 of Message Control */
++#define DTV_MSIX_CAP_CTRL_ENABLE (1u << 31) /* bit 15 of Message Control */
++
++/* RP1 interrupt vector numbers (include/dt-bindings/mfd/rp1.h). */
++#define DTV_RP1_MAX_IRQS 61u
++#define DTV_RP1_INT_ETH 6u
++#define DTV_RP1_INT_USBHOST0 31u
++#define DTV_RP1_INT_USBHOST1 36u
++
++/* Error codes */
++#define DTV_RP1_IRQ_OK 0
++#define DTV_RP1_IRQ_EINVAL (-22)
++#define DTV_RP1_IRQ_ENODEV (-19)
++
++struct dtv_rp1_irq_ops {
++	uint32_t (*mip_rd32)(void *ctx, uint32_t off);
++	void (*mip_wr32)(void *ctx, uint32_t off, uint32_t val);
++	uint32_t (*apbs_rd32)(void *ctx, uint32_t off);
++	void (*apbs_wr32)(void *ctx, uint32_t off, uint32_t val);
++	uint32_t (*msix_rd32)(void *ctx, uint32_t off);
++	void (*msix_wr32)(void *ctx, uint32_t off, uint32_t val);
++	int (*ep_cfg_rd32)(void *ctx, uint32_t reg, uint32_t *out);
++	int (*ep_cfg_wr32)(void *ctx, uint32_t reg, uint32_t val);
++};
++
++struct dtv_rp1_irq_probe_info {
++	uint32_t mip_cfgl_host;
++	uint32_t mip_cfgh_host;
++	uint32_t mip_maskl_host;
++	uint32_t mip_maskh_host;
++	uint32_t mip_maskl_vpu;
++	uint32_t mip_maskh_vpu;
++	uint32_t mip_statusl_host;
++	uint32_t mip_statush_host;
++	uint32_t apbs_intstatl;
++	uint32_t apbs_intstath;
++	uint32_t apbs_cfg_eth;
++	uint32_t apbs_cfg_usb0;
++	uint32_t apbs_cfg_usb1;
++	uint32_t msix_cap_word;
++};
++
++struct dtv_rp1_irq_ctrl {
++	const struct dtv_rp1_irq_ops *ops;
++	void *ctx;
++	uint64_t msi_addr;
++	uint32_t msix_cap_off;
++	uint32_t num_vectors;
++	uint32_t spi_base;
++	bool initialized;
++	bool level_mode[DTV_RP1_MAX_IRQS];
++	bool enabled[DTV_RP1_MAX_IRQS];
++};
++
++/* Read-only snapshot of mip0, RP1 PCIE_APBS, and RP1 MSI-X capability (zero writes). */
++int dtv_rp1_irq_probe(const struct dtv_rp1_irq_ops *ops, void *ctx, uint32_t msix_cap_off,
++		      struct dtv_rp1_irq_probe_info *out);
++
++/*
++ * Initialize mip0 (unmask all host MSIs, mask VPU, edge-triggered), mask all RP1 MSI-X table
++ * entries and clear all APBS MSIX_CFG enables, then enable MSI-X in RP1's PCIe config cap.
++ */
++int dtv_rp1_irq_init(struct dtv_rp1_irq_ctrl *c, const struct dtv_rp1_irq_ops *ops, void *ctx,
++		     uint64_t msi_addr, uint32_t msix_cap_off, uint32_t num_vectors,
++		     uint32_t spi_base);
++
++/* Program MSI-X table entry vec, unmask it, configure level/edge in APBS, and enable it. */
++int dtv_rp1_irq_enable_vec(struct dtv_rp1_irq_ctrl *c, uint32_t vec, bool level_triggered);
++
++/* Disable and mask one vector. */
++int dtv_rp1_irq_disable_vec(struct dtv_rp1_irq_ctrl *c, uint32_t vec);
++
++/* Re-arm level-triggered RP1 MSI-X vector via MSIX_CFG_IACK (no-op for edge vectors). */
++void dtv_rp1_irq_ack_vec(const struct dtv_rp1_irq_ctrl *c, uint32_t vec);
++
++/* Trigger one synthetic MSI-X TLP from RP1 via MSIX_CFG_TEST for end-to-end self-test. */
++int dtv_rp1_irq_trigger_test(const struct dtv_rp1_irq_ctrl *c, uint32_t vec);
++
++/* Map RP1 vector number to BCM2712 GIC SPI number (spi_base + vec). */
++static inline uint32_t dtv_rp1_irq_to_spi(const struct dtv_rp1_irq_ctrl *c, uint32_t vec)
++{
++	return c->spi_base + vec;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DTV_RP1_IRQ_H */
+diff --git a/iokit/Kernel/arm/dtv_xhci.c b/iokit/Kernel/arm/dtv_xhci.c
+index 2e55b6a..e06d212 100644
+--- a/iokit/Kernel/arm/dtv_xhci.c
++++ b/iokit/Kernel/arm/dtv_xhci.c
+@@ -747,7 +747,10 @@ static void program(struct dtv_xhci *x)
+ 	ir_wr(x, DTV_XHCI_ERSTBA_LO, (v & 0x3fu) | (lo32(x->erst.bus) & ~0x3fu));
+ 	ir_wr(x, DTV_XHCI_ERSTBA_HI, hi32(x->erst.bus));
+ 
+-	/* Interrupter 0: enabled only when asked; a pending interrupt cleared (X/§5.5.2.1). */
++	/* Interrupter 0: enabled only when asked; zero moderation and clear IP (X/§5.5.2.1-2). */
++	if (x->irq) {
++		ir_wr(x, DTV_XHCI_IMOD, 0u);
++	}
+ 	v = ir_rd(x, DTV_XHCI_IMAN);
+ 	ir_wr(x, DTV_XHCI_IMAN,
+ 	      (v & ~(DTV_XHCI_IMAN_IP | DTV_XHCI_IMAN_IE)) | DTV_XHCI_IMAN_IP |
+diff --git a/iokit/Kernel/arm/dtv_xhci.h b/iokit/Kernel/arm/dtv_xhci.h
+index 2687143..bdfdcb5 100644
+--- a/iokit/Kernel/arm/dtv_xhci.h
++++ b/iokit/Kernel/arm/dtv_xhci.h
+@@ -136,6 +136,7 @@ extern "C" {
+ /* Runtime registers, from the MMIO base plus RTSOFF (X/§5.5). */
+ #define DTV_XHCI_IR0 0x20u	 /* X/§5.5.2: interrupter register set 0 */
+ #define DTV_XHCI_IMAN 0x00u	 /* X/§5.5.2.1 */
++#define DTV_XHCI_IMOD 0x04u	 /* X/§5.5.2.2: Interrupter Moderation */
+ #define DTV_XHCI_ERSTSZ 0x08u	 /* X/§5.5.2.3.1 */
+ #define DTV_XHCI_ERSTBA_LO 0x10u /* X/§5.5.2.3.2 */
+ #define DTV_XHCI_ERSTBA_HI 0x14u
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 6c656d1..1da2e60 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -3,7 +3,6 @@ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+ # Power Domains
+ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+ 
+-# SMP
+ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
+ iokit/Kernel/arm/BCM2712PlatformExpert.cpp				optional iokitcpp
+@@ -17,9 +16,8 @@ iokit/Kernel/arm/DtvV3D.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/DtvAccelerator.cpp                            optional iokitcpp
+ iokit/Kernel/arm/DtvPCIe.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/dtv_pcie_brcm.c                               optional iokitcpp
++iokit/Kernel/arm/dtv_rp1_irq.c                                 optional iokitcpp
+ iokit/Kernel/arm/DtvXHCI.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/dtv_xhci.c                                    optional iokitcpp
+ iokit/Kernel/arm/dtv_pcie_ecam.c                               optional iokitcpp
+-iokit/Kernel/arm/DtvPCIe.cpp                                   optional iokitcpp
+-iokit/Kernel/arm/dtv_pcie_brcm.c                               optional iokitcpp
+ iokit/Kernel/arm/dtv_dwc3.c                                    optional iokitcpp
+diff --git a/pexpert/arm/pe_gicv2.c b/pexpert/arm/pe_gicv2.c
+index 0a7a928..1ea5366 100644
+--- a/pexpert/arm/pe_gicv2.c
++++ b/pexpert/arm/pe_gicv2.c
+@@ -704,6 +704,54 @@ pe_gicv2_configure(DTEntry device, unsigned int source, uint8_t priority, uint32
+ 	return result;
+ }
+ 
++kern_return_t
++pe_gicv2_configure_spi(uint32_t spi, int edge_triggered, uint8_t priority, uint32_t * intid)
++{
++	uint32_t      id;
++	uint32_t      offset;
++	uint32_t      edge = edge_triggered ? 1u : 0u;
++	boolean_t     state;
++	kern_return_t result = KERN_SUCCESS;
++
++	if (intid == NULL) {
++		return KERN_NOT_SUPPORTED;
++	}
++	if (gicd_base == 0 || cpu_targets == 0) {
++		return KERN_FAILURE;
++	}
++	if (spi > GIC_INTID_SPI_LAST - GIC_INTID_SPI_FIRST) {
++		return KERN_FAILURE;
++	}
++	id = GIC_INTID_SPI_FIRST + spi;
++	if (id >= intids) {
++		return KERN_FAILURE;
++	}
++
++	state = ml_set_interrupts_enabled(FALSE);
++	simple_lock(&gicv2_distributor_lock, LCK_GRP_NULL);
++
++	gicd_write32(GICD_ICENABLER + GIC_INTID_OFFSET(id, 32), GIC_INTID_BIT(id, 32));
++	gicd_write8(GICD_IPRIORITYR + id, priority);
++	gicd_write8(GICD_ITARGETSR + id, cpu_targets);
++
++	offset = GICD_ICFGR + GIC_INTID_OFFSET(id, 16);
++	gicd_write32(offset,
++	    (gicd_read32(offset) & ~GIC_INTID_ICFG_EDGE(id)) | (edge ? GIC_INTID_ICFG_EDGE(id) : 0));
++	gicd_write32(GICD_ICPENDR + GIC_INTID_OFFSET(id, 32), GIC_INTID_BIT(id, 32));
++
++	if (edge && (gicd_read32(offset) & GIC_INTID_ICFG_EDGE(id)) == 0) {
++		result = KERN_FAILURE;
++	}
++
++	simple_unlock(&gicv2_distributor_lock);
++	ml_set_interrupts_enabled(state);
++
++	if (result == KERN_SUCCESS) {
++		*intid = id;
++	}
++	return result;
++}
++
+ void
+ pe_gicv2_install(uint32_t intid, void * nub, int source, void * target,
+     IOInterruptHandler handler, void * refCon)
+diff --git a/pexpert/pexpert/arm/gicv2.h b/pexpert/pexpert/arm/gicv2.h
+index 0cf5a6c..699e9e4 100644
+--- a/pexpert/pexpert/arm/gicv2.h
++++ b/pexpert/pexpert/arm/gicv2.h
+@@ -65,6 +65,14 @@ extern "C" {
+ kern_return_t
+ pe_gicv2_configure(DTEntry device, unsigned int source, uint8_t priority, uint32_t * intid);
+ 
++/*
++ * Configure a shared peripheral interrupt (SPI) directly by SPI number (0-based,
++ * INTID = 32 + spi) without a device-tree `interrupts` property — used by the
++ * BCM2712 mip0 MSI-X controller (SPIs 128..191, rising edge).
++ */
++kern_return_t
++pe_gicv2_configure_spi(uint32_t spi, int edge_triggered, uint8_t priority, uint32_t * intid);
++
+ /*
+  * What the IRQ entry calls for the interrupt `intid`: `handler(target,
+  * refCon, nub, source)`, with the five values ml_install_interrupt_handler()
+-- 
+2.52.0
+

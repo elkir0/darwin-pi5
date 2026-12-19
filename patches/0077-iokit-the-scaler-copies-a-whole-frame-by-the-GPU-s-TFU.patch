@@ -1,0 +1,566 @@
+From 8e923b6364e28ef32f14254baa0db516965c5540 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:37:00 -0400
+Subject: [PATCH] iokit: the scaler copies a whole frame by the GPU's TFU
+
+The scaler of patch 0074 copied every frame of 1920x1080 by the CPU,
+8 MB a frame. The Texture Formatting Unit of V3D 7.1 can write a raster
+(Mesa refuses a raster destination only on 4.2), and an exact copy of
+4-byte texels is what Mesa asks of it with the texture data format
+R32F. So:
+
+- dtv_v3d_hw_tfu_copy(): the TFU registers of 7.1 in the hub (0x700 to
+  0x734, from Linux's v3d_regs.h), written in the order of Linux's
+  v3d_tfu_job_run(), ICFG last; done when CVTCT of V3D_TFU_CS has
+  advanced; TFUC cleared; TFURST after a timeout of 100 ms. Widths and
+  heights up to 16384 (Mesa's V3D_TFU_MAX_DIM). The first job also reads
+  the Distributor's pending bits of INTIDs 280 to 284 before TFUC is
+  cleared (Q57, the hub's line).
+- dtv_v3d_copy_surface(), in DtvV3D: both surfaces mapped in the GPU for
+  the job under the job lock, their data caches cleaned and invalidated
+  before it, the destination's after.
+- AppleM2ScalerCSCDriver sends a whole-frame 1:1 copy between two 32-bit
+  single-plane surfaces to the TFU and everything else, or a failure, to
+  the CPU as before; dtvscaler_gpu=0 keeps the CPU. A line of totals
+  every 1000 transforms.
+
+Written by AGY Neon from a brief of Claude, reviewed. On the Pi 5
+(logs/uart_20261208-200754.log in DarwinTV): 14000 copies by the TFU in
+600 s, no failure, the boot screen on HDMI; the CPU's work in the scaler
+goes from 2183 us of copy to 667 us of cache maintenance a frame, but the
+window server swaps 51 times a second against 56 with the CPU, the
+driver waiting for the TFU by polling. And Q57: after a TFU job the hub
+reads TFUC and INTID 282 (SPI 250) is pending, where the tree puts the
+hub's line. Under QEMU (no V3D) every transform goes to the CPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvV3D.cpp       | 181 ++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.c     | 141 +++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.h     |  54 ++++++++-
+ iokit/Kernel/arm/dtv_v3d_kernel.h |  36 ++++++
+ 4 files changed, 410 insertions(+), 2 deletions(-)
+ create mode 100644 iokit/Kernel/arm/dtv_v3d_kernel.h
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 643ed87..ccba8f0 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -48,6 +48,7 @@
+ 
+ #include "DtvSurface.h"
+ #include "dtv_v3d_hw.h"
++#include "dtv_v3d_kernel.h"
+ 
+ #define DTV_V3D_MAX_BOS             1024u
+ #define DTV_V3D_FB_HANDLE           1u
+@@ -56,6 +57,7 @@
+ #define DTV_V3D_LOG_IMPORTS         32      /* import lines, and refusal lines, a boot */
+ #define DTV_V3D_LOG_SUBMITS_EVERY   1000u   /* a line of totals every so many submissions */
+ 
++class DtvV3D;
+ class DtvV3DUserClient;
+ 
+ struct dtv_v3d_bo {
+@@ -82,6 +84,7 @@ struct dtv_v3d_bo {
+  */
+ static struct dtv_v3d_hw dtv_v3d_hw_state;
+ static struct dtv_v3d_bo dtv_v3d_bo_table[DTV_V3D_MAX_BOS];
++static DtvV3D * volatile dtv_v3d_service;
+ 
+ /* --------------------------------------------------------------------------
+  * Hardware core ops callbacks for XNU arm64
+@@ -403,6 +406,7 @@ class DtvV3D : public IOService
+ 	IOReturn freeBO(DtvV3DUserClient *client, uint32_t handle);
+ 	IOReturn getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args);
+ 	IOReturn submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args);
++	int copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64_t *tfu_ns);
+ 	IOReturn waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args);
+ 	IOReturn openFB(struct dtv_v3d_fb *out);
+ 	IOReturn retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
+@@ -566,6 +570,9 @@ DtvV3D::start(IOService *provider)
+ 
+ 	setupFramebuffer();
+ 
++	__asm__ volatile("dmb ishst" ::: "memory");
++	dtv_v3d_service = this;
++
+ 	setProperty(kIOUserClientClassKey, "DtvV3DUserClient");
+ 	setName(DTV_V3D_SERVICE_CLASS);
+ 	registerService();
+@@ -575,6 +582,10 @@ DtvV3D::start(IOService *provider)
+ void
+ DtvV3D::free(void)
+ {
++	if (dtv_v3d_service == this) {
++		dtv_v3d_service = NULL;
++		__asm__ volatile("dmb ish" ::: "memory");
++	}
+ 	for (uint32_t i = 0; i < DTV_V3D_MAX_BOS; i++) {
+ 		if (dtv_v3d_bo_table[i].in_use) {
+ 			OSSafeReleaseNULL(dtv_v3d_bo_table[i].memory);
+@@ -1019,6 +1030,176 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	return dtv_v3d_status_to_ioreturn(rc);
+ }
+ 
++/*
++ * Whole-frame 1:1 copy between two single-plane 32-bit surfaces using the
++ * V3D 7.1 TFU. Serializes against CL submissions via fJobLock and against BO
++ * mapping changes via fBoLock (always fJobLock -> fBoLock).
++ */
++int
++DtvV3D::copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64_t *tfu_ns)
++{
++	IOMemoryDescriptor *src_md, *dst_md;
++	uint32_t width, height, src_stride, dst_stride;
++	uint64_t src_len, dst_len, src_need, dst_need;
++	uint64_t src_size4k, dst_size4k;
++	uint32_t src_npages, dst_npages;
++	uint32_t *src_pfns = NULL, *dst_pfns = NULL;
++	uint32_t src_gpu = 0, dst_gpu = 0;
++	bool src_mapped = false, dst_mapped = false;
++	bool src_cached, dst_cached;
++	int rc;
++
++	if (src == NULL || dst == NULL || src == dst) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if (src->bytesPerElement != 4 || src->elementWidth != 1 ||
++	    src->elementHeight != 1 || src->planeCount != 0 || src->memory == NULL ||
++	    dst->bytesPerElement != 4 || dst->elementWidth != 1 ||
++	    dst->elementHeight != 1 || dst->planeCount != 0 || dst->memory == NULL) {
++		return DTV_V3D_ERR_UNSUPPORTED;
++	}
++	src_md = src->memory;
++	dst_md = dst->memory;
++	if (src_md == dst_md) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	width = src->width;
++	height = src->height;
++	src_stride = src->bytesPerRow;
++	dst_stride = dst->bytesPerRow;
++	if (width == 0 || height == 0 || width != dst->width || height != dst->height ||
++	    width > 0xffffu || height > 0xffffu ||
++	    (src_stride & 3u) != 0 || (dst_stride & 3u) != 0 ||
++	    (uint64_t)src_stride < (uint64_t)width * 4ULL ||
++	    (uint64_t)dst_stride < (uint64_t)width * 4ULL ||
++	    (src_stride / 4u) > 0xffffu || (dst_stride / 4u) > 0xffffu ||
++	    (src->offset & 63u) != 0 || (dst->offset & 63u) != 0) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	src_len = (uint64_t)src_md->getLength();
++	dst_len = (uint64_t)dst_md->getLength();
++	src_need = (uint64_t)(height - 1u) * (uint64_t)src_stride + (uint64_t)width * 4ULL;
++	dst_need = (uint64_t)(height - 1u) * (uint64_t)dst_stride + (uint64_t)width * 4ULL;
++	if ((uint64_t)src->offset > src_len || src_need > src_len - (uint64_t)src->offset ||
++	    (uint64_t)dst->offset > dst_len || dst_need > dst_len - (uint64_t)dst->offset) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	src_size4k = (src_len + (DTV_V3D_PAGE_SIZE - 1u)) & ~(uint64_t)(DTV_V3D_PAGE_SIZE - 1u);
++	dst_size4k = (dst_len + (DTV_V3D_PAGE_SIZE - 1u)) & ~(uint64_t)(DTV_V3D_PAGE_SIZE - 1u);
++	if (src_size4k == 0 || src_size4k > DTV_V3D_MAX_BO_BYTES ||
++	    dst_size4k == 0 || dst_size4k > DTV_V3D_MAX_BO_BYTES) {
++		return DTV_V3D_ERR_NOMEM;
++	}
++	src_npages = (uint32_t)(src_size4k >> DTV_V3D_PAGE_SHIFT);
++	dst_npages = (uint32_t)(dst_size4k >> DTV_V3D_PAGE_SHIFT);
++
++	src_pfns = (uint32_t *)IOMallocData((vm_size_t)src_npages * sizeof(uint32_t));
++	dst_pfns = (uint32_t *)IOMallocData((vm_size_t)dst_npages * sizeof(uint32_t));
++	if (src_pfns == NULL || dst_pfns == NULL) {
++		if (src_pfns != NULL) {
++			IOFreeData(src_pfns, (vm_size_t)src_npages * sizeof(uint32_t));
++		}
++		if (dst_pfns != NULL) {
++			IOFreeData(dst_pfns, (vm_size_t)dst_npages * sizeof(uint32_t));
++		}
++		return DTV_V3D_ERR_NOMEM;
++	}
++
++	if (!dtv_v3d_collect_pfns(src_md, src_size4k, src_pfns, src_npages) ||
++	    !dtv_v3d_collect_pfns(dst_md, dst_size4k, dst_pfns, dst_npages)) {
++		IOFreeData(src_pfns, (vm_size_t)src_npages * sizeof(uint32_t));
++		IOFreeData(dst_pfns, (vm_size_t)dst_npages * sizeof(uint32_t));
++		return DTV_V3D_ERR_NOMEM;
++	}
++
++	src_cached = OSDynamicCast(IOBufferMemoryDescriptor, src_md) != NULL;
++	dst_cached = OSDynamicCast(IOBufferMemoryDescriptor, dst_md) != NULL;
++
++	IOLockLock(fJobLock);
++
++	IOLockLock(fBoLock);
++	rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, src_pfns, src_npages, &src_gpu);
++	if (rc == DTV_V3D_OK) {
++		src_mapped = true;
++		rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, dst_pfns, dst_npages, &dst_gpu);
++		if (rc == DTV_V3D_OK) {
++			dst_mapped = true;
++		}
++	}
++	IOLockUnlock(fBoLock);
++
++	if (rc == DTV_V3D_OK) {
++		uint64_t t0, t1, t2, t3;
++		uint64_t f_ns = 0, j_ns = 0;
++
++		t0 = mach_absolute_time();
++		if (src_cached) {
++			(void)dtv_v3d_flush_memory(src_md, src_size4k);
++		}
++		if (dst_cached) {
++			(void)dtv_v3d_flush_memory(dst_md, dst_size4k);
++		}
++		t1 = mach_absolute_time();
++
++		rc = dtv_v3d_hw_tfu_copy(&dtv_v3d_hw_state,
++		    src_gpu + src->offset, src_stride,
++		    dst_gpu + dst->offset, dst_stride,
++		    width, height);
++		t2 = mach_absolute_time();
++
++		if (dst_cached) {
++			(void)dtv_v3d_flush_memory(dst_md, dst_size4k);
++		}
++		t3 = mach_absolute_time();
++
++		absolutetime_to_nanoseconds((t1 - t0) + (t3 - t2), &f_ns);
++		absolutetime_to_nanoseconds(t2 - t1, &j_ns);
++		if (flush_ns != NULL) {
++			*flush_ns = f_ns;
++		}
++		if (tfu_ns != NULL) {
++			*tfu_ns = j_ns;
++		}
++	}
++
++	if (dst_mapped || src_mapped) {
++		IOLockLock(fBoLock);
++		if (dst_mapped) {
++			(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state, dst_gpu, dst_npages);
++		}
++		if (src_mapped) {
++			(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state, src_gpu, src_npages);
++		}
++		IOLockUnlock(fBoLock);
++	}
++
++	IOLockUnlock(fJobLock);
++
++	IOFreeData(src_pfns, (vm_size_t)src_npages * sizeof(uint32_t));
++	IOFreeData(dst_pfns, (vm_size_t)dst_npages * sizeof(uint32_t));
++	return rc;
++}
++
++extern "C" int
++dtv_v3d_copy_surface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64_t *tfu_ns)
++{
++	if (flush_ns != NULL) {
++		*flush_ns = 0;
++	}
++	if (tfu_ns != NULL) {
++		*tfu_ns = 0;
++	}
++	DtvV3D *svc = dtv_v3d_service;
++	__asm__ volatile("dmb ishld" ::: "memory");
++	if (svc == NULL || !dtv_v3d_hw_state.started) {
++		return DTV_V3D_ERR_NOTFOUND;
++	}
++	return svc->copySurface(src, dst, flush_ns, tfu_ns);
++}
++
+ IOReturn
+ DtvV3D::waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args)
+ {
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 7a139c9..11f6ce3 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -17,6 +17,7 @@
+ #define DTV_SMS_TIMEOUT_US          100000u  /* 100 ms: L/drivers/gpu/drm/v3d/v3d_power.c:20 */
+ #define DTV_MMU_FLUSH_TIMEOUT_US    100000u  /* 100 ms: L/drivers/gpu/drm/v3d/v3d_mmu.c:51,61 */
+ #define DTV_CACHE_CLEAN_TIMEOUT_US  100000u  /* 100 ms: L/drivers/gpu/drm/v3d/v3d_gem.c:233,242 */
++#define DTV_TFU_TIMEOUT_US          100000u  /* 100 ms TFU copy and reset bound */
+ #define DTV_JOB_SPIN_POLLS          200u     /* fast-path short polls before 1 ms sleeps */
+ 
+ static inline uint32_t
+@@ -1314,3 +1315,143 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 	dtv_v3d_q57_log_once(hw, &q57);
+ 	return DTV_V3D_OK;
+ }
++
++/* --------------------------------------------------------------------------
++ * Synchronous raster-to-raster TFU copy (V3D 7.1, 4-byte texels)
++ * L/drivers/gpu/drm/v3d/v3d_regs.h:99-147
++ * L/drivers/gpu/drm/v3d/v3d_sched.c:360-375
++ * M/src/broadcom/common/v3d_tfu.h:62-75
++ * M/src/gallium/drivers/v3d/v3dx_tfu.c:76-91,97-127,165-202
++ * -------------------------------------------------------------------------- */
++
++int
++dtv_v3d_hw_tfu_copy(struct dtv_v3d_hw *hw, uint32_t src_gpu, uint32_t src_stride_bytes,
++    uint32_t dst_gpu, uint32_t dst_stride_bytes, uint32_t width, uint32_t height)
++{
++	uint32_t src_stride_px, dst_stride_px;
++	uint32_t cs_before, cvtct_before, cvtct_want;
++	uint32_t iis, ioc, ios, icfg;
++	uint32_t cs = 0u;
++	uint32_t polls = 0u;
++	uint64_t t0;
++	bool done = false;
++	int rc;
++
++	if (hw == NULL || !hw->started) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if (hw->ver < 71u) {
++		return DTV_V3D_ERR_UNSUPPORTED;
++	}
++	if (src_gpu == 0u || dst_gpu == 0u ||
++	    width == 0u || height == 0u ||
++	    width > DTV_V3D_TFU_MAX_DIM || height > DTV_V3D_TFU_MAX_DIM ||
++	    src_stride_bytes == 0u || dst_stride_bytes == 0u ||
++	    (src_stride_bytes & 3u) != 0u || (dst_stride_bytes & 3u) != 0u ||
++	    (src_gpu & 63u) != 0u || (dst_gpu & 63u) != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	src_stride_px = src_stride_bytes / 4u;
++	dst_stride_px = dst_stride_bytes / 4u;
++	if (src_stride_px < width || dst_stride_px < width ||
++	    src_stride_px > 0xffffu || dst_stride_px > 0xffffu) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	cs_before = hub_rd(hw, DTV_V3D_TFU_CS);
++	cvtct_before = (cs_before & DTV_V3D_TFU_CS_CVTCT_MASK) >> DTV_V3D_TFU_CS_CVTCT_SHIFT;
++	cvtct_want = (cvtct_before + 1u) & 0xffu;
++
++	/*
++	 * Encodings for V3D 7.1 raster-to-raster 4-byte texel copy (1 level,
++	 * no mipmaps, R32F output texture format = 29).
++	 * M/src/gallium/drivers/v3d/v3dx_tfu.c:79,98,121,166-201
++	 */
++	iis = src_stride_px;
++	ioc = (DTV_V3D_TFU_IOC_FMT_RASTER << DTV_V3D_TFU_IOC_FORMAT_SHIFT) |
++	    (dst_stride_px << DTV_V3D_TFU_IOC_STRIDE_SHIFT) |
++	    (0u << DTV_V3D_TFU_IOC_NUMMM_SHIFT);
++	ios = (height << 16) | width;
++	icfg = (DTV_V3D_TFU_ICFG_FMT_RASTER << DTV_V3D_TFU_ICFG_IFORMAT_SHIFT) |
++	    (DTV_V3D_TEX_FMT_R32F << DTV_V3D_TFU_ICFG_OTYPE_SHIFT) |
++	    DTV_V3D_TFU_ICFG_IOC;
++
++	/* Program TFU registers in Linux's order; writing ICFG starts the job.
++	 * L/drivers/gpu/drm/v3d/v3d_sched.c:360-375 */
++	hub_wr(hw, DTV_V3D_TFU_IIA, src_gpu);
++	hub_wr(hw, DTV_V3D_TFU_IIS, iis);
++	hub_wr(hw, DTV_V3D_TFU_ICA, 0u);
++	hub_wr(hw, DTV_V3D_TFU_IUA, 0u);
++	hub_wr(hw, DTV_V3D_TFU_IOA, dst_gpu);
++	hub_wr(hw, DTV_V3D_TFU_IOC, ioc);
++	hub_wr(hw, DTV_V3D_TFU_IOS, ios);
++	hub_wr(hw, DTV_V3D_TFU_COEF0, 0u);
++	hub_wr(hw, DTV_V3D_TFU_COEF1, 0u);
++	hub_wr(hw, DTV_V3D_TFU_COEF2, 0u);
++	hub_wr(hw, DTV_V3D_TFU_COEF3, 0u);
++	hw->ops->barrier(hw->ctx);
++	hub_wr(hw, DTV_V3D_TFU_ICFG, icfg);
++
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		uint32_t cvtct;
++
++		rc = dtv_v3d_check_hub_errors(hw);
++		if (rc != DTV_V3D_OK) {
++			return rc;
++		}
++
++		cs = hub_rd(hw, DTV_V3D_TFU_CS);
++		cvtct = (cs & DTV_V3D_TFU_CS_CVTCT_MASK) >> DTV_V3D_TFU_CS_CVTCT_SHIFT;
++		if (cvtct == cvtct_want) {
++			done = true;
++			break;
++		}
++
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_TFU_TIMEOUT_US) {
++			break;
++		}
++		polls++;
++		hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++	}
++
++	if (!done) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: tfu timeout (cs=0x%08x hub_sts=0x%08x)\n",
++		    cs, hub_rd(hw, DTV_V3D_HUB_INT_STS));
++		hub_wr(hw, DTV_V3D_TFU_CS, DTV_V3D_TFU_CS_TFURST);
++		t0 = hw->ops->now_us(hw->ctx);
++		for (;;) {
++			if ((hub_rd(hw, DTV_V3D_TFU_CS) & DTV_V3D_TFU_CS_TFURST) == 0u) {
++				break;
++			}
++			if (hw->ops->now_us(hw->ctx) - t0 >= DTV_TFU_TIMEOUT_US) {
++				break;
++			}
++			hw->ops->delay_us(hw->ctx, 10u);
++		}
++		hub_wr(hw, DTV_V3D_HUB_INT_CLR, DTV_V3D_HUB_IRQ_TFUC);
++		return DTV_V3D_ERR_TIMEOUT;
++	}
++
++	/*
++	 * Q57, the hub's half: TFUC is unmasked at start, so the hub's line is
++	 * asserted now. Read the Distributor's pending bits of INTIDs 280 to
++	 * 284 once, before TFUC is cleared, as the core's were read at the end
++	 * of a render.
++	 */
++	if (!hw->q57_hub_logged) {
++		struct dtv_v3d_q57_snap snap;
++
++		hw->q57_hub_logged = true;
++		dtv_v3d_q57_capture(hw, 0u, &snap);
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: Q57 after a TFU job: hub_sts=0x%08x "
++		    "gicd_ispendr 280=%u 281=%u 282=%u 283=%u 284=%u\n",
++		    snap.hub_sts, snap.pending_bits[0], snap.pending_bits[1],
++		    snap.pending_bits[2], snap.pending_bits[3], snap.pending_bits[4]);
++	}
++	hub_wr(hw, DTV_V3D_HUB_INT_CLR, DTV_V3D_HUB_IRQ_TFUC);
++	return DTV_V3D_OK;
++}
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 9459cfa..e5b8538 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -13,8 +13,9 @@
+  *
+  * Hardware facts (register offsets, bit positions, and sequences) were
+  * learned from Raspberry Pi's Linux tree (commit f8b81668, GPL-2.0, read
+- * only, never copied) and ARM IHI 0048B.b (GICv2). Citations below use
+- * L/<path>:<line> for Linux references.
++ * only, never copied), Mesa (third_party/mesa, MIT), and ARM IHI 0048B.b
++ * (GICv2). Citations below use L/<path>:<line> for Linux references and
++ * M/<path>:<line> for Mesa references.
+  */
+ 
+ #ifndef DTV_V3D_HW_H
+@@ -134,6 +135,46 @@ extern "C" {
+ 
+ #define DTV_V3D_GMP_VIO_ADDR_V71    0x0608u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:400 */
+ 
++/*
++ * V3D 7.1 Texture Formatting Unit (TFU) hub registers and field encodings.
++ * L/drivers/gpu/drm/v3d/v3d_regs.h:99-147
++ * L/drivers/gpu/drm/v3d/v3d_sched.c:360-375
++ * M/src/broadcom/common/v3d_tfu.h:62-75
++ * M/src/gallium/drivers/v3d/v3dx_tfu.c:76-91,97-127,165-202
++ * M/src/broadcom/cle/v3d_packet.xml:365
++ * M/src/gallium/drivers/v3d/v3dx_format_table.c:98,359-393
++ */
++#define DTV_V3D_TFU_CS              0x0700u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:99 */
++#define DTV_V3D_TFU_CS_TFURST       (1u << 31)      /* L/drivers/gpu/drm/v3d/v3d_regs.h:102 */
++#define DTV_V3D_TFU_CS_CVTCT_MASK   (0xffu << 16)   /* L/drivers/gpu/drm/v3d/v3d_regs.h:103 */
++#define DTV_V3D_TFU_CS_CVTCT_SHIFT  16u             /* L/drivers/gpu/drm/v3d/v3d_regs.h:104 */
++#define DTV_V3D_TFU_CS_NFREE_MASK   (0x3fu << 8)    /* L/drivers/gpu/drm/v3d/v3d_regs.h:105 */
++#define DTV_V3D_TFU_CS_NFREE_SHIFT  8u              /* L/drivers/gpu/drm/v3d/v3d_regs.h:106 */
++#define DTV_V3D_TFU_CS_BUSY         (1u << 0)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:107 */
++#define DTV_V3D_TFU_SU              0x0704u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:109 */
++#define DTV_V3D_TFU_ICFG            0x0708u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:120 */
++#define DTV_V3D_TFU_ICFG_IOC        (1u << 0)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:122 */
++#define DTV_V3D_TFU_ICFG_OTYPE_SHIFT   16u          /* M/src/broadcom/common/v3d_tfu.h:73 */
++#define DTV_V3D_TFU_ICFG_IFORMAT_SHIFT 23u          /* M/src/broadcom/common/v3d_tfu.h:74 */
++#define DTV_V3D_TFU_ICFG_FMT_RASTER    0u           /* M/src/broadcom/common/v3d_tfu.h:75 */
++#define DTV_V3D_TFU_IIA             0x070cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:125 */
++#define DTV_V3D_TFU_ICA             0x0710u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:127 */
++#define DTV_V3D_TFU_IIS             0x0714u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:129 */
++#define DTV_V3D_TFU_IUA             0x0718u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:131 */
++#define DTV_V3D_TFU_IOC             0x071cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:133 */
++#define DTV_V3D_TFU_IOC_NUMMM_SHIFT    4u           /* M/src/broadcom/common/v3d_tfu.h:71 */
++#define DTV_V3D_TFU_IOC_FORMAT_SHIFT   12u          /* M/src/broadcom/common/v3d_tfu.h:62 */
++#define DTV_V3D_TFU_IOC_FMT_RASTER     0u           /* M/src/broadcom/common/v3d_tfu.h:63 */
++#define DTV_V3D_TFU_IOC_STRIDE_SHIFT   16u          /* M/src/broadcom/common/v3d_tfu.h:70 */
++#define DTV_V3D_TFU_IOA             0x0720u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:135 */
++#define DTV_V3D_TFU_IOS             0x0724u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:137 */
++#define DTV_V3D_TFU_MAX_DIM         16384u          /* M/src/broadcom/common/v3d_tfu.h:30-33: 14-bit width and height in IOS */
++#define DTV_V3D_TFU_COEF0           0x0728u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:139 */
++#define DTV_V3D_TFU_COEF1           0x072cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:143 */
++#define DTV_V3D_TFU_COEF2           0x0730u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:145 */
++#define DTV_V3D_TFU_COEF3           0x0734u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:147 */
++#define DTV_V3D_TEX_FMT_R32F        29u             /* M/src/broadcom/cle/v3d_packet.xml:365 */
++
+ #define DTV_V3D_MMUC_CTL            0x1000u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:154 */
+ #define DTV_V3D_MMUC_ENABLE         (1u << 0)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:158 */
+ #define DTV_V3D_MMUC_FLUSH          (1u << 1)       /* L/drivers/gpu/drm/v3d/v3d_regs.h:157 */
+@@ -298,6 +339,7 @@ struct dtv_v3d_hw {
+ 
+ 	bool                      started;
+ 	bool                      q57_logged;
++	bool                      q57_hub_logged; /* Q57 read after the first TFU job */
+ 
+ 	uint32_t                  ver;
+ 	uint32_t                  pa_width;
+@@ -351,6 +393,14 @@ int dtv_v3d_hw_get_param(struct dtv_v3d_hw *hw, struct drm_v3d_get_param *param)
+  */
+ int dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args);
+ 
++/*
++ * Copy a 2D raster image of 4-byte texels from src_gpu to dst_gpu using the
++ * V3D 7.1 Texture Formatting Unit (TFU), polling TFU_CS until completion.
++ * Callers must serialize concurrent calls.
++ */
++int dtv_v3d_hw_tfu_copy(struct dtv_v3d_hw *hw, uint32_t src_gpu, uint32_t src_stride_bytes,
++    uint32_t dst_gpu, uint32_t dst_stride_bytes, uint32_t width, uint32_t height);
++
+ #if defined(__cplusplus)
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/dtv_v3d_kernel.h b/iokit/Kernel/arm/dtv_v3d_kernel.h
+new file mode 100644
+index 0000000..9344951
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_v3d_kernel.h
+@@ -0,0 +1,36 @@
++/*
++ * In-kernel interface of the BCM2712 V3D 7.1 GPU service (DtvV3D) for other
++ * built-in DarwinTV drivers (such as AppleM2ScalerCSCDriver in DtvScaler.cpp).
++ */
++#ifndef _DTV_V3D_KERNEL_H
++#define _DTV_V3D_KERNEL_H
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712)
++#include <stdint.h>
++
++#include "DtvSurface.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/*
++ * Copy a whole single-plane 32-bit IOSurface to another of the same
++ * dimensions using the V3D 7.1 Texture Formatting Unit (TFU).
++ *
++ * Returns 0 on success, or a negative value when the GPU service is not
++ * started, a surface is not eligible, or the mapping or TFU job fails.
++ * When non-NULL, *flush_ns and *tfu_ns receive the nanoseconds spent in
++ * CPU cache maintenance and in the TFU job respectively.
++ */
++int dtv_v3d_copy_surface(DtvSurface *src, DtvSurface *dst,
++    uint64_t *flush_ns, uint64_t *tfu_ns);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* BCM2712 */
++#endif /* _DTV_V3D_KERNEL_H */
+-- 
+2.52.0
+

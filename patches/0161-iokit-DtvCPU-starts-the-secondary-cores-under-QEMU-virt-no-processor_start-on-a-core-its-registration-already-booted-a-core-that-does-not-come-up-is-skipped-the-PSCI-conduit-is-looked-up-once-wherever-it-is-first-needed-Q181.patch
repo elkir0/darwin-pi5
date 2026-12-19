@@ -1,0 +1,202 @@
+From 53567e66b374bafada9e70ada8859e0299ef4785 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 17 Dec 2026 18:32:27 -0400
+Subject: [PATCH 161/161] iokit: DtvCPU starts the secondary cores under QEMU
+ virt: no processor_start() on a core its registration already booted, a core
+ that does not come up is skipped, the PSCI conduit is looked up once wherever
+ it is first needed (Q181)
+
+On this tree ml_processor_register() boots each core itself (processor_boot(), !USE_APPLEARMSMP), and the
+kernel-side processor_start() is the no-op processor_start_from_kext() answering KERN_FAILURE: startAll()
+panicked on it for cpu 0 as soon as the device tree described four cores (m27-mu-39). The per-CPU instances
+also start in any order, so a secondary could reach startCPU() before startAll() had parsed /psci
+(m27-mu-42, m27-mu-43). macOS variant only; the card route boots cpus=1 and never reaches startAll().
+
+Signed-off-by: x <x@x>
+---
+ iokit/Kernel/arm/DtvCPU.cpp | 104 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 104 insertions(+)
+
+diff --git a/iokit/Kernel/arm/DtvCPU.cpp b/iokit/Kernel/arm/DtvCPU.cpp
+index 051fa0d..54d0fa7 100644
+--- a/iokit/Kernel/arm/DtvCPU.cpp
++++ b/iokit/Kernel/arm/DtvCPU.cpp
+@@ -160,6 +160,30 @@ static DtvCPU *                 dtv_cpus[MAX_CPUS];
+ static uint32_t                 dtv_cpus_registered;
+ static enum dtv_psci_conduit    dtv_psci_conduit;
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV (ADR 0023): the conduit of /psci, looked up once, lazily, wherever
++ * it is first needed.  startCPU() runs from a secondary's registration
++ * (ml_processor_register() → processor_boot() → cpu_start() →
++ * PE_cpu_start_internal()), and the instances of the cores start in any
++ * order: in m27-mu-42 cpu 1's registered before the boot CPU's instance ran
++ * startAll(), so the conduit was still DTV_PSCI_NONE and startCPU() panicked.
++ * The tree is read-only at that time and the lookup is idempotent, so a benign
++ * race on the first store is fine; the release of the flag orders the value.
++ */
++static uint32_t         dtv_psci_conduit_known = 0;
++
++static enum dtv_psci_conduit
++dtv_psci_conduit_get(void)
++{
++	if (__atomic_load_n(&dtv_psci_conduit_known, __ATOMIC_ACQUIRE) == 0) {
++		dtv_psci_conduit = dtv_psci_conduit_of_tree();
++		__atomic_store_n(&dtv_psci_conduit_known, 1, __ATOMIC_RELEASE);
++	}
++	return dtv_psci_conduit;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ bool
+ DtvCPU::start(IOService *provider)
+ {
+@@ -249,7 +273,13 @@ DtvCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	uint32_t                        timer;
+ 	uint32_t                        ipis;
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* DarwinTV (ADR 0023): looked up lazily — startCPU() of another core may
++	 * already need it (see dtv_psci_conduit_get(), the race of m27-mu-42). */
++	(void)dtv_psci_conduit_get();
++#else
+ 	dtv_psci_conduit = dtv_psci_conduit_of_tree();
++#endif
+ 	IOLog("DtvCPU: %u CPUs to start (cpus=, at most %u), PSCI conduit %s\n",
+ 	    topology->num_cpus, (unsigned int)MAX_CPUS,
+ 	    dtv_psci_conduit == DTV_PSCI_SMC ? "smc" : dtv_psci_conduit == DTV_PSCI_HVC ? "hvc" : "none");
+@@ -262,8 +292,18 @@ DtvCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 					IOLog("DtvCPU: cpu %u (MPIDR 0x%x) not registered\n", i, topology->cpus[i].phys_id);
+ 				}
+ 			}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++			/*
++			 * DarwinTV (ADR 0023): a core that never registered is logged and
++			 * skipped, not panicked: the boot goes on with the cores that did.
++			 */
++			IOLog("DtvCPU: %u of %u CPUs registered after 10 s: going on with those\n",
++			    __atomic_load_n(&dtv_cpus_registered, __ATOMIC_ACQUIRE), topology->num_cpus);
++			break;
++#else
+ 			panic("DtvCPU: %u of %u CPUs registered after 10 s",
+ 			    __atomic_load_n(&dtv_cpus_registered, __ATOMIC_ACQUIRE), topology->num_cpus);
++#endif
+ 		}
+ 		IOSleep(1);
+ 	}
+@@ -272,25 +312,66 @@ DtvCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	if (topology->boot_cpu->cpu_id != 0) {
+ 		panic("DtvCPU: the boot CPU is cpu %u, not 0", topology->boot_cpu->cpu_id);
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	unsigned int started = 0;
++#endif
+ 	for (i = 0; i < topology->num_cpus; i++) {
+ 		DtvCPU *        cpu = __atomic_load_n(&dtv_cpus[i], __ATOMIC_ACQUIRE);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		/*
++		 * DarwinTV (ADR 0023): the core was already booted when it registered:
++		 * ml_processor_register() calls processor_boot() on this tree
++		 * (osfmk/arm64/machine_routines.c, !USE_APPLEARMSMP), and its
++		 * cpu_start() → PE_cpu_start_internal() → DtvCPU::startCPU() sent the
++		 * PSCI CPU_ON of the log.  processor_start() here would be the no-op
++		 * processor_start_from_kext() returning KERN_FAILURE (osfmk/kern/
++		 * processor.c, "xnu ignores processor_start calls from kexts") —
++		 * that is what panicked m27-mu-39 on the boot CPU.  So no call: a
++		 * core that did not register, or never takes its first IPI, is
++		 * logged and skipped, not panicked (struct processor is
++		 * MACH_KERNEL_PRIVATE, so its state is not readable from here; the
++		 * first IPI below is the proof the core runs).
++		 */
++		if (cpu == NULL) {
++			IOLog("DtvCPU: cpu %u (MPIDR 0x%x) not registered: skipped\n",
++			    i, topology->cpus[i].phys_id);
++			continue;
++		}
++#else
+ 		kern_return_t   kr = processor_start(cpu->machProcessor);
+ 
+ 		if (kr != KERN_SUCCESS) {
+ 			panic("DtvCPU: cpu %u: processor_start failed: %d", i, kr);
+ 		}
++#endif
+ 		/* processor_start() of a secondary returns once CPU_ON is sent: wait for its first IPI. */
+ 		nanoseconds_to_deadline(DTV_CPU_START_TIMEOUT_NS, &deadline);
+ 		while (__atomic_load_n(&cpu->cpuInitialized, __ATOMIC_ACQUIRE) == 0 || !dtv_cpu_signal_is_enabled(i)) {
+ 			if (mach_absolute_time() > deadline) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				IOLog("DtvCPU: cpu %u (MPIDR 0x%x) not up %u s after its CPU_ON: %s: skipped\n",
++				    i, topology->cpus[i].phys_id,
++				    (unsigned int)(DTV_CPU_START_TIMEOUT_NS / NSEC_PER_SEC),
++				    __atomic_load_n(&cpu->cpuInitialized, __ATOMIC_ACQUIRE) == 0 ?
++				    "it never reached initCPU (PSCI entry, reset vector, MMU)" :
++				    "it took no IPI (GIC CPU interface, SGI)");
++				break;
++#else
+ 				panic("DtvCPU: cpu %u (MPIDR 0x%x) not up 5 s after its start: %s",
+ 				    i, topology->cpus[i].phys_id,
+ 				    __atomic_load_n(&cpu->cpuInitialized, __ATOMIC_ACQUIRE) == 0 ?
+ 				    "it never reached initCPU (PSCI entry, reset vector, MMU)" :
+ 				    "it took no IPI (GIC CPU interface, SGI)");
++#endif
+ 			}
+ 			IOSleep(1);
+ 		}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (__atomic_load_n(&cpu->cpuInitialized, __ATOMIC_ACQUIRE) == 0 || !dtv_cpu_signal_is_enabled(i)) {
++			continue;
++		}
++		started++;
++#endif
+ 		pe_gicv2_cpu_stats(i, &interface, &timer, &ipis);
+ 		IOLog("DtvCPU: cpu %u (MPIDR 0x%x) started: GIC CPU interface 0x%x, %u IPIs taken\n",
+ 		    i, topology->cpus[i].phys_id, interface, ipis);
+@@ -298,7 +379,11 @@ DtvCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 
+ 	ml_cpu_init_completed();
+ 	IOService::publishResource(gIOAllCPUInitializedKey, kOSBooleanTrue);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	IOLog("DtvCPU: %u of %u CPUs running\n", started, topology->num_cpus);
++#else
+ 	IOLog("DtvCPU: %u of %u CPUs running\n", topology->num_cpus, topology->num_cpus);
++#endif
+ 
+ 	/* Once, later: each CPU takes the interrupts of its own timer, and IPIs. */
+ 	IOSleep(DTV_CPU_REPORT_DELAY_MS);
+@@ -360,6 +445,24 @@ DtvCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ 	    __atomic_load_n(&cpuInitialized, __ATOMIC_ACQUIRE) != 0) {
+ 		panic("DtvCPU: cpu %u: no restart on this board", getCPUNumber());
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): the conduit is looked up here if startAll() has not
++	 * run yet — this startCPU() comes from this core's own registration, which
++	 * can precede the boot CPU's instance (the race of m27-mu-42).  The panic
++	 * stays only for a tree that really has no /psci.
++	 */
++	enum dtv_psci_conduit   conduit = dtv_psci_conduit_get();
++
++	if (conduit == DTV_PSCI_NONE) {
++		panic("DtvCPU: cpu %u: the device tree names no PSCI conduit (/psci, method smc or hvc)", getCPUNumber());
++	}
++
++	__builtin_arm_dsb(DSB_SY);
++	rc = dtv_psci_call(conduit, DTV_PSCI_CPU_ON_SMC64, cpu->phys_id, entry, getCPUNumber());
++	IOLog("DtvCPU: cpu %u (MPIDR 0x%x): PSCI CPU_ON by %s, entry 0x%llx: %d\n", getCPUNumber(), cpu->phys_id,
++	    conduit == DTV_PSCI_SMC ? "smc" : "hvc", (unsigned long long)entry, rc);
++#else
+ 	if (dtv_psci_conduit == DTV_PSCI_NONE) {
+ 		panic("DtvCPU: cpu %u: the device tree names no PSCI conduit (/psci, method smc or hvc)", getCPUNumber());
+ 	}
+@@ -368,6 +471,7 @@ DtvCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ 	rc = dtv_psci_call(dtv_psci_conduit, DTV_PSCI_CPU_ON_SMC64, cpu->phys_id, entry, getCPUNumber());
+ 	IOLog("DtvCPU: cpu %u (MPIDR 0x%x): PSCI CPU_ON by %s, entry 0x%llx: %d\n", getCPUNumber(), cpu->phys_id,
+ 	    dtv_psci_conduit == DTV_PSCI_SMC ? "smc" : "hvc", (unsigned long long)entry, rc);
++#endif
+ 	if (rc != DTV_PSCI_SUCCESS) {
+ 		panic("DtvCPU: cpu %u (MPIDR 0x%x): PSCI CPU_ON returned %d", getCPUNumber(), cpu->phys_id, rc);
+ 	}
+-- 
+2.52.0
+

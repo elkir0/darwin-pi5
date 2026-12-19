@@ -1,0 +1,1049 @@
+From 0b30e5f728ef89d598a20ea426869e58bc910a4a Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:17:30 -0400
+Subject: [PATCH] iokit: IOSurface, built in
+
+Apple's IOSurface kext is closed, and tvOS draws through IOSurface:
+CoreAnimation, backboardd and PineBoard create their surfaces by the user
+client of the service named IOCoreSurfaceRoot.  The kernel image has none.
+Under QEMU, on a root of tvOS that holds the whole cache of dyld, the
+applications and the frameworks, backboardd aborts twenty seconds after
+each start and nothing is drawn (the baseline of the display, patch 0052).
+
+Ported from dipa-studio/ios-sweet (MIT licence, Copyright (c) 2026
+dipa-studio): patch 0046, sweet-iosurface-iomfb, read in a clone at
+45263be (iokit/Kernel/arm/SweetSurface.h and SweetSurface.cpp).
+
+What it does:
+
+- DtvSurfaceRoot (iokit/Kernel/arm/DtvSurface.cpp), matched on IOResources
+  and registered under the name IOCoreSurfaceRoot, which is what
+  IOSurface.framework looks up (IOServiceNameMatching).
+- Its user client answers the selectors of the framework of iOS 16.7:
+  13 (the limits and the version of the ABI), 0 (create: a property
+  dictionary, binary or XML), 4 (lookup by id), 34 (lookup by a mach
+  port), 35 (a port for a task); and the traps 0 to 5 (use count, lock,
+  unlock, release).  Every other selector is accepted, answered with
+  zeros and logged once.
+- A surface is wired memory, a buffer or physical memory (the framebuffer
+  publishes its own), with a state page.  Each client that creates or
+  looks a surface up gets both mapped in its task; the lock result of
+  0xa68 bytes tells the framework where.
+
+What changed for this tree: the guard (BCM2712), the names (dtv_*, the
+classes Dtv*; the root keeps the registry name the framework looks up),
+one cast through void * for -Wcast-align, and the prefix of the logs
+("dtv surface:").
+
+Limit, said: values (selectors 9 and 0xb), notifications, accelerators
+and shared events are accepted and dropped, as upstream.
+
+Under QEMU (virt machine), on the root tvos-root-display-d1 of
+2026-12-07: "dtv surface: IOCoreSurfaceRoot registered" at each boot.
+No process opened the surface root in these boots (backboardd aborts
+before it reaches the display), so no surface was created and the
+selectors and the traps of the user client are not exercised.  Not on
+the Pi 5.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvSurface.cpp | 884 ++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/DtvSurface.h   |  68 +++
+ iokit/KernelConfigTables.cpp    |   5 +
+ iokit/conf/files.arm64          |   1 +
+ 4 files changed, 958 insertions(+)
+ create mode 100644 iokit/Kernel/arm/DtvSurface.cpp
+ create mode 100644 iokit/Kernel/arm/DtvSurface.h
+
+diff --git a/iokit/Kernel/arm/DtvSurface.cpp b/iokit/Kernel/arm/DtvSurface.cpp
+new file mode 100644
+index 0000000..dcca676
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvSurface.cpp
+@@ -0,0 +1,884 @@
++/*
++ * Built-in IOSurface for the BCM2712 kernel.
++ *
++ * Apple's IOSurface kext is closed. IOSurface.framework (iOS 16.7) finds
++ * IOServiceNameMatching("IOCoreSurfaceRoot"), opens it with type 0 and
++ * talks to the user client below:
++ *
++ *   sel 13  limits: struct out 0x18, u16 at +0x16 must be 1 (ABI version),
++ *           +0 offset alignment mask, +4 bytes-per-row alignment mask
++ *   sel 0   create: scalar [parent id], struct in = serialized property
++ *           dictionary (binary or XML), struct out = lock result (0xa68)
++ *   sel 4   lookup by id: scalar [id], struct out = lock result
++ *   sel 34  lookup by mach port: scalar [port name], struct out = lock result
++ *   sel 35  create mach port: scalars [id, options], scalar out [port name]
++ *   traps   0/1 use count +/- (id, category), 2 lock / 3 unlock
++ *           (id, options, &seed), 4/5 release (id)
++ *
++ * The lock result tells the library where the surface lives in the
++ * caller's address space: +0 pixels, +8 shared state page (registry id,
++ * seed at +0xc), +0x10 timestamps, then id, sizes and geometry (layout in
++ * dtv_surface_fill_result). Every surface is wired kernel memory mapped
++ * into each task that creates or looks it up; mappings are counted per
++ * client and dropped on release or close.
++ *
++ * Values, notifications, accelerators and shared events are accepted and
++ * ignored (logged once per selector).
++ *
++ * ios-sweet 0046, sweet-iosurface-iomfb (MIT, Copyright (c) 2026
++ * dipa-studio): iokit/Kernel/arm/SweetSurface.cpp.  For this tree the
++ * classes and functions are named dtv/Dtv; the root is registered under
++ * the name IOCoreSurfaceRoot, which is what the framework looks up.
++ */
++#include "DtvSurface.h"
++
++#if defined(BCM2712)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/system.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <sys/proc.h>
++
++enum {
++	kDtvSurfaceCreate             = 0,
++	kDtvSurfaceLookup             = 4,
++	kDtvSurfaceLimits             = 13,
++	kDtvSurfaceLookupFromPort     = 34,
++	kDtvSurfaceCreatePort         = 35,
++};
++
++enum {
++	kDtvSurfaceTrapIncrementUse   = 0,
++	kDtvSurfaceTrapDecrementUse   = 1,
++	kDtvSurfaceTrapLock           = 2,
++	kDtvSurfaceTrapUnlock         = 3,
++	kDtvSurfaceTrapRelease        = 4,
++	kDtvSurfaceTrapReleaseFailed  = 5,
++};
++
++#define DTV_SURFACE_RESULT_SIZE       0xa68
++#define DTV_SURFACE_MAX_ID            4096
++#define DTV_SURFACE_MAX_DIM           16384
++#define DTV_SURFACE_MAX_ALLOC         (256u << 20)
++#define DTV_SURFACE_MAX_PROPS         (64u << 10)
++#define DTV_SURFACE_ROW_ALIGN         64
++#define DTV_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
++#define DTV_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
++#define kIOSurfaceLockReadOnly          0x1
++
++static IOLock       *dtv_surface_lock;
++static DtvSurface *dtv_surface_table[DTV_SURFACE_MAX_ID];
++static uint32_t      dtv_surface_users[DTV_SURFACE_MAX_ID];
++static uint32_t      dtv_surface_next_id = 1;
++static uint32_t      dtv_surface_creates_logged;
++static uint64_t      dtv_surface_wired;       /* bytes of buffer surfaces */
++#define DTV_SURFACE_WIRED_MAX         (1536ull << 20)
++
++OSDefineMetaClassAndStructors(DtvSurface, OSObject);
++
++void
++DtvSurface::free()
++{
++	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
++		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&dtv_surface_wired);
++	}
++	OSSafeReleaseNULL(kernelMap);
++	OSSafeReleaseNULL(memory);
++	OSSafeReleaseNULL(state);
++	OSObject::free();
++}
++
++uintptr_t
++DtvSurface::kernelAddress()
++{
++	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
++	if (buffer != NULL) {
++		return (uintptr_t)buffer->getBytesNoCopy();
++	}
++	IOLockLock(dtv_surface_lock);
++	if (kernelMap == NULL && memory != NULL) {
++		kernelMap = memory->map(kIOMapWriteCombineCache);
++	}
++	IOLockUnlock(dtv_surface_lock);
++	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
++}
++
++static uint32_t *
++dtv_surface_seed(DtvSurface *s)
++{
++	/* The state page is page-aligned: the seed at +0xc is aligned on four bytes. */
++	return (uint32_t *)(void *)((uint8_t *)s->state->getBytesNoCopy() + DTV_SURFACE_STATE_SEED);
++}
++
++/*
++ * Give the surface an id and a table slot; the table holds one retain and a
++ * user count (creators, client mappings, kernel holders). Lock held.
++ */
++static bool
++dtv_surface_insert_locked(DtvSurface *s)
++{
++	for (uint32_t n = 0; n < DTV_SURFACE_MAX_ID - 1; n++) {
++		uint32_t id = dtv_surface_next_id;
++		dtv_surface_next_id = id + 1 < DTV_SURFACE_MAX_ID ? id + 1 : 1;
++		if (dtv_surface_table[id] == NULL) {
++			s->id = id;
++			s->retain();
++			dtv_surface_table[id] = s;
++			dtv_surface_users[id] = 1;
++			*(uint64_t *)s->state->getBytesNoCopy() = id;   /* registry id */
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Add a user to a surface that may have left the table (port lookups). */
++static bool
++dtv_surface_get(DtvSurface *s)
++{
++	bool ok = true;
++	IOLockLock(dtv_surface_lock);
++	if (dtv_surface_table[s->id] == s) {
++		dtv_surface_users[s->id]++;
++	} else if (dtv_surface_table[s->id] == NULL) {
++		s->retain();
++		dtv_surface_table[s->id] = s;
++		dtv_surface_users[s->id] = 1;
++	} else {
++		ok = false;
++	}
++	IOLockUnlock(dtv_surface_lock);
++	return ok;
++}
++
++/* Drop a user; the last one removes the surface from the table. */
++static void
++dtv_surface_put(DtvSurface *s)
++{
++	bool drop = false;
++	IOLockLock(dtv_surface_lock);
++	if (dtv_surface_table[s->id] == s && --dtv_surface_users[s->id] == 0) {
++		dtv_surface_table[s->id] = NULL;
++		drop = true;
++	}
++	IOLockUnlock(dtv_surface_lock);
++	if (drop) {
++		s->release();
++	}
++}
++
++DtvSurface *
++dtv_surface_copy(uint32_t id)
++{
++	DtvSurface *s = NULL;
++	if (id == 0 || id >= DTV_SURFACE_MAX_ID || dtv_surface_lock == NULL) {
++		return NULL;
++	}
++	IOLockLock(dtv_surface_lock);
++	s = dtv_surface_table[id];
++	if (s != NULL) {
++		s->retain();
++	}
++	IOLockUnlock(dtv_surface_lock);
++	return s;
++}
++
++/* The table lock; the framebuffer may publish a surface before the root starts. */
++static void
++dtv_surface_init_lock(void)
++{
++	if (dtv_surface_lock == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, lock, &dtv_surface_lock)) {
++			IOLockFree(lock);
++		}
++	}
++}
++
++static DtvSurface *
++dtv_surface_alloc(void)
++{
++	dtv_surface_init_lock();
++	DtvSurface *s = OSTypeAlloc(DtvSurface);
++	if (s == NULL || !s->init()) {
++		OSSafeReleaseNULL(s);
++		return NULL;
++	}
++	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++	if (s->state == NULL) {
++		s->release();
++		return NULL;
++	}
++	bzero(s->state->getBytesNoCopy(), page_size);
++	return s;
++}
++
++static bool
++dtv_surface_publish(DtvSurface *s)
++{
++	bool ok;
++	IOLockLock(dtv_surface_lock);
++	ok = dtv_surface_insert_locked(s);
++	IOLockUnlock(dtv_surface_lock);
++	return ok;
++}
++
++DtvSurface *
++dtv_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
++    uint32_t bytesPerRow, uint32_t pixelFormat)
++{
++	DtvSurface *s = dtv_surface_alloc();
++	if (s == NULL) {
++		return NULL;
++	}
++	s->width = width;
++	s->height = height;
++	s->bytesPerRow = bytesPerRow;
++	s->bytesPerElement = 4;
++	s->elementWidth = s->elementHeight = 1;
++	s->pixelFormat = pixelFormat;
++	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
++	s->memory = IOMemoryDescriptor::withPhysicalAddress(phys, s->allocSize, kIODirectionInOut);
++	s->mapCache = kIOMapWriteCombineCache;
++	if (s->memory == NULL || !dtv_surface_publish(s)) {
++		s->release();
++		return NULL;
++	}
++	return s;
++}
++
++mach_port_name_t
++dtv_surface_port_in_task(DtvSurface *s, task_t task)
++{
++	mach_port_name_t name = 0;
++	IOUserClient::copyPortNameForObjectInTask(task, s, &name);
++	return name;
++}
++
++static uint32_t
++dtv_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
++{
++	OSNumber *n = OSDynamicCast(OSNumber, dict->getObject(key));
++	return n != NULL ? n->unsigned32BitValue() : def;
++}
++
++static uint32_t
++dtv_div_up(uint32_t a, uint32_t b)
++{
++	return b > 1 ? (a + b - 1) / b : a;
++}
++
++static uint32_t
++dtv_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
++{
++	uint64_t row = (uint64_t)dtv_div_up(width, ew) * bpe;
++	return (uint32_t)((row + DTV_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(DTV_SURFACE_ROW_ALIGN - 1));
++}
++
++/* Geometry from the creation properties (IOSurface.h keys). */
++static IOReturn
++dtv_surface_layout(DtvSurface *s, OSDictionary *props)
++{
++	uint64_t end;
++
++	s->width = dtv_dict_u32(props, "IOSurfaceWidth", 0);
++	s->height = dtv_dict_u32(props, "IOSurfaceHeight", 0);
++	s->bytesPerElement = (uint16_t)dtv_dict_u32(props, "IOSurfaceBytesPerElement", 4);
++	s->elementWidth = (uint8_t)dtv_dict_u32(props, "IOSurfaceElementWidth", 1);
++	s->elementHeight = (uint8_t)dtv_dict_u32(props, "IOSurfaceElementHeight", 1);
++	s->pixelFormat = dtv_dict_u32(props, "IOSurfacePixelFormat", 0);
++	s->cacheMode = dtv_dict_u32(props, "IOSurfaceCacheMode", 0);
++	s->offset = dtv_dict_u32(props, "IOSurfaceOffset", 0);
++	if (s->width > DTV_SURFACE_MAX_DIM || s->height > DTV_SURFACE_MAX_DIM ||
++	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
++		return kIOReturnBadArgument;
++	}
++	s->bytesPerRow = dtv_dict_u32(props, "IOSurfaceBytesPerRow",
++	    dtv_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
++	if (s->bytesPerRow < (uint64_t)dtv_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
++		return kIOReturnBadArgument;
++	}
++	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * dtv_div_up(s->height, s->elementHeight);
++
++	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	s->planeCount = 0;
++	if (planes != NULL) {
++		uint64_t next = s->offset;
++		if (planes->getCount() > DTV_SURFACE_MAX_PLANES) {
++			return kIOReturnBadArgument;
++		}
++		for (unsigned int i = 0; i < planes->getCount(); i++) {
++			OSDictionary *pd = OSDynamicCast(OSDictionary, planes->getObject(i));
++			struct dtv_surface_plane *p = &s->planes[i];
++			if (pd == NULL) {
++				return kIOReturnBadArgument;
++			}
++			p->width = dtv_dict_u32(pd, "IOSurfacePlaneWidth", s->width);
++			p->height = dtv_dict_u32(pd, "IOSurfacePlaneHeight", s->height);
++			p->bytesPerElement = (uint16_t)dtv_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
++			p->elementWidth = (uint8_t)dtv_dict_u32(pd, "IOSurfacePlaneElementWidth", 1);
++			p->elementHeight = (uint8_t)dtv_dict_u32(pd, "IOSurfacePlaneElementHeight", 1);
++			if (p->width > DTV_SURFACE_MAX_DIM || p->height > DTV_SURFACE_MAX_DIM ||
++			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
++				return kIOReturnBadArgument;
++			}
++			p->bytesPerRow = dtv_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
++			    dtv_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
++			p->offset = dtv_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
++			p->size = dtv_dict_u32(pd, "IOSurfacePlaneSize",
++			    p->bytesPerRow * dtv_div_up(p->height, p->elementHeight));
++			next = round_page((uint64_t)p->offset + p->size);
++			if ((uint64_t)p->offset + p->size > end) {
++				end = (uint64_t)p->offset + p->size;
++			}
++		}
++		s->planeCount = planes->getCount();
++	}
++
++	uint64_t alloc = dtv_dict_u32(props, "IOSurfaceAllocSize", 0);
++	if (alloc < end) {
++		alloc = end;
++	}
++	alloc = round_page(alloc);
++	if (alloc == 0 || alloc > DTV_SURFACE_MAX_ALLOC) {
++		return kIOReturnNoMemory;
++	}
++	s->allocSize = (uint32_t)alloc;
++	return kIOReturnSuccess;
++}
++
++/* Per-client mapping of one surface. */
++class DtvSurfaceRef : public OSObject {
++	OSDeclareDefaultStructors(DtvSurfaceRef);
++
++public:
++	DtvSurface *surface;
++	IOMemoryMap  *data;
++	IOMemoryMap  *state;
++	uint32_t      count;
++
++	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++	void free() APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DtvSurfaceRef, OSObject);
++
++void
++DtvSurfaceRef::free()
++{
++	OSSafeReleaseNULL(data);
++	OSSafeReleaseNULL(state);
++	if (surface != NULL) {
++		dtv_surface_put(surface);
++		surface->release();
++		surface = NULL;
++	}
++	OSObject::free();
++}
++
++/*
++ * The root of the surfaces.  Its name in the registry is IOCoreSurfaceRoot:
++ * IOSurface.framework looks that name up (IOServiceNameMatching), whatever
++ * the class is called.
++ */
++class DtvSurfaceRoot : public IOService {
++	OSDeclareDefaultStructors(DtvSurfaceRoot);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DtvSurfaceRoot, IOService);
++
++bool
++DtvSurfaceRoot::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	dtv_surface_init_lock();
++	setName("IOCoreSurfaceRoot");
++	setProperty(kIOUserClientClassKey, "DtvSurfaceUserClient");
++	registerService();
++	IOLog("dtv surface: IOCoreSurfaceRoot registered\n");
++	return true;
++}
++
++class DtvSurfaceUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(DtvSurfaceUserClient);
++
++	task_t   fTask;
++	IOLock  *fLock;
++	OSArray *fRefs;
++
++	DtvSurfaceRef *findRef(uint32_t id, unsigned int *index);
++	IOReturn addRef(DtvSurface *s, DtvSurfaceRef **refOut);
++	IOReturn returnSurface(DtvSurface *s, IOExternalMethodArguments *args);
++	IOReturn create(IOExternalMethodArguments *args);
++
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	void free() APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) APPLE_KEXT_OVERRIDE;
++
++	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
++	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
++	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
++	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
++};
++
++OSDefineMetaClassAndStructors(DtvSurfaceUserClient, IOUserClient);
++
++static uint64_t dtv_surf_logged;      /* selectors / traps already logged (< 64) */
++
++static void
++dtv_surf_log_once(const char *what, uint32_t n)
++{
++	uint32_t bit = (what[0] == 't' ? 48 : 0) + n;
++	if (bit >= 64 || (dtv_surf_logged & (1ULL << bit))) {
++		return;
++	}
++	dtv_surf_logged |= 1ULL << bit;
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("dtv surface: %s %s %u\n", name, what, n);
++}
++
++bool
++DtvSurfaceUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	fLock = IOLockAlloc();
++	fRefs = OSArray::withCapacity(16);
++	return fLock != NULL && fRefs != NULL;
++}
++
++void
++DtvSurfaceUserClient::free()
++{
++	OSSafeReleaseNULL(fRefs);
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++DtvSurfaceUserClient::clientClose(void)
++{
++	IOLockLock(fLock);
++	fRefs->flushCollection();
++	IOLockUnlock(fLock);
++	terminate();
++	return kIOReturnSuccess;
++}
++
++/* Lock held. */
++DtvSurfaceRef *
++DtvSurfaceUserClient::findRef(uint32_t id, unsigned int *index)
++{
++	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
++		DtvSurfaceRef *ref = (DtvSurfaceRef *)fRefs->getObject(i);
++		if (ref->surface->id == id) {
++			if (index != NULL) {
++				*index = i;
++			}
++			return ref;
++		}
++	}
++	return NULL;
++}
++
++/*
++ * Count one more create/lookup of s by this client, mapping it into the
++ * task the first time. Takes over the caller's user count on s.
++ */
++IOReturn
++DtvSurfaceUserClient::addRef(DtvSurface *s, DtvSurfaceRef **refOut)
++{
++	IOLockLock(fLock);
++	DtvSurfaceRef *ref = findRef(s->id, NULL);
++	if (ref != NULL && ref->surface == s) {
++		ref->count++;
++		IOLockUnlock(fLock);
++		dtv_surface_put(s);
++		*refOut = ref;
++		return kIOReturnSuccess;
++	}
++	IOLockUnlock(fLock);
++
++	ref = OSTypeAlloc(DtvSurfaceRef);
++	if (ref == NULL || !ref->init()) {
++		OSSafeReleaseNULL(ref);
++		dtv_surface_put(s);
++		return kIOReturnNoMemory;
++	}
++	s->retain();
++	ref->surface = s;
++	ref->count = 1;
++	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
++	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
++	if (ref->data == NULL || ref->state == NULL) {
++		ref->release();
++		return kIOReturnVMError;
++	}
++	IOLockLock(fLock);
++	DtvSurfaceRef *raced = findRef(s->id, NULL);
++	if (raced != NULL && raced->surface == s) {
++		/* Another thread mapped it meanwhile: count there, drop ours. */
++		raced->count++;
++		IOLockUnlock(fLock);
++		ref->release();
++		*refOut = raced;
++		return kIOReturnSuccess;
++	}
++	fRefs->setObject(ref);
++	IOLockUnlock(fLock);
++	ref->release();         /* fRefs holds it */
++	*refOut = ref;
++	return kIOReturnSuccess;
++}
++
++static void
++put32(uint8_t *p, uint32_t off, uint32_t v)
++{
++	memcpy(p + off, &v, 4);
++}
++
++static void
++put64(uint8_t *p, uint32_t off, uint64_t v)
++{
++	memcpy(p + off, &v, 8);
++}
++
++/* IOSurface.framework's lock result (copied to IOSurfaceClient + 0x68). */
++static void
++dtv_surface_fill_result(DtvSurface *s, DtvSurfaceRef *ref, uint8_t *out)
++{
++	bzero(out, DTV_SURFACE_RESULT_SIZE);
++	put64(out, 0x00, ref->data->getAddress());
++	put64(out, 0x08, ref->state->getAddress());
++	put64(out, 0x10, ref->state->getAddress() + DTV_SURFACE_TIMESTAMPS);
++	put32(out, 0x18, s->id);
++	put32(out, 0x1c, s->allocSize);
++	put32(out, 0x20, s->width);
++	put32(out, 0x24, s->height);
++	put32(out, 0x28, s->bytesPerRow);
++	put32(out, 0x2c, s->offset);
++	put32(out, 0x30, s->pixelFormat);
++	put32(out, 0x34, s->allocSize);
++	put32(out, 0x38, s->planeCount);
++	memcpy(out + 0x40, &s->bytesPerElement, 2);
++	out[0x42] = s->elementWidth;
++	out[0x43] = s->elementHeight;
++	put32(out, 0x44, s->cacheMode);
++	put32(out, 0x50, s->parentID);
++	put32(out, 0x54, 1);
++	for (uint32_t i = 0; i < s->planeCount; i++) {
++		uint8_t *p = out + 0x68 + i * 0x80;
++		const struct dtv_surface_plane *pl = &s->planes[i];
++		put32(p, 0x00, pl->width);
++		put32(p, 0x04, pl->height);
++		put32(p, 0x08, pl->bytesPerRow);
++		put32(p, 0x0c, pl->offset);
++		put32(p, 0x14, pl->size);
++		memcpy(p + 0x18, &pl->bytesPerElement, 2);
++		p[0x1a] = pl->elementWidth;
++		p[0x1b] = pl->elementHeight;
++	}
++}
++
++static IOReturn
++dtv_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
++{
++	if (args->structureOutputDescriptor != NULL) {
++		if (len > args->structureOutputDescriptor->getLength()) {
++			return kIOReturnNoSpace;
++		}
++		args->structureOutputDescriptor->writeBytes(0, buf, len);
++		args->structureOutputDescriptorSize = len;
++		return kIOReturnSuccess;
++	}
++	if (args->structureOutput == NULL || len > args->structureOutputSize) {
++		return kIOReturnNoSpace;
++	}
++	memcpy(args->structureOutput, buf, len);
++	args->structureOutputSize = len;
++	return kIOReturnSuccess;
++}
++
++/* Map s for this client and answer with its lock result. Takes s's user count. */
++IOReturn
++DtvSurfaceUserClient::returnSurface(DtvSurface *s, IOExternalMethodArguments *args)
++{
++	DtvSurfaceRef *ref = NULL;
++	IOReturn ret = addRef(s, &ref);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	uint8_t *out = (uint8_t *)IOMallocZeroData(DTV_SURFACE_RESULT_SIZE);
++	if (out == NULL) {
++		ret = kIOReturnNoMemory;
++	} else {
++		dtv_surface_fill_result(s, ref, out);
++		ret = dtv_struct_out(args, out, DTV_SURFACE_RESULT_SIZE);
++		IOFreeData(out, DTV_SURFACE_RESULT_SIZE);
++	}
++	if (ret != kIOReturnSuccess) {
++		/* The caller never learns the id: undo this create/lookup. */
++		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
++	}
++	return ret;
++}
++
++IOReturn
++DtvSurfaceUserClient::create(IOExternalMethodArguments *args)
++{
++	const char *buf = (const char *)args->structureInput;
++	uint32_t len = args->structureInputSize;
++	char *copy = NULL;
++	IOReturn ret;
++
++	if (args->structureInputDescriptor != NULL) {
++		len = (uint32_t)args->structureInputDescriptor->getLength();
++		if (len == 0 || len > DTV_SURFACE_MAX_PROPS) {
++			return kIOReturnBadArgument;
++		}
++		copy = (char *)IOMallocData(len);
++		if (copy == NULL) {
++			return kIOReturnNoMemory;
++		}
++		args->structureInputDescriptor->readBytes(0, copy, len);
++		buf = copy;
++	}
++	OSObject *obj = (buf != NULL && len > 0) ? OSUnserializeXML(buf, len) : NULL;
++	if (copy != NULL) {
++		IOFreeData(copy, len);
++	}
++	OSDictionary *props = OSDynamicCast(OSDictionary, obj);
++	if (props == NULL) {
++		OSSafeReleaseNULL(obj);
++		IOLog("dtv surface: create: bad property dictionary (%u bytes)\n", len);
++		return kIOReturnBadArgument;
++	}
++
++	DtvSurface *s = dtv_surface_alloc();
++	if (s == NULL) {
++		props->release();
++		return kIOReturnNoMemory;
++	}
++	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
++	ret = dtv_surface_layout(s, props);
++	if (ret == kIOReturnSuccess) {
++		IOBufferMemoryDescriptor *mem = NULL;
++		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&dtv_surface_wired) +
++		    s->allocSize <= DTV_SURFACE_WIRED_MAX) {
++			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++		}
++		if (mem == NULL) {
++			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&dtv_surface_wired);
++			ret = kIOReturnNoMemory;
++		} else {
++			bzero(mem->getBytesNoCopy(), s->allocSize);
++			s->memory = mem;
++			s->mapCache = kIOMapDefaultCache;
++			if (!dtv_surface_publish(s)) {
++				ret = kIOReturnNoResources;
++			}
++		}
++	}
++	if (ret != kIOReturnSuccess || dtv_surface_creates_logged < 64) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		dtv_surface_creates_logged++;
++		IOLog("dtv surface: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
++		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
++		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
++	}
++	props->release();
++	if (ret != kIOReturnSuccess) {
++		s->release();
++		return ret;
++	}
++	ret = returnSurface(s, args);   /* takes the creator's user count */
++	s->release();
++	return ret;
++}
++
++IOReturn
++DtvSurfaceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
++
++	switch (selector) {
++	case kDtvSurfaceLimits: {
++		uint8_t limits[0x18] = { 0 };
++		put32(limits, 0x0, DTV_SURFACE_ROW_ALIGN - 1);
++		put32(limits, 0x4, DTV_SURFACE_ROW_ALIGN - 1);
++		limits[0x16] = 1;
++		dtv_surf_log_once("sel", selector);
++		return dtv_struct_out(args, limits, sizeof(limits));
++	}
++	case kDtvSurfaceCreate:
++		return create(args);
++	case kDtvSurfaceLookup: {
++		DtvSurface *s = dtv_surface_copy((uint32_t)arg0);
++		IOReturn ret = kIOReturnNotFound;
++		if (s != NULL) {
++			ret = dtv_surface_get(s) ? returnSurface(s, args) : kIOReturnNotFound;
++			s->release();
++		}
++		dtv_surf_log_once("sel", selector);
++		return ret;
++	}
++	case kDtvSurfaceLookupFromPort: {
++		OSObject *obj = NULL;
++		IOReturn ret = IOUserClient::copyObjectForPortNameInTask(fTask, (mach_port_name_t)arg0, &obj);
++		DtvSurface *s = OSDynamicCast(DtvSurface, obj);
++		if (ret == kIOReturnSuccess) {
++			ret = (s != NULL && dtv_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
++		}
++		OSSafeReleaseNULL(obj);
++		dtv_surf_log_once("sel", selector);
++		return ret;
++	}
++	case kDtvSurfaceCreatePort: {
++		DtvSurface *s = dtv_surface_copy((uint32_t)arg0);
++		if (s == NULL || args->scalarOutputCount < 1) {
++			OSSafeReleaseNULL(s);
++			return kIOReturnNotFound;
++		}
++		args->scalarOutput[0] = dtv_surface_port_in_task(s, fTask);
++		args->scalarOutputCount = 1;
++		s->release();
++		dtv_surf_log_once("sel", selector);
++		return kIOReturnSuccess;
++	}
++	default:
++		/* Values, notifications, ownership, timestamps...: accept and ignore. */
++		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++			args->scalarOutput[i] = 0;
++		}
++		if (args->structureOutput != NULL) {
++			bzero(args->structureOutput, args->structureOutputSize);
++		}
++		dtv_surf_log_once("sel", selector);
++		return kIOReturnSuccess;
++	}
++}
++
++IOReturn
++DtvSurfaceUserClient::trapUseCount(__unused void *id, __unused void *category,
++    void *, void *, void *, void *)
++{
++	return kIOReturnSuccess;
++}
++
++static IOReturn
++dtv_surface_seed_out(DtvSurface *s, void *seedOut, bool bump)
++{
++	uint32_t seed = bump ? OSIncrementAtomic((volatile SInt32 *)dtv_surface_seed(s)) + 1 :
++	    *dtv_surface_seed(s);
++	if (seedOut != NULL && copyout(&seed, (user_addr_t)seedOut, sizeof(seed)) != 0) {
++		return kIOReturnBadArgument;
++	}
++	return kIOReturnSuccess;
++}
++
++/* Retained surface this client created or looked up, or NULL. */
++static DtvSurface *
++dtv_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
++{
++	DtvSurface *s = NULL;
++	IOLockLock(lock);
++	for (unsigned int i = 0; i < refs->getCount(); i++) {
++		DtvSurfaceRef *ref = (DtvSurfaceRef *)refs->getObject(i);
++		if (ref->surface->id == id) {
++			s = ref->surface;
++			s->retain();
++			break;
++		}
++	}
++	IOLockUnlock(lock);
++	return s;
++}
++
++IOReturn
++DtvSurfaceUserClient::trapLock(void *id, __unused void *options, void *seedOut,
++    void *, void *, void *)
++{
++	DtvSurface *s = dtv_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	IOReturn ret = dtv_surface_seed_out(s, seedOut, false);
++	s->release();
++	return ret;
++}
++
++IOReturn
++DtvSurfaceUserClient::trapUnlock(void *id, void *options, void *seedOut,
++    void *, void *, void *)
++{
++	DtvSurface *s = dtv_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
++	if (s == NULL) {
++		return kIOReturnNotFound;
++	}
++	IOReturn ret = dtv_surface_seed_out(s, seedOut,
++	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
++	s->release();
++	return ret;
++}
++
++IOReturn
++DtvSurfaceUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
++{
++	unsigned int index;
++	IOLockLock(fLock);
++	DtvSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index);
++	if (ref != NULL && --ref->count == 0) {
++		fRefs->removeObject(index);     /* unmaps and drops the user count */
++	}
++	IOLockUnlock(fLock);
++	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++static IOExternalTrap dtv_surface_traps[] = {
++	[kDtvSurfaceTrapIncrementUse]  = { NULL, (IOTrap) & DtvSurfaceUserClient::trapUseCount },
++	[kDtvSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & DtvSurfaceUserClient::trapUseCount },
++	[kDtvSurfaceTrapLock]          = { NULL, (IOTrap) & DtvSurfaceUserClient::trapLock },
++	[kDtvSurfaceTrapUnlock]        = { NULL, (IOTrap) & DtvSurfaceUserClient::trapUnlock },
++	[kDtvSurfaceTrapRelease]       = { NULL, (IOTrap) & DtvSurfaceUserClient::trapRelease },
++	[kDtvSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & DtvSurfaceUserClient::trapRelease },
++};
++
++IOExternalTrap *
++DtvSurfaceUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
++{
++	if (index >= sizeof(dtv_surface_traps) / sizeof(dtv_surface_traps[0])) {
++		dtv_surf_log_once("trap", index);
++		return NULL;
++	}
++	dtv_surf_log_once("trap", index);
++	*targetP = this;
++	return &dtv_surface_traps[index];
++}
++#endif /* BCM2712 */
+diff --git a/iokit/Kernel/arm/DtvSurface.h b/iokit/Kernel/arm/DtvSurface.h
+new file mode 100644
+index 0000000..e091fb8
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvSurface.h
+@@ -0,0 +1,68 @@
++/*
++ * Built-in IOSurface for the BCM2712 kernel (see DtvSurface.cpp).
++ *
++ * Shared with DtvFramebuffer.cpp: the framebuffer looks surfaces up by
++ * id when a swap names them and publishes the panel memory itself as the
++ * default framebuffer surface.
++ *
++ * ios-sweet 0046, sweet-iosurface-iomfb (MIT, Copyright (c) 2026
++ * dipa-studio): iokit/Kernel/arm/SweetSurface.h, renamed for this tree.
++ */
++#ifndef _DTV_SURFACE_H
++#define _DTV_SURFACE_H
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712)
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <libkern/c++/OSObject.h>
++#include <mach/mach_types.h>
++
++#define DTV_SURFACE_MAX_PLANES        20
++
++struct dtv_surface_plane {
++	uint32_t width, height, bytesPerRow, offset, size;
++	uint16_t bytesPerElement;
++	uint8_t  elementWidth, elementHeight;
++};
++
++class DtvSurface : public OSObject {
++	OSDeclareDefaultStructors(DtvSurface);
++
++public:
++	uint32_t id;
++	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
++	uint16_t bytesPerElement;
++	uint8_t  elementWidth, elementHeight;
++	uint32_t cacheMode, planeCount, parentID;
++	struct dtv_surface_plane planes[DTV_SURFACE_MAX_PLANES];
++
++	IOMemoryDescriptor       *memory;       /* pixels (buffer or physical) */
++	IOOptionBits              mapCache;     /* cache mode for user mappings */
++	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
++	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
++
++	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
++	void free() APPLE_KEXT_OVERRIDE;
++
++	/* Kernel address of the pixels (mapped on first use), or 0. */
++	uintptr_t kernelAddress();
++};
++
++/* Retained surface for an id, or NULL. */
++DtvSurface *dtv_surface_copy(uint32_t id);
++
++/*
++ * Publish physical memory (the panel framebuffer) as a surface. Returns a
++ * retained surface that stays in the id table until released by the caller
++ * and every user.
++ */
++DtvSurface *dtv_surface_create_physical(uint64_t phys, uint32_t width,
++    uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
++
++/* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
++mach_port_name_t dtv_surface_port_in_task(DtvSurface *surface, task_t task);
++
++#endif /* BCM2712 */
++#endif /* _DTV_SURFACE_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 4279cef..ca30bbb 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -41,6 +41,11 @@ const char * gIOKernelConfigTables =
+     "     'IONameMatch'     = ('brcm,bcm2712', 'linux,dummy-virt');"
+     "     'IOProbeScore'    = 1000:32;"
+     "   },"
++    "   {"
++    "     'IOClass'         = DtvSurfaceRoot;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = DtvSurfaceRoot;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 8e82006..6460d01 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -8,3 +8,4 @@ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ 
+ iokit/Kernel/arm/BCM2712PlatformExpert.cpp				optional iokitcpp
+ iokit/Kernel/arm/DtvEntitlements.cpp                           optional iokitcpp
++iokit/Kernel/arm/DtvSurface.cpp                               optional iokitcpp
+-- 
+2.52.0
+

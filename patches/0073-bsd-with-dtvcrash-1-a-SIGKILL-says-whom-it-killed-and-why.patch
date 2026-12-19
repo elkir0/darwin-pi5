@@ -1,0 +1,62 @@
+From d9c4cce03101e5069c934d7f37790462c1e27557 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:17:45 -0400
+Subject: [PATCH] bsd: with dtvcrash=1, a SIGKILL says whom it killed and why
+
+dtvcrash=1 already prints the state of a process that dies of a
+signal it raised (patch 0056, "dtv crash:"). A process killed with
+SIGKILL dies with nothing said: backboardd and mediaserverd restarted
+under QEMU with no line to tell launchd's kill from a watchdog's. In
+proc_prepareexit, with dtvcrash=1, a SIGKILL now prints one line, "dtv
+kill:", with the process, its pid and its exit reason (namespace, code
+and description) when it has one. BCM2712 only.
+
+On the Pi 5 it names, for instance, the scene-create watchdog that kills
+Setup ("reason ns 10 code 0x8badf00d", logs/uart_20261208-165646.log in
+DarwinTV).
+
+Rebased onto xnu-12377.121.6: only context changed: xnu-12377 computes
+corpse_source right after proc_handle_critical_exit(), and the dtvcrash
+SIGKILL line follows that block, still before the corefile/crashlog
+decision.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/kern/kern_exit.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 065468b..1137905 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2061,6 +2061,26 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		corpse_source = vm_map_is_corpse_source(get_task_map(task));
+ 	}
+ 
++#if defined(BCM2712)
++	/*
++	 * On the console with dtvcrash=1: a process ended by SIGKILL leaves no crash report, so the
++	 * "dtv crash" lines below never name it. Its exit reason says who ended it (jetsam, a
++	 * watchdog, launchd, ...): namespace, code and description, as the crash lines print them.
++	 */
++	{
++		extern boolean_t dtv_crash_enabled(void);
++		if (WIFSIGNALED(rv) && WTERMSIG(rv) == SIGKILL && dtv_crash_enabled()) {
++			char *desc = PROC_HAS_EXITREASON(p) ?
++			    exit_reason_get_string_desc(p->p_exit_reason) : NULL;
++			printf("dtv kill: %s[%d] SIGKILL, reason ns %u code 0x%llx: %s\n", p->p_comm,
++			    proc_getpid(p),
++			    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0,
++			    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_code : 0ULL,
++			    desc != NULL ? desc : "(none)");
++		}
++	}
++#endif /* BCM2712 */
++
+ 	/*
+ 	 * Generate a corefile/crashlog if:
+ 	 *      The process doesn't have an exit reason that indicates no crash report should be created
+-- 
+2.52.0
+

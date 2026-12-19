@@ -1,0 +1,102 @@
+From af322cfe7c41b07e96bde0a9096734e07ded3585 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:49:14 -0400
+Subject: [PATCH] tcp: no Fast Open without the crypto module
+
+tcp_init() draws the key of its Fast Open cookies and sets it with
+aes_encrypt_key128().  That AES is the crypto module's, a kext: in
+libkern/crypto/corecrypto_aes.c it is g_crypto_funcs->ccaes_cbc_encrypt,
+and a kernel that boots without kexts has no table.  The first boot
+that gets past pthread_init() ends there:
+
+  panic(cpu 0 caller 0xfffffff00786ba6c): Kernel data abort. at pc
+  0xfffffff0074c8a7c, lr 0xfffffff0074c8a74
+  x0: 0x0, esr 0x96000005, far 0x78
+  tcp_init (tcp_subr.c:536)
+
+The cookie of a Fast Open connection is a block of the connection's
+addresses under AES with that key.  The key is what keeps a client
+from forging the cookie through which a SYN with data makes a server
+create state; without the AES there is no key.  So without the module
+Fast Open stays off: tcp_tfo_init() clears tcp_fastopen, whose default
+is client and server (RFC 7413), and the sysctl that sets the key
+answers ENOTSUP.  The test is the one flow divert and the NFS GSS code
+make: g_crypto_funcs == NULL.
+
+Limit: net.inet.tcp.fastopen is still a plain integer.  Set non-zero
+by root on a kernel without the crypto module, the next Fast Open
+cookie dereferences the NULL table in aes_encrypt_cbc(), which is a
+panic: by reading the code, not run.  It fails; it does not serve
+cookies under a key of zeros.  A handler on that sysctl would make it
+a refusal.
+
+Under QEMU (virt machine) bsd_init() now runs past domaininit(): it
+attaches lo0 and waits for the root device ("Waiting on ... IOMedia
+... Apple_HFS").
+
+Rebased onto xnu-12377.121.6: only context moved: xnu-12377 defines ntoh24()
+and tcp_packets_this_ack() just above tcp_tfo_init(); the comment and both
+g_crypto_funcs guards are unchanged.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/netinet/tcp_subr.c | 24 ++++++++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+
+diff --git a/bsd/netinet/tcp_subr.c b/bsd/netinet/tcp_subr.c
+index 7e8c712..df0c27d 100644
+--- a/bsd/netinet/tcp_subr.c
++++ b/bsd/netinet/tcp_subr.c
+@@ -142,6 +142,7 @@
+ 
+ #include <corecrypto/ccaes.h>
+ #include <libkern/crypto/aes.h>
++#include <libkern/crypto/crypto_internal.h>
+ #include <libkern/crypto/md5.h>
+ #include <sys/kdebug.h>
+ #include <mach/sdt.h>
+@@ -497,6 +498,15 @@ tcp_sysctl_fastopenkey(__unused struct sysctl_oid *oidp, __unused void *arg1,
+ 		}
+ 	}
+ 
++	/*
++	 * No AES without the crypto module: no key, so no Fast Open
++	 * (tcp_tfo_init()).
++	 */
++	if (g_crypto_funcs == NULL) {
++		error = ENOTSUP;
++		goto exit;
++	}
++
+ 	aes_encrypt_key128((u_char *)key, &tfo_ctx);
+ 
+ exit:
+@@ -597,11 +607,25 @@ tcp_packets_this_ack(struct tcpcb *tp, uint32_t acked)
+ 	       (((acked % tp->t_maxseg) != 0) ? 1 : 0);
+ }
+ 
++/*
++ * The cookie of a Fast Open connection is a block of the connection's
++ * addresses under AES, with the key drawn at random here.  The key is
++ * what keeps a client from forging the cookie through which a SYN with
++ * data makes a server create state.  The AES is the crypto module's, a
++ * kext: a kernel that boots without kexts has none (g_crypto_funcs is
++ * NULL, as flow divert and the NFS GSS code test), so it has no key,
++ * and Fast Open stays off.
++ */
+ static void
+ tcp_tfo_init(void)
+ {
+ 	u_char key[TCP_FASTOPEN_KEYLEN];
+ 
++	if (g_crypto_funcs == NULL) {
++		tcp_fastopen = 0;
++		return;
++	}
++
+ 	read_frandom(key, sizeof(key));
+ 	aes_encrypt_key128(key, &tfo_ctx);
+ }
+-- 
+2.52.0
+

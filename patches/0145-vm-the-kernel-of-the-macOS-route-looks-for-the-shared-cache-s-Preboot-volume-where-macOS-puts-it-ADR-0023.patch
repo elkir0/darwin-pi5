@@ -1,0 +1,47 @@
+From a15b1167ad0fdc3142e6b8ca03b454a30c303620 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 22:02:27 -0400
+Subject: [PATCH 145/145] vm: the kernel of the macOS route looks for the
+ shared cache's Preboot volume where macOS puts it (ADR 0023)
+
+The kernel of the macOS route is built for an embedded target, with the
+macOS kext ABI. When a process maps a dyld shared cache that is not on
+its root volume, vm_shared_region_map_file() accepts it only from the
+mount of PREBOOT_CRYPTEX_PATH, which the embedded target defines as
+/private/preboot/Cryptexes. macOS 27's userland keeps its OS cryptex,
+and the shared cache in it, in the Preboot volume at
+/System/Volumes/Preboot/Cryptexes, so the cache was refused ("not on
+process' root volume nor preboot volume"), dyld could not load
+libSystem, and launchd died (m27-g1-05).
+
+With DARWIN_TV_KEXT_ABI_MACOSX the check looks up macOS's path.
+
+Measured: dyld maps the cache from the Preboot volume and launchd gives
+a shell in single-user mode (m27-g1-06, m27-g1-07).
+
+Signed-off-by: x <x@x>
+---
+ bsd/vm/vm_unix.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index a2ec9b5..ff4aa5f 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1737,7 +1737,12 @@ after_root_check:
+ 		assert(rdir_vp != NULL);
+ 		if (srfmp->vp->v_mount != rdir_vp->v_mount) {
+ 			vnode_t preboot_vp = NULL;
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV (ADR 0023): the kernel of the macOS route is built for an
++ * embedded target, but the userland is macOS's, whose OS cryptex (and its
++ * shared cache) is in the Preboot volume at /System/Volumes/Preboot.
++ */
+ #define PREBOOT_CRYPTEX_PATH "/System/Volumes/Preboot/Cryptexes"
+ #else
+ #define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes"
+-- 
+2.52.0
+

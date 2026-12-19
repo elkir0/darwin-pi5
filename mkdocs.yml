@@ -1,0 +1,131 @@
+site_name: darwin-pi5
+site_description: The macOS 27.2.1 desktop on a Raspberry Pi 5, on an XNU kernel built from source.
+copyright: Copyright &copy; 2026 DarwinTV contributors and darwin-pi5 contributors
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  palette:
+    - scheme: slate
+      primary: black
+      accent: red
+  features:
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.snippets:
+      base_path: ["."]
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+
+nav:
+  - Home: index.md
+  - Status: status.md
+  - Start here:
+      - Canonical facts: facts.md
+      - Open questions: open-questions.md
+      - Security debt: security-debt.md
+      - AI handoff: ai-handoff.md
+      - Glossary: glossary.md
+  - Getting started: getting-started.md
+  - Building:
+      - Building XNU: building-xnu.md
+      - The restore image (IPSW): ipsw.md
+      - Patch plan: patches.md
+  - Hardware:
+      - Raspberry Pi 5: hardware/pi5.md
+      - Test rig: hardware/test-rig.md
+      - The root on a USB SSD: hardware/usb-ssd-root.md
+      - Safety: safety.md
+  - Boot flow: boot-flow.md
+  - Testing and dev loop: testing.md
+  - Network boot: network-boot.md
+  - CI: ci.md
+  - Research:
+      - Initial survey (2026-11-08): research/2026-11-08-initial-survey.md
+      - Review addendum (2026-11-08): research/2026-11-08-review-addendum.md
+      - XNU 8796 boot contract (2026-12-05): research/2026-12-05-xnu-8796-boot-contract.md
+      - xnu-on-pi reference (2026-12-05): research/2026-12-05-xnu-on-pi-reference.md
+      - Pi 5 storage, PCIe and RP1 (2026-12-06): research/2026-12-06-pi5-storage-pcie-rp1.md
+      - The other ports of XNU (2026-12-06): research/2026-12-06-comparable-projects.md
+      - ios-sweet notes (2026-12-06): research/2026-12-06-ios-sweet-notes.md
+      - xnu-on-pi on the Pi 5 (2026-12-06): research/2026-12-06-xnu-on-pi-pi5-notes.md
+      - HakiOS, UniXNU and the Pi 4 ports (2026-12-06): research/2026-12-06-hakios-unixnu-notes.md
+      - The root for tvOS, two roads (2026-12-06): research/2026-12-06-tvos-root-two-roads.md
+      - The GPU of the Pi 5 through Mesa (2026-12-06): research/2026-12-06-gpu-through-mesa.md
+      - macOS on a Snapdragon tablet, the OnePlus Pad 2 Pro (2026-12-07): research/2026-12-07-oneplus-pad-2pro-macos.md
+      - A real macOS on the Pi 5, walls and costs (2026-12-09): research/2026-12-09-real-macos-on-pi5.md
+      - "M0, first attempt: rewritten dyld on our kernel (2026-12-10)": research/2026-12-10-m0-first-attempt.md
+      - "M1, the shared cache rewritten and launchd as pid 1 (2026-12-10)": research/2026-12-10-m1-shared-cache-and-launchd.md
+      - "M2, launchd leaves single-user and stops at the FIPS self-test (2026-12-10)": research/2026-12-10-m2-multiuser.md
+      - "M2r, the review: the FIPS wall measured, and the next one (2026-12-10)": research/2026-12-10-m2r-review.md
+      - Booting from an SSD, USB or NVMe (2026-12-10): research/2026-12-10-boot-from-an-ssd.md
+      - "M3, the console input, the null parent and the card of macOS (2026-12-11)": research/2026-12-11-m3-macos-card.md
+      - "M3, the gestures on the bench, phase A and phase B (2026-12-11)": research/2026-12-11-m3-bench-procedure.md
+      - "M4, Q108 closed, and a kernel at the kext ABI of macOS (2026-12-11)": research/2026-12-11-m4-macos-kext-abi.md
+      - "M5, beyond EndpointSecurity, the HFS+ of macOS, WindowServer (2026-12-11)": research/2026-12-11-m5-macos-beyond-endpointsecurity.md
+      - "State of the art: WindowServer off Apple hardware (2026-12-11)": research/2026-12-11-state-of-the-art-windowserver-off-apple.md
+      - "Mission WindowServer, first session (2026-12-12)": research/2026-12-12-windowserver-mission.md
+      - "Mission WindowServer, second session (2026-12-12, evening)": research/2026-12-12-macos-boot-mission.md
+      - "Mission 2, the display through Apple's families (2026-12-12)": research/2026-12-12-macos-display-mission.md
+      - "Mission 3, the display through our own kext (2026-12-12, night)": research/2026-12-12-macos-display-supervisor.md
+      - "Two kernel roads: Apple's binary vma2 and our source XNU (2026-12-11)": research/2026-12-11-two-kernel-roads.md
+      - "The next route: macOS 27 on xnu-12377, the analysis before the branch (2026-12-13)": research/2026-12-13-next-route-macos-27.md
+      - "macOS 27's first kernel: xnu-12377 to the launchd of macOS 27.2.1 (2026-12-13)": research/2026-12-13-macos-27-first-kernel.md
+      - "The OnePlus Pad port's series mapped onto the macos-27 walls (2026-12-14)": research/2026-12-14-oneplus-pad-series-map.md
+      - "The APFS pivot: Project Malum read (2026-12-15)": research/2026-12-15-pivot-malum.md
+      - "The APFS pivot: the OnePlus port's security kexts, APFS root and collection (2026-12-15)": research/2026-12-15-pivot-oneplus.md
+      - "The APFS pivot: our side (2026-12-15)": research/2026-12-15-pivot-ours.md
+  - Decisions:
+      - Index: decisions/README.md
+      - "0001 — Fresh repository": decisions/0001-fresh-repo.md
+      - "0002 — Pinned XNU and patches": decisions/0002-pinned-xnu-and-patches.md
+      - "0003 — AppleTV5,3 / tvOS 16": decisions/0003-target-appletv5-3-tvos-16.md
+      - "0004 — QEMU first": decisions/0004-qemu-first.md
+      - "0005 — File-based updates": decisions/0005-update-workflow.md
+      - "0006 — Large images": decisions/0006-large-image-boot.md
+      - "0007 — Test strategy": decisions/0007-test-strategy.md
+      - "0008 — Ethernet-first": decisions/0008-ethernet-first.md
+      - "0009 — BCM2712 backport": decisions/0009-bcm2712-backport.md
+      - "0010 — Port from the ecosystem": decisions/0010-port-from-the-ecosystem.md
+      - "0011 — The root for tvOS: two roads": decisions/0011-the-root-for-tvos-two-roads.md
+      - "0012 — Resuming behind two exit gates": decisions/0012-resume-behind-two-gates.md
+      - "0013 — G2b: Metal through Gallium": decisions/0013-g2b-metal-through-gallium.md
+      - "0014 — PCIe and RP1": decisions/0014-pcie-and-rp1.md
+      - "0015 — EndpointSecurity's boot task neutralised locally": decisions/0015-endpointsecurity-boot-task-neutralised-locally.md
+      - "0016 — A repository for the macOS route": decisions/0016-a-repository-for-the-macos-route.md
+      - "0017 — The rootless check answered from SF_RESTRICTED": decisions/0017-rootless-check-answered-from-sf-restricted.md
+      - "0018 — WindowServer's display through Apple's graphics families": decisions/0018-windowserver-display-through-apple-graphics-families.md
+      - "0019 — A permissive development profile": decisions/0019-permissive-development-profile.md
+      - "0020 — Our kexts, linked at their final addresses": decisions/0020-our-kexts-linked-at-their-final-addresses.md
+      - "0021 — macOS 13.5 to a proof of concept, then a current macOS": decisions/0021-macos-13-5-proof-of-concept-then-a-current-macos.md
+      - "0022 — The 13.5 route frozen at its QEMU state; the next route is macOS 27 on xnu-12377, on a branch": decisions/0022-macos-27-on-xnu-12377-on-a-branch.md
+      - "0023 — The whole system on APFS, Apple's security kexts, the PAC rewrite after validation": decisions/0023-whole-system-on-apfs-apple-security-pac-after-validation.md
+  - Archive:
+      - About the archive: archive/README.md
+      - Updating images: archive/updates.md
+      - Booting large images: archive/large-images.md
+      - Why Pi 5: archive/comparison.md
+      - "Why the frame of tvOS stays black under QEMU (2026-12-08)": archive/2026-12-08-setup-black-frame.md
+      - "The NEXT_TASK.md boxes of M5 and M6 (2026-12-11 to 2026-12-13)": archive/next-task-2026-12-11-to-13.md
+  - Contributing: contributing.md

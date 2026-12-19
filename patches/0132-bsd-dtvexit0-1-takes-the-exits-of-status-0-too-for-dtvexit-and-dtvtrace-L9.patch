@@ -1,0 +1,63 @@
+From 47760ec171913ee252cf9f67d800b57e529fcf86 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 15 Dec 2026 00:50:44 -0400
+Subject: [PATCH] bsd: dtvexit0=1 takes the exits of status 0 too, for dtvexit
+ and dtvtrace (L9)
+
+dtvexit=<names> prints where a named process called exit() and dtvtrace=<names> its last system calls, for a status other than 0 only: a clean exit is a daemon's normal end. WindowServer of macOS 27.2.1 exits with 0 and comes back two to four times in the first minutes of a boot (m27-b70, m27-b71), and nothing on the serial line says why. With dtvexit0=1 both take the exits of status 0 too. Diagnostic only, off without the boot-argument.
+
+Signed-off-by: x <x@x>
+---
+ bsd/kern/kern_exit.c | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 711f5dd..e56c23d 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2074,17 +2074,27 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		 * dtvexit=<name>[,<name>...]: a named process that calls exit() with a status other
+ 		 * than 0 prints its status and the frames of the thread that called it (the "dtv
+ 		 * crash" lines with sig 0), since a daemon that exits leaves no crash report either.
++		 *
++		 * dtvexit0=1: that, and dtvtrace below, take the exits of status 0 too: the clean
++		 * exit leaves no trace either, and WindowServer of macOS 27.2.1 exits that way and
++		 * comes back several times in the first minutes of a boot.
+ 		 */
+ 		static char dtv_exit_names[128];
+ 		static int dtv_exit_read;
++		static boolean_t dtv_exit0;
++		static int dtv_exit0_read;
+ 		if (!dtv_exit_read) {
+ 			dtv_exit_read = 1;
+ 			if (!PE_parse_boot_argn("dtvexit", dtv_exit_names, sizeof(dtv_exit_names))) {
+ 				dtv_exit_names[0] = '\0';
+ 			}
+ 		}
+-		if (dtv_exit_names[0] != '\0' && WIFEXITED(rv) && WEXITSTATUS(rv) != 0 &&
+-		    p == current_proc()) {
++		if (!dtv_exit0_read) {
++			dtv_exit0_read = 1;
++			dtv_exit0 = PE_parse_boot_argn("dtvexit0", NULL, 0);
++		}
++		if (dtv_exit_names[0] != '\0' && WIFEXITED(rv) &&
++		    (WEXITSTATUS(rv) != 0 || dtv_exit0) && p == current_proc()) {
+ 			size_t n = strnlen(p->p_comm, sizeof(p->p_comm));
+ 			const char *c = dtv_exit_names;
+ 			while (*c != '\0') {
+@@ -2103,9 +2113,10 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 		}
+ 		/*
+ 		 * dtvtrace=<name>[,<name>...]: the last system calls of a named process, printed
+-		 * when it exits with a status other than 0 (bsd/kern/dtv_trace.c).
++		 * when it exits with a status other than 0 (bsd/kern/dtv_trace.c), or with 0 when
++		 * dtvexit0=1.
+ 		 */
+-		if (WIFEXITED(rv) && WEXITSTATUS(rv) != 0 && p == current_proc()) {
++		if (WIFEXITED(rv) && (WEXITSTATUS(rv) != 0 || dtv_exit0) && p == current_proc()) {
+ 			extern void dtv_trace_dump(const char *, int, int);
+ 			dtv_trace_dump(p->p_comm, proc_getpid(p), WEXITSTATUS(rv));
+ 		}
+-- 
+2.52.0
+

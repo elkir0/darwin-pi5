@@ -1,0 +1,59 @@
+# Lab paths of the macOS 27 root (guest paths, to merge into --paths): the recipe copies only listed paths, so the
+# files of the --extra directories logread/, sync/ and sessionprobe/ are listed here, then the programs the probes
+# run. Every program dtv-sessionprobe runs is listed, those paths-core.txt has too (the merged list keeps one).
+/System/Library/LaunchDaemons/com.darwintv.lab-logread.plist
+/System/Library/LaunchDaemons/com.darwintv.lab-sync.plist
+/System/Library/LaunchDaemons/com.darwintv.lab-session.plist
+/usr/local/bin/dtv-logread
+/usr/local/bin/dtv-csprobe
+/usr/local/bin/dtv-sessionprobe
+/usr/bin/log
+/bin/sync
+/usr/bin/dsmemberutil
+/usr/bin/getconf
+/usr/sbin/ioreg
+# dtv-sessionprobe: what is left of the RAM root at each pass
+/bin/df
+# dtv-sessionprobe: the date of the markers, the table of ps, the head of the session domain, the tag of the console
+# copy, the memory, the count of the passes already in the file, the waits, and the shell launchd starts
+/bin/date
+/bin/ps
+/bin/launchctl
+/usr/bin/sed
+/usr/bin/vm_stat
+/usr/sbin/sysctl
+/usr/bin/memory_pressure
+/usr/bin/uptime
+/usr/bin/grep
+/bin/sleep
+/bin/sh
+# dtv-sessionprobe: the images mapped in opendirectoryd (vmmap, on the pid pgrep finds), to name the image a
+# frame of a crash's backtrace sits in when it is neither the dyld cache nor the executable; lsof as the answer
+# vmmap cannot give without the task port
+/usr/bin/pgrep
+/usr/bin/vmmap
+/usr/sbin/lsof
+# the default wallpaper of a session and a second static candidate (WallpaperAgent names both): see the
+# WallpaperImageExtension entry of ../include-trees.txt
+/System/Library/CoreServices/DefaultDesktop.heic
+/System/Library/Wallpapers/.default/DefaultAerial.heic
+/System/Library/Desktop Pictures/Sonoma.heic
+# a Mac's volume has it and CoreDuet names it ("/System/Library/DuetKnowledgeBase/Events/
+# com.apple.coreduet.interaction.policies.plist", "/System/Library/DuetKnowledgeBase/Monitors"); without the file
+# coreduetd logs "Unable to determine system event stream plist path." and aborts on "-[NSURL
+# initFileURLWithPath:]: nil string parameter" (13 in seven minutes of m27-b78). Measured in m27-b79: the file
+# changes nothing, the path it lacks is a resource of its own bundle (../include-trees.txt, CoreDuet.framework)
+/System/Library/DuetKnowledgeBase/Events/com.apple.coreduet.interaction.policies.plist
+# The screen saver never starts in the lab (boot tag screensaver=OFF-LAB): loginwindow reads idleTime and
+# loginWindowIdleTime in com.apple.screensaver, 20 minutes when nothing says otherwise, and under QEMU no input
+# ever comes: at the end of m27-b78 its idle timer fired 760 s after the session opened and the screen lock that
+# followed drew its avatar (the crash of Q158, in loginwindow this time). 0 disarms the timer
+# (-[ScreenSaverDaemon _checkUserIdleDuringReset:], m27-b78)
+/Library/Preferences/com.apple.screensaver.plist
+# The display never sleeps in the lab (boot tag displaysleep=OFF-LAB): SkyLight's display power policy dims the
+# display and puts it to sleep after ten minutes without input ("[ Display:Power ] Broadcast: Will Dim", "Will
+# Sleep", "Display 1 set power state 0": 03:46:51 of m27-b79, 04:41:16 of m27-b80, four minutes after the session's
+# agents registered), and under QEMU no input ever comes: the last frame of every boot since m27-b78 is black.
+# powerd reads the timers of /Library/Preferences/com.apple.PowerManagement.plist at its start; 0 and "Display
+# Sleep Uses Timer" false disarm the timer (what `pmset displaysleep 0` writes)
+/Library/Preferences/com.apple.PowerManagement.plist

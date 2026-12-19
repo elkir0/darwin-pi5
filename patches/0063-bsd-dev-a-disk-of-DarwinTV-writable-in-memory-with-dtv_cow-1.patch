@@ -1,0 +1,1047 @@
+From b2d9041765e5132f330dcb356eba4b1cd32516f7 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 19:35:44 -0400
+Subject: [PATCH] bsd/dev: a disk of DarwinTV writable in memory, with
+ dtv_cow=1
+
+The root of tvOS must be writable.  Under QEMU, on a RAM root mounted
+read-write (0057, dtv_root_rw=1), containermanagerd makes the system
+container, backboardd its surfaces, and 64 MiB of the root differ from
+its image after 87 s; on a root nobody can write to, backboardd aborts
+at each launch on its shared system container (Q71).  On the board the
+root is the card, read by the disk of 0049 through the driver of 0050,
+and that disk is read-only: EROFS at open, in the character device and
+in the strategy.  A RAM root is no way out there: the ramdisk the
+firmware loads cannot hold the cache of dyld.
+
+With dtv_cow=1 the disk takes writes, in memory.  A layer over the
+host keeps what is written; a read answers from memory what was written
+there, and from the host what was not; nothing is ever written to the
+medium: the hosts keep read() alone, and no operation to write with
+exists below the device switch tables.  What userland writes is lost
+at power off, as on a RAM root.  Without the boot argument the disk is
+as it was, read-only, and the three doors refuse as before; the loop
+that reads without the layer is not changed.
+
+bsd/dev/dtv_cow.h, bsd/dev/dtv_cow.c: the layer.  It takes from the
+kernel only memory, a lock and the read of a host (struct dtv_cow_env,
+dtv_cow_config.read), so that a test on the host compiles it unchanged.
+- The chunk is 4096 bytes, eight blocks of the medium: the allocation
+  block of the HFS+ volume of the root (read in the volume header of
+  the image), the node size of its extents B-tree, half the node size
+  of its catalog and attributes B-trees.  The volume begins at a
+  multiple of 4096 bytes of the medium: at byte 0 of the image of QEMU,
+  at block 2002944 of the card (the table of 0049 on the UART).  So a
+  write of the file system covers whole chunks and reads nothing from
+  the host.  A write that does not cover a chunk (the volume header,
+  two KiB at byte 1024; the sectors a raw write of userland puts) reads
+  the chunk whole from the host first, once.  A chunk enters the index
+  only whole: a read of the host that fails leaves nothing half kept.
+- The index is two levels of 512 pointers: an array of pointers to the
+  nodes, made with the layer (7457 entries, 59656 bytes, for the card
+  of 30540800 blocks), and a node per two MiB of the medium that hold
+  something, one piece of 4096 bytes made when first written to.
+- The lock is that of the disk (dtv_disk_lock).  Held around the looks
+  into the index and the copies, so that no read sees half of a write,
+  and around the reads of the host, as a host asks.  A piece of memory
+  that is not at once there (kalloc_data, Z_NOWAIT) is asked for with
+  the lock let go (Z_WAITOK): a thread that waited for memory under the
+  lock of the disk would wait for a pageout that reads the disk.  The
+  index is looked at again once the lock is back: a chunk kept by
+  another thread meanwhile is used, and the piece of ours is freed.
+- The chunks are wired, and never given back: the medium does not
+  change, and what was written must be answered for as long as the
+  kernel runs.  dtv_cow_max=<MiB> says the most the layer keeps in
+  chunks.  Past it a new chunk is refused with ENOSPC, as on a full
+  disk, and what is kept stays writable.  Without the argument, a
+  quarter of the memory the kernel manages (max_mem).
+- The pager (B_PAGEIO, a page in or out) must not wait for memory: it
+  would wait for what it writes out.  A write of the pager that finds
+  no chunk at once fails with ENOMEM, and the pager comes back to it;
+  every other write may wait.  A read never asks for memory.
+- A thread prints the counters every 30 s when something changed:
+  "dtv_disk: cow: N chunks kept of L at most; ...": under tvOS there is
+  no shell to ask.
+
+bsd/dev/dtv_disk.c: dtv_disk_cow_start() makes the layer when the disk
+is attached, after the host has said the size of the medium, and says
+so on the console; when the layer cannot be made the disk stays
+read-only and the console says why.  The three doors: open() takes
+FWRITE; the strategy sends the transfer through the layer
+(dtv_disk_cow_transfer(): from the buffer that buf_map() mapped, or, in
+a raw transfer, through the bounce buffer, with copyin() where a read
+has copyout()); the character device writes through physio() as it
+reads: what it puts is kept in memory like any other write, and the
+medium is no more at risk of it.  DKIOCISWRITABLE answers 1;
+DKIOCSYNCHRONIZECACHE and DKIOCSYNCHRONIZE answer 0, a flush having
+nothing to do.  Every other ioctl is as before (DKIOCGETFEATURES is not
+answered: vfs_init_io_attributes() stops there and keeps its
+defaults).  dtv_disk_writable_in_memory(dev_t) says whether a device is
+the disk of DarwinTV and carries the layer: the next patch mounts that
+root read-write.
+
+Tested on the host (notes-t3/s4/cow/test/, for tests/ of the
+repository: 1656060 checks under the sanitizers of the address and
+the undefined, the file of the layer compiled alone with the warning
+flags of the kernel): the configuration refused; the reads of a layer
+that keeps nothing, the calls of the host, the end of the medium, a
+host that fails; whole chunks written with no host; a partial chunk
+completed from the host once; the last chunk of a medium that is not a
+whole number of chunks; a host that fails where a chunk is completed,
+and the blocks written before in the same request; the limit (ENOSPC,
+what is kept stays writable, no memory left over); memory not at once
+there, asked for with the lock let go, a chunk kept by another turn
+meanwhile, memory that never comes (ENOMEM), a write that must not
+wait (ENOMEM at once, no wait, the lock never let go); a model of the
+medium against 40000 transfers at random with failures of the host; the card
+of the board: 64 MiB written on the lines of the file system with no
+host.  Four faults put into the layer on purpose are each caught.
+
+Under QEMU (virt machine), 2026-12-07, the kernel of this patch and of
+the next (xnu-8796.141.3-31-ge9a1567), with dtv_cow=1 dtv_root_rw=1 on
+the disk route (rd=md0 dtvdisk=ramdisk ... rd=disk0: the image
+tvos-root-display-d3.img of 2500 MiB, without a partition table), 900 s
+(log qemu_20261207-s4k-b.log).  Line 108: "dtv_disk: cow: on
+(dtv_cow=1): what is written to disk0 is kept in memory, in chunks of
+4096 bytes; nothing is written to the medium".  Line 109: "dtv_disk:
+cow: at most 259072 chunks (1012 MiB: a quarter of the 4048 MiB the
+kernel manages) for the 640000 chunks of the medium".  Line 110:
+"dtv_disk: disk0: 5120000 blocks of 512 bytes (2500 MiB), writable in
+memory (dtv_cow=1), host mock".  The root was mounted read-write over
+it (the next patch), and the writes went on for 900 s without an error
+of the layer.  The last report, line 20931: "dtv_disk: cow: 9823 chunks
+kept of 259072 at most; 184190 blocks written, 31088 read back, 62
+chunks completed from the host (496 blocks), 0 writes refused: the
+layer holds 40281 KiB".  What userland wrote covered whole chunks: of
+9823, 62 only were completed from the host.  The layer grew fast, then
+slow: 5687 chunks at 00:01:59, 6603 at 00:06:28, 9823 at 00:14:30.
+The medium: the image of the root in the file of the RAM of the guest,
+2621440000 bytes, compared with the image at the end of the boot: 0
+bytes differ.  A first boot, before the count of a buffer was read as a
+count of blocks (it is one of bytes: 8192 blocks were asked of the
+layer for a buffer of 8192 bytes), died in the read of the host:
+"Kernel data abort" at line 115 of qemu_20261207-s4k-a.log.  On the
+board: pending.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/conf/files     |   1 +
+ bsd/dev/dtv_cow.c  | 344 +++++++++++++++++++++++++++++++++++++++++++++
+ bsd/dev/dtv_cow.h  | 132 +++++++++++++++++
+ bsd/dev/dtv_disk.c | 275 ++++++++++++++++++++++++++++++++++--
+ bsd/dev/dtv_disk.h |  14 +-
+ 5 files changed, 755 insertions(+), 11 deletions(-)
+ create mode 100644 bsd/dev/dtv_cow.c
+ create mode 100644 bsd/dev/dtv_cow.h
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 7054901..ad0a192 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -104,6 +104,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/dtv_disk.c			standard
++bsd/dev/dtv_cow.c			standard
+ bsd/dev/dtv_disk_mock.c		standard
+ bsd/dev/dtv_sdhci.c			standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/dev/dtv_cow.c b/bsd/dev/dtv_cow.c
+new file mode 100644
+index 0000000..19a0918
+--- /dev/null
++++ b/bsd/dev/dtv_cow.c
+@@ -0,0 +1,344 @@
++/*
++ * A disk of DarwinTV writable in memory over a read-only host (the
++ * interface: bsd/dev/dtv_cow.h).  The disk is bsd/dev/dtv_disk.c, which
++ * gives this layer its memory, its lock and the read of its host.
++ *
++ * The chunk is 4096 bytes, eight blocks of the medium.  The file system of
++ * the root is HFS+: the volume of this project allocates by blocks of 4096
++ * bytes, its B-trees have nodes of 4096 and 8192 bytes, and it begins at a
++ * multiple of 4096 bytes of the medium; a page of the kernel is 16 KiB.
++ * So a write of the file system covers whole chunks and reads nothing from
++ * the host.  Only a write that is not on the lines of the file system (the
++ * volume header, two KiB at byte 1024; the sectors a raw write of userland
++ * puts) completes its chunk from the host.  A chunk of one block would
++ * need eight entries of the index and eight pieces of memory for as much;
++ * one of 16 KiB would read 12 KiB from the host at the first node of 8 KiB
++ * written in each chunk.
++ *
++ * The index is two levels of 512 pointers, a pointer to a chunk: an array
++ * (`top`) of pointers to the nodes, made once with the layer, and a node
++ * per two mebibytes of the medium that hold something, one piece of 4096
++ * bytes made when first written to.  A pointer that is 0 says that nothing
++ * of what it names was ever written.
++ *
++ * The lock is that of the disk.  It is held around the looks into the index
++ * and the copies, so that no read sees half of a write, and around the
++ * reads of the host, as a host asks (bsd/dev/dtv_disk.h).  A piece of
++ * memory that is not at once there is asked for with the lock let go: a
++ * thread that waits for memory under the lock of the disk would wait for a
++ * pageout that reads the disk.  A caller that must not wait for memory at
++ * all (the pager: what it writes out frees the memory it would wait for)
++ * fails with ENOMEM instead.
++ *
++ * The limit (`max_bytes` of the configuration): the chunks are never given
++ * back (the medium does not change: what was written must be answered for
++ * as long as the kernel runs), so the layer would grow with every write.
++ * Past the limit a new chunk is refused with ENOSPC, as on a full disk;
++ * what is kept stays writable.
++ */
++
++#include <sys/errno.h>
++
++#include <string.h>
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "dtv_cow.h"
++
++/* Where a block of the medium lies in its chunk. */
++#define DTV_COW_BLOCK_SHIFT     3u
++#define DTV_COW_BLOCK_MASK      (DTV_COW_CHUNK_BLOCKS - 1u)
++
++/* The index: DTV_COW_FANOUT pointers to chunks by node, of 4096 bytes. */
++#define DTV_COW_FANOUT          (DTV_COW_CHUNK_SIZE / sizeof(void *))
++#define DTV_COW_CHUNK_SHIFT     9u
++#define DTV_COW_CHUNK_MASK      (DTV_COW_FANOUT - 1u)
++
++_Static_assert(DTV_COW_CHUNK_BLOCKS == (1u << DTV_COW_BLOCK_SHIFT), "a chunk is eight blocks");
++_Static_assert(DTV_COW_FANOUT == (1u << DTV_COW_CHUNK_SHIFT), "a node holds 512 pointers");
++
++struct dtv_cow {
++	struct dtv_cow_config    config;         /* a copy of what it was made of */
++	void **                  top;            /* the index: top_count pointers to nodes */
++	uint64_t                 top_count;      /* the entries of the index */
++	uint64_t                 held;           /* the chunks kept */
++	uint64_t                 nodes;          /* the nodes of the index kept */
++	struct dtv_cow_info      info;           /* the counters, and the limit */
++};
++
++/* The blocks of the medium in a chunk: eight, fewer in the last. */
++static uint32_t
++dtv_cow_chunk_blocks(const struct dtv_cow * cow, uint64_t chunk)
++{
++	uint64_t        left = cow->config.block_count - (chunk << DTV_COW_BLOCK_SHIFT);
++
++	return (left > DTV_COW_CHUNK_BLOCKS) ? DTV_COW_CHUNK_BLOCKS : (uint32_t)left;
++}
++
++/*
++ * Where the pointer to a chunk is.  NULL when the node of the chunk is not
++ * there; a pointer to 0 when the chunk was never written.  The lock is held.
++ */
++static uint8_t **
++dtv_cow_slot(const struct dtv_cow * cow, uint64_t chunk)
++{
++	uint8_t **       entries = cow->top[chunk >> DTV_COW_CHUNK_SHIFT];
++
++	return (entries != NULL) ? &entries[chunk & DTV_COW_CHUNK_MASK] : NULL;
++}
++
++int
++dtv_cow_create(struct dtv_cow ** out, const struct dtv_cow_config * config)
++{
++	const struct dtv_cow_env * env = &config->env;
++	struct dtv_cow * cow;
++	uint64_t        chunks;
++	uint64_t        bytes;
++
++	*out = NULL;
++	if (config->block_count == 0 || config->read == NULL ||
++	    config->max_bytes < DTV_COW_CHUNK_SIZE ||
++	    config->block_count > UINT64_MAX - (DTV_COW_CHUNK_BLOCKS - 1u) ||
++	    env->alloc == NULL || env->free == NULL || env->lock == NULL || env->unlock == NULL) {
++		return EINVAL;
++	}
++	chunks = (config->block_count + (DTV_COW_CHUNK_BLOCKS - 1u)) >> DTV_COW_BLOCK_SHIFT;
++	bytes = ((chunks + (DTV_COW_FANOUT - 1u)) >> DTV_COW_CHUNK_SHIFT) * sizeof(void *);
++	if (bytes > UINT32_MAX) {
++		return ENOMEM;             /* no single piece of memory of the environment holds the index */
++	}
++	cow = env->alloc(env->context, (uint32_t)sizeof(struct dtv_cow), true);
++	if (cow == NULL) {
++		return ENOMEM;
++	}
++	cow->top = env->alloc(env->context, (uint32_t)bytes, true);
++	if (cow->top == NULL) {
++		env->free(env->context, cow, (uint32_t)sizeof(struct dtv_cow));
++		return ENOMEM;
++	}
++	cow->config = *config;
++	cow->top_count = bytes / sizeof(void *);
++	cow->held = 0;
++	cow->nodes = 0;
++	memset(&cow->info, 0, sizeof(cow->info));
++	cow->info.chunk_limit = config->max_bytes / DTV_COW_CHUNK_SIZE;
++	*out = cow;
++	return 0;
++}
++
++void
++dtv_cow_info(struct dtv_cow * cow, struct dtv_cow_info * info)
++{
++	const struct dtv_cow_env * env = &cow->config.env;
++
++	env->lock(env->context);
++	*info = cow->info;
++	info->chunks = cow->held;
++	info->memory = (cow->held + cow->nodes) * DTV_COW_CHUNK_SIZE +
++	    cow->top_count * sizeof(void *) + sizeof(struct dtv_cow);
++	env->unlock(env->context);
++}
++
++int
++dtv_cow_read(struct dtv_cow * cow, uint64_t first_block, uint32_t block_count, void * buffer,
++    uint32_t * done)
++{
++	const struct dtv_cow_env * env = &cow->config.env;
++	uint8_t *       out = buffer;
++	uint32_t        pos = 0;          /* the blocks read */
++	int             error = 0;
++
++	if (first_block > cow->config.block_count ||
++	    block_count > cow->config.block_count - first_block) {
++		return EINVAL;
++	}
++	env->lock(env->context);
++	while (pos < block_count) {
++		uint64_t        chunk = (first_block + pos) >> DTV_COW_BLOCK_SHIFT;
++		uint32_t        in = (uint32_t)((first_block + pos) & DTV_COW_BLOCK_MASK);
++		uint32_t        count = DTV_COW_CHUNK_BLOCKS - in;     /* to the end of the chunk */
++		uint8_t **      slot;
++
++		if (count > block_count - pos) {
++			count = block_count - pos;
++		}
++		slot = dtv_cow_slot(cow, chunk);
++		if (slot != NULL && *slot != NULL) {
++			memcpy(out + (size_t)pos * DTV_DISK_BLOCK_SIZE,
++			    *slot + (size_t)in * DTV_DISK_BLOCK_SIZE,
++			    (size_t)count * DTV_DISK_BLOCK_SIZE);
++			cow->info.blocks_answered += count;
++			pos += count;
++			continue;
++		}
++
++		/* Not kept: read the host, with the chunks that follow and are not kept either. */
++		while (pos + count < block_count) {
++			uint8_t **      next = dtv_cow_slot(cow,
++			    (first_block + pos + count) >> DTV_COW_BLOCK_SHIFT);
++
++			if (next != NULL && *next != NULL) {
++				break;
++			}
++			if (block_count - pos - count < DTV_COW_CHUNK_BLOCKS) {
++				count = block_count - pos;
++			} else {
++				count += DTV_COW_CHUNK_BLOCKS;
++			}
++		}
++		while (count > 0) {
++			uint32_t    blocks = count;
++
++			if (cow->config.max_read_blocks != 0 && blocks > cow->config.max_read_blocks) {
++				blocks = cow->config.max_read_blocks;
++			}
++			error = cow->config.read(cow->config.read_context,
++			    out + (size_t)pos * DTV_DISK_BLOCK_SIZE, first_block + pos, blocks);
++			if (error != 0) {
++				goto out;
++			}
++			pos += blocks;
++			count -= blocks;
++		}
++	}
++out:
++	env->unlock(env->context);
++	*done = pos;
++	return error;
++}
++
++/*
++ * Puts `count` blocks of `data` at block `in` of a chunk.  The chunk is
++ * kept if it is not yet: a write that does not cover it reads it whole from
++ * the host first, and it enters the index only whole, so a read of the host
++ * that fails leaves nothing half kept.  The copy is under the lock, so that
++ * no read sees half of it.  A node or a chunk that is not at once in memory
++ * is waited for unless `can_wait` is false.
++ */
++static int
++dtv_cow_store(struct dtv_cow * cow, uint64_t chunk, uint32_t in, uint32_t count,
++    const uint8_t * data, bool can_wait)
++{
++	const struct dtv_cow_env * env = &cow->config.env;
++	uint8_t *       piece = NULL;     /* a chunk of ours, not in the index */
++	void **         node = NULL;      /* a node of ours, not in the index */
++	int             error = 0;
++
++	env->lock(env->context);
++	for (;;) {
++		uint8_t **      slot = dtv_cow_slot(cow, chunk);
++		uint32_t        blocks;
++
++		if (slot == NULL) {
++			/* No node for this part of the medium. */
++			if (node == NULL) {
++				node = env->alloc(env->context, DTV_COW_CHUNK_SIZE, false);
++				if (node == NULL) {
++					if (!can_wait) {
++						error = ENOMEM;
++						break;
++					}
++					env->unlock(env->context);
++					node = env->alloc(env->context, DTV_COW_CHUNK_SIZE, true);
++					env->lock(env->context);
++					if (node == NULL) {
++						error = ENOMEM;
++						break;
++					}
++					continue;      /* look again: the node may be there now */
++				}
++			}
++			cow->top[chunk >> DTV_COW_CHUNK_SHIFT] = node;
++			cow->nodes++;
++			node = NULL;
++			continue;
++		}
++		if (*slot != NULL) {
++			/* Kept already: another thread got there first, or it was written before. */
++			memcpy(*slot + (size_t)in * DTV_DISK_BLOCK_SIZE, data,
++			    (size_t)count * DTV_DISK_BLOCK_SIZE);
++			cow->info.blocks_written += count;
++			break;
++		}
++		if (piece == NULL) {
++			if (cow->held >= cow->info.chunk_limit) {
++				cow->info.refused++;
++				error = ENOSPC;
++				break;
++			}
++			piece = env->alloc(env->context, DTV_COW_CHUNK_SIZE, false);
++			if (piece == NULL) {
++				if (!can_wait) {
++					error = ENOMEM;
++					break;
++				}
++				env->unlock(env->context);
++				piece = env->alloc(env->context, DTV_COW_CHUNK_SIZE, true);
++				env->lock(env->context);
++				if (piece == NULL) {
++					error = ENOMEM;
++					break;
++				}
++				continue;      /* look again: the chunk may be kept now */
++			}
++			blocks = dtv_cow_chunk_blocks(cow, chunk);
++			if (count < blocks) {
++				error = cow->config.read(cow->config.read_context, piece,
++				    chunk << DTV_COW_BLOCK_SHIFT, blocks);
++				if (error != 0) {
++					break;
++				}
++				cow->info.blocks_fetched += blocks;
++				cow->info.completed++;
++			}
++			continue;          /* look again: one path to the index */
++		}
++		*slot = piece;
++		cow->held++;
++		memcpy(piece + (size_t)in * DTV_DISK_BLOCK_SIZE, data,
++		    (size_t)count * DTV_DISK_BLOCK_SIZE);
++		cow->info.blocks_written += count;
++		piece = NULL;
++		break;
++	}
++	if (piece != NULL) {
++		env->free(env->context, piece, DTV_COW_CHUNK_SIZE);
++	}
++	if (node != NULL) {
++		env->free(env->context, node, DTV_COW_CHUNK_SIZE);
++	}
++	env->unlock(env->context);
++	return error;
++}
++
++int
++dtv_cow_write(struct dtv_cow * cow, uint64_t first_block, uint32_t block_count,
++    const void * buffer, uint32_t * done, bool can_wait)
++{
++	const uint8_t * data = buffer;
++	uint32_t        pos = 0;          /* the blocks written */
++	int             error = 0;
++
++	if (first_block > cow->config.block_count ||
++	    block_count > cow->config.block_count - first_block) {
++		return EINVAL;
++	}
++	while (pos < block_count) {
++		uint64_t        chunk = (first_block + pos) >> DTV_COW_BLOCK_SHIFT;
++		uint32_t        in = (uint32_t)((first_block + pos) & DTV_COW_BLOCK_MASK);
++		uint32_t        count = DTV_COW_CHUNK_BLOCKS - in;
++
++		if (count > block_count - pos) {
++			count = block_count - pos;
++		}
++		error = dtv_cow_store(cow, chunk, in, count, data + (size_t)pos * DTV_DISK_BLOCK_SIZE,
++		    can_wait);
++		if (error != 0) {
++			break;
++		}
++		pos += count;
++	}
++	*done = pos;
++	return error;
++}
+diff --git a/bsd/dev/dtv_cow.h b/bsd/dev/dtv_cow.h
+new file mode 100644
+index 0000000..4117500
+--- /dev/null
++++ b/bsd/dev/dtv_cow.h
+@@ -0,0 +1,132 @@
++/*
++ * A disk of DarwinTV writable in memory over a read-only host: the layer
++ * that keeps what is written (bsd/dev/dtv_cow.c).
++ *
++ * With dtv_cow=1 (bsd/dev/dtv_disk.c), a write to the disk is kept in
++ * memory: a read answers from memory what was written there, and from the
++ * host what was not.  Nothing is ever written to the medium: a host keeps
++ * its read alone (bsd/dev/dtv_disk.h).
++ *
++ * The unit is the chunk: DTV_COW_CHUNK_SIZE bytes of the medium, kept in one
++ * piece of kernel memory as soon as any of them is written.  A write that
++ * does not cover the chunk reads the rest of it from the host first.
++ *
++ * The layer takes nothing from the kernel but memory and a lock
++ * (struct dtv_cow_env), so a test on the host compiles it unchanged.
++ */
++
++#ifndef _BSD_DEV_DTV_COW_H
++#define _BSD_DEV_DTV_COW_H
++
++#include <sys/cdefs.h>
++#include <sys/types.h>
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "dtv_disk.h"
++
++__BEGIN_DECLS
++
++/* A chunk: DTV_COW_CHUNK_SIZE bytes of the medium, DTV_COW_CHUNK_BLOCKS blocks. */
++#define DTV_COW_CHUNK_SIZE      4096u
++#define DTV_COW_CHUNK_BLOCKS    (DTV_COW_CHUNK_SIZE / DTV_DISK_BLOCK_SIZE)
++
++/*
++ * What the layer takes from the kernel.  A test on the host gives its own.
++ */
++struct dtv_cow_env {
++	void *  context;         /* given back to each function below */
++
++	/*
++	 * Kernel memory, zeroed, aligned on a multiple of DTV_COW_CHUNK_SIZE
++	 * bytes: NULL when `wait` is false and none is at hand at once.  With
++	 * `wait` true the call may sleep, and returns NULL only when the kernel
++	 * has no memory left.
++	 */
++	void *  (*alloc)(void * context, uint32_t bytes, bool wait);
++	void    (*free)(void * context, void * memory, uint32_t bytes);
++
++	/*
++	 * The lock of the disk.  It is held around every look into the index,
++	 * around every copy into or out of a chunk, and around every read of
++	 * the host: one holder at a time.  It may sleep.  The layer lets it go
++	 * to ask for memory that is not at once there, and takes it again.
++	 */
++	void    (*lock)(void * context);
++	void    (*unlock)(void * context);
++};
++
++/*
++ * What the layer is made of.  It keeps a copy: the pointers must outlive it.
++ */
++struct dtv_cow_config {
++	struct dtv_cow_env      env;
++
++	/*
++	 * Reads block_count blocks of the medium from first_block into buffer,
++	 * kernel memory: 0, or an errno.  It is the read of the host of the
++	 * disk (struct dtv_disk_host), called with the lock of `env` held.
++	 */
++	int                     (*read)(void * context, void * buffer,
++	    uint64_t first_block, uint32_t block_count);
++	void *                  read_context;
++
++	/* The medium, in blocks of DTV_DISK_BLOCK_SIZE; not 0. */
++	uint64_t                block_count;
++
++	/* The most blocks read() takes at once; 0: any count. */
++	uint32_t                max_read_blocks;
++
++	/*
++	 * The most the layer keeps in its chunks; not 0.  A write that would
++	 * take a new chunk past it is refused with ENOSPC, as on a full disk;
++	 * what is kept stays writable.
++	 */
++	uint64_t                max_bytes;
++};
++
++/* What the layer holds and has done: dtv_cow_info(). */
++struct dtv_cow_info {
++	uint64_t        chunks;             /* the chunks kept */
++	uint64_t        chunk_limit;        /* the most the layer keeps */
++	uint64_t        memory;             /* the bytes of the layer: its chunks, its index and itself */
++	uint64_t        blocks_written;     /* the blocks a write put into a chunk */
++	uint64_t        blocks_answered;    /* the blocks a read took from a chunk */
++	uint64_t        blocks_fetched;     /* the blocks read from the host to complete a chunk */
++	uint64_t        completed;          /* the chunks completed from the host */
++	uint64_t        refused;            /* the writes refused: the limit */
++};
++
++struct dtv_cow;
++
++/*
++ * Makes the layer of a medium of config->block_count blocks: 0, or an errno
++ * (EINVAL when the configuration is not whole, ENOMEM when the kernel has no
++ * memory for it).  Nothing is read and nothing is kept then.
++ */
++int             dtv_cow_create(struct dtv_cow ** cow, const struct dtv_cow_config * config);
++
++/* The counters of the layer, as they stand. */
++void            dtv_cow_info(struct dtv_cow * cow, struct dtv_cow_info * info);
++
++/*
++ * Reads block_count blocks from first_block of the medium into buffer, and
++ * writes them from buffer: kernel memory.  The blocks are in the medium.
++ * What is done when the call returns, whole blocks, is written to `done`: all
++ * of them with 0, fewer with an errno.
++ *
++ * A write that needs a chunk or a node of the index that is not in memory
++ * yet asks for it.  With `can_wait` false the write fails with ENOMEM when
++ * none is at once there: for a caller that must not wait for memory, as the
++ * pager, which would wait for memory that a pageout frees.  A read never
++ * asks for memory.
++ */
++int             dtv_cow_read(struct dtv_cow * cow, uint64_t first_block, uint32_t block_count,
++    void * buffer, uint32_t * done);
++int             dtv_cow_write(struct dtv_cow * cow, uint64_t first_block, uint32_t block_count,
++    const void * buffer, uint32_t * done, bool can_wait);
++
++__END_DECLS
++
++#endif /* ! _BSD_DEV_DTV_COW_H */
+diff --git a/bsd/dev/dtv_disk.c b/bsd/dev/dtv_disk.c
+index df16bd2..bf3edd0 100644
+--- a/bsd/dev/dtv_disk.c
++++ b/bsd/dev/dtv_disk.c
+@@ -28,8 +28,11 @@
+  * What follows the mount is in bsd/kern/bsd_init.c: the root of a device
+  * of Apple's is authenticated by its file system, and one of ours is not.
+  *
+- * Read-only.  A write is refused at open (EROFS), in the character device
+- * and in the block strategy, before any of it reaches a host.
++ * Read-only, and writable in memory with dtv_cow=1.  A write is refused at
++ * open (EROFS), in the character device and in the block strategy, before
++ * any of it reaches a host.  With dtv_cow=1 none is refused: what is
++ * written is kept in memory by the layer of bsd/dev/dtv_cow.c, and nothing
++ * reaches a host either, which has no operation to write with.
+  *
+  * The hook of IOFindBSDRoot() and the shape of a disk declared from BSD are
+  * those of the internal UFS root of ios-sweet 0028, sweet-ufs-root-device
+@@ -44,6 +47,7 @@
+ #include <sys/disk.h>
+ #include <sys/errno.h>
+ #include <sys/fcntl.h>
++#include <sys/kernel.h>
+ #include <sys/proc.h>
+ #include <sys/systm.h>
+ #include <sys/types.h>
+@@ -53,11 +57,15 @@
+ 
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
++#include <kern/thread.h>
+ 
+ #include <libkern/libkern.h>
+ 
+ #include <miscfs/devfs/devfs.h>
+ 
++#include <pexpert/pexpert.h>
++
++#include "dtv_cow.h"
+ #include "dtv_disk.h"
+ 
+ /*
+@@ -88,6 +96,7 @@ struct dtv_disk_slice {
+ static struct {
+ 	struct dtv_disk_host * host;        /* the host that serves this boot */
+ 	struct dtv_disk_slice slices[DTV_DISK_MAX_SLICES];
++	struct dtv_cow * cow;               /* what is written, kept in memory; NULL: read-only */
+ 	void *          bounce;             /* kernel memory, DTV_DISK_BOUNCE_BLOCKS blocks; NULL without raw reads */
+ 	int             bmajor;             /* the block devices, -1 without a disk */
+ 	int             cmajor;             /* the character devices */
+@@ -185,7 +194,7 @@ dtv_disk_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *
+ 	if (dtv_disk_extent(dev, NULL, NULL) != 0) {
+ 		return ENXIO;
+ 	}
+-	if (flags & FWRITE) {
++	if ((flags & FWRITE) && dtv_disk.cow == NULL) {
+ 		return EROFS;
+ 	}
+ 	return 0;
+@@ -198,6 +207,215 @@ dtv_disk_close(__unused dev_t dev, __unused int flags, __unused int devtype,
+ 	return 0;
+ }
+ 
++/*
++ * The layer (bsd/dev/dtv_cow.c): what is written to the disk is kept in
++ * memory, with dtv_cow=1.  A read answers from memory what was written
++ * there, and from the host what was not.  Nothing reaches a host, which has
++ * no operation to write with; the medium is never written.
++ *
++ * dtv_cow_max=<MiB> says how much the layer keeps in chunks: a write that
++ * would take a new chunk past it is refused with ENOSPC, as on a full disk.
++ * Without the argument, a quarter of the memory the kernel manages: the
++ * chunks are wired, and never given back, since the medium does not change
++ * and what was written must be answered for as long as the kernel runs.
++ *
++ * Every 30 s, when something changed, a thread says on the console what the
++ * layer holds and has done: under tvOS there is no shell to ask it.
++ */
++
++/*
++ * What the layer takes from the kernel: the data heap of kalloc, zeroed,
++ * and the lock of the disk.
++ */
++#pragma clang diagnostic push
++/* The compiler says dtv_disk_cow_alloc() "might be an allocator wrapper": it is one, behind the interface of the layer. */
++#pragma clang diagnostic ignored "-Wallocator-wrappers"
++static void *
++dtv_disk_cow_alloc(__unused void * context, uint32_t bytes, bool wait)
++{
++	return kalloc_data(bytes, (wait ? Z_WAITOK : Z_NOWAIT) | Z_ZERO);
++}
++#pragma clang diagnostic pop
++
++static void
++dtv_disk_cow_free(__unused void * context, void * memory, uint32_t bytes)
++{
++	kfree_data(memory, bytes);
++}
++
++static void
++dtv_disk_cow_lock(__unused void * context)
++{
++	lck_mtx_lock(&dtv_disk_lock);
++}
++
++static void
++dtv_disk_cow_unlock(__unused void * context)
++{
++	lck_mtx_unlock(&dtv_disk_lock);
++}
++
++/* What a host reads, as the layer asks for it. */
++static int
++dtv_disk_cow_read(void * context, void * buffer, uint64_t first_block, uint32_t block_count)
++{
++	struct dtv_disk_host * host = context;
++
++	return host->read(host, buffer, first_block, block_count);
++}
++
++static void __attribute__((noreturn))
++dtv_disk_cow_report(__unused void * arg, __unused wait_result_t wr)
++{
++	static int                  chan;
++	static struct dtv_cow_info  last;
++	struct dtv_cow_info         info;
++
++	for (;;) {
++		(void)tsleep(&chan, PZERO, "dtvcow", 30 * hz);
++		dtv_cow_info(dtv_disk.cow, &info);
++		if (memcmp(&info, &last, sizeof(info)) == 0) {
++			continue;           /* nothing changed: the console is left alone */
++		}
++		last = info;
++		printf("dtv_disk: cow: %llu chunks kept of %llu at most; %llu blocks written, "
++		    "%llu read back, %llu chunks completed from the host (%llu blocks), "
++		    "%llu writes refused: the layer holds %llu KiB\n",
++		    info.chunks, info.chunk_limit, info.blocks_written, info.blocks_answered,
++		    info.completed, info.blocks_fetched, info.refused, info.memory >> 10);
++	}
++}
++
++/*
++ * Makes the layer of the medium of `host` when dtv_cow=1 is given.  Without
++ * the boot argument the disk stays read-only; when the layer cannot be made
++ * it stays read-only too, and the console says why.
++ */
++static void
++dtv_disk_cow_start(struct dtv_disk_host * host)
++{
++	struct dtv_cow_config   config;
++	struct dtv_cow_info     info;
++	thread_t                thread;
++	char                    limit[64];
++	int                     on = 0;
++	int                     mib = 0;
++	int                     error;
++
++	if (!PE_parse_boot_argn("dtv_cow", &on, sizeof(on)) || on == 0) {
++		return;
++	}
++	if (PE_parse_boot_argn("dtv_cow_max", &mib, sizeof(mib)) && mib > 0) {
++		(void)snprintf(limit, sizeof(limit), "dtv_cow_max=%d", mib);
++	} else {
++		mib = (int)(max_mem >> 22);                /* a quarter of the memory, in MiB */
++		(void)snprintf(limit, sizeof(limit), "a quarter of the %llu MiB the kernel manages",
++		    max_mem >> 20);
++	}
++
++	config.env.context = NULL;
++	config.env.alloc = dtv_disk_cow_alloc;
++	config.env.free = dtv_disk_cow_free;
++	config.env.lock = dtv_disk_cow_lock;
++	config.env.unlock = dtv_disk_cow_unlock;
++	config.read = dtv_disk_cow_read;
++	config.read_context = host;
++	config.block_count = host->block_count;
++	config.max_read_blocks = host->max_read_blocks;
++	config.max_bytes = (uint64_t)mib << 20;
++	error = dtv_cow_create(&dtv_disk.cow, &config);
++	if (error != 0) {
++		printf("dtv_disk: cow: dtv_cow=1, and the layer could not be made (error %d): "
++		    "the disk stays read-only\n", error);
++		dtv_disk.cow = NULL;
++		return;
++	}
++	dtv_cow_info(dtv_disk.cow, &info);
++	printf("dtv_disk: cow: on (dtv_cow=1): what is written to disk0 is kept in memory, "
++	    "in chunks of %u bytes; nothing is written to the medium\n", DTV_COW_CHUNK_SIZE);
++	printf("dtv_disk: cow: at most %llu chunks (%llu MiB: %s) for the %llu chunks of the medium\n",
++	    info.chunk_limit, info.chunk_limit * DTV_COW_CHUNK_SIZE >> 20, limit,
++	    (host->block_count + DTV_COW_CHUNK_BLOCKS - 1) / DTV_COW_CHUNK_BLOCKS);
++
++	if (kernel_thread_start(dtv_disk_cow_report, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("dtv_disk: cow: no thread for the report of every 30 s\n");
++	}
++}
++
++/*
++ * A transfer through the layer: the blocks that are on the device, from
++ * first_block, go to the memory vaddr points to, or come from it: the
++ * buffer of the buffer cache, mapped; or, in a raw transfer, the bounce
++ * buffer, to which copyout() carries each piece or from which copyin() takes
++ * it.  A raw transfer moves DTV_DISK_BOUNCE_BLOCKS blocks at a time.  The
++ * resid says what is left, and what a raw read carries to the process is
++ * what the resid says was read; an error stops the transfer there.
++ *
++ * A buffer counts in bytes (buf_count(), the resid), the medium in blocks
++ * of 512 bytes: `bytes` is a number of blocks times 512.
++ *
++ * A write may wait for the memory of a new chunk, but not one of the pager
++ * (B_PAGEIO, a page in or out): the memory would come from what the pager
++ * writes, and the pager would wait for itself.  Such a write that finds no
++ * memory at once fails with ENOMEM, and the pager comes back to it.
++ */
++static int
++dtv_disk_cow_transfer(buf_t bp, bool write, bool bounce, caddr_t vaddr, uint64_t first_block,
++    uint32_t bytes)
++{
++	uint32_t        asked = buf_count(bp);                   /* bytes */
++	uint32_t        count = bytes / DTV_DISK_BLOCK_SIZE;     /* blocks on the device */
++	uint32_t        done = 0;                                /* the blocks that are done */
++	bool            can_wait = (buf_flags(bp) & B_PAGEIO) == 0;
++	int             error = 0;
++
++	while (done < count && error == 0) {
++		caddr_t     at = vaddr + (size_t)done * DTV_DISK_BLOCK_SIZE;
++		uint32_t    piece = count - done;
++		uint32_t    blocks = 0;
++
++		if (bounce && piece > DTV_DISK_BOUNCE_BLOCKS) {
++			piece = DTV_DISK_BOUNCE_BLOCKS;
++		}
++		if (bounce && write) {
++			error = copyin((user_addr_t)(uintptr_t)at, dtv_disk.bounce,
++			    (size_t)piece * DTV_DISK_BLOCK_SIZE);
++		}
++		if (error == 0) {
++			if (write) {
++				error = dtv_cow_write(dtv_disk.cow, first_block + done, piece,
++				    bounce ? dtv_disk.bounce : (void *)at, &blocks, can_wait);
++			} else {
++				error = dtv_cow_read(dtv_disk.cow, first_block + done, piece,
++				    bounce ? dtv_disk.bounce : (void *)at, &blocks);
++			}
++		}
++		if (bounce && !write && blocks > 0) {
++			/* What was read is carried to the process; a piece not carried is not read. */
++			int     carried = copyout(dtv_disk.bounce, (user_addr_t)(uintptr_t)at,
++			    (size_t)blocks * DTV_DISK_BLOCK_SIZE);
++
++			if (carried != 0) {
++				error = carried;
++				blocks = 0;
++			}
++		}
++		done += blocks;
++		buf_setresid(bp, asked - done * DTV_DISK_BLOCK_SIZE);
++	}
++	if (error != 0) {
++		dtv_disk.errors++;
++	}
++	if (!write) {
++		lck_mtx_lock(&dtv_disk_lock);
++		dtv_disk.reads += done;
++		lck_mtx_unlock(&dtv_disk_lock);
++	}
++	return error;
++}
++
+ /*
+  * A transfer of the block device, and of the character device through
+  * physio().  The block number and the count are in blocks of 512 bytes,
+@@ -214,6 +432,12 @@ dtv_disk_close(__unused dev_t dev, __unused int flags, __unused int devtype,
+  * bounce buffer, pieces of DTV_DISK_BOUNCE_BLOCKS, and copyout() carries
+  * each piece to the process.  The uio of physio() may be that of the kernel
+  * (the address is then in kernel memory): it is read to directly.
++ *
++ * With the layer (dtv_cow=1) the transfer goes through it
++ * (dtv_disk_cow_transfer()), and a write is taken as a read is: from the
++ * buffer mapped, or, in a raw transfer, through the bounce buffer, to which
++ * copyin() carries each piece of the process.  Without the layer, a write
++ * is refused and a read is the loop of the host below.
+  */
+ static void
+ dtv_disk_strategy(buf_t bp)
+@@ -237,7 +461,7 @@ dtv_disk_strategy(buf_t bp)
+ 		error = ENXIO;
+ 		goto done;
+ 	}
+-	if (!(buf_flags(bp) & B_READ)) {
++	if (!(buf_flags(bp) & B_READ) && dtv_disk.cow == NULL) {
+ 		error = EROFS;
+ 		goto done;
+ 	}
+@@ -272,6 +496,14 @@ dtv_disk_strategy(buf_t bp)
+ 	}
+ 
+ 	first_block += (uint64_t)blkno;
++	if (dtv_disk.cow != NULL) {
++		error = dtv_disk_cow_transfer(bp, (buf_flags(bp) & B_READ) == 0, bounce, vaddr,
++		    first_block, count);
++		if (mapped) {
++			buf_unmap(bp);
++		}
++		goto done;
++	}
+ 	lck_mtx_lock(&dtv_disk_lock);
+ 	while (left > 0) {
+ 		struct dtv_disk_host * host = dtv_disk.host;
+@@ -340,8 +572,15 @@ dtv_disk_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		bcopy(data, &word, sizeof(word));
+ 		return (word == DTV_DISK_BLOCK_SIZE) ? 0 : EINVAL;
+ 	case DKIOCISWRITABLE:
++		/* With the layer the medium takes a write, in memory; without it, none. */
++		word = (dtv_disk.cow != NULL) ? 1u : 0u;
++		goto word;
+ 	case DKIOCISVIRTUAL:
+ 		goto word;
++	case DKIOCSYNCHRONIZECACHE:
++	case DKIOCSYNCHRONIZE:
++		/* A flush of the layer has nothing to do: what was written is in place. */
++		return (dtv_disk.cow != NULL) ? 0 : ENOTTY;
+ 	case DKIOCISSOLIDSTATE:
+ 		word = 1;
+ 		goto word;
+@@ -404,10 +643,22 @@ dtv_disk_cread(dev_t dev, struct uio * uio, __unused int ioflag)
+ 	    (int)DTV_DISK_BLOCK_SIZE);
+ }
+ 
++/*
++ * A write of the character device, through physio() as a read is: with the
++ * layer, what it puts is kept in memory like any other write.  Without the
++ * layer the open for writing is refused; this is the second door.
++ */
+ static int
+-dtv_disk_cwrite(__unused dev_t dev, __unused struct uio * uio, __unused int ioflag)
++dtv_disk_cwrite(dev_t dev, struct uio * uio, __unused int ioflag)
+ {
+-	return EROFS;
++	if (dtv_disk_extent(dev, NULL, NULL) != 0) {
++		return ENXIO;
++	}
++	if (dtv_disk.cow == NULL) {
++		return EROFS;
++	}
++	return physio(dtv_disk_strategy, NULL, dev, B_WRITE, minphys, uio,
++	    (int)DTV_DISK_BLOCK_SIZE);
+ }
+ 
+ static const struct bdevsw dtv_disk_bdevsw = {
+@@ -535,8 +786,10 @@ dtv_disk_attach(void)
+ 		return error;
+ 	}
+ 	dtv_disk.host = host;
+-	printf("dtv_disk: disk0: %llu blocks of 512 bytes (%llu MiB), read-only, host %s\n",
+-	    host->block_count, host->block_count * DTV_DISK_BLOCK_SIZE >> 20, host->name);
++	dtv_disk_cow_start(host);
++	printf("dtv_disk: disk0: %llu blocks of 512 bytes (%llu MiB), %s, host %s\n",
++	    host->block_count, host->block_count * DTV_DISK_BLOCK_SIZE >> 20,
++	    (dtv_disk.cow != NULL) ? "writable in memory (dtv_cow=1)" : "read-only", host->name);
+ 
+ 	/* The raw devices read to a process through this buffer; without it they fail. */
+ 	dtv_disk.bounce = kalloc_data(DTV_DISK_BOUNCE_BLOCKS * DTV_DISK_BLOCK_SIZE,
+@@ -661,3 +914,9 @@ dtv_disk_device(dev_t device)
+ {
+ 	return dtv_disk.ready && major(device) == dtv_disk.bmajor;
+ }
++
++bool
++dtv_disk_writable_in_memory(dev_t device)
++{
++	return dtv_disk_device(device) && dtv_disk.cow != NULL;
++}
+diff --git a/bsd/dev/dtv_disk.h b/bsd/dev/dtv_disk.h
+index 34d1afe..7a73465 100644
+--- a/bsd/dev/dtv_disk.h
++++ b/bsd/dev/dtv_disk.h
+@@ -7,9 +7,10 @@
+  * (bsd/dev/dtv_sdhci_bcm2712.c) or, on a machine where none of the hardware
+  * is modelled, an image in RAM (bsd/dev/dtv_disk_mock.c).
+  *
+- * Read-only.  Nothing here writes a medium: a write is refused in the device
+- * switch tables, before it can reach a host, and a host has no operation to
+- * write with.
++ * Read-only, and writable in memory with dtv_cow=1 (bsd/dev/dtv_cow.c):
++ * what is written is then kept in memory, and read back from there.
++ * Nothing here ever writes a medium: a write is refused in the device switch
++ * tables when there is no layer, and a host has no operation to write with.
+  */
+ 
+ #ifndef _BSD_DEV_DTV_DISK_H
+@@ -99,6 +100,13 @@ bool    dtv_disk_boot(const char * rd, dev_t * root, char * rootName,
+ /* Whether `device` is a device of the disk of DarwinTV (a slice or the whole). */
+ bool    dtv_disk_device(dev_t device);
+ 
++/*
++ * Whether `device` is a device of the disk of DarwinTV and what is written
++ * to it is kept in memory (dtv_cow=1, bsd/dev/dtv_cow.c): its medium takes
++ * a write, and none reaches it.
++ */
++bool    dtv_disk_writable_in_memory(dev_t device);
++
+ __END_DECLS
+ 
+ #endif /* ! _BSD_DEV_DTV_DISK_H */
+-- 
+2.52.0
+

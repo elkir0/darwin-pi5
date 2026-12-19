@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Tue, 8 Dec 2026 02:00:00 -0400
+Subject: [PATCH 2/3] v3d: route BO mmap and munmap through dtvdrm on Apple
+
+On DarwinTV, V3D BOs are backed by IOKit user-client memory mappings
+rather than a Linux DRM device node, so mmap(fd) cannot map them. Call
+dtvdrm_mmap() and dtvdrm_munmap() on __APPLE__.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/v3d/v3d_bufmgr.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/src/gallium/drivers/v3d/v3d_bufmgr.c b/src/gallium/drivers/v3d/v3d_bufmgr.c
+index 0000000..1111111 100644
+--- a/src/gallium/drivers/v3d/v3d_bufmgr.c
++++ b/src/gallium/drivers/v3d/v3d_bufmgr.c
+@@ -27,6 +27,9 @@
+ #include <fcntl.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
++#ifdef __APPLE__
++#include <dtvdrm.h>
++#endif
+ 
+ #include "util/perf/cpu_trace.h"
+ #include "util/u_hash_table.h"
+@@ -199,7 +202,11 @@ v3d_bo_free(struct v3d_bo *bo)
+                 } else
+ #endif
+                 {
++#ifdef __APPLE__
++                        dtvdrm_munmap(screen->fd, bo->map, bo->size);
++#else
+                         munmap(bo->map, bo->size);
++#endif
+                         VG(VALGRIND_FREELIKE_BLOCK(bo->map, 0));
+                 }
+         }
+@@ -521,8 +528,12 @@ v3d_bo_map_unsynchronized(struct v3d_bo *bo)
+                 abort();
+         }
+ 
++#ifdef __APPLE__
++        bo->map = dtvdrm_mmap(bo->screen->fd, bo->size, offset);
++#else
+         bo->map = mmap(NULL, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                        bo->screen->fd, offset);
++#endif
+         if (bo->map == MAP_FAILED) {
+                 mesa_loge("mmap of bo %d (offset 0x%016llx, size %d) failed",
+                           bo->handle, (long long)offset, bo->size);
+-- 
+2.39.0

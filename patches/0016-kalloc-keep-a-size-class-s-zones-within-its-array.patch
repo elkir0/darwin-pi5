@@ -1,0 +1,88 @@
+From eaeede0e84061bb6a2728072a4448cc2b7415e7e Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 20:07:39 -0400
+Subject: [PATCH] kalloc: keep the zones of a size class within the array that
+ receives them
+
+kalloc_type_apply_policy() splits the zone budget of the fixed kalloc types
+between the size classes, in proportion to the signatures and types the kernel
+was built with.  kalloc_type_create_zones_fixed() receives the zones of one
+size class in an array of 32 entries and then stores the shared zone behind
+them.  That the policy never hands out more than 31 zones to a size class is
+checked by an assert only, which holds for the kernels Apple ships.
+
+It does not hold for a kernel built from the published sources.  Measured on
+the BCM2712 kernel: size class 1 (32 bytes) has 61 types and 11 signatures and
+is handed 7 + 25 = 32 zones.  The shared zone is written one entry past the
+array, over the first four zone counts of the next loop iteration; size class 2
+then reads 0xfff0 type zones, creates none, and panics in
+kalloc_type_init_sig_eq() ("zone 0 isn't in the zone_array").  xnu-12377 has
+the same code and widens the array to 35 for its unit-test build only.
+
+The bound is now applied where the numbers are produced: a size class keeps at
+most KT_ZONES_FOR_SIZE - 1 zones, and the surplus counts as wasted.
+The surplus is taken from the type zones first, then from the signature
+zones.  Kernels that never reach the bound are unaffected.
+
+Rebased onto xnu-12377.121.6: xnu-12377 names the array size
+KT_ZONES_FOR_SIZE_SIZE (32, 35 in its unit-test build) and defines it after
+kalloc_type_apply_policy(); the array and its assert keep Apple's name, and
+the bound of the policy keeps its own KT_ZONES_FOR_SIZE (32), documented as
+that same size.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/kern/kalloc.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
+index 74b028f..7981ece 100644
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -154,6 +154,14 @@ static const uint16_t kt_zone_cfg[] = {
+ 
+ #define MAX_K_ZONE(kzc) (uint32_t)(sizeof(kzc) / sizeof(kzc[0]))
+ 
++/*
++ * Zones a size class can receive from kalloc_type_apply_policy().  The last one
++ * is the shared zone, the others are split between signatures and types.  It is
++ * KT_ZONES_FOR_SIZE_SIZE of the kernel build, the size of the array
++ * kalloc_type_create_zones_fixed() receives them in (defined further down).
++ */
++#define KT_ZONES_FOR_SIZE 32
++
+ /*
+  * kalloc_type callsites are assigned a zone during early boot. They
+  * use the dlut[] (direct lookup table), indexed by size normalized
+@@ -1552,6 +1560,28 @@ kalloc_type_apply_policy(
+ 	    kt_zones_type, zbudget_type, 0);
+ 	kalloc_type_redistribute_budget(freq_total_list, kt_zones_type);
+ 
++	/*
++	 * kalloc_type_create_zones_fixed() receives the zones of a size class in an
++	 * array of KT_ZONES_FOR_SIZE entries.  How many a size class gets is a share
++	 * of the budget, proportionally to the signatures and types the kernel was
++	 * built with: a kernel whose types crowd one size class can be handed more
++	 * than fits.  What does not fit is left unused.
++	 */
++	for (uint16_t i = 0; i < MAX_K_ZONE(kt_zone_cfg); i++) {
++		uint16_t zones = kt_zones_sig[i] + kt_zones_type[i];
++
++		if (zones <= KT_ZONES_FOR_SIZE - 1) {
++			continue;
++		}
++
++		uint16_t over = zones - (KT_ZONES_FOR_SIZE - 1);
++		uint16_t from_types = MIN(over, kt_zones_type[i]);
++
++		kt_zones_type[i] -= from_types;
++		kt_zones_sig[i] -= over - from_types;
++		wasted_zones += over;
++	}
++
+ 	/*
+ 	 * Print stats when KT_OPTIONS_DEBUG boot-arg present
+ 	 */
+-- 
+2.52.0
+

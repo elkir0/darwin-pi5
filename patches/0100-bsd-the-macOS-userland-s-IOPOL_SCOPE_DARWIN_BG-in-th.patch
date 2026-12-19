@@ -1,0 +1,59 @@
+From 26ee049195c484282a8ddd5a04dae048e7f8c022 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 15:34:36 -0400
+Subject: [PATCH] bsd: the macOS userland's IOPOL_SCOPE_DARWIN_BG, in the
+ variant built for it (M5)
+
+iopolicysys_disk() answers ENOTSUP to IOPOL_SCOPE_DARWIN_BG unless
+XNU_TARGET_OS_OSX is defined (bsd/kern/kern_resource.c:1759, "BG is always
+IOPOL_THROTTLE" elsewhere).  xpcproxy of macOS 13.5, which launchd runs to
+start every service that carries a background policy, calls
+setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_DARWIN_BG, IOPOL_THROTTLE) and
+asserts on a non-zero answer: on the first multi-user boot past the boot
+tasks, 46 xpcproxy processes died at that assertion (xpcproxy +0x5244, the
+os_crash after the cbnz at +0x4dc0), and with them the service each was
+starting.
+
+The task-policy engine already carries the flavor on this platform
+(osfmk/kern/task_policy.c:1542, 1645).  The scope is now answered when the
+build passes DTV_KEXT_ABI_MACOSX=1, the variant of this port that is built
+for a macOS userland; XNU_TARGET_OS_OSX is still not defined, and the default
+build keeps the embedded answer: its exported set is unchanged (nm, diff empty).
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/kern/kern_resource.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/bsd/kern/kern_resource.c b/bsd/kern/kern_resource.c
+index bcba189..c357f29 100644
+--- a/bsd/kern/kern_resource.c
++++ b/bsd/kern/kern_resource.c
+@@ -2276,15 +2276,21 @@ iopolicysys_disk(struct proc *p __unused, int cmd, int scope, int policy, struct
+ 		break;
+ 
+ 	case IOPOL_SCOPE_DARWIN_BG:
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		/* We don't want this on platforms outside of macOS as BG is always IOPOL_THROTTLE */
+ 		error = ENOTSUP;
+ 		goto out;
+-#else /* !defined(XNU_TARGET_OS_OSX) */
++#else /* !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX) */
++		/*
++		 * DarwinTV: the kernel built for macOS's userland (DTV_KEXT_ABI_MACOSX=1, patches
++		 * 0095 on) answers this scope too.  xpcproxy of macOS 13.5 asserts that
++		 * setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_DARWIN_BG, IOPOL_THROTTLE) succeeds
++		 * for every service launchd starts with a background policy.
++		 */
+ 		thread = THREAD_NULL;
+ 		policy_flavor = TASK_POLICY_DARWIN_BG_IOPOL;
+ 		break;
+-#endif /* !defined(XNU_TARGET_OS_OSX) */
++#endif /* !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX) */
+ 
+ 	default:
+ 		error = EINVAL;
+-- 
+2.52.0
+

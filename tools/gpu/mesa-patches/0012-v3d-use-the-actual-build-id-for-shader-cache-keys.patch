@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Fri, 18 Dec 2026 16:30:00 -0400
+Subject: [PATCH 12/12] v3d: use the actual build ID for shader cache keys
+
+Taken from ProjectMalum (https://github.com/cam396/ProjectMalum),
+malum-metal/drm-xnu/mesa-patches/0004-v3d-handle-macho-shader-cache-build-id.patch.
+Copyright (c) 2026 cam396, MIT licence; the file it modifies is Mesa's,
+MIT as well. The hunk is theirs unchanged.
+
+On Darwin build_id_find_nhdr_for_addr() answers with the Mach-O LC_UUID,
+16 bytes, where v3d_disk_cache_init() asserts the 20 of an ELF
+--build-id=sha1 note and then formats 20 bytes out of it: a release
+build reads 4 bytes past the UUID into the next load command, and a
+missing note is a NULL dereference. Pad whatever ID there is to the
+key width with copy_build_id_to_sha1(), and leave the screen without a
+disk cache when there is none.
+
+DarwinTV builds Mesa with -Dshader-cache=disabled (scripts/build-mesa.sh),
+which compiles v3d_disk_cache.c out: this patch changes nothing in the
+library until the cache is turned on.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/v3d/v3d_disk_cache.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/gallium/drivers/v3d/v3d_disk_cache.c b/src/gallium/drivers/v3d/v3d_disk_cache.c
+index 83a29ce..4704c8c 100644
+--- a/src/gallium/drivers/v3d/v3d_disk_cache.c
++++ b/src/gallium/drivers/v3d/v3d_disk_cache.c
+@@ -54,10 +54,13 @@ void v3d_disk_cache_init(struct v3d_screen *screen)
+ {
+         const struct build_id_note *note =
+                 build_id_find_nhdr_for_addr(v3d_disk_cache_init);
+-        assert(note && build_id_length(note) == BUILD_ID_EXPECTED_HASH_LENGTH);
++        if (!note || !build_id_length(note) || build_id_length(note) > BLAKE3_KEY_LEN)
++                return;
+ 
+-        const uint8_t *id_sha1 = build_id_data(note);
+-        assert(id_sha1);
++        /* Darwin's build ID is the 16-byte Mach-O UUID. Pad the actual ID to
++         * the width the cache key formatter consumes, including on ELF. */
++        uint8_t id_sha1[BLAKE3_KEY_LEN];
++        copy_build_id_to_sha1(id_sha1, note);
+ 
+         char timestamp[BLAKE3_HEX_LEN];
+         _mesa_sha1_format(timestamp, id_sha1);
+-- 
+2.50.0

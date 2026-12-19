@@ -1,0 +1,127 @@
+From f2d63a434ee9915734d1deb1ec6ce49f3b7d8ea0 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 07:23:47 -0400
+Subject: [PATCH] bsd, osfmk: a call that returns holding a preemption disable
+ names itself (M2)
+
+M1 found the panic of its fifth boot (vm_fault() KERN_FAILURE from a user
+fault, sleh.c:1477) by hand: a system call returned to EL0 with the
+spinlock of an ipc_port held, the preemption level stayed raised, and
+the next user page the thread touched was refused -- with no trace of
+the call that caused it.  Three instrumented kernels were needed to put
+the name on syscall 428.
+
+That check lived in the bench builds alone.  It is now in the tree,
+behind the boot argument dtvpreempt=1, at both return paths:
+
+- the end of unix_syscall(), which names the number and the error;
+- after mach_syscall() returns, in handle_svc(), which names the trap.
+
+Each leak prints once -- the first DTV_PREEMPT_SHOWN of them -- with the
+call number, the level and the pid.  M2 adds stand-ins of its own (the
+root device's node, the launchd jobs), and a stand-in is where the next
+forgotten unlock will be.
+
+get_preemption_level() is declared in osfmk/arm/cpu_data.h, which the
+bsd include graph does not carry: the same one-line export patch 0087
+made for ipc_port_unlock().
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/dev/arm/systemcalls.c | 49 +++++++++++++++++++++++++++++++++++++++
+ osfmk/arm64/sleh.c        |  5 ++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 0906700..1abfbcd 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -44,6 +44,52 @@ extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
+ extern void
+ unix_syscall(struct arm_saved_state * regs, thread_t thread_act, struct proc * proc);
+ 
++#define DTV_PREEMPT_SHOWN 16
++
++/* DarwinTV (M2): also called from osfmk/arm64/sleh.c, after a Mach trap. */
++void dtv_check_preempt_level(const char *kind, int number);
++
++/* osfmk/arm/cpu_data.h declares it, and the bsd include graph does not carry
++ * that header; the same one-line export patch 0087 made for ipc_port_unlock(). */
++extern int get_preemption_level(void);
++
++/*
++ * DarwinTV (M2): a system call -- a Unix one or a Mach trap -- must not return
++ * to EL0 with a preemption disable still raised.  vm_fault() refuses a user
++ * fault at that level by design (osfmk/vm/vm_fault.c, "we're leaking
++ * preemption disables somewhere in the kernel"), and the panic then lands on
++ * the next user page the thread touches, naming nothing: that is how patch
++ * 0087's unlocked port was found, three instrumented kernels later.  Off
++ * unless dtvpreempt=1, and the first DTV_PREEMPT_SHOWN leaks are named with
++ * their call number, their pid and the level.  M2 adds stand-ins for the
++ * audit subsystem, so the check stays in the bench kernels.
++ */
++void
++dtv_check_preempt_level(const char *kind, int number)
++{
++	static int state;
++	static unsigned int shown;
++	int level;
++
++	if (__improbable(state == 0)) {
++		int value = 0;
++
++		state = PE_parse_boot_argn("dtvpreempt", &value, sizeof(value)) && value ? 2 : 1;
++	}
++	if (state != 2) {
++		return;
++	}
++	level = get_preemption_level();
++	if (level == 0) {
++		return;
++	}
++	if (shown < DTV_PREEMPT_SHOWN) {
++		shown++;
++		printf("dtv preempt: %s %d returned with level %d, pid %d\n",
++		    kind, number, level, proc_pid(current_proc()));
++	}
++}
++
+ static int      arm_get_syscall_args(uthread_t, struct arm_saved_state *, const struct sysent *);
+ static int      arm_get_u32_syscall_args(uthread_t, arm_saved_state32_t *, const struct sysent *);
+ static void     arm_prepare_u32_syscall_return(const struct sysent *, arm_saved_state_t *, uthread_t, int);
+@@ -225,6 +271,9 @@ skip_syscall:
+ 	}
+ 
+ 	uthread_assert_zero_proc_refcount(uthread);
++
++	/* DarwinTV (M2): name a call that returns holding a preemption disable. */
++	dtv_check_preempt_level("syscall", code);
+ }
+ 
+ void
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 442ca44..298e2d0 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1179,6 +1179,9 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused
+ 	}
+ }
+ 
++/* DarwinTV (M2): bsd/dev/arm/systemcalls.c; a Unix call and a Mach trap both. */
++extern void dtv_check_preempt_level(const char *kind, int number);
++
+ #if !defined(HAS_APPLE_PAC)
+ /*
+  * DarwinTV (M2): what the EL0 fallback emulates, counted by class.  Off unless
+@@ -2955,6 +2958,8 @@ handle_svc(arm_saved_state_t *state)
+ 		/* Counting perhaps better in the handler, but this is how it's been done */
+ 		thread->syscalls_mach++;
+ 		mach_syscall(state);
++		/* DarwinTV (M2): the Mach path leaks a preemption disable the same way. */
++		dtv_check_preempt_level("mach trap", -trap_no);
+ 	} else {
+ 		/* Counting perhaps better in the handler, but this is how it's been done */
+ 		thread->syscalls_unix++;
+-- 
+2.52.0
+

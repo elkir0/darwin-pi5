@@ -1,0 +1,98 @@
+From 4a85eb497cdc5f651de8d0cd1ea24e1d928e424e Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:29:03 -0400
+Subject: [PATCH] bsd: AMFI answers csops with the XML entitlements and refuses
+ the DER ones
+
+Upstream: ios-sweet 0025, "sweet-builtin-amfi-no-entitlements", which
+declares sweet_amfi_entitlements_get_transmuted answering false, and 0035,
+"sweet-amfi-entitlements-platform-binaries", which gives get_xml its copy
+(dipa-studio/ios-sweet, at 45263be), MIT, Copyright (c) 2026
+dipa-studio: bsd/kern/sweet_amfi.c.  For this tree: bsd/kern/amfi_static.c.
+
+The interface of 0029 and 0047 fills three of the five members of the AMFI
+table that the kernel calls on a signature that carries entitlements:
+OSEntitlements_invalidate, OSEntitlements_asdict and the queries.  The two
+it leaves null are the two that csops_internal() (bsd/kern/kern_proc.c)
+calls on such a process: CS_OPS_ENTITLEMENTS_BLOB asks
+amfi->OSEntitlements_get_xml for the XML, and CS_OPS_DER_ENTITLEMENTS_BLOB,
+when the signature carries no DER blob, amfi->OSEntitlements_get_transmuted
+for its DER form.  A call through either is a jump to address 0.  The
+object of 0047 (DtvEntitlements) already holds a copy of the XML for the
+first: dtv_entitlements_copy_xml() was declared there and never called.
+
+For BCM2712 and tvOS: the table gives OSEntitlements_get_xml a copy of the
+XML (kalloc_data; csops frees it with the length of the blob) and
+OSEntitlements_get_transmuted a function that answers false: nothing of
+CoreEntitlements is in this kernel to turn the XML into DER, so csops
+returns what csblob_get_der_entitlements() found, as for a process that
+carries no entitlement, instead of faulting.
+
+Under QEMU (virt machine), 2026-12-07, the root read-write (0057):
+without this change, the boot ends at its 331st second by "Kernel
+instruction fetch abort at pc 0x0, lr 0xfffffff0075edb90" (csops_internal
++0x710: the blr through the member at +0x20 of the table), as accountsd
+dies of SIGABRT (log qemu_20261207-s3d-d6-a.log, 16484).  With it, and a
+trace of the two hooks that is not in this commit, a boot of 421 s (21335
+lines) ends by the timeout: "amfi: swcd asks the xml entitlements" twice
+at 00:05:48, and nothing asks the DER form in the boot
+(qemu_20261207-s3d-d7-a.log).  Without the trace, three boots of 420 to
+1000 s end by the timeout (qemu_20261207-s3d-d8-a.log, -d8-b.log,
+-d8-c.log).
+On the board: pending.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/kern/amfi_static.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index f1b0a5c..520a091 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -128,6 +128,33 @@ amfi_static_object_proc(const proc_t proc, const char *entitlement_name,
+ 	return amfi_static_object(dtv_proc_entitlements(proc), entitlement_name, entitlement_object);
+ }
+ 
++/*
++ * csops(CS_OPS_ENTITLEMENTS_BLOB) asks the interface for the XML of the
++ * entitlements: a kalloc_data copy, which the caller frees (blob length).
++ * Without it, csops_internal() calls a null pointer (bsd/kern/kern_proc.c).
++ */
++static bool
++amfi_static_get_xml(void *osentitlements, CS_GenericBlob **blob)
++{
++	return dtv_entitlements_copy_xml(osentitlements, blob);
++}
++
++/*
++ * csops(CS_OPS_DER_ENTITLEMENTS_BLOB) asks the interface for the DER form of
++ * the entitlements when the signature carries none (bsd/kern/kern_proc.c):
++ * the work of Apple's AMFI kext, which is not in this kernel, and of the
++ * CoreEntitlements it does not carry either.  This interface holds the XML
++ * only, so it answers false: csops_internal() then returns what
++ * csblob_get_der_entitlements() found, as for a process without entitlements,
++ * and nothing is called through a null pointer.  ios-sweet 0025 answers the
++ * same, and 0035 keeps it (bsd/kern/sweet_amfi.c).
++ */
++static bool
++amfi_static_get_transmuted(__unused void *osentitlements, __unused const CS_GenericBlob **blob)
++{
++	return false;
++}
++
+ static const OSEntitlementsInterface_t amfi_static_entitlements_interface = {
+ 	.version = OSENTITLEMENTS_INTERFACE_VERSION,
+ 	.adjustContextWithoutMonitor = amfi_static_adjust,
+@@ -142,6 +169,8 @@ static const OSEntitlementsInterface_t amfi_static_entitlements_interface = {
+ static const amfi_t amfi_without_kext = {
+ 	.OSEntitlements_invalidate = amfi_static_invalidate,
+ 	.OSEntitlements_asdict = amfi_static_asdict,
++	.OSEntitlements_get_transmuted = amfi_static_get_transmuted,
++	.OSEntitlements_get_xml = amfi_static_get_xml,
+ 	.OSEntitlements = amfi_static_entitlements_interface,
+ };
+ 
+-- 
+2.52.0
+

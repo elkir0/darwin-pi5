@@ -1,0 +1,117 @@
+From d7a2a04abc9d125b8c76209a878a4251dbfb464e Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 01:49:14 -0400
+Subject: [PATCH] mockfs: build it for BCM2837 and BCM2712, fix three build
+ errors
+
+mockfs (bsd/miscfs/mockfs) is the file system of one executable: the
+root directory, its "sbin", and "sbin/launchd", the file being the
+whole content of the block device the file system is mounted from.
+It is the only file system of this tree with a vfc_mountroot hook,
+the only kind vfs_mountroot() can mount as root, and the boards that
+boot without kexts have no file system kext to do it instead.  Their
+root is a memory device: IOFindBSDRoot() makes /chosen/memory-map
+RAMDisk into /dev/md0 and takes it as root under rd=md0.
+
+config/MASTER lists MOCKFS under the attribute nos_arm_pmap, which
+BCM2837 and BCM2712 alone list (MASTER.arm64.bcm2837 and
+MASTER.arm64.bcm2712).  The other boards' configurations do not
+change: SETUP/config/doconf, run for bcm2712, bcm2837 and t8120,
+emits the option for the first two only.  A #if defined(SOC_CONFIG_...)
+block in MASTER would not do: doconf's unifdef leaves a conditional
+on a macro it was not given in place, so every board would get the
+option.
+
+The file system could not be compiled as published; three lines:
+
+  mockfs_fsnode.c:88 and :157 pass mockfs_fsnode_t to kalloc_type()
+    and kfree_type().  That is a typedef of a pointer; the type the
+    macros size and check is struct mockfs_fsnode.  kfree_type()
+    fails its static assertion, and kalloc_type() gives an
+    incompatible pointer.  Both now name the struct.
+
+  mockfs_vnops.c:411 casts vn_default_error, int (*)(void), straight
+    to VOPFUNC, int (*)(void *): an error for clang.  It now goes
+    through (void *), as routefs_ops.c:509 does.
+
+Under QEMU (virt machine) with a RAM disk holding one program, the
+boot gets to the root: "Added memory device md0/rmd0 ... BSD root:
+md0, major 1, minor 0", and bsd_init() mounts it and stops at the
+data abort in IOSecureBSDRoot() that follows, which the next patch
+takes.
+
+Built on xnu-12377.121.6: a fourth line, mockfs_vnops.c:337, passes the
+size_t a_size to the int size of cluster_pagein() (-Wshorten-64-to-32,
+which patch 0002 no longer hides).  It is cast to int, as msdosfs's
+pagein does; a page-in is bounded by its UPL.
+
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/miscfs/mockfs/mockfs_fsnode.c | 4 ++--
+ bsd/miscfs/mockfs/mockfs_vnops.c  | 4 ++--
+ config/MASTER                     | 5 ++++-
+ 3 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/miscfs/mockfs/mockfs_fsnode.c b/bsd/miscfs/mockfs/mockfs_fsnode.c
+index e000126..a470fc8 100644
+--- a/bsd/miscfs/mockfs/mockfs_fsnode.c
++++ b/bsd/miscfs/mockfs/mockfs_fsnode.c
+@@ -85,7 +85,7 @@ mockfs_fsnode_create(mount_t mp, uint8_t type, mockfs_fsnode_t * fsnpp)
+ 		goto done;
+ 	}
+ 
+-	*fsnpp = kalloc_type(mockfs_fsnode_t, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++	*fsnpp = kalloc_type(struct mockfs_fsnode, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 	(*fsnpp)->size = new_size;
+ 	(*fsnpp)->type = type;
+ 	(*fsnpp)->mnt = mp;
+@@ -154,7 +154,7 @@ mockfs_fsnode_destroy(mockfs_fsnode_t fsnp)
+ 		}
+ 	}
+ 
+-	kfree_type(mockfs_fsnode_t, fsnp);
++	kfree_type(struct mockfs_fsnode, fsnp);
+ done:
+ 	return rvalue;
+ }
+diff --git a/bsd/miscfs/mockfs/mockfs_vnops.c b/bsd/miscfs/mockfs/mockfs_vnops.c
+index 5dbbbc6..1497536 100644
+--- a/bsd/miscfs/mockfs/mockfs_vnops.c
++++ b/bsd/miscfs/mockfs/mockfs_vnops.c
+@@ -334,7 +334,7 @@ mockfs_pagein(struct vnop_pagein_args * ap)
+ 		panic("mockfs_pagein called for a memory-backed device");
+ 	}
+ 
+-	return cluster_pagein(ap->a_vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, ap->a_size, fsnode->size, ap->a_flags);
++	return cluster_pagein(ap->a_vp, ap->a_pl, ap->a_pl_offset, ap->a_f_offset, (int)ap->a_size, fsnode->size, ap->a_flags);
+ }
+ 
+ /*
+@@ -408,7 +408,7 @@ mockfs_blockmap(struct vnop_blockmap_args * ap)
+ 
+ int(**mockfs_vnodeop_p)(void *);
+ const struct vnodeopv_entry_desc mockfs_vnodeop_entries[] = {
+-	{ .opve_op = &vnop_default_desc, .opve_impl = (VOPFUNC) vn_default_error }, /* default */
++	{ .opve_op = &vnop_default_desc, .opve_impl = (VOPFUNC)(void *)vn_default_error }, /* default */
+ 	{ .opve_op = &vnop_lookup_desc, .opve_impl = (VOPFUNC) mockfs_lookup }, /* lookup */
+ 	{ .opve_op = &vnop_create_desc, .opve_impl = (VOPFUNC) err_create },/* create */
+ 	{ .opve_op = &vnop_open_desc, .opve_impl = (VOPFUNC) err_open }, /* open */
+diff --git a/config/MASTER b/config/MASTER
+index 1b97480..743d018 100644
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -111,7 +111,10 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
+ #
+ #	4.4 filesystems
+ #
+-options		MOCKFS		# Boot from an executable	# <mockfs>
++#   mockfs is also for BCM2837 and BCM2712, which boot without kexts and so
++#   without a file system kext: their root is a memory device that holds one
++#   executable.  nos_arm_pmap is the attribute those two boards alone list.
++options		MOCKFS		# Boot from an executable	# <mockfs,nos_arm_pmap>
+ options		FIFO		# fifo support			# <fifo>
+ options		FDESC		# fdesc_fs support		# <fdesc>
+ options		DEVFS		# devfs support			# <devfs>
+-- 
+2.52.0
+

@@ -1,0 +1,126 @@
+From 5cb3a5cb59ccbca295b849306201f3d8efcf40e8 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 14 Dec 2026 12:48:53 -0400
+Subject: [PATCH] osfmk/ipc: without a message filter, a check-in to a service
+ has nothing to check, under the permissive profile (L9)
+
+libxpc asks mach_port_is_connection_for_service() of every check-in to a
+launchd service, to know that the connection port derives from the
+listener's.  xnu-12377 answers KERN_NOT_SUPPORTED while no Mach message
+filter is registered (mach_msg_filter_at_least()), and the filter is the
+Sandbox kext's, which the macOS variant of this kernel does not load.
+libxpc takes the error for a forged check-in: "Failed to verify check-in
+connection port was derived from the listener connection port (kr=46,
+sandbox_message_filter_id=#0)", then "Bogus check-in attempt. Ignoring.",
+and the server ignores its client, whose connection is interrupted.  Read
+from the guest's log harvested after the boot (patch 0130) and decoded with
+format strings made from macOS's own files: 192873 such lines in m27-b57
+and 91256 in m27-b58 (cfprefsd, remoted, powerd, opendirectoryd,
+containermanagerd_system, runningboardd, tccd), behind logd that cannot
+reach logd_helper, opendirectoryd's membership clients ("memberd is not
+reachable", Q140) and RunningBoard's handshake ("Handshake failed with
+error: NSCocoaErrorDomain Code=4101", Q142).
+
+In the macOS variant (DARWIN_TV_KEXT_ABI_MACOSX) under dtv_permissive=1,
+the permissive development profile of ADR 0019, the function answers as it
+does for a service port without a sandbox label: the service port is
+translated and checked as before (KERN_INVALID_CAPABILITY if it is not a
+service port), the policy is 0, nothing else is checked.  It says so once
+on the console.  Without dtv_permissive=1, and in every other build, the
+answer is KERN_NOT_SUPPORTED as before.  A row of docs/security-debt.md in
+the repository: it is raised once Apple's Sandbox kext is loaded and
+registers its filter.
+
+Under QEMU (virt, 13 GiB), 2026-12-14: the line "dtv:
+mach_port_is_connection_for_service with no message filter registered:
+nothing to check, ..., permissive (ADR 0019)", then 0 bogus check-ins and 0
+handshake failures, "Handshake successful with 105" (m27-b59); the guest's
+logd_helper writes its uuidtext store itself; without the lab workaround
+of Q140, opendirectoryd's membership answers and WindowServer gets its
+per-user directories (m27-b60).
+On the board: pending.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/ipc/mach_port.c | 42 +++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
+index 7ef6a22..d6f68a4 100644
+--- a/osfmk/ipc/mach_port.c
++++ b/osfmk/ipc/mach_port.c
+@@ -2943,6 +2943,27 @@ mach_port_swap_guard(
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* osfmk/kern/dtv_permissive.c */
++extern int dtv_permissive_on(void);
++
++/*
++ * mach_port_is_connection_for_service() without a message filter, under the
++ * permissive profile of ADR 0019: said once on the console.
++ */
++static void
++dtv_ipc_no_filter_announce(void)
++{
++	static int announced;
++
++	if (!announced) {
++		announced = 1;
++		printf("dtv: mach_port_is_connection_for_service with no message filter registered: "
++		    "nothing to check, as for a service port without a sandbox label, permissive (ADR 0019)\n");
++	}
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ kern_return_t
+ mach_port_is_connection_for_service(
+ 	ipc_space_t space,
+@@ -2955,6 +2976,7 @@ mach_port_is_connection_for_service(
+ 	mach_port_t connection_port;
+ 	struct ipc_conn_port_label *service_port_sblabel = NULL;
+ 	struct ipc_conn_port_label *conn_port_sblabel = NULL;
++	bool no_filter = false;
+ 
+ 	kern_return_t ret;
+ 
+@@ -2971,7 +2993,25 @@ mach_port_is_connection_for_service(
+ 	}
+ 
+ 	if (!mach_msg_filter_at_least(MACH_MSG_FILTER_CALLBACKS_VERSION_1)) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		/*
++		 * The message filter is the Sandbox kext's, and the macOS variant of this
++		 * kernel loads no Sandbox.  libxpc asks this of every check-in to a
++		 * launchd service, and takes KERN_NOT_SUPPORTED for a forged check-in
++		 * ("Bogus check-in attempt. Ignoring."): the server ignores its client,
++		 * whose connection is interrupted (logd_helper, cfprefsd, opendirectoryd's
++		 * membership, runningboardd's handshake; m27-b57, Q140, Q142, Q143).
++		 * Under the permissive profile the answer is that of a service port without
++		 * a sandbox label, below: nothing to check, once the service port is checked.
++		 */
++		if (!dtv_permissive_on()) {
++			return KERN_NOT_SUPPORTED;
++		}
++		no_filter = true;
++		dtv_ipc_no_filter_announce();
++#else
+ 		return KERN_NOT_SUPPORTED;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
+ 
+ 	ret = ipc_port_translate_receive(space, service_port_name, &service_port);
+@@ -2986,7 +3026,7 @@ mach_port_is_connection_for_service(
+ 	}
+ 
+ 	/* Port is locked and active */
+-	service_port_sblabel = label.iol_service->ispl_sblabel;
++	service_port_sblabel = no_filter ? NULL : label.iol_service->ispl_sblabel;
+ 	if (service_port_sblabel) {
+ 		mach_msg_filter_retain_sblabel_callback(service_port_sblabel);
+ 	}
+-- 
+2.52.0
+

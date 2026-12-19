@@ -1,0 +1,14 @@
+# Lab directories of the macOS 27 root (guest paths).
+# logd keeps format strings there (it opens uuidtextdir_fd); the Data template has no such directory.
+/private/var/db/uuidtext
+# the Data template has both (root:wheel 0755) and the closure's list had neither: the system keychain is made
+# in the first (systemkeychain -C), the account's com.apple.loginwindow.plist goes in the second
+# (tools.rootimage.account, scripts/mkroot-macos.sh --account)
+/Library/Keychains
+/Library/Preferences
+# the directories of the default wallpaper's files (lab/paths.txt)
+/System/Library/Wallpapers/.default
+/System/Library/Desktop Pictures
+# the directories of coreduetd's event streams (lab/paths.txt)
+/System/Library/DuetKnowledgeBase
+/System/Library/DuetKnowledgeBase/Events

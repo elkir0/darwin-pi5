@@ -1,0 +1,3 @@
+blank_issues_enabled: false
+# Contact links (documentation, private security advisories) are added when the repository has a
+# public address; until then SECURITY.md says how to report.

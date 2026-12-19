@@ -1,0 +1,48 @@
+From 5bc0829cd072e50c0f5119861817f01b4632d7e8 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 17:20:51 -0400
+Subject: [PATCH] bsd: the macOS variant publishes
+ security.mac.lockdown_mode_state_public (M27)
+
+macOS 27's libsystem_darwin reads the Lockdown Mode state under the name
+security.mac.lockdown_mode_state_public (os_lockdown_mode_enabled), and
+launchd stops the boot when that read fails.  xnu-12377 publishes the state
+only as security.mac.lockdown_mode_state.  macOS 27.0.1 publishes both, the
+public one as an integer (`sysctl -t`).
+
+The macOS variant (DARWIN_TV_KEXT_ABI_MACOSX) publishes the same read-only
+integer under the second name.  Nothing else changes: the state is still read
+from NVRAM by lockdown_mode_init(), and it cannot be written through either
+name.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ bsd/kern/lockdown_mode.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
+index 1c104b3..33d5e0f 100644
+--- a/bsd/kern/lockdown_mode.c
++++ b/bsd/kern/lockdown_mode.c
+@@ -40,6 +40,17 @@ int lockdown_mode_state = 0;
+ SYSCTL_DECL(_security_mac);
+ SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DarwinTV, the macOS 27 route: macOS 27's libsystem_darwin reads the state
++ * under this name (os_lockdown_mode_enabled), and launchd stops the boot
++ * without it.  xnu-12377 publishes only the name above; this is the same
++ * read-only integer under the second name, as macOS 27.0.1 publishes both
++ * (`sysctl -t security.mac.lockdown_mode_state_public`: integer).
++ */
++SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ __startup_func
+ void
+ lockdown_mode_init(void)
+-- 
+2.52.0
+

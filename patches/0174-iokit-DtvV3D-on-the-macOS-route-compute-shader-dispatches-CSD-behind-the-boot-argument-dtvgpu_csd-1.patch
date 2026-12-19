@@ -1,0 +1,568 @@
+From eb6231090422c90828dd3b9100892633cad734b2 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 18 Dec 2026 13:51:03 -0400
+Subject: [PATCH] iokit: DtvV3D on the macOS route: compute shader dispatches
+ (CSD) behind the boot argument dtvgpu_csd=1
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+macOS kext ABI only (DARWIN_TV_KEXT_ABI_MACOSX); the default target is unchanged (unifdef -UDARWIN_TV_KEXT_ABI_MACOSX
+of each file equals the same of HEAD).
+
+WindowServer's compute work (blurs, glass) was refused because DtvV3D answered DRM_V3D_PARAM_SUPPORTS_CSD = 0, so
+Mesa's v3d installs no compute hook. dtv_v3d_hw_submit_csd() follows Linux's v3d driver and ProjectMalum's kext (MIT,
+Cam396: malum-kext/v3d71_hw.cpp submit_csd_locked): invalidate the caches and clear a stale CSD_DONE, write
+QUEUED_CFG1..6, CFG7 = 0, then CFG0 to start the job, wait for CSD_DONE (polling or interrupt, 2 s bound), flush the
+TMU write combiner and clean L2T; a dispatch with no workgroup is not started; faults follow 0173 (a 500 ms grace,
+then EIO, or a timeout with a reset). Selector 9 takes Mesa's drm_v3d_submit_csd (88 bytes) with its BO list and logs
+one `dtv gpu: csd job #N …` line per job. SUPPORTS_CSD answers 1 only with dtvgpu_csd=1; on V3D 7.1 iprev 10
+(HUB_IDENT3 0x00020a10) cfg[4] counts the batches (revision 6 and later, as Linux, Mesa and Malum). Register offsets
+are cited to Linux's v3d_regs.h in dtv_v3d_hw.h.
+
+Signed-off-by: x <x@x>
+---
+ iokit/Kernel/arm/DtvV3D.cpp    | 145 +++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_abi.h |   8 ++
+ iokit/Kernel/arm/dtv_v3d_drm.h |  23 +++++
+ iokit/Kernel/arm/dtv_v3d_hw.c  | 176 +++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.h  |  72 ++++++++++++++
+ 5 files changed, 424 insertions(+)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 7e34ba9..fa4f3fc 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -582,6 +582,10 @@ class DtvV3D : public IOService
+ 	uint64_t           fSubmits;            /* submissions (fJobLock) */
+ 	uint64_t           fImportSubmits;      /* of them, those naming an imported surface */
+ 	uint64_t           fFlushedBytes;       /* bytes cleaned and invalidated for them */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint64_t           fCsdJobs;            /* compute dispatches (fJobLock) */
++	uint64_t           fCsdFailed;          /* of them, those that did not answer 0 */
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	void setupFramebuffer(void);
+ 	void setupIrq(void);
+@@ -600,6 +604,9 @@ class DtvV3D : public IOService
+ 	IOReturn freeBO(DtvV3DUserClient *client, uint32_t handle);
+ 	IOReturn getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args);
+ 	IOReturn submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	IOReturn submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	int copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64_t *tfu_ns);
+ 	IOReturn waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args);
+ 	IOReturn openFB(struct dtv_v3d_fb *out);
+@@ -815,6 +822,17 @@ DtvV3D::start(IOService *provider)
+ 	} else {
+ 		IOLog("dtv gpu: polling mode (dtvgpu_irq=0)\n");
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	{
++		/* Compute shaders (DTV_V3D_SEL_SUBMIT_CSD, SUPPORTS_CSD 1) only when
++		 * asked: without dtvgpu_csd=1 the service answers as it always did. */
++		uint32_t csd = 0;
++		PE_parse_boot_argn("dtvgpu_csd", &csd, sizeof(csd));
++		fCsdJobs = 0;
++		fCsdFailed = 0;
++		dtv_v3d_hw_set_csd(&dtv_v3d_hw_state, csd != 0);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	setupFramebuffer();
+ 
+@@ -1334,6 +1352,121 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	}
+ 	return dtv_v3d_status_to_ioreturn(rc);
+ }
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* csd job lines already logged this boot: those that answered 0, and the others */
++static volatile SInt32 dtv_v3d_csd_logged;
++static volatile SInt32 dtv_v3d_csd_failed_logged;
++
++/*
++ * A synchronous compute dispatch (DTV_V3D_SEL_SUBMIT_CSD), only under
++ * dtvgpu_csd=1. As submitCL: the imported surfaces bo_handles names are cleaned
++ * and invalidated around the job; after an MMU violation the job is waited for,
++ * the violation placed against the BO table, and the GPU reset if the job did
++ * not end. One line per job (dtv_v3d_may_log's bound, failures counted apart),
++ * and a line of totals every DTV_V3D_LOG_SUBMITS_EVERY jobs.
++ */
++IOReturn
++DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args)
++{
++	uint32_t count = args->bo_handle_count;
++	uint32_t *handles = NULL;
++	vm_size_t handles_size = 0;
++	uint32_t imports = 0;
++	uint32_t imports_after = 0;
++	uint32_t vios;
++	uint64_t took_us, jobs, failed;
++	bool reset;
++	bool last = false;
++	char name[24];
++	int rc;
++
++	if (!dtv_v3d_hw_state.csd_enabled) {
++		return kIOReturnUnsupported;
++	}
++	if (count > DTV_V3D_MAX_BOS) {
++		return kIOReturnBadArgument;
++	}
++	if (count > 0) {
++		handles_size = (vm_size_t)count * sizeof(uint32_t);
++		handles = (uint32_t *)IOMallocData(handles_size);
++		if (handles == NULL) {
++			return kIOReturnNoMemory;
++		}
++		if (args->bo_handles == 0 ||
++		    copyin((user_addr_t)args->bo_handles, handles, handles_size) != 0) {
++			IOFreeData(handles, handles_size);
++			return kIOReturnBadArgument;
++		}
++	}
++
++	IOLockLock(fJobLock);
++	if (count > 0) {
++		(void)flushImports(client, handles, count, &imports);
++	}
++	rc = dtv_v3d_hw_submit_csd(&dtv_v3d_hw_state, args);
++	vios = dtv_v3d_hw_state.job_vios;
++	took_us = dtv_v3d_hw_state.csd_last_us;
++	reset = dtv_v3d_hw_state.reset_wanted;
++	if (vios != 0u || reset) {
++		/* As submitCL: the table stays still while the violation is placed, and no
++		 * map or unmap flushes the MMU while the reset programs it again. */
++		IOLockLock(fBoLock);
++		if (vios != 0u) {
++			dtv_v3d_attribute_violation(client, dtv_v3d_hw_state.job_vio_addr,
++			    dtv_v3d_hw_state.job_vio_id, vios, handles, count, rc);
++		}
++		if (reset) {
++			(void)dtv_v3d_hw_reset(&dtv_v3d_hw_state);
++		}
++		IOLockUnlock(fBoLock);
++	}
++	if (imports > 0) {
++		(void)flushImports(client, handles, count, &imports_after);
++	}
++	jobs = ++fCsdJobs;
++	if (rc != DTV_V3D_OK) {
++		fCsdFailed++;
++	}
++	failed = fCsdFailed;
++	IOLockUnlock(fJobLock);
++
++	if (handles != NULL) {
++		IOFreeData(handles, handles_size);
++	}
++
++	if (dtv_v3d_may_log(rc == DTV_V3D_OK ? &dtv_v3d_csd_logged : &dtv_v3d_csd_failed_logged,
++	    &last)) {
++		uint32_t wg_x = args->cfg[0] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT;
++		uint32_t wg_y = args->cfg[1] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT;
++		uint32_t wg_z = args->cfg[2] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT;
++		const char *what;
++
++		if (rc == DTV_V3D_OK) {
++			what = (wg_x == 0u || wg_y == 0u || wg_z == 0u) ?
++			    "not started (no workgroup)" : "done";
++		} else if (rc == DTV_V3D_ERR_IO && vios != 0u) {
++			what = "done after an mmu violation";
++		} else if (rc == DTV_V3D_ERR_TIMEOUT) {
++			what = reset ? "timeout, GPU reset" : "timeout";
++		} else {
++			what = reset ? "failed, GPU reset" : "failed";
++		}
++		proc_selfname(name, (int)sizeof(name));
++		IOLog("dtv gpu: csd job #%llu by %s: %ux%ux%u workgroups, cfg3 0x%08x, %u batches "
++		    "(cfg4 %u, iprev %u), shader 0x%08x uniforms 0x%08x, %u BOs: %s in %llu us, "
++		    "%u mmu violations (%d)%s\n", (unsigned long long)jobs, name, wg_x, wg_y, wg_z,
++		    args->cfg[3], dtv_v3d_hw_csd_batches(&dtv_v3d_hw_state, args->cfg[4]),
++		    args->cfg[4], dtv_v3d_hw_state.csd_iprev, args->cfg[5], args->cfg[6], count,
++		    what, (unsigned long long)took_us, vios, rc, last ? " (then quiet)" : "");
++	}
++	if (jobs % DTV_V3D_LOG_SUBMITS_EVERY == 0) {
++		IOLog("dtv gpu: %llu csd jobs, %llu of them failed\n", (unsigned long long)jobs,
++		    (unsigned long long)failed);
++	}
++	return dtv_v3d_status_to_ioreturn(rc);
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+  * Whole-frame 1:1 copy between two single-plane 32-bit surfaces using the
+@@ -1847,6 +1980,18 @@ DtvV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 		args->scalarOutputCount = 0;
+ 		return dtv_v3d_copy_out(args, &req, sizeof(req));
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++	case DTV_V3D_SEL_SUBMIT_CSD: {
++		struct drm_v3d_submit_csd req;
++		IOReturn ret = dtv_v3d_copy_in(args, &req, sizeof(req));
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 0;
++		return fService->submitCSD(this, &req);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	default:
+ 		return kIOReturnUnsupported;
+diff --git a/iokit/Kernel/arm/dtv_v3d_abi.h b/iokit/Kernel/arm/dtv_v3d_abi.h
+index 1d6f3d5..a5d8382 100644
+--- a/iokit/Kernel/arm/dtv_v3d_abi.h
++++ b/iokit/Kernel/arm/dtv_v3d_abi.h
+@@ -89,6 +89,14 @@ enum dtv_v3d_selector {
+ 	 * surface has that ID; a kernel of version 1 answers
+ 	 * kIOReturnUnsupported. */
+ 	DTV_V3D_SEL_IMPORT_SURFACE = 8,
++	/* in: struct drm_v3d_submit_csd (Mesa's, unchanged), a compute shader
++	 * dispatch. Synchronous like DTV_V3D_SEL_SUBMIT_CL, with the same
++	 * bo_handles rule and kIOReturnTimeout bound; flags and perfmon_id 0.
++	 * Answered only by a kernel whose DRM_V3D_PARAM_SUPPORTS_CSD is 1 (the
++	 * macOS route under the boot argument dtvgpu_csd=1); every other kernel
++	 * answers kIOReturnUnsupported, which is also what a kernel without this
++	 * selector answers. */
++	DTV_V3D_SEL_SUBMIT_CSD = 9,
+ 	DTV_V3D_SEL_COUNT
+ };
+ 
+diff --git a/iokit/Kernel/arm/dtv_v3d_drm.h b/iokit/Kernel/arm/dtv_v3d_drm.h
+index ac38fa0..a4b5468 100644
+--- a/iokit/Kernel/arm/dtv_v3d_drm.h
++++ b/iokit/Kernel/arm/dtv_v3d_drm.h
+@@ -72,6 +72,29 @@ struct drm_v3d_submit_cl {
+ 	uint32_t pad;
+ 	uint64_t extensions;
+ };
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/**
++ * struct drm_v3d_submit_csd - ioctl argument for submitting a compute shader
++ * dispatch to the CSD (DRM_IOCTL_V3D_SUBMIT_CSD).
++ *
++ * cfg[0..6] are the values of the CSD's QUEUED_CFG0..6 registers, which the
++ * kernel writes unchanged (the CSD is behind the MMU). coef[] is unused.
++ * bo_handles points to bo_handle_count u32 handles of the BOs the job uses.
++ */
++struct drm_v3d_submit_csd {
++	uint32_t cfg[7];
++	uint32_t coef[4];
++	uint64_t bo_handles;
++	uint32_t bo_handle_count;
++	uint32_t in_sync;
++	uint32_t out_sync;
++	uint32_t perfmon_id;
++	uint64_t extensions;
++	uint32_t flags;
++	uint32_t pad;
++};
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /**
+  * struct drm_v3d_wait_bo - ioctl argument for waiting for
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 3c4b70b..01a3249 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -1071,12 +1071,21 @@ dtv_v3d_hw_get_param(struct dtv_v3d_hw *hw, struct drm_v3d_get_param *param)
+ 		param->value = 1u;
+ 		return DTV_V3D_OK;
+ 	case DRM_V3D_PARAM_SUPPORTS_TFU:
++#if !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	case DRM_V3D_PARAM_SUPPORTS_CSD:
++#endif /* !DARWIN_TV_KEXT_ABI_MACOSX */
+ 	case DRM_V3D_PARAM_SUPPORTS_PERFMON:
+ 	case DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT:
+ 	case DRM_V3D_PARAM_SUPPORTS_CPU_QUEUE:
+ 		param->value = 0u;
+ 		return DTV_V3D_OK;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	case DRM_V3D_PARAM_SUPPORTS_CSD:
++		/* dtv_v3d_hw_submit_csd() below, only under dtvgpu_csd=1: with 0, Mesa's
++		 * v3d installs no compute hook (v3d_screen.c has_csd). */
++		param->value = hw->csd_enabled ? 1u : 0u;
++		return DTV_V3D_OK;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	default:
+ 		return DTV_V3D_ERR_UNSUPPORTED;
+ 	}
+@@ -1606,6 +1615,173 @@ dtv_v3d_hw_reset(struct dtv_v3d_hw *hw)
+ 	return rc;
+ }
+ 
++/* --------------------------------------------------------------------------
++ * Synchronous compute shader dispatch (CSD, V3D 7.1)
++ * L/drivers/gpu/drm/v3d/v3d_sched.c:385-445 (v3d_csd_job_run)
++ * L/drivers/gpu/drm/v3d/v3d_submit.c:1204-1267 (a CSD job, then a cache-clean job)
++ * L/drivers/gpu/drm/v3d/v3d_gem.c:213-272 (v3d_clean_caches, v3d_invalidate_caches)
++ * L/drivers/gpu/drm/v3d/v3d_irq.c:132-133 (CSD_DONE ends the job)
++ *
++ * The register order and the cache maintenance around the job are also those of
++ * Cam396/ProjectMalum's submit_csd_locked() (malum-kext/v3d71_hw.cpp:595-632, MIT),
++ * which runs compute shaders on this board; an MMU violation is handled as in
++ * dtv_v3d_hw_submit_cl(): the job is waited for, then the caller places it and
++ * resets the GPU if the job did not end.
++ * -------------------------------------------------------------------------- */
++
++void
++dtv_v3d_hw_set_csd(struct dtv_v3d_hw *hw, bool enable)
++{
++	uint32_t ident3;
++
++	if (hw == NULL || !hw->started) {
++		return;
++	}
++	ident3 = hub_rd(hw, DTV_V3D_HUB_IDENT3);
++	hw->csd_iprev = (ident3 >> DTV_V3D_HUB_IDENT3_IPREV_SHIFT) & DTV_V3D_HUB_IDENT3_IPREV_MASK;
++	hw->csd_enabled = enable;
++	if (!enable) {
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: csd off (SUPPORTS_CSD answers 0; dtvgpu_csd=1 to run compute shaders)\n");
++		return;
++	}
++	hw->ops->log(hw->ctx,
++	    "dtv gpu: csd on (dtvgpu_csd=1): SUPPORTS_CSD answers 1; V3D %u.%u iprev %u "
++	    "(hub ident3 0x%08x), so cfg[4] counts %s\n",
++	    hw->ver / 10u, hw->ver % 10u, hw->csd_iprev, ident3,
++	    dtv_v3d_hw_csd_batches(hw, 1u) == 1u ?
++	    "the batches (revision 6 and later)" : "the batches minus 1 (before revision 6)");
++}
++
++uint32_t
++dtv_v3d_hw_csd_batches(const struct dtv_v3d_hw *hw, uint32_t cfg4)
++{
++	/* Mesa subtracts 1 when ver < 71 or (ver == 71 and rev < 6). */
++	if (hw->ver > 71u ||
++	    (hw->ver == 71u && hw->csd_iprev >= DTV_V3D_CSD_IPREV_EXACT_BATCHES)) {
++		return cfg4;
++	}
++	return cfg4 + 1u;
++}
++
++static void
++dtv_v3d_log_csd_state(struct dtv_v3d_hw *hw, const char *reason,
++    const struct drm_v3d_submit_csd *args)
++{
++	hw->ops->log(hw->ctx,
++	    "dtv gpu: csd %s: status=0x%08x cur_cfg4=%u (cfg4 %u, %u batches) id0=0x%08x "
++	    "id1=0x%08x cfg0=0x%08x cfg3=0x%08x cfg5=0x%08x cfg6=0x%08x "
++	    "sts(core=%08x hub=%08x) err=%08x\n",
++	    reason, core_rd(hw, DTV_V3D_CSD_STATUS), core_rd(hw, DTV_V3D_CSD_CURRENT_CFG4),
++	    args->cfg[4], dtv_v3d_hw_csd_batches(hw, args->cfg[4]),
++	    core_rd(hw, DTV_V3D_CSD_CURRENT_ID0), core_rd(hw, DTV_V3D_CSD_CURRENT_ID1),
++	    args->cfg[0], args->cfg[3], args->cfg[5], args->cfg[6],
++	    core_rd(hw, DTV_V3D_CORE_INT_STS), hub_rd(hw, DTV_V3D_HUB_INT_STS),
++	    core_rd(hw, DTV_V3D_ERR_STAT));
++}
++
++int
++dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *args)
++{
++	uint64_t t0;
++	uint64_t deadline_us;
++	uint32_t polls = 0u;
++	bool faulted = false;
++	int rc;
++
++	if (hw == NULL || !hw->started || args == NULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if (!hw->csd_enabled) {
++		return DTV_V3D_ERR_UNSUPPORTED;
++	}
++	/* As Linux: pad zero, no flag but the extension one, which needs extensions
++	 * this driver does not take (SUPPORTS_MULTISYNC_EXT, SUPPORTS_CPU_QUEUE: 0).
++	 * L/drivers/gpu/drm/v3d/v3d_submit.c:1218-1237 */
++	if (args->pad != 0u || args->flags != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if (args->perfmon_id != 0u) {
++		return DTV_V3D_ERR_UNSUPPORTED;
++	}
++
++	hw->job_vios = 0u;
++	hw->job_vio_id = 0u;
++	hw->job_vio_addr = 0u;
++	hw->csd_last_us = 0u;
++
++	/* A 0 in a workgroup count is 65536 to the CSD, but no workgroup to Mesa: such
++	 * a dispatch is not started. L/drivers/gpu/drm/v3d/v3d_sched.c:396-404 */
++	if ((args->cfg[0] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT) == 0u ||
++	    (args->cfg[1] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT) == 0u ||
++	    (args->cfg[2] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT) == 0u) {
++		return DTV_V3D_OK;
++	}
++
++	/* The caches the job reads through, invalidated: L/drivers/gpu/drm/v3d/v3d_sched.c:408.
++	 * A CSD_DONE left over would end the wait below at once. */
++	dtv_v3d_invalidate_caches(hw);
++	core_wr(hw, DTV_V3D_CORE_INT_CLR, DTV_V3D_CORE_IRQ_CSDDONE71);
++
++	t0 = hw->ops->now_us(hw->ctx);
++	deadline_us = t0 + (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL;
++
++	/* QUEUED_CFG1..6, CFG7 kept 0 (unused, as Linux keeps it), then CFG0, whose write
++	 * starts the job. L/drivers/gpu/drm/v3d/v3d_sched.c:425-438 */
++	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG1, args->cfg[1]);
++	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG2, args->cfg[2]);
++	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG3, args->cfg[3]);
++	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG4, args->cfg[4]);
++	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG5, args->cfg[5]);
++	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG6, args->cfg[6]);
++	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG7, 0u);
++	hw->ops->barrier(hw->ctx);
++	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG0, args->cfg[0]);
++
++	for (;;) {
++		uint32_t csts;
++
++		if (dtv_v3d_check_hub_errors(hw) != DTV_V3D_OK && !faulted) {
++			faulted = true;
++			deadline_us = dtv_v3d_fault_deadline(hw, deadline_us);
++		}
++
++		csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
++		if ((csts & DTV_V3D_CORE_IRQ_CSDDONE71) != 0u) {
++			core_wr(hw, DTV_V3D_CORE_INT_CLR, DTV_V3D_CORE_IRQ_CSDDONE71);
++			break;
++		}
++
++		if (hw->ops->now_us(hw->ctx) >= deadline_us) {
++			dtv_v3d_log_csd_state(hw, faulted ?
++			    "timeout after an mmu violation" : "timeout", args);
++			hw->reset_wanted = true;
++			return DTV_V3D_ERR_TIMEOUT;
++		}
++		if (dtv_v3d_use_irq(hw)) {
++			dtv_v3d_wait_irq(hw, false, DTV_V3D_CORE_IRQ_CSDDONE71);
++		} else {
++			polls++;
++			hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++		}
++	}
++	hw->csd_last_us = hw->ops->now_us(hw->ctx) - t0;
++
++	/* The shader's TMU writes reach memory before anything reads them: Linux's
++	 * cache-clean job after every CSD job. L/drivers/gpu/drm/v3d/v3d_submit.c:1260-1267,
++	 * L/drivers/gpu/drm/v3d/v3d_gem.c:213-245 */
++	rc = dtv_v3d_clean_caches(hw);
++	if (rc != DTV_V3D_OK) {
++		hw->reset_wanted = true;
++		return rc;
++	}
++	if (faulted) {
++		/* finished, after a violation it may have read or written past */
++		return DTV_V3D_ERR_IO;
++	}
++	return DTV_V3D_OK;
++}
++
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /* --------------------------------------------------------------------------
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 4ec7ec7..d5173e8 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -255,6 +255,43 @@ extern "C" {
+ #define DTV_V3D_PTB_BPOA            0x0308u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:341 */
+ #define DTV_V3D_PTB_BPOS            0x030cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:342 */
+ #define DTV_V3D_ERR_STAT            0x0f20u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:500 */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/*
++ * V3D 7.1 Compute Shader Dispatch (CSD), Core0 registers, and the hub's IP
++ * revision that decides how cfg[4] counts batches.
++ * L/drivers/gpu/drm/v3d/v3d_regs.h:57-58,407-474
++ * L/drivers/gpu/drm/v3d/v3d_drv.c:439 (rev = HUB_IDENT3.IPREV)
++ * L/drivers/gpu/drm/v3d/v3d_sched.c:385-445 (v3d_csd_job_run), 472-476
++ * M/src/broadcom/common/v3d_csd.h:27-41
++ * M/src/broadcom/common/v3d_device_info.c:107 (devinfo->rev)
++ * M/src/gallium/drivers/v3d/v3dx_draw.c:1528-1536 (cfg[4])
++ */
++#define DTV_V3D_HUB_IDENT3_IPREV_SHIFT 8u           /* L/drivers/gpu/drm/v3d/v3d_regs.h:57-58 */
++#define DTV_V3D_HUB_IDENT3_IPREV_MASK  0xffu
++#define DTV_V3D_CSD_STATUS          0x0900u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:407 */
++#define DTV_V3D_CSD_QUEUED_CFG0     0x0930u         /* ver >= 71: L/drivers/gpu/drm/v3d/v3d_regs.h:415 */
++#define DTV_V3D_CSD_QUEUED_CFG1     0x0934u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:421 */
++#define DTV_V3D_CSD_QUEUED_CFG2     0x0938u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:427 */
++#define DTV_V3D_CSD_QUEUED_CFG3     0x093cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:433 */
++#define DTV_V3D_CSD_QUEUED_CFG4     0x0940u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:445 */
++#define DTV_V3D_CSD_QUEUED_CFG5     0x0944u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:448 */
++#define DTV_V3D_CSD_QUEUED_CFG6     0x0948u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:451 */
++#define DTV_V3D_CSD_QUEUED_CFG7     0x094cu         /* V3D 7.x only: L/drivers/gpu/drm/v3d/v3d_regs.h:454 */
++#define DTV_V3D_CSD_CURRENT_CFG4    0x0968u         /* batches left: L/drivers/gpu/drm/v3d/v3d_regs.h:460 */
++#define DTV_V3D_CSD_CURRENT_ID0     0x0978u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:466 */
++#define DTV_V3D_CSD_CURRENT_ID1     0x097cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:474 */
++/* The workgroup count in bits 31..16 of cfg[0..2]; a 0 there is 65536 to the CSD.
++ * L/drivers/gpu/drm/v3d/v3d_regs.h:416-417,422-423,428-429; M/src/broadcom/common/v3d_csd.h:27 */
++#define DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT 16u
++/* cfg[3]: workgroups per supergroup in bits 11..8, workgroup size in bits 7..0.
++ * L/drivers/gpu/drm/v3d/v3d_regs.h:439-442; M/src/broadcom/common/v3d_csd.h:36-37 */
++#define DTV_V3D_CSD_CFG3_WGS_PER_SG_SHIFT 8u
++#define DTV_V3D_CSD_CFG3_WG_SIZE_SHIFT    0u
++/* From IP revision 6 of V3D 7.1 on, cfg[4] is the number of batches; before, the number
++ * minus 1. L/drivers/gpu/drm/v3d/v3d_sched.c:472-476; M/src/gallium/drivers/v3d/v3dx_draw.c:1528-1536 */
++#define DTV_V3D_CSD_IPREV_EXACT_BATCHES   6u
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+  * MMU geometry and page-table entry bits (4 KiB pages only).
+@@ -379,6 +416,15 @@ struct dtv_v3d_hw {
+ 	 */
+ 	bool                      reset_wanted;
+ 	uint64_t                  reset_count;
++	/*
++	 * The CSD (compute shaders), off unless the boot argument dtvgpu_csd=1 asks
++	 * (dtv_v3d_hw_set_csd): DRM_V3D_PARAM_SUPPORTS_CSD answers 0 and every CSD
++	 * submission ERR_UNSUPPORTED while it is off. csd_iprev is HUB_IDENT3.IPREV,
++	 * read when it is turned on; csd_last_us, the time of the last CSD job.
++	 */
++	bool                      csd_enabled;
++	uint32_t                  csd_iprev;
++	uint64_t                  csd_last_us;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -445,6 +491,32 @@ int dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *
+  * serialize it against submissions and against map/unmap (the MMU flush).
+  */
+ int dtv_v3d_hw_reset(struct dtv_v3d_hw *hw);
++
++/*
++ * Turn the CSD on or off (the boot argument dtvgpu_csd), after dtv_v3d_hw_start():
++ * DRM_V3D_PARAM_SUPPORTS_CSD answers 1 only while it is on. Reads and keeps the
++ * hub's IP revision (HUB_IDENT3.IPREV) and logs one line either way.
++ */
++void dtv_v3d_hw_set_csd(struct dtv_v3d_hw *hw, bool enable);
++
++/*
++ * The number of batches a CSD job's cfg[4] stands for, by the IP revision's
++ * convention: cfg[4] itself from revision 6 of V3D 7.1 on, cfg[4] + 1 before.
++ */
++uint32_t dtv_v3d_hw_csd_batches(const struct dtv_v3d_hw *hw, uint32_t cfg4);
++
++/*
++ * One synchronous compute dispatch (DRM_IOCTL_V3D_SUBMIT_CSD), in Linux's order
++ * (v3d_csd_job_run, then its cache-clean job): the GPU caches invalidated,
++ * QUEUED_CFG1..6 and CFG7 = 0 written, then CFG0, which starts the job; the
++ * wait for CSD_DONE; the L2T cleaned (the TMU writes of the shader reach
++ * memory). A dispatch with no workgroup in some dimension is not started
++ * (ERR_OK, as Linux). An MMU violation is waited out as in
++ * dtv_v3d_hw_submit_cl() (job_vios, ERR_IO if the job finishes, ERR_TIMEOUT and
++ * reset_wanted if it does not). ERR_UNSUPPORTED while the CSD is off. Callers
++ * serialize it with every other submission.
++ */
++int dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *args);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+-- 
+2.52.0
+

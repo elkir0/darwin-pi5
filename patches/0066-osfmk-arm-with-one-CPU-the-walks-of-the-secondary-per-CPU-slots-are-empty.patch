@@ -1,0 +1,53 @@
+From 3253bd7e3de1ec8cea26e8582e27621992df4a7c Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:19:16 -0400
+Subject: [PATCH] osfmk/arm: with one CPU, the walks of the secondary per-CPU
+ slots are empty
+
+cpu_data_startup_init() set percpu_base.start to VM_MAX_KERNEL_ADDRESS
+and left percpu_base.end at 0 when the machine has one CPU.
+percpu_foreach_secondary() compares its base with base + (end - start);
+the compiler folds that into (end - start) >= 0, true for
+0 - VM_MAX_KERNEL_ADDRESS, so the loop ran once on a base of
+VM_MAX_KERNEL_ADDRESS. Under QEMU with one CPU, at the first drain of
+the mbufs, mbuf_mtypes_sync() read 0xffffffec078c6b5f in
+mbuf_drain_locked(): "Kernel data abort" at boot +374 s
+(logs/qemu_20261207-s4c-l-owners-protect.log), the far being exactly
+VM_MAX_KERNEL_ADDRESS + &percpu_slot_mbuf_mtypes. Apple's machines have
+more than one CPU, so the case never arose there.
+
+percpu_base.end is now one below the start: every walk of the secondary
+slots is empty, and percpu_foreach() stops after the master.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ osfmk/arm/cpu_common.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+index eadffaf..633eb3f 100644
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -795,6 +795,18 @@ cpu_data_startup_init(void)
+ 	percpu_base.size = percpu_section_size();
+ 	if (ml_get_cpu_count() == 1) {
+ 		percpu_base.start = VM_MAX_KERNEL_ADDRESS;
++		/*
++		 * DarwinTV: no secondary slot.  The end was left at 0, and
++		 * percpu_foreach_secondary() compares its base with
++		 * base + (end - start): the compiler folds that into
++		 * (end - start) >= 0, which holds for 0 - VM_MAX_KERNEL_ADDRESS,
++		 * so the loop ran once on a base of VM_MAX_KERNEL_ADDRESS.  Under
++		 * QEMU with one CPU, mbuf_mtypes_sync() then read
++		 * 0xffffffec078c6b5f in mbuf_drain_locked(), at the first drain.
++		 * An end below the start makes every walk of the secondary slots
++		 * empty, and percpu_foreach() stop after the master.
++		 */
++		percpu_base.end = percpu_base.start - 1;
+ 		return;
+ 	}
+ 
+-- 
+2.52.0
+

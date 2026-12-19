@@ -1,0 +1,54 @@
+From db8c7875b454a6e584f0a1012727600e2a18a316 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 12 Dec 2026 15:23:42 -0400
+Subject: [PATCH] osfmk: the macOS variant lets a task set its own role, as
+ macOS does (M5)
+
+task_policy_set(TASK_CATEGORY_POLICY) refused, on embedded kernels, a task
+that sets its own role (KERN_INVALID_ARGUMENT). macOS's WindowServer sets
+its own role to TASK_GRAPHICS_SERVER, and SkyLight's session set-up then
+constructs a port with MPO_TG_BLOCK_TRACKING, which mach_port_construct()
+grants only to that role. Denied, the session constructor freed its
+session while it was still current and WindowServer faulted on the freed
+block at Q114's site.
+
+The build that passes DTV_KEXT_ABI_MACOSX=1 now answers as macOS's own
+build (XNU_TARGET_OS_OSX) does; TASK_GRAPHICS_SERVER still needs a
+privileged task. With it WindowServer no longer reaches Q114's site
+(m5-v22b). The default build preprocesses to the same code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/kern/task_policy.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/kern/task_policy.c b/osfmk/kern/task_policy.c
+index e557e77..3f6775d 100644
+--- a/osfmk/kern/task_policy.c
++++ b/osfmk/kern/task_policy.c
+@@ -364,12 +364,19 @@ task_policy_set(
+ 			return KERN_INVALID_ARGUMENT;
+ 		}
+ 
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		/* On embedded, you can't modify your own role. */
+ 		if (current_task() == task) {
+ 			return KERN_INVALID_ARGUMENT;
+ 		}
+-#endif
++#endif /* !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX) */
++		/*
++		 * The macOS kext ABI variant answers as macOS does: macOS's WindowServer
++		 * sets its own role to TASK_GRAPHICS_SERVER (still only when privileged),
++		 * and SkyLight's session set-up then constructs a port with
++		 * MPO_TG_BLOCK_TRACKING, which mach_port_construct() grants only to that
++		 * role (Q114).
++		 */
+ 
+ 		switch (info->role) {
+ 		case TASK_FOREGROUND_APPLICATION:
+-- 
+2.52.0
+

@@ -1,0 +1,294 @@
+From 63baad9b21e47dbcd47bc5c274528b56702a8f5e Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 14 Dec 2026 12:48:53 -0400
+Subject: [PATCH] bsd/dev: under QEMU, dtv_mock_rw=1 writes the RAM disk in
+ place (L9)
+
+On the macOS route every daemon of 27.2.1 logs through os_log, and
+nothing read those lines: log stream got none (diagnosticd is never
+spawned), and the root the guest writes was kept by the copy-on-write
+layer of bsd/dev/dtv_cow.c in kernel memory, gone when QEMU stops.  Four
+boots (m27-b53 to m27-b56) went into reading one error without one line.
+
+The host of the disk gets an optional write() (bsd/dev/dtv_disk.h).  Only
+the host of the RAM disk under QEMU (bsd/dev/dtv_disk_mock.c) has one: the
+RAM disk is the guest's memory, which QEMU's RAM file (memory-backend-file)
+keeps after the boot.  With dtv_mock_rw=1 the disk writes the medium
+itself, through the host's read() and write() under the lock of the disk,
+and makes no layer; the open for writing, DKIOCISWRITABLE, the character
+device and the read-write root (dtv_disk_writable_in_memory(), patch 0064)
+take it as they take the layer.  After the boot the host carves the root
+out of the RAM file and reads it (scripts/harvest-boot.sh in the
+repository: the guest's log store as a .logarchive for the host's log
+show), and the writes no longer take kernel memory.
+
+The card of the board has no write() and is never written: dtv_mock_rw=1
+with that host says it is ignored.  Without the argument the disk is as
+before.  A test facility; nothing of the guest's security changes.
+
+Under QEMU (virt, 13 GiB), 2026-12-14: "dtv_disk: mock: on (dtv_mock_rw=1)"
+and "disk0: ... writable in place (dtv_mock_rw=1)", the root mounted
+read-write, the boot as before (m27-b57); after it the harvest read 810187
+lines of the guest's log (m27-b57), and the same in m27-b58 to m27-b60.
+On the board: not applicable (QEMU's RAM disk only).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ bsd/dev/dtv_disk.c      | 72 ++++++++++++++++++++++++++++++++++-------
+ bsd/dev/dtv_disk.h      | 16 +++++++--
+ bsd/dev/dtv_disk_mock.c | 24 +++++++++++++-
+ 3 files changed, 97 insertions(+), 15 deletions(-)
+
+diff --git a/bsd/dev/dtv_disk.c b/bsd/dev/dtv_disk.c
+index 9c29d25..c9afae8 100644
+--- a/bsd/dev/dtv_disk.c
++++ b/bsd/dev/dtv_disk.c
+@@ -98,6 +98,7 @@ static struct {
+ 	struct dtv_disk_host * host;        /* the host that serves this boot */
+ 	struct dtv_disk_slice slices[DTV_DISK_MAX_SLICES];
+ 	struct dtv_cow * cow;               /* what is written, kept in memory; NULL: read-only */
++	bool            in_place;           /* dtv_mock_rw=1: what is written goes to the medium, the RAM disk */
+ 	void *          bounce;             /* kernel memory, DTV_DISK_BOUNCE_BLOCKS blocks; NULL without raw reads */
+ 	int             bmajor;             /* the block devices, -1 without a disk */
+ 	int             cmajor;             /* the character devices */
+@@ -115,6 +116,16 @@ static LCK_GRP_DECLARE(dtv_disk_grp, "dtv_disk");
+ /* Held across a transfer: one runs at a time, whatever thread asked. */
+ static LCK_MTX_DECLARE(dtv_disk_lock, &dtv_disk_grp);
+ 
++/*
++ * Whether the disk takes a write: through the layer (dtv_cow=1), or, under
++ * QEMU with dtv_mock_rw=1, into the RAM disk itself (dtv_disk_cow_start()).
++ */
++static bool
++dtv_disk_takes_writes(void)
++{
++	return dtv_disk.cow != NULL || dtv_disk.in_place;
++}
++
+ /* The names of the types a card of this project, or a neighbouring system, has. */
+ static const char * const dtv_disk_type_names[] = {
+ 	[0x00] = "empty",
+@@ -195,7 +206,7 @@ dtv_disk_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *
+ 	if (dtv_disk_extent(dev, NULL, NULL) != 0) {
+ 		return ENXIO;
+ 	}
+-	if ((flags & FWRITE) && dtv_disk.cow == NULL) {
++	if ((flags & FWRITE) && !dtv_disk_takes_writes()) {
+ 		return EROFS;
+ 	}
+ 	return 0;
+@@ -290,7 +301,9 @@ dtv_disk_cow_report(__unused void * arg, __unused wait_result_t wr)
+ /*
+  * Makes the layer of the medium of `host` when dtv_cow=1 is given.  Without
+  * the boot argument the disk stays read-only; when the layer cannot be made
+- * it stays read-only too, and the console says why.
++ * it stays read-only too, and the console says why.  dtv_mock_rw=1 comes
++ * first: with a host that can be written, the disk writes the medium itself
++ * and no layer is made.
+  */
+ static void
+ dtv_disk_cow_start(struct dtv_disk_host * host)
+@@ -303,6 +316,26 @@ dtv_disk_cow_start(struct dtv_disk_host * host)
+ 	int                     mib = 0;
+ 	int                     error;
+ 
++	/*
++	 * dtv_mock_rw=1, under QEMU: the RAM disk is the guest's memory, and
++	 * QEMU's RAM file keeps it after the boot.  What is written goes there,
++	 * in place, so the host can read the root the guest wrote once QEMU
++	 * has stopped (tools.qemuboot harvest), and no memory of the kernel
++	 * holds it.  The card of the board has no write() and is never written.
++	 */
++	if (PE_parse_boot_argn("dtv_mock_rw", &on, sizeof(on)) && on != 0) {
++		if (host->write == NULL) {
++			printf("dtv_disk: dtv_mock_rw=1, and host %s cannot be written: ignored\n",
++			    host->name);
++		} else {
++			dtv_disk.in_place = true;
++			printf("dtv_disk: %s: on (dtv_mock_rw=1): what is written to disk0 goes into "
++			    "the RAM disk itself, which QEMU's RAM file keeps after the boot; "
++			    "no layer is made\n", host->name);
++			return;
++		}
++		on = 0;
++	}
+ 	if (!PE_parse_boot_argn("dtv_cow", &on, sizeof(on)) || on == 0) {
+ 		return;
+ 	}
+@@ -346,7 +379,9 @@ dtv_disk_cow_start(struct dtv_disk_host * host)
+ }
+ 
+ /*
+- * A transfer through the layer: the blocks that are on the device, from
++ * A transfer through the layer, or into the RAM disk itself with
++ * dtv_mock_rw=1 (the host's read() and write(), under the lock of the
++ * disk; that host takes any count): the blocks that are on the device, from
+  * first_block, go to the memory vaddr points to, or come from it: the
+  * buffer of the buffer cache, mapped; or, in a raw transfer, the bounce
+  * buffer, to which copyout() carries each piece or from which copyin() takes
+@@ -384,7 +419,16 @@ dtv_disk_cow_transfer(buf_t bp, bool write, bool bounce, caddr_t vaddr, uint64_t
+ 			error = copyin((user_addr_t)(uintptr_t)at, dtv_disk.bounce,
+ 			    (size_t)piece * DTV_DISK_BLOCK_SIZE);
+ 		}
+-		if (error == 0) {
++		if (error == 0 && dtv_disk.in_place) {
++			struct dtv_disk_host * host = dtv_disk.host;
++			void *  buffer = bounce ? dtv_disk.bounce : (void *)at;
++
++			lck_mtx_lock(&dtv_disk_lock);
++			error = write ? host->write(host, buffer, first_block + done, piece) :
++			    host->read(host, buffer, first_block + done, piece);
++			lck_mtx_unlock(&dtv_disk_lock);
++			blocks = (error == 0) ? piece : 0;
++		} else if (error == 0) {
+ 			if (write) {
+ 				error = dtv_cow_write(dtv_disk.cow, first_block + done, piece,
+ 				    bounce ? dtv_disk.bounce : (void *)at, &blocks, can_wait);
+@@ -462,7 +506,7 @@ dtv_disk_strategy(buf_t bp)
+ 		error = ENXIO;
+ 		goto done;
+ 	}
+-	if (!(buf_flags(bp) & B_READ) && dtv_disk.cow == NULL) {
++	if (!(buf_flags(bp) & B_READ) && !dtv_disk_takes_writes()) {
+ 		error = EROFS;
+ 		goto done;
+ 	}
+@@ -511,7 +555,7 @@ dtv_disk_strategy(buf_t bp)
+ 	}
+ 
+ 	first_block += (uint64_t)blkno;
+-	if (dtv_disk.cow != NULL) {
++	if (dtv_disk_takes_writes()) {
+ 		error = dtv_disk_cow_transfer(bp, (buf_flags(bp) & B_READ) == 0, bounce, vaddr,
+ 		    first_block, count);
+ 		if (mapped) {
+@@ -587,15 +631,18 @@ dtv_disk_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		bcopy(data, &word, sizeof(word));
+ 		return (word == DTV_DISK_BLOCK_SIZE) ? 0 : EINVAL;
+ 	case DKIOCISWRITABLE:
+-		/* With the layer the medium takes a write, in memory; without it, none. */
+-		word = (dtv_disk.cow != NULL) ? 1u : 0u;
++		/*
++		 * With the layer the medium takes a write, in memory, and with
++		 * dtv_mock_rw=1 the RAM disk does; without either, none.
++		 */
++		word = dtv_disk_takes_writes() ? 1u : 0u;
+ 		goto word;
+ 	case DKIOCISVIRTUAL:
+ 		goto word;
+ 	case DKIOCSYNCHRONIZECACHE:
+ 	case DKIOCSYNCHRONIZE:
+-		/* A flush of the layer has nothing to do: what was written is in place. */
+-		return (dtv_disk.cow != NULL) ? 0 : ENOTTY;
++		/* A flush of the layer or of the RAM disk has nothing to do: what was written is in place. */
++		return dtv_disk_takes_writes() ? 0 : ENOTTY;
+ 	case DKIOCISSOLIDSTATE:
+ 		word = 1;
+ 		goto word;
+@@ -669,7 +716,7 @@ dtv_disk_cwrite(dev_t dev, struct uio * uio, __unused int ioflag)
+ 	if (dtv_disk_extent(dev, NULL, NULL) != 0) {
+ 		return ENXIO;
+ 	}
+-	if (dtv_disk.cow == NULL) {
++	if (!dtv_disk_takes_writes()) {
+ 		return EROFS;
+ 	}
+ 	return physio(dtv_disk_strategy, NULL, dev, B_WRITE, minphys, uio,
+@@ -804,6 +851,7 @@ dtv_disk_attach(void)
+ 	dtv_disk_cow_start(host);
+ 	printf("dtv_disk: disk0: %llu blocks of 512 bytes (%llu MiB), %s, host %s\n",
+ 	    host->block_count, host->block_count * DTV_DISK_BLOCK_SIZE >> 20,
++	    dtv_disk.in_place ? "writable in place (dtv_mock_rw=1)" :
+ 	    (dtv_disk.cow != NULL) ? "writable in memory (dtv_cow=1)" : "read-only", host->name);
+ 
+ 	/* The raw devices read to a process through this buffer; without it they fail. */
+@@ -946,5 +994,5 @@ dtv_disk_device(dev_t device)
+ bool
+ dtv_disk_writable_in_memory(dev_t device)
+ {
+-	return dtv_disk_device(device) && dtv_disk.cow != NULL;
++	return dtv_disk_device(device) && dtv_disk_takes_writes();
+ }
+diff --git a/bsd/dev/dtv_disk.h b/bsd/dev/dtv_disk.h
+index 7a73465..21a4205 100644
+--- a/bsd/dev/dtv_disk.h
++++ b/bsd/dev/dtv_disk.h
+@@ -66,6 +66,17 @@ struct dtv_disk_host {
+ 	int     (*read)(struct dtv_disk_host * host, void * buffer,
+ 	    uint64_t first_block, uint32_t block_count);
+ 
++	/*
++	 * Writes block_count blocks from buffer to first_block of the medium,
++	 * as read() reads them: 0, or an errno; the caller holds the lock of
++	 * the disk.  NULL for a host whose medium is never written (the card
++	 * of the board).  The disk calls it only with dtv_mock_rw=1, which
++	 * only the host of the RAM disk under QEMU answers
++	 * (bsd/dev/dtv_disk_mock.c).
++	 */
++	int     (*write)(struct dtv_disk_host * host, const void * buffer,
++	    uint64_t first_block, uint32_t block_count);
++
+ 	/*
+ 	 * The most blocks read() takes at once; identify() sets it.  The disk
+ 	 * cuts a larger request into pieces of that size.  0: any count.
+@@ -102,8 +113,9 @@ bool    dtv_disk_device(dev_t device);
+ 
+ /*
+  * Whether `device` is a device of the disk of DarwinTV and what is written
+- * to it is kept in memory (dtv_cow=1, bsd/dev/dtv_cow.c): its medium takes
+- * a write, and none reaches it.
++ * to it is kept in memory: by the layer (dtv_cow=1, bsd/dev/dtv_cow.c), its
++ * medium taking a write and none reaching it; or, under QEMU with
++ * dtv_mock_rw=1, in the RAM disk itself, which is the guest's memory.
+  */
+ bool    dtv_disk_writable_in_memory(dev_t device);
+ 
+diff --git a/bsd/dev/dtv_disk_mock.c b/bsd/dev/dtv_disk_mock.c
+index 31eb0af..c35f1c2 100644
+--- a/bsd/dev/dtv_disk_mock.c
++++ b/bsd/dev/dtv_disk_mock.c
+@@ -13,7 +13,7 @@
+  * it (md0, iokit/bsddev/IOKitBSDInit.cpp) is left alone, and rd= names the
+  * disk (rd=disk0s2), not md0.  A block of the disk is read from memory: the
+  * path above the host, and nothing of the controller, is what this host
+- * exercises.
++ * exercises.  It is the one host that can be written (dtv_mock_rw=1).
+  */
+ 
+ #include <sys/param.h>
+@@ -91,9 +91,31 @@ dtv_disk_mock_read(struct dtv_disk_host * host, void * buffer, uint64_t first_bl
+ 	return 0;
+ }
+ 
++/*
++ * With dtv_mock_rw=1 (bsd/dev/dtv_disk.c) a write lands in the RAM disk
++ * itself, in the memory of the guest.  QEMU keeps that memory in its RAM
++ * file (memory-backend-file), which outlives the guest: after the boot, the
++ * host reads the root the guest wrote out of it (tools.qemuboot harvest).
++ * Nothing of the image the card was made from changes: QEMU copied it into
++ * the RAM file before the boot.
++ */
++static int
++dtv_disk_mock_write(struct dtv_disk_host * host, const void * buffer, uint64_t first_block,
++    uint32_t block_count)
++{
++	size_t          bytes = (size_t)block_count * DTV_DISK_BLOCK_SIZE;
++
++	if (first_block > host->block_count || block_count > host->block_count - first_block) {
++		return EINVAL;
++	}
++	bcopy(buffer, (void *)(dtv_disk_mock_image + first_block * DTV_DISK_BLOCK_SIZE), bytes);
++	return 0;
++}
++
+ struct dtv_disk_host dtv_disk_mock_host = {
+ 	.name           = "mock",
+ 	.probe          = dtv_disk_mock_probe,
+ 	.identify       = dtv_disk_mock_identify,
+ 	.read           = dtv_disk_mock_read,
++	.write          = dtv_disk_mock_write,
+ };
+-- 
+2.52.0
+

@@ -1,0 +1,20 @@
+# Built by make -C tools/init: the programs, the linker maps, the FAT image, the HFS+ image
+# and the stamp of their tree.
+dtv-init
+dtv-echo
+dtv-fork
+dtv-exec
+dtv-pipe
+dtv-pthread
+dtv-sh
+launchd
+*.map
+rootfs.img
+rootfs/
+rootfs.tree
+root-hfs.img
+dtv-page
+dtv-page.map
+dtv-shim-mount
+dtv-trap
+dtv-sysctl

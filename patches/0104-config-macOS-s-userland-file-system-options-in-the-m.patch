@@ -1,0 +1,41 @@
+From c9f3bb1227d90da2f9801d229d74552606cbc06e Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 12 Dec 2026 00:17:39 -0400
+Subject: [PATCH] config: macOS's userland file system options in the macOS
+ kext ABI variant (M5)
+
+opendirectoryd registers as the kernel's identity resolver with
+identitysvc() (syscall 293) and dies of SIGSYS when the kernel lacks
+CONFIG_EXT_RESOLVER; WindowServer then waits for ever on
+mbr_uid_to_uuid(). Apple's arm64 macOS configuration
+(MASTER.arm64.MacOSX) carries it in FILESYS_BASE, with other options its
+userland calls. The variant built for macOS's userland
+(DTV_KEXT_ABI_MACOSX=1) now takes config_ext_resolver, config_volfs,
+config_triggers and config_file_leases from that list; config_searchfs
+does not build with this tree's warnings and nothing has asked for it.
+The options that change how the root is mounted are left out. The
+embedded build does not change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+Signed-off-by: x <x@x>
+---
+ config/MASTER.arm64.bcm2712 | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/config/MASTER.arm64.bcm2712 b/config/MASTER.arm64.bcm2712
+index b6d847c..0fda8cb 100644
+--- a/config/MASTER.arm64.bcm2712
++++ b/config/MASTER.arm64.bcm2712
+@@ -44,7 +44,7 @@
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
+ #if DTV_KEXT_ABI_MACOSX
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs quota]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs quota config_ext_resolver config_volfs config_triggers config_file_leases ]
+ #else
+ #  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs]
+ #endif
+-- 
+2.52.0
+

@@ -1,0 +1,92 @@
+From af6a5a96029e7cb6da66e953e631ddc9d0f2cc47 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 13 Dec 2026 12:09:59 -0400
+Subject: [PATCH] iokit: on boards without an RTC, the calendar starts at the
+ payload's time (M5)
+
+These boards publish no IORTC, so clock_initialize_calendar() leaves the
+calendar at the epoch and macOS and tvOS boot on 1970-01-01. Apple's code
+assumes a date after 2001: ControlCenter's Wi-Fi scanning animation takes
+Int(Date.timeIntervalSinceReferenceDate / interval) % frames.count for the
+index of its frame, which is negative before 2001, and traps on the
+subscript, in a loop (m5-v26u). IOKitInitializeTime() now reads
+/chosen/dtv-boot-utc, the host's UTC time when the payload was packed
+(tools.payload pack --utc-time), and never starts the calendar before
+it; nothing changes when the property is absent. With it the guest boots
+at the host's date and ControlCenter no longer traps (m5-v26v).
+
+Both builds carry it (BCM2837 and BCM2712 only): the default build keeps
+its 5,815 exported names (empty diff against kernel.default-0140), no
+profile string, same size.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ iokit/Kernel/IOStartIOKit.cpp | 44 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index eee2f13..208af49 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -69,6 +69,47 @@ SECURITY_READ_ONLY_LATE(static IOPlatformExpertDevice*) gRootNub;
+ #include <kern/clock.h>
+ #include <sys/time.h>
+ 
++#if defined(BCM2837) || defined(BCM2712)
++#include <pexpert/device_tree.h>
++
++/*
++ * These boards publish no IORTC (see IOKitInitializeTime below), so the
++ * calendar starts at the epoch and macOS and tvOS boot on 1970-01-01.  Code of
++ * Apple's assumes a date after 2001: ControlCenter's Wi-Fi scanning animation
++ * takes Int(Date.timeIntervalSinceReferenceDate / interval) % frames.count for
++ * the index of its frame, which is negative before 2001, and traps on the
++ * subscript (m5-v26u, Q129).  The payload's device tree may carry
++ * /chosen/dtv-boot-utc, the host's UTC time in seconds when the payload was
++ * packed (tools.payload pack --utc-time): the calendar never starts before it.
++ * Under QEMU the payload is packed right before the boot, so the date is about
++ * right; on the board it is at least the day the card was made.  Nothing is
++ * done when the property is absent.
++ */
++static void
++dtv_calendar_floor(void)
++{
++	DTEntry         chosen;
++	void const *    prop = NULL;
++	unsigned int    size = 0;
++	uint64_t        floor_secs = 0;
++	clock_sec_t     secs = 0;
++	clock_usec_t    usecs = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "dtv-boot-utc", &prop, &size) != kSuccess ||
++	    size != sizeof(floor_secs)) {
++		return;
++	}
++	memcpy(&floor_secs, prop, sizeof(floor_secs));
++	clock_get_calendar_microtime(&secs, &usecs);
++	if ((uint64_t)secs < floor_secs) {
++		clock_set_calendar_microtime((clock_sec_t)floor_secs, 0);
++		printf("dtv clock: no RTC, the calendar starts at the payload's time %llu\n",
++		    floor_secs);
++	}
++}
++#endif /* BCM2837 || BCM2712 */
++
+ void
+ IOKitInitializeTime( void )
+ {
+@@ -88,6 +129,9 @@ IOKitInitializeTime( void )
+ #endif
+ 
+ 	clock_initialize_calendar();
++#if defined(BCM2837) || defined(BCM2712)
++	dtv_calendar_floor();
++#endif
+ }
+ 
+ void
+-- 
+2.52.0
+

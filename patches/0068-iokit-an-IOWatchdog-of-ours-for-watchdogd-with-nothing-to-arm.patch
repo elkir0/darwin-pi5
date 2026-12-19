@@ -1,0 +1,208 @@
+From a9edd0e3d138b9fd15d19b708d57016f516eeca3 Mon Sep 17 00:00:00 2001
+From: elkir0 <92492922+elkir0@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 00:07:32 -0400
+Subject: [PATCH] iokit: an IOWatchdog of ours for watchdogd, with nothing to
+ arm
+
+Apple's watchdogd looks up IOServiceMatching("IOWatchdog"), opens it
+with type 1 and dies without it ("failed to discover watchdog KEXT
+service"): about fifty times a boot on the board and under QEMU, each
+death a report of ReportCrash (Q62). This service answers it and arms
+nothing, the board having no reset path behind it: every call is
+accepted (check-in 1, user-space monitoring 0, 3, 4, 5, the structure
+calls 2 and 9), the outputs zeroed, each selector said once on the
+console ("dtv wdt:"); the service carries IOPMUPrimary = 1 and accepts
+property writes, for the boot stage watchdogd writes to the PMU.
+Guarded by BCM2712, as DtvKeyStore.
+
+Ported from ios-sweet 0040 (sweet-iowatchdog) and 0045
+(sweet-iowatchdog-pmu-primary), MIT, Copyright (c) 2026 dipa-studio:
+iokit/Kernel/arm/SweetWatchdog.cpp; the classes are DtvWatchdog and
+DtvWatchdogUserClient, the service registered as IOWatchdog.
+
+Ported by AGY Neon from a brief of Claude; reviewed.
+
+Rebased onto xnu-12377.121.6: the DtvFramebuffer personality that followed
+in gIOKernelConfigTables belongs to 0052, dropped on this branch (dormant
+tvOS display stand-in), so the IOWatchdog personality is added without it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ iokit/Kernel/arm/DtvWatchdog.cpp | 136 +++++++++++++++++++++++++++++++
+ iokit/KernelConfigTables.cpp     |   5 ++
+ iokit/conf/files.arm64           |   1 +
+ 3 files changed, 142 insertions(+)
+ create mode 100644 iokit/Kernel/arm/DtvWatchdog.cpp
+
+diff --git a/iokit/Kernel/arm/DtvWatchdog.cpp b/iokit/Kernel/arm/DtvWatchdog.cpp
+new file mode 100644
+index 0000000..06bddfe
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvWatchdog.cpp
+@@ -0,0 +1,136 @@
++/*
++ * Built-in IOWatchdog for the BCM2712 kernel: a stub watchdog service of
++ * DarwinTV with no hardware reset path behind it. Every call is accepted
++ * and nothing is armed.
++ *
++ * Apple's watchdogd (launchd job with _PanicOnCrash) looks up
++ * IOServiceMatching("IOWatchdog"), opens it with type 1, and exits when it
++ * is missing (which panics or respawns repeatedly). On Apple hardware the
++ * kext arms a SoC watchdog that resets the device unless watchdogd keeps
++ * checking in. BCM2712 has no reset path here, so this service accepts
++ * every call (check-in 1, enable/disable userspace monitoring 3/4, 0/5,
++ * struct calls 2 and 9), zeroes any requested scalar or structure outputs,
++ * and does nothing; each selector is logged the first time it is used.
++ *
++ * watchdogd also writes the device boot stage to the PMU: it looks up the
++ * IOService with IOPMUPrimary = 1 and crashes when there is none (customer
++ * builds ignore -wdt_no_pmu). BCM2712 has no Apple PMU, so this service
++ * carries IOPMUPrimary = 1 and accepts property writes.
++ *
++ * ios-sweet 0040, sweet-iowatchdog, and 0045, sweet-iowatchdog-pmu-primary
++ * (MIT, Copyright (c) 2026 dipa-studio): iokit/Kernel/arm/SweetWatchdog.cpp.
++ * For this tree: the class and its user client are DtvWatchdog and
++ * DtvWatchdogUserClient; the service is instantiated as the subclass
++ * IOWatchdog and registered under that name, which is what userland
++ * matches; the log is "dtv wdt:".
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712)
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <string.h>
++#include <sys/proc.h>
++
++class DtvWatchdog : public IOService
++{
++	OSDeclareDefaultStructors(DtvWatchdog);
++
++      public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DtvWatchdog, IOService);
++
++IOReturn DtvWatchdog::setProperties(__unused OSObject *properties)
++{
++	return kIOReturnSuccess;
++}
++
++bool DtvWatchdog::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "DtvWatchdogUserClient");
++	setProperty("IOPMUPrimary", 1ULL, 32);
++	setName("IOWatchdog");
++	registerService();
++	IOLog("dtv wdt: IOWatchdog registered (accepts check-ins, never fires)\n");
++	return true;
++}
++
++/*
++ * The class userland matches by name. IOServiceMatching("IOWatchdog")
++ * makes the kernel look for instances of the class of that name alone
++ * (IOService::copyExistingServices, OSMetaClass::applyToInstancesOfClassName):
++ * the entry instantiated is this subclass, which adds nothing.
++ */
++class IOWatchdog : public DtvWatchdog
++{
++	OSDeclareDefaultStructors(IOWatchdog);
++};
++
++OSDefineMetaClassAndStructors(IOWatchdog, DtvWatchdog);
++
++class DtvWatchdogUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(DtvWatchdogUserClient);
++
++      public:
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++				IOExternalMethodDispatch *dispatch, OSObject *target,
++				void *reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(DtvWatchdogUserClient, IOUserClient);
++
++IOReturn DtvWatchdogUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++static uint64_t dtv_wdt_logged; /* selectors already logged (< 64) */
++
++IOReturn DtvWatchdogUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++					       __unused IOExternalMethodDispatch *dispatch,
++					       __unused OSObject *target, __unused void *reference)
++{
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (args->structureOutputDescriptor != NULL) {
++		IOByteCount len = args->structureOutputDescriptor->getLength();
++		for (IOByteCount off = 0; off < len; off += 8) {
++			static const uint64_t zero = 0;
++			args->structureOutputDescriptor->writeBytes(
++			    off, &zero, len - off < 8 ? len - off : 8);
++		}
++	} else if (args->structureOutput != NULL) {
++		bzero(args->structureOutput, args->structureOutputSize);
++	}
++
++	if (selector >= 64 || !(dtv_wdt_logged & (1ULL << selector))) {
++		if (selector < 64) {
++			dtv_wdt_logged |= 1ULL << selector;
++		}
++		uint32_t in_struct = args->structureInputDescriptor != NULL
++					 ? (uint32_t)args->structureInputDescriptor->getLength()
++					 : args->structureInputSize;
++		uint32_t out_struct = args->structureOutputDescriptor != NULL
++					  ? (uint32_t)args->structureOutputDescriptor->getLength()
++					  : args->structureOutputSize;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("dtv wdt: %s sel %u in %u/%u out %u/%u -> ok\n", name, selector,
++		      args->scalarInputCount, in_struct, args->scalarOutputCount, out_struct);
++	}
++	return kIOReturnSuccess;
++}
++#endif /* BCM2712 */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index bb6af7a..fe94622 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -51,6 +51,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = AppleKeyStore;"
+     "   },"
++    "   {"
++    "     'IOClass'         = IOWatchdog;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOWatchdog;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 299f429..41148fa 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -9,4 +9,5 @@ iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+ iokit/Kernel/arm/BCM2712PlatformExpert.cpp				optional iokitcpp
+ iokit/Kernel/arm/DtvEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/DtvKeyStore.cpp                               optional iokitcpp
++iokit/Kernel/arm/DtvWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/DtvSurface.cpp                               optional iokitcpp
+-- 
+2.52.0
+

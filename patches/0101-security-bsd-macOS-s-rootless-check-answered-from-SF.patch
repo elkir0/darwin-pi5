@@ -1,0 +1,244 @@
+From 08e1f6258240fd4b9ed4189ca440fd803d48ea72 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 11 Dec 2026 21:52:01 -0400
+Subject: [PATCH] security, bsd: macOS's rootless check answered from
+ SF_RESTRICTED alone, in the variant (M5, ADR 0017)
+
+In the kernel built for macOS's userland (DTV_KEXT_ABI_MACOSX=1), the policy
+named "Sandbox" of bsd/kern/amfi_static.c (patch 0048), which accepts every
+operation and writes nothing, hands call 2 to dtv_rootless_syscall
+(security/mac_dtv_rootless.c). Call 2 is Sandbox's generic check; only the
+exact shape rootless_check_trusted_internal builds (operation
+"file-write-data", flags 0x20000005, a path or a descriptor) is answered:
+the 64-bit result is 1 for a file that carries SF_RESTRICTED and 0 for any
+other, nothing else is looked at. Every other check (launchd's mach-lookup
+checks among them) keeps the stub's answer: success, nothing written.
+libsystem_sandbox's rootless_check_trusted*() end in that call on a volume
+that is not sealed and read 1 as trusted; launchd refuses the event streams
+of every service whose plist it does not trust, notifyd's first.
+
+It answers a question and enforces nothing. The boot-argument
+dtv_rootless_sf=0 turns the answer off; the first answer prints one line.
+The default build compiles the file to nothing and the case out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: elkir0 <92492922+elkir0@users.noreply.github.com>
+---
+ bsd/kern/amfi_static.c      |   9 ++
+ security/conf/files         |   1 +
+ security/mac_dtv_rootless.c | 164 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 174 insertions(+)
+ create mode 100644 security/mac_dtv_rootless.c
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index 520a091..d406877 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -283,6 +283,11 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, amfi_static_policy_start);
+  * ios-sweet 0050, sweet-sandbox-policy (MIT, Copyright (c) 2026 dipa-studio):
+  * bsd/kern/sweet_amfi.c.
+  */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* security/mac_dtv_rootless.c (ADR 0017) */
++extern int dtv_rootless_syscall(struct proc *p, int call, user_addr_t arg);
++#endif
++
+ static uint64_t amfi_static_sandbox_seen;
+ 
+ static int
+@@ -296,6 +301,10 @@ amfi_static_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		printf("sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	case 2:         /* rootless check (ADR 0017): the question launchd asks of a plist */
++		return dtv_rootless_syscall(p, call, arg);
++#endif
+ 	case 4:         /* container path (audit token / pid) */
+ 	case 5:         /* extension issue */
+ 	case 6:         /* extension consume */
+diff --git a/security/conf/files b/security/conf/files
+index 3eac3a4..a3bd344 100644
+--- a/security/conf/files
++++ b/security/conf/files
+@@ -10,6 +10,7 @@ OPTIONS/config_fse			optional config_fse
+ security/mac_audit.c					optional config_macf
+ security/mac_base.c					standard
+ security/mac_data.c					optional config_macf
++security/mac_dtv_rootless.c				optional config_macf
+ security/mac_label.c					optional config_macf
+ security/mac_necp.c					optional config_macf
+ security/mac_process.c					optional config_macf
+diff --git a/security/mac_dtv_rootless.c b/security/mac_dtv_rootless.c
+new file mode 100644
+index 0000000..9bbfe01
+--- /dev/null
++++ b/security/mac_dtv_rootless.c
+@@ -0,0 +1,164 @@
++/*
++ * DarwinTV: the answer of macOS's rootless check, from SF_RESTRICTED alone.
++ *
++ * Only in the kernel built for macOS's userland (DTV_KEXT_ABI_MACOSX=1, which defines
++ * DARWIN_TV_KEXT_ABI_MACOSX); the default build compiles this file to nothing.
++ *
++ * libsystem_sandbox's rootless_check_trusted(), rootless_check_trusted_fd() and
++ * rootless_check_trusted_class() end in __mac_syscall("Sandbox", 2, args) when the volume is
++ * not a sealed root, and read a 64-bit result: 1 means trusted.  macOS's Sandbox kext answers it.
++ * Our kernel loads no such kext (Q110) but registers a policy named "Sandbox" of its own
++ * (bsd/kern/amfi_static.c, patch 0048) that accepts every operation and writes nothing, so the
++ * result stays 0 and launchd, which asks it of a service's plist, refuses the event streams of
++ * every service of the root ("Non-system service tried to claim event stream"), notifyd with them.
++ *
++ * ADR 0017: the author allowed a faithful local answer.  The policy of amfi_static.c hands call 2
++ * to this function in the variant; it says "trusted" for a file that carries SF_RESTRICTED, the
++ * flag SIP gives Apple's files, and for nothing else: no path rule, no entitlement, no volume
++ * rule, no com.apple.rootless attribute.  The real Sandbox policy, once the kernel loads it
++ * (road a'), replaces that stub and this code with it.  It does not enforce anything: it answers
++ * a question.
++ *
++ * Layout of the argument, read from libsystem_sandbox 13.5 (rootless_check_trusted_internal):
++ *    0  user_addr_t  result   64-bit, written back: 1 when trusted, 0 when not
++ *    8  uint64_t     1
++ *   16  user_addr_t  the operation, "file-write-data"
++ *   24  uint64_t     1 when the subject is a path, 0xf0 when it is a file descriptor
++ *   32  uint64_t     the path's address, or the descriptor
++ *   40  uint64_t     0x20000005
++ *   48  uint64_t     0
++ *   56  user_addr_t  the storage class, or NULL
++ *   64  five more words, zero
++ *
++ * Switch: the boot-argument dtv_rootless_sf=0 turns the answer off (the call then succeeds and
++ * writes nothing, as the stub did before), so one kernel measures both.  The first call prints one line.
++ */
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/errno.h>
++#include <sys/vnode.h>
++#include <sys/stat.h>
++#include <sys/file.h>
++#include <sys/kauth.h>
++#include <sys/malloc.h>
++#include <kern/zalloc.h>
++#include <pexpert/pexpert.h>
++#include <libkern/OSAtomic.h>
++#include <security/mac_internal.h>
++
++int dtv_rootless_syscall(proc_t p, int call, user_addr_t uarg);
++
++#define DTV_ROOTLESS_CALL        2
++#define DTV_ROOTLESS_BY_PATH     1
++#define DTV_ROOTLESS_BY_FD       0xf0
++#define DTV_ROOTLESS_OPERATION   "file-write-data"
++#define DTV_ROOTLESS_FLAGS       0x20000005ULL
++
++struct dtv_rootless_arg {
++	user_addr_t result;
++	uint64_t    one;
++	user_addr_t operation;
++	uint64_t    type;
++	uint64_t    subject;
++	uint64_t    flags;
++	uint64_t    zero;
++	user_addr_t storage_class;
++	uint64_t    tail[5];
++};
++
++static int dtv_rootless_state = -1;    /* -1 unread, 0 off, 1 on */
++static int dtv_rootless_announced;
++
++static bool
++dtv_rootless_enabled(void)
++{
++	if (dtv_rootless_state < 0) {
++		int v = 1;
++
++		(void)PE_parse_boot_argn("dtv_rootless_sf", &v, sizeof(v));
++		dtv_rootless_state = (v != 0);
++	}
++	return dtv_rootless_state != 0;
++}
++
++static int
++dtv_rootless_vnode_restricted(vnode_t vp, vfs_context_t ctx, uint64_t *trusted)
++{
++	struct vnode_attr va;
++	int error;
++
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	error = vnode_getattr(vp, &va, ctx);
++	if (error) {
++		return error;
++	}
++	*trusted = (VATTR_IS_SUPPORTED(&va, va_flags) &&
++	    (va.va_flags & SF_RESTRICTED)) ? 1 : 0;
++	return 0;
++}
++
++int
++dtv_rootless_syscall(proc_t p __unused, int call, user_addr_t uarg)
++{
++	struct dtv_rootless_arg arg;
++	char op[sizeof(DTV_ROOTLESS_OPERATION) + 1];
++	vfs_context_t ctx = vfs_context_current();
++	uint64_t trusted = 0;
++	vnode_t vp = NULLVP;
++	size_t done;
++	int error = 0;
++
++	if (call != DTV_ROOTLESS_CALL || !dtv_rootless_enabled()) {
++		return 0;       /* what the policy of bsd/kern/amfi_static.c answered before */
++	}
++	/*
++	 * Call 2 is Sandbox's generic check: launchd asks it for every Mach lookup
++	 * (sandbox_check_by_audit_token, "mach-lookup"), with another layout.  Only the
++	 * exact shape rootless_check_trusted_internal builds is answered here; any other
++	 * check keeps the answer of the stub of bsd/kern/amfi_static.c: success, nothing
++	 * written.
++	 */
++	if (copyin(uarg, &arg, sizeof(arg)) != 0 || arg.one != 1 ||
++	    arg.flags != DTV_ROOTLESS_FLAGS ||
++	    (arg.type != DTV_ROOTLESS_BY_PATH && arg.type != DTV_ROOTLESS_BY_FD) ||
++	    copyinstr(arg.operation, op, sizeof(op), &done) != 0 ||
++	    strcmp(op, DTV_ROOTLESS_OPERATION) != 0) {
++		return 0;
++	}
++	if (OSCompareAndSwap(0, 1, &dtv_rootless_announced)) {
++		printf("dtv: Sandbox rootless check answered from SF_RESTRICTED alone (ADR 0017)\n");
++	}
++
++	if (arg.type == DTV_ROOTLESS_BY_PATH) {
++		char *path = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_ZERO);
++
++		error = copyinstr((user_addr_t)arg.subject, path, MAXPATHLEN, &done);
++		if (!error) {
++			error = vnode_lookup(path, 0, &vp, ctx);
++		}
++		zfree(ZV_NAMEI, path);
++		if (error) {
++			return error;
++		}
++		error = dtv_rootless_vnode_restricted(vp, ctx, &trusted);
++		vnode_put(vp);
++	} else if (arg.type == DTV_ROOTLESS_BY_FD) {
++		error = file_vnode((int)arg.subject, &vp);
++		if (error) {
++			return error;
++		}
++		error = dtv_rootless_vnode_restricted(vp, ctx, &trusted);
++		file_drop((int)arg.subject);
++	}
++	if (error) {
++		return error;
++	}
++	return copyout(&trusted, arg.result, sizeof(trusted));
++}
++
++#endif /* defined(DARWIN_TV_KEXT_ABI_MACOSX) */
+-- 
+2.52.0
+
