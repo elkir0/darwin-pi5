@@ -44,7 +44,8 @@ No crash, no GPU fault and no panic in the boot. The screenshots are kept with t
 
 ## 2. Project Malum's branches and Pectin
 
-Malum `main` at `b576465` and all eleven branches; Pectin at `3c57ff2`. Read by two workers of the fleet, each
+Malum `main` at `b576465` and all eleven branches; Pectin at `3c57ff2`, its drivers read again by another session the
+same day for what can be taken (the clock, the flip, the sound, the cursor). Read by two workers of the fleet, each
 claim with a file or a commit on both sides; the ones this roadmap leans on were checked again by hand. Their
 numbers are theirs.
 
@@ -70,6 +71,9 @@ and a persistent EAN and xART store that `main` does not carry. `feat/milestone-
 | MSAA 4x, heaps, `Depth24Stencil8`, ASTC | Malum `MalumV3DMetal.m`, Pectin `3ada6e3` | refused by name | M each |
 | Asynchronous GPU submission to the kernel | Malum's queue of `main` | our plug-in commits from a thread of its own (`dtvmetal_async=2`, in every set of the board), but the kernel's submission waits for the GPU (patch 0069) | L |
 | `IOPrimaryInterface` on `en0`, the production status in `/chosen` | Malum `b576465` | neither | S |
+| The processor's clock asked of the firmware, then a governor | Pectin `drivers/power/cpu_dvfs_governor.hpp`; they read that the turbo lasts 60 s, in a range of 1,500 to 2,400 MHz | never asked nor read: our cores may run at 1.5 GHz, not measured | S, then M |
+| Each frame shown by a flip of the HVS, with two buffers | Pectin `drivers/display/display_bcm2712.cpp`; they measured 5.7 ms for the copy it avoids | a TFU copy of 5.3 to 5.6 ms a frame | M |
+| Sound on HDMI | Pectin `drivers/audio/`, in part by their account | none | M |
 | The kinds of the cores and the memory's maker for System Information | Malum `sysinfo_pi5.cpp` | not done | M |
 
 **Faults of theirs that we already had, or never had.** The GPU's free address ranges were dropped once a list of

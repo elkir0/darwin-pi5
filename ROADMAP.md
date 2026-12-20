@@ -34,12 +34,14 @@ Nothing that shows a web page works today, Safari or not.
 |---|---|---|
 | The monitor's own modes, from its EDID | we announce one mode, 1280x800 at 60 Hz; Malum reads the monitor's, Pectin reports 1440p at 144 Hz | M |
 | Underscan | for televisions that overscan | S to M |
-| The cursor plane without the race (Q184) | today it is off by default; then the cursor by the HVS, as Pectin does | M, then L |
+| Show each frame by a flip of the HVS, not a copy | each frame is copied to the screen by the TFU, 5.3 to 5.6 ms; Pectin keeps two buffers and flips at the next frame, then lets Metal draw straight into the hidden one (`drivers/display/display_bcm2712.cpp`, `direct_acquire`, `direct_finish`). No tearing; a gain in images a second is not certain | M |
+| The cursor plane without the race (Q184) | today it is off by default; then the cursor by the HVS, after the flip, as Pectin does (`drivers/display/cursor.hpp`, `hvs_plane.hpp`) | M, then L |
 
 ## 3. Speed
 
 | Step | Why | Size |
 |---|---|---|
+| Measure the processor's clock (first) | nothing of ours asks the firmware for a clock rate, and our `config.txt` says nothing of one. Pectin reads that the firmware's turbo lasts 60 s and that the system must then ask for more than the minimum (1,500 to 2,400 MHz): our cores may run at 1.5 GHz. Read the ARM clock (id 3, `GET_CLOCK_RATE` and `GET_CLOCK_MEASURED`) every 10 s for two minutes. If it is 1,500 MHz: ask for the maximum, watching the temperature, the voltage and the V3D's clock, which can move with it; then a governor (Pectin's `drivers/power/cpu_dvfs_governor.hpp`). At best 1.6 times what the processor limits; nothing if it already runs at 2,400 | S, then M |
 | Measure where a Chess frame goes | 77 ms an image, 61 of them on the GPU: what the GPU does in them | S |
 | The 10 ms copy out of each frame | a third of the moved window's frame cost | M |
 | The kernel's submission without waiting | the plug-in already commits from its own thread; the kernel waits for each job | L |
@@ -62,6 +64,7 @@ Nothing that shows a web page works today, Safari or not.
 | Join a real Wi-Fi network | tested only against a fake card | S |
 | A real NVMe disk on the board | used under QEMU only; first the core's lost wake-up seen in the tests on GitHub's Mac runner; then PCIe Gen 3 and one mapping a request, as Pectin did | S to M |
 | A FAT or exFAT key | `diskutil` offers both; never tried | S |
+| Sound on HDMI | there is none; Pectin has it in part (`drivers/audio/`: the HDMI audio block, a DMA ring, an `IOAudioDevice`), and says the device is sometimes missing after a start. Malum took its own out | M |
 | Apple's own USB stack on RP1 | every class of device at once, as Malum and Pectin run it | L |
 | The macOS Wi-Fi menu, then Bluetooth | today a root tool, and no Bluetooth | L each |
 | Small properties | `IOPrimaryInterface` on `en0`, the production status, the kinds of the cores and the memory's maker for System Information | S to M |
