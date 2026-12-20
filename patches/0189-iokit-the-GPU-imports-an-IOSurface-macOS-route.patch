@@ -1,0 +1,1015 @@
+From c4ef0fdac3beacef7dff7e6976897e9ead92b961 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 20:30:14 -0400
+Subject: [PATCH] iokit: the GPU imports an IOSurface (macOS route)
+
+On the macOS route the surfaces are Apple's IOSurfaces, which the kernel proper
+cannot look up: IOSurfaceRoot is in a kext. DtvV3D refused every import, and the
+Metal plug-in copied each frame out of a texture of its own into the surface.
+
+With dtvgpu_import=1 (off by default) a kext registers two calls,
+dtv_v3d_register_surface_ops(): one looks a surface up under Apple's own rule for
+the calling task and hands its memory over, retained and wired; the other gives it
+back. DtvV3D maps that memory for the GPU as a BO of the client, one per surface,
+and gives it back once, when the BO is freed or the connection closes, after the
+GPU has left it.
+
+The GPU is not coherent with the processor's caches. The lines of such a surface are
+cleaned before a job when the processor may have written it since (its first use, or
+a seed that moved with no job of ours in between), and cleaned and invalidated after
+the job.
+
+The bounds: 256 MiB, rows that hold their pixels, and offset + stride * height within
+the memory, computed without overflow.
+---
+ config/Private.arm64.darwintv.exports |   6 +
+ iokit/Kernel/arm/DtvV3D.cpp           | 519 +++++++++++++++++++++++++-
+ iokit/Kernel/arm/dtv_v3d_hw.c         | 103 +++++
+ iokit/Kernel/arm/dtv_v3d_hw.h         |  81 ++++
+ iokit/Kernel/arm/dtv_v3d_kernel.h     |  51 +++
+ 5 files changed, 755 insertions(+), 5 deletions(-)
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 90b3e73..d6ad558 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -541,3 +541,9 @@ _dtv_v3d_present
+ # that the first one found.  (No colon in these comment lines.)
+ _dtv_platform_nvme
+ _dtv_platform_nvme_off
++
++# The kernel C API that lets our kext hand the GPU an Apple IOSurface to import on the
++# macOS route (iokit/Kernel/arm/DtvV3D.cpp, compiled under DARWIN_TV_KEXT_ABI_MACOSX) --
++# the registration of the surface ops door behind the boot argument dtvgpu_import=1, which
++# the kernel waits to be idle before it takes the ops back.  (No colon in these comment lines.)
++_dtv_v3d_register_surface_ops
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index c3325dc..abfe01a 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -44,6 +44,7 @@
+ #include <libkern/OSAtomic.h>
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #include <sys/errno.h>
++#include <kern/locks.h> /* LCK_MTX_DECLARE: the surface ops registry's lock */
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #include <pexpert/arm/gicv2.h>
+ #include <pexpert/arm/protos.h>
+@@ -81,6 +82,19 @@ struct dtv_v3d_bo {
+ 	bool                is_import;
+ 	bool                cpu_cached;  /* RAM the CPU may cache: flushed around submissions */
+ 	bool                in_use;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * An imported Apple IOSurface (dtvgpu_import=1, the macOS route): the hold out
++	 * of the kext's copy(), given back through drop() exactly once, after the GPU
++	 * has left the memory. apple_ops is the ops that gave the hold, kept so the
++	 * drop still reaches the kext after the registration is taken back; memory is
++	 * apple.md and is NOT released here (drop() releases it). import_state drives
++	 * the clean-before machine of dtv_v3d_hw.h.
++	 */
++	struct dtv_v3d_surface            apple;
++	const struct dtv_v3d_surface_ops *apple_ops;
++	struct dtv_v3d_import             import_state;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+ /*
+@@ -295,6 +309,16 @@ dtv_v3d_kern_mbox_unlock(void *ctx __unused)
+  * name: it cleans the data cache to the point of coherency, by physical address.
+  */
+ extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
++
++/*
++ * osfmk/arm/pmap/pmap.c, pmap_valid_page(): whether a physical page number is managed
++ * RAM (pa_valid()) -- the cpu_cached decision of an imported Apple IOSurface, which the
++ * descriptor's class cannot give (its class is not IOBufferMemoryDescriptor's). Not
++ * reachable from this component's include paths (vm/pmap.h takes machine/pmap.h only
++ * under MACH_KERNEL_PRIVATE), so declared here by name, as clean_dcache64 above;
++ * ppnum_t is uint32_t (osfmk/mach/vm_types.h:77).
++ */
++extern "C" boolean_t pmap_valid_page(uint32_t pn);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ static const struct dtv_v3d_ops dtv_v3d_kern_ops = {
+@@ -733,6 +757,96 @@ dtv_v3d_log_refusal(uint32_t surface_id, const char *why)
+ 	    last ? " (then quiet)" : "");
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* --------------------------------------------------------------------------
++ * The surface ops door (dtvgpu_import=1): the kernel cannot call Apple's
++ * IOSurfaceRoot::lookupSurface, so a kext registers the two calls that look an
++ * IOSurface up and give it back, and DtvV3D imports through them. The registry
++ * is booked (dtv_v3d_surface_book, dtv_v3d_hw.h): taking the ops back waits for
++ * the calls in progress and for the surfaces still held, so a kext never
++ * unloads under a call or a hold of its own.
++ * -------------------------------------------------------------------------- */
++
++static LCK_GRP_DECLARE(dtv_v3d_surface_lck_grp, "dtv_v3d_surface");
++static LCK_MTX_DECLARE(dtv_v3d_surface_lock, &dtv_v3d_surface_lck_grp);
++
++static const struct dtv_v3d_surface_ops *dtv_v3d_surface_ops_reg;
++static struct dtv_v3d_surface_book      dtv_v3d_surface_book_state;
++static int                              dtv_v3d_surface_event;
++
++/*
++ * A copy through the registered ops, booked. Returns 0 and fills *out and
++ * *ops_out (the ops that gave the hold, kept by the caller for the drop), or an
++ * errno: ENODEV when no kext has registered the door.
++ */
++static int
++dtv_v3d_surface_copy(uint32_t surface_id, task_t task, struct dtv_v3d_surface *out,
++    const struct dtv_v3d_surface_ops **ops_out)
++{
++	const struct dtv_v3d_surface_ops *ops;
++	int rc;
++
++	lck_mtx_lock(&dtv_v3d_surface_lock);
++	ops = dtv_v3d_surface_ops_reg;
++	if (ops == NULL) {
++		lck_mtx_unlock(&dtv_v3d_surface_lock);
++		return ENODEV;
++	}
++	dtv_v3d_surface_book_enter(&dtv_v3d_surface_book_state);
++	lck_mtx_unlock(&dtv_v3d_surface_lock);
++
++	memset(out, 0, sizeof(*out));
++	rc = ops->copy(surface_id, task, out);
++
++	lck_mtx_lock(&dtv_v3d_surface_lock);
++	dtv_v3d_surface_book_copy_done(&dtv_v3d_surface_book_state, rc == 0);
++	if (dtv_v3d_surface_book_idle(&dtv_v3d_surface_book_state)) {
++		thread_wakeup((event_t)&dtv_v3d_surface_event);
++	}
++	lck_mtx_unlock(&dtv_v3d_surface_lock);
++	if (rc == 0 && ops_out != NULL) {
++		*ops_out = ops;
++	}
++	return rc;
++}
++
++/*
++ * Give a held surface back through the ops that gave it, exactly once. The hold
++ * itself keeps the registration from being taken back while the drop runs, so
++ * no call count is taken here.
++ */
++static void
++dtv_v3d_surface_drop(const struct dtv_v3d_surface_ops *ops, struct dtv_v3d_surface *s)
++{
++	ops->drop(s);
++
++	lck_mtx_lock(&dtv_v3d_surface_lock);
++	dtv_v3d_surface_book_drop_done(&dtv_v3d_surface_book_state);
++	if (dtv_v3d_surface_book_idle(&dtv_v3d_surface_book_state)) {
++		thread_wakeup((event_t)&dtv_v3d_surface_event);
++	}
++	lck_mtx_unlock(&dtv_v3d_surface_lock);
++}
++
++extern "C" int
++dtv_v3d_register_surface_ops(const struct dtv_v3d_surface_ops *ops)
++{
++	if (ops != NULL && ops->version != 1u) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&dtv_v3d_surface_lock);
++	while (!dtv_v3d_surface_book_idle(&dtv_v3d_surface_book_state)) {
++		/* A call runs or a surface is held: wait for both to end. */
++		(void)assert_wait((event_t)&dtv_v3d_surface_event, THREAD_UNINT);
++		lck_mtx_unlock(&dtv_v3d_surface_lock);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++		lck_mtx_lock(&dtv_v3d_surface_lock);
++	}
++	dtv_v3d_surface_ops_reg = ops;
++	lck_mtx_unlock(&dtv_v3d_surface_lock);
++	return 0;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ /* --------------------------------------------------------------------------
+  * DtvV3D service
+  * -------------------------------------------------------------------------- */
+@@ -754,6 +868,7 @@ class DtvV3D : public IOService
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	uint64_t           fCsdJobs;            /* compute dispatches (fJobLock) */
+ 	uint64_t           fCsdFailed;          /* of them, those that did not answer 0 */
++	bool               fImportMode;         /* dtvgpu_import=1: import Apple IOSurfaces */
+ 	/*
+ 	 * The TFU presents (dtvfbgpu=1: DtvMobileFramebuffer's frames copied by the GPU),
+ 	 * under fPresentLock: how many were copied and how many failed (the source table's
+@@ -769,6 +884,13 @@ class DtvV3D : public IOService
+ 	void setupIrq(void);
+ 	bool findImportLocked(DtvV3DUserClient *client, DtvSurface *surface,
+ 	    struct dtv_v3d_import_surface *req);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint32_t findAppleImportLocked(DtvV3DUserClient *client, uint32_t surface_id);
++	IOReturn importAppleSurface(DtvV3DUserClient *client,
++	    struct dtv_v3d_import_surface *req);
++	uint64_t flushAppleImports(DtvV3DUserClient *client, const uint32_t *handles,
++	    uint32_t count, uint32_t *importsOut, bool after_job);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	uint64_t flushImports(DtvV3DUserClient *client, const uint32_t *handles,
+ 	    uint32_t count, uint32_t *importsOut);
+ 
+@@ -1014,6 +1136,18 @@ DtvV3D::start(IOService *provider)
+ 		fCsdFailed = 0;
+ 		dtv_v3d_hw_set_csd(&dtv_v3d_hw_state, csd != 0);
+ 	}
++	{
++		/* IOSurface imports (DTV_V3D_SEL_IMPORT_SURFACE through a kext's surface
++		 * ops door) only when asked: without dtvgpu_import=1 the service answers
++		 * an import exactly as it always did. A bad value is off. */
++		uint32_t do_import = 0;
++		PE_parse_boot_argn("dtvgpu_import", &do_import, sizeof(do_import));
++		fImportMode = do_import != 0;
++		if (fImportMode) {
++			IOLog("dtv gpu: IOSurface imports on (dtvgpu_import=1), through a kext's "
++			    "surface ops door\n");
++		}
++	}
+ 	/*
+ 	 * dtvfbgpu=1: DtvMobileFramebuffer's frames are copied to the console by the GPU's
+ 	 * TFU (DtvV3D::present), under fJobLock like every other job.  =2: the same, and the
+@@ -1063,6 +1197,16 @@ DtvV3D::free(void)
+ 	}
+ 	for (uint32_t i = 0; i < DTV_V3D_MAX_BOS; i++) {
+ 		if (dtv_v3d_bo_table[i].in_use) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++			if (dtv_v3d_bo_table[i].apple_ops != NULL) {
++				/* An Apple IOSurface: the kext's drop() gives it back and
++				 * releases the descriptor it wired, so the kernel does not. */
++				dtv_v3d_surface_drop(dtv_v3d_bo_table[i].apple_ops,
++				    &dtv_v3d_bo_table[i].apple);
++				dtv_v3d_bo_table[i].memory = NULL;
++				dtv_v3d_bo_table[i].apple_ops = NULL;
++			}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 			OSSafeReleaseNULL(dtv_v3d_bo_table[i].memory);
+ 			OSSafeReleaseNULL(dtv_v3d_bo_table[i].surface);
+ 			dtv_v3d_bo_table[i].in_use = false;
+@@ -1241,11 +1385,16 @@ DtvV3D::importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *r
+ 		/*
+ 		 * On the macOS route the surfaces are Apple's IOSurfaces (com.apple.iokit.IOSurface),
+ 		 * never DtvSurfaces: none is found here, and looking one up in IOSurfaceRoot takes
+-		 * the kext (IOSurfaceRoot::lookupSurface is not the kernel's to call). The answer is
+-		 * the one of a kernel that imports no surface (kIOReturnUnsupported, as ABI version
+-		 * 1): dtvdrm remembers it and libdtv-air copies every surface at once
+-		 * (dtvdrm_surface_import_unsupported), where m27-desk-5 asked for each of them.
++		 * the kext (IOSurfaceRoot::lookupSurface is not the kernel's to call). With
++		 * dtvgpu_import=1 the import goes through the door a kext registered
++		 * (dtv_v3d_register_surface_ops); without it, or with no kext behind the door,
++		 * the answer is the one of a kernel that imports no surface (kIOReturnUnsupported,
++		 * as ABI version 1): dtvdrm remembers it and libdtv-air copies every surface at
++		 * once (dtvdrm_surface_import_unsupported), where m27-desk-5 asked for each of them.
+ 		 */
++		if (fImportMode) {
++			return importAppleSurface(client, req);
++		}
+ 		bool last = false;
+ 		if (dtv_v3d_may_log(&dtv_v3d_refusal_logged, &last)) {
+ 			char name[24];
+@@ -1378,12 +1527,28 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ {
+ 	IOMemoryDescriptor *to_release = NULL;
+ 	DtvSurface *surface = NULL;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	const struct dtv_v3d_surface_ops *apple_ops = NULL;
++	struct dtv_v3d_surface apple;
++	bool have_apple = false;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOReturn ret = kIOReturnSuccess;
+ 
+ 	if (handle == 0 || handle >= DTV_V3D_MAX_BOS) {
+ 		return kIOReturnNotFound;
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * The GPU must have left the memory before an imported surface is given
++	 * back: wait for any job in flight (submissions are synchronous and
++	 * bounded), then take the table. Lock order fJobLock -> fBoLock, as
++	 * submitCL's. With dtvgpu_import=1 alone: no BO is a surface without it.
++	 */
++	if (fImportMode) {
++		IOLockLock(fJobLock);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockLock(fBoLock);
+ 	struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[handle];
+ 	if (!slot->in_use) {
+@@ -1397,13 +1562,32 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ 		(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state, slot->gpu_offset, slot->npages);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		dtv_v3d_note_freed(slot, handle, true);
+-#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++		if (slot->apple_ops != NULL) {
++			/* An Apple IOSurface: drop() gives it back and releases its
++			 * descriptor, so the kernel does not release slot->memory. */
++			apple_ops = slot->apple_ops;
++			apple = slot->apple;
++			have_apple = true;
++			to_release = NULL;
++		} else {
++			to_release = slot->memory;
++		}
++#else
+ 		to_release = slot->memory;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		surface = slot->surface;
+ 		bzero(slot, sizeof(*slot));
+ 	}
+ 	IOLockUnlock(fBoLock);
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (fImportMode) {
++		IOLockUnlock(fJobLock);
++	}
++	if (have_apple) {
++		dtv_v3d_surface_drop(apple_ops, &apple);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (to_release != NULL) {
+ 		to_release->release();
+ 	}
+@@ -1463,6 +1647,13 @@ DtvV3D::flushImports(DtvV3DUserClient *client, const uint32_t *handles, uint32_t
+ 		}
+ 		slot->flush_seq = fFlushSeq;
+ 		imports++;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (slot->apple_ops != NULL) {
++			/* An Apple IOSurface (dtvgpu_import=1): flushAppleImports
++			 * maintains its caches, by the core's clean-before machine. */
++			continue;
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		if (slot->cpu_cached) {
+ 			done += dtv_v3d_flush_memory(slot->memory, slot->size);
+ 		}
+@@ -1472,6 +1663,68 @@ DtvV3D::flushImports(DtvV3DUserClient *client, const uint32_t *handles, uint32_t
+ 	*importsOut = imports;
+ 	return done;
+ }
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The cache maintenance of the Apple IOSurfaces among handles[count]
++ * (dtvgpu_import=1), in one pass, each once per call. Before a job (after_job
++ * false) the lines of each are CLEANED -- not invalidated: the processor may
++ * have written last, its dirty lines must reach memory, and invalidating here
++ * would throw away the lines WindowServer reads again and rewrites a frame
++ * later -- and only when the core's clean-before machine says the processor may
++ * have written since (the surface's seed moved and not by us, or its first
++ * use). After a job (after_job true) they are invalidated, as long as
++ * dtvPresent() reads the surface with the processor: the GPU wrote last there,
++ * and with dtvfbgpu=1 the present's own clean of the rows it copies would write
++ * stale lines over the GPU's pixels if the invalidate had not been done.
++ * Returns the bytes done; *importsOut, the Apple imports seen.
++ */
++uint64_t
++DtvV3D::flushAppleImports(DtvV3DUserClient *client, const uint32_t *handles, uint32_t count,
++    uint32_t *importsOut, bool after_job)
++{
++	uint64_t done = 0;
++	uint32_t imports = 0;
++
++	IOLockLock(fBoLock);
++	for (uint32_t i = 0; i < count; i++) {
++		uint32_t h = handles[i];
++		if (h == 0 || h >= DTV_V3D_MAX_BOS) {
++			continue;
++		}
++		struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
++		if (!slot->in_use || !slot->is_import || slot->apple_ops == NULL ||
++		    slot->owner != client) {
++			continue;
++		}
++		imports++;
++		if (after_job) {
++			/* The GPU wrote last: no line it may have fetched while the job
++			 * ran survives its writes, so the surface is invalidated whole --
++			 * dtvPresent() reads 1,024 of its pixels with the processor, and
++			 * with dtvfbgpu=1 the GPU's present copy cleans the rows it copies,
++			 * which would write stale lines over the GPU's pixels had the
++			 * invalidate not been done. */
++			if (slot->cpu_cached) {
++				done += dtv_v3d_flush_memory(slot->memory, slot->size);
++			}
++			dtv_v3d_import_job_ran(&slot->import_state);
++		} else if (slot->cpu_cached &&
++		    dtv_v3d_import_clean_before(&slot->import_state)) {
++			/* The processor may have written last (the seed moved and not by
++			 * us, or the first use): its dirty lines are cleaned to memory
++			 * before the GPU reads the surface. A job of ours ran since the
++			 * seed was last read and the post-job invalidate already made the
++			 * memory coherent: no clean. */
++			done += dtv_v3d_clean_memory(slot->memory, 0, slot->size);
++			dtv_v3d_import_cleaned(&slot->import_state);
++		}
++	}
++	IOLockUnlock(fBoLock);
++
++	*importsOut = imports;
++	return done;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+  * A synchronous submission. The imported surfaces it names in bo_handles
+@@ -1488,6 +1741,10 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	vm_size_t handles_size = 0;
+ 	uint32_t imports = 0;
+ 	uint32_t imports_after = 0;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint32_t apple_imports = 0;
++	uint32_t apple_after = 0;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	uint64_t flushed = 0;
+ 	uint64_t submits, import_submits, total_flushed;
+ 	uint64_t irqs, woken, timed_out;
+@@ -1513,6 +1770,10 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	IOLockLock(fJobLock);
+ 	if (count > 0) {
+ 		flushed = flushImports(client, handles, count, &imports);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		/* The Apple IOSurfaces among them, by the clean-before machine. */
++		flushed += flushAppleImports(client, handles, count, &apple_imports, false);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
+ 	rc = dtv_v3d_hw_submit_cl(&dtv_v3d_hw_state, args);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -1536,6 +1797,9 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (imports > 0) {
+ 		flushed += flushImports(client, handles, count, &imports_after);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		flushed += flushAppleImports(client, handles, count, &apple_after, true);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
+ 	fSubmits++;
+ 	if (imports > 0) {
+@@ -1593,6 +1857,8 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	vm_size_t handles_size = 0;
+ 	uint32_t imports = 0;
+ 	uint32_t imports_after = 0;
++	uint32_t apple_imports = 0;
++	uint32_t apple_after = 0;
+ 	uint32_t vios;
+ 	uint64_t took_us, jobs, failed;
+ 	bool reset;
+@@ -1622,6 +1888,7 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	IOLockLock(fJobLock);
+ 	if (count > 0) {
+ 		(void)flushImports(client, handles, count, &imports);
++		(void)flushAppleImports(client, handles, count, &apple_imports, false);
+ 	}
+ 	rc = dtv_v3d_hw_submit_csd(&dtv_v3d_hw_state, args);
+ 	vios = dtv_v3d_hw_state.job_vios;
+@@ -1642,6 +1909,7 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	}
+ 	if (imports > 0) {
+ 		(void)flushImports(client, handles, count, &imports_after);
++		(void)flushAppleImports(client, handles, count, &apple_after, true);
+ 	}
+ 	jobs = ++fCsdJobs;
+ 	if (rc != DTV_V3D_OK) {
+@@ -2177,9 +2445,21 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 		return;
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* As freeBO: the GPU must have left the memory before a surface is given
++	 * back, so wait for any job in flight first (fJobLock -> fBoLock). */
++	if (fImportMode) {
++		IOLockLock(fJobLock);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	for (;;) {
+ 		IOMemoryDescriptor *to_release = NULL;
+ 		DtvSurface *surface = NULL;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		const struct dtv_v3d_surface_ops *apple_ops = NULL;
++		struct dtv_v3d_surface apple;
++		bool have_apple = false;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 		IOLockLock(fBoLock);
+ 		for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
+@@ -2189,6 +2469,11 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 				    slot->gpu_offset, slot->npages);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 				dtv_v3d_note_freed(slot, h, false);
++				if (slot->apple_ops != NULL) {
++					apple_ops = slot->apple_ops;
++					apple = slot->apple;
++					have_apple = true;
++				}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 				to_release = slot->memory;
+ 				surface = slot->surface;
+@@ -2201,9 +2486,24 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 		if (to_release == NULL) {
+ 			break;
+ 		}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (have_apple) {
++			/* An Apple IOSurface: drop() gives it back and releases its
++			 * descriptor, so the kernel does not release it here. */
++			dtv_v3d_surface_drop(apple_ops, &apple);
++		} else {
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		to_release->release();
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		OSSafeReleaseNULL(surface);
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (fImportMode) {
++		IOLockUnlock(fJobLock);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ }
+ 
+ /* --------------------------------------------------------------------------
+@@ -2469,4 +2769,213 @@ DtvV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 	}
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* --------------------------------------------------------------------------
++ * The import of an Apple IOSurface through the surface ops door (dtvgpu_import=1).
++ * -------------------------------------------------------------------------- */
++
++/* The handle of client's import of surface_id, or 0 when it holds none. fBoLock held. */
++uint32_t
++DtvV3D::findAppleImportLocked(DtvV3DUserClient *client, uint32_t surface_id)
++{
++	for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
++		const struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
++		if (slot->in_use && slot->is_import && slot->apple_ops != NULL &&
++		    slot->owner == client && slot->surface_id == surface_id) {
++			return h;
++		}
++	}
++	return 0;
++}
++
++/*
++ * An Apple IOSurface as a BO of client, through the surface ops door: the kext
++ * looks the surface up with Apple's own rule for the CALLER's task (a client
++ * imports only what that rule lets it see) and hands over its memory descriptor
++ * retained and WIRED -- IOSurface::prepare() does not wire it, so the kext wires
++ * it with IOMemoryDescriptor::prepare and undoes it in drop() (kernel patch 0183
++ * is the same fault corrected). The slot holds that until FREE_BO or the close
++ * of the connection, which give it back through drop() exactly once, after the
++ * GPU has left the memory (freeBO and releaseClientBOs wait for any job in
++ * flight first).
++ *
++ * The cache maintenance around the jobs that name the BO is the core's
++ * clean-before machine (dtv_v3d_import_*, dtv_v3d_hw.h): before a job the lines
++ * are CLEANED only when the processor may have written since -- the surface's
++ * seed moved and not by us, or its first use; the side that wrote last is the
++ * processor there. After a job they are invalidated, as long as dtvPresent()
++ * reads the surface with the processor; the GPU wrote last there, and with
++ * dtvfbgpu=1 the present's own clean of the rows it copies would write stale
++ * lines over the GPU's pixels if the invalidate had not been done.
++ */
++IOReturn
++DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *req)
++{
++	struct dtv_v3d_surface apple;
++	const struct dtv_v3d_surface_ops *apple_ops = NULL;
++	IOMemoryDescriptor *md;
++	uint64_t size4k = 0;
++	uint32_t npages = 0;
++	uint32_t *pfns = NULL;
++	uint32_t handle = 0;
++	uint32_t gpu_offset = 0;
++	uint32_t existing = 0;
++	bool held = false;
++	bool cached = true;
++	int rc = DTV_V3D_OK;
++	IOReturn ret = kIOReturnSuccess;
++
++	/*
++	 * The caller's task, not the one that opened the connection: a connection is a
++	 * port, which another task may hold after the one that opened it is gone.
++	 */
++	rc = dtv_v3d_surface_copy(req->surface_id, current_task(), &apple, &apple_ops);
++	if (rc != 0) {
++		if (rc == ENODEV) {
++			dtv_v3d_log_refusal(req->surface_id,
++			    "no kext has registered the surface ops door");
++			return kIOReturnUnsupported;
++		}
++		dtv_v3d_log_refusal(req->surface_id, "the kext did not hand the surface over");
++		return rc == ENOMEM ? kIOReturnNoMemory :
++		    rc == EINVAL ? kIOReturnBadArgument : kIOReturnNotFound;
++	}
++	held = true;
++	md = apple.md;
++	if (apple.version != 1u || md == NULL || apple.length == 0u) {
++		dtv_v3d_log_refusal(req->surface_id, "the kext handed over an empty surface");
++		ret = kIOReturnNotFound;
++		goto out;
++	}
++
++	/* The bounds of the geometry, computed without overflow. */
++	rc = dtv_v3d_surface_check(apple.length, apple.offset, apple.bytes_per_row,
++	    apple.width, apple.height);
++	if (rc != DTV_V3D_OK) {
++		dtv_v3d_log_refusal(req->surface_id, "its geometry is out of bounds");
++		ret = dtv_v3d_status_to_ioreturn(rc);
++		goto out;
++	}
++
++	size4k = (apple.length + (DTV_V3D_PAGE_SIZE - 1u)) &
++	    ~(uint64_t)(DTV_V3D_PAGE_SIZE - 1u);
++	if (size4k == 0u || size4k > DTV_V3D_MAX_BO_BYTES) {
++		dtv_v3d_log_refusal(req->surface_id, "size out of range");
++		ret = kIOReturnNoMemory;
++		goto out;
++	}
++	npages = (uint32_t)(size4k >> DTV_V3D_PAGE_SHIFT);
++
++	pfns = (uint32_t *)IOMallocData((vm_size_t)npages * sizeof(uint32_t));
++	if (pfns == NULL) {
++		ret = kIOReturnNoMemory;
++		goto out;
++	}
++	if (!dtv_v3d_collect_pfns(md, size4k, pfns, npages)) {
++		dtv_v3d_log_refusal(req->surface_id,
++		    "a page is not 4 KiB aligned or out of the GPU's reach");
++		ret = kIOReturnNoMemory;
++		goto out;
++	}
++
++	/*
++	 * cpu_cached: by whether the pages are MANAGED RAM, not by the descriptor's
++	 * class -- an Apple IOSurface's descriptor is not an IOBufferMemoryDescriptor,
++	 * and a wrong "no" would give a corrupt picture with no message.
++	 * pmap_valid_page() is pa_valid(): RAM the VM manages, inside the physical
++	 * aperture the cache maintenance reaches (phystokv_range() panics outside it).
++	 */
++	for (uint32_t i = 0; i < npages; i++) {
++		if (!pmap_valid_page(pfns[i])) {
++			cached = false;
++			break;
++		}
++	}
++
++	IOLockLock(fBoLock);
++	existing = findAppleImportLocked(client, req->surface_id);
++	if (existing != 0u) {
++		/*
++		 * A repeat import, one handle per surface and connection as Linux has
++		 * one GEM handle per dmabuf: the seed the kext read now feeds the
++		 * clean-before machine; the fresh hold is given back below.
++		 */
++		struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[existing];
++		dtv_v3d_import_again(&slot->import_state, apple.seed);
++		req->handle = existing;
++		req->offset = slot->gpu_offset;
++		req->size = slot->size;
++	} else {
++		for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
++			if (!dtv_v3d_bo_table[h].in_use) {
++				handle = h;
++				break;
++			}
++		}
++		if (handle != 0u) {
++			rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, pfns, npages, &gpu_offset);
++			if (rc == DTV_V3D_OK) {
++				struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[handle];
++				slot->memory = md;      /* released by drop(), not here */
++				slot->owner = client;
++				slot->surface = NULL;
++				slot->gpu_offset = gpu_offset;
++				slot->npages = npages;
++				slot->size = size4k;
++				slot->map_cache = apple.cache_mode;
++				slot->surface_id = req->surface_id;
++				slot->flush_seq = 0;
++				slot->is_fb = false;
++				slot->is_import = true;
++				slot->cpu_cached = cached;
++				slot->apple = apple;    /* the hold, given back by drop() */
++				slot->apple_ops = apple_ops;
++				dtv_v3d_import_open(&slot->import_state, apple.seed);
++				slot->in_use = true;
++				held = false;           /* the slot owns the hold now */
++			}
++		}
++	}
++	IOLockUnlock(fBoLock);
++
++out:
++	if (pfns != NULL) {
++		IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
++	}
++	if (held) {
++		/* Every path that did not put the hold in a slot gives it back here,
++		 * exactly once. */
++		dtv_v3d_surface_drop(apple_ops, &apple);
++	}
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	if (existing != 0u) {
++		return kIOReturnSuccess;
++	}
++	if (handle == 0u) {
++		dtv_v3d_log_refusal(req->surface_id, "no free BO handle");
++		return kIOReturnNoMemory;
++	}
++	if (rc != DTV_V3D_OK) {
++		dtv_v3d_log_refusal(req->surface_id, "the GPU mapping failed");
++		return dtv_v3d_status_to_ioreturn(rc);
++	}
++
++	req->handle = handle;
++	req->offset = gpu_offset;
++	req->size = size4k;
++
++	bool last = false;
++	if (dtv_v3d_may_log(&dtv_v3d_import_logged, &last)) {
++		char name[24];
++		proc_selfname(name, (int)sizeof(name));
++		IOLog("dtv gpu: import surface %u (%ux%u, %llu bytes) as BO %u at 0x%08x by %s%s\n",
++		    req->surface_id, (unsigned)apple.width, (unsigned)apple.height,
++		    (unsigned long long)size4k, handle, gpu_offset, name,
++		    last ? " (then quiet)" : "");
++	}
++	return kIOReturnSuccess;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #endif /* BCM2712 */
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 4e22c3d..2957989 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -2461,4 +2461,107 @@ dtv_v3d_hw_present(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops,
+ 	    width, height, dst_gpu, dst_stride_bytes, clean_bytes, clean_us, copy_us);
+ }
+ 
++/* --------------------------------------------------------------------------
++ * The cache decisions of an imported Apple IOSurface (dtvgpu_import=1) and the
++ * book of the surface ops that bring it. Pure decisions, no hardware: the host
++ * tests drive them directly (tests/dtv_v3d_host.c).
++ * -------------------------------------------------------------------------- */
++
++void
++dtv_v3d_import_open(struct dtv_v3d_import *imp, uint32_t seed)
++{
++	imp->seed = seed;
++	/* First use: the processor may have written the surface before the import. */
++	imp->cpu_dirty = true;
++	imp->job_since = false;
++}
++
++void
++dtv_v3d_import_again(struct dtv_v3d_import *imp, uint32_t seed)
++{
++	if (seed != imp->seed && !imp->job_since) {
++		/*
++		 * The seed moved and no job of ours ran since we last read it, so the
++		 * move was not our own bump after a draw: the processor may have
++		 * written. (A job naming the surface did run, the move is consistent
++		 * with our bump and the memory is already coherent from that job's
++		 * post-invalidate: no pre-clean.)
++		 */
++		imp->cpu_dirty = true;
++	}
++	imp->seed = seed;
++	imp->job_since = false;
++}
++
++bool
++dtv_v3d_import_clean_before(const struct dtv_v3d_import *imp)
++{
++	return imp->cpu_dirty;
++}
++
++void
++dtv_v3d_import_cleaned(struct dtv_v3d_import *imp)
++{
++	imp->cpu_dirty = false;
++}
++
++void
++dtv_v3d_import_job_ran(struct dtv_v3d_import *imp)
++{
++	imp->job_since = true;
++}
++
++void
++dtv_v3d_surface_book_enter(struct dtv_v3d_surface_book *book)
++{
++	book->calls++;
++}
++
++void
++dtv_v3d_surface_book_copy_done(struct dtv_v3d_surface_book *book, bool held)
++{
++	book->calls--;
++	if (held) {
++		book->holds++;
++	}
++}
++
++void
++dtv_v3d_surface_book_drop_done(struct dtv_v3d_surface_book *book)
++{
++	book->holds--;
++}
++
++bool
++dtv_v3d_surface_book_idle(const struct dtv_v3d_surface_book *book)
++{
++	return book->calls == 0u && book->holds == 0u;
++}
++
++int
++dtv_v3d_surface_check(uint64_t length, uint64_t offset, uint32_t stride,
++    uint32_t width, uint32_t height)
++{
++	uint64_t span;
++
++	if (length == 0u || length > DTV_V3D_SURFACE_MAX_BYTES) {
++		return DTV_V3D_ERR_NOMEM;
++	}
++	if (width == 0u || height == 0u || stride == 0u ||
++	    (uint64_t)stride < (uint64_t)width * 4ULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	/* stride * height cannot overflow a uint64 (both are uint32); offset + it can. */
++	span = (uint64_t)stride * (uint64_t)height;
++	if (offset > UINT64_MAX - span) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	span += offset;
++	if (span > length) {
++		/* The surface claims bytes past its own memory: refuse, do not map. */
++		return DTV_V3D_ERR_INVAL;
++	}
++	return DTV_V3D_OK;
++}
++
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 70a4db9..3745f51 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -730,6 +730,87 @@ int dtv_v3d_hw_present(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *o
+     void *source, uint64_t length, uint64_t offset, uint32_t src_stride_bytes,
+     uint32_t width, uint32_t height, uint32_t dst_gpu, uint32_t dst_stride_bytes,
+     bool *hit_out, uint64_t *clean_bytes, uint64_t *clean_us, uint64_t *copy_us);
++
++/*
++ * The most memory an imported surface may claim (256 MiB, as DtvV3D.cpp bounds
++ * a BO): a malicious client must not make the kernel map or maintain caches
++ * over more than that.
++ */
++#define DTV_V3D_SURFACE_MAX_BYTES (256ULL << 20)
++
++/*
++ * An imported Apple IOSurface (the macOS route, dtvgpu_import=1), as the core
++ * tracks it for the cache decisions. DtvV3D keeps one of these in each BO slot
++ * that holds such a surface; the host tests drive the same functions.
++ *
++ * The GPU is not coherent with the processor's caches, so the lines of an
++ * imported surface are maintained around every job that names it. Before a job
++ * they are CLEANED only when the processor may have written since -- the
++ * surface's seed moved and not by us, or its first use; after a job they are
++ * invalidated, as long as dtvPresent() reads the surface with the processor.
++ * Which side wrote last is said at each call site in DtvV3D.cpp.
++ */
++struct dtv_v3d_import {
++	uint32_t seed;      /* the surface's seed as the last import brought it */
++	bool     cpu_dirty; /* the processor may have written since the last pre-clean */
++	bool     job_since; /* a job naming the surface ran since the seed was read */
++};
++
++/* The first import of a surface: the processor may have written it before us. */
++void dtv_v3d_import_open(struct dtv_v3d_import *imp, uint32_t seed);
++
++/*
++ * A repeat import of a surface already held, bringing the seed the new import
++ * read. A moved seed says the processor may have written -- unless a job
++ * naming the surface ran since the seed was last read, when the move is
++ * consistent with our own bump after that job's draw ("not by us": the plug-in
++ * moves the seed once the pixels of a draw are complete).
++ */
++void dtv_v3d_import_again(struct dtv_v3d_import *imp, uint32_t seed);
++
++/* Whether the surface's lines must be cleaned before a job that names it. */
++bool dtv_v3d_import_clean_before(const struct dtv_v3d_import *imp);
++
++/* The pre-job clean happened: the processor's dirty lines are in memory. */
++void dtv_v3d_import_cleaned(struct dtv_v3d_import *imp);
++
++/* A job naming the surface ran (whether or not it wrote the surface). */
++void dtv_v3d_import_job_ran(struct dtv_v3d_import *imp);
++
++/*
++ * The book of the surface ops the kernel holds for the macOS route
++ * (dtv_v3d_register_surface_ops, dtv_v3d_kernel.h): how many copy/drop calls
++ * are executing and how many surfaces are held out of a copy and not yet
++ * dropped, so that taking the ops back can wait for both -- a kext must not
++ * unload while one of its calls runs or one of its surfaces is still held.
++ * Every function runs under the caller's lock; the waiting is the caller's.
++ */
++struct dtv_v3d_surface_book {
++	uint32_t calls; /* copy/drop calls executing */
++	uint32_t holds; /* surfaces held out of a copy, not yet dropped */
++};
++
++/* A copy or a drop starts: the ops must not be taken back under it. */
++void dtv_v3d_surface_book_enter(struct dtv_v3d_surface_book *book);
++
++/* A copy ends: it leaves a hold when it succeeded, nothing when it failed. */
++void dtv_v3d_surface_book_copy_done(struct dtv_v3d_surface_book *book, bool held);
++
++/* A drop ends, releasing the hold it was called for. */
++void dtv_v3d_surface_book_drop_done(struct dtv_v3d_surface_book *book);
++
++/* Whether the ops may be taken back: no call executing, no hold outstanding. */
++bool dtv_v3d_surface_book_idle(const struct dtv_v3d_surface_book *book);
++
++/*
++ * Whether an imported surface's geometry is sane for the GPU: its memory is
++ * bounded (DTV_V3D_SURFACE_MAX_BYTES), its rows hold their pixels, and the
++ * span it claims -- offset + stride * height -- is computed without overflow
++ * and fits in the memory, so the kernel never reads past the descriptor.
++ * Returns DTV_V3D_OK, or an errno of enum dtv_v3d_status.
++ */
++int dtv_v3d_surface_check(uint64_t length, uint64_t offset, uint32_t stride,
++    uint32_t width, uint32_t height);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #if defined(__cplusplus)
+diff --git a/iokit/Kernel/arm/dtv_v3d_kernel.h b/iokit/Kernel/arm/dtv_v3d_kernel.h
+index 2bdaaaf..c97c1f4 100644
+--- a/iokit/Kernel/arm/dtv_v3d_kernel.h
++++ b/iokit/Kernel/arm/dtv_v3d_kernel.h
+@@ -46,6 +46,57 @@ class IOMemoryDescriptor;
+ int dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride,
+     uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
+     uint64_t *copy_ns);
++
++/*
++ * The door from the kernel to a kext for Apple's IOSurfaces (dtvgpu_import=1, off by
++ * default). The kernel proper cannot call IOSurfaceRoot::lookupSurface -- it is a
++ * kext's non-virtual method -- so a kext registers the two calls below and DtvV3D
++ * imports a surface through them when the surface is none of ours (the macOS
++ * route: every surface is Apple's). The task is the caller's, so a client imports
++ * only what Apple's own lookup rule lets it see. Exported to kexts by
++ * config/Private.arm64.darwintv.exports; the kext's half is
++ * kexts/DtvGraphics/DtvSurfaceOps.cpp, which declares this same contract.
++ */
++
++/*
++ * What the importer needs of a surface, filled by copy() and held until drop():
++ * the memory descriptor, RETAINED and WIRED by the kext for as long as the surface
++ * is held (IOSurface::prepare() does not wire it -- kernel patch 0183 is the same
++ * fault corrected -- so the kext wires it with IOMemoryDescriptor::prepare and
++ * undoes it in drop()), its length, its geometry, the cache mode client mappings
++ * of it take, the surface's lock seed as copy() read it (the clean-before machine
++ * of dtv_v3d_hw.h compares it across imports), and an opaque pointer that is
++ * handed back to drop() untouched.
++ */
++struct dtv_v3d_surface {
++	uint32_t version;           /* 1 */
++	IOMemoryDescriptor *md;     /* retained and wired until drop() */
++	uint64_t length;            /* bytes of the descriptor */
++	uint32_t width;
++	uint32_t height;
++	uint32_t bytes_per_row;
++	uint64_t offset;            /* the first texel, within the descriptor */
++	uint32_t pixel_format;      /* an OSType, as IOSurface gives it */
++	uint32_t cache_mode;        /* a kIOMap*Cache for client mappings */
++	uint32_t seed;              /* the surface's lock seed as copy() read it */
++	void *opaque;               /* the kext's own, for drop() */
++};
++
++struct dtv_v3d_surface_ops {
++	uint32_t version;           /* 1 */
++	/* 0 or an errno; out is held until drop() */
++	int  (*copy)(uint32_t surface_id, task_t task, struct dtv_v3d_surface *out);
++	void (*drop)(struct dtv_v3d_surface *s);
++};
++
++/*
++ * Register the surface ops, or take them back with NULL. Taking them back waits
++ * for the calls in progress and for the surfaces still held out of a copy (the
++ * book of dtv_v3d_hw.h): a kext must not unload while one of its calls runs or
++ * one of its surfaces is held. May sleep. Returns 0, or EINVAL for a version
++ * that is not 1.
++ */
++int dtv_v3d_register_surface_ops(const struct dtv_v3d_surface_ops *ops);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #if defined(__cplusplus)
+-- 
+2.52.0
+

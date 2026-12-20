@@ -1,14 +1,25 @@
 # darwin-pi5 status
 
-**2026-12-19: the complete macOS 27.2.1 desktop, drawn by the Pi 5's GPU.** Wallpaper, windows, text, shadows, the Dock
+What comes next is in [`NEXT_TASK.md`](https://github.com/elkir0/darwin-pi5/blob/main/NEXT_TASK.md). This page is the log of how
+it got there, the latest state first; each entry was true on its date.
+
+**2026-12-20: the GPU driver takes 8,192 buffers at once** (patch 0190). It had 1,024 places, of which the desktop alone
+took 824. On the board (`m27-hw-37`): 7,575 buffers taken beside the desktop's 615, none lost, and a moved window keeps
+its 32 images a second.
+
+**2026-12-19, late: a window moves at 30 images a second.** It was less than one at eight in the evening (`m27-hw-21`, then `m27-hw-28`): the plug-in read every window again, uncached, at each draw, and the window server's main thread waited for the GPU to let go of its buffers. Folders and disks have their icons, drawn by macOS on the Pi 5's GPU (`m27-hw-20`). JavaScriptCore runs (patch 0187). The shaders compiled once can be kept for the next boot (`dtvmetal_cache=1`). Still missing on the desktop: the picture of the startup volume, which macOS looks for in a kext it cannot find (Q180).
+
+**2026-12-19, night: the desktop has its clock, and the Pi 5 its own devices.** On the board, from the USB SSD and a kernel sent over the network (`m27-hw-12b`, kernel of patches through 0186): the macOS 27.2.1 desktop on HDMI about 4 min 45 s after power-on, with the menu bar's clock, Control Center and the network's icon (Q182: we had hidden the daemon that Control Center waits for), four cores, the GPU drawing it and copying each frame to the screen. Drivers of ours, each behind a boot argument: the fan, the real-time clock (read), the power button (pressed: macOS hears it), **the Ethernet** (DHCP, 220 pings of 220, kept on the local network), an NVMe disk (used under QEMU; the board's connector is empty). **The Wi-Fi** hears the networks of both bands on the board, with its proprietary firmware, which is in no repository; joining one is tested over a fake card only.
+
+**2026-12-19, midday: the complete macOS 27.2.1 desktop, drawn by the Pi 5's GPU.** Wallpaper, windows, text, shadows, the Dock
 and its glass, about 285 s after power-on, with no MMU violation and no panic (`m27-desk-14`, one boot of this image; the
 previous image reached the desktop in three boots of three). The USB keyboard opens Spotlight and System Settings. About 2
 images a second change on HDMI while it is used, 4 at most. Missing: the clock and Control Center (Q182), the disk icon's
-image (Q180), the mouse of a composite USB receiver, the bright colours of some icons. What comes next is in
-[`NEXT_TASK.md`](https://github.com/elkir0/darwin-pi5/blob/main/NEXT_TASK.md).
-The rest of this page is the log of how it got there, newest first; each entry was true on its date.
+image (Q180), the mouse of a composite USB receiver, the bright colours of some icons.
 
 **2026-12-18, afternoon: the desktop rendered by the Pi 5's GPU.** With WindowServer's Metal on Mesa's v3d (`V3D 7.1.10.2`, `dtvgpu=1`, four cores, SSD base gpu11), the macOS desktop is on HDMI from about 12 min after power-on, in two boots (`m27-desk-7c`, `m27-desk-7`; `HIL_JOURNAL.md`); WindowServer no longer crashes (compute dispatches refused), but the texture unit still faults (MMU violations, client L2T) and compute is not run yet.
+
+**2026-12-19, evening: an NVMe driver, used under QEMU.** `dtvnvme=1` brings an NVMe disk up as an `IOBlockStorageDevice` (`DtvNVMe` over the core `dtv_nvme.c`: one I/O queue pair, PRP lists, polled completions, a bounded time for every command and one reset-and-retry, a flush when the system asks for one, a shutdown notice at power off). macOS 27.2.1 wrote 68 MiB of random data to QEMU's `nvme` controller in three places, the last blocks of the disk among them, and the image read from the Mac has the same SHA-256 (`m27-nvme-01`). On the Pi 5 the connector (PCIe 1) is empty: its bring-up, ported from Project Malum, ends there in a quarter of a second (`m27-hw-12`); no disk was tried on it.
 
 **Snapshot:** 2026-12-15 · **Phase:** pre-alpha · **The 13.5 route: frozen at its QEMU state**
 (tag `macos-13.5-frozen`, [ADR 0022](decisions/0022-macos-27-on-xnu-12377-on-a-branch.md)).

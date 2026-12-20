@@ -267,6 +267,13 @@ def _add_common(parser: argparse.ArgumentParser, mode: Mode) -> None:
         " --disk",
     )
     parser.add_argument(
+        "--nvme-disk",
+        type=Path,
+        metavar="FILE",
+        help="attach FILE as the namespace of QEMU's nvme controller, on the same PCIe bus, and"
+        " publish /arm-io/pcie as --usb-disk does; the guest WRITES to it (dtvnvme=1)",
+    )
+    parser.add_argument(
         "--input",
         action="store_true",
         help="attach QEMU's usb-kbd and usb-tablet to the xHCI controller (one controller with"
@@ -428,6 +435,7 @@ def run_boot(args: argparse.Namespace, mode: Mode, image: Path | None) -> int:
     fb = getattr(args, "fb", None)
     disk_path: Path | None = getattr(args, "disk", None)
     usb_disk: Path | None = args.usb_disk
+    nvme_disk: Path | None = args.nvme_disk
     effective_boot_uuid: str | None = args.boot_uuid
     if args.volume_group_uuid is not None:
         if effective_boot_uuid is not None and effective_boot_uuid != args.volume_group_uuid:
@@ -486,7 +494,7 @@ def run_boot(args: argparse.Namespace, mode: Mode, image: Path | None) -> int:
             preboot_volume_uuid=args.preboot_volume_uuid,
             apfs_route=args.apfs_route,
             virtio_mmio=disk_path is not None,
-            pcie_ecam=usb_disk is not None or args.input,
+            pcie_ecam=usb_disk is not None or nvme_disk is not None or args.input,
         )
         run_capture(pack, cwd=REPO_ROOT)
         qemu = qemu_argv(
@@ -499,6 +507,7 @@ def run_boot(args: argparse.Namespace, mode: Mode, image: Path | None) -> int:
             ram=ram,
             disk=disk_path,
             usb_disk=usb_disk,
+            nvme_disk=nvme_disk,
             input_devices=args.input,
             qmp=qmp,
         )

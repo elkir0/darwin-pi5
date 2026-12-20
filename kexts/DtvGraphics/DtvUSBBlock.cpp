@@ -41,6 +41,7 @@
  * __TEXT is empty (ADR 0020).
  */
 #include "IOBlockStorageDevice.h"
+#include "DtvMediaIcon.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -226,6 +227,7 @@ bool DtvUSBBlock::start(IOService *provider)
 
 	IOLog("dtv usb-disk: unit %d, %llu blocks x %u B, %s\n", kDtvUSBUnit,
 	      (unsigned long long)fBlocks, fBlockSize, fProduct);
+	dtv_media_icon_standard(this);
 	registerService();
 	return true;
 }

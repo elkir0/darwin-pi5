@@ -628,6 +628,10 @@ void rwa_threadgroup_memory_at(struct rwa_compute *compute, unsigned index, unsi
  * kernel runs behind `thread_position_in_grid < threads`, and [[threads_per_grid]] is the
  * count given and not the groups times their size. */
 void rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3]);
+/* Which of Metal's texture indices the kernel writes, one bit each: what a driver that keeps a
+ * texture as a copy of somebody's memory has to give back after a dispatch. A member of an
+ * argument buffer has no such index and is not among them. */
+unsigned rwa_compute_textures_written(const struct rwa_compute *compute);
 
 /* A render pipeline whose vertex function is a post-tessellation one: the vertices each patch is
  * drawn with -- a drawPatches is a draw of that many vertices, triangles, an instance a patch,
@@ -699,6 +703,20 @@ void rwa_draw_wait(int wait);
  * kernel call. The kernel driver is synchronous, so that time is the GPU's,
  * waiting included. Counted always, whether or not anyone reads them.
  *
+ * The appended fields name the rest of the processor's time around the GPU: the
+ * kernel calls that are not a submission, as dtvdrm counts them (dtvdrm.h) -- the
+ * BOs created (count, bytes, ns), the BOs mapped into the process (count, ns), the
+ * BOs closed (count, ns) and every other kernel call together (count, ns) -- and
+ * the config variants this library compiles inside a draw (config_variant_for,
+ * air_metal.c: count, ns). A kernel call is counted whether it succeeded or
+ * failed, except the bytes of a BO created, which only a successful create has.
+ *
+ * THE STRUCTURE MAY GROW, BY APPENDING ONLY: the plug-in (DtvMetalDevice.m) and
+ * this library are always installed together -- the plug-in dlopens
+ * /usr/local/lib/libdtv-air.dylib and nothing else provides that library -- so
+ * both are rebuilt from the same tree and no half-rebuilt pair exists in the
+ * field. Appending keeps every field a driver already reads at its offset.
+ *
  * Returns 0 and fills `out`, or -1 on a screen with no V3D (a software screen
  * submits no GPU job) or in a build without one. Makes no kernel call and takes no
  * lock, so a driver may ask from any thread.
@@ -706,8 +724,19 @@ void rwa_draw_wait(int wait);
 struct rwa_gpu_stats {
 	uint64_t cl_calls, cl_failed, cl_ns;
 	uint64_t csd_calls, csd_failed, csd_ns;
+	uint64_t bo_new_calls, bo_new_bytes, bo_new_ns;
+	uint64_t bo_mapped_calls, bo_mapped_ns;
+	uint64_t bo_closed_calls, bo_closed_ns;
+	uint64_t other_calls, other_ns;
+	uint64_t variants, variants_ns;
 };
 int rwa_gpu_stats(struct rwa_gpu_stats *out);
+
+/* The disk cache's totals since the process started (dtvmetal_cache=1, or RWA_SHADER_CACHE=1
+ * on the Mac): shaders taken from the disk, and shaders compiled because the disk had none.
+ * Both zero when the cache is off and in a build without it. Takes no lock and makes no
+ * kernel call, so a driver may ask from any thread. */
+void rwa_shader_cache_stats(uint64_t *hits, uint64_t *misses);
 
 /* With RWA_PROBE's bit 0 set: the samples the last of the first 256 draws passed (all ones:
  * not counted). Bit 1 draws with an opaque white fragment stage (air_metal.c, the probes). */

@@ -60,8 +60,17 @@ struct fake_bo {
 	uint64_t size;
 	uint32_t offset;
 	uint32_t mappings;
+	uint32_t surface_id; /* 0: created with CREATE_BO; else an imported IOSurface */
 	bool alive;
 };
+
+/* The one IOSurface the dry-run bench can import: a 1920x1080 BGRA frame, the
+ * size of the loader's. Any other ID is refused with kIOReturnNotFound, as the
+ * board's kernel refuses a surface its kext cannot look up. */
+#define FAKE_SURFACE_ID 42u
+#define FAKE_SURFACE_WIDTH 1920u
+#define FAKE_SURFACE_HEIGHT 1080u
+#define FAKE_SURFACE_SIZE (1920ull * 1080ull * 4ull)
 
 /* A BO's handle is its index here plus one: 0 is never a handle. */
 static struct fake_bo *g_bos;
@@ -132,10 +141,11 @@ static int32_t get_param(struct drm_v3d_get_param *param)
 	return kIOReturnUnsupported;
 }
 
-static int32_t create_bo(struct drm_v3d_create_bo *create)
+/* Give a new BO its memory and its address in the GPU's space; *handle is its
+ * index in g_bos plus one. surface_id is 0 for a created BO, else the ID of the
+ * IOSurface it stands for. Returns 0, or an IOReturn. */
+static int32_t new_bo(uint64_t size, uint32_t surface_id, uint32_t *handle, uint32_t *offset)
 {
-	uint64_t size = ((uint64_t)create->size + FAKE_PAGE_SIZE - 1u) & ~(FAKE_PAGE_SIZE - 1ull);
-
 	if (size == 0)
 		return kIOReturnBadArgument;
 
@@ -161,12 +171,45 @@ static int32_t create_bo(struct drm_v3d_create_bo *create)
 	    .memory = memory,
 	    .size = size,
 	    .offset = (uint32_t)g_next_offset,
+	    .surface_id = surface_id,
 	    .alive = true,
 	};
-	create->handle = g_bo_count;
-	create->offset = (uint32_t)g_next_offset;
+	*handle = g_bo_count;
+	*offset = (uint32_t)g_next_offset;
 	g_next_offset += size + FAKE_PAGE_SIZE;
 	return kIOReturnSuccess;
+}
+
+static int32_t create_bo(struct drm_v3d_create_bo *create)
+{
+	uint64_t size = ((uint64_t)create->size + FAKE_PAGE_SIZE - 1u) & ~(FAKE_PAGE_SIZE - 1ull);
+
+	return new_bo(size, 0, &create->handle, &create->offset);
+}
+
+/* As the board's kernel does: one handle per surface and connection, so a second
+ * import of the same surface returns the BO it already has. */
+static int32_t import_surface(struct dtv_v3d_import_surface *imp)
+{
+	if (imp->pad != 0)
+		return kIOReturnBadArgument;
+	if (imp->surface_id != FAKE_SURFACE_ID)
+		return kIOReturnNotFound;
+
+	for (uint32_t i = 0; i < g_bo_count; i++) {
+		if (g_bos[i].alive && g_bos[i].surface_id == imp->surface_id) {
+			imp->handle = i + 1u;
+			imp->offset = g_bos[i].offset;
+			imp->size = g_bos[i].size;
+			return kIOReturnSuccess;
+		}
+	}
+
+	int32_t kr = new_bo(FAKE_SURFACE_SIZE, imp->surface_id, &imp->handle, &imp->offset);
+
+	if (kr == kIOReturnSuccess)
+		imp->size = FAKE_SURFACE_SIZE;
+	return kr;
 }
 
 static void release_memory(struct fake_bo *bo)
@@ -275,6 +318,7 @@ static int32_t fake_call_method(uint32_t conn, uint32_t selector, const uint64_t
 		struct drm_v3d_wait_bo wait;
 		struct drm_v3d_submit_cl cl;
 		struct drm_v3d_submit_csd csd;
+		struct dtv_v3d_import_surface import;
 	} arg;
 	size_t in_size = 0, out_size = 0;
 	int32_t kr = kIOReturnSuccess;
@@ -309,8 +353,11 @@ static int32_t fake_call_method(uint32_t conn, uint32_t selector, const uint64_t
 	case DTV_V3D_SEL_SUBMIT_CSD:
 		in_size = sizeof(arg.csd);
 		break;
+	case DTV_V3D_SEL_IMPORT_SURFACE:
+		in_size = out_size = sizeof(arg.import);
+		break;
 	default:
-		/* The loader's framebuffer and the import of an IOSurface: there are none. */
+		/* The loader's framebuffer: there is none. */
 		return kIOReturnUnsupported;
 	}
 
@@ -348,6 +395,9 @@ static int32_t fake_call_method(uint32_t conn, uint32_t selector, const uint64_t
 		break;
 	case DTV_V3D_SEL_SUBMIT_CSD:
 		kr = check_handles(arg.csd.bo_handles, arg.csd.bo_handle_count);
+		break;
+	case DTV_V3D_SEL_IMPORT_SURFACE:
+		kr = import_surface(&arg.import);
 		break;
 	}
 

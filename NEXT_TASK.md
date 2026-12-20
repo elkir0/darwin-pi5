@@ -1,12 +1,11 @@
 # Next tasks
 
-As of 2026-12-19, in this order:
+As of 2026-12-20, in this order:
 
-1. **Reproduce the desktop** of the current image in a second boot, and hold it for ten minutes.
-2. **Speed.** About 250 GPU jobs are sent for one image: close to one a draw, each loading and storing the whole screen.
-   Keep one job for the draws of one framebuffer, then measure with `dtvmetal_stats` (`tools/gpu/metal/README.md`).
-3. **The mouse.** Bind every HID interface of a composite USB device, not only the first (patch 0171).
-4. **What is missing on screen:** the clock and Control Center (Q182), the disk icon's image (Q180), the bright colours of
-   some icons.
+1. **Join a real Wi-Fi network** on the board, and use a real NVMe disk there. Both drivers have only met fakes or QEMU.
+2. **A large application**, Safari first.
+3. **Hold the desktop for hours**, every driver on, and look at what crashes in a loop.
+4. **The start of WindowServer's pipelines**: 13.5 s that the shader cache does not save.
+5. **The startup volume's icon** (Q180).
 
 The questions are in [`docs/open-questions.md`](docs/open-questions.md), the state in [`STATUS.md`](STATUS.md).

@@ -403,6 +403,7 @@ def qemu_argv(
     ram: Path | None = None,
     disk: Path | None = None,
     usb_disk: Path | None = None,
+    nvme_disk: Path | None = None,
     input_devices: bool = False,
     qmp: Path | None = None,
 ) -> list[str]:
@@ -420,6 +421,9 @@ def qemu_argv(
     0x40_1000_0000 with it and at 0x3f00_0000 without, and the ADT publishes the first.
     Both disks may be given.
 
+    ``nvme_disk`` attaches QEMU's ``nvme`` controller on the same PCIe bus, its first namespace
+    backed by that raw image, and names ``highmem=on`` for the same reason.
+
     ``input_devices`` (``--input``) attaches QEMU's ``usb-kbd`` and ``usb-tablet`` to
     the same xHCI controller and names ``highmem=on`` for the same reason: the
     controller is a PCIe device under that ECAM. The controller is created once,
@@ -432,7 +436,7 @@ def qemu_argv(
     pointer and key events through. ``-monitor none`` stays, QMP is not the monitor.
     """
     machine = "virt,gic-version=2"
-    if usb_disk is not None or input_devices:
+    if usb_disk is not None or nvme_disk is not None or input_devices:
         machine += ",highmem=on"
     argv = [
         "qemu-system-aarch64",
@@ -491,6 +495,13 @@ def qemu_argv(
             f"file={usb_disk},if=none,id=usbdisk,format=raw,cache=writeback",
             "-device",
             "usb-storage,bus=xhci.0,port=1,drive=usbdisk",
+        ]
+    if nvme_disk is not None:
+        argv += [
+            "-drive",
+            f"file={nvme_disk},if=none,id=nvmedisk,format=raw,cache=writeback",
+            "-device",
+            "nvme,drive=nvmedisk,serial=dtv",
         ]
     if input_devices:
         argv += [

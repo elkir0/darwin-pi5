@@ -3,7 +3,13 @@
 
 #include <stdint.h>
 
-#define BOOT_LINE_LENGTH 608
+/*
+ * The command line's room, its NUL included.  It is the kernel's: bootFlags and memSizeActual come
+ * after it, and a loader with another length writes them where the kernel does not look (it had
+ * the 608 of xnu-8796 until 2026-12-19, and xnu-12377 read memSizeActual in memory nobody had
+ * written).  tools/payload refuses a longer line.
+ */
+#define BOOT_LINE_LENGTH 1024
 
 struct boot_video {
 	uint64_t v_baseAddr;
@@ -16,7 +22,7 @@ struct boot_video {
 
 /*
  * XNU arm64 boot_args, Revision 2 / Version 2.
- * Source: pexpert/pexpert/arm64/boot.h in xnu-8796.141.3.
+ * Source: pexpert/pexpert/arm64/boot.h in xnu-12377.121.6.
  *
  * One definition shared by the loader, the ADT writer and the tests. Video is
  * the framebuffer of the bootloader when its log states one (fdt_framebuffer);

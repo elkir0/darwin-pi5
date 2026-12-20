@@ -1,0 +1,87 @@
+From 5d76512eecd80722f6ead093738f2dbbf5be8054 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 16:20:43 -0400
+Subject: [PATCH] pexpert: a device tree search keeps its own position (SMP)
+
+SecureDTFindEntry() kept its position in the tree in a file-scope variable.
+Apple's callers run at boot, on one core. The kext's drivers start in
+parallel and each looks its node up: two searches that move one position
+walk out of the tree, and the kernel panics ("Device tree pointer outside of
+device tree region", 84 s into a boot of the Pi 5), or a search misses a node
+that is there and its driver does not start.
+
+The position is now the caller's. find_entry() had no other user and becomes
+static.
+---
+ pexpert/gen/device_tree.c | 26 +++++++++++++++-----------
+ 1 file changed, 15 insertions(+), 11 deletions(-)
+
+diff --git a/pexpert/gen/device_tree.c b/pexpert/gen/device_tree.c
+index 8483f8c..546bb99 100644
+--- a/pexpert/gen/device_tree.c
++++ b/pexpert/gen/device_tree.c
+@@ -276,8 +276,7 @@ SecureDTEntryIsEqual(const DTEntry ref1, const DTEntry ref2)
+ 	return ref1 == ref2;
+ }
+ 
+-static char const *startingP;         // needed for find_entry
+-int find_entry(const char *propName, const char *propValue, DTEntry *entryH);
++static int find_entry(char const **cursor, const char *propName, const char *propValue, DTEntry *entryH);
+ 
+ int
+ SecureDTFindEntry(const char *propName, const char *propValue, DTEntry *entryH)
+@@ -286,14 +285,19 @@ SecureDTFindEntry(const char *propName, const char *propValue, DTEntry *entryH)
+ 		return kError;
+ 	}
+ 
+-	startingP = (char const *)DTRootNode;
+-	return find_entry(propName, propValue, entryH);
++	char const *cursor = (char const *)DTRootNode;
++	return find_entry(&cursor, propName, propValue, entryH);
+ }
+ 
+-int
+-find_entry(const char *propName, const char *propValue, DTEntry *entryH)
++/*
++ * The position in the tree is the caller's, not a global: drivers started in parallel look their nodes up on
++ * several cores at once, and two searches that share one position walk out of the tree (a panic in
++ * assert_in_dt_region) or miss a node that is there.
++ */
++static int
++find_entry(char const **cursor, const char *propName, const char *propValue, DTEntry *entryH)
+ {
+-	DeviceTreeNode const *nodeP = (DeviceTreeNode const *) (void const *) startingP;
++	DeviceTreeNode const *nodeP = (DeviceTreeNode const *) (void const *) *cursor;
+ 	unsigned int k;
+ 
+ 	ASSERT_HEADER_IN_DT(nodeP, sizeof(DeviceTreeNode));
+@@ -301,14 +305,14 @@ find_entry(const char *propName, const char *propValue, DTEntry *entryH)
+ 	if (nodeP->nProperties == 0) {
+ 		return kError;                        // End of the list of nodes
+ 	}
+-	startingP = (char const *) (nodeP + 1);
++	*cursor = (char const *) (nodeP + 1);
+ 
+ 	// Search current entry
+ 	for (k = 0; k < nodeP->nProperties; ++k) {
+-		DeviceTreeNodeProperty const *propP = (DeviceTreeNodeProperty const *) (void const *) startingP;
++		DeviceTreeNodeProperty const *propP = (DeviceTreeNodeProperty const *) (void const *) *cursor;
+ 		ASSERT_PROP_IN_DT(propP);
+ 
+-		startingP += sizeof(*propP) + ((propP->length + 3) & -4);
++		*cursor += sizeof(*propP) + ((propP->length + 3) & -4);
+ 
+ 		if (strcmp(propP->name, propName) == 0) {
+ 			if (propValue == NULL || strcmp((char const *)(propP + 1), propValue) == 0) {
+@@ -321,7 +325,7 @@ find_entry(const char *propName, const char *propValue, DTEntry *entryH)
+ 
+ 	// Search child nodes
+ 	for (k = 0; k < nodeP->nChildren; ++k) {
+-		if (find_entry(propName, propValue, entryH) == kSuccess) {
++		if (find_entry(cursor, propName, propValue, entryH) == kSuccess) {
+ 			return kSuccess;
+ 		}
+ 	}
+-- 
+2.52.0
+

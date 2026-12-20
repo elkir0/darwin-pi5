@@ -2068,6 +2068,22 @@ history; it is how the next agent knows what was already tried.
   **On the Pi 5 (2026-12-18, `m27-desk-3`, `m27-desk-4`):** with the same image and plug-in the Finder's Dock tile is
   drawn whole (`logs/screen_desk3_t36.jpg`) — the half-black tile is seen under QEMU only, not explained — and the
   disk icon's image is still missing (the label alone).
+  **(3) answered for the most part on the Pi 5 (2026-12-19, `m27-hw-16` to `m27-hw-20`):** the picture is empty before it
+  reaches a window. AppKit itself gives a program 0 drawn pixels of 1024 for `/`, for the Data volume and for a folder, and
+  682 for an application, whose icon is an image of its own. Folders and disks are drawn by `iconservicesagent` with
+  RenderBox and Core Image, and it had no Metal ("No Metal renderer available"). With
+  `dtvmetal_procs=WindowServer,iconservicesagent` three faults of ours came one after the other: no `Stencil8` (V3D has no
+  stencil alone), no thread group above 64 (Mesa patch 0017), and a kernel's image never written back to its IOSurface.
+  `/Applications` then gives 705 pixels and `Internal.icns` 560, what a Mac gives. **Still open:** `/` and the Data volume
+  give 0. A Mac finds their picture by `DAMediaIcon`, then the path of `com.apple.iokit.IOStorageFamily`. That path is
+  `kernelmanagerd`'s to give (`KextManagerCreateURLForBundleIdentifier`), which reads it in the kernel file Apple booted: even
+  running (`m27-hw-24`, `hw.use_kernelmanagerd` made 1) it answers "not found". A medium that names no icon gets the standard
+  one, so the kext takes `IOMediaIcon` off the media of our disks (`kexts/DtvGraphics/DtvMediaIcon.cpp`). In `m27-hw-26` the
+  Data volume has a picture (635 pixels), but it is the blank document's, not a disk's; `/` still has none. macOS 27 draws both as
+  `com.apple.storage-internal`, whose picture is in `IOStorageFamily.kext` too (`m27-hw-30`): every way leads to that path.
+  Tried without success (`m27-hw-33`, `-34`): the collection of the kexts, with our kernel's identifier, at
+  `kern.bootobjectspath` on our own Preboot volume; `kernelmanagerd` still has no "kernel collection content". **How to go
+  on:** read in `kernelmanagerd` where it looks for the collection (its message "Could not find kernel cache with UUID").
 - **Q181 — why does the guest run on one core although QEMU starts four?** Opened (2026-12-17, `reports/q168e`).
   The loader's DTB (`machine-8g-fb23f000000.dtb`) describes only a `cpu@0` (`secondaries entered: 0`), so patch
   0081's `DtvCPU` has one core to start, while the lab boots with `-smp 4`; all of Q168's chain was measured on
@@ -2134,6 +2150,17 @@ history; it is how the next agent knows what was already tried.
   (2) `dtvfbcontainer=1` with `dtvfbuuid=2` (the pair never tried); proof: `DisplayContainerID not found` 0, the
   panel kept, `Unknown Display ID` 0.
   `m27-mu-58` (`dtvfbpid=1` alone) gives the same count: `Unknown Display ID` ×52.
+  **Answered (2026-12-19, on the Pi 5, `m27-hw-5` to `m27-hw-12`): the identity was never the cause.** ControlCenter
+  had not started. `sample` in the guest (`m27-hw-11`, `logs/uart_20261219-183119.log`) shows its main thread, in
+  `NSApplicationMain`, in `+[AVOutputContext sharedSystemScreenContext]` → `FigXPCRemoteClientCreate`: a synchronous
+  message to `com.apple.coremedia.routingcontext.xpc`, whose owner is `audiomxd` — which **our own boot argument**
+  hid (`dtvhidepath=…,/usr/libexec/audiomxd`, Q185). `launchd` keeps the port and tries again every 5 s, so the
+  message is never refused. With `audiomxd` back (`m27-hw-11b`), ControlCenter connects to MenuBarAgent, and in
+  `m27-hw-12` the clock, the Control Center icon and the network's are in the menu bar
+  (`trailingItems.count` 4, `logs/screen_hw12.jpg`). What was ruled out on the way: the identity shared by
+  SkyLight and CoreAnimation (`dtvfbuuid=E1B1AA43-…`, `m27-hw-8b`) changes nothing; the 26 `Unknown Display ID` are
+  written when the agent starts, whatever the identity, and say nothing about the clock; starting ControlCenter or
+  MenuBarAgent again changes nothing while `audiomxd` is hidden (`m27-hw-9c`).
 - **Q183 — why does the first WindowServer stall on four cores (no exit, nothing presented)?** Opened
   (2026-12-17, the full desktop mission, `reports/desk-a`, boots `m27-mu-41`/`45`/`46`). On one core the first
   instance exits by SkyLight's clientless countdown after 41 s (Q153) and the second draws the desktop; on four
@@ -2246,6 +2273,13 @@ history; it is how the next agent knows what was already tried.
   (`/private/var/db/com.apple.xpc.launchd/disabled.0.plist`, name and format to be read back by the pass: not proved
   yet); proof: no `audiomxd` pid, and `launchctl print-disabled system` printing it; (3) if the boot-arg lever stays,
   the `dtvhidepath` row of `docs/security-debt.md` names `audiomxd` too.
+  **Answered (2026-12-19): no. It cost the menu bar's clock and Control Center (Q182)**, which wait for `audiomxd`
+  without end. The reason to hide it was one vCPU under QEMU; on the Pi 5's four cores it runs beside the first
+  WindowServer and the desktop comes as before (`m27-hw-11b`, `m27-hw-12`). `dtvhidepath=` names
+  `UserAccountUpdater` alone again. With nothing hidden (`m27-hw-13`, `logs/uart_20261219-190645.log`)
+  `UserAccountUpdater` still does not return in 5 min and the Dock never starts. It no longer waits in
+  `com.apple.controlcenter.updater` but in `ScreenTimeUAU`, in `-[NSTask waitUntilExit]`: a program that plug-in
+  starts does not end, or its end is not told. Which one it is, is what to look at next.
 - **Q186 — does the Pi 5 mount the macOS 27.2.1 root from the USB SSD, and how far does the boot go?** Opened
   (2026-12-18, the usable desktop mission, `reports/night-f`, `HIL_JOURNAL.md`). On the board the macOS 27 kernel
   boots from the network set (`m27-desk-1`: the XNU banner at +71.0 s, the console on HDMI), and with the PCIe node

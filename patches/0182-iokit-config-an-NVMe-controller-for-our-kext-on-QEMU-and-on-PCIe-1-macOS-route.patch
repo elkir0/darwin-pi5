@@ -1,0 +1,1313 @@
+From cd8477b59c949a630e5cd1e73afa9b74ef587746 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 17:42:32 -0400
+Subject: [PATCH] iokit, config: an NVMe controller for our kext, on QEMU and
+ on PCIe 1 (macOS route)
+
+dtv_platform_nvme() finds the first NVMe controller and gives its registers
+and what a bus master adds to an address of RAM: on QEMU's generic ECAM host,
+with its BAR at the top of the window (the xHCI's is at the bottom), and on
+the Pi 5's external connector, brought up from reset as Project Malum does
+(MIT). PCIe 2, with RP1 and the disk the system runs from, is read once and
+has no write path. An empty connector ends in about a tenth of a second.
+
+dtv_platform_nvme_off() cuts the controller's bus mastering: for one that
+does not stop when it is told to, before its buffers go back.
+---
+ config/Private.arm64.darwintv.exports |   9 +
+ iokit/Kernel/arm/DtvNVMePCI.cpp       | 354 ++++++++++++++
+ iokit/Kernel/arm/dtv_nvme_pci.c       | 649 ++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_nvme_pci.h       | 235 ++++++++++
+ iokit/conf/files.arm64                |   2 +
+ 5 files changed, 1249 insertions(+)
+ create mode 100644 iokit/Kernel/arm/DtvNVMePCI.cpp
+ create mode 100644 iokit/Kernel/arm/dtv_nvme_pci.c
+ create mode 100644 iokit/Kernel/arm/dtv_nvme_pci.h
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 1eeaa4a..90b3e73 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -532,3 +532,12 @@ _dtv_platform_blob
+ # present, behind the boot argument dtvfbgpu=1, which answers 0 or an errno and leaves the
+ # processor's copy to the caller on an errno.  (No colon in these comment lines.)
+ _dtv_v3d_present
++
++# The kernel C API that finds the first NVMe controller for our kext (iokit/Kernel/arm/DtvNVMePCI.cpp
++# over dtv_nvme_pci.c, compiled under DARWIN_TV_KEXT_ABI_MACOSX), the contract of
++# kexts/DtvGraphics/dtv_nvme_platform.h.  On QEMU virt it walks the generic ECAM host of the ADT; on the
++# Pi 5 it brings the external PCIe 1 up from reset as Project Malum does, and PCIe 2 (RP1 and the USB
++# disk) is never written.  Blocking, at most 1 s.  The second one cuts the bus mastering of the controller
++# that the first one found.  (No colon in these comment lines.)
++_dtv_platform_nvme
++_dtv_platform_nvme_off
+diff --git a/iokit/Kernel/arm/DtvNVMePCI.cpp b/iokit/Kernel/arm/DtvNVMePCI.cpp
+new file mode 100644
+index 0000000..3bb2a95
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvNVMePCI.cpp
+@@ -0,0 +1,354 @@
++/*
++ * DtvNVMePCI: the kernel half of DtvNVMe, the shell of the PCI core
++ * iokit/Kernel/arm/dtv_nvme_pci.c.  Compiled under DARWIN_TV_KEXT_ABI_MACOSX on the macOS
++ * route only; it exports dtv_platform_nvme() through
++ * config/Private.arm64.darwintv.exports, and the kext declares it in
++ * kexts/DtvGraphics/dtv_nvme_platform.h.
++ *
++ * dtv_platform_nvme() finds the first NVMe controller (class 0x010802) and answers the
++ * coordinates of its registers and of its DMA:
++ *   - QEMU `virt` (the ADT node `pci-host-ecam-generic`, the four u64 properties
++ *     ecam-base/ecam-size/mem32-base/mem32-size as DtvXHCI.cpp reads them): bus 0's ECAM is
++ *     mapped, the core finds the function, sizes BAR0 and assigns it at the TOP of the
++ *     mem32 window (DtvXHCI.cpp's xHCI glue assigns bottom-up from the same window), and
++ *     enables it.  QEMU has no IOMMU, so the bus address is the CPU physical address and
++ *     dma_offset is 0.
++ *   - The Raspberry Pi 5 (the ADT node `brcm,bcm2712-pcie`): the PCIe 1 root complex at
++ *     0x10_00110000, the SW_INIT reset controller, the RESCAL block and -- read only -- one
++ *     status register of PCIe 2 are mapped, and the core brings the link up from reset as
++ *     Project Malum does (pcie_bcm2712.cpp at 95b707d, MIT), at gen 2, with the inbound
++ *     window for all of RAM.  PCIe 2, which drives RP1 and the USB disk the system runs
++ *     from, is never written: the ops carry no write path to it.  An empty connector ends
++ *     in bounded time (the core's link wait is 100 ms plus the CEM settle) with ETIMEDOUT.
++ *
++ * The call blocks and takes at most about a quarter of a second on the Pi (the core bounds
++ * every wait), well under the second the contract allows; the kext calls it from a thread
++ * of its own, never from start().  The result -- success or failure -- is cached: the bus is
++ * brought up once, and a second caller gets the same answer without touching the hardware
++ * again.
++ *
++ * The register accesses carry the barriers DtvPCIe.cpp's glue uses: a dmb after a read, a
++ * dmb before a write and a dsb after it, so an EXT_CFG_INDEX write is complete before the
++ * EXT_CFG_DATA access that follows it.
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712) && defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <IOKit/IOLib.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <pexpert/arm/protos.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <stdarg.h>
++#include <string.h>
++#include <sys/errno.h>
++
++#include "dtv_nvme_pci.h"
++
++/*
++ * The contract of kexts/DtvGraphics/dtv_nvme_platform.h, mirrored here so the kernel side
++ * does not include into the kext's directory (the same pattern as DtvPlatform.cpp).
++ */
++struct dtv_platform_nvme {
++	uint64_t regs_phys;
++	uint64_t regs_size;
++	uint64_t dma_offset;
++};
++
++extern "C" int dtv_platform_nvme(struct dtv_platform_nvme *out);
++extern "C" void dtv_platform_nvme_off(void);
++
++#define DTV_NVME_PCI_ECAM_BUS0_BYTES 0x100000u /* 1 MiB per bus (E/§7.2.2) */
++
++/* The mapped windows, one context for the core's ops. */
++struct dtv_nvme_pci_ctx {
++	vm_offset_t ecam;  /* QEMU: bus 0's ECAM */
++	vm_offset_t rc;	   /* the Pi: the PCIe 1 root complex */
++	vm_offset_t rst;	   /* the Pi: the SW_INIT reset controller */
++	vm_offset_t rescal;   /* the Pi: the RESCAL block */
++	vm_offset_t rc2;	   /* the Pi: PCIe 2's root complex, READ ONLY */
++};
++
++static struct dtv_nvme_pci_ctx g_nvme_pci_ctx;
++static bool g_nvme_pci_attempted;
++static int g_nvme_pci_rc = ENODEV;
++static struct dtv_platform_nvme g_nvme_pci_dev;
++static struct dtv_nvme_pci_dev g_nvme_pci_found; /* where it is, for dtv_platform_nvme_off() */
++static bool g_nvme_pci_is_ecam;
++static LCK_GRP_DECLARE(g_nvme_pci_lck_grp, "dtv_nvme_pci");
++static LCK_MTX_DECLARE(g_nvme_pci_lck, &g_nvme_pci_lck_grp);
++
++/* ---- The ops ------------------------------------------------------------------------------ */
++
++static uint32_t nvme_pci_cfg_rd32(void *ctx, uint32_t off)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++	uint32_t val = *(volatile uint32_t *)(c->ecam + off);
++
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++static void nvme_pci_cfg_wr32(void *ctx, uint32_t off, uint32_t val)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(c->ecam + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static uint32_t nvme_pci_rc_rd32(void *ctx, uint32_t off)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++	uint32_t val = *(volatile uint32_t *)(c->rc + off);
++
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++static void nvme_pci_rc_wr32(void *ctx, uint32_t off, uint32_t val)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(c->rc + off) = val;
++	/* Complete the write before the following read: EXT_CFG_INDEX before EXT_CFG_DATA. */
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static uint16_t nvme_pci_rc_rd16(void *ctx, uint32_t off)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++	uint16_t val = *(volatile uint16_t *)(c->rc + off);
++
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++static void nvme_pci_rc_wr16(void *ctx, uint32_t off, uint16_t val)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint16_t *)(c->rc + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void nvme_pci_rst_wr32(void *ctx, uint32_t off, uint32_t val)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(c->rst + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static uint32_t nvme_pci_rescal_rd32(void *ctx, uint32_t off)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++	uint32_t val = *(volatile uint32_t *)(c->rescal + off);
++
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++static void nvme_pci_rescal_wr32(void *ctx, uint32_t off, uint32_t val)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(c->rescal + off) = val;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* PCIe 2, READ ONLY: the ops carry no write path to it, so the core cannot write it. */
++static uint32_t nvme_pci_rc2_rd32(void *ctx, uint32_t off)
++{
++	struct dtv_nvme_pci_ctx *c = (struct dtv_nvme_pci_ctx *)ctx;
++	uint32_t val = *(volatile uint32_t *)(c->rc2 + off);
++
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++/*
++ * A delay under a millisecond spins on the clock, as DtvXHCI.cpp's glue does (IODelay()
++ * would block the thread on a timer on this kernel); a millisecond or more sleeps.
++ */
++static void nvme_pci_delay_us(void *ctx, uint32_t us)
++{
++	uint64_t deadline;
++
++	(void)ctx;
++	if (us >= 1000u) {
++		IOSleep(us / 1000u);
++		us %= 1000u;
++	}
++	if (us > 0u) {
++		clock_interval_to_deadline(us, kMicrosecondScale, &deadline);
++		while (mach_absolute_time() < deadline) {
++			/* The clock is read again at each turn: the comparison is the whole wait. */
++		}
++	}
++}
++
++static void nvme_pci_sleep_ms(void *ctx, uint32_t ms)
++{
++	(void)ctx;
++	IOSleep(ms);
++}
++
++static uint64_t nvme_pci_now_us(void *ctx)
++{
++	uint64_t ns = 0;
++
++	(void)ctx;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000ULL;
++}
++
++static void __attribute__((format(printf, 2, 3))) nvme_pci_log(void *ctx, const char *fmt, ...)
++{
++	va_list ap;
++
++	(void)ctx;
++	va_start(ap, fmt);
++	IOLogv(fmt, ap);
++	va_end(ap);
++}
++
++static const struct dtv_nvme_pci_ops g_nvme_pci_ops = {
++	nvme_pci_cfg_rd32, nvme_pci_cfg_wr32,
++	nvme_pci_rc_rd32, nvme_pci_rc_wr32, nvme_pci_rc_rd16, nvme_pci_rc_wr16,
++	nvme_pci_rst_wr32, nvme_pci_rescal_rd32, nvme_pci_rescal_wr32, nvme_pci_rc2_rd32,
++	nvme_pci_delay_us, nvme_pci_sleep_ms, nvme_pci_now_us, nvme_pci_log,
++};
++
++/* ---- The device tree --------------------------------------------------------------------- */
++
++static bool nvme_pci_dt_u64(DTEntry node, const char *name, uint64_t *out)
++{
++	void const *prop = NULL;
++	unsigned int size = 0;
++
++	if (SecureDTGetProperty(node, name, &prop, &size) != kSuccess || prop == NULL ||
++	    size < sizeof(uint64_t)) {
++		return false;
++	}
++	memcpy(out, prop, sizeof(uint64_t));
++	return true;
++}
++
++/* ---- The export --------------------------------------------------------------------------- */
++
++static int nvme_pci_attempt_locked(struct dtv_platform_nvme *out)
++{
++	DTEntry node = NULL;
++	struct dtv_nvme_pci_dev dev;
++	int rc;
++
++	memset(&dev, 0, sizeof(dev));
++	memset(&g_nvme_pci_ctx, 0, sizeof(g_nvme_pci_ctx));
++
++	if (SecureDTFindEntry("compatible", "pci-host-ecam-generic", &node) == kSuccess) {
++		/* QEMU `virt`: the generic ECAM host, as DtvXHCI.cpp reads it. */
++		uint64_t ecam_base = 0, ecam_size = 0, mem32_base = 0, mem32_size = 0;
++
++		if (!nvme_pci_dt_u64(node, "ecam-base", &ecam_base) ||
++		    !nvme_pci_dt_u64(node, "ecam-size", &ecam_size) ||
++		    !nvme_pci_dt_u64(node, "mem32-base", &mem32_base) ||
++		    !nvme_pci_dt_u64(node, "mem32-size", &mem32_size) ||
++		    ecam_size < DTV_NVME_PCI_ECAM_BUS0_BYTES || mem32_size == 0u) {
++			IOLog("dtv nvme-pci: the pcie node gives no usable ecam or mem32 window, "
++			      "off\n");
++			return ENODEV;
++		}
++		g_nvme_pci_ctx.ecam =
++		    pe_arm_io_map((vm_offset_t)ecam_base, DTV_NVME_PCI_ECAM_BUS0_BYTES);
++		if (g_nvme_pci_ctx.ecam == 0) {
++			IOLog("dtv nvme-pci: the ECAM at 0x%llx could not be mapped\n",
++			      (unsigned long long)ecam_base);
++			return ENODEV;
++		}
++		rc = dtv_nvme_pci_ecam(&g_nvme_pci_ops, &g_nvme_pci_ctx, mem32_base, mem32_size,
++				       &dev);
++		g_nvme_pci_is_ecam = true;
++	} else if (SecureDTFindEntry("compatible", "brcm,bcm2712-pcie", &node) == kSuccess) {
++		/* The Pi 5: the external PCIe 1.  PCIe 2 is mapped read only -- the ops carry
++		 * no write path to it -- for the one status read the RESCAL decision needs. */
++		g_nvme_pci_ctx.rc = pe_arm_io_map((vm_offset_t)DTV_NVME_PCI_BRCM_RC_BASE,
++						  (vm_size_t)DTV_NVME_PCI_BRCM_RC_BYTES);
++		g_nvme_pci_ctx.rst = pe_arm_io_map((vm_offset_t)DTV_NVME_PCI_BRCM_RST_BASE,
++						   (vm_size_t)DTV_NVME_PCI_BRCM_RST_BYTES);
++		g_nvme_pci_ctx.rescal =
++		    pe_arm_io_map((vm_offset_t)DTV_NVME_PCI_BRCM_RESCAL_BASE,
++				  (vm_size_t)DTV_NVME_PCI_BRCM_RESCAL_BYTES);
++		g_nvme_pci_ctx.rc2 = pe_arm_io_map((vm_offset_t)DTV_NVME_PCI_BRCM_RC2_BASE,
++						   (vm_size_t)DTV_NVME_PCI_BRCM_RC2_BYTES);
++		if (g_nvme_pci_ctx.rc == 0 || g_nvme_pci_ctx.rst == 0 ||
++		    g_nvme_pci_ctx.rescal == 0 || g_nvme_pci_ctx.rc2 == 0) {
++			IOLog("dtv nvme-pci: the PCIe 1 registers could not be mapped, off\n");
++			return ENODEV;
++		}
++		rc = dtv_nvme_pci_brcm(&g_nvme_pci_ops, &g_nvme_pci_ctx, &dev);
++	} else {
++		return ENODEV; /* neither machine: no controller */
++	}
++
++	if (rc != DTV_NVME_PCI_OK) {
++		return rc == DTV_NVME_PCI_ETIMEDOUT ? ETIMEDOUT
++		      : rc == DTV_NVME_PCI_ENOSPC  ? ENOSPC
++		      : rc == DTV_NVME_PCI_EINVAL  ? EINVAL
++						   : ENODEV;
++	}
++	g_nvme_pci_found = dev;
++	out->regs_phys = dev.regs_phys;
++	out->regs_size = dev.regs_size;
++	out->dma_offset = dev.dma_offset;
++	return 0;
++}
++
++extern "C" int dtv_platform_nvme(struct dtv_platform_nvme *out)
++{
++	int rc;
++
++	if (out == NULL) {
++		return EINVAL;
++	}
++	lck_mtx_lock(&g_nvme_pci_lck);
++	if (!g_nvme_pci_attempted) {
++		struct dtv_platform_nvme dev;
++
++		g_nvme_pci_attempted = true;
++		memset(&dev, 0, sizeof(dev));
++		g_nvme_pci_rc = nvme_pci_attempt_locked(&dev);
++		if (g_nvme_pci_rc == 0) {
++			g_nvme_pci_dev = dev;
++		}
++	}
++	rc = g_nvme_pci_rc;
++	if (rc == 0) {
++		*out = g_nvme_pci_dev;
++	}
++	lck_mtx_unlock(&g_nvme_pci_lck);
++	return rc;
++}
++
++/*
++ * The controller that dtv_platform_nvme() found is out of reach of memory when this returns: the
++ * kext calls it for one that does not stop when it is told to, before it gives the buffers back.
++ */
++extern "C" void dtv_platform_nvme_off(void)
++{
++	lck_mtx_lock(&g_nvme_pci_lck);
++	if (g_nvme_pci_attempted && g_nvme_pci_rc == 0) {
++		dtv_nvme_pci_master_off(&g_nvme_pci_ops, &g_nvme_pci_ctx, &g_nvme_pci_found,
++					g_nvme_pci_is_ecam);
++	}
++	lck_mtx_unlock(&g_nvme_pci_lck);
++}
++
++#endif /* BCM2712 && DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/dtv_nvme_pci.c b/iokit/Kernel/arm/dtv_nvme_pci.c
+new file mode 100644
+index 0000000..bc90c16
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_nvme_pci.c
+@@ -0,0 +1,649 @@
++/*
++ * The PCI half of an NVMe driver for darwin-pi5: find the controller, bring up the bus it
++ * sits on, and hand the kext the coordinates of its registers.
++ *
++ * See dtv_nvme_pci.h for the contract, the two machines and the sources (M/ is Project
++ * Malum at 95b707d, MIT; D/ the Raspberry Pi DTS; P/ the PCI Local Bus Specification 3.0;
++ * E/ the PCI Express Base Specification 3.0).  The Pi bring-up ports Malum's
++ * malum-kext/pcie_bcm2712.cpp (bring_up_pcie1, post_setup_bcm2712, configure_endpoint),
++ * pcie_link_wait.hpp, malum_platform.hpp (configure_bcm2712_inbound_dma) and the
++ * link-up-at-entry shortcut and BAR0 translation of nvme_bcm2712.cpp (register_nvme);
++ * dtv_pcie_ecam.c and dtv_pcie_brcm.c are reused where they fit.
++ */
++
++#include "dtv_nvme_pci.h"
++
++#include "dtv_pcie_brcm.h"
++#include "dtv_pcie_ecam.h"
++
++#define LOG(...) ops->log(ctx, __VA_ARGS__)
++
++/* ---- Adapters: this core's ops to the ops the reused cores take --------------------------- */
++
++struct pci_adapter {
++	const struct dtv_nvme_pci_ops *ops;
++	void *user;
++};
++
++static uint32_t ad_cfg_rd32(void *ctx, uint32_t off)
++{
++	struct pci_adapter *a = (struct pci_adapter *)ctx;
++
++	return a->ops->cfg_rd32(a->user, off);
++}
++
++static void ad_cfg_wr32(void *ctx, uint32_t off, uint32_t val)
++{
++	struct pci_adapter *a = (struct pci_adapter *)ctx;
++
++	a->ops->cfg_wr32(a->user, off, val);
++}
++
++static uint32_t ad_rc_rd32(void *ctx, uint32_t off)
++{
++	struct pci_adapter *a = (struct pci_adapter *)ctx;
++
++	return a->ops->rc_rd32(a->user, off);
++}
++
++static void ad_rc_wr32(void *ctx, uint32_t off, uint32_t val)
++{
++	struct pci_adapter *a = (struct pci_adapter *)ctx;
++
++	a->ops->rc_wr32(a->user, off, val);
++}
++
++/* ---- Small helpers ------------------------------------------------------------------------ */
++
++static void rmw32(const struct dtv_nvme_pci_ops *ops, void *ctx, uint32_t off, uint32_t clear,
++		  uint32_t set)
++{
++	ops->rc_wr32(ctx, off, (ops->rc_rd32(ctx, off) & ~clear) | set);
++}
++
++/*
++ * A command-register write: the low half is the command, the high half the status, whose
++ * error bits are RW1C (P/§6.2.3) -- a 1 written back would clear them, so the status half
++ * is written 0.  (Malum writes the whole dword in two of its three command writes; its
++ * third, nvme_bcm2712.cpp register_nvme, masks to 16 bits like this.)
++ */
++static void wr_cmd16(const struct dtv_nvme_pci_ops *ops, void *ctx, uint32_t off,
++		     uint32_t cmd16)
++{
++	ops->rc_wr32(ctx, off, cmd16 & 0xffffu);
++}
++
++static void ep_wr_cmd16(const struct dtv_pcie_brcm_ops *bops, void *bctx, uint8_t bus,
++			uint32_t cmd16)
++{
++	(void)dtv_pcie_brcm_cfg_wr32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_CMD_STS,
++				      cmd16 & 0xffffu);
++}
++
++/* The link state the root complex's status word describes (dtv_pcie_brcm.h bits). */
++static bool link_up32(uint32_t st)
++{
++	return (st & (DTV_BRCM_PCIE_STATUS_DL_ACTIVE | DTV_BRCM_PCIE_STATUS_PHYLINKUP)) ==
++	       (DTV_BRCM_PCIE_STATUS_DL_ACTIVE | DTV_BRCM_PCIE_STATUS_PHYLINKUP);
++}
++
++/* ---- QEMU `virt`: the generic ECAM host ---------------------------------------------------- */
++
++int dtv_nvme_pci_ecam(const struct dtv_nvme_pci_ops *ops, void *ctx, uint64_t mem32_base,
++		      uint64_t mem32_size, struct dtv_nvme_pci_dev *out)
++{
++	struct pci_adapter adapter;
++	struct dtv_pcie_ops ecam_ops;
++	struct dtv_pcie_func fn;
++	struct dtv_pcie_bar bar;
++	uint64_t top, base, addr;
++	int rc;
++
++	if (ops == NULL || ops->cfg_rd32 == NULL || ops->cfg_wr32 == NULL || out == NULL ||
++	    mem32_size == 0u || mem32_base + mem32_size < mem32_base) {
++		return DTV_NVME_PCI_EINVAL;
++	}
++	adapter.ops = ops;
++	adapter.user = ctx;
++	ecam_ops.rd32 = ad_cfg_rd32;
++	ecam_ops.wr32 = ad_cfg_wr32;
++
++	rc = dtv_pcie_find_class(&ecam_ops, &adapter, DTV_NVME_PCI_CLASS_NVME, &fn);
++	if (rc != DTV_PCIE_OK) {
++		return DTV_NVME_PCI_ENODEV;
++	}
++	rc = dtv_pcie_bar0_size(&ecam_ops, &adapter, &fn, &bar);
++	if (rc != DTV_PCIE_OK) {
++		LOG("dtv nvme-pci: BAR0 of %u:%02u.%u cannot be sized (%d)\n", (unsigned)fn.bus,
++		    (unsigned)fn.dev, (unsigned)fn.fn, rc);
++		return DTV_NVME_PCI_EINVAL;
++	}
++	/*
++	 * The BAR goes at the TOP of the window: DtvXHCI.cpp's glue assigns the xHCI's BAR0
++	 * bottom-up from the same mem32 window (dtv_pcie_bar0_assign takes the first fit),
++	 * and the two devices may share the bus, so the two assignments must not meet.
++	 */
++	if (mem32_size < bar.size) {
++		return DTV_NVME_PCI_ENOSPC;
++	}
++	top = (mem32_base + mem32_size) & ~(bar.size - 1u);
++	if (top < mem32_base || top - mem32_base < bar.size) {
++		return DTV_NVME_PCI_ENOSPC;
++	}
++	base = top - bar.size;
++	rc = dtv_pcie_bar0_assign(&ecam_ops, &adapter, &fn, &bar, base, bar.size, &addr);
++	if (rc != DTV_PCIE_OK) {
++		LOG("dtv nvme-pci: BAR0 of %u:%02u.%u does not fit the window (%d)\n",
++		    (unsigned)fn.bus, (unsigned)fn.dev, (unsigned)fn.fn, rc);
++		return rc == DTV_PCIE_ENOSPC ? DTV_NVME_PCI_ENOSPC : DTV_NVME_PCI_EINVAL;
++	}
++	dtv_pcie_enable(&ecam_ops, &adapter, &fn);
++
++	out->regs_phys = addr; /* QEMU has no IOMMU: the bus address is the CPU address */
++	out->regs_size = bar.size;
++	out->dma_offset = 0u;
++	out->vendor = fn.vendor;
++	out->device = fn.device;
++	out->bus = fn.bus;
++	out->dev = fn.dev;
++	out->fn = fn.fn;
++	out->link_gen = 0u;
++	out->link_width = 0u;
++	LOG("dtv nvme-pci: %04x:%04x at %u:%02u.%u, BAR0 0x%llx (%llu bytes) at the top of "
++	    "the mem32 window\n",
++	    (unsigned)fn.vendor, (unsigned)fn.device, (unsigned)fn.bus, (unsigned)fn.dev,
++	    (unsigned)fn.fn, (unsigned long long)addr, (unsigned long long)bar.size);
++	return DTV_NVME_PCI_OK;
++}
++
++/* ---- The Pi 5: the external PCIe 1 ---------------------------------------------------------- */
++
++/* The SW_INIT reset of the PCIe 1 bridge (M/pcie_bcm2712.cpp bridge_reset): the line's bank
++ * and bit, set to assert, clear to deassert, 200 us of settle (reset-brcmstb's worst case
++ * plus slack, M/). */
++static void bridge_reset(const struct dtv_nvme_pci_ops *ops, void *ctx, bool assert)
++{
++	uint32_t off = (DTV_NVME_PCI_BRCM_BRIDGE_RESET >> 5) * 0x18u +
++		       (assert ? 0x00u : 0x04u);
++
++	ops->rst_wr32(ctx, off, 1u << (DTV_NVME_PCI_BRCM_BRIDGE_RESET & 31u));
++	ops->delay_us(ctx, 200u);
++}
++
++/* The RESCAL handshake (M/pcie_bcm2712.cpp rescal): start, poll the status for at most
++ * 1 ms, stop.  True when the calibration finished. */
++static bool rescal(const struct dtv_nvme_pci_ops *ops, void *ctx)
++{
++	uint32_t us;
++	bool done = false;
++
++	ops->rescal_wr32(ctx, 0x0u, ops->rescal_rd32(ctx, 0x0u) | 1u);
++	if ((ops->rescal_rd32(ctx, 0x0u) & 1u) == 0u) {
++		return false;
++	}
++	for (us = 0u; us <= 1000u && !done; us += 100u) {
++		done = (ops->rescal_rd32(ctx, 0x8u) & 1u) != 0u;
++		if (!done) {
++			ops->delay_us(ctx, 100u);
++		}
++	}
++	ops->rescal_wr32(ctx, 0x0u, ops->rescal_rd32(ctx, 0x0u) & ~1u);
++	return done;
++}
++
++/* One MDIO write of the 54 MHz refclk PHY setup (M/pcie_bcm2712.cpp mdio_write): the
++ * address, a read to latch it, the data with the busy bit, and a bounded poll for the bit
++ * to clear. */
++static bool mdio_write(const struct dtv_nvme_pci_ops *ops, void *ctx, uint8_t regad,
++		       uint16_t data)
++{
++	uint32_t us;
++
++	ops->rc_wr32(ctx, DTV_NVME_PCI_MDIO_ADDR, regad);
++	(void)ops->rc_rd32(ctx, DTV_NVME_PCI_MDIO_ADDR);
++	ops->rc_wr32(ctx, DTV_NVME_PCI_MDIO_WR_DATA, 0x80000000u | data);
++	for (us = 0u; us <= 100u; us += 10u) {
++		if ((ops->rc_rd32(ctx, DTV_NVME_PCI_MDIO_WR_DATA) & 0x80000000u) == 0u) {
++			return true;
++		}
++		ops->delay_us(ctx, 10u);
++	}
++	return false;
++}
++
++/* brcm_pcie_post_setup_bcm2712 (M/pcie_bcm2712.cpp post_setup_bcm2712): the 54 MHz refclk
++ * PHY setup over MDIO, the timeouts and the AXI QoS fixes. */
++static bool post_setup_bcm2712(const struct dtv_nvme_pci_ops *ops, void *ctx)
++{
++	static const uint8_t regs[7] = { 0x16u, 0x17u, 0x18u, 0x19u, 0x1bu, 0x1cu, 0x1eu };
++	static const uint16_t data[7] = { 0x50b9u, 0xbda1u, 0x0094u, 0x97b4u,
++					  0x5030u, 0x5030u, 0x0007u };
++	uint32_t i;
++
++	if (!mdio_write(ops, ctx, DTV_NVME_PCI_MDIO_PAGE_SELECT, DTV_NVME_PCI_MDIO_PAGE_DATA)) {
++		return false;
++	}
++	for (i = 0u; i < 7u; i++) {
++		if (!mdio_write(ops, ctx, regs[i], data[i])) {
++			return false;
++		}
++	}
++	ops->delay_us(ctx, 200u);
++	rmw32(ops, ctx, DTV_NVME_PCI_PL_PHY_CTL15, 0xffu, 0x12u); /* PM clock 18.52 ns */
++	rmw32(ops, ctx, DTV_NVME_PCI_UBUS_CTRL, 0u, (1u << 13) | (1u << 19));
++	ops->rc_wr32(ctx, DTV_NVME_PCI_AXI_READ_ERROR_DATA, 0xffffffffu);
++	ops->rc_wr32(ctx, DTV_NVME_PCI_UBUS_TIMEOUT, 0x0B2D0000u); /* ~250 ms */
++	ops->rc_wr32(ctx, DTV_NVME_PCI_RC_CONFIG_RETRY_TIMEOUT, 0x0ABA0000u); /* ~240 ms */
++	rmw32(ops, ctx, DTV_NVME_PCI_AXI_INTF_CTRL, 1u << 7,
++	       (1u << 13) | (1u << 12) | (1u << 11));
++	if ((ops->rc_rd32(ctx, DTV_NVME_PCI_AXI_INTF_CTRL) & (1u << 12)) == 0u) {
++		rmw32(ops, ctx, DTV_NVME_PCI_AXI_INTF_CTRL, 0x3fu, 15u);
++	}
++	rmw32(ops, ctx, DTV_NVME_PCI_MISC_CTRL1, 1u << 5, 0u); /* VDM QoS reception off */
++	return true;
++}
++
++/* Outbound window 0 (M/pcie_bcm2712.cpp set_outbound_win0): CPU [cpu, +size) reaches PCIe
++ * [pci, +size). */
++static void set_outbound_win0(const struct dtv_nvme_pci_ops *ops, void *ctx, uint64_t cpu,
++			      uint64_t pci, uint64_t size)
++{
++	uint64_t base_mb = cpu >> 20;
++	uint64_t limit_mb = (cpu + size - 1u) >> 20;
++
++	ops->rc_wr32(ctx, DTV_NVME_PCI_MEM_WIN0_LO, (uint32_t)pci);
++	ops->rc_wr32(ctx, DTV_NVME_PCI_MEM_WIN0_HI, (uint32_t)(pci >> 32));
++	rmw32(ops, ctx, DTV_NVME_PCI_MEM_WIN0_BASE_LIMIT, 0xfff0fff0u,
++	       ((uint32_t)(base_mb & 0xfffu) << 4) | ((uint32_t)(limit_mb & 0xfffu) << 20));
++	rmw32(ops, ctx, DTV_NVME_PCI_MEM_WIN0_BASE_HI, 0xffu,
++	       (uint32_t)(base_mb >> 12) & 0xffu);
++	rmw32(ops, ctx, DTV_NVME_PCI_MEM_WIN0_LIMIT_HI, 0xffu,
++	       (uint32_t)(limit_mb >> 12) & 0xffu);
++}
++
++/*
++ * Size the endpoint's BAR0 with the standard dance (P/§6.2.5.1): memory decode off, all
++ * ones written and read back, the BAR and the command restored.  The endpoint is reached
++ * through the RC's indirect configuration access (dtv_pcie_brcm_cfg_rd32/cfg_wr32, which
++ * refuse while the link is down).  DTV_NVME_PCI_OK and the size in *size, or an error.
++ */
++static int size_endpoint_bar0(const struct dtv_pcie_brcm_ops *bops, void *bctx, uint8_t bus,
++			      uint64_t *size, bool *is64)
++{
++	uint32_t cmd = 0u, lo = 0u, mlo = 0u, hi = 0u, mhi = 0u;
++	uint64_t mask;
++	int rc;
++
++	rc = dtv_pcie_brcm_cfg_rd32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_CMD_STS, &cmd);
++	if (rc != DTV_PCIE_BRCM_OK) {
++		return DTV_NVME_PCI_ENOLINK;
++	}
++	ep_wr_cmd16(bops, bctx, bus, cmd & ~0x7u); /* decode off while sizing */
++	rc = dtv_pcie_brcm_cfg_rd32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_BAR0, &lo);
++	if (rc != DTV_PCIE_BRCM_OK) {
++		return DTV_NVME_PCI_ENOLINK;
++	}
++	if ((lo & DTV_PCIE_BAR_IO) != 0u ||
++	    (lo & DTV_PCIE_BAR_TYPE_MASK) == DTV_PCIE_BAR_TYPE_MASK) {
++		ep_wr_cmd16(bops, bctx, bus, cmd);
++		return DTV_NVME_PCI_EINVAL; /* an I/O BAR, or the reserved type */
++	}
++	*is64 = (lo & DTV_PCIE_BAR_TYPE_MASK) == DTV_PCIE_BAR_TYPE_64;
++	(void)dtv_pcie_brcm_cfg_wr32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_BAR0, 0xffffffffu);
++	rc = dtv_pcie_brcm_cfg_rd32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_BAR0, &mlo);
++	if (rc != DTV_PCIE_BRCM_OK) {
++		return DTV_NVME_PCI_ENOLINK;
++	}
++	(void)dtv_pcie_brcm_cfg_wr32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_BAR0, lo);
++	if (*is64) {
++		rc = dtv_pcie_brcm_cfg_rd32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_BAR0 + 4u, &hi);
++		if (rc != DTV_PCIE_BRCM_OK) {
++			return DTV_NVME_PCI_ENOLINK;
++		}
++		(void)dtv_pcie_brcm_cfg_wr32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_BAR0 + 4u,
++					      0xffffffffu);
++		rc = dtv_pcie_brcm_cfg_rd32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_BAR0 + 4u, &mhi);
++		if (rc != DTV_PCIE_BRCM_OK) {
++			return DTV_NVME_PCI_ENOLINK;
++		}
++		(void)dtv_pcie_brcm_cfg_wr32(bops, bctx, bus, 0u, 0u, DTV_PCI_CFG_BAR0 + 4u, hi);
++	} else {
++		mhi = 0xffffffffu;
++	}
++	ep_wr_cmd16(bops, bctx, bus, cmd);
++	mask = ((uint64_t)mhi << 32) | (uint64_t)(mlo & DTV_PCIE_BAR_MEM_MASK);
++	if ((mlo & DTV_PCIE_BAR_MEM_MASK) == 0u && mhi == 0u) {
++		return DTV_NVME_PCI_EINVAL; /* nothing decoded: no BAR0 */
++	}
++	*size = ~mask + 1u;
++	if (*size == 0u || (*size & (*size - 1u)) != 0u) {
++		return DTV_NVME_PCI_EINVAL; /* not a power of two: not a BAR */
++	}
++	return DTV_NVME_PCI_OK;
++}
++
++/*
++ * configure_endpoint (M/pcie_bcm2712.cpp): the RC's bus numbers, the endpoint's BAR0 sized
++ * and assigned at PCIe address 0, the RC's memory window forwarding it, the other windows
++ * off, and the RC's memory space and bus master on.  The endpoint's decode is off while its
++ * BAR is sized.  DTV_NVME_PCI_OK with the BAR0 size in *bar0_size and the secondary bus in
++ * *bus, or an error.
++ */
++static int configure_endpoint(const struct dtv_nvme_pci_ops *ops, void *ctx,
++			      const struct dtv_pcie_brcm_ops *bops, void *bctx, uint8_t *bus,
++			      uint64_t *bar0_size)
++{
++	uint64_t size = 0u;
++	bool is64 = false;
++	uint32_t limit;
++	uint32_t cmd;
++	uint8_t sec = 0u;
++	int rc;
++
++	/* The bus numbers: primary 0, secondary 1, subordinate 1 (M/ writes 0x00010100
++	 * outright; dtv_pcie_brcm_ensure_sec_bus writes the same when the secondary is 0 and
++	 * keeps the latency-timer byte). */
++	rc = dtv_pcie_brcm_ensure_sec_bus(bops, bctx, &sec);
++	if (rc != DTV_PCIE_BRCM_OK || sec == 0u) {
++		return DTV_NVME_PCI_ENOLINK;
++	}
++	*bus = sec;
++
++	rc = size_endpoint_bar0(bops, bctx, sec, &size, &is64);
++	if (rc != DTV_NVME_PCI_OK) {
++		return rc;
++	}
++	if (size > 0x40000000ull) {
++		LOG("dtv nvme-pci: the endpoint's BAR0 of %llu bytes is too large\n",
++		    (unsigned long long)size);
++		return DTV_NVME_PCI_EINVAL;
++	}
++	/* BAR0 at PCIe address 0 (M/ configure_endpoint). */
++	(void)dtv_pcie_brcm_cfg_wr32(bops, bctx, sec, 0u, 0u, DTV_PCI_CFG_BAR0, 0u);
++	if (is64) {
++		(void)dtv_pcie_brcm_cfg_wr32(bops, bctx, sec, 0u, 0u, DTV_PCI_CFG_BAR0 + 4u, 0u);
++	}
++	/* The RC's type 1 header: the memory window forwards PCIe [0, size) (1 MiB
++	 * granularity, M/), the prefetchable and I/O windows are off. */
++	limit = (uint32_t)((size - 1u) >> 16) & 0xfff0u;
++	ops->rc_wr32(ctx, DTV_PCI_CFG_MEM_BASE_LIMIT, limit << 16);
++	ops->rc_wr32(ctx, 0x24u, 0x0000fff0u);
++	ops->rc_wr32(ctx, 0x28u, 0u);
++	ops->rc_wr32(ctx, 0x2cu, 0u);
++	ops->rc_wr32(ctx, 0x1cu, 0x000000f0u);
++	cmd = ops->rc_rd32(ctx, DTV_PCI_CFG_CMD_STS);
++	wr_cmd16(ops, ctx, DTV_PCI_CFG_CMD_STS, cmd | 0x6u); /* RC: memory + bus master */
++	*bar0_size = size;
++	return DTV_NVME_PCI_OK;
++}
++
++/*
++ * configure_bcm2712_inbound_dma (M/malum_platform.hpp): the RC's memory space and bus
++ * master, SCB_ACCESS_EN with the SCB size at least 19, and the inbound windows -- BAR2, BAR4
++ * (the 64 GiB hole-free window for all of RAM), BAR5 and BAR6 -- programmed through
++ * dtv_pcie_brcm_set_inbound_win, which writes the same values Malum writes.
++ */
++static void configure_inbound_dma(const struct dtv_nvme_pci_ops *ops, void *ctx,
++				  const struct dtv_pcie_brcm_ops *bops, void *bctx)
++{
++	uint32_t cmd = ops->rc_rd32(ctx, DTV_PCI_CFG_CMD_STS);
++	uint32_t mc;
++
++	if ((cmd & 0x6u) != 0x6u) {
++		wr_cmd16(ops, ctx, DTV_PCI_CFG_CMD_STS, cmd | 0x6u);
++	}
++	mc = ops->rc_rd32(ctx, DTV_BRCM_MISC_CTRL) | (1u << 12); /* SCB_ACCESS_EN */
++	if (((mc >> 27) & 0x1fu) < 19u) {
++		mc = (mc & ~(0x1fu << 27)) | (19u << 27);
++	}
++	ops->rc_wr32(ctx, DTV_BRCM_MISC_CTRL, mc);
++
++	/* BAR2: PCIe 0, 2 GiB -> CPU 0 (M/ RC_BAR2 0x10, remap 1). */
++	(void)dtv_pcie_brcm_set_inbound_win(bops, bctx, 2u, 0x0ull, 0x0ull, 0x80000000ull);
++	/* BAR4: PCIe 0x10_00000000, 64 GiB -> CPU 0: all of RAM, hole-free (M/ RC_BAR4
++	 * 0x15, remap 1). */
++	(void)dtv_pcie_brcm_set_inbound_win(bops, bctx, 4u, DTV_NVME_PCI_BRCM_IN_PCIE,
++					    DTV_NVME_PCI_BRCM_IN_CPU, DTV_NVME_PCI_BRCM_IN_SIZE);
++	/* BAR5: PCIe 0x1_00000000, 4 GiB -> CPU 0x1_00000000 (M/ RC_BAR5 0x11). */
++	(void)dtv_pcie_brcm_set_inbound_win(bops, bctx, 5u, 0x100000000ull, 0x100000000ull,
++					    0x100000000ull);
++	/* BAR6: PCIe 0xC0000000, 1 GiB -> CPU 0xC0000000 (M/ RC_BAR6 0x0f). */
++	(void)dtv_pcie_brcm_set_inbound_win(bops, bctx, 6u, 0xc0000000ull, 0xc0000000ull,
++					    0x40000000ull);
++}
++
++/*
++ * bring_up_pcie1 (M/pcie_bcm2712.cpp), at DTV_NVME_PCI_BRCM_GEN: release the bridge reset,
++ * run RESCAL unless PCIe 2's link is already up (the calibration is shared and must not run
++ * under the live RP1 link), reset the link, set up the RC, the PHY and the windows, release
++ * PERST# and wait for the link to train -- bounded by DTV_NVME_PCI_LINK_TIMEOUT_MS, so an
++ * empty connector ends here -- then the CEM settle and the clkreq "safe" mode.  On success
++ * the link is up and gen/width hold what was negotiated.
++ */
++static int bring_up_pcie1(const struct dtv_nvme_pci_ops *ops, void *ctx,
++			  const struct dtv_pcie_brcm_ops *bops, void *bctx, uint8_t *gen,
++			  uint8_t *width)
++{
++	uint32_t elapsed;
++	uint16_t lnksta;
++
++	/* brcm_pcie_probe: release the bridge reset, and run the resistor calibration unless
++	 * PCIe 2 (RP1) is already linked -- firmware has calibrated then, and re-running
++	 * RESCAL under the live RP1 link is avoided (M/).  PCIe 2 is READ ONLY here: one
++	 * status read, and no write op exists for it. */
++	bridge_reset(ops, ctx, false);
++	if (link_up32(ops->rc2_rd32(ctx, DTV_BRCM_PCIE_STATUS))) {
++		LOG("dtv nvme-pci: RESCAL skipped, the PCIe 2 (RP1) link is already up\n");
++	} else if (!rescal(ops, ctx)) {
++		LOG("dtv nvme-pci: RESCAL timed out\n");
++		return DTV_NVME_PCI_ETIMEDOUT;
++	}
++
++	/* brcm_pcie_setup: PERST# asserted first, so a bootloader-trained link is cleanly
++	 * reset (M/). */
++	rmw32(ops, ctx, DTV_BRCM_PCIE_CTRL, DTV_NVME_PCI_CTRL_PERSTB, 0u);
++	bridge_reset(ops, ctx, true);
++	bridge_reset(ops, ctx, false);
++	rmw32(ops, ctx, DTV_BRCM_HARD_DEBUG, DTV_NVME_PCI_HD_SERDES_IDDQ, 0u);
++	ops->delay_us(ctx, 200u);
++	/* SCB_ACCESS_EN, CFG_READ_UR_MODE, MAX_BURST_SIZE 512 B, RCB_MPS_MODE, RCB_64B_MODE
++	 * (M/ brcm_pcie_setup). */
++	rmw32(ops, ctx, DTV_BRCM_MISC_CTRL, 0x300000u,
++	       (1u << 12) | (1u << 13) | (2u << 20) | (1u << 10) | (1u << 7));
++	/* The inbound window for all of RAM on BAR1, as Malum's setup leaves it (M/
++	 * kRcBar1CfgLo | kInboundSizeCode, remap CPU 0 with ACCESS_EN). */
++	(void)dtv_pcie_brcm_set_inbound_win(bops, bctx, 1u, DTV_NVME_PCI_BRCM_IN_PCIE,
++					    DTV_NVME_PCI_BRCM_IN_CPU, DTV_NVME_PCI_BRCM_IN_SIZE);
++	if ((ops->rc_rd32(ctx, DTV_BRCM_PCIE_STATUS) & DTV_NVME_PCI_STATUS_RC_MODE) == 0u) {
++		LOG("dtv nvme-pci: the controller is strapped as an endpoint, not a root "
++		    "complex\n");
++		return DTV_NVME_PCI_ENODEV;
++	}
++	rmw32(ops, ctx, DTV_NVME_PCI_PRIV1_LINK_CAP, 0xc00u, 3u << 10); /* ASPM L0s + L1 */
++	rmw32(ops, ctx, DTV_NVME_PCI_PRIV1_ID_VAL3, 0xffffffu, 0x060400u); /* PCI-PCI bridge */
++	set_outbound_win0(ops, ctx, DTV_NVME_PCI_BRCM_OUT_CPU, 0u, DTV_NVME_PCI_BRCM_OUT_SIZE);
++	rmw32(ops, ctx, DTV_NVME_PCI_VENDOR_SPECIFIC_REG1, 0xcu, 0u); /* little-endian inbound */
++	if (!post_setup_bcm2712(ops, ctx)) {
++		LOG("dtv nvme-pci: the PHY MDIO write timed out\n");
++		return DTV_NVME_PCI_ETIMEDOUT;
++	}
++
++	/* brcm_pcie_start_link (M/): the generation limit, PERST# released, and the bounded
++	 * wait for the link to train. */
++	rmw32(ops, ctx, DTV_NVME_PCI_PRIV1_LINK_CAP, 0xfu, DTV_NVME_PCI_BRCM_GEN);
++	ops->rc_wr16(ctx, DTV_NVME_PCI_CAP_REGS + 0x30u,
++		     (uint16_t)((ops->rc_rd16(ctx, DTV_NVME_PCI_CAP_REGS + 0x30u) & ~0xfu) |
++				DTV_NVME_PCI_BRCM_GEN));
++	rmw32(ops, ctx, DTV_BRCM_HARD_DEBUG, DTV_NVME_PCI_HD_CLKREQ_MASK, 0u);
++	rmw32(ops, ctx, DTV_BRCM_PCIE_CTRL, 0u, DTV_NVME_PCI_CTRL_PERSTB);
++	ops->sleep_ms(ctx, DTV_NVME_PCI_PERST_SETTLE_MS);
++	elapsed = DTV_NVME_PCI_PERST_SETTLE_MS;
++	while (elapsed < DTV_NVME_PCI_LINK_TIMEOUT_MS &&
++	       !link_up32(ops->rc_rd32(ctx, DTV_BRCM_PCIE_STATUS))) {
++		ops->sleep_ms(ctx, DTV_NVME_PCI_LINK_POLL_MS);
++		elapsed += DTV_NVME_PCI_LINK_POLL_MS;
++	}
++	if (!link_up32(ops->rc_rd32(ctx, DTV_BRCM_PCIE_STATUS))) {
++		/* The empty connector ends here, quietly and in bounded time (M/ logs the
++		 * status; the firmware says PCIEx1: PWR 0 DET_WAKE 0 when nothing is there). */
++		LOG("dtv nvme-pci: the PCIe 1 link did not train in %u ms (status 0x%08x): no "
++		    "controller\n",
++		    (unsigned)elapsed, (unsigned)ops->rc_rd32(ctx, DTV_BRCM_PCIE_STATUS));
++		return DTV_NVME_PCI_ETIMEDOUT;
++	}
++	/* The PCIe CEM T_pvperl minimum before the first endpoint configuration cycle (M/
++	 * cem_remaining_ms). */
++	if (elapsed < DTV_NVME_PCI_CEM_MIN_MS) {
++		ops->sleep_ms(ctx, DTV_NVME_PCI_CEM_MIN_MS - elapsed);
++	}
++	/* clkreq-mode "safe" (D/bcm2712-rpi-5-b.dts): the RC drives the refclk (M/). */
++	rmw32(ops, ctx, DTV_BRCM_HARD_DEBUG, DTV_NVME_PCI_HD_CLKREQ_MASK,
++	       DTV_NVME_PCI_HD_REFCLK_OVRD_OUT | DTV_NVME_PCI_HD_REFCLK_OVRD_EN);
++	rmw32(ops, ctx, DTV_NVME_PCI_PRIV1_ROOT_CAP, 0xf8u, 2u << 3);
++	if ((ops->rc_rd16(ctx, DTV_NVME_PCI_CAP_REGS + 0x1eu) & 1u) != 0u) {
++		/* RTCAP.CRSVIS -> RTCTL.CRSSVE (M/). */
++		ops->rc_wr16(ctx, DTV_NVME_PCI_CAP_REGS + 0x1cu,
++			     (uint16_t)(ops->rc_rd16(ctx, DTV_NVME_PCI_CAP_REGS + 0x1cu) |
++					(1u << 4)));
++	}
++	lnksta = ops->rc_rd16(ctx, DTV_NVME_PCI_CAP_REGS + 0x12u);
++	*gen = (uint8_t)(lnksta & 0xfu);
++	*width = (uint8_t)((lnksta >> 4) & 0x3fu);
++	LOG("dtv nvme-pci: PCIe 1 link up: gen %u x%u (status 0x%08x)\n", (unsigned)*gen,
++	    (unsigned)*width, (unsigned)ops->rc_rd32(ctx, DTV_BRCM_PCIE_STATUS));
++	return DTV_NVME_PCI_OK;
++}
++
++void dtv_nvme_pci_master_off(const struct dtv_nvme_pci_ops *ops, void *ctx,
++			     const struct dtv_nvme_pci_dev *dev, bool ecam)
++{
++	uint32_t cmd = 0u;
++
++	if (ecam) {
++		uint32_t at = ((uint32_t)dev->bus << 20) | ((uint32_t)dev->dev << 15) |
++			      ((uint32_t)dev->fn << 12) | DTV_PCI_CFG_CMD_STS;
++
++		cmd = ops->cfg_rd32(ctx, at);
++		ops->cfg_wr32(ctx, at, cmd & 0xffffu & ~0x4u);
++	} else {
++		struct pci_adapter adapter;
++		struct dtv_pcie_brcm_ops bops;
++
++		adapter.ops = ops;
++		adapter.user = ctx;
++		bops.rd32 = ad_rc_rd32;
++		bops.wr32 = ad_rc_wr32;
++		if (dtv_pcie_brcm_cfg_rd32(&bops, &adapter, dev->bus, 0u, 0u, DTV_PCI_CFG_CMD_STS,
++					   &cmd) == DTV_PCIE_BRCM_OK) {
++			ep_wr_cmd16(&bops, &adapter, dev->bus, cmd & 0xffffu & ~0x4u);
++		}
++	}
++}
++
++int dtv_nvme_pci_brcm(const struct dtv_nvme_pci_ops *ops, void *ctx,
++		      struct dtv_nvme_pci_dev *out)
++{
++	struct pci_adapter adapter;
++	struct dtv_pcie_brcm_ops bops;
++	uint64_t bar0_size = 0u;
++	uint64_t bar0_pa;
++	uint32_t id = 0u, cls = 0u, cmd = 0u, lo = 0u, hi = 0u;
++	uint8_t gen = 0u, width = 0u, bus = 1u;
++	int rc;
++
++	if (ops == NULL || ops->rc_rd32 == NULL || ops->rc_wr32 == NULL ||
++	    ops->rc_rd16 == NULL || ops->rc_wr16 == NULL || ops->rst_wr32 == NULL ||
++	    ops->rescal_rd32 == NULL || ops->rescal_wr32 == NULL || ops->rc2_rd32 == NULL ||
++	    ops->delay_us == NULL || ops->sleep_ms == NULL || ops->log == NULL || out == NULL) {
++		return DTV_NVME_PCI_EINVAL;
++	}
++	adapter.ops = ops;
++	adapter.user = ctx;
++	bops.rd32 = ad_rc_rd32;
++	bops.wr32 = ad_rc_wr32;
++
++	/* Malum's register_nvme shortcut: a link that is already up is not reset. */
++	if (!link_up32(ops->rc_rd32(ctx, DTV_BRCM_PCIE_STATUS))) {
++		rc = bring_up_pcie1(ops, ctx, &bops, &adapter, &gen, &width);
++		if (rc != DTV_NVME_PCI_OK) {
++			return rc;
++		}
++	} else {
++		uint16_t lnksta = ops->rc_rd16(ctx, DTV_NVME_PCI_CAP_REGS + 0x12u);
++
++		gen = (uint8_t)(lnksta & 0xfu);
++		width = (uint8_t)((lnksta >> 4) & 0x3fu);
++		LOG("dtv nvme-pci: the PCIe 1 link is already up (gen %u x%u); not reset\n",
++		    (unsigned)gen, (unsigned)width);
++	}
++
++	/* The endpoint: bus numbers, BAR0 sized and assigned at PCIe 0, the RC's windows
++	 * (M/ configure_endpoint; re-run on an already-up link, where it is idempotent, so
++	 * that the size and the forwarding are always this core's). */
++	rc = configure_endpoint(ops, ctx, &bops, &adapter, &bus, &bar0_size);
++	if (rc != DTV_NVME_PCI_OK) {
++		LOG("dtv nvme-pci: the endpoint could not be configured (%d)\n", rc);
++		return rc;
++	}
++
++	/* The inbound window for all of RAM (M/ configure_bcm2712_inbound_dma). */
++	configure_inbound_dma(ops, ctx, &bops, &adapter);
++
++	/* The endpoint must be an NVMe controller (M/ register_nvme: class 0x010802). */
++	rc = dtv_pcie_brcm_cfg_rd32(&bops, &adapter, bus, 0u, 0u, DTV_PCI_CFG_ID, &id);
++	if (rc != DTV_PCIE_BRCM_OK) {
++		return DTV_NVME_PCI_ENOLINK;
++	}
++	rc = dtv_pcie_brcm_cfg_rd32(&bops, &adapter, bus, 0u, 0u, DTV_PCI_CFG_CLASS_REV, &cls);
++	if (rc != DTV_PCIE_BRCM_OK) {
++		return DTV_NVME_PCI_ENOLINK;
++	}
++	if (id == 0xffffffffu || id == 0u ||
++	    ((cls >> 8) & 0xffffffu) != DTV_NVME_PCI_CLASS_NVME) {
++		LOG("dtv nvme-pci: the PCIe 1 endpoint %08x class 0x%06x is not an NVMe "
++		    "controller\n",
++		    (unsigned)id, (unsigned)((cls >> 8) & 0xffffffu));
++		return DTV_NVME_PCI_ENODEV;
++	}
++
++	/* Memory space and bus master on at the endpoint (M/ register_nvme). */
++	rc = dtv_pcie_brcm_cfg_rd32(&bops, &adapter, bus, 0u, 0u, DTV_PCI_CFG_CMD_STS, &cmd);
++	if (rc != DTV_PCIE_BRCM_OK) {
++		return DTV_NVME_PCI_ENOLINK;
++	}
++	ep_wr_cmd16(&bops, &adapter, bus, (cmd & 0xffffu) | 0x6u);
++
++	/* Where the CPU reaches the endpoint's BAR0: it was assigned at PCIe address 0 and
++	 * outbound window 0 maps PCIe 0 to DTV_NVME_PCI_BRCM_OUT_CPU.  Malum's translation
++	 * (nvme_bcm2712.cpp register_nvme) also covers a BAR0 the firmware left elsewhere in
++	 * the window's first 256 MiB. */
++	rc = dtv_pcie_brcm_cfg_rd32(&bops, &adapter, bus, 0u, 0u, DTV_PCI_CFG_BAR0, &lo);
++	if (rc != DTV_PCIE_BRCM_OK) {
++		return DTV_NVME_PCI_ENOLINK;
++	}
++	rc = dtv_pcie_brcm_cfg_rd32(&bops, &adapter, bus, 0u, 0u, DTV_PCI_CFG_BAR0 + 4u, &hi);
++	if (rc != DTV_PCIE_BRCM_OK) {
++		return DTV_NVME_PCI_ENOLINK;
++	}
++	bar0_pa = ((uint64_t)hi << 32) | (uint64_t)(lo & 0xfffffff0u);
++	if (bar0_pa < DTV_NVME_PCI_BRCM_OUT_CPU) {
++		bar0_pa = DTV_NVME_PCI_BRCM_OUT_CPU | (bar0_pa & 0xfffffffull);
++	}
++
++	out->regs_phys = bar0_pa;
++	out->regs_size = bar0_size;
++	out->dma_offset = DTV_NVME_PCI_BRCM_IN_PCIE - DTV_NVME_PCI_BRCM_IN_CPU;
++	out->vendor = (uint16_t)(id & 0xffffu);
++	out->device = (uint16_t)(id >> 16);
++	out->bus = bus;
++	out->dev = 0u;
++	out->fn = 0u;
++	out->link_gen = gen;
++	out->link_width = width;
++	LOG("dtv nvme-pci: %04x:%04x on PCIe 1 gen %u x%u, registers at CPU 0x%llx (%llu "
++	    "bytes), DMA offset 0x%llx\n",
++	    (unsigned)out->vendor, (unsigned)out->device, (unsigned)gen, (unsigned)width,
++	    (unsigned long long)out->regs_phys, (unsigned long long)out->regs_size,
++	    (unsigned long long)out->dma_offset);
++	return DTV_NVME_PCI_OK;
++}
+diff --git a/iokit/Kernel/arm/dtv_nvme_pci.h b/iokit/Kernel/arm/dtv_nvme_pci.h
+new file mode 100644
+index 0000000..c41aebf
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_nvme_pci.h
+@@ -0,0 +1,235 @@
++/*
++ * The PCI half of an NVMe driver for darwin-pi5: find the controller, bring up the bus it
++ * sits on, and hand the kext the coordinates of its registers.  Core of the kernel part of
++ * DtvNVMe (iokit/Kernel/arm/DtvNVMePCI.cpp is its shell; the kext's own core is
++ * kexts/DtvGraphics/dtv_nvme.c, which knows nothing of the bus).
++ *
++ * Two machines, two entry points:
++ *   - QEMU `virt` (dtv_nvme_pci_ecam): the generic ECAM host of the ADT node
++ *     `pci-host-ecam-generic`.  Reuses iokit/Kernel/arm/dtv_pcie_ecam.c to find the first
++ *     function of class 0x010802 on bus 0, size its BAR0 and enable it, and assigns the BAR
++ *     at the TOP of the mem32 window: DtvXHCI.cpp's glue assigns the xHCI's BAR0 bottom-up
++ *     from the same window, and the two must not collide when both devices are on the bus.
++ *   - The Raspberry Pi 5 (dtv_nvme_pci_brcm): the external PCIe 1, root complex at
++ *     0x10_00110000, brought up from reset as Project Malum does, at gen 2, with the
++ *     inbound window for all of RAM.  Reuses dtv_pcie_brcm.c where it fits (the guarded
++ *     configuration access, the inbound-window programming, the bus numbers); PCIe 2, the
++ *     root complex that drives RP1 and the USB disk the system runs from, is READ ONLY
++ *     here: one status register is read, to know whether the shared RESCAL may run, and
++ *     nothing is ever written to it.
++ *
++ * Plain C11 with no kernel header: every register access, delay, timestamp and log line
++ * goes through struct dtv_nvme_pci_ops, so the same file is built in the kernel and on the
++ * host against a fake bus (tests/dtv_nvme_pci_host.c).  It allocates nothing and keeps no
++ * state; every wait is bounded, and the whole Pi bring-up stays well under the second the
++ * exported dtv_platform_nvme() may take.
++ *
++ * Ported from Project Malum (commit 95b707d, MIT): the PCIe 1 bring-up sequence, its
++ * register values and its waits are malum-kext/pcie_bcm2712.cpp (bring_up_pcie1,
++ * post_setup_bcm2712, configure_endpoint) and malum-kext/pcie_link_wait.hpp; the inbound
++ * DMA windows are malum-kext/malum_platform.hpp (configure_bcm2712_inbound_dma); the
++ * link-up-at-entry shortcut and the BAR0 translation are malum-kext/nvme_bcm2712.cpp
++ * (register_nvme).  Their kernel plumbing (vma2_kpi.hpp, hand-made vtables) is not ported.
++ * Malum took the register facts from raspberrypi/linux (GPL-2.0, read only); this file
++ * cites the DTS and docs/hardware/pi5.md for the same facts and copies no Linux code.
++ *
++ * Sources, cited by the name of the part:
++ *   M/   Project Malum at 95b707d, the files named above (MIT): every register value of
++ *        the Pi bring-up, with the file and line in the report of this change.
++ *   D/   raspberrypi/linux rpi-6.18.y at f8b8166895782b81d2e3fb5cc08ee0320298bd98
++ *        (GPL-2.0, read only, never copied): arch/arm64/boot/dts/broadcom/bcm2712.dtsi
++ *        (pcie1 at :552-589: reg 0x10_00110000 +0x9310, max-link-speed 2, num-lanes 1,
++ *        resets <&pcie_rescal> <&bcm_reset 43>, ranges and dma-ranges) and
++ *        bcm2712-rpi-5-b.dts (&pcie1 at :137-157).
++ *   H/   docs/hardware/pi5.md of this repository (the same addresses, and the RESCAL and
++ *        SW_INIT blocks).
++ *   P/   PCI Local Bus Specification, Revision 3.0, PCI-SIG, 2004 (the type 0/1 header,
++ *        the command register, the BARs, the bridge windows).
++ *   E/   PCI Express Base Specification, Revision 3.0, PCI-SIG, 2010 (ECAM 7.2.2, the
++ *        PCIe capability, the link registers).
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef DTV_NVME_PCI_H
++#define DTV_NVME_PCI_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/* clang-format off: the register tables stay aligned */
++/* Return codes: 0, or the negative of a Darwin errno (bsd/sys/errno.h). */
++#define DTV_NVME_PCI_OK 0
++#define DTV_NVME_PCI_ENODEV (-19)	/* no controller of class 0x010802, or none this core can drive */
++#define DTV_NVME_PCI_EINVAL (-22)	/* a BAR0 this core does not assign, a bad argument */
++#define DTV_NVME_PCI_ENOSPC (-28)	/* the BAR does not fit the window */
++#define DTV_NVME_PCI_ETIMEDOUT (-60)	/* the link did not train, a calibration did not finish */
++#define DTV_NVME_PCI_ENOLINK (-65)	/* the link is down where an access needs it up */
++
++/* The class code of an NVMe controller (P/§6.2.1 class code: base 0x01 mass storage,
++ * subclass 0x08 NVM, programming interface 0x02 NVM Express). */
++#define DTV_NVME_PCI_CLASS_NVME 0x010802u
++
++/* ---- The Pi 5's PCIe 1, as the DTS and docs/hardware/pi5.md give it (D/, H/) ------------- */
++/* The root complex's registers; Malum maps 0x10000 bytes of them (M/pcie_bcm2712.cpp:979). */
++#define DTV_NVME_PCI_BRCM_RC_BASE 0x1000110000ull /* D/bcm2712.dtsi:552, H/ "PCIe root complex 1" */
++#define DTV_NVME_PCI_BRCM_RC_BYTES 0x10000ull
++/* The SW_INIT reset controller; the PCIe 1 bridge is its line 43 (D/bcm2712.dtsi:571
++ * `resets = <&pcie_rescal>, <&bcm_reset 43>`; H/ gives the block at 0x10_01504318, banks of
++ * 0x18 bytes, and line 44 for PCIe 2, so line 43 is bank 1 bit 11). */
++#define DTV_NVME_PCI_BRCM_RST_BASE 0x1001504318ull /* M/malum_platform.hpp kBcmResetPa, H/ */
++#define DTV_NVME_PCI_BRCM_RST_BYTES 0x30ull
++#define DTV_NVME_PCI_BRCM_BRIDGE_RESET 43u	   /* M/pcie_bcm2712.cpp kBridgeResetId */
++/* The RESCAL block, shared by the root complexes (D/bcm2712.dtsi `pcie_rescal`; H/). */
++#define DTV_NVME_PCI_BRCM_RESCAL_BASE 0x1000119500ull /* M/pcie_bcm2712.cpp kRescalPa, H/ */
++#define DTV_NVME_PCI_BRCM_RESCAL_BYTES 0x10ull
++/* PCIe 2's root complex, READ ONLY: one status read to know whether the shared RESCAL may
++ * run (M/pcie_bcm2712.cpp bring_up_pcie1 skips RESCAL when the RP1 link is already up). */
++#define DTV_NVME_PCI_BRCM_RC2_BASE 0x1000120000ull /* D/bcm2712.dtsi:591, H/ */
++#define DTV_NVME_PCI_BRCM_RC2_BYTES 0x1000ull
++/* Outbound window 0: CPU 0x1b_00000000 -> PCIe 0, ~4 GiB, 32-bit non-prefetchable
++ * (D/bcm2712.dtsi:576-578 `ranges`; M/malum_platform.hpp kPcie1MemBase, kOutboundSize). */
++#define DTV_NVME_PCI_BRCM_OUT_CPU 0x1b00000000ull
++#define DTV_NVME_PCI_BRCM_OUT_SIZE 0xfffffffcull
++/* Inbound window for all of RAM: PCIe 0x10_00000000 -> CPU 0, 64 GiB
++ * (D/bcm2712.dtsi:582-584 `dma-ranges`; M/malum_platform.hpp kRp1DmaWindowBase).  A bus
++ * master reaches the CPU address c at the PCIe address c + DTV_NVME_PCI_BRCM_IN_PCIE. */
++#define DTV_NVME_PCI_BRCM_IN_PCIE 0x1000000000ull
++#define DTV_NVME_PCI_BRCM_IN_CPU 0x0ull
++#define DTV_NVME_PCI_BRCM_IN_SIZE 0x1000000000ull /* 64 GiB */
++/* The link generation to train at: the DTS max-link-speed of pcie1 (D/bcm2712.dtsi:557). */
++#define DTV_NVME_PCI_BRCM_GEN 2u
++
++/* RC register offsets (M/pcie_bcm2712.cpp, M/malum_platform.hpp; the offsets dtv_pcie_brcm.h
++ * already names are not repeated here). */
++#define DTV_NVME_PCI_CAP_REGS 0x00acu	      /* M/pcie_bcm2712.cpp kCapRegs */
++#define DTV_NVME_PCI_VENDOR_SPECIFIC_REG1 0x0188u /* M/ kVendorSpecificReg1 */
++#define DTV_NVME_PCI_PRIV1_ID_VAL3 0x043cu      /* M/ kPriv1IdVal3 */
++#define DTV_NVME_PCI_PRIV1_LINK_CAP 0x04dcu     /* M/ kPriv1LinkCap */
++#define DTV_NVME_PCI_PRIV1_ROOT_CAP 0x04f8u     /* M/ kPriv1RootCap */
++#define DTV_NVME_PCI_MDIO_ADDR 0x1100u	      /* M/ kMdioAddr */
++#define DTV_NVME_PCI_MDIO_WR_DATA 0x1104u       /* M/ kMdioWrData */
++#define DTV_NVME_PCI_PL_PHY_CTL15 0x184cu       /* M/ kPlPhyCtl15 */
++#define DTV_NVME_PCI_MEM_WIN0_LO 0x400cu	      /* M/ kMemWin0Lo */
++#define DTV_NVME_PCI_MEM_WIN0_HI 0x4010u	      /* M/ kMemWin0Hi */
++#define DTV_NVME_PCI_RC_CONFIG_RETRY_TIMEOUT 0x405cu /* M/ kRcConfigRetryTimeout */
++#define DTV_NVME_PCI_MEM_WIN0_BASE_LIMIT 0x4070u     /* M/ kMemWin0BaseLimit */
++#define DTV_NVME_PCI_MEM_WIN0_BASE_HI 0x4080u	     /* M/ kMemWin0BaseHi */
++#define DTV_NVME_PCI_MEM_WIN0_LIMIT_HI 0x4084u       /* M/ kMemWin0LimitHi */
++#define DTV_NVME_PCI_MISC_CTRL1 0x40a0u	     /* M/ kMiscCtrl1 */
++#define DTV_NVME_PCI_UBUS_CTRL 0x40a4u	     /* M/ kUbusCtrl */
++#define DTV_NVME_PCI_UBUS_TIMEOUT 0x40a8u	     /* M/ kUbusTimeout */
++#define DTV_NVME_PCI_AXI_INTF_CTRL 0x416cu      /* M/ kAxiIntfCtrl */
++#define DTV_NVME_PCI_AXI_READ_ERROR_DATA 0x4170u /* M/ kAxiReadErrorData */
++
++/* PCIE_CTRL / PCIE_STATUS bits (M/pcie_bcm2712.cpp; DTV_BRCM_PCIE_CTRL_PERSTB and the
++ * status bits of dtv_pcie_brcm.h are the same bits). */
++#define DTV_NVME_PCI_CTRL_PERSTB 0x00000004u  /* M/ kCtrlPerstb: 1 = PERST# released */
++#define DTV_NVME_PCI_STATUS_RC_MODE 0x00000080u /* M/ kStatusRcMode */
++/* HARD_DEBUG bits (M/pcie_bcm2712.cpp). */
++#define DTV_NVME_PCI_HD_CLKREQ_DEBUG_EN 0x00000002u  /* M/ kHdClkreqDebugEn */
++#define DTV_NVME_PCI_HD_REFCLK_OVRD_EN 0x00010000u   /* M/ kHdRefclkOvrdEn */
++#define DTV_NVME_PCI_HD_REFCLK_OVRD_OUT 0x00100000u  /* M/ kHdRefclkOvrdOut */
++#define DTV_NVME_PCI_HD_L1SS_ENABLE 0x00200000u      /* M/ kHdL1ssEnable */
++#define DTV_NVME_PCI_HD_SERDES_IDDQ 0x08000000u      /* M/ kHdSerdesIddq */
++#define DTV_NVME_PCI_HD_CLKREQ_MASK                                                        \
++	(DTV_NVME_PCI_HD_CLKREQ_DEBUG_EN | DTV_NVME_PCI_HD_REFCLK_OVRD_EN |                \
++	 DTV_NVME_PCI_HD_REFCLK_OVRD_OUT | DTV_NVME_PCI_HD_L1SS_ENABLE)
++
++/* The waits of the bring-up (M/pcie_link_wait.hpp): the settle after PERST# release, the
++ * link-training poll and its bound, and the PCIe CEM T_pvperl minimum before the first
++ * endpoint configuration cycle. */
++#define DTV_NVME_PCI_PERST_SETTLE_MS 10u  /* M/ kPerstSettleMs */
++#define DTV_NVME_PCI_LINK_POLL_MS 5u	  /* M/ kLinkPollStepMs */
++#define DTV_NVME_PCI_LINK_TIMEOUT_MS 100u /* M/ kLinkTimeoutMs */
++#define DTV_NVME_PCI_CEM_MIN_MS 100u      /* M/ kCemMinWaitMs */
++
++/* The 54 MHz refclk PHY setup of post_setup_bcm2712 (M/pcie_bcm2712.cpp): the MDIO page
++ * select, then seven register/data pairs. */
++#define DTV_NVME_PCI_MDIO_PAGE_SELECT 0x1fu
++#define DTV_NVME_PCI_MDIO_PAGE_DATA 0x1600u
++/* clang-format on */
++
++struct dtv_nvme_pci_ops {
++	/* QEMU: configuration space through the ECAM window, `off` a DTV_PCIE_ECAM_OFFSET of
++	 * dtv_pcie_ecam.h. */
++	uint32_t (*cfg_rd32)(void *ctx, uint32_t off);
++	void (*cfg_wr32)(void *ctx, uint32_t off, uint32_t val);
++	/* The Pi: the PCIe 1 root complex's registers, at RC base + `off`.  The write side
++	 * must complete before the following read (the shell ends it with a dsb, as
++	 * DtvPCIe.cpp's glue does for EXT_CFG_INDEX). */
++	uint32_t (*rc_rd32)(void *ctx, uint32_t off);
++	void (*rc_wr32)(void *ctx, uint32_t off, uint32_t val);
++	uint16_t (*rc_rd16)(void *ctx, uint32_t off);
++	void (*rc_wr16)(void *ctx, uint32_t off, uint16_t val);
++	/* The Pi: the SW_INIT reset controller, at its base + `off` (write only). */
++	void (*rst_wr32)(void *ctx, uint32_t off, uint32_t val);
++	/* The Pi: the RESCAL block, at its base + `off`. */
++	uint32_t (*rescal_rd32)(void *ctx, uint32_t off);
++	void (*rescal_wr32)(void *ctx, uint32_t off, uint32_t val);
++	/* The Pi: PCIe 2's root complex, READ ONLY.  The core reads one register of it, the
++	 * status at DTV_BRCM_PCIE_STATUS, and writes nothing: no write op exists. */
++	uint32_t (*rc2_rd32)(void *ctx, uint32_t off);
++	/* A delay of at most 1000 us, busy or asleep. */
++	void (*delay_us)(void *ctx, uint32_t us);
++	void (*sleep_ms)(void *ctx, uint32_t ms);
++	uint64_t (*now_us)(void *ctx);
++	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
++};
++
++/* What the core found: the kext maps [regs_phys, +regs_size) and gives the controller the
++ * bus address (a CPU physical address of RAM) + dma_offset for its DMA. */
++struct dtv_nvme_pci_dev {
++	uint64_t regs_phys;  /* CPU physical address of the controller's registers (BAR0) */
++	uint64_t regs_size;  /* bytes of BAR0 */
++	uint64_t dma_offset; /* what a bus master adds to a CPU physical address of RAM */
++	uint16_t vendor;
++	uint16_t device;
++	uint8_t bus;
++	uint8_t dev;
++	uint8_t fn;
++	uint8_t link_gen;   /* the negotiated generation; 0 where there is no link (QEMU) */
++	uint8_t link_width; /* the negotiated width; 0 on QEMU */
++};
++
++/*
++ * QEMU `virt`: find the first function of class DTV_NVME_PCI_CLASS_NVME on bus 0 of the
++ * ECAM, size its BAR0, assign it at the TOP of [mem32_base, mem32_base + mem32_size) and
++ * enable it (memory space and bus master).  Top-down, so that the BAR cannot collide with
++ * the one DtvXHCI.cpp's glue assigns bottom-up from the same window when the xHCI and the
++ * NVMe controller share the bus.  DTV_NVME_PCI_OK, ENODEV (no such function), EINVAL (a
++ * BAR0 this core does not assign) or ENOSPC (it does not fit).
++ */
++int dtv_nvme_pci_ecam(const struct dtv_nvme_pci_ops *ops, void *ctx, uint64_t mem32_base,
++		      uint64_t mem32_size, struct dtv_nvme_pci_dev *out);
++
++/*
++ * The Pi 5: bring the external PCIe 1 up from reset as Malum does, at
++ * DTV_NVME_PCI_BRCM_GEN, program the inbound window for all of RAM, find the NVMe endpoint
++ * on the link, assign its BAR0 at PCIe address 0, forward it through outbound window 0 and
++ * enable it.  If the link is already up on entry (Malum's register_nvme shortcut), the
++ * bring-up is skipped and the endpoint is used as the bus left it.  An empty connector ends
++ * here in bounded time (DTV_NVME_PCI_LINK_TIMEOUT_MS plus the CEM wait) with
++ * DTV_NVME_PCI_ETIMEDOUT and no endpoint access.  DTV_NVME_PCI_OK, or an error; on an error
++ * nothing of the endpoint is left enabled.
++ */
++int dtv_nvme_pci_brcm(const struct dtv_nvme_pci_ops *ops, void *ctx,
++		      struct dtv_nvme_pci_dev *out);
++
++/*
++ * Bus master off for the controller one of the two functions above found (`ecam`: the first): it can
++ * reach no memory any more.  Only the command half of the register is written.
++ */
++void dtv_nvme_pci_master_off(const struct dtv_nvme_pci_ops *ops, void *ctx,
++			     const struct dtv_nvme_pci_dev *dev, bool ecam);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_NVME_PCI_H */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 0f1b43e..a979b81 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -24,4 +24,6 @@ iokit/Kernel/arm/dtv_pcie_ecam.c                               optional iokitcpp
+ iokit/Kernel/arm/dtv_dwc3.c                                    optional iokitcpp
+ iokit/Kernel/arm/dtv_fw_mbox.c                                 optional iokitcpp
+ iokit/Kernel/arm/DtvPlatform.cpp                               optional iokitcpp
++iokit/Kernel/arm/DtvNVMePCI.cpp                                optional iokitcpp
++iokit/Kernel/arm/dtv_nvme_pci.c                                optional iokitcpp
+ iokit/Kernel/arm/dtv_rtc.c                                     optional iokitcpp
+-- 
+2.52.0
+

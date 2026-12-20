@@ -7,7 +7,8 @@
  *                   [--constants-fragment "..."] [--format N]
  *
  * Exits 0 when the draw reached the kernel and passed its checks; otherwise 1, with a
- * sentence on stderr. Writes no file.
+ * sentence on stderr. Writes no file of its own (the disk cache, off unless
+ * RWA_SHADER_CACHE=1, writes its own directory).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -53,6 +54,7 @@
 #define MAX_BUFFERS 31u
 #define MAX_TEXTURES 16u
 #define MAX_SAMPLERS 16u
+#define MAX_DRAWS 200u
 
 /* The sizes of a .metallib's pieces (tools/gpu/air/air_metallib.c reads the same ones). */
 #define FAT_HEADER_SIZE 8u
@@ -70,6 +72,8 @@ static const char g_usage[] =
     "                                  numbers (a float is given as its bits, 0x3f800000)\n"
     "  --constants-fragment \"...\"      the fragment function's\n"
     "  --format N                      the target's MTLPixelFormat (default: 80, BGRA8Unorm)\n"
+    "  --draws N                       draw N times into the target, waited for once; the number\n"
+    "                                  of jobs the GPU gets for it is printed (default: 1)\n"
     "\n"
     "V3D_DEBUG=cl prints the command lists, V3D_DEBUG=shaderdb the cost of each shader.\n";
 
@@ -339,7 +343,7 @@ static bool register_constants(const struct stage *stage)
 
 /* 0 to go on, or the program's exit code plus one. */
 static int parse_command_line(int argc, char **argv, const char **path, struct stage *vertex,
-			      struct stage *fragment, unsigned *format)
+			      struct stage *fragment, unsigned *format, unsigned *draws)
 {
 	const char *names[3];
 	unsigned count = 0;
@@ -374,6 +378,15 @@ static int parse_command_line(int argc, char **argv, const char **path, struct s
 				return 2;
 			}
 			*format = (unsigned)number;
+		} else if (!strcmp(arg, "--draws") && value) {
+			uint64_t number;
+			char *end;
+			if (!parse_number(value, &end, MAX_DRAWS, &number) || *end || number == 0) {
+				complain("--draws takes a number from 1 to %u, not \"%s\"", MAX_DRAWS,
+					 value);
+				return 2;
+			}
+			*draws = (unsigned)number;
 		} else {
 			complain("%s is not an option, or lacks its value", arg);
 			return 2;
@@ -452,10 +465,12 @@ static bool make_buffers(struct rwa_device *device, unsigned count,
 	return true;
 }
 
-/* Make the pipeline and draw a strip of 4 vertices with it. The process ends right after, so
+/* Make the pipeline and draw a strip of 4 vertices with it, `draws` times into the same target,
+ * waited for once as the Metal plug-in does (rwa_draw_wait). The process ends right after, so
  * nothing is given back. */
 static bool draw(struct rwa_device *device, const struct stage *vertex,
-		 const struct stage *fragment, unsigned format, char *why, size_t why_size)
+		 const struct stage *fragment, unsigned format, unsigned draws, char *why,
+		 size_t why_size)
 {
 	struct rwa_buffer *vertex_buffers[MAX_BUFFERS] = {0}, *fragment_buffers[MAX_BUFFERS] = {0};
 	struct rwa_texture *vertex_textures[MAX_TEXTURES] = {0};
@@ -523,18 +538,22 @@ static bool draw(struct rwa_device *device, const struct stage *vertex,
 	    .primitive = PRIMITIVE_TRIANGLE_STRIP,
 	    .vertex_count = 4,
 	};
-	return rwa_render_draw(pipeline, &call, why, why_size) == 0 &&
-	       rwa_finish(device, why, why_size) == 0;
+	rwa_draw_wait(false);
+	for (unsigned i = 0; i < draws; i++) {
+		if (rwa_render_draw(pipeline, &call, why, why_size) != 0)
+			return false;
+	}
+	return rwa_finish(device, why, why_size) == 0;
 }
 
 int main(int argc, char **argv)
 {
 	struct stage vertex = {0}, fragment = {0};
-	unsigned format = PIXEL_FORMAT_BGRA8_UNORM;
+	unsigned format = PIXEL_FORMAT_BGRA8_UNORM, draws = 1;
 	const char *path = NULL;
 	char why[512] = "";
 
-	int done = parse_command_line(argc, argv, &path, &vertex, &fragment, &format);
+	int done = parse_command_line(argc, argv, &path, &vertex, &fragment, &format, &draws);
 	if (done)
 		return done - 1;
 	if (!load_stages(path, &vertex, &fragment) || !register_constants(&vertex) ||
@@ -553,7 +572,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	bool drawn = draw(device, &vertex, &fragment, format, why, sizeof(why));
+	bool drawn = draw(device, &vertex, &fragment, format, draws, why, sizeof(why));
 	if (!drawn)
 		complain("%s", why);
 
@@ -568,5 +587,19 @@ int main(int argc, char **argv)
 	if (!drawn)
 		return 1;
 	printf("drawn on %s: %s, %s\n", rwa_device_name(device), vertex.name, fragment.name);
+	printf("%u draws, %u jobs\n", draws, rwa_dryrun_draw_jobs());
+	/* The disk cache's counters (dtvmetal_cache=1, RWA_SHADER_CACHE=1): V3D_DEBUG=cache
+	 * says nothing in this build (mesa_logd is compiled out without MESA_DEBUG), so the
+	 * bench prints the library's own totals -- "cache 0 hits 0 misses" when the cache is
+	 * off proves no lookup happened at all. */
+	uint64_t cache_hits = 0, cache_misses = 0;
+	rwa_shader_cache_stats(&cache_hits, &cache_misses);
+	printf("cache %llu hits %llu misses\n", (unsigned long long)cache_hits,
+	       (unsigned long long)cache_misses);
+	/* Close the device before exiting: a shader the disk cache took is stored by
+	 * Mesa's queue thread, and a process that exits with the device open loses
+	 * the stores still queued -- the next run would miss what this one wrote.
+	 * rwa_device_close destroys the screen, which waits for the queue. */
+	rwa_device_close(device);
 	return 0;
 }

@@ -1,0 +1,42 @@
+From 3d0aedf11aac81b0a291301c1c394abbffd0114b Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 13:55:05 -0400
+Subject: [PATCH] iokit: 8 MiB of binner overflow memory for DtvV3D (macOS
+ route)
+
+Mesa's v3d now gives DtvV3D one job for all the draws of one target
+(tools/gpu/mesa-patches/0015) where it gave one a draw. The tile lists of
+a job then hold all its draws, and the 1 MiB pool (4 BOs of 256 KiB, the
+size Linux allocates at each overflow) may run out: 200 draws that each
+cover a 1920x1080 target are some 2 MB. A job past the pool fails and the
+GPU is reset. 32 BOs, allocated at start as the 4 were.
+
+The other routes keep 4.
+---
+ iokit/Kernel/arm/dtv_v3d_hw.h | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index d5173e8..46a59e3 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -313,7 +313,16 @@ extern "C" {
+ #define DTV_GICD_ISPENDR_BASE       0x200u
+ 
+ /* Pre-allocated binner overflow BOs (256 KiB each, L/drivers/gpu/drm/v3d/v3d_irq.c:44). */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * 8 MiB, where Linux allocates one more at each overflow: a job holds all the draws of one
++ * target (Mesa patch 0015), and 200 draws that each cover a 1920x1080 target (510 tiles of
++ * 64x64, some 20 bytes a draw in each tile's list) are 2 MB. A job past the pool is lost.
++ */
++#define DTV_V3D_OVERFLOW_COUNT      32u
++#else
+ #define DTV_V3D_OVERFLOW_COUNT      4u
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #define DTV_V3D_OVERFLOW_BYTES      (256u * 1024u)
+ #define DTV_V3D_OVERFLOW_PAGES      (DTV_V3D_OVERFLOW_BYTES >> DTV_V3D_PAGE_SHIFT)
+ 
+-- 
+2.52.0
+

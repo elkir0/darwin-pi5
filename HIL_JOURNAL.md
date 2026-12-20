@@ -380,3 +380,178 @@ Boots of gpu18 (its container starts at transaction 987), boot line of `m27-desk
   cores register in does change from boot to boot.
 - End of run: `hil-power off --wait-sd 0`, `hil-deploy --empty`, `hil setup --uninstall`.
 
+## 2026-12-19 13:27-14:08 AST (17:27-18:08Z) — a whole desktop, the keyboard, and two images a second (gpu19, kernel w31)
+
+Set `m27-desk-14` (prelink `g1-hq7`), one boot of 40 minutes (`logs/uart_20261219-132749.log`, then `-135255.log`). SSD:
+the author wrote `ssd-27.2.1-gpu19.img`; the plug-in and the library on it have the lab's hashes. gpu19 = gpu18 + the
+framebuffer fetch of CoreAnimation's fragment shaders, halves that stay halves, one variant of the generic shader for each
+configuration.
+
+- **The desktop is whole** (`logs/screen_desk14b1_05.jpg`): the wallpaper, the assistant's text, title bar and round
+  corners, shadows, the Dock's glass and its icons, no black band under the menu bar. 0 MMU violation, 0 panic, 0 GPU
+  timeout in 40 minutes. Pixel for pixel the same from 13:33 to 13:38, when the author took the keyboard: the ten
+  minutes asked for were not tried.
+- The generic shader was never used whole: 62 variants of 33 to 45 ms, 2.1 s in all, where it took 15 to 19 s twice.
+- **The keyboard works**: the author opened Spotlight with Cmd-Space (`screen_desk14b1_kbd1.jpg`), searched
+  (`_kbd5.jpg`), and opened System Settings on General > About (`_kbd6.jpg`), with a `045e:0745` wireless keyboard. Its
+  mouse is not seen: our xHCI core binds the first HID interface of a device, and the mouse is the second.
+- **Two images a second**, four at most, over the 30 seconds in which 1 % of the screen or more changed while Spotlight and
+  System Settings were used (changed images counted in the PiKVM's HDMI stream, with its own times). Spotlight was
+  indexing the disk meanwhile.
+- **Why**: some 250 GPU jobs an image, 390 with System Settings open, each a load and a store of the whole target. The
+  library sets the framebuffer for each draw and v3d then makes a job of each. Mesa patch 0015, not on the board yet.
+- WindowServer goes on drawing when nothing changes on the screen: 1,200 swaps and 473,000 jobs in the last 15 minutes,
+  1.4 swaps and 520 jobs a second. Open.
+- The times of the UART log do not date an event: its lines come late, by a delay that varies by more than a minute
+  within the boot (launchd's own times beside them). Frame rates are not to be read from it.
+- Still wrong: the « Macintosh HD » icon's image, the clock and Control Center, the Dock's brightest colours (the Finder's
+  blue is a flat cyan, the Notes' yellow band is white); seen for the first time: Voice Memos' icon in Spotlight is
+  coloured noise, System Settings' sidebar has no icons.
+- End of run: the power cut at 14:08 for the SSD; the bench left armed for the next boots.
+
+## 2026-12-19 14:14-14:40 AST (18:14-18:40Z) — one GPU job a target, and the mouse (gpu20, kernels w32 and w33)
+
+SSD: the author wrote `ssd-27.2.1-gpu20.img` (gpu19 + Mesa patches 0015 and 0016, `dtvmetal_stats`); the files on it have
+the lab's hashes. Frame rates are changed images counted in the PiKVM's HDMI stream, with its own times.
+
+- **`m27-desk-15`** (prelink `g1-hq8`, kernel w32 = w31 + patch 0176, `logs/uart_20261219-141453.log`): the desktop
+  comes 4 min 25 s after power-on and is gpu19's to the pixel, the cursor apart (93 pixels). 0 violation, 0 panic, no job
+  refused for its binning memory. During an animation, 33 command buffers in 2.00 s: 241 draws in 132 jobs, 21 ms a
+  buffer, of which the GPU 7.8 and the copy to the surface 10.9.
+- **`m27-desk-16`** (prelink `g1-hq9`, kernel w33 = w32 + patch 0177, `logs/uart_20261219-142222.log`): **the mouse of the
+  wireless receiver works**: `hid1` interface 1 class 3/1/2 and `hid2` interface 2 class 3/0/0 are bound beside the
+  keyboard, and macOS attaches a pointer driver to the mouse. The author opened TextEdit and dragged its window
+  (`logs/screen_desk16b1_mouse.jpg`). 0 violation, 0 panic.
+- **The frame rate while windows are dragged: 7 images a second at the median, 18 at most** (the 21 seconds after 14:36
+  in which 1 % of the screen or more changed), where gpu19 had 2 and 4 with Spotlight and System Settings. The two
+  sessions did not do the same things.
+- A plain buffer (9 draws) is 13 ms: the copy to the surface 9, the GPU 2.3. Some 9 of them a second all the same: the
+  rest of the frame's time is outside the drawing. Buffers with glass effects take 40 to 75 ms of processor time that
+  no counter names yet.
+- The plug-in prints a line for each `supportsFamily: 0`, several a frame: 4,746 in ten minutes. Being removed.
+
+## 2026-12-19 14:40 AST (18:40Z) — what the screen costs, and ten minutes untouched (gpu20, kernel w33, `dtvfbcost=2`)
+
+`m27-desk-17`, prelink `g1-hq10` = kernel w33 + our kext with `dtvfbcost=N` (`logs/uart_20261219-144057.log`).
+
+- **A present holds its swap 27 ms**: 10 ms to copy the 8 MB of the surface into the console frame, then a 16 ms timer
+  armed after the copy. The map of the surface, its release and the sampled pixels are 0.3 ms together. Then 60 to 69 ms
+  to the next frame, of which the drawing 21 to 33. The timer now counts from the take of the swap (`g1-hq11`, next boot).
+- macOS came back as the author had left it: TextEdit reopened, and the Keyboard Setup Assistant did not.
+- **Ten minutes untouched**: from 14:46:49 to 14:56:56, 14 captures, not a pixel of difference; 0 violation, 0 panic
+  (`logs/screen_desk17b1_04.jpg` and `_hold01` to `_hold11`).
+
+## 2026-12-19 14:58-15:21 AST (18:58-19:21Z) — the retire period, and commits that do not wait for the GPU (gpu20, kernel w33)
+
+Nobody touched the keyboard or the mouse in these two boots: what is compared is the login's animation, the same 2 draws a
+command buffer each time. The figures are the guest's own (`dtvmetal_stats=2`, `dtvfbcost=2`), at the busiest 2 seconds.
+
+| Boot | Prelink | Arguments | Command buffers a second | Presents a second | Swap held |
+|---|---|---|---|---|---|
+| `m27-desk-17` (`uart_20261219-144057`) | `g1-hq10` | | 11.2 | 11.3 | 27.9 ms |
+| `m27-desk-18` (`uart_20261219-145814`) | `g1-hq11` | | 15.2 | 19.0 | 17.5 ms |
+| `m27-desk-18a` (`uart_20261219-151504`) | `g1-hq11` | `dtvmetal_async=2` | 23.1 | 23.2 | 17.9 ms |
+
+- The timer that paces WindowServer now counts from the take of the swap: 17.5 to 19.4 ms held instead of 27.
+- **`dtvmetal_async=2`** (a commit returns at once, the work is done by a thread of ours): half as many images again, and the
+  same desktop to the pixel. 0 violation, 0 panic, 0 GPU timeout in the three boots. Not tried with windows dragged yet.
+- The desktop is there 3 min 50 s after power-on (`m27-desk-18`), where gpu19 took 4 min 25 s and more.
+
+## 2026-12-19 15:39-16:33 AST (19:39-20:33Z) — the board's own devices: the clock, the fan, the power button, the Wi-Fi chip (gpu20)
+
+| Boot | Prelink | Arguments added | Result |
+|---|---|---|---|
+| `m27-hw-1` (two boots) | `g1-hw1`, kernel w34 | `dtvrtc=1`, `dtvmetal_async=2` | the desktop; the clock reads 77-78 s since power-on, battery 0 mV |
+| `m27-hw-2` (`uart_20261219-160121`) | `g1-hw2`, w34 | `dtvrtc=1 dtvfan=1 dtvbutton=1`, `dtvmetal_async=2` | **WindowServer died** 27 s after the login, then a black screen |
+| `m27-hw-2s` (`uart_20261219-161413`) | `g1-hw2` | the same without async | **kernel panic** at 84 s |
+| `m27-hw-2s` again (`uart_20261219-161936`) | `g1-hw2` | the same | the desktop, 0 panic, 0 violation (`logs/screen_hw2t_desk.jpg`) |
+| `m27-hw-3` (`uart_20261219-162858`) | `g1-hw3`, w35 | the same and `dtvwifi=1` | the Wi-Fi chip identified |
+
+- **The fan turns**: 72.4 °C at 85 s before it, 62.0 °C 38 s after; then 54.8 to 60.9 °C by the curve, tach 8532 to 2886.
+- **The power button** is seen idle and armed. Nobody has pressed it yet.
+- **The panic is ours to fix in Apple's code**: `SecureDTFindEntry()` keeps its position in a global, and our drivers look
+  their nodes up on four cores at once. Kernel patch 0180; a host test of eight threads makes the old code panic each time.
+- **The death of WindowServer is `dtvmetal_async`'s**: `-[DtvMetalBuffer mesaBuffer]` hashed the caller's pages on the
+  submission thread after CoreAnimation had given them back (far `0x11679c000`, the start of a page). The commit takes them
+  now; that plug-in is in the gpu22 image, not on the SSD yet. Until it has run, boots are without async.
+- **The Wi-Fi chip answers** (`dtvwifi=1`, no firmware in the payload): chip 4345 rev 6, 800 KiB of TCM, 50 MHz on four
+  lines, then held in reset again. The scan needs the firmware, which is proprietary: the author's call.
+
+## 2026-12-19 17:24-19:10 AST (21:24-23:10Z) — Ethernet, NVMe, the GPU's frame copy, and the menu bar's clock (gpu25)
+
+The SSD holds gpu25; every change below came by the network: the kernel, the kext, and, with `dtvupdate=1`, a script run in
+the guest as root whose output is on the console (`tools/guest-update`). Two boots without the SSD or stopped early are left out.
+
+| Boot | Prelink, kernel | What was tried | Result |
+|---|---|---|---|
+| `m27-hw-5` (`uart_20261219-173257`) | `g1-hw4`, w35 | `dtvmetal_async=2` with the plug-in that takes the caller's pages at the commit | the desktop, 0 panic: the fault of `m27-hw-2` is gone |
+| `m27-hw-8` (`uart_20261219-174245`) | `g1-hw8`, w37 | `dtvfbgpu=1` for the first time | **panic** at the first frame: the surface was not wired (patch 0183) |
+| `m27-hw-8b` (`uart_20261219-174707`) | `g1-hw8` | one display identity for SkyLight and CoreAnimation | the desktop; no clock |
+| `m27-hw-9` (`uart_20261219-175252`) | `g1-hw9`, w38 | 0183; `/dev/stdout` (0184); update u2 | frames copied by the GPU; the update by the network works; **en0 sends nothing** |
+| `m27-hw-9b`, `9c` (`uart_20261219-175943`, `-181454`) | `g1-hw9` | u3, u4: the menu bar's log with its private fields; Control Center and MenuBarAgent started again | no clock: not the identity, not the order |
+| `m27-hw-10` (`uart_20261219-182115`) | `g1-hw10`, w38 | the Ethernet opened by the family; `dtvnvme=1` | **panic** 0.3 s after the drivers start: NVMe (patches 0185, 0186) |
+| `m27-hw-10b` (`uart_20261219-182614`) | `g1-hw10` | without NVMe | **panic** at the first frame received: an empty first mbuf |
+| `m27-hw-11` (`uart_20261219-183119`) | `g1-hw11`, w38 | one mbuf a frame; u6: `sample` of Control Center | **the Ethernet works**; Control Center waits for `audiomxd` |
+| `m27-hw-11b` (`uart_20261219-184116`) | `g1-hw11` | `audiomxd` no longer hidden | Control Center goes on; stopped 4 min 30 s in, before the clock |
+| `m27-hw-12` (`uart_20261219-184642`) | `g1-hw12`, w39 | `dtvnvme=1`, 0185, 0186 | **the clock**; NVMe ends quietly. Control Center was killed once (a Mach port guard) and started again |
+| `m27-hw-12b` (`uart_20261219-185357`) | `g1-hw12` | every driver on | **the clock again**, from about 4 min 45 s after power-on; Control Center not killed |
+| `m27-hw-13` (`uart_20261219-190645`) | `g1-hw12` | no Apple program hidden at all; `dtv-wifi` and the update script installed by the network | `UserAccountUpdater` does not return (in `ScreenTimeUAU` now): no Dock. It stays hidden |
+
+- **Ethernet** (`dtveth=1`): 1000 Mbit/s full duplex, 192.168.77.21 by DHCP from the bench, 20 pings of 20 (0.29 ms at
+  best) and 200 of 200 with 1400 bytes; 1.1.1.1 does not answer, as the network guard wants it.
+- **NVMe** (`dtvnvme=1`): the connector is empty. The link does not train in 100 ms (status `0x0001e08f`) and the driver
+  stops. `m27-nvme-01`, under QEMU the same evening: 68 MiB written by macOS, the same SHA-256 read from the Mac.
+- **The clock** (Q182) waited for a daemon that we hid ourselves (Q185). Three days of looking at display identities came
+  from a log line that has nothing to do with it; a `sample` of the process that did not show its clock said it at once.
+- **The wallpaper stayed black once** (`m27-hw-9`), while a script read the whole log during the login. Not seen again.
+
+## 2026-12-19 19:17-22:43 AST (23:17-02:43Z) — JavaScript, the Wi-Fi's ears, the icons, and a window that moves (gpu25)
+
+Nobody at the bench but the program: everything below came by the network. Boots that only installed an update are left out.
+
+| Boot | Prelink, kernel | What was tried | Result |
+|---|---|---|---|
+| `m27-hw-14` (`uart_20261219-191725`) | `g1-hw13`, w40 | JavaScriptCore with FJCVTZS emulated (patch 0187) | `osascript -l JavaScript` runs |
+| `m27-hw-15` (`uart_20261219-194648`) | `g1-hw13` | the Wi-Fi chip with its firmware, 7.45.234 | 6 networks, 2 of them in 5 GHz, at each scan; the card's interrupt refused (SPI 274) |
+| `m27-hw-16` (`uart_20261219-200026`) | `g1-hw14`, w41 | patch 0188 | the card's interrupt works; the icons are found empty at their source |
+| `m27-hw-17` (`uart_20261219-200624`) | `g1-hw14` | Metal for `iconservicesagent` | it loops: no `Stencil8` |
+| `m27-hw-18` (`uart_20261219-201942`) | `g1-hw14` | `Stencil8` | it draws; its compute is refused above 64 threads a group |
+| `m27-hw-19` (`uart_20261219-203014`) | `g1-hw15`, w42 | Mesa patch 0017 | no job fails, the icons are still empty: nothing is written back |
+| `m27-hw-20` (`uart_20261219-203747`) | `g1-hw15` | a kernel's images written back | **folders and disk icons as on a Mac**; the volumes' still empty |
+| `m27-hw-21` (`uart_20261219-204622`) | `g1-hw15` | `dtvgpu_import=1`, a window moved for 20 s | nothing imported (usage 5); **1.3 s an image**, 1.25 of it in the plug-in |
+| `m27-hw-22b` (`uart_20261219-205948`) | `g1-hw15` | a texture over a buffer looks at it only when it changed | **20 images a second** |
+| `m27-hw-23` (`uart_20261219-210531`) | `g1-hw15` | `dtvgpu_import=2` | WindowServer's surfaces drawn in place, right, 15 images a second |
+| `m27-hw-24` (`uart_20261219-211144`) | `g1-hw16`, w43 | `kernelmanagerd` running | it does not know our kexts; the kernel change was dropped |
+| `m27-hw-25` (`uart_20261219-211832`) | `g1-hw16` | a `sample` of WindowServer during the move | 36% of the main thread waits in `-[DtvMetalBuffer dealloc]` |
+| `m27-hw-26` (`uart_20261219-212427`) | `g1-hw17`, w42 | our media name no icon | the Data volume has its icon, `/` has not |
+| `m27-hw-28` (`uart_20261219-213434`) | `g1-hw17` | destruction put off, CRC-32C of the pages | **32 images a second** |
+| `m27-hw-29` (`uart_20261219-214317`) | `g1-hw17` | `dtvmetal_cache=1` | the icon service writes its cache; WindowServer keeps nothing |
+| `m27-hw-30` (`uart_20261219-214941`) | `g1-hw17` | the icon service's debug log | `/` and the Data volume are `com.apple.storage-internal`: the picture is in the kext nobody finds |
+| `m27-hw-31`, `-32` (`uart_20261219-215623`, `-220132`) | `g1-hw16` | why WindowServer keeps nothing; `kernelmanagerd`'s log | its real user is root, Mesa refuses it in silence |
+| `m27-hw-33`, `33b` (`uart_20261219-220858`, `-221352`) | `g1-hw16` | that refusal lifted; the list of the kexts put on our Preboot volume | WindowServer fills its cache (76 files); `kernelmanagerd` does not read the list |
+| `m27-hw-34` (`uart_20261219-221904`) | `g1-hw16` | the cache filled; the list with our kernel's identifier | 55 shaders found of 55; the list is still not read |
+| `m27-hw-35` (`uart_20261219-222953`) | `g1-hw17` | **the reference set**, every driver on, the trials taken off the disk | 30 images a second, Ethernet up, fan at 61 °C, the icons kept |
+| `m27-hw-36` (`uart_20261219-223615`) | `g1-hw17` | five icons drawn from nothing | 47 and 24 s; without the cache 42 s; with it again 24 s |
+
+- **No panic** in these boots, with the fan, the button, the Ethernet, the NVMe driver and the Wi-Fi on.
+- **The power button** (19:45:55, pressed by Anthony): down, then up 0.48 s later, both given to macOS. Too short for its dialog.
+- **The Wi-Fi's firmware** is a copy of the one of the bench's own Raspberry Pi 4, the same chip. It is in no repository. Nothing
+  was joined: that takes a password, which is the author's to type.
+- **What a frame costs now**, the window moving: 27 ms on the submission thread, of which 12 of drawing, 4 of waiting for the GPU,
+  10 of copying the frame out of our texture; 5.3 ms for the GPU's copy to the screen.
+
+## 2026-12-20 01:52-01:59 AST (05:52-05:59Z) — 8,192 GPU buffers (gpu25, `m27-hw-37`)
+
+Kernel `w44` (patches through 0190), prelink `g1-hw18`, the arguments of `m27-hw-35`, the same sources for our kext; log
+`uart_20261220-015225`. The guest's script moves the window, draws the icons, then runs a program (`bofill`, outside the
+repository) that asks the driver for buffers of 4 KiB until it is refused, and then does the first two again.
+
+- **Filled:** 7,575 buffers beside the 615 of the desktop, 8,190 in all, in 198 ms; handles 253 to 8191, none given twice. The
+  refusal is logged, with the program and what it holds, and so are 1,024, 2,048 and 4,096.
+- **Given back:** 3,788 of them, one in two, in 52 ms, and as many taken again. This leaves more free ranges of addresses than
+  the old list could hold (1,024): none was dropped. The connection closed on 7,575 buffers in 54 ms. A second connection finds
+  the same 7,575: nothing is lost. The old kernel's time for such a close was not measured.
+- **The desktop lived through it:** WindowServer, the Finder, the Dock and the icon service kept their process numbers; the icons are drawn as before.
+- **The moved window:** 32 images a second before the fill and 32 to 34 after, where `m27-hw-35` gave 30: no slower; one boot
+  does not tell more. No panic, no MMU violation, no GPU reset.
+- Not tried: a real application with many buffers.

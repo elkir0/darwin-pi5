@@ -379,6 +379,7 @@ for volume in snapshot["volumes"]:
 PY
     echo "== grouped=$grouped group_uuid=${group_uuid:-none}"
     [ "$grouped" = 1 ] || ok=0
+    local owners_bad=0 have
     if [ -n "$CHECK_MANIFEST" ]; then
         echo "== owners: Data mounted read-only with owners, ls -lnd of every manifest path"
         # -mountOptions owners: without it macOS mounts the volume "noowners" and reports every
@@ -395,10 +396,19 @@ PY
                 # check (a directory must show itself, not its contents)
                 # shellcheck disable=SC2012
                 line="$(ls -lnd "$data_mount$path" 2>/dev/null | head -1 || true)"
+                # an owner or a mode that is not the manifest's fails the check: launchd, for one,
+                # ignores a job that is not root's without a word (m27-gpu24-01)
+                have="$(stat -f '%u:%g %Lp' "$data_mount$path" 2>/dev/null || true)"
+                if [ "$have" != "$want_uid:$want_gid ${want_mode#0}" ]; then
+                    owners_bad=$((owners_bad + 1))
+                    line="WRONG $line"
+                fi
                 printf '%s\twant %s:%s %s\t%s\n' "$path" "$want_uid" "$want_gid" "$want_mode" "$line" \
                     >>"$dir/owners-ls.txt"
             done <"$CHECK_MANIFEST"
             cat "$dir/owners-ls.txt"
+        else
+            owners_bad=1
         fi
         diskutil unmount "$data_dev" >/dev/null 2>&1 || true
     fi
@@ -409,6 +419,10 @@ PY
         printf 'container=%s\n' "$CONTAINER"
     } >"$dir/check.txt"
     cleanup_attach
+    if [ "$owners_bad" -ne 0 ]; then
+        echo "== owners NOT as the manifest says: $owners_bad path(s)" >&2
+        return 1
+    fi
     if [ "$ok" = 1 ]; then
         echo "== M1 PROVED: the container lists an APFS Volume Group, ${group_uuid:-}"
         echo "   next passes use --group-uuid ${group_uuid:-} (Preboot/${group_uuid:-}/dtv)"

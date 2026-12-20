@@ -92,6 +92,12 @@ fragment half4 over(Corner in [[stage_in]], half4 under [[color(0)]],
     half4 c = image.sample(linear, in.uv);
     return c + under * (1.0h - c.a);
 }
+
+fragment half4 writes(Corner in [[stage_in]], device float4 *out [[buffer(1)]])
+{
+    out[0] = in.position;
+    return half4(1);
+}
 """
 
 
@@ -213,6 +219,20 @@ def test_a_fragment_reads_the_framebuffer_from_the_tile_buffer(library: Path) ->
         reads[fragment] = len(re.findall(r"\bldtlbu?\b", code))
     # (half the colour a read: two 16-bit channels each)
     assert reads == {"shade": 0, "over": 2}
+
+
+def test_the_draws_of_one_target_share_a_job(library: Path) -> None:
+    """Each job loads and stores the whole target: on the Pi 5, a job a draw was 250 jobs and half a
+    second an image (Mesa patch 0015).  Two draws that read the same buffers share one; a fragment
+    stage that writes a buffer still ends the job before it, as nothing else orders the two."""
+    jobs = {}
+    for fragment in ("shade", "over", "writes"):
+        done = dryrun(library, "numbered", fragment, "--draws", "8", debug="")
+        assert done.returncode == 0, done.stderr[-4000:]
+        count = re.search(r"^8 draws, (\d+) jobs$", done.stdout, re.MULTILINE)
+        assert count, done.stdout
+        jobs[fragment] = int(count.group(1))
+    assert jobs == {"shade": 1, "over": 1, "writes": 8}
 
 
 def test_the_air_slice_of_a_fat_file(library: Path, tmp_path: Path) -> None:

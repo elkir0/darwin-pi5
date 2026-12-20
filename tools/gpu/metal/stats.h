@@ -1,6 +1,7 @@
 /*
  * stats.h — the counters behind boot-arg dtvmetal_stats=N: what a frame costs, in
- * one line per interval (tools/gpu/metal/README.md).
+ * one line per interval, and a second line beside it naming where the run's
+ * processor time went (tools/gpu/metal/README.md).
  *
  * Pure C -- no Objective-C, nothing Darwin -- so that the host can test it
  * (tests/stats_host.c, tests/test_stats.py) rather than infer it from a guest's
@@ -55,7 +56,21 @@ struct rw_stats {
 	_Atomic uint64_t hash_ns;
 	_Atomic uint64_t compiles;    /* pipelines made */
 	_Atomic uint64_t compile_ns;
+	/* the second line's own counters (rw_stats_format2) */
+	_Atomic uint64_t draw_ns;     /* inside MESA(render_draw, ...), summed */
+	_Atomic uint64_t setup_ns;    /* a draw's item in the run, up to that call */
+	_Atomic uint64_t finish_ns;   /* inside the rwa_finish at the end of a run */
+	_Atomic uint64_t textures;    /* Mesa textures made (-newTextureWithDescriptor:) */
+	_Atomic uint64_t textures_ns;
+	_Atomic uint64_t away_ns;     /* one run's end to the next one's start, summed */
+	_Atomic uint64_t away_max_ns; /* and the longest of those gaps */
+	/* the second line's tail (dtvgpu_import=1) */
+	_Atomic uint64_t imports;      /* surfaces imported (textures made over one) */
+	_Atomic uint64_t import_draws; /* buffers that drew into an imported surface */
 	struct rwa_gpu_stats gpu_last;
+	/* the disk cache's totals as last read, kept to be subtracted at the next
+	 * line like gpu_last (dtvmetal_cache=1) */
+	uint64_t cache_hits_last, cache_misses_last;
 };
 
 /* One command buffer's run: its draws, dispatches and blits, and its time. */
@@ -112,6 +127,65 @@ rw_stats_compile(struct rw_stats *s, uint64_t ns)
 	atomic_fetch_add_explicit(&s->compile_ns, ns, memory_order_relaxed);
 }
 
+/* One draw's time inside MESA(render_draw, ...). */
+static inline void
+rw_stats_draw(struct rw_stats *s, uint64_t ns)
+{
+	atomic_fetch_add_explicit(&s->draw_ns, ns, memory_order_relaxed);
+}
+
+/* The rest of one draw's work in the plug-in: from the start of its item in the
+ * run to the render_draw call (it makes and refreshes textures, finds buffers). */
+static inline void
+rw_stats_setup(struct rw_stats *s, uint64_t ns)
+{
+	atomic_fetch_add_explicit(&s->setup_ns, ns, memory_order_relaxed);
+}
+
+/* The time inside the rwa_finish at the end of a run. */
+static inline void
+rw_stats_finish(struct rw_stats *s, uint64_t ns)
+{
+	atomic_fetch_add_explicit(&s->finish_ns, ns, memory_order_relaxed);
+}
+
+/* One Mesa texture made and its time. */
+static inline void
+rw_stats_texture(struct rw_stats *s, uint64_t ns)
+{
+	atomic_fetch_add_explicit(&s->textures, 1, memory_order_relaxed);
+	atomic_fetch_add_explicit(&s->textures_ns, ns, memory_order_relaxed);
+}
+
+/* The time from one run's end to the next one's start, summed, and the longest. */
+static inline void
+rw_stats_away(struct rw_stats *s, uint64_t ns)
+{
+	uint64_t old_max = atomic_load_explicit(&s->away_max_ns, memory_order_relaxed);
+
+	atomic_fetch_add_explicit(&s->away_ns, ns, memory_order_relaxed);
+	/* the longest gap: C11 has no fetch-max, so compare and swap, as run_max_ns */
+	while (ns > old_max &&
+	       !atomic_compare_exchange_weak_explicit(&s->away_max_ns, &old_max, ns,
+						     memory_order_relaxed,
+						     memory_order_relaxed)) {
+	}
+}
+
+/* One surface imported (a texture made over it, dtvgpu_import=1). */
+static inline void
+rw_stats_import(struct rw_stats *s)
+{
+	atomic_fetch_add_explicit(&s->imports, 1, memory_order_relaxed);
+}
+
+/* One buffer that drew into an imported surface. */
+static inline void
+rw_stats_import_draw(struct rw_stats *s)
+{
+	atomic_fetch_add_explicit(&s->import_draws, 1, memory_order_relaxed);
+}
+
 /*
  * out = now - before, field by field, each clamped at zero: a library reloaded
  * starts its totals again from zero, and no negative figure is ever printed.
@@ -132,6 +206,33 @@ rw_gpu_stats_sub(struct rwa_gpu_stats *out, const struct rwa_gpu_stats *now,
 				  now->csd_failed - before->csd_failed :
 				  0;
 	out->csd_ns = now->csd_ns >= before->csd_ns ? now->csd_ns - before->csd_ns : 0;
+	out->bo_new_calls = now->bo_new_calls >= before->bo_new_calls ?
+			    now->bo_new_calls - before->bo_new_calls :
+			    0;
+	out->bo_new_bytes = now->bo_new_bytes >= before->bo_new_bytes ?
+			    now->bo_new_bytes - before->bo_new_bytes :
+			    0;
+	out->bo_new_ns = now->bo_new_ns >= before->bo_new_ns ? now->bo_new_ns - before->bo_new_ns : 0;
+	out->bo_mapped_calls = now->bo_mapped_calls >= before->bo_mapped_calls ?
+			       now->bo_mapped_calls - before->bo_mapped_calls :
+			       0;
+	out->bo_mapped_ns = now->bo_mapped_ns >= before->bo_mapped_ns ?
+			    now->bo_mapped_ns - before->bo_mapped_ns :
+			    0;
+	out->bo_closed_calls = now->bo_closed_calls >= before->bo_closed_calls ?
+			       now->bo_closed_calls - before->bo_closed_calls :
+			       0;
+	out->bo_closed_ns = now->bo_closed_ns >= before->bo_closed_ns ?
+			    now->bo_closed_ns - before->bo_closed_ns :
+			    0;
+	out->other_calls = now->other_calls >= before->other_calls ?
+			   now->other_calls - before->other_calls :
+			   0;
+	out->other_ns = now->other_ns >= before->other_ns ? now->other_ns - before->other_ns : 0;
+	out->variants = now->variants >= before->variants ? now->variants - before->variants : 0;
+	out->variants_ns = now->variants_ns >= before->variants_ns ?
+			   now->variants_ns - before->variants_ns :
+			   0;
 }
 
 /* One interval's figures, plain: what a line is formatted from. */
@@ -143,8 +244,21 @@ struct rw_stats_line {
 	uint64_t out_copies, out_bytes, out_ns;
 	uint64_t hash_calls, hash_ns;
 	uint64_t compiles, compile_ns;
+	uint64_t draw_ns, setup_ns, finish_ns;   /* the second line's own counters */
+	uint64_t textures, textures_ns;
+	uint64_t away_ns, away_max_ns;
+	uint64_t imports, import_draws;          /* the second line's tail */
 	struct rwa_gpu_stats gpu;   /* the interval's GPU delta */
 	bool gpu_valid;             /* false: no GPU figures, the line says "gpu -" */
+	uint64_t cache_hits, cache_misses;   /* the interval's disk-cache delta */
+	bool cache_valid;           /* false: no rwa_shader_cache_stats, "cache -" */
+};
+
+/* The disk cache's totals as just read through rwa_shader_cache_stats (air_metal.h),
+ * or NULL when the library is too old to have the function: the second line then
+ * says "cache -", as it says "gpu -" without rwa_gpu_stats. */
+struct rw_cache_stats {
+	uint64_t hits, misses;
 };
 
 /*
@@ -153,11 +267,14 @@ struct rw_stats_line {
  * just read, or NULL when there are none (a library too old to have rwa_gpu_stats,
  * or a screen with no V3D): the line then says "gpu -". The first reading is
  * subtracted from zero, so the first line's GPU figures are the totals since the
- * process started.
+ * process started. `cache` is the disk cache's totals as just read, or NULL when
+ * there are none (a library too old to have rwa_shader_cache_stats): the second
+ * line then says "cache -". Deltas clamp at zero, so a reloaded library whose
+ * counters start again never prints a negative figure.
  */
 static inline void
 rw_stats_snapshot(struct rw_stats *s, struct rw_stats_line *out,
-		  const struct rwa_gpu_stats *now)
+		  const struct rwa_gpu_stats *now, const struct rw_cache_stats *cache)
 {
 	out->buffers = atomic_exchange_explicit(&s->buffers, 0, memory_order_relaxed);
 	out->draws = atomic_exchange_explicit(&s->draws, 0, memory_order_relaxed);
@@ -175,6 +292,15 @@ rw_stats_snapshot(struct rw_stats *s, struct rw_stats_line *out,
 	out->hash_ns = atomic_exchange_explicit(&s->hash_ns, 0, memory_order_relaxed);
 	out->compiles = atomic_exchange_explicit(&s->compiles, 0, memory_order_relaxed);
 	out->compile_ns = atomic_exchange_explicit(&s->compile_ns, 0, memory_order_relaxed);
+	out->draw_ns = atomic_exchange_explicit(&s->draw_ns, 0, memory_order_relaxed);
+	out->setup_ns = atomic_exchange_explicit(&s->setup_ns, 0, memory_order_relaxed);
+	out->finish_ns = atomic_exchange_explicit(&s->finish_ns, 0, memory_order_relaxed);
+	out->textures = atomic_exchange_explicit(&s->textures, 0, memory_order_relaxed);
+	out->textures_ns = atomic_exchange_explicit(&s->textures_ns, 0, memory_order_relaxed);
+	out->away_ns = atomic_exchange_explicit(&s->away_ns, 0, memory_order_relaxed);
+	out->away_max_ns = atomic_exchange_explicit(&s->away_max_ns, 0, memory_order_relaxed);
+	out->imports = atomic_exchange_explicit(&s->imports, 0, memory_order_relaxed);
+	out->import_draws = atomic_exchange_explicit(&s->import_draws, 0, memory_order_relaxed);
 	if (now != NULL) {
 		rw_gpu_stats_sub(&out->gpu, now, &s->gpu_last);
 		s->gpu_last = *now;
@@ -182,6 +308,19 @@ rw_stats_snapshot(struct rw_stats *s, struct rw_stats_line *out,
 	} else {
 		memset(&out->gpu, 0, sizeof(out->gpu));
 		out->gpu_valid = false;
+	}
+	if (cache != NULL) {
+		out->cache_hits = cache->hits >= s->cache_hits_last ?
+				  cache->hits - s->cache_hits_last : 0;
+		out->cache_misses = cache->misses >= s->cache_misses_last ?
+				    cache->misses - s->cache_misses_last : 0;
+		s->cache_hits_last = cache->hits;
+		s->cache_misses_last = cache->misses;
+		out->cache_valid = true;
+	} else {
+		out->cache_hits = 0;
+		out->cache_misses = 0;
+		out->cache_valid = false;
 	}
 }
 
@@ -365,6 +504,105 @@ rw_stats_format(char *buf, size_t size, const struct rw_stats_line *line)
 				rw_stats_puts(&b, tmp);
 			}
 		}
+	}
+	buf[b.len] = '\0';
+	return b.len;
+}
+
+/*
+ * Format the SECOND line into `buf`, printed right after the first; the first
+ * line does not change. Same bounds as rw_stats_format: at most
+ * RW_STATS_LINE_MAX characters, always NUL-terminated when `size` > 0, a smaller
+ * buffer truncates safely. Returns the number of characters written, without the
+ * NUL. The shape, all on one line:
+ *
+ *   stats+ draw 45 ms setup 20.1 ms finish 3 ms | textures 4 in 18.2 ms |
+ *   away 900 ms max 120 | bo 12 new 33.1 MB 41 ms, 12 mapped 3 ms, 9 closed
+ *   1.2 ms, other 120 in 0.8 ms | variants 2 in 70.1 ms | import 3 draws 2 |
+ *   cache 5 hits 2 misses
+ *
+ * `draw` is the time inside MESA(render_draw, ...), `setup` the rest of a draw's
+ * work in the plug-in (from the start of its item in the run to that call), and
+ * `finish` the time inside the rwa_finish at the end of a run; the GPU's time is
+ * inside one of those two, whichever submitted the job. `textures` are the Mesa
+ * textures made and their time -- part of `setup` when made there, outside a run
+ * otherwise. `away` is the time from one run's end to the next one's start,
+ * summed, and the longest. `bo` are dtvdrm's kernel-call totals (created, with
+ * their bytes; mapped; closed; every other call together) and `variants` the
+ * config variants the library compiled inside a draw -- both "-" when there are
+ * no GPU figures, as the first line's "gpu -". The tail `import N draws M` counts
+ * the surfaces imported (dtvgpu_import=1: textures made over one) and the buffers
+ * that drew into one. The last tail, `cache N hits M misses`, is the disk cache's
+ * delta for the interval (dtvmetal_cache=1: shaders the disk gave and shaders
+ * compiled because it had none), and "cache -" when the library has no
+ * rwa_shader_cache_stats to ask.
+ */
+static inline size_t
+rw_stats_format2(char *buf, size_t size, const struct rw_stats_line *line)
+{
+	struct rw_stats_buf b;
+
+	if (buf == NULL || size == 0 || line == NULL) {
+		return 0;
+	}
+	b.p = buf;
+	b.cap = size > RW_STATS_LINE_MAX + 1 ? RW_STATS_LINE_MAX + 1 : size;
+	b.len = 0;
+	buf[0] = '\0';
+
+	rw_stats_puts(&b, "stats+ draw ");
+	rw_stats_put_millions(&b, line->draw_ns);
+	rw_stats_puts(&b, " ms setup ");
+	rw_stats_put_millions(&b, line->setup_ns);
+	rw_stats_puts(&b, " ms finish ");
+	rw_stats_put_millions(&b, line->finish_ns);
+	rw_stats_puts(&b, " ms | textures ");
+	rw_stats_put_u64(&b, line->textures);
+	rw_stats_puts(&b, " in ");
+	rw_stats_put_millions(&b, line->textures_ns);
+	rw_stats_puts(&b, " ms | away ");
+	rw_stats_put_millions(&b, line->away_ns);
+	rw_stats_puts(&b, " ms max ");
+	rw_stats_put_millions(&b, line->away_max_ns);
+	if (line->gpu_valid) {
+		rw_stats_puts(&b, " | bo ");
+		rw_stats_put_u64(&b, line->gpu.bo_new_calls);
+		rw_stats_puts(&b, " new ");
+		rw_stats_put_millions(&b, line->gpu.bo_new_bytes);
+		rw_stats_puts(&b, " MB ");
+		rw_stats_put_millions(&b, line->gpu.bo_new_ns);
+		rw_stats_puts(&b, " ms, ");
+		rw_stats_put_u64(&b, line->gpu.bo_mapped_calls);
+		rw_stats_puts(&b, " mapped ");
+		rw_stats_put_millions(&b, line->gpu.bo_mapped_ns);
+		rw_stats_puts(&b, " ms, ");
+		rw_stats_put_u64(&b, line->gpu.bo_closed_calls);
+		rw_stats_puts(&b, " closed ");
+		rw_stats_put_millions(&b, line->gpu.bo_closed_ns);
+		rw_stats_puts(&b, " ms, other ");
+		rw_stats_put_u64(&b, line->gpu.other_calls);
+		rw_stats_puts(&b, " in ");
+		rw_stats_put_millions(&b, line->gpu.other_ns);
+		rw_stats_puts(&b, " ms | variants ");
+		rw_stats_put_u64(&b, line->gpu.variants);
+		rw_stats_puts(&b, " in ");
+		rw_stats_put_millions(&b, line->gpu.variants_ns);
+		rw_stats_puts(&b, " ms");
+	} else {
+		rw_stats_puts(&b, " | bo - | variants -");
+	}
+	rw_stats_puts(&b, " | import ");
+	rw_stats_put_u64(&b, line->imports);
+	rw_stats_puts(&b, " draws ");
+	rw_stats_put_u64(&b, line->import_draws);
+	if (line->cache_valid) {
+		rw_stats_puts(&b, " | cache ");
+		rw_stats_put_u64(&b, line->cache_hits);
+		rw_stats_puts(&b, " hits ");
+		rw_stats_put_u64(&b, line->cache_misses);
+		rw_stats_puts(&b, " misses");
+	} else {
+		rw_stats_puts(&b, " | cache -");
 	}
 	buf[b.len] = '\0';
 	return b.len;

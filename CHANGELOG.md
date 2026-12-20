@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### The Pi 5's own devices (2026-12-19, in progress)
+
+After Project Malum's drivers (MIT). Every one is off unless its boot argument is given.
+
+- **Added:** kernel patch 0178 and `kexts/DtvGraphics/DtvPlatform.h`: what the kernel gives our kext of the board, RP1 and
+  its interrupts, the firmware's property calls, the blobs of a payload.
+- **Added:** kernel patch 0179, `dtvrtc=1`: the PMIC's real-time clock. Read on the board; this one has no battery, so the
+  calendar still starts at the payload's time there.
+- **Added:** `dtvfan=1|quiet|max|off`: the fan, by Raspberry Pi OS's curve. On the board the die goes from 72 to 62 °C in
+  38 s; nothing turned the fan before.
+- **Added:** `dtvbutton=1`: the power button, as a HID power key. Its press and its release reach macOS on the board.
+- **Added:** `dtvwifi=1`: the Pi 5's Wi-Fi. The driver scans and joins a WPA2 network when `dtv-wifi`
+  (`scripts/build-wifi-tool.sh`) asks for it, and never by itself. On the board, with its firmware, it hears six networks in
+  both bands (`m27-hw-15`); joining one was tried over a fake access point only. The firmware is not ours to give:
+  `tools.payload pack --blob NAME=FILE` carries the file you have; without it the driver stops once the chip is identified.
+- **Added:** kernel patch 0187: programs that run JavaScript no longer die on an instruction that the Pi 5 does not have.
+- **Added:** kernel patch 0181 and `dtvfbgpu=1`: the GPU copies each frame to the screen, where the processor took 10 ms of
+  the 16.7 a frame has. Not run on the Pi 5 yet.
+- **Added:** `tools/guest-update` and `dtvupdate=1`: the boot payload can carry an update of our files on the disk, so that
+  the SSD need not go back to the Mac for each.
+- **Added:** `dtveth=1`: the Pi 5's Ethernet, as `en0` in the place of the null controller. It stays on the local network
+  (`dtvnet_open=1` opens it). On the board macOS takes an address by DHCP and 220 pings of 220 come back (`m27-hw-11`).
+- **Added:** kernel patch 0182 and `dtvnvme=1`: an NVMe disk, on QEMU's PCIe and on the Pi 5's external connector, whose
+  writes reach the medium when the system asks for it. Under QEMU, macOS writes and reads it back exactly (`m27-nvme-01`).
+  On the board, whose connector is empty, the driver says so in a quarter of a second and stops (`m27-hw-12`; patch 0186).
+  `tools.qemuboot --nvme-disk FILE` attaches one.
+- **Added:** a network guard for the drivers to come: the guest stays on the local network unless told otherwise.
+- **Added:** the WPA2 side of the Wi-Fi driver, tested against an access point of its own and not wired yet. A key is never
+  set twice, whoever plays old messages back, and an access point whose signed capabilities are not its beacon's is refused.
+- **Fixed:** kernel patch 0180: two drivers that looked the device tree up at the same time could panic the kernel.
+- **Fixed:** with `dtvmetal_async`, the plug-in read pages that CoreAnimation had already given back (WindowServer, signal
+  11, one boot in five): they are now read during the commit. `isComplete` no longer says yes while work is left to run.
+
+### Room for applications on the GPU (2026-12-20, `m27-hw-37`)
+
+- **Changed:** kernel patch 0190: the GPU driver takes 8,192 buffers at once, where 1,024 were shared by every program and the
+  desktop alone held 824. A refusal is now logged with the program that asked, and so is the count from 1,024 up, at each
+  doubling. 1.1 MB of memory.
+
+### Shaders kept for the next boot (2026-12-19, `m27-hw-29` to `m27-hw-36`)
+
+- **Added:** `dtvmetal_cache=1`: the GPU programs compiled once are kept on the disk (Mesa patch 0018). Five icons drawn from
+  nothing take 24 s instead of 42. WindowServer gains little: most of its time goes into translating Apple's programs,
+  before the part that is kept. Off by default.
+- **Fixed:** WindowServer kept none: Mesa refuses a cache to a program whose real user is not its effective one.
+
+### A window that moves (2026-12-19, `m27-hw-21` to `m27-hw-28`)
+
+A window of 640×480 moved over the desktop: less than one image a second, then 20, then 30 to 32.
+
+- **Faster** (20 to 32): the window server's main thread no longer waits for the GPU to release what it has finished with
+  (36% of its time), and the check of the programs' pages uses the processor's CRC-32C on four lanes
+  (`tools/gpu/metal/pages.h`).
+- **Added:** `dtvgpu_import=2`: the GPU draws into WindowServer's own surfaces, with no copy. Right, but slower today (15
+  images a second against 20): what is sampled after it was drawn is converted whole, each time.
+- **Faster** (less than one to 20): the plug-in
+  read the whole of a window's texture again at each of the 30 draws of an image, to see whether it had changed, in
+  memory that the processor reads uncached: 1.25 s of the 1.3 s an image took. A buffer now counts its changes
+  (`tools/gpu/metal/follow.h`) and is read again only after one.
+
+### Icons drawn by the GPU (2026-12-19, `m27-hw-16` to `m27-hw-20`)
+
+The icons of folders and disks were empty: macOS draws them in a process that had no Metal. The disk's own icon on the
+desktop is still missing (Q180).
+
+- **Changed:** the boot sets of the Pi 5 name two programs in `dtvmetal_procs=`: WindowServer and `iconservicesagent`.
+- **Added:** `libdtv-air` gives `MTLPixelFormatStencil8` on a GPU that has no stencil alone.
+- **Fixed:** Mesa patch 0017: a compute shader may have thread groups of 256 on the V3D, where 32 or 64 was the most.
+- **Fixed:** what a compute shader writes into a texture over an IOSurface is written back to the surface.
+- **Changed:** the media of our disks name no icon of their own, so that macOS gives their volumes the standard one: the
+  icon that Apple's storage family names is found by a service that only knows Apple's kernel. Seen on the Data volume.
+
+### One GPU job for the draws of one target (2026-12-19)
+
+On the Pi 5, windows dragged with the mouse: 7 images a second at the median and 18 at most (gpu20, `m27-desk-16`), where
+gpu19 showed 2 and 4 while Spotlight and System Settings were used, counted on its HDMI output.
+
+- **Faster:** Mesa patch 0015: `libdtv-air` sets the framebuffer for each draw, and v3d then submitted each draw as a job
+  of its own, with a load and a store of the whole target in each: some 250 jobs an image. The draws of one target now
+  share a job, and a buffer that is only read no longer ends one. On the Mac, 200 draws are 1 job instead of 200
+  (`v3d-dryrun --draws`).
+- **Changed:** Mesa patch 0016: a job names at most 768 BOs and those of one more draw (DtvV3D takes 1024). Kernel patch
+  0176: 8 MiB of binner overflow memory instead of 1, on the macOS route.
+- **Added:** `dtvmetal_stats=N`: what a frame costs, one line every N seconds (`tools/gpu/metal/README.md`).
+- **Added:** kernel patch 0177: every HID interface of a composite USB device is bound, so the mouse of a wireless
+  receiver is, and not only its keyboard. Seen on the board (`m27-desk-16`).
+- **Faster:** a frame holds its swap 1/60 s, the copy to the screen included, where it was 27 ms.
+
 ### The black wallpaper and the ten-minute wait on the V3D (2026-12-19, `m27-desk-11` and `m27-desk-12`)
 
 - **Fixed:** `[[vertex_id]]` and `[[instance_id]]` reach the vertex stages of the Pi 5's V3D. `libdtv-air` names the

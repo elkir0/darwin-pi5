@@ -1,16 +1,28 @@
+import os
+import re
+import shutil
 import struct
+import subprocess
 import time
 from pathlib import Path
 
 import pytest
 
 from tools.adt.adt import (
+    BLOB_LENGTH_MAX,
     MACHINE_CHIP_ID,
     MACHINE_UNIQUE_CHIP_ID,
+    QEMU_VIRT,
+    Node,
     asmb_sip,
+    blob_name_valid,
+    blob_names,
+    blob_prop_name,
+    blob_value,
     boot_utc,
     boot_uuid,
     boot_uuid_bytes,
+    build_adt,
     has_boot_manifest_hash,
     has_brcm_pcie,
     has_machine_identifier,
@@ -26,6 +38,7 @@ from tools.adt.adt import (
     u64,
 )
 from tools.payload.payload import (
+    BOOT_LINE_LENGTH,
     HEADER_SIZE,
     L2_BLOCK_32M,
     MAGIC,
@@ -37,6 +50,15 @@ from tools.payload.payload import (
     parse_macho,
     parse_payload,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def compiler() -> str:
+    for name in (os.environ.get("CC"), "clang", "cc"):
+        if name and shutil.which(name):
+            return name
+    pytest.skip("no host C compiler: install clang")
 
 
 def make_macho() -> tuple[bytes, int, int]:
@@ -997,3 +1019,223 @@ def test_pack_pcie_brcm_writes_the_board_pcie_host(
     )
     assert "pcie-brcm" in capsys.readouterr().err
     assert not bad.exists()
+
+
+def test_the_command_line_has_the_kernels_room() -> None:
+    """One length in three places: the kernel's structure, the loader's and the packer's."""
+    sources = [ROOT / "bootloader" / "include" / "boot_args.h"]
+    kernel = ROOT / "third_party" / "xnu" / "pexpert" / "pexpert" / "arm64" / "boot.h"
+    if kernel.is_file():
+        sources.append(kernel)
+    for source in sources:
+        found = re.findall(r"^#define\s+BOOT_LINE_LENGTH\s+(\d+)", source.read_text(), re.M)
+        assert found == [str(BOOT_LINE_LENGTH)], source
+    image, _, _ = make_macho()
+    build_payload(image, cmdline="x" * (BOOT_LINE_LENGTH - 1))
+    with pytest.raises(ValueError, match="the kernel's boot_args has room for 1024"):
+        build_payload(image, cmdline="x" * BOOT_LINE_LENGTH)
+
+
+def test_blob_needs_the_adt_built_here() -> None:
+    image, _, _ = make_macho()
+    with pytest.raises(ValueError, match="--blob needs the ADT built here"):
+        build_payload(image, adt=bytes(4096), blobs=[("cyw43455-clm", b"\x01\x02")])
+
+
+def test_blob_reaches_the_adt_and_the_info_text() -> None:
+    """/chosen/dtv,blob-<name>: only when asked, the bytes as they are, several at a time."""
+    image, _, _ = make_macho()
+    firmware = bytes(range(256)) * 2744 + b"\x00" * 7  # 702 471 bytes: a Wi-Fi firmware's size
+    nvram = b"manfid=0x2d0\nccode=DE\nmacaddr=00:00:00:00:00:00\n"
+    clm = bytes((i * 13 + 5) & 0xFF for i in range(2676))
+    plain, _ = build_payload(image, board="virt")
+    asked, _ = build_payload(
+        image,
+        board="virt",
+        blobs=[("cyw43455-fw", firmware), ("cyw43455-nvram", nvram), ("cyw43455-clm", clm)],
+    )
+
+    _, _, plain_adt, _ = parse_payload(plain)
+    _, _, asked_adt, _ = parse_payload(asked)
+    assert blob_names(plain_adt) == []
+    assert read_prop(plain_adt, "/chosen", "dtv,blob-cyw43455-fw") is None
+    assert "dtv,blob-" not in info_text(plain)
+
+    assert blob_names(asked_adt) == ["cyw43455-fw", "cyw43455-nvram", "cyw43455-clm"]
+    assert blob_value(asked_adt, "cyw43455-fw") == firmware
+    assert blob_value(asked_adt, "cyw43455-nvram") == nvram
+    assert blob_value(asked_adt, "cyw43455-clm") == clm
+    assert read_prop(asked_adt, "/chosen", "dtv,blob-cyw43455-fw") == firmware
+    assert blob_value(asked_adt, "cyw43455-clm.bogus") is None
+    assert info_text(asked).count("chosen:     dtv,blob-cyw43455-") == 3
+    assert "chosen:     dtv,blob-cyw43455-fw (702471 bytes)" in info_text(asked)
+    assert "chosen:     dtv,blob-cyw43455-clm (2676 bytes)" in info_text(asked)
+
+    # A 700 KB property is far under every cap: the payload grew by the blob and its padding
+    # only, and stays under the default loader's 64 MiB (Q135) with the tree's own room.
+    assert len(asked) - len(plain) >= len(firmware) + len(nvram) + len(clm)
+    # ... plus each property's 36-byte header (a 32-byte name and the length), the padding of
+    # each value to a word, and the tree's alignment in the payload: nothing else moved.
+    assert len(asked) - len(plain) < len(firmware) + len(nvram) + len(clm) + 3 * 36 + 12 + 16
+    assert len(asked) < 64 * 1024 * 1024
+    header, _, _, _ = parse_payload(asked)
+    assert header.adt_size < 2**31
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "",
+        "a" * 23,  # the prefix and the NUL leave 22
+        "cyw43455/fw",
+        "cyw 43455",
+        "cyw43455/fw\x00",
+        "fw\n",
+        "fwé",
+    ],
+)
+def test_blob_refuses_a_name_the_tree_cannot_hold(name: str) -> None:
+    image, _, _ = make_macho()
+    with pytest.raises(ValueError, match="a blob's name is 1 to 22 characters"):
+        build_payload(image, board="virt", blobs=[(name, b"\x01")])
+    with pytest.raises(ValueError):
+        blob_prop_name(name)
+    assert not blob_name_valid(name)
+    assert blob_name_valid("cyw43455-fw") and blob_name_valid("a" * 22)
+
+
+def test_blob_refuses_what_does_not_fit_or_repeats() -> None:
+    image, _, _ = make_macho()
+    with pytest.raises(ValueError, match="dtv,blob-fw: the blob is empty"):
+        build_payload(image, board="virt", blobs=[("fw", b"")])
+    with pytest.raises(ValueError, match="two blobs of one name"):
+        build_payload(image, board="virt", blobs=[("fw", b"\x01"), ("fw", b"\x02")])
+    with pytest.raises(ValueError, match="over the 31 bits of a property"):
+        build_adt(QEMU_VIRT, blobs=[("fw", bytes(BLOB_LENGTH_MAX + 1))])
+    # the tree itself refuses a property over 31 bits, whatever wrote it (the length was
+    # silently masked before: the high bit made a 4 GiB property read as 0 bytes)
+    root = Node("device-tree")
+    with pytest.raises(ValueError, match="has 31 bits"):
+        root.prop("dtv,blob-fw", bytes(BLOB_LENGTH_MAX + 1)).build()
+
+
+def test_pack_command_carries_the_blobs_it_is_given(tmp_path: Path) -> None:
+    image, _, _ = make_macho()
+    kernel = tmp_path / "kernel"
+    kernel.write_bytes(image)
+    firmware_file = tmp_path / "brcmfmac43455-sdio.bin"
+    firmware_file.write_bytes(b"\x00\x20\x00\x00" + bytes((i & 0xFF) for i in range(1, 700)))
+    nvram_file = tmp_path / "brcmfmac43455-sdio.txt"
+    nvram_file.write_bytes(b"manfid=0x2d0\n")
+    plain = tmp_path / "plain.bin"
+    asked = tmp_path / "asked.bin"
+
+    assert main(["pack", "--kernel", str(kernel), "--out", str(plain)]) == 0
+    assert (
+        main(
+            [
+                "pack",
+                "--kernel",
+                str(kernel),
+                "--out",
+                str(asked),
+                "--blob",
+                f"cyw43455-fw={firmware_file}",
+                "--blob",
+                f"cyw43455-nvram={nvram_file}",
+            ]
+        )
+        == 0
+    )
+
+    assert blob_names(parse_payload(plain.read_bytes())[2]) == []
+    asked_adt = parse_payload(asked.read_bytes())[2]
+    assert blob_value(asked_adt, "cyw43455-fw") == firmware_file.read_bytes()
+    assert blob_value(asked_adt, "cyw43455-nvram") == nvram_file.read_bytes()
+
+
+def test_pack_command_refuses_a_bad_blob(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    image, _, _ = make_macho()
+    kernel = tmp_path / "kernel"
+    kernel.write_bytes(image)
+    blob = tmp_path / "blob.bin"
+    blob.write_bytes(b"\x01\x02")
+    empty = tmp_path / "empty.bin"
+    empty.write_bytes(b"")
+    out = tmp_path / "out.bin"
+    base = ["pack", "--kernel", str(kernel), "--out", str(out)]
+
+    # not NAME=FILE
+    with pytest.raises(SystemExit) as raised:
+        main([*base, "--blob", str(blob)])
+    assert raised.value.code == 2
+    assert "--blob takes NAME=FILE" in capsys.readouterr().err
+    # a name the tree cannot hold
+    with pytest.raises(SystemExit) as raised:
+        main([*base, "--blob", f"a{'b' * 22}={blob}"])
+    assert raised.value.code == 2
+    assert "a blob's name is 1 to 22 characters" in capsys.readouterr().err
+    # a file that is not there
+    with pytest.raises(SystemExit) as raised:
+        main([*base, "--blob", "fw=/no/such/file"])
+    assert raised.value.code == 2
+    assert "/no/such/file" in capsys.readouterr().err
+    # an empty file
+    with pytest.raises(SystemExit) as raised:
+        main([*base, "--blob", f"fw={empty}"])
+    assert raised.value.code == 2
+    assert "is empty" in capsys.readouterr().err
+    # two blobs of one name
+    with pytest.raises(SystemExit) as raised:
+        main([*base, "--blob", f"fw={blob}", "--blob", f"fw={blob}"])
+    assert raised.value.code == 2
+    assert "two blobs of one name: fw" in capsys.readouterr().err
+    # an ADT from outside: the node is built here
+    adt_file = tmp_path / "adt"
+    adt_file.write_bytes(build_adt(QEMU_VIRT))
+    assert main([*base, "--adt", str(adt_file), "--blob", f"fw={blob}"]) == 1
+    assert "--blob needs the ADT built here" in capsys.readouterr().err
+
+
+def test_the_loader_walks_a_tree_with_a_blob(tmp_path: Path) -> None:
+    """The bootloader's own walker (bootloader/src/adt.c, compiled unchanged) on the tree
+    the packer built with a 700 KB blob: the blob is found whole and the properties around
+    it are found and patched.  Nothing in the loader limits a property of that size."""
+    cc = compiler()
+    firmware = bytes(range(256)) * 2744 + b"\x00" * 7
+    asked, header = build_payload(
+        make_macho()[0],
+        board="virt",
+        blobs=[("cyw43455-fw", firmware), ("cyw43455-nvram", b"manfid=0x2d0\n")],
+    )
+    payload = tmp_path / "payload.bin"
+    payload.write_bytes(asked)
+    program = tmp_path / "loader_adt_blob"
+    built = subprocess.run(
+        [
+            cc,
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{ROOT / 'bootloader' / 'include'}",
+            str(ROOT / "tests" / "loader_adt_blob_host.c"),
+            str(ROOT / "bootloader" / "src" / "adt.c"),
+            "-o",
+            str(program),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr.decode(errors="replace")
+    ran = subprocess.run(
+        [str(program), str(header.adt_offset), str(header.adt_size), str(payload)],
+        capture_output=True,
+        check=False,
+    )
+    assert ran.returncode == 0, ran.stdout.decode(errors="replace") + ran.stderr.decode(
+        errors="replace"
+    )
+    assert "ok: the loader's walker reads a 702471-byte property" in ran.stdout.decode()

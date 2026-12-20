@@ -65,6 +65,19 @@
 			<key>IOMatchCategory</key>
 			<string>DtvMobileFramebuffer</string>
 		</dict>
+		<key>DtvNVMe</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvNVMe</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+			<key>IOMatchCategory</key>
+			<string>DtvNVMe</string>
+		</dict>
 		<key>DtvNullEthernet</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -77,6 +90,19 @@
 			<string>IOKit</string>
 			<key>IOMatchCategory</key>
 			<string>DtvNullEthernet</string>
+		</dict>
+		<key>DtvEthernet</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvEthernet</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+			<key>IOMatchCategory</key>
+			<string>DtvEthernet</string>
 		</dict>
 		<key>DtvVirtioBlock</key>
 		<dict>
@@ -91,6 +117,19 @@
 			<key>IOMatchCategory</key>
 			<string>DtvVirtioBlock</string>
 		</dict>
+		<key>DtvWiFi</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvWiFi</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+			<key>IOMatchCategory</key>
+			<string>DtvWiFi</string>
+		</dict>
 		<key>DtvUSBBlock</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -103,6 +142,32 @@
 			<string>DtvUSBDisk</string>
 			<key>IOMatchCategory</key>
 			<string>DtvUSBBlock</string>
+		</dict>
+		<key>DtvFan</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvFan</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+			<key>IOMatchCategory</key>
+			<string>DtvFan</string>
+		</dict>
+		<key>DtvPowerButton</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvPowerButton</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+			<key>IOMatchCategory</key>
+			<string>DtvPowerButton</string>
 		</dict>
 		<key>DtvUSBHIDHub</key>
 		<dict>

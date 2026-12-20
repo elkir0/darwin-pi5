@@ -190,6 +190,14 @@ void dtvdrm_set_kernel_ops(const struct dtvdrm_kernel_ops *ops)
 	g_ops = ops ? ops : &g_default_ops;
 	pthread_mutex_unlock(&g_lock);
 }
+
+/*
+ * Host tests: when non-zero, the next recording of a NEW BO handle fails, so
+ * keep_bo()'s free_on_failure path runs -- an import that succeeded at the
+ * kernel but could not be recorded gives the handle back with FREE_BO instead
+ * of leaking the kernel's hold until the connection closes.
+ */
+int dtvdrm_test_fail_next_bo_record;
 #endif
 
 /* --- Internal helpers --- */
@@ -320,6 +328,12 @@ static int record_bo_locked(struct dtvdrm_conn *c, uint32_t handle, uint32_t off
 			return 0;
 		}
 	}
+#ifdef DTVDRM_TEST
+	if (dtvdrm_test_fail_next_bo_record) {
+		dtvdrm_test_fail_next_bo_record = 0;
+		return -1;
+	}
+#endif
 	if (c->bo_count == c->bo_cap) {
 		size_t new_cap = c->bo_cap ? c->bo_cap * 2u : 32u;
 		struct dtvdrm_bo *next = realloc(c->bos, new_cap * sizeof(struct dtvdrm_bo));
@@ -355,6 +369,78 @@ static void remove_bo_locked(struct dtvdrm_conn *c, uint32_t handle)
 	}
 }
 
+/* --- Kernel-call statistics (dtvdrm_get_stats) --- */
+
+/*
+ * Always counted: two clock reads a call are nothing beside a call. The counters are
+ * per process, not per connection, atomic, and no lock is held across the kernel
+ * call -- g_lock is only ever held to look a connection up, never around
+ * ops->call_method, and these add nothing to that.
+ *
+ * Beside the submissions (submit_counted, below), every other kernel call is timed
+ * and counted too, so that a per-second line can name all of the processor's time
+ * spent in the kernel: the BOs created (with their bytes), the BOs mapped into the
+ * process (dtvdrm_mmap), the BOs closed (every DTV_V3D_SEL_FREE_BO call), and every
+ * remaining kernel call together ("other": the version and parameter queries, the
+ * framebuffer open, a surface import, a wait, an unmap, the open and close of the
+ * connection itself). A call is counted whether it succeeded or failed -- the
+ * processor spent the time either way -- except the bytes of a BO created, which
+ * only a successful create has and which the caller adds, knowing the size the
+ * kernel answered.
+ */
+static uint64_t g_cl_calls, g_cl_failed, g_cl_ns;
+static uint64_t g_csd_calls, g_csd_failed, g_csd_ns;
+static uint64_t g_bo_new_calls, g_bo_new_bytes, g_bo_new_ns;
+static uint64_t g_bo_mapped_calls, g_bo_mapped_ns;
+static uint64_t g_bo_closed_calls, g_bo_closed_ns;
+static uint64_t g_other_calls, g_other_ns;
+
+/* Nanoseconds between two mach_absolute_time() readings. */
+static uint64_t
+dtvdrm_ns_between(uint64_t t0, uint64_t t1)
+{
+	mach_timebase_info_data_t tb;   /* not static: two threads submit at once */
+
+	mach_timebase_info(&tb);
+	return (t1 - t0) * tb.numer / tb.denom;
+}
+
+/*
+ * One kernel call that is not a submission, timed and counted (dtvdrm_get_stats):
+ * submit_counted's arithmetic for a call whose category needs no failed counter.
+ * `t0` is the mach_absolute_time() reading taken just before the call.
+ */
+static void
+dtvdrm_counted(uint64_t *calls, uint64_t *ns_total, uint64_t t0)
+{
+	__atomic_add_fetch(calls, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(ns_total, dtvdrm_ns_between(t0, mach_absolute_time()),
+			    __ATOMIC_RELAXED);
+}
+
+/*
+ * One submission to the kernel, timed and counted (dtvdrm_get_stats). The call is
+ * synchronous -- the kernel runs the job before it answers -- so the nanoseconds
+ * inside it are the GPU's, waiting included.
+ */
+static int
+submit_counted(const struct dtvdrm_kernel_ops *ops, uint32_t io_conn, uint32_t selector, void *arg,
+	       size_t size, uint64_t *calls, uint64_t *failed, uint64_t *ns_total)
+{
+	uint64_t t0 = mach_absolute_time();
+	int32_t kr = ops->call_method(io_conn, selector, NULL, 0, arg, size, NULL, NULL, NULL, NULL);
+	uint64_t ns = dtvdrm_ns_between(t0, mach_absolute_time());
+
+	__atomic_add_fetch(calls, 1, __ATOMIC_RELAXED);
+	__atomic_add_fetch(ns_total, ns, __ATOMIC_RELAXED);
+	if (kr != kIOReturnSuccess) {
+		__atomic_add_fetch(failed, 1, __ATOMIC_RELAXED);
+		errno = ioreturn_to_errno(kr);
+		return -1;
+	}
+	return 0;
+}
+
 /*
  * Record a BO the kernel just gave the connection. When the record cannot be
  * kept (no memory), the BO is freed again, so that no handle is left behind
@@ -372,8 +458,12 @@ static int keep_bo(int fd, const struct dtvdrm_kernel_ops *ops, uint32_t io_conn
 
 	if (free_on_failure) {
 		uint64_t scalar = handle;
+		uint64_t t0 = mach_absolute_time();
+
 		(void)ops->call_method(io_conn, DTV_V3D_SEL_FREE_BO, &scalar, 1, NULL, 0, NULL,
 				       NULL, NULL, NULL);
+		/* a BO closed: every FREE_BO call counts (dtvdrm_get_stats) */
+		dtvdrm_counted(&g_bo_closed_calls, &g_bo_closed_ns, t0);
 	}
 	errno = c ? ENOMEM : EBADF;
 	return -1;
@@ -433,8 +523,18 @@ static int call_struct_inout_kr(const struct dtvdrm_kernel_ops *ops, uint32_t io
 	}
 
 	size_t out_size = size;
+	uint64_t t0 = mach_absolute_time();
 	int32_t kr =
 	    ops->call_method(io_conn, selector, NULL, 0, arg, size, NULL, NULL, out_buf, &out_size);
+
+	/* counted by selector (dtvdrm_get_stats): a BO created, or "other" for every
+	 * call that is neither a submission (submit_counted counts those) nor a
+	 * create -- the bytes of a created BO are added at the caller's, on success */
+	if (selector == DTV_V3D_SEL_CREATE_BO) {
+		dtvdrm_counted(&g_bo_new_calls, &g_bo_new_ns, t0);
+	} else {
+		dtvdrm_counted(&g_other_calls, &g_other_ns, t0);
+	}
 	*kr_out = kr;
 	if (kr != kIOReturnSuccess) {
 		errno = ioreturn_to_errno(kr);
@@ -453,50 +553,6 @@ static int call_struct_inout(const struct dtvdrm_kernel_ops *ops, uint32_t io_co
 {
 	int32_t kr;
 	return call_struct_inout_kr(ops, io_conn, selector, arg, size, &kr);
-}
-
-/* --- Submission statistics (dtvdrm_get_stats) --- */
-
-/*
- * Always counted: two clock reads a job are nothing beside a job. The counters are
- * per process, not per connection, atomic, and no lock is held across the kernel
- * call -- g_lock is only ever held to look a connection up, never around
- * ops->call_method, and these add nothing to that.
- */
-static uint64_t g_cl_calls, g_cl_failed, g_cl_ns;
-static uint64_t g_csd_calls, g_csd_failed, g_csd_ns;
-
-/* Nanoseconds between two mach_absolute_time() readings. */
-static uint64_t
-dtvdrm_ns_between(uint64_t t0, uint64_t t1)
-{
-	mach_timebase_info_data_t tb;   /* not static: two threads submit at once */
-
-	mach_timebase_info(&tb);
-	return (t1 - t0) * tb.numer / tb.denom;
-}
-
-/*
- * One submission to the kernel, timed and counted (dtvdrm_get_stats). The call is
- * synchronous -- the kernel runs the job before it answers -- so the nanoseconds
- * inside it are the GPU's, waiting included.
- */
-static int
-submit_counted(const struct dtvdrm_kernel_ops *ops, uint32_t io_conn, uint32_t selector, void *arg,
-	       size_t size, uint64_t *calls, uint64_t *failed, uint64_t *ns_total)
-{
-	uint64_t t0 = mach_absolute_time();
-	int32_t kr = ops->call_method(io_conn, selector, NULL, 0, arg, size, NULL, NULL, NULL, NULL);
-	uint64_t ns = dtvdrm_ns_between(t0, mach_absolute_time());
-
-	__atomic_add_fetch(calls, 1, __ATOMIC_RELAXED);
-	__atomic_add_fetch(ns_total, ns, __ATOMIC_RELAXED);
-	if (kr != kIOReturnSuccess) {
-		__atomic_add_fetch(failed, 1, __ATOMIC_RELAXED);
-		errno = ioreturn_to_errno(kr);
-		return -1;
-	}
-	return 0;
 }
 
 /* --- Public DarwinTV API --- */
@@ -521,7 +577,10 @@ int dtvdrm_open(void)
 	pthread_mutex_unlock(&g_lock);
 
 	uint32_t io_conn = 0;
+	uint64_t t0 = mach_absolute_time();
 	int32_t kr = ops->service_open(DTV_V3D_SERVICE_CLASS, DTV_V3D_CONNECT_TYPE, &io_conn);
+
+	dtvdrm_counted(&g_other_calls, &g_other_ns, t0);
 	if (kr != kIOReturnSuccess) {
 		errno = ioreturn_to_errno(kr);
 		return -1;
@@ -531,7 +590,10 @@ int dtvdrm_open(void)
 	int fd = alloc_key_fd(&st);
 	if (fd < 0) {
 		int saved = errno;
+		uint64_t t_close = mach_absolute_time();
+
 		(void)ops->service_close(io_conn);
+		dtvdrm_counted(&g_other_calls, &g_other_ns, t_close);
 		errno = saved;
 		return -1;
 	}
@@ -545,9 +607,12 @@ int dtvdrm_open(void)
 		}
 	}
 	if (!slot) {
+		uint64_t t_close = mach_absolute_time();
+
 		pthread_mutex_unlock(&g_lock);
 		close(fd);
 		(void)ops->service_close(io_conn);
+		dtvdrm_counted(&g_other_calls, &g_other_ns, t_close);
 		errno = EMFILE;
 		return -1;
 	}
@@ -584,7 +649,10 @@ int dtvdrm_close(int fd)
 	pthread_mutex_unlock(&g_lock);
 
 	close(owned_fd);
+	uint64_t t0 = mach_absolute_time();
 	int32_t kr = ops->service_close(io_conn);
+
+	dtvdrm_counted(&g_other_calls, &g_other_ns, t0);
 	if (kr != kIOReturnSuccess) {
 		errno = ioreturn_to_errno(kr);
 		return -1;
@@ -612,8 +680,11 @@ int dtvdrm_get_version(int fd, uint32_t *version_out)
 
 	uint32_t ver = 0;
 	size_t out_size = sizeof(ver);
+	uint64_t t0 = mach_absolute_time();
 	int32_t kr = ops->call_method(io_conn, DTV_V3D_SEL_VERSION, NULL, 0, NULL, 0, NULL, NULL,
 				      &ver, &out_size);
+
+	dtvdrm_counted(&g_other_calls, &g_other_ns, t0);
 	if (kr != kIOReturnSuccess) {
 		errno = ioreturn_to_errno(kr);
 		return -1;
@@ -672,8 +743,11 @@ int dtvdrm_open_fb(int fd, struct dtv_v3d_fb *fb_out)
 	struct dtv_v3d_fb fb;
 	memset(&fb, 0, sizeof(fb));
 	size_t out_size = sizeof(fb);
+	uint64_t t0 = mach_absolute_time();
 	int32_t kr = ops->call_method(io_conn, DTV_V3D_SEL_OPEN_FB, NULL, 0, NULL, 0, NULL, NULL,
 				      &fb, &out_size);
+
+	dtvdrm_counted(&g_other_calls, &g_other_ns, t0);
 	if (kr != kIOReturnSuccess) {
 		errno = ioreturn_to_errno(kr);
 		return -1;
@@ -702,6 +776,15 @@ dtvdrm_get_stats(struct dtvdrm_stats *out)
 	out->csd_calls = __atomic_load_n(&g_csd_calls, __ATOMIC_RELAXED);
 	out->csd_failed = __atomic_load_n(&g_csd_failed, __ATOMIC_RELAXED);
 	out->csd_ns = __atomic_load_n(&g_csd_ns, __ATOMIC_RELAXED);
+	out->bo_new_calls = __atomic_load_n(&g_bo_new_calls, __ATOMIC_RELAXED);
+	out->bo_new_bytes = __atomic_load_n(&g_bo_new_bytes, __ATOMIC_RELAXED);
+	out->bo_new_ns = __atomic_load_n(&g_bo_new_ns, __ATOMIC_RELAXED);
+	out->bo_mapped_calls = __atomic_load_n(&g_bo_mapped_calls, __ATOMIC_RELAXED);
+	out->bo_mapped_ns = __atomic_load_n(&g_bo_mapped_ns, __ATOMIC_RELAXED);
+	out->bo_closed_calls = __atomic_load_n(&g_bo_closed_calls, __ATOMIC_RELAXED);
+	out->bo_closed_ns = __atomic_load_n(&g_bo_closed_ns, __ATOMIC_RELAXED);
+	out->other_calls = __atomic_load_n(&g_other_calls, __ATOMIC_RELAXED);
+	out->other_ns = __atomic_load_n(&g_other_ns, __ATOMIC_RELAXED);
 }
 
 void *dtvdrm_mmap(int fd, size_t size, uint64_t offset_token)
@@ -732,7 +815,11 @@ void *dtvdrm_mmap(int fd, size_t size, uint64_t offset_token)
 
 	uint64_t addr = 0;
 	uint64_t map_size = (uint64_t)size;
+	uint64_t t0 = mach_absolute_time();
 	int32_t kr = ops->map_memory64(io_conn, handle, &addr, &map_size, kIOMapAnywhere);
+
+	/* a BO mapped into the process (dtvdrm_get_stats), succeeding or not */
+	dtvdrm_counted(&g_bo_mapped_calls, &g_bo_mapped_ns, t0);
 	if (kr != kIOReturnSuccess) {
 		errno = ioreturn_to_errno(kr);
 		return MAP_FAILED;
@@ -742,8 +829,11 @@ void *dtvdrm_mmap(int fd, size_t size, uint64_t offset_token)
 	pthread_mutex_lock(&g_lock);
 	c = find_conn_locked(fd);
 	if (!c || record_mapping_locked(c, ptr, size, handle) != 0) {
+		uint64_t t_unmap = mach_absolute_time();
+
 		pthread_mutex_unlock(&g_lock);
 		(void)ops->unmap_memory64(io_conn, handle, addr);
+		dtvdrm_counted(&g_other_calls, &g_other_ns, t_unmap);
 		errno = c ? ENOMEM : EBADF;
 		return MAP_FAILED;
 	}
@@ -779,7 +869,10 @@ int dtvdrm_munmap(int fd, void *addr, size_t size)
 	uint32_t io_conn = c->io_conn;
 	pthread_mutex_unlock(&g_lock);
 
+	uint64_t t0 = mach_absolute_time();
 	int32_t kr = ops->unmap_memory64(io_conn, handle, (uint64_t)(uintptr_t)addr);
+
+	dtvdrm_counted(&g_other_calls, &g_other_ns, t0);
 	if (kr != kIOReturnSuccess) {
 		errno = ioreturn_to_errno(kr);
 		return -1;
@@ -817,6 +910,9 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 				      sizeof(struct drm_v3d_create_bo)) != 0)
 			return -1;
 		const struct drm_v3d_create_bo *bo = (const struct drm_v3d_create_bo *)arg;
+		/* the bytes of a BO created (dtvdrm_get_stats): only a successful create
+		 * has a size, and it is the size the kernel answered */
+		__atomic_add_fetch(&g_bo_new_bytes, bo->size, __ATOMIC_RELAXED);
 		return keep_bo(fd, ops, io_conn, bo->handle, bo->offset, bo->size, true);
 	}
 
@@ -847,8 +943,12 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 	case DRM_IOCTL_GEM_CLOSE: {
 		const struct drm_gem_close *close_req = (const struct drm_gem_close *)arg;
 		uint64_t scalar = close_req->handle;
+		uint64_t t0 = mach_absolute_time();
 		int32_t kr = ops->call_method(io_conn, DTV_V3D_SEL_FREE_BO, &scalar, 1, NULL, 0,
 					      NULL, NULL, NULL, NULL);
+
+		/* a BO closed (dtvdrm_get_stats), succeeding or not */
+		dtvdrm_counted(&g_bo_closed_calls, &g_bo_closed_ns, t0);
 		if (kr != kIOReturnSuccess) {
 			errno = ioreturn_to_errno(kr);
 			return -1;

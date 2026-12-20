@@ -21,11 +21,17 @@ kmod_start_func_t *_realmain = 0;
 kmod_stop_func_t *_antimain = 0;
 int _kext_apple_cc = __APPLE_CC__;
 
+/* The IOSurface import door of DtvSurfaceOps.cpp: registers the surface ops with
+ * the kernel when dtvgpu_import=1 is given, logs nothing and registers nothing
+ * without it. */
+extern int dtv_surface_ops_boot(void);
+
 __private_extern__ kern_return_t
 _start(kmod_info_t *ki, void *data)
 {
 	(void)ki;
 	(void)data;
+	(void)dtv_surface_ops_boot();
 	return KERN_SUCCESS;
 }
 

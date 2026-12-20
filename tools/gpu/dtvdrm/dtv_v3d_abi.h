@@ -67,12 +67,12 @@ enum dtv_v3d_selector {
 	/* in: struct drm_v3d_submit_cl. Synchronous: returns when the render is
 	 * done; kIOReturnTimeout after DTV_V3D_SUBMIT_TIMEOUT_MS. Every BO stays
 	 * mapped whether the submission names it or not. bo_handles (a pointer
-	 * in the caller, to bo_handle_count handles of uint32_t, at most 1024)
-	 * names the BOs whose CPU caches are kept coherent: for each imported
-	 * surface among them (DTV_V3D_SEL_IMPORT_SURFACE), the data cache is
-	 * cleaned and invalidated before the job starts and again after it
-	 * ends. Other handles are ignored; a pointer that cannot be read is
-	 * kIOReturnBadArgument. */
+	 * in the caller, to bo_handle_count handles of uint32_t, at most 1024,
+	 * or 8192 on the macOS route) names the BOs whose CPU caches are kept
+	 * coherent: for each imported surface among them
+	 * (DTV_V3D_SEL_IMPORT_SURFACE), the data cache is cleaned and
+	 * invalidated before the job starts and again after it ends. Other
+	 * handles are ignored; a pointer that cannot be read is kIOReturnBadArgument. */
 	DTV_V3D_SEL_SUBMIT_CL = 5,
 	/* in and out: struct drm_v3d_wait_bo. Returns at once (submissions are
 	 * synchronous). */

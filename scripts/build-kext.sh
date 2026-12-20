@@ -5,10 +5,13 @@
 #
 #   scripts/build-kext.sh --kernel K --kernel-symbols K_UNSTRIPPED --collection KC \
 #       --output OUT.macho [--report R.json] -- <the tools.prelink arguments of the closure>
+#   scripts/build-kext.sh ... --check-only ...     steps 1 to 5 only: compile, link, check the
+#       vtables; a driver that calls a kernel function K does not export yet passes them
 #
 # Steps, all outputs under build/kexts/:
 #   1. tools/kexthdr generate writes the C++ declarations of Apple's IOMobileFramebufferLegacy,
-#      IOAccelerator, IOEthernetController, IOBlockStorageDevice, IOHIDDevice and IOHIDEventDriver
+#      IOAccelerator, IOEthernetController, IONetworkInterface/IOEthernetInterface,
+#      IOBlockStorageDevice, IOHIDDevice and IOHIDEventDriver
 #      into build/kexts/gen/ (read from the collection at build time, never committed);
 #      IOEthernetController's pure slot 362,
 #      getHardwareAddress(IOEthernetAddress*), which no Apple subclass of the collection
@@ -21,7 +24,7 @@
 #      segment, the 16 KiB-aligned end of its family, and the ld -kext -segaddr flags;
 #   4. ld -kext links the kext at those addresses: build/kexts/DtvGraphics (no -lkmod, the
 #      SDK's libkmod.a has no arm64 slice; the kernel runs the static constructors itself);
-#   5. tools/kexthdr check compares our seven classes' vtables with Apple's, slot by slot;
+#   5. tools/kexthdr check compares our classes' vtables with Apple's, slot by slot;
 #   6. tools.prelink --external-kext places the kext after the closure and writes OUT.macho
 #      and the JSON report.
 #
@@ -47,11 +50,12 @@ COLLECTION=""
 OUTPUT=""
 REPORT=""
 CLOSURE_ARGS=()
+CHECK_ONLY=0
 
 usage() {
     cat >&2 <<'EOF'
 usage: scripts/build-kext.sh --kernel K --kernel-symbols K_UNSTRIPPED --collection KC \
-    --output OUT.macho [--report R.json] -- <the tools.prelink arguments of the closure>
+    (--output OUT.macho [--report R.json] | --check-only) -- <the tools.prelink arguments of the closure>
 
 Builds kexts/DtvGraphics (ADR 0020) and prelinks it into a kernel: the kext is linked by
 ld -kext at the addresses build/kexts/plan.json gives its segments and tools/prelink places it
@@ -66,13 +70,16 @@ while [ "$#" -gt 0 ]; do
         --collection) COLLECTION="${2:?--collection needs the MH_FILESET collection}"; shift 2 ;;
         --output) OUTPUT="${2:?--output needs the prelinked image to write}"; shift 2 ;;
         --report) REPORT="${2:?--report needs the JSON report to write}"; shift 2 ;;
+        --check-only) CHECK_ONLY=1; shift ;;
         --) shift; CLOSURE_ARGS=("$@"); break ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error: unknown argument: $1" >&2; usage; exit 2 ;;
     esac
 done
 
-for required in KERNEL KERNEL_SYMBOLS COLLECTION OUTPUT; do
+required_args=(KERNEL KERNEL_SYMBOLS COLLECTION)
+[ "$CHECK_ONLY" -eq 1 ] || required_args+=(OUTPUT)
+for required in "${required_args[@]}"; do
     if [ -z "${!required}" ]; then
         echo "error: --$required is required (run from the repository, see --help)" >&2
         usage
@@ -113,6 +120,9 @@ python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_S
     --pure-name 362=__ZN20IOEthernetController18getHardwareAddressEP17IOEthernetAddress \
     --output "$GEN/IOEthernetController.h" --report "$GEN/IOEthernetController.json"
 python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_SYMBOLS" \
+    --chain IOService:IONetworkInterface:IOEthernetInterface \
+    --output "$GEN/IOEthernetInterface.h" --report "$GEN/IOEthernetInterface.json"
+python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_SYMBOLS" \
     --chain IOService:IOBlockStorageDevice \
     --pure-names-from AppleVirtIOBlockStorageDevice \
     --output "$GEN/IOBlockStorageDevice.h" --report "$GEN/IOBlockStorageDevice.json"
@@ -141,20 +151,22 @@ for dir in osfmk bsd iokit libkern libsa pexpert security; do
 done
 cp "$(xcrun --sdk macosx --show-sdk-path)/usr/include/TargetConditionals.h" "$SDK/TargetConditionals.h"
 
-"$CXX" "${COMMON_FLAGS[@]}" -fapple-kext -std=gnu++17 \
-    -c kexts/DtvGraphics/DtvMetalAccelerator.cpp -o "$OBJ/DtvMetalAccelerator.o"
-"$CXX" "${COMMON_FLAGS[@]}" -fapple-kext -std=gnu++17 \
-    -c kexts/DtvGraphics/DtvMobileFramebuffer.cpp -o "$OBJ/DtvMobileFramebuffer.o"
-"$CXX" "${COMMON_FLAGS[@]}" -fapple-kext -std=gnu++17 \
-    -c kexts/DtvGraphics/DtvNullEthernet.cpp -o "$OBJ/DtvNullEthernet.o"
-"$CXX" "${COMMON_FLAGS[@]}" -fapple-kext -std=gnu++17 \
-    -c kexts/DtvGraphics/DtvVirtioBlock.cpp -o "$OBJ/DtvVirtioBlock.o"
-"$CXX" "${COMMON_FLAGS[@]}" -fapple-kext -std=gnu++17 \
-    -c kexts/DtvGraphics/DtvUSBBlock.cpp -o "$OBJ/DtvUSBBlock.o"
-"$CXX" "${COMMON_FLAGS[@]}" -fapple-kext -std=gnu++17 \
-    -c kexts/DtvGraphics/DtvUSBHID.cpp -o "$OBJ/DtvUSBHID.o"
+# Every source of the kext's directory: a driver is a file (or a .cpp over a .c core that its host
+# tests compile too), nothing to add here but its line in the vtable checks of step 5.
+OBJECTS=("$OBJ/kmod_info.o")
 "$CC" "${COMMON_FLAGS[@]}" -std=gnu17 -Wno-visibility \
     -c kexts/DtvGraphics/kmod_info.c -o "$OBJ/kmod_info.o"
+for source in kexts/DtvGraphics/*.cpp; do
+    object="$OBJ/$(basename "${source%.cpp}").o"
+    "$CXX" "${COMMON_FLAGS[@]}" -fapple-kext -std=gnu++17 -c "$source" -o "$object"
+    OBJECTS+=("$object")
+done
+for source in kexts/DtvGraphics/*.c; do
+    [ "$source" = kexts/DtvGraphics/kmod_info.c ] && continue
+    object="$OBJ/$(basename "${source%.c}").core.o"
+    "$CC" "${COMMON_FLAGS[@]}" -std=gnu17 -Wno-visibility -c "$source" -o "$object"
+    OBJECTS+=("$object")
+done
 
 # 3. The plan: one address per kext segment, and the ld flags that link it there.
 python3 -m tools.prelink --kernel "$KERNEL" --collection "$COLLECTION" \
@@ -169,25 +181,31 @@ done < <(python3 -c 'import json, sys
 for flag in json.load(open(sys.argv[1]))["ld_flags"]:
     print(flag)' "$PLAN")
 "$CXX" -target arm64-apple-macos13.0 -nostdlib -Xlinker -kext "${SEGADDR[@]}" \
-    "$OBJ/kmod_info.o" "$OBJ/DtvMetalAccelerator.o" "$OBJ/DtvMobileFramebuffer.o" \
-    "$OBJ/DtvNullEthernet.o" "$OBJ/DtvVirtioBlock.o" "$OBJ/DtvUSBBlock.o" \
-    "$OBJ/DtvUSBHID.o" -o "$KEXT"
+    "${OBJECTS[@]}" -o "$KEXT"
 
-# 5. Our seven classes' vtables against Apple's, slot by slot.
-python3 -m tools.kexthdr check --collection "$COLLECTION" --class IOMobileFramebufferLegacy \
-    --kext "$KEXT" --kext-class DtvMobileFramebuffer
-python3 -m tools.kexthdr check --collection "$COLLECTION" --class IOAccelerator \
-    --kext "$KEXT" --kext-class DtvMetalAccelerator
-python3 -m tools.kexthdr check --collection "$COLLECTION" --class IOEthernetController \
-    --kext "$KEXT" --kext-class DtvNullEthernet
-python3 -m tools.kexthdr check --collection "$COLLECTION" --class IOBlockStorageDevice \
-    --kext "$KEXT" --kext-class DtvVirtioBlock
-python3 -m tools.kexthdr check --collection "$COLLECTION" --class IOBlockStorageDevice \
-    --kext "$KEXT" --kext-class DtvUSBBlock
-python3 -m tools.kexthdr check --collection "$COLLECTION" --class IOHIDDevice \
-    --kext "$KEXT" --kext-class DtvUSBHIDDevice
-python3 -m tools.kexthdr check --collection "$COLLECTION" --class IOHIDEventDriver \
-    --kext "$KEXT" --kext-class DtvUSBHIDPointer
+# 5. Our classes' vtables against Apple's, slot by slot: "our class:Apple's class".
+for pair in \
+    DtvMobileFramebuffer:IOMobileFramebufferLegacy \
+    DtvMetalAccelerator:IOAccelerator \
+    DtvNVMe:IOBlockStorageDevice \
+    DtvNullEthernet:IOEthernetController \
+    DtvEthernet:IOEthernetController \
+    DtvWiFiInterface:IOEthernetController \
+    DtvVirtioBlock:IOBlockStorageDevice \
+    DtvUSBBlock:IOBlockStorageDevice \
+    DtvUSBHIDDevice:IOHIDDevice \
+    DtvPowerButton:IOHIDDevice \
+    DtvUSBHIDPointer:IOHIDEventDriver \
+    DtvFan:IOService \
+    DtvWiFi:IOService; do
+    python3 -m tools.kexthdr check --collection "$COLLECTION" --class "${pair#*:}" \
+        --kext "$KEXT" --kext-class "${pair%%:*}"
+done
+
+if [ "$CHECK_ONLY" -eq 1 ]; then
+    echo "checked, not placed: $KEXT"
+    exit 0
+fi
 
 # 6. Place the kext after the closure and write the image and its report.
 PLACE_ARGS=(python3 -m tools.prelink --kernel "$KERNEL" --kernel-symbols "$KERNEL_SYMBOLS"

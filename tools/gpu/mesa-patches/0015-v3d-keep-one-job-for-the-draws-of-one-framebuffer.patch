@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Sat, 19 Dec 2026 14:05:00 -0400
+Subject: [PATCH 15/15] v3d: keep one job for the draws of one framebuffer
+
+A frontend that sets the framebuffer for each draw got one job for each
+draw. v3d_set_framebuffer_state() unsets v3d->job even when the framebuffer
+is the one it was, and v3d_draw_vbo() checked the draw's inputs before it
+found its job again: with no current job, V3D_FLUSH_NOT_CURRENT_JOB took the
+job the draw was about to continue for another one and submitted it, as soon
+as the two draws had a buffer in common. On a 1920x1080 target each of those
+jobs loads and stores 8 MB.
+
+The job already drawing to the framebuffer is now made current first
+(v3d_resume_job_for_fbo(), which creates none).
+
+That alone is not enough where vertices and uniforms are SSBOs, because
+every SSBO bound was taken for written. set_shader_buffers() says which are
+(writable_bitmask), and v3d now keeps it: an SSBO only read no longer ends a
+job that reads it too, nor is it marked as written. For one that is written
+the job is ended even if it is the current one, as before this patch for
+such a frontend: two render passes into the same target now share a job, and
+the second may read what the first wrote with no barrier between.
+
+libdtv-air is such a frontend (tools/gpu/air/air_metal.c, rwa_render_draw).
+
+Generated-by: LLM
+---
+ src/gallium/drivers/v3d/v3d_context.h |  5 +++++
+ src/gallium/drivers/v3d/v3d_job.c     | 38 +++++++++++++++++++++++++++++++++++
+ src/gallium/drivers/v3d/v3dx_draw.c   | 37 ++++++++++++++++++++++++++--------
+ src/gallium/drivers/v3d/v3dx_state.c  |  9 +++++++++
+ 4 files changed, 81 insertions(+), 8 deletions(-)
+
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+index 2027d8a..7caf562 100644
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -318,6 +318,10 @@ struct v3d_streamout_stateobj {
+ struct v3d_ssbo_stateobj {
+         struct pipe_shader_buffer sb[PIPE_MAX_SHADER_BUFFERS];
+         BITSET_DECLARE(enabled_mask, PIPE_MAX_SHADER_BUFFERS);
++        /* The buffers a shader may write, as the frontend said when it bound
++         * them (writable_bitmask of set_shader_buffers).
++         */
++        BITSET_DECLARE(writable_mask, PIPE_MAX_SHADER_BUFFERS);
+ };
+ 
+ /* Hash table key for v3d->jobs */
+@@ -841,6 +845,7 @@ struct v3d_job *v3d_get_job(struct v3d_context *v3d,
+                             struct pipe_surface *zsbuf,
+                             struct pipe_surface *bbuf);
+ struct v3d_job *v3d_get_job_for_fbo(struct v3d_context *v3d);
++void v3d_resume_job_for_fbo(struct v3d_context *v3d);
+ void v3d_job_add_bo(struct v3d_job *job, struct v3d_bo *bo);
+ void v3d_job_add_write_resource(struct v3d_job *job, struct pipe_resource *prsc);
+ void v3d_job_add_tf_write_resource(struct v3d_job *job, struct pipe_resource *prsc);
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+index 642d4c5..6ef7082 100644
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -408,6 +408,44 @@ v3d_get_job(struct v3d_context *v3d,
+         return job;
+ }
+ 
++static struct v3d_job *
++v3d_find_job(struct v3d_context *v3d,
++             uint32_t nr_cbufs,
++             struct pipe_surface *cbufs,
++             struct pipe_surface *zsbuf)
++{
++        struct v3d_job_key key;
++        memset(&key, 0, sizeof(key));
++        memcpy(&key.cbufs[0], &cbufs[0],
++               sizeof(struct pipe_surface) * nr_cbufs);
++        if (zsbuf)
++                key.zsbuf = *zsbuf;
++
++        struct hash_entry *entry = _mesa_hash_table_search(v3d->jobs, &key);
++        return entry ? entry->data : NULL;
++}
++
++/**
++ * Makes the job that already draws to the bound framebuffer, if there is one,
++ * the current job. Creates none, and so flushes none.
++ *
++ * Setting the framebuffer state unsets v3d->job, even to the framebuffer it
++ * was. V3D_FLUSH_NOT_CURRENT_JOB then takes the job the draw is about to
++ * continue for another one, and submits it: a frontend that sets the
++ * framebuffer for each draw got one job a draw, with a load and a store of
++ * the whole framebuffer in each.
++ */
++void
++v3d_resume_job_for_fbo(struct v3d_context *v3d)
++{
++        if (!v3d->job &&
++            v3d_find_job(v3d, v3d->framebuffer.nr_cbufs,
++                         &v3d->framebuffer.cbufs[0],
++                         &v3d->framebuffer.zsbuf)) {
++                v3d_get_job_for_fbo(v3d);
++        }
++}
++
+ struct v3d_job *
+ v3d_get_job_for_fbo(struct v3d_context *v3d)
+ {
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+index 21f589a..ad5c6f4 100644
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -173,24 +173,39 @@ v3d_predraw_check_stage_inputs(struct pipe_context *pctx,
+                 }
+         }
+ 
+-        /* Flush reads/writes to our SSBOs */
++        /* Flush reads/writes to the SSBOs the shader may write, and writes to
++         * those it only reads: two draws that read the same buffer share a job.
++         *
++         * The current job is not spared: v3d_resume_job_for_fbo() makes a job
++         * current again in a later render pass, and a frontend with no barrier
++         * between two passes (Metal tracks these hazards itself) counts on the
++         * writes of the first being seen by the second.
++         */
+         BITSET_FOREACH_SET(i, v3d->ssbo[s].enabled_mask,
+                            PIPE_MAX_SHADER_BUFFERS) {
+                 struct pipe_shader_buffer *sb = &v3d->ssbo[s].sb[i];
+-                if (sb->buffer) {
++                if (!sb->buffer)
++                        continue;
++                if (BITSET_TEST(v3d->ssbo[s].writable_mask, i)) {
+                         v3d_flush_jobs_reading_resource(v3d, sb->buffer,
+-                                                        V3D_FLUSH_NOT_CURRENT_JOB,
++                                                        V3D_FLUSH_DEFAULT,
++                                                        s == MESA_SHADER_COMPUTE);
++                } else {
++                        v3d_flush_jobs_writing_resource(v3d, sb->buffer,
++                                                        V3D_FLUSH_DEFAULT,
+                                                         s == MESA_SHADER_COMPUTE);
+                 }
+         }
+ 
+-        /* Flush reads/writes to our image views */
++        /* Flush reads/writes to our image views (any of them may be written;
++         * the current job is not spared either)
++         */
+         BITSET_FOREACH_SET(i, v3d->shaderimg[s].enabled_mask,
+                            PIPE_MAX_SHADER_IMAGES) {
+                 struct v3d_image_view *view = &v3d->shaderimg[s].si[i];
+ 
+                 v3d_flush_jobs_reading_resource(v3d, view->base.resource,
+-                                                V3D_FLUSH_NOT_CURRENT_JOB,
++                                                V3D_FLUSH_DEFAULT,
+                                                 s == MESA_SHADER_COMPUTE);
+         }
+ 
+@@ -1154,8 +1169,11 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+         }
+ 
+         /* Before setting up the draw, flush anything writing to the resources
+-         * that we read from or reading from resources we write to.
++         * that we read from or reading from resources we write to. The job this
++         * draw continues is made current first, so that it is not flushed as if
++         * it were another one.
+          */
++        v3d_resume_job_for_fbo(v3d);
+         v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_vs);
+         v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_gs);
+         v3d_predraw_check_stage_inputs(pctx, v3d->prog.bind_fs);
+@@ -1206,13 +1224,16 @@ v3d_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+                 v3d->sync_on_last_compute_job = false;
+         }
+ 
+-        /* Mark SSBOs and images as being written.  We don't actually know
+-         * which ones are read vs written, so just assume the worst.
++        /* Mark SSBOs and images as being written. The frontend says which
++         * SSBOs are; for images we don't actually know, so just assume the
++         * worst.
+          */
+         for (int s = 0; s < MESA_SHADER_COMPUTE; s++) {
+                 unsigned i;
+                 BITSET_FOREACH_SET(i, v3d->ssbo[s].enabled_mask,
+                                    PIPE_MAX_SHADER_BUFFERS) {
++                        if (!BITSET_TEST(v3d->ssbo[s].writable_mask, i))
++                                continue;
+                         v3d_job_add_write_resource(job,
+                                                    v3d->ssbo[s].sb[i].buffer);
+                         struct v3d_resource *rsc= v3d_resource(v3d->ssbo[s].sb[i].buffer);
+diff --git a/src/gallium/drivers/v3d/v3dx_state.c b/src/gallium/drivers/v3d/v3dx_state.c
+index e3f3cb9..8220a5d 100644
+--- a/src/gallium/drivers/v3d/v3dx_state.c
++++ b/src/gallium/drivers/v3d/v3dx_state.c
+@@ -1383,6 +1383,14 @@ v3d_set_shader_buffers(struct pipe_context *pctx,
+                         unsigned n = i + start;
+                         struct pipe_shader_buffer *buf = &so->sb[n];
+ 
++                        /* Before the test below: the same buffer may be bound
++                         * again with another access.
++                         */
++                        if (buffers[i].buffer && (writable_bitmask & BITFIELD_BIT(i)))
++                                BITSET_SET(so->writable_mask, n);
++                        else
++                                BITSET_CLEAR(so->writable_mask, n);
++
+                         if ((buf->buffer == buffers[i].buffer) &&
+                             (buf->buffer_offset == buffers[i].buffer_offset) &&
+                             (buf->buffer_size == buffers[i].buffer_size))
+@@ -1406,6 +1414,7 @@ v3d_set_shader_buffers(struct pipe_context *pctx,
+                 }
+ 
+                 BITSET_CLEAR_RANGE(so->enabled_mask, start, start + count);
++                BITSET_CLEAR_RANGE(so->writable_mask, start, start + count);
+         }
+ 
+         v3d->dirty |= V3D_DIRTY_SSBO;
+-- 
+2.50.1

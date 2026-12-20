@@ -1,0 +1,488 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Sat, 19 Dec 2026 21:15:00 -0400
+Subject: [PATCH 18/18] util: let libdtv-air switch the disk cache on and name its directory
+
+The Pi 5 recompiles every shader on every boot (WindowServer: 20 s for 45
+programs on one boot), and Mesa's disk cache is built with
+-Dshader-cache=disabled. This patch is the Mesa half of dtvmetal_cache=1: it
+lets libdtv-air turn the cache on and say where it lives, because the
+processes that load the library are Apple's own (WindowServer uid 88,
+iconservicesagent uid 501) and their environment is not ours to change --
+setenv is not thread safe and leaks into their children. air_metal.c reads
+kern.bootargs (dtvmetal_cache=1) or RWA_SHADER_CACHE=1 and calls
+disk_cache_dtv_configure() before the first screen opens; on Darwin the cache
+runs only when that hook has named a directory, so it is off by default and
+creates nothing (no directory, no thread) without it.
+It runs for a program whose real and effective users differ, where Mesa says no
+without a word: WindowServer's real user is root.
+
+What is in the cache is run by the GPU, which has no protection between
+processes, so the directory is used only if lstat says it is a real
+directory (a symlink is refused), owned by geteuid(), and not writable by
+group or others; it is created 0700. Cache files are created 0600 (Mesa used
+0644) -- Mesa already writes under a .tmp name and renames. The size is
+capped at 64 MB whatever MESA_SHADER_CACHE_MAX_SIZE asks (it may only lower
+it), with Mesa's own eviction. A disk error says one line per process, not
+one per cache item. The index file is filled through pwrite instead of
+ftruncate when the hook is on: ftruncate leaves the blocks unallocated and
+the first mmap write past a full disk kills the process with SIGBUS, which
+in WindowServer is a lost draw. Two asserts that a corrupted cache file
+could trip are turned into clean misses (the driver-keys memcmp in
+parse_and_validate_cache_item, and inflate's avail_out check in
+util_compress_inflate -- a flipped uncompressed size must not read past the
+data). disk_cache_dtv_stats() gives libdtv-air's rwa_shader_cache_stats()
+the process-wide hit/miss totals.
+
+Generated-by: LLM
+---
+ src/util/compress.c      |  10 ++-
+ src/util/disk_cache.c    |  57 ++++++++++++++++
+ src/util/disk_cache.h    |  32 +++++++++
+ src/util/disk_cache_os.c | 164 ++++++++++++++++++++++++++++++++++++++++-------
+ src/util/disk_cache_os.h |   6 ++
+ 5 files changed, 244 insertions(+), 25 deletions(-)
+
+diff --git a/src/util/compress.c b/src/util/compress.c
+index 1f4b429..d6df6a3 100644
+--- a/src/util/compress.c
++++ b/src/util/compress.c
+@@ -156,7 +156,15 @@ util_compress_inflate(const uint8_t *in_data, size_t in_data_size,
+       (void)inflateEnd(&strm);
+       return false;
+    }
+-   assert(strm.avail_out == 0);
++   /* DarwinTV (tools/gpu/mesa-patches/0018): a runtime check, not an assert.
++    * The uncompressed size comes from the cache file, and a file whose bytes
++    * changed must be a clean miss, not an abort -- a size larger than the
++    * data left avail_out non-zero here, and in a release build the caller
++    * would have read past the data. */
++   if (strm.avail_out != 0) {
++      (void)inflateEnd(&strm);
++      return false;
++   }
+ 
+    /* clean up and return */
+    (void)inflateEnd(&strm);
+diff --git a/src/util/disk_cache.c b/src/util/disk_cache.c
+index 3aaa4a8..b27cf82 100644
+--- a/src/util/disk_cache.c
++++ b/src/util/disk_cache.c
+@@ -25,6 +25,7 @@
+ 
+ #include <ctype.h>
+ #include <ftw.h>
++#include <stdatomic.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+@@ -51,6 +52,45 @@
+ #include "disk_cache.h"
+ #include "disk_cache_os.h"
+ 
++/* DarwinTV (tools/gpu/mesa-patches/0018): libdtv-air's cache switch and directory.
++ * The processes that load the library are Apple's own, so their environment is not
++ * ours to change; the library calls disk_cache_dtv_configure() before the first
++ * screen opens instead. The string, once stored, is never freed: a screen can open
++ * on one thread while a draw on another reads the directory or the counters, and a
++ * replaced string must stay valid for the reader that still holds it. */
++static _Atomic(const char *) dtv_dir;
++static _Atomic uint64_t dtv_hits, dtv_misses;
++
++void
++disk_cache_dtv_configure(const char *dir)
++{
++   const char *copy = (dir && dir[0]) ? strdup(dir) : NULL;
++   const char *old = atomic_load_explicit(&dtv_dir, memory_order_acquire);
++
++   /* The directory is a property of the machine, so every call in a process asks
++    * the same question; only a different answer replaces the stored one. */
++   if ((old == NULL) == (copy == NULL) &&
++       (old == NULL || strcmp(old, copy) == 0)) {
++      free((void *)copy);
++      return;
++   }
++   atomic_store_explicit(&dtv_dir, copy, memory_order_release);
++   /* `old` is kept, not freed: a reader on another thread may still hold it. */
++}
++
++const char *
++disk_cache_dtv_dir(void)
++{
++   return atomic_load_explicit(&dtv_dir, memory_order_acquire);
++}
++
++void
++disk_cache_dtv_stats(uint64_t *hits, uint64_t *misses)
++{
++   *hits = atomic_load_explicit(&dtv_hits, memory_order_relaxed);
++   *misses = atomic_load_explicit(&dtv_misses, memory_order_relaxed);
++}
++
+ /* The cache version should be bumped whenever a change is made to the
+  * structure of cache entries or the index. This will give any 3rd party
+  * applications reading the cache entries a chance to adjust to the changes.
+@@ -287,6 +327,14 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
+       max_size = 1024*1024*1024;
+    }
+ 
++#if DETECT_OS_APPLE
++   /* DarwinTV (0018): libdtv-air's cache holds code the GPU runs, written by
++    * Apple's own processes onto the boot disk. Cap it at 64 MB whatever the
++    * environment asks for; MESA_SHADER_CACHE_MAX_SIZE may only lower it. */
++   if (disk_cache_dtv_dir() != NULL && max_size > 64u * 1024 * 1024)
++      max_size = 64u * 1024 * 1024;
++#endif
++
+    /* Create main writable cache. */
+    cache = disk_cache_type_create(gpu_name, driver_id, NULL, driver_flags,
+                                   cache_type, max_size);
+@@ -635,6 +683,15 @@ disk_cache_get(struct disk_cache *cache, const cache_key key, size_t *size)
+          p_atomic_inc(&cache->stats.misses);
+    }
+ 
++   /* DarwinTV (0018): the library's own process-wide counters, while its cache
++    * is on (the hook has named a directory). */
++   if (atomic_load_explicit(&dtv_dir, memory_order_relaxed) != NULL) {
++      if (buf)
++         atomic_fetch_add_explicit(&dtv_hits, 1, memory_order_relaxed);
++      else
++         atomic_fetch_add_explicit(&dtv_misses, 1, memory_order_relaxed);
++   }
++
+    return buf;
+ }
+ 
+diff --git a/src/util/disk_cache.h b/src/util/disk_cache.h
+index 94681b7..e0119c1 100644
+--- a/src/util/disk_cache.h
++++ b/src/util/disk_cache.h
+@@ -270,6 +270,25 @@ void
+ disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
+                          disk_cache_get_cb get);
+ 
++/**
++ * DarwinTV (tools/gpu/mesa-patches/0018): the processes that load libdtv-air are
++ * Apple's own (WindowServer, iconservicesagent), so the library cannot turn this
++ * cache on through their environment. Before the first screen opens it calls this
++ * hook instead: dir is the directory the cache lives in, NULL turns it off, and
++ * not calling it leaves it off. On Darwin the cache runs only when this hook has
++ * named a directory.
++ */
++void
++disk_cache_dtv_configure(const char *dir);
++
++/**
++ * DarwinTV (0018): the process-wide totals of disk_cache_get() while the hook has
++ * named a directory, for libdtv-air's rwa_shader_cache_stats(). Both zero when the
++ * cache is off. Takes no lock.
++ */
++void
++disk_cache_dtv_stats(uint64_t *hits, uint64_t *misses);
++
+ #else
+ 
+ static inline struct disk_cache *
+@@ -340,6 +359,19 @@ disk_cache_set_callbacks(struct disk_cache *cache, disk_cache_put_cb put,
+ {
+ }
+ 
++static inline void
++disk_cache_dtv_configure(const char *dir)
++{
++   (void)dir;
++}
++
++static inline void
++disk_cache_dtv_stats(uint64_t *hits, uint64_t *misses)
++{
++   *hits = 0;
++   *misses = 0;
++}
++
+ #endif /* ENABLE_SHADER_CACHE */
+ 
+ #ifdef __cplusplus
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 15b6a81..5438ba3 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -89,6 +89,8 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ #include <dirent.h>
+ #include <errno.h>
+ #include <pwd.h>
++#include <stdarg.h>
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/file.h>
+@@ -105,6 +107,32 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ #include "util/ralloc.h"
+ #include "util/rand_xor.h"
+ 
++/* DarwinTV (tools/gpu/mesa-patches/0018): say a disk error once per process when
++ * libdtv-air's cache is on. The processes that load the library are Apple's own
++ * daemons, and a disk that stays full must not flood their logs: the mkdir below
++ * runs again for every cache item a draw stores. Without the hook the message
++ * repeats, as upstream. */
++static void
++cache_dir_error(const char *fmt, ...)
++{
++#if DETECT_OS_APPLE
++   if (disk_cache_dtv_dir() != NULL) {
++      static _Atomic bool said;
++      bool expected = false;
++
++      if (!atomic_compare_exchange_strong_explicit(&said, &expected, true,
++                                                   memory_order_relaxed,
++                                                   memory_order_relaxed))
++         return;
++   }
++#endif
++   va_list ap;
++
++   va_start(ap, fmt);
++   vfprintf(stderr, fmt, ap);
++   va_end(ap);
++}
++
+ /* Check if directory exists or if mkdir_if_needed param is set create a
+  * directory named 'path' if it does not already exist.
+  * This is for use by find_or_create_dir(). Use that instead.
+@@ -124,7 +152,7 @@ find_or_mkdir_if_needed(const char *path, bool mkdir_if_needed)
+       if (S_ISDIR(sb.st_mode)) {
+          return 0;
+       } else {
+-         fprintf(stderr, "Cannot use %s for shader cache (not a directory)"
++         cache_dir_error("Cannot use %s for shader cache (not a directory)"
+                          "---disabling.\n", path);
+          return -1;
+       }
+@@ -137,8 +165,8 @@ find_or_mkdir_if_needed(const char *path, bool mkdir_if_needed)
+    if (ret == 0 || (ret == -1 && errno == EEXIST))
+      return 0;
+ 
+-   fprintf(stderr, "Failed to create %s for shader cache (%s)---disabling.\n",
+-           path, strerror(errno));
++   cache_dir_error("Failed to create %s for shader cache (%s)---disabling.\n",
++                   path, strerror(errno));
+ 
+    return -1;
+ }
+@@ -640,7 +668,9 @@ parse_and_validate_cache_item(struct disk_cache *cache, void *cache_item,
+ 
+    /* Check for extremely unlikely hash collisions */
+    if (memcmp(cache->driver_keys_blob, keys_blob, header_size) != 0) {
+-      assert(!"Mesa cache keys mismatch!");
++      /* DarwinTV (0018): no assert here. A file whose bytes changed is a miss,
++       * not an abort -- the processes that read this are Apple's own daemons,
++       * and an assertion takes the draw down with them. */
+       goto fail;
+    }
+ 
+@@ -861,7 +891,8 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+    if (asprintf(&filename_tmp, "%s.tmp", filename) == -1)
+       goto done;
+ 
+-   fd = open(filename_tmp, O_WRONLY | O_CLOEXEC | O_CREAT, 0644);
++   /* DarwinTV (0018): 0600, not 0644 -- the file holds code the GPU runs. */
++   fd = open(filename_tmp, O_WRONLY | O_CLOEXEC | O_CREAT, 0600);
+ 
+    /* Make the two-character subdirectory within the cache as needed. */
+    if (fd == -1) {
+@@ -870,7 +901,7 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+ 
+       make_cache_file_directory(dc_job->cache, dc_job->key);
+ 
+-      fd = open(filename_tmp, O_WRONLY | O_CLOEXEC | O_CREAT, 0644);
++      fd = open(filename_tmp, O_WRONLY | O_CLOEXEC | O_CREAT, 0600);
+       if (fd == -1)
+          goto done;
+    }
+@@ -967,6 +998,45 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+  * If the mkdir param is set we create the directory if it doesn't already
+  * exist, if it does not exist and the param is false NULL will be returned.
+  */
++#if DETECT_OS_APPLE
++/* DarwinTV (0018): the directory libdtv-air named, checked before it is used.
++ * What is in the cache is run by the GPU, which has no protection between
++ * processes, so the directory is used only if lstat says it is a real directory
++ * (a symlink is refused), owned by geteuid(), and not writable by group or
++ * others; when missing it is created 0700. NULL when it may not be used. */
++static const char *
++dtv_cache_dir(void *mem_ctx, const char *dir, bool create)
++{
++   struct stat sb;
++
++   if (lstat(dir, &sb) == 0) {
++      if (!S_ISDIR(sb.st_mode) || S_ISLNK(sb.st_mode)) {
++         cache_dir_error("mesa shader cache: %s is not a directory --- disabling.\n",
++                         dir);
++         return NULL;
++      }
++      if (sb.st_uid != geteuid()) {
++         cache_dir_error("mesa shader cache: %s is owned by uid %d, not %d --- disabling.\n",
++                         dir, (int)sb.st_uid, (int)geteuid());
++         return NULL;
++      }
++      if ((sb.st_mode & 0022) != 0) {
++         cache_dir_error("mesa shader cache: %s is writable by group or others --- disabling.\n",
++                         dir);
++         return NULL;
++      }
++      return ralloc_strdup(mem_ctx, dir);
++   }
++
++   if (!create || mkdir(dir, 0700) != 0) {
++      cache_dir_error("mesa shader cache: cannot create %s (%s) --- disabling.\n",
++                      dir, strerror(errno));
++      return NULL;
++   }
++   return ralloc_strdup(mem_ctx, dir);
++}
++#endif
++
+ const char *
+ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+                               const char *driver_id,
+@@ -977,6 +1047,15 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+ 
+    char *cache_dir_name;
+ 
++#if DETECT_OS_APPLE
++   /* DarwinTV (0018): when libdtv-air has named the directory it is used as it
++    * is -- no mesa_shader_cache under it, and never HOME -- after the checks
++    * above. */
++   const char *dtv = disk_cache_dtv_dir();
++   if (dtv != NULL)
++      return dtv_cache_dir(mem_ctx, dtv, mkdir);
++#endif
++
+    if (cache_dir_name_custom) {
+       cache_dir_name = (char *)cache_dir_name_custom;
+    } else {
+@@ -1079,6 +1158,20 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
+ bool
+ disk_cache_enabled()
+ {
++#if DETECT_OS_APPLE
++   /* DarwinTV (0018): on Darwin the cache runs only where libdtv-air has asked
++    * for it and named the directory (dtvmetal_cache=1, RWA_SHADER_CACHE=1). The
++    * processes that load the library are Apple's own and their environment is
++    * not ours to change, so nothing here reads it; without the hook the cache
++    * is off, whatever the environment says. */
++   if (disk_cache_dtv_dir() == NULL)
++      return false;
++   /* And there it runs for a program whose real and effective users differ too.
++    * The check below keeps the environment from naming the directory of such a
++    * program; here the library named it, and dtv_cache_dir() wants it owned by
++    * the effective user. WindowServer is one of them: root is its real user. */
++   return true;
++#endif
+    /* If running as a users other than the real user disable cache */
+    if (!__normal_user())
+       return false;
+@@ -1168,7 +1261,8 @@ disk_cache_touch_cache_user_marker(char *path)
+ 
+    struct stat attr;
+    if (stat(marker_path, &attr) == -1) {
+-      int fd = open(marker_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
++      /* DarwinTV (0018): 0600, not 0644 -- see disk_cache_write_item_to_disk. */
++      int fd = open(marker_path, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+       if (fd != -1) {
+          close(fd);
+       }
+@@ -1188,7 +1282,8 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+    if (path == NULL)
+       goto path_fail;
+ 
+-   fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++   /* DarwinTV (0018): 0600, not 0644 -- see disk_cache_write_item_to_disk. */
++   fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd == -1)
+       goto path_fail;
+ 
+@@ -1199,27 +1294,48 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+    /* Force the index file to be the expected size. */
+    size_t size = sizeof(*cache->size) + CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE;
+    if (sb.st_size != size) {
++#if DETECT_OS_APPLE
++      if (disk_cache_dtv_dir() != NULL) {
++         /* DarwinTV (0018): write the zeros through the fd instead of
++          * ftruncate. ftruncate leaves the blocks unallocated, and the first
++          * write to the mmap past the end of a full disk kills the process
++          * with SIGBUS -- in WindowServer that is a lost draw. A full disk
++          * answers ENOSPC here instead, and the cache simply does not open. */
++         static const char zeros[4096];
++         size_t at = 0;
++
++         while (at < size) {
++            size_t chunk = size - at < sizeof(zeros) ? size - at : sizeof(zeros);
++            ssize_t n = pwrite(fd, zeros, chunk, (off_t)at);
++            if (n <= 0)
++               goto path_fail;
++            at += (size_t)n;
++         }
++      } else
++#endif
++      {
+ #if HAVE_POSIX_FALLOCATE
+-      /* posix_fallocate() ensures disk space is allocated otherwise it
+-       * fails if there is not enough space on the disk.
+-       */
+-      int ret = posix_fallocate(fd, 0, size);
+-      if (ret != 0) {
+-         if (ret == EOPNOTSUPP) {
+-            if (ftruncate(fd, size) == -1)
++         /* posix_fallocate() ensures disk space is allocated otherwise it
++          * fails if there is not enough space on the disk.
++          */
++         int ret = posix_fallocate(fd, 0, size);
++         if (ret != 0) {
++            if (ret == EOPNOTSUPP) {
++               if (ftruncate(fd, size) == -1)
++                  goto path_fail;
++            } else {
+                goto path_fail;
+-         } else {
+-            goto path_fail;
++            }
+          }
+-      }
+ #else
+-      /* ftruncate() allocates disk space lazily. If the disk is full
+-       * and it is unable to allocate disk space when accessed via
+-       * mmap, it will crash with a SIGBUS.
+-       */
+-      if (ftruncate(fd, size) == -1)
+-         goto path_fail;
++         /* ftruncate() allocates disk space lazily. If the disk is full
++          * and it is unable to allocate disk space when accessed via
++          * mmap, it will crash with a SIGBUS.
++          */
++         if (ftruncate(fd, size) == -1)
++            goto path_fail;
+ #endif
++      }
+    }
+ 
+    /* We map this shared so that other processes see updates that we
+diff --git a/src/util/disk_cache_os.h b/src/util/disk_cache_os.h
+index 40251f3..03522e3 100644
+--- a/src/util/disk_cache_os.h
++++ b/src/util/disk_cache_os.h
+@@ -168,6 +168,12 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
+ bool
+ disk_cache_enabled(void);
+ 
++/* DarwinTV (tools/gpu/mesa-patches/0018): the directory libdtv-air named through
++ * disk_cache_dtv_configure(), or NULL when the cache is off. The state lives in
++ * disk_cache.c; this is for disk_cache_os.c. */
++const char *
++disk_cache_dtv_dir(void);
++
+ bool
+ disk_cache_load_cache_index_foz(void *mem_ctx, struct disk_cache *cache);
+ 
+-- 
+2.50.1

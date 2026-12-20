@@ -1,0 +1,186 @@
+From e9acadad11da342eac9f8c3642a7776ce5a940be Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 19:49:09 -0400
+Subject: [PATCH 187/188] arm64: FJCVTZS is emulated at EL0 (macOS route)
+
+JavaScriptCore converts doubles with FJCVTZS (FEAT_JSCVT, Armv8.3) and asks
+no feature first: every core Apple ships macOS on has it. The Cortex-A76
+takes it as undefined, and a program that runs JavaScript died of SIGILL on
+its first conversion (osascript -l JavaScript, m27-hw-14, 0x1e7e000a).
+
+It is computed in integers on the thread's saved registers, as the SHA-3
+group is (osfmk/arm64/dtv_jscvt.h). tests/test_jscvt.py compares it with the
+instruction of the Mac that runs the tests: result, Z and the cumulative
+exception bits, over ten million doubles.
+---
+ osfmk/arm64/dtv_jscvt.h | 73 +++++++++++++++++++++++++++++++++++++++++
+ osfmk/arm64/sleh.c      | 45 +++++++++++++++++++++++++
+ 2 files changed, 118 insertions(+)
+ create mode 100644 osfmk/arm64/dtv_jscvt.h
+
+diff --git a/osfmk/arm64/dtv_jscvt.h b/osfmk/arm64/dtv_jscvt.h
+new file mode 100644
+index 0000000..4045078
+--- /dev/null
++++ b/osfmk/arm64/dtv_jscvt.h
+@@ -0,0 +1,73 @@
++/*
++ * DarwinTV: FJCVTZS (FEAT_JSCVT, Armv8.3) in integer arithmetic, for a core that does not have
++ * it.  JavaScriptCore runs it with no feature check, as every core Apple ships macOS on has it;
++ * the Cortex-A76 takes it as undefined.
++ *
++ * The instruction is ECMAScript's ToInt32: the double, rounded toward zero, modulo 2^32.  Z is set
++ * when the result is the operand exactly, and -0 is not exact (ARM ARM, shared/functions/float/
++ * fptofixedjs).  No kernel header and no floating point: tests/test_jscvt.py compares it with the
++ * instruction of the Mac it runs on.
++ */
++#ifndef _ARM64_DTV_JSCVT_H_
++#define _ARM64_DTV_JSCVT_H_
++
++#include <stdint.h>
++
++#define DTV_JSCVT_MASK  0xFFFFFC00u     /* fjcvtzs wd, dn: 0x1e7e0000 | n << 5 | d */
++#define DTV_JSCVT_WORD  0x1E7E0000u
++#define DTV_FPSR_IOC    0x01u           /* cumulative: invalid operation */
++#define DTV_FPSR_IXC    0x10u           /* cumulative: inexact */
++#define DTV_FPSR_IDC    0x80u           /* cumulative: a denormal was taken as zero */
++#define DTV_FPCR_FZ     (1u << 24)      /* denormal operands are zeros */
++
++/* bits: the double.  *z: the Z flag.  *fpsr: the cumulative bits to add. */
++static inline uint32_t
++dtv_fjcvtzs(uint64_t bits, uint32_t fpcr, unsigned *z, uint32_t *fpsr)
++{
++	const unsigned sign = (unsigned)(bits >> 63);
++	const unsigned biased = (unsigned)(bits >> 52) & 0x7ffu;
++	const uint64_t fraction = bits & 0xfffffffffffffull;
++	const uint64_t mantissa = fraction | (1ull << 52);
++	const unsigned e = biased - 1023u;      /* used when biased >= 1023 */
++	uint64_t whole;
++	uint64_t lost;
++	unsigned fits;
++
++	*z = 0;
++	*fpsr = 0;
++	if (biased == 0x7ffu) {                 /* an infinity or a NaN */
++		*fpsr = DTV_FPSR_IOC;
++		return 0;
++	}
++	if (biased == 0 && fraction == 0) {
++		*z = !sign;
++		return 0;
++	}
++	if (biased == 0 && (fpcr & DTV_FPCR_FZ) != 0) {
++		*fpsr = DTV_FPSR_IDC;           /* zero, but not the operand: Z stays 0 */
++		return 0;
++	}
++	if (biased < 1023u) {                   /* between 0 and 1 */
++		*fpsr = DTV_FPSR_IXC;
++		return 0;
++	}
++	if (e <= 52u) {
++		whole = mantissa >> (52u - e);
++		lost = mantissa & ((1ull << (52u - e)) - 1u);
++	} else {
++		whole = e - 52u < 64u ? mantissa << (e - 52u) : 0;
++		lost = 0;
++	}
++	/* in the range of an int32_t, once rounded: -2^31 is, 2^31 is not */
++	fits = e < 31u || (e == 31u && sign && whole == (1ull << 31));
++	if (!fits) {
++		*fpsr = DTV_FPSR_IOC;
++	} else if (lost != 0) {
++		*fpsr = DTV_FPSR_IXC;
++	} else {
++		*z = 1;
++	}
++	return sign ? (uint32_t)0 - (uint32_t)whole : (uint32_t)whole;
++}
++
++#endif /* _ARM64_DTV_JSCVT_H_ */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 358e364..6d5c373 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -38,6 +38,9 @@
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
+ #include <arm64/dtv_pac.h>
++#if DARWIN_TV_KEXT_ABI_MACOSX
++#include <arm64/dtv_jscvt.h>
++#endif
+ 
+ #include <kern/clock.h>
+ #include <kern/debug.h>
+@@ -1217,6 +1220,9 @@ enum dtv_trap_class {
+ 	DTV_TRAP_PSTATE,      /* mrs/msr of the S3_3_c4_c2_5/6/7 state */
+ 	DTV_TRAP_SB,          /* sb, the speculation barrier (FEAT_SB) */
+ 	DTV_TRAP_SHA3,        /* eor3, bcax, rax1, xar, with dtvsha3=1 */
++#if DARWIN_TV_KEXT_ABI_MACOSX
++	DTV_TRAP_JSCVT,       /* fjcvtzs (FEAT_JSCVT) */
++#endif
+ 	DTV_TRAP_UNKNOWN,     /* not emulated: becomes SIGILL */
+ 	DTV_TRAP_COUNT
+ };
+@@ -1236,6 +1242,9 @@ static const char * const dtv_trap_names[DTV_TRAP_COUNT] = {
+ 	"mrs/msr state",
+ 	"sb",
+ 	"sha3",
++#if DARWIN_TV_KEXT_ABI_MACOSX
++	"jscvt",
++#endif
+ 	"sigill"
+ };
+ 
+@@ -1430,6 +1439,36 @@ dtv_emulate_sha3_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 	return TRUE;
+ }
+ 
++#if DARWIN_TV_KEXT_ABI_MACOSX
++/*
++ * FJCVTZS, which JavaScriptCore runs with no feature check (Armv8.3; the Cortex-A76 takes it as
++ * undefined): osascript -l JavaScript died of SIGILL on 0x1e7e000a in m27-hw-14.  Computed on the
++ * saved registers, as the SHA-3 group above.  Returns TRUE when the instruction was emulated.
++ */
++static boolean_t
++dtv_emulate_jscvt_at_el0(arm_saved_state_t *state, uint32_t instr)
++{
++	arm_neon_saved_state_t *ns = current_thread()->machine.uNeon;
++	unsigned int rd = instr & 0x1F, z;
++	uint32_t result, fpsr;
++	union dtv_q n;
++
++	if ((instr & DTV_JSCVT_MASK) != DTV_JSCVT_WORD || ns == NULL || !is_saved_state64(state)) {
++		return FALSE;
++	}
++	dtv_q_read(ns, (instr >> 5) & 0x1F, &n);
++	result = dtv_fjcvtzs(n.d[0], ns->ns_64.fpcr, &z, &fpsr);
++	ns->ns_64.fpsr |= fpsr;
++	if (rd != 31) {                         /* wzr */
++		set_user_saved_state_reg(state, rd, result);
++	}
++	set_user_saved_state_cpsr(state, (get_saved_state_cpsr(state) & ~PSR64_NZCV_MASK) |
++	    (z != 0 ? PSR64_Z : 0));
++	set_user_saved_state_pc(state, get_saved_state_pc(state) + 4);
++	return TRUE;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ /*
+  * DarwinTV (M0): EL0 fallback for the arm64e encodings a static rewrite cannot
+  * reach one-for-one (LDRAA/LDRAB whose offset lies outside the LDUR range) and
+@@ -1695,6 +1734,12 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		dtv_trap_note(DTV_TRAP_SHA3, instr, get_saved_state_pc(state) - 4);
+ 		return;
+ 	}
++#if DARWIN_TV_KEXT_ABI_MACOSX
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && dtv_emulate_jscvt_at_el0(state, instr)) {
++		dtv_trap_note(DTV_TRAP_JSCVT, instr, get_saved_state_pc(state) - 4);
++		return;
++	}
++#endif
+ 	/* DarwinTV (M0): emulate the PAC encodings the static rewrite left behind. */
+ 	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
+ 		if (dtv_emulate_pac_at_el0(state, instr)) {
+-- 
+2.52.0
+

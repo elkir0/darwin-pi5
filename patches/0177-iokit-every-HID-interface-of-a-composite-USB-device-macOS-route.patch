@@ -1,0 +1,655 @@
+From 8e4e2eac1e3653a5de1e0644a9fcf8b3a059a4b5 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 14:14:23 -0400
+Subject: [PATCH] iokit: every HID interface of a composite USB device (macOS
+ route)
+
+The xHCI core bound one HID interface a device, the first. A wireless
+receiver (045e:0745 on the Pi 5) and a KVM's emulated device have the
+keyboard on interface 0 and the mouse on interface 1 of the same device:
+the mouse was never seen.
+
+Each HID interface is now a unit of its own. The first owns the device's
+slot; the others share it and its default control endpoint, and have their
+own interrupt IN ring. The owner keeps their descriptions while the
+configuration descriptor is in the control buffer. Configure Endpoint for a
+shared one takes Context Entries no lower than any endpoint configured on
+the slot, by an interface dropped since included; there is no second
+SET_CONFIGURATION, which would reset the endpoints already running. An
+interface that fails is dropped with one line and the others stay. When
+the device leaves, its slot is disabled once, by the owner.
+
+A keyboard alone gets the same commands, in the same order, as before.
+---
+ iokit/Kernel/arm/DtvXHCI.cpp |   5 +-
+ iokit/Kernel/arm/dtv_xhci.c  | 372 +++++++++++++++++++++++++++++++++--
+ iokit/Kernel/arm/dtv_xhci.h  |  56 ++++--
+ 3 files changed, 400 insertions(+), 33 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index 8e97f56..bf33a67 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -629,7 +629,8 @@ int dtv_usb_disk_flush(uint32_t unit)
+  *
+  * Compiled only for the kernel variant at the macOS kext ABI, exported through
+  * config/Private.arm64.darwintv.exports like the disk API above.  The xHCI core binds up to
+- * DTV_XHCI_HID_MAX HID devices per controller (dtv_xhci_attach_hid); a unit number here is
++ * DTV_XHCI_HID_MAX HID interfaces per controller (dtv_xhci_attach_hid), the interfaces of one
++ * device sharing its slot; a unit number here is
+  * controller * DTV_XHCI_HID_MAX + the core's index.  When the first one is bound the kernel
+  * publishes the resource DtvUSBHID, which a kext matches on IOResources.
+  *
+@@ -754,7 +755,7 @@ static void dtv_usb_hid_deliver(void)
+ 	}
+ }
+ 
+-/* Bind the HID devices of one controller; the caller holds dtv_xhci_lock_for(idx). */
++/* Bind the HID interfaces of one controller; the caller holds dtv_xhci_lock_for(idx). */
+ static void dtv_usb_hid_attach_locked(uint32_t idx)
+ {
+ 	struct dtv_xhci *hc = &dtv_xhci_states[idx];
+diff --git a/iokit/Kernel/arm/dtv_xhci.c b/iokit/Kernel/arm/dtv_xhci.c
+index 3efe6bc..4458dcd 100644
+--- a/iokit/Kernel/arm/dtv_xhci.c
++++ b/iokit/Kernel/arm/dtv_xhci.c
+@@ -683,17 +683,29 @@ static void on_hid_report(struct dtv_xhci *x, uint32_t unit, uint64_t trb, uint3
+ 	doorbell(x, h->slot, h->dci);
+ }
+ 
+-/* A HID device left its port: forget it and disable its slot when no command is in flight. */
++/*
++ * A HID device left its port: forget one of its units.  The slot is disabled once, by the
++ * owner of the units that share it; a unit that only shares the slot never disables it, and
++ * nothing may use the slot once the device is gone.
++ */
+ static void hid_gone(struct dtv_xhci *x, uint32_t unit)
+ {
+ 	struct dtv_xhci_hid *h = &x->hid[unit];
+ 	uint32_t slot = h->slot;
++	bool owner = h->owner == unit;
+ 
+ 	h->present = false;
+ 	h->halted = false;
+-	x->ops->log(x->ctx, "dtv xhci: hid%u: port %u: device gone, slot %u%s\n", unit, h->port,
+-		    slot, x->cmd_pending ? " left enabled" : " disabled");
+-	if (x->cmd_pending) {
++	h->pending_count = 0; /* its configuration descriptor is stale */
++	if (owner) {
++		x->ops->log(x->ctx, "dtv xhci: hid%u: port %u: device gone, slot %u%s\n", unit,
++			    h->port, slot, x->cmd_pending ? " left enabled" : " disabled");
++	} else {
++		x->ops->log(x->ctx,
++			    "dtv xhci: hid%u: port %u: device gone, slot %u shared with hid%u\n",
++			    unit, h->port, slot, h->owner);
++	}
++	if (!owner || x->cmd_pending) {
+ 		return;
+ 	}
+ 	x->cmd_done = false;
+@@ -1990,14 +2002,23 @@ int dtv_xhci_msd_get_max_lun(struct dtv_xhci *x, uint8_t *max_lun)
+ 
+ /* ---- HID devices (the macOS route) ------------------------------------------------------ */
+ 
+-int dtv_xhci_find_hid(const uint8_t *cfg, size_t len, struct dtv_xhci_hid_desc *out)
++/*
++ * Scan cfg[from..len) for a complete HID interface (class 3, alternate setting 0, a report
++ * descriptor in its HID descriptor, an interrupt IN endpoint).  On success *out holds it and
++ * out->next_off the offset at which the walk for the interface that follows it resumes: the
++ * next interface descriptor, or where the walk stopped.  An interface with no interrupt IN
++ * endpoint or no report descriptor is skipped and the walk goes on after it; a malformed or
++ * cut descriptor stops the walk, never loops, never reads past len.  DTV_XHCI_OK, or
++ * DTV_XHCI_ENOTSUP.
++ */
++static int hid_scan_from(const uint8_t *cfg, size_t len, size_t from, struct dtv_xhci_hid_desc *out)
+ {
+ 	struct dtv_xhci_hid_desc found;
+-	size_t pos = 0;
++	size_t pos = from;
+ 	bool in_hid = false;
+ 	bool have_ep = false;
+ 
+-	if (cfg == NULL || out == NULL || len < 9u || cfg[0] < 9u || cfg[1] != DTV_USB_DT_CONFIG) {
++	if (from >= len) {
+ 		return DTV_XHCI_ENOTSUP;
+ 	}
+ 	memset(&found, 0, sizeof(found));
+@@ -2010,7 +2031,9 @@ int dtv_xhci_find_hid(const uint8_t *cfg, size_t len, struct dtv_xhci_hid_desc *
+ 		}
+ 		if (type == DTV_USB_DT_INTERFACE && blen >= 9u) {
+ 			if (in_hid && have_ep && found.report_desc_len != 0u) {
+-				break;
++				found.next_off = (uint32_t)pos;
++				*out = found;
++				return DTV_XHCI_OK;
+ 			}
+ 			/* U/§9.6.5: bInterfaceNumber 2, bAlternateSetting 3, class 5, subclass 6,
+ 			 * protocol 7. */
+@@ -2058,12 +2081,32 @@ int dtv_xhci_find_hid(const uint8_t *cfg, size_t len, struct dtv_xhci_hid_desc *
+ 		pos += blen;
+ 	}
+ 	if (in_hid && have_ep && found.report_desc_len != 0u) {
++		found.next_off = (uint32_t)pos;
+ 		*out = found;
+ 		return DTV_XHCI_OK;
+ 	}
+ 	return DTV_XHCI_ENOTSUP;
+ }
+ 
++int dtv_xhci_find_hid(const uint8_t *cfg, size_t len, struct dtv_xhci_hid_desc *out)
++{
++	if (cfg == NULL || out == NULL || len < 9u || cfg[0] < 9u || cfg[1] != DTV_USB_DT_CONFIG) {
++		return DTV_XHCI_ENOTSUP;
++	}
++	return hid_scan_from(cfg, len, 0u, out);
++}
++
++int dtv_xhci_find_hid_next(const uint8_t *cfg, size_t len, const struct dtv_xhci_hid_desc *prev,
++			   struct dtv_xhci_hid_desc *out)
++{
++	if (cfg == NULL || prev == NULL || out == NULL || len < 9u || cfg[0] < 9u ||
++	    cfg[1] != DTV_USB_DT_CONFIG) {
++		return DTV_XHCI_ENOTSUP;
++	}
++	/* By position, not by bInterfaceNumber: the walk resumes where prev was left. */
++	return hid_scan_from(cfg, len, prev->next_off, out);
++}
++
+ uint32_t dtv_xhci_hid_count(const struct dtv_xhci *x)
+ {
+ 	uint32_t i;
+@@ -2080,6 +2123,25 @@ uint32_t dtv_xhci_hid_count(const struct dtv_xhci *x)
+ 	return n;
+ }
+ 
++/* The rings a unit owns whatever its role: its interrupt IN ring and its report buffers. */
++static int hid_alloc_intr(struct dtv_xhci *x, struct dtv_xhci_hid *h)
++{
++	size_t size;
++	int rc = DTV_XHCI_OK;
++
++	if (h->intr.mem.va == NULL) {
++		size = (size_t)DTV_XHCI_TRB_BYTES * DTV_XHCI_HID_TRBS;
++		rc = dma_get(x, &h->intr.mem, size, natural_align(size));
++		h->intr.ntrbs = DTV_XHCI_HID_TRBS;
++	}
++	if (rc == DTV_XHCI_OK && h->reports.va == NULL) {
++		size = (size_t)DTV_XHCI_HID_REPORT_MAX * DTV_XHCI_HID_TRBS;
++		rc = dma_get(x, &h->reports, size, natural_align(size));
++	}
++	return rc;
++}
++
++/* The rings and contexts of a unit that owns its slot; a shared unit needs only hid_alloc_intr. */
+ static int hid_alloc(struct dtv_xhci *x, struct dtv_xhci_hid *h)
+ {
+ 	size_t size;
+@@ -2094,14 +2156,8 @@ static int hid_alloc(struct dtv_xhci *x, struct dtv_xhci_hid *h)
+ 		rc = dma_get(x, &h->ep0.mem, size, natural_align(size));
+ 		h->ep0.ntrbs = DTV_XHCI_EP0_TRBS;
+ 	}
+-	if (rc == DTV_XHCI_OK && h->intr.mem.va == NULL) {
+-		size = (size_t)DTV_XHCI_TRB_BYTES * DTV_XHCI_HID_TRBS;
+-		rc = dma_get(x, &h->intr.mem, size, natural_align(size));
+-		h->intr.ntrbs = DTV_XHCI_HID_TRBS;
+-	}
+-	if (rc == DTV_XHCI_OK && h->reports.va == NULL) {
+-		size = (size_t)DTV_XHCI_HID_REPORT_MAX * DTV_XHCI_HID_TRBS;
+-		rc = dma_get(x, &h->reports, size, natural_align(size));
++	if (rc == DTV_XHCI_OK) {
++		rc = hid_alloc_intr(x, h);
+ 	}
+ 	return rc;
+ }
+@@ -2133,6 +2189,7 @@ static int hid_configure_endpoint(struct dtv_xhci *x, struct dtv_xhci_hid *h)
+ 	       DTV_XHCI_EP_ESIT_LO((uint32_t)h->d.ep_mps * (burst + 1u));
+ 	to_device(x, x->in_ctx.va, x->in_ctx.size);
+ 	h->dci = dci;
++	h->ctx_entries = dci;
+ 	return command(x, x->in_ctx.bus,
+ 		       DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_CONFIGURE_EP) | DTV_XHCI_TRB_SLOT(h->slot),
+ 		       NULL, "configure hid endpoint");
+@@ -2156,6 +2213,8 @@ static int hid_bind(struct dtv_xhci *x, uint32_t unit, uint32_t port, uint32_t s
+ 	h->speed = speed;
+ 	h->halted = false;
+ 	h->desc_len = 0;
++	h->owner = unit; /* the first interface of a device owns its slot */
++	h->pending_count = 0;
+ 	x->attach_port = port;
+ 	x->attach_lost = false;
+ 
+@@ -2192,6 +2251,32 @@ static int hid_bind(struct dtv_xhci *x, uint32_t unit, uint32_t port, uint32_t s
+ 			rc = DTV_XHCI_ENOTSUP;
+ 		}
+ 	}
++	if (rc == DTV_XHCI_OK) {
++		/*
++		 * The interfaces that follow, kept by the owner while the configuration
++		 * descriptor is still in the control buffer: the requests below overwrite it.
++		 */
++		struct dtv_xhci_hid_desc cur = h->d;
++		struct dtv_xhci_hid_desc next;
++
++		while (h->pending_count < DTV_XHCI_HID_MAX - 1u &&
++		       dtv_xhci_find_hid_next((const uint8_t *)x->ctrl.va, cfg_got, &cur, &next) ==
++			   DTV_XHCI_OK) {
++			h->pending[h->pending_count++] = next;
++			cur = next;
++		}
++		if (h->pending_count == DTV_XHCI_HID_MAX - 1u &&
++		    dtv_xhci_find_hid_next((const uint8_t *)x->ctrl.va, cfg_got, &cur, &next) ==
++			DTV_XHCI_OK) {
++			/* More interfaces than this core has units: they can never bind. */
++			x->ops->log(
++			    x->ctx,
++			    "dtv xhci: %04x:%04x on port %u: HID interface %u and any after it "
++			    "stay unbound, this core binds at most %u interfaces of one device\n",
++			    (unsigned int)h->vid, (unsigned int)h->pid, port, next.interface,
++			    DTV_XHCI_HID_MAX);
++		}
++	}
+ 	if (rc == DTV_XHCI_OK) {
+ 		h->report_len = h->d.ep_mps;
+ 		rc = hid_configure_endpoint(x, h);
+@@ -2237,6 +2322,7 @@ static int hid_bind(struct dtv_xhci *x, uint32_t unit, uint32_t port, uint32_t s
+ 	if (rc != DTV_XHCI_OK) {
+ 		release_slot(x, slot, rc);
+ 		h->slot = 0;
++		h->pending_count = 0;
+ 		return rc;
+ 	}
+ 	for (i = 0; i < DTV_XHCI_HID_QUEUED; i++) {
+@@ -2257,6 +2343,219 @@ static int hid_bind(struct dtv_xhci *x, uint32_t unit, uint32_t port, uint32_t s
+ 	return DTV_XHCI_OK;
+ }
+ 
++/*
++ * Configure Endpoint for an interface that shares its device's slot (X/§4.6.6): A0 and the
++ * new DCI, and Context Entries the highest DCI in use on the slot once this endpoint is
++ * added (X/§6.2.2: a Configure Endpoint that drops Context Entries under an endpoint already
++ * running fails with a Context State Error).  The endpoint context is the unit's own
++ * interrupt IN ring, as in hid_configure_endpoint.
++ */
++static int hid_configure_shared(struct dtv_xhci *x, struct dtv_xhci_hid *h)
++{
++	uint32_t *icc = ctx_at(x, &x->in_ctx, 0);
++	struct dtv_xhci_hid *o = &x->hid[h->owner];
++	uint32_t dci = h->dci;
++	uint32_t entries = dci > o->ctx_entries ? dci : o->ctx_entries;
++	uint32_t burst = h->speed == DTV_XHCI_SPEED_HIGH ? h->d.ep_mult : 0u;
++	uint32_t *e;
++	int rc;
++
++	ring_reset(x, &h->intr);
++	memset(x->in_ctx.va, 0, x->in_ctx.size);
++	icc[DTV_XHCI_ICC_ADD] = (1u << 0) | (1u << dci);
++	fill_slot_for(in_slot(x), h->speed, h->port, entries);
++	e = in_ep(x, dci);
++	e[0] = DTV_XHCI_EP_INTERVAL(dtv_xhci_ep_interval(h->speed, h->d.ep_interval));
++	e[1] = DTV_XHCI_EP_CERR(3u) | DTV_XHCI_EP_TYPE(DTV_XHCI_EP_TYPE_INT_IN) |
++	       DTV_XHCI_EP_MAX_BURST(burst) | DTV_XHCI_EP_MPS(h->d.ep_mps);
++	e[2] = lo32(h->intr.mem.bus) | DTV_XHCI_EP_DCS;
++	e[3] = hi32(h->intr.mem.bus);
++	e[4] = DTV_XHCI_EP_AVG_TRB(h->report_len) |
++	       DTV_XHCI_EP_ESIT_LO((uint32_t)h->d.ep_mps * (burst + 1u));
++	to_device(x, x->in_ctx.va, x->in_ctx.size);
++	rc = command(x, x->in_ctx.bus,
++		     DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_CONFIGURE_EP) | DTV_XHCI_TRB_SLOT(h->slot),
++		     NULL, "configure hid endpoint");
++	if (rc == DTV_XHCI_OK) {
++		/* kept even if the interface is dropped after this: its endpoint stays
++		 * configured, and Context Entries may not go below it */
++		o->ctx_entries = entries;
++	}
++	return rc;
++}
++
++/*
++ * Bind one more interface of an already bound device into the free unit `unit`, sharing the
++ * slot, the default control endpoint and the output context of its owner (X/§4.5.1: one slot
++ * per device).  The unit keeps an interrupt IN ring and report buffers of its own.  There is
++ * no second SET_CONFIGURATION (U/§9.4.5: it would reset the endpoints already running).  On
++ * any failure but the device being gone, one line is logged and the interface is dropped: the
++ * owner and the interfaces already bound are left alone, and the slot is never disabled here.
++ */
++static int hid_bind_shared(struct dtv_xhci *x, uint32_t unit, uint32_t owner_unit,
++			   const struct dtv_xhci_hid_desc *d)
++{
++	struct dtv_xhci_hid *h = &x->hid[unit];
++	struct dtv_xhci_hid *o = &x->hid[owner_unit];
++	uint32_t slot = o->slot;
++	uint32_t dci = 2u * (d->ep_addr & 0x0fu) + 1u; /* X/§4.5.1: IN endpoint n is 2n+1 */
++	uint32_t got = 0;
++	uint32_t i;
++	int rc;
++
++	/* Sizes beyond this core's limits, as for the first interface of a device. */
++	if (d->ep_mps > DTV_XHCI_HID_REPORT_MAX || d->report_desc_len > DTV_XHCI_HID_DESC_MAX) {
++		x->ops->log(x->ctx,
++			    "dtv xhci: %04x:%04x on port %u: HID interface %u with a %u-byte "
++			    "endpoint and a %u-byte report descriptor, beyond this core's "
++			    "%u and %u\n",
++			    (unsigned int)o->vid, (unsigned int)o->pid, o->port, d->interface,
++			    d->ep_mps, d->report_desc_len, DTV_XHCI_HID_REPORT_MAX,
++			    DTV_XHCI_HID_DESC_MAX);
++		return DTV_XHCI_ENOTSUP;
++	}
++	/* Two interfaces with the same endpoint address are malformed: their events would
++	 * reach each other, for a unit is found by slot and DCI. */
++	for (i = 0; i < DTV_XHCI_HID_MAX; i++) {
++		if (x->hid[i].present && x->hid[i].slot == slot && x->hid[i].dci == dci) {
++			x->ops->log(x->ctx,
++				    "dtv xhci: %04x:%04x on port %u: HID interface %u has the "
++				    "endpoint 0x%02x of interface %u, malformed: dropped\n",
++				    (unsigned int)o->vid, (unsigned int)o->pid, o->port,
++				    d->interface, d->ep_addr, x->hid[i].d.interface);
++			return DTV_XHCI_ENOTSUP;
++		}
++	}
++	rc = hid_alloc_intr(x, h);
++	if (rc != DTV_XHCI_OK) {
++		x->ops->log(x->ctx,
++			    "dtv xhci: hid%u: port %u: interface %u not bound, error %d: dropped\n",
++			    unit, o->port, d->interface, rc);
++		return rc;
++	}
++	h->owner = owner_unit;
++	h->pending_count = 0;
++	h->port = o->port;
++	h->speed = o->speed;
++	h->slot = slot;
++	h->ep0_mps = o->ep0_mps;
++	h->vid = o->vid;
++	h->pid = o->pid;
++	h->d = *d;
++	h->dci = dci;
++	h->report_len = d->ep_mps;
++	h->halted = false;
++	h->desc_len = 0;
++	x->attach_port = o->port;
++	x->attach_lost = false;
++
++	rc = hid_configure_shared(x, h);
++	if (rc == DTV_XHCI_OK && !o->present) {
++		rc = DTV_XHCI_ENODEVICE; /* gone while the command ran: its slot is disabled */
++	}
++	if (rc == DTV_XHCI_OK && d->subclass == DTV_HID_SUBCLASS_BOOT) {
++		/* H/§7.2.6: as for the first interface, through the owner's ep0. */
++		rc = control_on(x, slot, &o->ep0, 0x21u, DTV_HID_REQ_SET_PROTOCOL,
++				DTV_HID_PROTOCOL_REPORT, d->interface, 0, NULL);
++		if (rc == DTV_XHCI_ESTALL) {
++			rc = DTV_XHCI_OK;
++		}
++	}
++	if (rc == DTV_XHCI_OK && !o->present) {
++		rc = DTV_XHCI_ENODEVICE;
++	}
++	if (rc == DTV_XHCI_OK) {
++		/* H/§7.2.4: as for the first interface; a STALL is allowed. */
++		rc = control_on(x, slot, &o->ep0, 0x21u, DTV_HID_REQ_SET_IDLE, 0, d->interface, 0,
++				NULL);
++		if (rc == DTV_XHCI_ESTALL) {
++			rc = DTV_XHCI_OK;
++		}
++	}
++	if (rc == DTV_XHCI_OK && !o->present) {
++		rc = DTV_XHCI_ENODEVICE;
++	}
++	if (rc == DTV_XHCI_OK) {
++		/* H/§7.1.1: GET_DESCRIPTOR of the report descriptor goes to the interface. */
++		rc = control_on(x, slot, &o->ep0, 0x81u, DTV_USB_REQ_GET_DESCRIPTOR,
++				(uint16_t)(DTV_USB_DT_HID_REPORT << 8), d->interface,
++				d->report_desc_len, &got);
++		if (rc == DTV_XHCI_OK && got == 0u) {
++			rc = DTV_XHCI_EIO;
++		}
++		if (rc == DTV_XHCI_OK) {
++			memcpy(h->desc, x->ctrl.va, got);
++			h->desc_len = (uint16_t)got;
++		}
++	}
++	x->attach_port = 0;
++	x->attach_lost = false;
++	if (rc != DTV_XHCI_OK) {
++		h->slot = 0;
++		if (rc == DTV_XHCI_ENODEVICE || !o->present) {
++			/* The device went away: hid_gone logged it and disabled the slot
++			 * once; nothing may use it now. */
++			return DTV_XHCI_ENODEVICE;
++		}
++		x->ops->log(x->ctx,
++			    "dtv xhci: hid%u: port %u: interface %u not bound, error %d: "
++			    "dropped\n",
++			    unit, o->port, d->interface, rc);
++		return rc;
++	}
++	if (!o->present) {
++		h->slot = 0;
++		return DTV_XHCI_ENODEVICE;
++	}
++	for (i = 0; i < DTV_XHCI_HID_QUEUED; i++) {
++		hid_queue_report(x, h);
++	}
++	h->reports_seen = 0;
++	h->errors_seen = 0;
++	h->generation = ++x->hid_generation;
++	h->present = true;
++	doorbell(x, slot, h->dci);
++	x->ops->log(
++	    x->ctx,
++	    "dtv xhci: hid%u: port %u %s %04x:%04x, slot %u, interface %u class 3/%u/%u, IN "
++	    "0x%02x %u B interval %u (dci %u), report descriptor %u bytes\n",
++	    unit, o->port, speed_name(o->speed), (unsigned int)h->vid, (unsigned int)h->pid, slot,
++	    h->d.interface, h->d.subclass, h->d.protocol, h->d.ep_addr, h->d.ep_mps,
++	    h->d.ep_interval, h->dci, h->desc_len);
++	return DTV_XHCI_OK;
++}
++
++/*
++ * Units have run out with interfaces still to bind: the interfaces left stay unbound, one log
++ * line, and they are not tried again at the next scan.  Called when no unit is free, after a
++ * bind that took the last one, and at the top of dtv_xhci_attach_hid.  Does nothing while a
++ * unit is free or nothing is left to bind.
++ */
++static void hid_units_exhausted(struct dtv_xhci *x)
++{
++	uint32_t left = 0;
++	uint32_t i;
++	bool free_unit = false;
++
++	for (i = 0; i < DTV_XHCI_HID_MAX; i++) {
++		if (!x->hid[i].present) {
++			free_unit = true;
++		} else if (x->hid[i].owner == i && x->hid[i].pending_count != 0u) {
++			left += x->hid[i].pending_count;
++		}
++	}
++	if (free_unit || left == 0u) {
++		return;
++	}
++	for (i = 0; i < DTV_XHCI_HID_MAX; i++) {
++		x->hid[i].pending_count = 0;
++	}
++	x->ops->log(x->ctx,
++		    "dtv xhci: %u HID interface(s) left unbound, every one of the %u units is "
++		    "bound\n",
++		    left, DTV_XHCI_HID_MAX);
++}
++
+ int dtv_xhci_attach_hid(struct dtv_xhci *x, uint32_t *unit_out)
+ {
+ 	uint32_t scan_port = 1u;
+@@ -2274,7 +2573,9 @@ int dtv_xhci_attach_hid(struct dtv_xhci *x, uint32_t *unit_out)
+ 		}
+ 	}
+ 	if (unit == DTV_XHCI_HID_MAX) {
+-		return DTV_XHCI_ENODEVICE; /* every unit bound */
++		/* Every unit is bound: the interfaces an owner still holds stay unbound. */
++		hid_units_exhausted(x);
++		return DTV_XHCI_ENODEVICE;
+ 	}
+ 	if (x->cmd_pending) {
+ 		rc = wait_flag(x, &x->cmd_done, DTV_XHCI_CMD_US);
+@@ -2283,6 +2584,42 @@ int dtv_xhci_attach_hid(struct dtv_xhci *x, uint32_t *unit_out)
+ 		}
+ 	}
+ 	(void)drain(x);
++
++	/* An owner with interfaces still to bind: bind the next one into the free unit.  A
++	 * failure but the device being gone drops that interface (hid_bind_shared logged one
++	 * line) and goes on to the next, then to the port scan below. */
++	for (;;) {
++		struct dtv_xhci_hid_desc d;
++		uint32_t owner = DTV_XHCI_HID_MAX;
++		uint32_t i;
++
++		for (i = 0; i < DTV_XHCI_HID_MAX; i++) {
++			if (x->hid[i].present && x->hid[i].owner == i &&
++			    x->hid[i].pending_count != 0u) {
++				owner = i;
++				break;
++			}
++		}
++		if (owner == DTV_XHCI_HID_MAX) {
++			break;
++		}
++		d = x->hid[owner].pending[0];
++		x->hid[owner].pending_count--;
++		memmove(&x->hid[owner].pending[0], &x->hid[owner].pending[1],
++			(size_t)x->hid[owner].pending_count * sizeof(x->hid[owner].pending[0]));
++		rc = hid_bind_shared(x, unit, owner, &d);
++		if (rc == DTV_XHCI_OK) {
++			if (unit_out != NULL) {
++				*unit_out = unit;
++			}
++			hid_units_exhausted(x); /* this bind may have taken the last unit */
++			return DTV_XHCI_OK;
++		}
++		if (rc == DTV_XHCI_ENODEVICE) {
++			return rc;
++		}
++	}
++
+ 	skip_port = x->msd_present ? x->msd_port : 0u;
+ 
+ 	while (scan_port <= x->max_ports) {
+@@ -2313,6 +2650,7 @@ int dtv_xhci_attach_hid(struct dtv_xhci *x, uint32_t *unit_out)
+ 		if (unit_out != NULL) {
+ 			*unit_out = unit;
+ 		}
++		hid_units_exhausted(x); /* this bind may have taken the last unit */
+ 		return DTV_XHCI_OK;
+ 	}
+ 	return saw_notsup ? DTV_XHCI_ENOTSUP : DTV_XHCI_ENODEVICE;
+diff --git a/iokit/Kernel/arm/dtv_xhci.h b/iokit/Kernel/arm/dtv_xhci.h
+index 1615f7e..e2c8027 100644
+--- a/iokit/Kernel/arm/dtv_xhci.h
++++ b/iokit/Kernel/arm/dtv_xhci.h
+@@ -247,9 +247,10 @@ extern "C" {
+ 
+ /*
+  * HID devices on their interrupt IN endpoints, for the macOS route only (H/ is the Device
+- * Class Definition for HID, version 1.11).  Each HID device gets a slot of its own, an
+- * interrupt IN ring with DTV_XHCI_HID_QUEUED Normal TRBs kept queued, and its report
+- * descriptor read once; each report is handed to x->hid_report.
++ * Class Definition for HID, version 1.11).  Each HID device gets a slot of its own and each of
++ * its HID interfaces a unit: the first interface owns the slot, the ones that follow share it
++ * and keep an interrupt IN ring with DTV_XHCI_HID_QUEUED Normal TRBs kept queued and their
++ * report descriptor read once; each report is handed to x->hid_report with the unit's index.
+  */
+ #define DTV_USB_DT_HID 0x21u			/* H/§6.2.1: HID descriptor */
+ #define DTV_USB_DT_HID_REPORT 0x22u		/* H/§6.2.2: report descriptor */
+@@ -257,7 +258,7 @@ extern "C" {
+ #define DTV_HID_REQ_SET_PROTOCOL 0x0bu		/* H/§7.2.6 */
+ #define DTV_HID_PROTOCOL_REPORT 1u		/* H/§7.2.6: wValue 1 is the report protocol */
+ #define DTV_HID_SUBCLASS_BOOT 1u		/* H/§4.2 */
+-#define DTV_XHCI_HID_MAX 4u			/* HID devices one controller binds */
++#define DTV_XHCI_HID_MAX 4u			/* HID interfaces one controller binds */
+ #define DTV_XHCI_HID_TRBS 16u			/* each interrupt IN ring, its Link TRB included */
+ #define DTV_XHCI_HID_QUEUED 8u			/* Normal TRBs kept queued on it */
+ #define DTV_XHCI_HID_REPORT_MAX 64u		/* the largest report (wMaxPacketSize) taken */
+@@ -327,9 +328,15 @@ struct dtv_xhci_hid_desc {
+ 	uint8_t ep_mult;	  /* wMaxPacketSize 12:11, additional transactions (high speed) */
+ 	uint16_t ep_mps;	  /* wMaxPacketSize 10:0 */
+ 	uint8_t ep_interval;	  /* bInterval */
++	uint32_t next_off;	  /* where the walk for the interface that follows this one
++				   * resumes in the configuration descriptor: by position, not
++				   * by bInterfaceNumber, which need not grow */
+ };
+ 
+-/* One bound HID device: its slot, its rings and its report descriptor. */
++/*
++ * One bound HID interface (a unit): the slot of its device, shared when the unit is not its
++ * owner, its own interrupt IN ring and its report descriptor.
++ */
+ struct dtv_xhci_hid {
+ 	bool present;
+ 	bool halted;	     /* its interrupt endpoint halted; dtv_xhci_hid_recover resets it */
+@@ -343,6 +350,14 @@ struct dtv_xhci_hid {
+ 	uint16_t vid;
+ 	uint16_t pid;
+ 	struct dtv_xhci_hid_desc d;
++	uint32_t owner;		/* the unit whose slot, ep0 and out_ctx this unit uses: its own
++				 * index when it owns them */
++	uint32_t pending_count; /* the interfaces of the same device still to bind, in order;
++				 * kept by the owner only, filled while its configuration
++				 * descriptor is in the control buffer */
++	struct dtv_xhci_hid_desc pending[DTV_XHCI_HID_MAX - 1u];
++	uint32_t ctx_entries; /* the slot's Context Entries, kept by the owner: the highest DCI
++			       * configured on it, by an interface that was then dropped too */
+ 	uint16_t desc_len; /* the report descriptor bytes read into desc */
+ 	uint8_t desc[DTV_XHCI_HID_DESC_MAX];
+ 	uint32_t reports_seen;
+@@ -461,7 +476,7 @@ struct dtv_xhci {
+ 	uint32_t xfer_errors;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
+-	/* The HID devices (the macOS route): set hid_report after dtv_xhci_start. */
++	/* The HID units (the macOS route): set hid_report after dtv_xhci_start. */
+ 	struct dtv_xhci_hid hid[DTV_XHCI_HID_MAX];
+ 	uint32_t hid_rejected[8]; /* ports found to hold no HID interface, until they change */
+ 	uint32_t hid_generation;
+@@ -560,19 +575,32 @@ uint32_t dtv_xhci_ep_interval(uint32_t speed, uint8_t binterval);
+ int dtv_xhci_find_hid(const uint8_t *cfg, size_t len, struct dtv_xhci_hid_desc *out);
+ 
+ /*
+- * Bind one more HID device: the first connected root port that no mass storage, no HID
+- * device and no earlier refusal holds; Enable Slot, Address Device, the descriptors,
+- * Configure Endpoint (interrupt IN), SET_CONFIGURATION, SET_PROTOCOL(report) for a boot
+- * device, SET_IDLE(0), GET_DESCRIPTOR(report), then its interrupt transfers queued.  *unit is
+- * the index in x->hid.  DTV_XHCI_ENODEVICE when no port is left to try, DTV_XHCI_ENOTSUP when
+- * the ports tried hold no HID interface.  Blocking, every wait bounded.
++ * The HID interface that follows `prev` in the same configuration descriptor: the walk
++ * resumes at prev->next_off, by position, not by bInterfaceNumber.  Same robustness as
++ * dtv_xhci_find_hid: a malformed or cut descriptor stops the walk, alternate settings other
++ * than 0 and interfaces with no interrupt IN endpoint or no report descriptor are skipped.
++ * DTV_XHCI_OK, or DTV_XHCI_ENOTSUP when none follows.
++ */
++int dtv_xhci_find_hid_next(const uint8_t *cfg, size_t len, const struct dtv_xhci_hid_desc *prev,
++			   struct dtv_xhci_hid_desc *out);
++
++/*
++ * Bind one more HID interface: first the next interface of a device already bound (its owner
++ * kept the descriptions while its configuration descriptor was in the control buffer), then
++ * the first connected root port that no mass storage, no HID unit and no earlier refusal
++ * holds; a device's first interface owns its slot (Enable Slot, Address Device, the
++ * descriptors, Configure Endpoint, SET_CONFIGURATION, SET_PROTOCOL(report) for a boot
++ * device, SET_IDLE(0), GET_DESCRIPTOR(report), its interrupt transfers queued), the ones that
++ * follow share the slot and skip the enumeration and SET_CONFIGURATION.  *unit is the index
++ * in x->hid.  DTV_XHCI_ENODEVICE when no port is left to try, DTV_XHCI_ENOTSUP when the
++ * ports tried hold no HID interface.  Blocking, every wait bounded.
+  */
+ int dtv_xhci_attach_hid(struct dtv_xhci *x, uint32_t *unit);
+ 
+-/* Reset the halted interrupt endpoints of the bound HID devices and queue their transfers. */
++/* Reset the halted interrupt endpoints of the bound HID units and queue their transfers. */
+ void dtv_xhci_hid_recover(struct dtv_xhci *x);
+ 
+-/* How many HID devices are bound. */
++/* How many HID units (interfaces) are bound. */
+ uint32_t dtv_xhci_hid_count(const struct dtv_xhci *x);
+ #endif
+ 
+-- 
+2.52.0
+

@@ -22,6 +22,7 @@ at offset X is at CPU `0x10_00000000 + X`: the `ranges` of that node is
 | ARM generic timer | `CNTFRQ_EL0`, `CNTV_*` | GIC **INTID 27** (DT PPI 11), virtual timer |
 | **SDHCI `sdio1` (microSD)** | **`0x10_00fff000`** | 0x260 host, IRQ SPI 273 (GIC INTID 305, level); second region `cfg` at `0x10_00fff400` (0x200); fixed clock 200 MHz; Linux driver `sdhci-brcmstb.c` |
 | Wi-Fi `sdio2` | `0x10_01100000` | SDHCI, IRQ SPI 274 |
+| GPIO `gio` | `0x10_7d508500`, 0x40 bytes | bank 0: DATA `+0x04`, IODIR `+0x08` (1 = input); line 20 is the power button, active low, line 28 the Wi-Fi's WL_REG_ON; parent interrupt on GIC SPI 244 |
 | Bluetooth `uarta` | `0x10_7d50c000` | `brcm,bcm7271-uart`, IRQ SPI 276 |
 | Firmware mailbox | `0x10_7c013880` | property tags / framebuffer |
 | **GPU (VideoCore VII, V3D 7.1)** | **`hub` `0x10_02000000`** (0x4000), `core0` `0x10_02008000` (0x6000), `sms` `0x10_02030800` (0x700) | `gpu@1002000000`, `brcm,2712-v3d`; IRQs SPI 250 and 249, level; power domain and reset in the PM block `0x10_7d200000`; clock from the firmware (`firmware_clocks` 5, over the mailbox), so nothing is known of it without `start4.elf` (Q56); read on the board before a driver trusts it (`docs/research/2026-12-06-gpu-through-mesa.md`) |
@@ -37,12 +38,13 @@ at offset X is at CPU `0x10_00000000 + X`: the `ranges` of that node is
 | Always-on GPIO (`gio_aon`) | `0x10_7d517c00` | 0x40; banks of 17 and 6 lines; `brcm,gpio-direct` |
 | SD pin control | `0x10_7d504100`, `0x10_7d510700` | pull-ups on `emmc_cmd`, `emmc_dat0` to `emmc_dat3`, `aon_gpio5` |
 | PCIe root complex 2 (`pcie2`, to RP1) | `0x10_00120000` | 0x9310; 4 lanes, generation 2; SPI 233 and 234; INTA to INTD on SPI 229 to 232 |
-| PCIe root complex 1 (`pcie1`) | `0x10_00110000` | 0x9310; disabled in the firmware's device tree |
+| PCIe root complex 1 (`pcie1`) | `0x10_00110000` | 0x9310; **1 lane, generation 2**; SPI 223 and 224, INTA to INTD on SPI 219 to 222; resets `rescal` and SW_INIT line **43**; `msi-parent = <&mip1>`; disabled in the firmware's device tree (`dtparam=pciex1` or a HAT+ enables it) — this is the FFC connector an NVMe disk plugs into |
 | PCIe root complex 0 (`pcie0`) | `0x10_00100000` | 0x9310; disabled in the firmware's device tree |
 | PCIe RESCAL reset | `0x10_00119500` | 0x10; START +0x00 bit 0, STATUS +0x08 bit 0 |
 | SW_INIT reset controller | `0x10_01504318` | 0x30; banks of 0x18 bytes; line 44 (the PCIe 2 bridge) is bank 1 bit 12 |
 | MSI-X block (`mip0`) | `0x10_00130000` | 0xc0; raises GIC SPIs 128 to 191, edge-triggered; MSI address `0xff_fffff000` |
 | PCIe 2 windows | outbound CPU `0x1f_00000000` to PCIe `0x0`; inbound PCIe `0x10_00000000` to CPU `0x0` (64 GiB), PCIe `0x0` to CPU `0x1f_00000000` (4 MiB), PCIe `0xff_fffff000` to CPU `0x10_00130000` (4 KiB) | from `ranges` and `dma-ranges` |
+| PCIe 1 windows | outbound PCIe `0x0` to CPU `0x1b_00000000` (0xffff_fffc bytes, ~4 GiB) and PCIe `0x4_00000000` to CPU `0x18_00000000` (12 GiB); inbound PCIe `0x10_00000000` to CPU `0x0` (**64 GiB**: a bus master addresses RAM at cpu-phys + `0x10_00000000`) and PCIe `0xff_fffff000` to CPU `0x10_00131000` (4 KiB, MIP1) | from `ranges` and `dma-ranges` (`bcm2712.dtsi:576-586`); the inbound window is what `dtv_nvme_pci.c` programs for an NVMe disk |
 
 !!! note "RP1 is not needed for the first boot"
     The **debug UART, HDMI, microSD, Wi-Fi and Bluetooth are on BCM2712**. The **USB-A ports,

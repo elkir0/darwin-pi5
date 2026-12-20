@@ -163,6 +163,16 @@ def test_air_host_depth_and_stencil(llvm_as_bin: str, tmp_path: Path) -> None:
     assert "THE STENCIL TEST DISCARDS AND THE STENCIL WRITE LANDS" in out, out
 
 
+@pytest.mark.parametrize("stand_in", ["0", "1"])
+def test_air_host_stencil_only(llvm_as_bin: str, tmp_path: Path, stand_in: str) -> None:
+    """A Stencil8 attachment, made as such and made as the V3D has to: in a format with a depth."""
+    bc = _assemble(llvm_as_bin, "bufcolor", tmp_path)
+    res = _run_air_test(["--draw-stencil", bc, "bufcolor"], env={"RWA_NO_STENCIL8": stand_in})
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    assert "draw-stencil: 0 of 5 checks failed" in out, out
+
+
 def test_air_host_indexed_draw(llvm_as_bin: str, tmp_path: Path) -> None:
     bc = _assemble(llvm_as_bin, "rt2uint", tmp_path)
     res = _run_air_test(["--draw-index", bc, "rt2uint"])
@@ -243,6 +253,7 @@ def test_air_host_image_write_rgba32f(
     res = _run_air_test(["--dispatch-image", bc, "image_write", "125"])
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
+    assert "the kernel writes textures 0x1\n" in out, out
     assert "texel (0, 0): 0.25 0.5 0.75 1" in out, out
     assert "texel (3, 3): 0.25 0.5 0.75 1" in out, out
 

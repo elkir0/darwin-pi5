@@ -34,7 +34,8 @@ References and prior art
 - UniXNU/XnuPrelink (BSD-2-Clause-Patent): patches 0037 and 0038
 - yzddmr6/onepluspad-2pro-macos (APSL-2.0 patches): patches 0137 to 0140
 - Cam396/ProjectMalum (MIT): code and fixes credited in the files that use them,
-  Mesa patches 0011 to 0014 among them
+  Mesa patches 0011 to 0014 and the drivers of kexts/DtvGraphics/ among them
+- Cosmo/pectin (MIT), through Project Malum: the Wi-Fi driver
 - oosexgang/hakios-xnu-kernel (MIT + APSL-2.0): tools/gpu/air/ (MIT) and
   tools/gpu/metal/ (APSL-2.0; its air_metal.h MIT) are imported from it and patch
   0071 is ported from it (APSL-2.0), with HakiOS's notices kept

@@ -1315,6 +1315,26 @@ def test_qemu_argv_with_input_devices(tmp_path: Path) -> None:
     assert with_input[with_input.index("-nic") + 1] == "none"
 
 
+def test_qemu_argv_with_nvme_disk(tmp_path: Path) -> None:
+    common = {
+        "loader": tmp_path / "loader8.img",
+        "payload": tmp_path / "payload.bin",
+        "dtb": tmp_path / "virt.dtb",
+        "sock": tmp_path / "uart.sock",
+        "mem": 4,
+        "smp": 1,
+    }
+    nvme = tmp_path / "nvme.img"
+    plain = qemu_argv(**common)
+    argv = qemu_argv(**common, nvme_disk=nvme)
+    assert not any(word.startswith("nvme,") for word in plain)
+    assert plain[plain.index("-M") + 1] == "virt,gic-version=2"
+    assert argv[argv.index("-M") + 1] == "virt,gic-version=2,highmem=on"
+    assert f"file={nvme},if=none,id=nvmedisk,format=raw,cache=writeback" in argv
+    assert "nvme,drive=nvmedisk,serial=dtv" in argv
+    assert not any("xhci" in word for word in argv)
+
+
 def test_qemu_argv_with_input_and_usb_disk_has_one_controller(tmp_path: Path) -> None:
     usb = tmp_path / "ssd.img"
     argv = qemu_argv(

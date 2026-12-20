@@ -60,7 +60,8 @@ check(bool cond, const char *fmt, ...)
 }
 
 /* Tracked host contiguous allocations (simulates physical addresses). */
-#define MAX_ALLOCS 32u
+/* (the page table and its like, and the pool of binner overflow BOs) */
+#define MAX_ALLOCS (DTV_V3D_OVERFLOW_COUNT + 32u)
 
 struct fake_alloc {
 	bool     active;
@@ -201,8 +202,8 @@ struct fake_gpu {
 	uint32_t ct1cs, ct1ca, ct1ea, ct1ra;
 	uint32_t pcs, bfc, rfc, err_stat;
 	uint32_t ptb_bpoa, ptb_bpos;
-	uint32_t bpoa_log[16];
-	uint32_t bpos_log[16];
+	uint32_t bpoa_log[DTV_V3D_OVERFLOW_COUNT + 2u];
+	uint32_t bpos_log[DTV_V3D_OVERFLOW_COUNT + 2u];
 	uint32_t overflow_supply_count;
 
 	bool     bin_running;
@@ -242,6 +243,17 @@ struct fake_gpu {
 	bool     tfu_hang;
 	uint32_t tfu_rst_polls;
 	uint32_t tfu_rst_count;
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+	/* The TFU's job of a present: the fake does the blit through the page table when the
+	 * job ends, into g_fake_ram, and a texel whose page is not mapped (or, for the
+	 * destination, not writable) is an MMU violation, as on the device. */
+	bool     tfu_blit;         /* do the blit at the job's end */
+	uint32_t tfu_blits;        /* blits the fake completed */
+	uint32_t tfu_faults;       /* MMU violations the fake raised on a blit */
+	bool     tfu_reset_stuck;  /* TFURST never clears */
+	bool     tfu_core_in_flight; /* the fake raises a core interrupt beside the TFU */
+	uint32_t tfu_busy_refused; /* a present asked for while the TFU was busy */
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 
 	/* --- CSD state (the macOS variant's compute dispatches) --- */
 	uint32_t csd_cfg[8];        /* QUEUED_CFG0..7 as last written */
@@ -267,6 +279,140 @@ struct fake_gpu {
 	uint32_t wait_block_hub_unmasked[16];
 	uint32_t wait_block_recorded;
 };
+
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+/*
+ * The RAM the presents copy from and to: FAKE_RAM_PAGES pages of 4 KiB from PFN
+ * FAKE_RAM_PFN, a word array the tests fill and check.  The console's frame of the board
+ * is at 0x3f400000 (dtv gpu: fb BO handle=1 ... phys=0x3f400000 1920x1080 stride=7680).
+ */
+#define FAKE_RAM_PFN     0x80000u
+#define FAKE_RAM_PAGES   8192u
+#define FAKE_FB_PFN      0x3f400u   /* 0x3f400000 >> 12 */
+#define FAKE_FB_PAGES    2025u      /* 1920 * 1080 * 4 = 8294400 bytes, in 4 KiB pages */
+#define PRESENT_WIDTH    1920u
+#define PRESENT_HEIGHT   1080u
+#define PRESENT_STRIDE   7680u
+#define PRESENT_BYTES    8294400u
+static uint32_t g_fake_ram[FAKE_RAM_PAGES][DTV_V3D_PAGE_SIZE / 4u];
+
+/* The cache model of a present's source.  The processor writes a surface's words through
+ * a cached mapping: what it wrote is in the cache, and RAM has the lines the cache wrote
+ * back.  g_fake_stale holds RAM's copy while the test holds the written one in g_fake_ram:
+ * a line (64 bytes, the Cortex-A76's) that is dirty is read by the GPU as it was before
+ * the write, until the core cleans it.  The fake's clean op clears the dirty lines over
+ * exactly the bytes it is asked for; a dirty line outside them stays dirty. */
+#define FAKE_CLINE         64u
+#define FAKE_CLINES        ((uint64_t)FAKE_RAM_PAGES * DTV_V3D_PAGE_SIZE / FAKE_CLINE)
+static uint8_t g_fake_dirty[FAKE_CLINES];    /* 1: the cache's copy is newer than RAM's */
+static uint32_t *g_fake_stale;               /* RAM's copy of the window, word for word */
+static uint64_t g_fake_cleans;               /* clean calls */
+static uint64_t g_fake_clean_bytes;          /* bytes the core asked to clean */
+static uint64_t g_fake_stale_reads;          /* texels the GPU read from a dirty line */
+
+static uint32_t
+fake_ram_word(uint32_t pfn, uint32_t off)
+{
+	uint32_t idx = pfn - FAKE_RAM_PFN;
+	uint64_t byte = (uint64_t)idx * DTV_V3D_PAGE_SIZE + (off & ~3u);
+	uint64_t line = byte / FAKE_CLINE;
+
+	if (idx >= FAKE_RAM_PAGES || g_fake_stale == NULL) {
+		return 0u;
+	}
+	if (g_fake_dirty[line] != 0u) {
+		/* What the GPU would read: RAM's, not the cache's. */
+		g_fake_stale_reads++;
+		return g_fake_stale[byte / 4u];
+	}
+	return g_fake_ram[idx][off / 4u];
+}
+
+/* The page of RAM at pfn, or NULL when pfn is outside the window. */
+static uint32_t *
+fake_ram_page(uint32_t pfn)
+{
+	if (pfn < FAKE_RAM_PFN || pfn >= FAKE_RAM_PFN + FAKE_RAM_PAGES) {
+		return NULL;
+	}
+	return g_fake_ram[pfn - FAKE_RAM_PFN];
+}
+
+/*
+ * The TFU's blit of a present, done through the page table as the unit does it: each
+ * texel is read through the PTE of its address and written through the PTE of the
+ * destination's.  A source page that is not mapped, or a destination page that is not
+ * mapped or not writable, is what the MMU refuses on the device: the job stops there with
+ * a violation (PTI for an invalid entry, WRV for a write through a read-only one), and
+ * the destination keeps what it had.  The ICFG must be one the fake knows.
+ */
+static void
+fake_tfu_blit(struct fake_gpu *fg)
+{
+	const struct dtv_v3d_hw *hw = fg->hw;
+	uint32_t *pt;
+	uint32_t width = fg->tfu_ios & 0xffffu;
+	uint32_t height = fg->tfu_ios >> 16;
+	uint32_t src_px = fg->tfu_iis;
+	uint32_t dst_px = (fg->tfu_ioc >> DTV_V3D_TFU_IOC_STRIDE_SHIFT) & 0xffffu;
+	uint32_t otype = (fg->tfu_icfg >> DTV_V3D_TFU_ICFG_OTYPE_SHIFT) & 0xffu;
+
+	if (hw == NULL || hw->pt.virt == NULL) {
+		return;
+	}
+	pt = (uint32_t *)hw->pt.virt;
+	/* Only the two encodings this driver writes: a blit of a present (the one Project
+	 * Malum's uses on the board) and the R32F copy of dtv_v3d_hw_tfu_copy().  Anything
+	 * else is refused as an unsupported job would be. */
+	if ((fg->tfu_icfg & DTV_V3D_TFU_ICFG_IOC) == 0u ||
+	    (otype != DTV_V3D_TFU_BLIT_OTYPE && otype != DTV_V3D_TEX_FMT_R32F)) {
+		check(false, "TFU blit: ICFG 0x%08x is not an encoding this driver writes",
+		    fg->tfu_icfg);
+		fg->tfu_faults++;
+		fg->hub_int_sts |= DTV_V3D_HUB_IRQ_MMU_PTI;
+		return;
+	}
+	for (uint32_t y = 0u; y < height; y++) {
+		for (uint32_t x = 0u; x < width; x++) {
+			uint32_t sva = fg->tfu_iia + 4u * (y * src_px + x);
+			uint32_t dva = fg->tfu_ioa + 4u * (y * dst_px + x);
+			uint32_t spte = pt[sva >> DTV_V3D_PAGE_SHIFT];
+			uint32_t dpte = pt[dva >> DTV_V3D_PAGE_SHIFT];
+			uint32_t *sp, *dp;
+
+			if ((spte & DTV_V3D_PTE_VALID) == 0u) {
+				fg->mmu_vio_id = 0x7cu; /* TFU, L/drivers/gpu/drm/v3d/v3d_irq.c:196 */
+				fg->mmu_vio_addr = sva >> ((hw->va_width > 32u) ? (hw->va_width - 32u) : 0u);
+				fg->hub_int_sts |= DTV_V3D_HUB_IRQ_MMU_PTI;
+				fg->tfu_faults++;
+				return;
+			}
+			if ((dpte & DTV_V3D_PTE_VALID) == 0u || (dpte & DTV_V3D_PTE_WRITEABLE) == 0u) {
+				fg->mmu_vio_id = 0x7cu;
+				fg->mmu_vio_addr = dva >> ((hw->va_width > 32u) ? (hw->va_width - 32u) : 0u);
+				fg->hub_int_sts |= (dpte & DTV_V3D_PTE_VALID) == 0u ?
+				    DTV_V3D_HUB_IRQ_MMU_PTI : DTV_V3D_HUB_IRQ_MMU_WRV;
+				fg->tfu_faults++;
+				return;
+			}
+			sp = fake_ram_page((spte & 0x0fffffffu));
+			dp = fake_ram_page((dpte & 0x0fffffffu));
+			if (sp == NULL || dp == NULL) {
+				/* A page the fake holds no RAM for: not the device's answer, but a test
+				 * that mapped something it did not mean to. */
+				check(false, "TFU blit: PTE names a page outside the fake's RAM (sva 0x%x dva 0x%x)",
+				    sva, dva);
+				fg->tfu_faults++;
+				return;
+			}
+			/* The source through the cache model, the destination in RAM: the console's
+			 * frame is not cached (the processor draws the cursor on it right after). */
+			dp[(dva & 0xfffu) / 4u] = fake_ram_word((spte & 0x0fffffffu), sva & 0xfffu);
+		}
+	}
+	fg->tfu_blits++;
+}
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 
 static void
 fake_record_event(struct fake_gpu *fg, enum fake_evt_kind kind, uint32_t reg_or_tag, uint32_t val)
@@ -606,6 +752,18 @@ fake_read32(void *ctx, uintptr_t base, uint32_t off)
 				} else {
 					uint32_t cvtct = (fg->tfu_cs & DTV_V3D_TFU_CS_CVTCT_MASK) >>
 					    DTV_V3D_TFU_CS_CVTCT_SHIFT;
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+					uint32_t faults = fg->tfu_faults;
+
+					if (fg->tfu_blit) {
+						fake_tfu_blit(fg);
+					}
+					if (fg->tfu_faults != faults) {
+						/* A violation aborts the job: it never completes, and the unit
+						 * stays busy until its reset. */
+						break;
+					}
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 					cvtct = (cvtct + 1u) & 0xffu;
 					fg->tfu_cs = (fg->tfu_cs &
 					    ~(DTV_V3D_TFU_CS_CVTCT_MASK | DTV_V3D_TFU_CS_BUSY)) |
@@ -857,6 +1015,12 @@ fake_write32(void *ctx, uintptr_t base, uint32_t off, uint32_t val)
 				fg->tfu_running = false;
 				fg->tfu_rst_polls = 1u;
 				fg->tfu_rst_count++;
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+				if (fg->tfu_reset_stuck) {
+					/* The unit never comes out of its reset. */
+					fg->tfu_rst_polls = 0xffffffffu;
+				}
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 			}
 			break;
 		case DTV_V3D_TFU_SU:    fg->tfu_su = val; break;
@@ -931,7 +1095,7 @@ fake_write32(void *ctx, uintptr_t base, uint32_t off, uint32_t val)
 		case DTV_V3D_PTB_BPOS:
 			fg->ptb_bpos = val;
 			if (val != 0u && fg->bin_waiting_oom) {
-				if (fg->overflow_supply_count < 16u) {
+				if (fg->overflow_supply_count < DTV_V3D_OVERFLOW_COUNT + 2u) {
 					fg->bpoa_log[fg->overflow_supply_count] = fg->ptb_bpoa;
 					fg->bpos_log[fg->overflow_supply_count] = val;
 				}
@@ -1185,6 +1349,17 @@ fake_wait_block(void *ctx)
 		fg->tfu_cs = (fg->tfu_cs &
 		    ~(DTV_V3D_TFU_CS_CVTCT_MASK | DTV_V3D_TFU_CS_BUSY)) |
 		    (cvtct << DTV_V3D_TFU_CS_CVTCT_SHIFT);
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+		uint32_t faults = fg->tfu_faults;
+
+		if (fg->tfu_blit) {
+			fake_tfu_blit(fg);
+		}
+		if (fg->tfu_faults != faults) {
+			/* A violation aborts the job: it never completes. */
+			return true;
+		}
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 		fg->tfu_running = false;
 		fg->tfu_polls_left = 0u;
 		if ((fg->tfu_icfg & DTV_V3D_TFU_ICFG_IOC) != 0u) {
@@ -1699,7 +1874,7 @@ test_jobs(void)
 	    fg.bpos_log[1] == DTV_V3D_OVERFLOW_BYTES,
 	    "OOM job: 256 KiB written to PTB_BPOS each time");
 
-	/* 5d: Binner OOM exhaustion (5 > 4 overflow BOs). */
+	/* 5d: Binner OOM exhaustion (one more than the pool holds). */
 	fg.bin_oom_remaining = DTV_V3D_OVERFLOW_COUNT + 1u;
 	fg.overflow_supply_count = 0u;
 	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
@@ -2741,6 +2916,988 @@ test_csd(const struct dtv_v3d_ops *ops, const char *mode)
 }
 #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+
+/* --------------------------------------------------------------------------
+ * Scenario 12: The TFU job of a present (dtvfbgpu=1) and the table of its sources
+ *
+ * A source is a fake descriptor: a run of page numbers in the fake's RAM, which a test
+ * can move or reuse, with a reference count the table must balance.  The fake does the
+ * blit through the page table at the job's end (fake_tfu_blit), so a wrong address, a
+ * wrong stride or a wrong size is a wrong frame or a violation, and a blit whose source
+ * was not cleaned is caught by the fake's cache model (fake_tfu_blit reads only what was
+ * cleaned: see 12f).
+ * -------------------------------------------------------------------------- */
+
+/* A fake IOSurface: npages pages from base_pfn and a reference count.  Its lines in the
+ * cache model (g_fake_dirty) are shared with the fake's RAM, like the pages themselves. */
+struct fake_surface {
+	uint32_t base_pfn;
+	uint32_t npages;
+	uint32_t refs;
+	bool     bad_pages;
+	bool     freed;        /* the descriptor was freed: its address may be reused */
+};
+
+static uint64_t
+fake_surface_phys(void *ctx, void *source, uint64_t offset, uint64_t *seg_len)
+{
+	struct fake_surface *fs = (struct fake_surface *)source;
+
+	(void)ctx;
+	if (fs->bad_pages || fs->freed) {
+		*seg_len = 0u;
+		return 0u;
+	}
+	*seg_len = (uint64_t)fs->npages * DTV_V3D_PAGE_SIZE - offset;
+	return ((uint64_t)fs->base_pfn << DTV_V3D_PAGE_SHIFT) + offset;
+}
+
+static bool
+fake_surface_pfns(void *ctx, void *source, uint32_t npages, uint32_t *pfns)
+{
+	struct fake_surface *fs = (struct fake_surface *)source;
+
+	(void)ctx;
+	if (npages != fs->npages || fs->bad_pages || fs->freed) {
+		return false;
+	}
+	for (uint32_t i = 0u; i < npages; i++) {
+		if (fs->base_pfn + i >= DTV_V3D_PTE_PFN_LIMIT) {
+			return false;
+		}
+		pfns[i] = fs->base_pfn + i;
+	}
+	return true;
+}
+
+static void
+fake_surface_retain(void *ctx, void *source)
+{
+	(void)ctx;
+	((struct fake_surface *)source)->refs++;
+}
+
+static void
+fake_surface_release(void *ctx, void *source)
+{
+	(void)ctx;
+	((struct fake_surface *)source)->refs--;
+}
+
+static uint32_t *g_fake_pages;     /* the page list the table is filling */
+static uint32_t g_fake_pages_live; /* how many the table holds at once */
+
+static uint32_t *
+fake_surface_alloc_pages(void *ctx, uint32_t npages)
+{
+	(void)ctx;
+	if (g_fake_pages != NULL) {
+		check(false, "source table: a second page list while one is held");
+		return NULL;
+	}
+	g_fake_pages_live++;
+	g_fake_pages = (uint32_t *)calloc(npages, sizeof(uint32_t));
+	return g_fake_pages;
+}
+
+static void
+fake_surface_free_pages(void *ctx, uint32_t *pages, uint32_t npages)
+{
+	(void)ctx;
+	(void)npages;
+	if (pages != NULL) {
+		if (pages != g_fake_pages) {
+			check(false, "source table: a page list freed that it did not allocate");
+		}
+		free(pages);
+		g_fake_pages = NULL;
+		g_fake_pages_live--;
+	}
+}
+
+/* The core's clean op, as the kernel's clean_dcache64 does: every 64-byte line over
+ * [offset, offset + size) reaches RAM (the written words are already there: the test put
+ * them in place; the stale copy is forgotten) and nothing else does.  Returns the bytes. */
+static uint64_t
+fake_surface_clean(void *ctx, void *source, uint64_t offset, uint64_t size)
+{
+	struct fake_surface *fs = (struct fake_surface *)source;
+	uint64_t from = (uint64_t)(fs->base_pfn - FAKE_RAM_PFN) * DTV_V3D_PAGE_SIZE + offset;
+	uint64_t to = from + size;
+
+	(void)ctx;
+	g_fake_cleans++;
+	g_fake_clean_bytes += size;
+	if (offset + size > (uint64_t)fs->npages * DTV_V3D_PAGE_SIZE) {
+		check(false, "source table: a clean past the source (%llu + %llu > %llu)",
+		    (unsigned long long)offset, (unsigned long long)size,
+		    (unsigned long long)((uint64_t)fs->npages * DTV_V3D_PAGE_SIZE));
+		return 0u;
+	}
+	for (uint64_t line = from / FAKE_CLINE; line * FAKE_CLINE < to; line++) {
+		/* RAM now has what the cache wrote (g_fake_ram holds it): the stale copy is
+		 * forgotten.  A line outside [from, to) stays dirty. */
+		g_fake_dirty[line] = 0u;
+	}
+	return size;
+}
+
+static const struct dtv_v3d_source_ops g_fake_surface_ops = {
+	fake_surface_phys,
+	fake_surface_clean,
+	fake_surface_pfns,
+	fake_surface_retain,
+	fake_surface_release,
+	fake_surface_alloc_pages,
+	fake_surface_free_pages,
+};
+
+/* What WindowServer writing a frame does: RAM keeps the old frame (g_fake_stale), the
+ * new one is the cache's (g_fake_ram), and every line of the surface is dirty.  The GPU
+ * will read the old frame from a dirty line until the core cleans it. */
+static void
+fake_surface_write(struct fake_surface *fs, uint32_t frame)
+{
+	uint64_t base = (uint64_t)(fs->base_pfn - FAKE_RAM_PFN) * DTV_V3D_PAGE_SIZE;
+
+	for (uint32_t p = 0u; p < fs->npages; p++) {
+		uint32_t *page = fake_ram_page(fs->base_pfn + p);
+
+		if (page == NULL) {
+			check(false, "test: surface page %u outside the fake's RAM", fs->base_pfn + p);
+			return;
+		}
+		for (uint32_t i = 0u; i < DTV_V3D_PAGE_SIZE / 4u; i++) {
+			g_fake_stale[(base + (uint64_t)p * DTV_V3D_PAGE_SIZE) / 4u + i] = page[i];
+			page[i] = frame ^ (p << 16) ^ i;
+		}
+	}
+	for (uint64_t line = base / FAKE_CLINE;
+	    line * FAKE_CLINE < base + (uint64_t)fs->npages * DTV_V3D_PAGE_SIZE; line++) {
+		g_fake_dirty[line] = 1u;
+	}
+}
+
+/* What the processor's copy reads: the cache's copy (it shares the CPU's caches). */
+static uint32_t
+fake_cpu_word(struct fake_surface *fs, uint64_t off)
+{
+	return fake_ram_page(fs->base_pfn + (uint32_t)(off / DTV_V3D_PAGE_SIZE))
+	    [(off % DTV_V3D_PAGE_SIZE) / 4u];
+}
+
+/* The frame in the console against a surface's, texel for texel (what the CPU wrote):
+ * the surface's rows are src_stride bytes apart, the console's PRESENT_STRIDE. */
+static uint32_t
+fake_frame_mismatches_stride(struct fake_surface *fs, uint32_t fb_pfn, uint32_t src_stride)
+{
+	uint32_t bad = 0u;
+
+	for (uint32_t y = 0u; y < PRESENT_HEIGHT; y++) {
+		for (uint32_t x = 0u; x < PRESENT_WIDTH; x++) {
+			uint64_t soff = (uint64_t)y * src_stride + 4u * x;
+			uint64_t doff = (uint64_t)y * PRESENT_STRIDE + 4u * x;
+			uint32_t *dp = fake_ram_page(fb_pfn + (uint32_t)(doff / DTV_V3D_PAGE_SIZE));
+
+			if (dp[(doff % DTV_V3D_PAGE_SIZE) / 4u] != fake_cpu_word(fs, soff)) {
+				bad++;
+			}
+		}
+	}
+	return bad;
+}
+
+static uint32_t
+fake_frame_mismatches(struct fake_surface *fs, uint32_t fb_pfn)
+{
+	return fake_frame_mismatches_stride(fs, fb_pfn, PRESENT_STRIDE);
+}
+
+/* One present through the core, as DtvV3D::present() does it (without the locks: the
+ * host has one thread): the source table, the clean, the blit. */
+static int
+fake_present(struct dtv_v3d_hw *hw, struct fake_surface *fs, uint32_t fb_gpu, bool *hit)
+{
+	return dtv_v3d_hw_present(hw, &g_fake_surface_ops, NULL, fs,
+	    (uint64_t)fs->npages * DTV_V3D_PAGE_SIZE, 0u, PRESENT_STRIDE, PRESENT_WIDTH,
+	    PRESENT_HEIGHT, fb_gpu, PRESENT_STRIDE, hit, NULL, NULL, NULL);
+}
+
+static void
+test_present_blit(const struct dtv_v3d_ops *ops, const char *mode)
+{
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	struct fake_surface fb, s[5];
+	uint32_t fb_gpu = 0u;
+	bool hit = false;
+	int rc;
+
+	g_fake_stale = (uint32_t *)calloc((size_t)FAKE_RAM_PAGES * DTV_V3D_PAGE_SIZE / 4u,
+	    sizeof(uint32_t));
+	g_fake_cleans = 0u;
+	g_fake_clean_bytes = 0u;
+	g_fake_stale_reads = 0u;
+	memset(g_fake_dirty, 0, sizeof(g_fake_dirty));
+	memset(g_fake_ram, 0, sizeof(g_fake_ram));
+
+	fake_gpu_init(&fg);
+	fg.hw = &hw; /* the fake's blit reads the page table */
+	rc = dtv_v3d_hw_start(&hw, ops, &fg, &g_fake_bases);
+	check(rc == DTV_V3D_OK, "present (%s): start succeeds", mode);
+
+	/* The console's frame: mapped once, as DtvV3D::start() maps it (the framebuffer BO). */
+	memset(&fb, 0, sizeof(fb));
+	/* At the top of the fake's window of RAM; its real address is 0x3f400000 on the board. */
+	fb.base_pfn = FAKE_RAM_PFN + FAKE_RAM_PAGES - FAKE_FB_PAGES;
+	fb.npages = FAKE_FB_PAGES;
+	{
+		uint32_t npages = 0u;
+
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &fb, PRESENT_BYTES,
+		    &fb_gpu, &npages, &hit);
+		check(rc == DTV_V3D_OK && !hit && npages == FAKE_FB_PAGES && fb.refs == 1,
+		    "present (%s): the console's frame is in the table, retained by it", mode);
+	}
+	check(hw.present_maps == 1u && hw.present_hits == 0u && hw.sources[0].in_use &&
+	    hw.sources[0].source == &fb,
+	    "present (%s): ... the table's first entry, one map and no hit", mode);
+
+	/* --- 12a: One frame by the TFU: the registers, in order, with the blit's ICFG. --- */
+	memset(s, 0, sizeof(s));
+	s[0].base_pfn = FAKE_RAM_PFN;
+	s[0].npages = FAKE_FB_PAGES;
+	fake_surface_write(&s[0], 0x11111111u);
+	fg.event_count = 0u;
+	fg.tfu_blit = true;
+	rc = fake_present(&hw, &s[0], fb_gpu, &hit);
+	check(rc == DTV_V3D_OK && !hit, "present (%s): a frame copied by the TFU", mode);
+	check(fg.tfu_blits == 1u && fg.tfu_faults == 0u, "present (%s): the blit ran, no violation",
+	    mode);
+	check(fg.tfu_iia != 0u && (fg.tfu_iia & 63u) == 0u && fg.tfu_iis == PRESENT_WIDTH,
+	    "present (%s): IIA is the source's mapping, IIS its stride in texels (%u)", mode,
+	    PRESENT_WIDTH);
+	check(fg.tfu_ioa == fb_gpu && (fg.tfu_ioc >> DTV_V3D_TFU_IOC_STRIDE_SHIFT) == PRESENT_WIDTH,
+	    "present (%s): IOA the console's frame, IOC its stride", mode);
+	check(fg.tfu_ios == ((PRESENT_HEIGHT << 16) | PRESENT_WIDTH),
+	    "present (%s): IOS is (height << 16) | width: 0x%08x", mode, fg.tfu_ios);
+	check(fg.tfu_icfg == ((DTV_V3D_TFU_BLIT_OTYPE << DTV_V3D_TFU_ICFG_OTYPE_SHIFT) |
+	    DTV_V3D_TFU_ICFG_IOC),
+	    "present (%s): ICFG is the blit's (otype %u, IOC): 0x%08x", mode, DTV_V3D_TFU_BLIT_OTYPE,
+	    fg.tfu_icfg);
+	check(fg.tfu_ica == 0u && fg.tfu_iua == 0u && fg.tfu_coef[0] == 0u && fg.tfu_coef[1] == 0u &&
+	    fg.tfu_coef[2] == 0u && fg.tfu_coef[3] == 0u,
+	    "present (%s): ICA, IUA and the four coefficients are 0", mode);
+	/* Linux's order (L/drivers/gpu/drm/v3d/v3d_sched.c:360-375), which is Malum's. */
+	{
+		const uint32_t order[] = {
+			DTV_V3D_TFU_IIA, DTV_V3D_TFU_IIS, DTV_V3D_TFU_ICA, DTV_V3D_TFU_IUA,
+			DTV_V3D_TFU_IOA, DTV_V3D_TFU_IOC, DTV_V3D_TFU_IOS, DTV_V3D_TFU_COEF0,
+			DTV_V3D_TFU_COEF1, DTV_V3D_TFU_COEF2, DTV_V3D_TFU_COEF3, DTV_V3D_TFU_ICFG,
+		};
+		bool ok = true;
+		int first = find_event(&fg, 0u, EVT_HUB_WR, DTV_V3D_TFU_IIA);
+
+		/* From the job's first register (the map wrote the MMU's before it). */
+		for (uint32_t i = 0u; i < sizeof(order) / sizeof(order[0]); i++) {
+			ok = ok && first >= 0 && (uint32_t)first + i < fg.event_count &&
+			    fg.events[first + i].kind == EVT_HUB_WR &&
+			    fg.events[first + i].reg_or_tag == order[i];
+		}
+		check(ok, "present (%s): the registers written in Linux's order, ICFG last", mode);
+	}
+	check((fg.hub_int_sts & DTV_V3D_HUB_IRQ_TFUC) == 0u,
+	    "present (%s): TFUC cleared after the job", mode);
+	check(fake_frame_mismatches(&s[0], fb.base_pfn) == 0u,
+	    "present (%s): the console holds the frame, texel for texel", mode);
+	check(g_fake_stale_reads == 0u, "present (%s): the GPU read nothing stale", mode);
+
+	/* --- 12b: The clean: the rows copied, from the first texel to the last, no more. --- */
+	check(g_fake_cleans == 1u && g_fake_clean_bytes == PRESENT_BYTES,
+	    "present (%s): one clean of the rows copied (%llu bytes)", mode,
+	    (unsigned long long)g_fake_clean_bytes);
+	for (uint64_t line = 0u; line < PRESENT_BYTES / FAKE_CLINE; line++) {
+		if (g_fake_dirty[line] != 0u) {
+			check(false, "present (%s): line %llu still dirty after the clean", mode,
+			    (unsigned long long)line);
+			break;
+		}
+	}
+	/* A source wider than the frame (1920 texels in a 1984-texel row, as IOSurface aligns
+	 * its rows): the padding of each row is neither read nor cleaned. */
+	{
+		uint32_t wide = 1984u * 4u;
+		uint64_t need = (uint64_t)(PRESENT_HEIGHT - 1u) * wide + (uint64_t)PRESENT_WIDTH * 4u;
+		uint64_t wide_bytes = 2093u * DTV_V3D_PAGE_SIZE; /* 1080 rows of 7936 bytes, in pages */
+		uint64_t base = (uint64_t)FAKE_FB_PAGES * DTV_V3D_PAGE_SIZE;
+		uint64_t dirty_lines = 0u;
+
+		memset(&s[1], 0, sizeof(s[1]));
+		s[1].base_pfn = FAKE_RAM_PFN + FAKE_FB_PAGES; /* right after the first surface */
+		s[1].npages = 2093u;
+		fake_surface_write(&s[1], 0x22222222u);
+		g_fake_cleans = 0u;
+		g_fake_clean_bytes = 0u;
+		g_fake_stale_reads = 0u;
+		fg.tfu_blits = 0u;
+		rc = dtv_v3d_hw_present(&hw, &g_fake_surface_ops, NULL, &s[1], wide_bytes, 0u, wide,
+		    PRESENT_WIDTH, PRESENT_HEIGHT, fb_gpu, PRESENT_STRIDE, &hit, NULL, NULL, NULL);
+		check(rc == DTV_V3D_OK && !hit, "present (%s): a wider source copied", mode);
+		check(g_fake_cleans == 1u && g_fake_clean_bytes == need,
+		    "present (%s): the clean covers the rows copied and no padding (%llu bytes)", mode,
+		    (unsigned long long)g_fake_clean_bytes);
+		/* The clean is one range, from the first texel to the last: the rows' padding
+		 * between them goes with it (a cache line cannot be skipped in a range), but
+		 * nothing past the last texel of the last row is touched. */
+		for (uint64_t line = base / FAKE_CLINE; line * FAKE_CLINE < base + wide_bytes;
+		    line++) {
+			dirty_lines += g_fake_dirty[line] != 0u;
+		}
+		check(dirty_lines == (wide_bytes - need) / FAKE_CLINE,
+		    "present (%s): ... and only what lies past the last texel is still dirty (%llu)",
+		    mode, (unsigned long long)dirty_lines);
+		check(g_fake_stale_reads == 0u && fg.tfu_blits == 1u &&
+		    fake_frame_mismatches_stride(&s[1], fb.base_pfn, wide) == 0u,
+		    "present (%s): ... and the GPU read nothing stale", mode);
+		/* A stride that runs past the source: refused before anything is cleaned. */
+		fake_surface_write(&s[1], 0x24242424u);
+		g_fake_cleans = 0u;
+		fg.tfu_blits = 0u;
+		rc = dtv_v3d_hw_present(&hw, &g_fake_surface_ops, NULL, &s[0], PRESENT_BYTES, 0u,
+		    wide, PRESENT_WIDTH, PRESENT_HEIGHT, fb_gpu, PRESENT_STRIDE, &hit, NULL, NULL,
+		    NULL);
+		check(rc == DTV_V3D_ERR_INVAL && g_fake_cleans == 0u && fg.tfu_blits == 0u,
+		    "present (%s): a stride past the source's end: INVAL, nothing cleaned or copied",
+		    mode);
+	}
+
+	/* --- 12c: A timeout: the TFU's own reset, the GPU's state kept, the next job runs. --- */
+	fake_surface_write(&s[0], 0x33333333u);
+	fg.log_len = 0u;
+	fg.log_buf[0] = '\0';
+	fg.tfu_hang = true;
+	fg.tfu_rst_count = 0u;
+	{
+		uint64_t t0 = fg.now_us;
+		uint32_t resets = (uint32_t)hw.reset_count;
+
+		rc = fake_present(&hw, &s[0], fb_gpu, &hit);
+		check(rc == DTV_V3D_ERR_TIMEOUT && fg.now_us - t0 >= 100000ULL,
+		    "present (%s): a hung TFU: TIMEOUT after 100 ms", mode);
+		check(fg.tfu_rst_count == 1u && (fg.tfu_cs & DTV_V3D_TFU_CS_TFURST) == 0u,
+		    "present (%s): ... stopped by TFURST, which cleared", mode);
+		check(hw.reset_count == resets && !hw.tfu_stuck && !hw.reset_wanted,
+		    "present (%s): ... the GPU was not reset: the core's jobs are not disturbed",
+		    mode);
+		check(strstr(fg.log_buf, "present tfu timeout") != NULL,
+		    "present (%s): ... logged", mode);
+	}
+	fg.tfu_hang = false;
+	fg.tfu_blits = 0u;
+	fake_surface_write(&s[0], 0x44444444u);
+	rc = fake_present(&hw, &s[0], fb_gpu, &hit);
+	check(rc == DTV_V3D_OK && hit && fg.tfu_blits == 1u &&
+	    fake_frame_mismatches(&s[0], fb.base_pfn) == 0u,
+	    "present (%s): ... and the next frame goes through", mode);
+
+	/* --- 12d: An MMU violation on the TFU: stopped, placed, ERR_IO, no GPU reset. --- */
+	fake_surface_write(&s[0], 0x55555555u);
+	{
+		uint32_t *pt = (uint32_t *)hw.pt.virt;
+		uint32_t s0_page = 0u;
+		uint32_t saved;
+
+		for (uint32_t i = 0u; i < DTV_V3D_PRESENT_SOURCES; i++) {
+			if (hw.sources[i].in_use && hw.sources[i].source == &s[0]) {
+				s0_page = (hw.sources[i].gpu_offset >> DTV_V3D_PAGE_SHIFT) + FAKE_FB_PAGES / 2u;
+			}
+		}
+		saved = pt[s0_page];
+		/* The source's page in the middle of the frame loses its mapping: the TFU's read
+		 * of it is a page-table-invalid violation. */
+		pt[s0_page] = 0u;
+		fg.log_len = 0u;
+		fg.log_buf[0] = '\0';
+		fg.tfu_blits = 0u;
+		rc = fake_present(&hw, &s[0], fb_gpu, &hit);
+		check(rc == DTV_V3D_ERR_IO && fg.tfu_faults == 1u && hw.tfu_vios == 1u,
+		    "present (%s): a source page unmapped: IO, one violation counted", mode);
+		check(strstr(fg.log_buf, "a present's TFU job") != NULL,
+		    "present (%s): ... logged as the present's", mode);
+		check(!hw.tfu_stuck && !hw.reset_wanted,
+		    "present (%s): ... stopped by the TFU's reset, the GPU not reset", mode);
+		check(fg.tfu_rst_count == 2u, "present (%s): ... by TFURST", mode);
+		pt[s0_page] = saved;
+	}
+	dtv_v3d_hw_stop(&hw);
+	free(g_fake_stale);
+	g_fake_stale = NULL;
+	check(fg.live_allocs == 0u, "present (%s): stop frees all allocations", mode);
+}
+
+
+/* The table of the sources: hit, miss, eviction, a descriptor freed and its address
+ * reused with another length, a page that changed, pages the GPU cannot map.  The
+ * console's frame takes one entry, as in the kernel, and three surfaces the rest. */
+static void
+test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
+{
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	struct fake_surface fb, s[4];
+	uint32_t fb_gpu = 0u, gpu = 0u, npages = 0u;
+	bool hit = false;
+	int rc;
+
+	memset(g_fake_dirty, 0, sizeof(g_fake_dirty));
+	memset(g_fake_ram, 0, sizeof(g_fake_ram));
+	g_fake_stale = NULL;
+
+	fake_gpu_init(&fg);
+	fg.hw = &hw; /* the fake's blit reads the page table */
+	rc = dtv_v3d_hw_start(&hw, ops, &fg, &g_fake_bases);
+	check(rc == DTV_V3D_OK, "table (%s): start succeeds", mode);
+
+	memset(&fb, 0, sizeof(fb));
+	fb.base_pfn = FAKE_RAM_PFN;
+	fb.npages = 16u;
+	memset(s, 0, sizeof(s));
+	for (uint32_t i = 0u; i < 4u; i++) {
+		s[i].base_pfn = FAKE_RAM_PFN + 16u + 64u * i;
+		s[i].npages = 64u;
+	}
+#define SURFACE_BYTES(n) ((uint64_t)(n) * DTV_V3D_PAGE_SIZE)
+
+	/* --- 12f: The frame, then three surfaces in turn: each mapped once, then hits. --- */
+	rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &fb, SURFACE_BYTES(16u),
+	    &fb_gpu, &npages, &hit);
+	check(rc == DTV_V3D_OK && !hit && npages == 16u && fb.refs == 1 && fb_gpu != 0u,
+	    "table (%s): the console's frame mapped, entry 0", mode);
+	for (uint32_t round = 0u; round < 3u; round++) {
+		for (uint32_t i = 0u; i < 3u; i++) {
+			rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[i],
+			    SURFACE_BYTES(64u), &gpu, &npages, &hit);
+			check(rc == DTV_V3D_OK && hit == (round != 0u) && s[i].refs == 1u &&
+			    npages == 64u,
+			    "table (%s): round %u, surface %u: %s, held once", mode, round, i,
+			    round == 0u ? "mapped" : "a hit");
+			check(gpu == (uint32_t)hw.sources[i + 1u].gpu_offset,
+			    "table (%s): ... entry %u", mode, i + 1u);
+		}
+	}
+	check(hw.present_hits == 6u && hw.present_maps == 4u && hw.present_evictions == 0u &&
+	    hw.present_changed == 0u && hw.present_refused == 0u,
+	    "table (%s): 4 maps, 6 hits, nothing thrown out, moved or refused", mode);
+	{
+		uint32_t *pt = (uint32_t *)hw.pt.virt;
+		uint32_t mapped = 0u;
+
+		/* The table is full: 16 + 3 x 64 pages of PTEs, and nothing else (the overflow
+		 * BOs are elsewhere). */
+		for (uint32_t p = 0u; p < DTV_V3D_PT_ENTRIES; p++) {
+			mapped += (pt[p] & DTV_V3D_PTE_VALID) != 0u;
+		}
+		check(mapped == 16u + 3u * 64u + DTV_V3D_OVERFLOW_COUNT * DTV_V3D_OVERFLOW_PAGES,
+		    "table (%s): the page table holds the table's pages and the overflow pool's",
+		    mode);
+	}
+
+	/* --- 12g: A fourth surface: the table is full, the least recently found goes: the
+	 * frame, found at clock 1 where the surfaces were found at 7, 8, 9. --- */
+	rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[3],
+	    SURFACE_BYTES(64u), &gpu, &npages, &hit);
+	check(rc == DTV_V3D_OK && !hit && s[3].refs == 1u, "table (%s): a fourth surface mapped",
+	    mode);
+	check(hw.present_evictions == 1u && fb.refs == 0u && s[3].refs == 1u,
+	    "table (%s): the frame, the least recently found, is thrown out and released", mode);
+	{
+		uint32_t entries = 0u;
+		bool frame_in = false, s3_in = false;
+
+		for (uint32_t i = 0u; i < DTV_V3D_PRESENT_SOURCES; i++) {
+			entries += hw.sources[i].in_use;
+			frame_in = frame_in || (hw.sources[i].in_use && hw.sources[i].source == &fb);
+			s3_in = s3_in || (hw.sources[i].in_use && hw.sources[i].source == &s[3]);
+		}
+		check(entries == 4u && !frame_in && s3_in,
+		    "table (%s): ... the table is full again, with s[3] and without the frame", mode);
+	}
+	{
+		uint32_t *pt = (uint32_t *)hw.pt.virt;
+		uint32_t mapped = 0u;
+
+		for (uint32_t p = 0u; p < DTV_V3D_PT_ENTRIES; p++) {
+			mapped += (pt[p] & DTV_V3D_PTE_VALID) != 0u;
+		}
+		check(mapped == 4u * 64u + DTV_V3D_OVERFLOW_COUNT * DTV_V3D_OVERFLOW_PAGES,
+		    "table (%s): ... its 16 pages are out of the page table", mode);
+	}
+	/* The frame again: mapped anew, and now s[0] (found at clock 7, the surfaces 8 and 9
+	 * after it) is the least recently found. */
+	{
+		uint32_t frame_gpu = 0u;
+		bool s0_in = false;
+
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &fb,
+		    SURFACE_BYTES(16u), &frame_gpu, &npages, &hit);
+		check(rc == DTV_V3D_OK && !hit && fb.refs == 1u && hw.present_evictions == 2u,
+		    "table (%s): the frame back in", mode);
+		for (uint32_t i = 0u; i < DTV_V3D_PRESENT_SOURCES; i++) {
+			s0_in = s0_in || (hw.sources[i].in_use && hw.sources[i].source == &s[0]);
+		}
+		check(s[0].refs == 0u && !s0_in && s[1].refs == 1u && s[2].refs == 1u &&
+		    s[3].refs == 1u,
+		    "table (%s): ... and s[0], the oldest of the three, out; the others kept", mode);
+		fb_gpu = frame_gpu; /* the first-fit allocator hands the freed range back */
+	}
+
+	/* --- 12h: A descriptor freed and its address reused for another length.  Found by
+	 * source AND length: the old entry is not the new memory's. --- */
+	/* --- 12i: A page that changed under the same descriptor and length: mapped again. */
+	rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[2],
+	    SURFACE_BYTES(64u), &gpu, &npages, &hit);
+	check(rc == DTV_V3D_OK && hit, "table (%s): s[2] found before its pages move", mode);
+	s[2].base_pfn += 8u;
+	{
+		uint32_t moved = gpu;
+
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[2],
+		    SURFACE_BYTES(64u), &gpu, &npages, &hit);
+		check(rc == DTV_V3D_OK && !hit && hw.present_changed == 1u && s[2].refs == 1u,
+		    "table (%s): its first page number changed: mapped again, counted, held once",
+		    mode);
+		{
+			uint32_t *pt = (uint32_t *)hw.pt.virt;
+			uint32_t pte = pt[(gpu >> DTV_V3D_PAGE_SHIFT)];
+
+			check((pte & ~DTV_V3D_PTE_WRITEABLE) == (s[2].base_pfn | DTV_V3D_PTE_VALID),
+			    "table (%s): ... the new mapping's first page is the new one", mode);
+			check((pt[(moved >> DTV_V3D_PAGE_SHIFT)] & DTV_V3D_PTE_VALID) == 0u,
+			    "table (%s): ... and the old one is gone", mode);
+		}
+		s[2].base_pfn -= 8u; /* put the surface back: it is mapped for the old pages */
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[2],
+		    SURFACE_BYTES(64u), &gpu, &npages, &hit);
+		check(rc == DTV_V3D_OK && !hit && hw.present_changed == 2u && s[2].refs == 1u,
+		    "table (%s): ... and back again the same way", mode);
+	}
+
+	/* --- 12h: A descriptor freed and its address reused for another length.  The key is
+	 * the descriptor AND the length, and the entry under the old length is released: a
+	 * table keyed by the pointer alone would take the new memory for the old. */
+	rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[1],
+	    SURFACE_BYTES(64u), &gpu, &npages, &hit);
+	check(rc == DTV_V3D_OK && hit && s[1].refs == 1u, "table (%s): s[1] still in the table",
+	    mode);
+	s[1].npages = 32u; /* the same address, another memory */
+	rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[1], SURFACE_BYTES(32u),
+	    &gpu, &npages, &hit);
+	check(rc == DTV_V3D_OK && !hit && npages == 32u && s[1].refs == 1u &&
+	    hw.present_changed == 3u,
+	    "table (%s): the same descriptor, another length: the old entry released, the new "
+	    "mapped, held once", mode);
+	{
+		uint32_t entries = 0u;
+
+		for (uint32_t i = 0u; i < DTV_V3D_PRESENT_SOURCES; i++) {
+			entries += hw.sources[i].in_use;
+			if (hw.sources[i].in_use && hw.sources[i].source == &s[1]) {
+				check(hw.sources[i].npages == 32u,
+				    "table (%s): ... its entry is the 32-page one", mode);
+			}
+		}
+		check(entries == 4u, "table (%s): ... the table is still full (4 entries)", mode);
+	}
+
+	/* --- 12j: Pages the GPU cannot map: refused, nothing retained, the table keeps the
+	 * others. */
+	{
+		struct fake_surface bad;
+		uint32_t maps = (uint32_t)hw.present_maps;
+
+		memset(&bad, 0, sizeof(bad));
+		bad.base_pfn = FAKE_RAM_PFN + 400u;
+		bad.npages = 64u;
+		bad.bad_pages = true;
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &bad, SURFACE_BYTES(64u),
+		    &gpu, &npages, &hit);
+		check(rc == DTV_V3D_ERR_NOMEM && bad.refs == 0u && hw.present_maps == maps &&
+		    hw.present_refused == 1u,
+		    "table (%s): a source the GPU cannot map: NOMEM, nothing retained", mode);
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &bad, 4000u, &gpu,
+		    &npages, &hit);
+		check(rc == DTV_V3D_ERR_INVAL, "table (%s): a length not in whole pages: INVAL", mode);
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &fb, SURFACE_BYTES(16u),
+		    &gpu, &npages, &hit);
+		check(rc == DTV_V3D_OK && hit, "table (%s): the frame is still found after it", mode);
+	}
+	dtv_v3d_hw_sources_release(&hw, &g_fake_surface_ops, NULL);
+	check(fb.refs == 0u && s[0].refs == 0u && s[1].refs == 0u && s[2].refs == 0u &&
+	    s[3].refs == 0u,
+	    "table (%s): release: every reference the table holds is given back", mode);
+	check(!hw.sources[0].in_use && !hw.sources[1].in_use && !hw.sources[2].in_use &&
+	    !hw.sources[3].in_use, "table (%s): ... and the table is empty", mode);
+
+	dtv_v3d_hw_stop(&hw);
+	check(fg.live_allocs == 0u, "table (%s): stop frees all allocations", mode);
+}
+
+
+/* The TFU beside a job of the core (dtvfbgpu=2), a TFU that does not come back from its
+ * reset, and what a present refuses. */
+static void
+test_present_beside(const struct dtv_v3d_ops *ops, const char *mode)
+{
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	struct fake_surface fb, s;
+	struct dtv_v3d_tfu_blit blit;
+	struct drm_v3d_submit_cl sub;
+	uint32_t fb_gpu = 0u, npages = 0u;
+	bool hit = false;
+	bool may = false;
+	int rc;
+
+	memset(g_fake_dirty, 0, sizeof(g_fake_dirty));
+	memset(g_fake_ram, 0, sizeof(g_fake_ram));
+	g_fake_stale = (uint32_t *)calloc((size_t)FAKE_RAM_PAGES * DTV_V3D_PAGE_SIZE / 4u,
+	    sizeof(uint32_t));
+	g_fake_stale_reads = 0u;
+	g_fake_cleans = 0u;
+
+	fake_gpu_init(&fg);
+	fg.hw = &hw; /* the fake's blit reads the page table */
+	rc = dtv_v3d_hw_start(&hw, ops, &fg, &g_fake_bases);
+	check(rc == DTV_V3D_OK, "beside (%s): start succeeds", mode);
+	fg.tfu_blit = true;
+
+	memset(&fb, 0, sizeof(fb));
+	fb.base_pfn = FAKE_RAM_PFN + FAKE_RAM_PAGES - FAKE_FB_PAGES;
+	fb.npages = FAKE_FB_PAGES;
+	memset(&s, 0, sizeof(s));
+	s.base_pfn = FAKE_RAM_PFN;
+	s.npages = FAKE_FB_PAGES;
+	rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &fb, PRESENT_BYTES, &fb_gpu,
+	    &npages, &hit);
+	check(rc == DTV_V3D_OK, "beside (%s): the console's frame mapped", mode);
+
+	/* --- 12k: The MMU is as this driver left it: the TFU may run beside the core. --- */
+	may = dtv_v3d_hw_tfu_may_run_beside_core(&hw);
+	check(may, "beside (%s): the MMU programmed as this driver does: the TFU may run", mode);
+	fg.mmu_pt_pa_base ^= 1u;
+	check(!dtv_v3d_hw_tfu_may_run_beside_core(&hw),
+	    "beside (%s): another page-table base: not now", mode);
+	fg.mmu_pt_pa_base ^= 1u;
+	fg.mmu_ctl &= ~DTV_V3D_MMU_CTL_PTI_ABORT;
+	check(!dtv_v3d_hw_tfu_may_run_beside_core(&hw),
+	    "beside (%s): the MMU answering a violation without an abort: not now", mode);
+	fg.mmu_ctl |= DTV_V3D_MMU_CTL_PTI_ABORT;
+	check(!dtv_v3d_hw_tfu_may_run_beside_core(NULL), "beside (%s): no hw answers no", mode);
+
+	/* --- 12l: A render on the core, then the TFU's job while it runs: the frame is
+	 * copied, the render ends as it would have, and the core's registers are not written
+	 * by the present. --- */
+	fake_surface_write(&s, 0x60606060u);
+	memset(&sub, 0, sizeof(sub));
+	sub.rcl_start = 0x00206000u;
+	sub.rcl_end = 0x00206100u;
+	fg.render_delay_polls = 2000u; /* long enough to be on the core through the present */
+	fg.event_count = 0u;
+	{
+		uint32_t accesses = fg.v3d_access_count;
+		uint32_t rfc = fg.rfc;
+		uint32_t bfc = fg.bfc;
+		size_t ev;
+
+		/* Start the render as the core does, without waiting for it: the write of CT1QEA
+		 * starts the job (L/drivers/gpu/drm/v3d/v3d_sched.c:325-326). */
+		fake_write32(&fg, FAKE_BASE_CORE0, DTV_V3D_CLE_CT1QBA, sub.rcl_start);
+		fake_write32(&fg, FAKE_BASE_CORE0, DTV_V3D_CLE_CT1QEA, sub.rcl_end);
+		check(fg.render_running, "beside (%s): a render job is on the core", mode);
+
+		fg.event_count = 0u;
+		rc = fake_present(&hw, &s, fb_gpu, &hit);
+		check(rc == DTV_V3D_OK && !hit && fg.tfu_blits == 1u,
+		    "beside (%s): the TFU copied the frame while the render runs", mode);
+		check(fake_frame_mismatches(&s, fb.base_pfn) == 0u && g_fake_stale_reads == 0u,
+		    "beside (%s): ... the console holds the frame", mode);
+		/* In the irq mode the fake ends every running job when the present's wait sleeps
+		 * (its one-thread model of an interrupt): the render may then be done, correctly
+		 * (one frame more, its status bit raised) -- never disturbed. */
+		check(fg.rfc == rfc + (fg.render_running ? 0u : 1u) && fg.bfc == bfc,
+		    "beside (%s): ... and the render untouched (%s)", mode,
+		    fg.render_running ? "still on the core" : "ended by itself");
+		/* Every register the present wrote is the hub's: none of the core's. */
+		for (ev = 0u; ev < fg.event_count; ev++) {
+			if (fg.events[ev].kind != EVT_HUB_WR) {
+				check(false, "beside (%s): the present wrote a register outside the hub",
+				    mode);
+				break;
+			}
+		}
+		check(ev == fg.event_count, "beside (%s): ... the present wrote the hub's registers only",
+		    mode);
+		check(fg.v3d_access_count > accesses, "beside (%s): ... and it did touch the GPU", mode);
+		/* The render ends by itself, as it would have without the present. */
+		fg.render_delay_polls = 0u;
+		while (fg.render_running) {
+			fake_read32(&fg, FAKE_BASE_CORE0, DTV_V3D_CORE_INT_STS);
+		}
+		check(fg.rfc == rfc + 1u, "beside (%s): the render then ends", mode);
+	}
+
+	/* --- 12m: A present asked for while the TFU is busy: refused, nothing written. --- */
+	{
+		uint32_t accesses = fg.v3d_access_count;
+
+		fg.tfu_cs |= DTV_V3D_TFU_CS_BUSY;
+		memset(&blit, 0, sizeof(blit));
+		blit.src_gpu = fb_gpu;
+		blit.src_stride_bytes = PRESENT_STRIDE;
+		blit.dst_gpu = fb_gpu;
+		blit.dst_stride_bytes = PRESENT_STRIDE;
+		blit.width = 16u;
+		blit.height = 16u;
+		check(dtv_v3d_hw_tfu_present(&hw, &blit) == DTV_V3D_ERR_IO &&
+		    fg.v3d_access_count == accesses + 1u,
+		    "beside (%s): the TFU busy: IO, and only TFU_CS read", mode);
+		fg.tfu_cs &= ~DTV_V3D_TFU_CS_BUSY;
+	}
+
+	/* --- 12n: A TFU that does not come back from its reset: tfu_stuck, for the caller's
+	 * reset of the GPU; the reset brings it back. --- */
+	fg.tfu_hang = true;
+	fg.tfu_reset_stuck = true;
+	fg.log_len = 0u;
+	fg.log_buf[0] = '\0';
+	rc = fake_present(&hw, &s, fb_gpu, &hit);
+	check(rc == DTV_V3D_ERR_TIMEOUT && hw.tfu_stuck,
+	    "beside (%s): a TFU stuck in its reset: TIMEOUT, tfu_stuck for the caller", mode);
+	check(strstr(fg.log_buf, "present tfu timeout") != NULL,
+	    "beside (%s): ... logged", mode);
+	fg.tfu_hang = false;
+	fg.tfu_reset_stuck = false;
+	fg.tfu_cs &= ~(DTV_V3D_TFU_CS_TFURST | DTV_V3D_TFU_CS_BUSY);
+	fg.tfu_running = false;
+	hw.tfu_stuck = false; /* the caller's dtv_v3d_hw_reset() is DtvV3D's to call */
+
+	/* --- 12o: Bad arguments: refused before any register is touched. --- */
+	{
+		uint32_t accesses = fg.v3d_access_count;
+		struct fake_surface small;
+
+		memset(&blit, 0, sizeof(blit));
+		blit.src_gpu = fb_gpu;
+		blit.src_stride_bytes = PRESENT_STRIDE;
+		blit.dst_gpu = fb_gpu;
+		blit.dst_stride_bytes = PRESENT_STRIDE;
+		blit.width = PRESENT_WIDTH;
+		blit.height = PRESENT_HEIGHT;
+		check(dtv_v3d_hw_tfu_present(NULL, &blit) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a blit with no hw: INVAL", mode);
+		check(dtv_v3d_hw_tfu_present(&hw, NULL) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a blit of nothing: INVAL", mode);
+		blit.src_gpu = 0u;
+		check(dtv_v3d_hw_tfu_present(&hw, &blit) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a source at 0: INVAL", mode);
+		blit.src_gpu = fb_gpu + 4u;
+		check(dtv_v3d_hw_tfu_present(&hw, &blit) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a source not 64-byte aligned: INVAL", mode);
+		blit.src_gpu = fb_gpu;
+		blit.src_stride_bytes = PRESENT_STRIDE - 4u;
+		check(dtv_v3d_hw_tfu_present(&hw, &blit) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a stride under the width: INVAL", mode);
+		blit.src_stride_bytes = PRESENT_STRIDE + 1u;
+		check(dtv_v3d_hw_tfu_present(&hw, &blit) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a stride not a multiple of 4: INVAL", mode);
+		blit.src_stride_bytes = PRESENT_STRIDE;
+		blit.width = 0u;
+		check(dtv_v3d_hw_tfu_present(&hw, &blit) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a width of 0: INVAL", mode);
+		blit.width = PRESENT_WIDTH;
+		blit.height = DTV_V3D_TFU_MAX_DIM + 1u;
+		check(dtv_v3d_hw_tfu_present(&hw, &blit) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a height past the TFU's 14 bits: INVAL", mode);
+		blit.height = PRESENT_HEIGHT;
+		hw.ver = 42u;
+		check(dtv_v3d_hw_tfu_present(&hw, &blit) == DTV_V3D_ERR_UNSUPPORTED,
+		    "beside (%s): a TFU of V3D 4.2: UNSUPPORTED", mode);
+		hw.ver = 71u;
+		hw.started = false;
+		check(dtv_v3d_hw_tfu_present(&hw, &blit) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a GPU not started: INVAL", mode);
+		hw.started = true;
+		/* The whole present: an offset past the source, one not aligned, a NULL source. */
+		check(dtv_v3d_hw_present(&hw, &g_fake_surface_ops, NULL, &s, PRESENT_BYTES, 64u,
+		    PRESENT_STRIDE, PRESENT_WIDTH, PRESENT_HEIGHT, fb_gpu, PRESENT_STRIDE, &hit, NULL,
+		    NULL, NULL) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a frame that runs past its source: INVAL", mode);
+		check(dtv_v3d_hw_present(&hw, &g_fake_surface_ops, NULL, &s, PRESENT_BYTES, 4u,
+		    PRESENT_STRIDE, PRESENT_WIDTH, PRESENT_HEIGHT, fb_gpu, PRESENT_STRIDE, &hit, NULL,
+		    NULL, NULL) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): an offset not 64-byte aligned: INVAL", mode);
+		check(dtv_v3d_hw_present(&hw, &g_fake_surface_ops, NULL, NULL, PRESENT_BYTES, 0u,
+		    PRESENT_STRIDE, PRESENT_WIDTH, PRESENT_HEIGHT, fb_gpu, PRESENT_STRIDE, &hit, NULL,
+		    NULL, NULL) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): no source: INVAL", mode);
+		memset(&small, 0, sizeof(small));
+		small.base_pfn = FAKE_RAM_PFN;
+		small.npages = 4u;
+		check(dtv_v3d_hw_present(&hw, &g_fake_surface_ops, NULL, &small, 4u * 4096u, 0u,
+		    PRESENT_STRIDE, PRESENT_WIDTH, PRESENT_HEIGHT, fb_gpu, PRESENT_STRIDE, &hit, NULL,
+		    NULL, NULL) == DTV_V3D_ERR_INVAL,
+		    "beside (%s): a source smaller than the frame: INVAL", mode);
+		check(fg.v3d_access_count == accesses, "beside (%s): ... no register touched", mode);
+	}
+
+	dtv_v3d_hw_sources_release(&hw, &g_fake_surface_ops, NULL);
+	dtv_v3d_hw_stop(&hw);
+	check(s.refs == 0u && fb.refs == 0u, "beside (%s): the table's references given back",
+	    mode);
+	free(g_fake_stale);
+	g_fake_stale = NULL;
+	check(fg.live_allocs == 0u, "beside (%s): stop frees all allocations", mode);
+}
+
+/*
+ * The decisions of an imported Apple IOSurface (dtvgpu_import=1): the bounds of
+ * its geometry, the clean-before machine (first use, a seed moved by us, a seed
+ * moved by somebody else), and the book of the surface ops (a call in progress,
+ * a hold outstanding, ops taken back while one is held).
+ */
+static void
+test_import_decisions(void)
+{
+	struct dtv_v3d_import imp;
+	struct dtv_v3d_surface_book book;
+
+	/* --- The bounds of a surface's geometry (dtv_v3d_surface_check) --- */
+	check(dtv_v3d_surface_check(8294400u, 0u, 7680u, 1920u, 1080u) == DTV_V3D_OK,
+	    "surface check: a 1920x1080 BGRA surface fits");
+	check(dtv_v3d_surface_check(0u, 0u, 7680u, 1920u, 1080u) == DTV_V3D_ERR_NOMEM,
+	    "surface check: an empty memory is refused");
+	check(dtv_v3d_surface_check(DTV_V3D_SURFACE_MAX_BYTES, 0u, 7680u, 1920u, 1080u) ==
+	    DTV_V3D_OK,
+	    "surface check: 256 MiB exactly is allowed");
+	check(dtv_v3d_surface_check(DTV_V3D_SURFACE_MAX_BYTES + 4096u, 0u, 7680u, 1920u,
+	    1080u) == DTV_V3D_ERR_NOMEM,
+	    "surface check: past 256 MiB is refused");
+	check(dtv_v3d_surface_check(8294400u, 0u, 7680u, 0u, 1080u) == DTV_V3D_ERR_INVAL,
+	    "surface check: a zero width is refused");
+	check(dtv_v3d_surface_check(8294400u, 0u, 7680u, 1920u, 0u) == DTV_V3D_ERR_INVAL,
+	    "surface check: a zero height is refused");
+	check(dtv_v3d_surface_check(8294400u, 0u, 0u, 1920u, 1080u) == DTV_V3D_ERR_INVAL,
+	    "surface check: a zero stride is refused");
+	check(dtv_v3d_surface_check(8294400u, 0u, 4u, 1920u, 1080u) == DTV_V3D_ERR_INVAL,
+	    "surface check: a stride narrower than the row is refused");
+	check(dtv_v3d_surface_check(8294400u, 64u, 7680u, 1920u, 1080u) == DTV_V3D_ERR_INVAL,
+	    "surface check: a span past the memory is refused");
+	check(dtv_v3d_surface_check(8294400u, UINT64_MAX - 100u, 7680u, 1920u, 1080u) ==
+	    DTV_V3D_ERR_INVAL,
+	    "surface check: offset + stride * height overflowing is refused");
+	check(dtv_v3d_surface_check(UINT64_MAX, UINT64_MAX, 4u, 1u, 1u) == DTV_V3D_ERR_NOMEM,
+	    "surface check: a huge length is refused before the span is computed");
+
+	/* --- The clean-before machine (dtv_v3d_import_*) --- */
+	dtv_v3d_import_open(&imp, 5u);
+	check(dtv_v3d_import_clean_before(&imp), "import: the first use is cleaned before");
+	dtv_v3d_import_cleaned(&imp);
+	check(!dtv_v3d_import_clean_before(&imp), "import: cleaned once, not cleaned again");
+	dtv_v3d_import_again(&imp, 5u);
+	check(!dtv_v3d_import_clean_before(&imp), "import: a repeat import, same seed, no clean");
+	dtv_v3d_import_job_ran(&imp);
+	dtv_v3d_import_again(&imp, 6u);
+	check(!dtv_v3d_import_clean_before(&imp),
+	    "import: a seed moved after our own job is not cleaned (by us)");
+	dtv_v3d_import_again(&imp, 7u);
+	check(dtv_v3d_import_clean_before(&imp),
+	    "import: a seed moved with no job since is cleaned (by them)");
+	dtv_v3d_import_cleaned(&imp);
+	dtv_v3d_import_job_ran(&imp);
+	dtv_v3d_import_again(&imp, 7u);
+	check(!dtv_v3d_import_clean_before(&imp), "import: an unmoved seed stays clean");
+	dtv_v3d_import_open(&imp, 9u);
+	check(dtv_v3d_import_clean_before(&imp), "import: a new hold starts dirty again");
+
+	/* --- The book of the surface ops (dtv_v3d_surface_book_*) --- */
+	memset(&book, 0, sizeof(book));
+	check(dtv_v3d_surface_book_idle(&book), "book: idle with nothing held");
+	dtv_v3d_surface_book_enter(&book);
+	check(!dtv_v3d_surface_book_idle(&book), "book: a call in progress is not idle");
+	dtv_v3d_surface_book_copy_done(&book, true);
+	check(!dtv_v3d_surface_book_idle(&book), "book: a held surface is not idle");
+	dtv_v3d_surface_book_drop_done(&book);
+	check(dtv_v3d_surface_book_idle(&book), "book: dropped, idle again");
+	dtv_v3d_surface_book_enter(&book);
+	dtv_v3d_surface_book_copy_done(&book, false);
+	check(dtv_v3d_surface_book_idle(&book), "book: a failed copy leaves no hold");
+	/* Imported twice: two holds, each dropped exactly once. */
+	dtv_v3d_surface_book_enter(&book);
+	dtv_v3d_surface_book_copy_done(&book, true);
+	dtv_v3d_surface_book_enter(&book);
+	dtv_v3d_surface_book_copy_done(&book, true);
+	check(!dtv_v3d_surface_book_idle(&book) && book.holds == 2u,
+	    "book: imported twice, two holds outstanding");
+	dtv_v3d_surface_book_drop_done(&book);
+	check(!dtv_v3d_surface_book_idle(&book), "book: one drop, one hold still outstanding");
+	dtv_v3d_surface_book_drop_done(&book);
+	check(dtv_v3d_surface_book_idle(&book), "book: both dropped, the ops may be taken back");
+}
+
+/* --------------------------------------------------------------------------
+ * As many mappings as there can be at once (0190): every handle of the BO table
+ * and every source of the presents, then one mapping in two freed, which is the
+ * most free ranges they can leave.
+ * -------------------------------------------------------------------------- */
+static void
+test_bo_limits(void)
+{
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	/* handle 0 is none; 1 is the framebuffer */
+	const uint32_t count = DTV_V3D_MAX_BOS - 1u + DTV_V3D_PRESENT_SOURCES;
+	uint32_t *offs = (uint32_t *)calloc(count, sizeof(uint32_t));
+	uint32_t mapped = 0u, unmapped = 0u, reused = 0u, ranges;
+
+	fake_gpu_init(&fg);
+	check(offs != NULL, "BO limits: host scratch allocated");
+	check(dtv_v3d_hw_start(&hw, &g_fake_ops, &fg, &g_fake_bases) == DTV_V3D_OK,
+	    "BO limits: start succeeds");
+	ranges = hw.va_range_count;
+
+	for (uint32_t i = 0u; i < count; i++) {
+		uint32_t pfn = 0x1000u + i;
+		mapped += dtv_v3d_hw_map_bo(&hw, &pfn, 1u, &offs[i]) == DTV_V3D_OK;
+	}
+	check(mapped == count, "BO limits: every handle and every present source is mapped");
+
+	for (uint32_t i = 0u; i < count; i += 2u) {
+		unmapped += dtv_v3d_hw_unmap_bo(&hw, offs[i], 1u) == DTV_V3D_OK;
+	}
+	check(unmapped == (count + 1u) / 2u, "BO limits: one in two unmapped");
+	check(hw.va_range_count > 1024u && hw.va_range_count <= DTV_V3D_VA_MAX_RANGES,
+	    "BO limits: more free ranges than the old table held, all of them kept");
+	check(strstr(fg.log_buf, "free-list full") == NULL, "BO limits: no range dropped");
+
+	/* Every hole is found again, lowest first. */
+	for (uint32_t i = 0u; i < count; i += 2u) {
+		uint32_t pfn = 0x1000u + i, off = 0u;
+		reused += dtv_v3d_hw_map_bo(&hw, &pfn, 1u, &off) == DTV_V3D_OK && off == offs[i];
+	}
+	check(reused == unmapped, "BO limits: every hole is reused, lowest first");
+
+	for (uint32_t i = 0u; i < count; i++) {
+		(void)dtv_v3d_hw_unmap_bo(&hw, offs[i], 1u);
+	}
+	check(hw.va_range_count == ranges, "BO limits: the address space is whole again");
+	free(offs);
+	dtv_v3d_hw_stop(&hw);
+	check(fg.live_allocs == 0u, "BO limits: stop frees all allocations");
+}
+
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+
 int
 main(void)
 {
@@ -2759,6 +3916,13 @@ main(void)
 	test_fault_wait_and_reset(&g_fake_irq_ops, "irq");
 	test_csd(&g_fake_ops, "polling");
 	test_csd(&g_fake_irq_ops, "irq");
+	test_present_blit(&g_fake_ops, "polling");
+	test_present_blit(&g_fake_irq_ops, "irq");
+	test_present_table(&g_fake_ops, "polling");
+	test_present_beside(&g_fake_ops, "polling");
+	test_present_beside(&g_fake_irq_ops, "irq");
+	test_import_decisions();
+	test_bo_limits();
 #endif
 
 	printf("%d checks, %d failed\n", g_checks, g_failed);

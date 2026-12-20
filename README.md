@@ -28,7 +28,7 @@ If you know of an earlier one, open an issue and this sentence will change.
 Apple has not published macOS 27's kernel source. The newest tag is `xnu-12377.121.6`, the macOS 26 generation.
 This repository makes that kernel run macOS 27's userland on a board Apple never supported:
 
-- **About 160 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
+- **175 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
   explained in [`docs/patches.md`](docs/patches.md).
 - **A board configuration for the BCM2712**: GIC-400, the architectural timer, PL011, PCIe and the RP1, USB (xHCI), SD card,
   four cores by PSCI.
@@ -39,23 +39,28 @@ This repository makes that kernel run macOS 27's userland on a board Apple never
 
 Because it is source, you can read it, change it, add a `printf` and rebuild it in a couple of minutes on a Mac.
 
-## Where it stands (19 December 2026)
+## Where it stands (20 December 2026)
 
 | | On a real Pi 5 (4 GB) |
 |---|---|
 | Boot to the desktop from a USB SSD | works, 4 to 5 minutes |
 | Wallpaper, windows, text, shadows, Dock, glass | works, drawn by the GPU |
+| Clock and Control Center in the menu bar, icons of folders and disks | works; the startup volume's own icon is **missing** |
 | Four cores | works |
-| USB keyboard | works: Spotlight and System Settings were opened with it |
-| Mouse of a combined keyboard and mouse receiver | **not yet**: only its first interface is bound |
-| Speed | **slow**: about 2 images a second measured on HDMI, 4 at most |
-| Clock and Control Center, the disk's icon | **missing** |
-| Bright colours of some icons | **wrong**, they saturate |
-| Network, sound, Wi-Fi, App Store, Apple ID | not there |
+| USB keyboard and mouse | works |
+| Speed | a moved window changes about 30 times a second on HDMI, in one test scene |
+| Ethernet | works, kept to the local network by a guard of ours |
+| Fan, power button, real-time clock | works; the clock is only read |
+| Wi-Fi | hears the networks of both bands; **joining one is tested only against a fake card** |
+| NVMe | used under QEMU; **no disk tried on the board yet** |
+| JavaScriptCore | runs a script; Safari has not been tried |
+| Sound, Bluetooth, App Store, Apple ID | not there |
 
-Three boots of the previous image out of three reached the desktop. The image of the capture above has been booted to the
-desktop once, with no GPU fault and no panic. The journal of every run is [`HIL_JOURNAL.md`](HIL_JOURNAL.md), failures
-included.
+The drivers for the board's devices are recent, each behind a boot argument that is off by default
+([`kexts/README.md`](kexts/README.md)), and they have run on one board only. Boots last minutes, not days. The journal of
+every run is [`HIL_JOURNAL.md`](HIL_JOURNAL.md), failures included.
+
+The captures are from 19 December, before the clock and the icons were there.
 
 | | |
 |---|---|
@@ -78,7 +83,7 @@ Raspberry Pi 5 firmware
 |---|---|
 | [`patches/`](patches/) | the kernel: the series on Apple's XNU |
 | [`bootloader/`](bootloader/) | the bare-metal loader |
-| [`kexts/`](kexts/) | display, USB disk and USB input kexts |
+| [`kexts/`](kexts/) | our drivers: display, USB disk and input, Ethernet, Wi-Fi, NVMe, fan, power button |
 | [`tools/gpu/`](tools/gpu/) | Metal plug-in, AIR to NIR compiler, Mesa patches, a dry run of the GPU on a Mac |
 | [`tools/`](tools/) | device tree, prelinker, PAC rewriter, root image, trust cache |
 | [`docs/`](docs/) | facts with their sources, open questions, decisions, research notes |
@@ -105,8 +110,10 @@ recipe of [`configs/macos-27/lab/README.md`](configs/macos-27/lab/README.md), wh
 ## Other projects, and what this one owes them
 
 - [Project Malum](https://github.com/Cam396/ProjectMalum) runs the same macOS on the same board by the other road: it
-  translates Apple's own kernel binary. It is faster than this and does more (mouse, network, NVMe). **If you want to use
-  macOS on a Pi 5 today, go there.** Several fixes here come from it.
+  translates Apple's own kernel binary. It does more (Wi-Fi, NVMe, Bluetooth, Xcode), has an installer and has been tried
+  on more boards. **If you want to use macOS on a Pi 5 today, go there.** Several fixes here and the device logic of our
+  Ethernet, Wi-Fi, NVMe, fan and power button drivers come from it, and the Wi-Fi from Cosmo's
+  [Pectin](https://github.com/Cosmo/pectin) through it.
 - [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel): the AIR to NIR compiler and the Metal plug-in started there.
 - [ios-sweet](https://github.com/dipa-studio/ios-sweet), [UniXNU](https://github.com/UniXNU/UniXNU) and
   [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos), which runs macOS on an XNU built from source

@@ -1,0 +1,30 @@
+From 8c332425e72b4c36e4ee4683f55976928ffcc511 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 17:47:39 -0400
+Subject: [PATCH] config: /dev/fd, /dev/stdin, /dev/stdout and /dev/stderr
+ (macOS route)
+
+Apple's macOS kernels select fdesc in every configuration, the embedded
+ones only outside RELEASE. Without it a program that opens /dev/stdout
+fails: ioreg -a says "can't open file" and a shell's <(...) has no path.
+The macOS kext ABI variant selects it, as config/MASTER.arm64.MacOSX does.
+---
+ config/MASTER.arm64.bcm2712 | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/config/MASTER.arm64.bcm2712 b/config/MASTER.arm64.bcm2712
+index c6b1639..9d913d1 100644
+--- a/config/MASTER.arm64.bcm2712
++++ b/config/MASTER.arm64.bcm2712
+@@ -44,7 +44,7 @@
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
+ #if DTV_KEXT_ABI_MACOSX
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs quota config_ext_resolver config_volfs config_triggers config_file_leases ]
++#  FILESYS_BASE =   [ devfs fdesc fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs quota config_ext_resolver config_volfs config_triggers config_file_leases ]
+ #else
+ #  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs]
+ #endif
+-- 
+2.52.0
+

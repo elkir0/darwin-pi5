@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Sat, 19 Dec 2026 14:10:00 -0400
+Subject: [PATCH 16/16] v3d: a job names no more BOs than DtvV3D takes
+
+DtvV3D refuses a submission that names more than 1024 BOs (DTV_V3D_MAX_BOS,
+iokit/Kernel/arm/DtvV3D.cpp), and v3d ends a job at 2048. Never met while
+each draw had a job of its own (patch 0015). The count is looked at after a
+draw, so room is left for the BOs of one more: at most 31 buffers and 16
+textures a stage, with their shaders and uniforms.
+
+Generated-by: LLM
+---
+ src/gallium/drivers/v3d/v3d_context.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -101,3 +101,3 @@
+ #define V3D_JOB_MAX_SCISSORS 16
+-#define V3D_JOB_MAX_BO_HANDLE_COUNT 2048
++#define V3D_JOB_MAX_BO_HANDLE_COUNT 768
+ #define V3D_JOB_MAX_BO_REFERENCED_SIZE (768 * 1024 * 1024)
+-- 
+2.50.1

@@ -42,39 +42,19 @@
 #include <sys/proc.h>
 #include <kern/clock.h>
 
-/* --- Apple types we call, declared minimally -------------------------------------------
- * No exported header declares IOSurface, and the family's non-virtual helpers are not in
- * the generated header, so they are declared here with Apple's mangled symbol as the asm
- * label (the same technique the generated header uses for the vtable slots): the placer
- * of tools/prelink binds the reference by that name, and every symbol below is N_EXT in
- * kc-vma2-27.2.1.bin.  Field offsets are the ones read in kc-vma2-27.2.1.bin; the method
- * each one was read in is named next to it (the 13.5 study, the lab notes (not published),
- * gives the meaning of each field and AppleParavirtDisplay's implementation of each slot). */
+#include "DtvIOSurface.h" /* class IOSurface, declared with Apple's mangled names */
 
-class IOSurface {
-public:
-	/* com.apple.iokit.IOSurface, all N_EXT in kc-vma2-27.2.1.bin.  The four size getters
-	 * load a 64-bit field in 27 (13.5 loaded 32 bits), so they return size_t here; the
-	 * mangled names do not encode the return type and are the same as 13.5's. */
-	size_t getWidth() const __asm__("__ZNK9IOSurface8getWidthEv");             /* +0x58 */
-	size_t getHeight() const __asm__("__ZNK9IOSurface9getHeightEv");           /* +0x60 */
-	size_t getBytesPerRow() const __asm__("__ZNK9IOSurface14getBytesPerRowEv"); /* +0x68 */
-	uint32_t getPixelFormat() const __asm__("__ZNK9IOSurface14getPixelFormatEv"); /* +0x80 */
-	size_t getBaseOffset() const __asm__("__ZNK9IOSurface13getBaseOffsetEv");   /* +0x78 */
-	uint32_t getSurfaceID() const __asm__("__ZNK9IOSurface12getSurfaceIDEv"); /* +0x10 */
-	/* The lock/unlock seeds, read through the signed pointer at +0x178: the lock seed at
-	 * +0xc of that object, the unlock seed at +0x10 (kc-vma2-27.2.1.bin).  They bump on
-	 * every lockSurface()/unlockSurface(), so a surface nobody locked since the last
-	 * present is unchanged. */
-	uint32_t getLockSeed() const __asm__("__ZNK9IOSurface11getLockSeedEv");
-	uint32_t getUnlockSeed() const __asm__("__ZNK9IOSurface13getUnlockSeedEv");
-	IOMemoryDescriptor *getMemoryDescriptor() const
-	    __asm__("__ZNK9IOSurface19getMemoryDescriptorEv");                 /* +0x30, not retained */
-	bool isTiled() __asm__("__ZN9IOSurface7isTiledEv");
-	uint32_t getPlaneCount() const __asm__("__ZNK9IOSurface13getPlaneCountEv");
-	IOReturn prepare() __asm__("__ZN9IOSurface7prepareEv");
-	IOReturn complete() __asm__("__ZN9IOSurface8completeEv");
-};
+/* --- Apple types we call, declared minimally -------------------------------------------
+ * class IOSurface lives in DtvIOSurface.h, shared with DtvSurfaceOps.cpp (the import door
+ * of dtvgpu_import=1): no exported header declares IOSurface, and the family's non-virtual
+ * helpers are not in the generated header, so they are declared there with Apple's mangled
+ * symbol as the asm label (the same technique the generated header uses for the vtable
+ * slots); the placer of tools/prelink binds the reference by that name, and every symbol
+ * is N_EXT in kc-vma2-27.2.1.bin.  Field offsets are the ones read in kc-vma2-27.2.1.bin;
+ * the method each one was read in is named next to it (the 13.5 study,
+ * the lab notes (not published), gives the meaning of each field and
+ * AppleParavirtDisplay's implementation of each slot).
+ */
 
 /* The swap request: accessed by offset only (kc-vma2-27.2.1.bin). */
 struct IOMFBSwapIORequest;
@@ -197,13 +177,23 @@ uint64_t dtv_iomfb_hotPlug_notify(IOMobileFramebufferLegacy *self, uint64_t stat
  * get_current_absolute_time() of AppleParavirtDisplay tail-calls (kc-vma2-27.2.1.bin); it is
  * mach_continuous_time() in 27, as in 13.5. */
 uint64_t dtv_iomfb_default_current_absolute_time(void) __asm__(
-    "__ZN25IOMobileFramebufferLegacy29default_current_absolute_timeEv");
+	"__ZN25IOMobileFramebufferLegacy29default_current_absolute_timeEv");
+/* The kernel's V3D service (third_party/xnu iokit/Kernel/arm/DtvV3D.cpp, exported to our
+ * kext): a frame copied into the console's frame by the GPU's TFU instead of the processor,
+ * behind the boot argument dtvfbgpu=1 of the kernel.  0 or a BSD errno.  May sleep. */
+int dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint32_t width,
+    uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns);
 }
 
 class DtvMobileFramebuffer;
 /* The retire timer's action (on the family's work loop) and the layer 0 present. */
 void dtvRetireAction(OSObject *owner, IOTimerEventSource *sender);
 void dtvPresent(IOSurface *surface);
+/* Arm the retire timer for a frame whose swap was taken at takenAt. */
+void dtvArmRetire(uint64_t takenAt);
+/* dtvfbcost: ticks of mach_absolute_time() in microseconds, and the line. */
+uint64_t dtvCostMicros(uint64_t ticks);
+void dtvCostSay(void);
 /* Announce the one 1280x800 mode and the display attributes (called from start_hardware). */
 void dtvAnnounceDisplayMode(DtvMobileFramebuffer *display);
 /* The swap engine's pieces shared by both forms of swap_begin_gated, and dtvswapexact's. */
@@ -325,7 +315,42 @@ uint32_t gCursorSaveX, gCursorSaveY, gCursorSaveW, gCursorSaveH;
 uint32_t gCursorMoves, gLogCursorImage, gLogCursorHide, gLogCursorMoves, gLogCursorEarly;
 bool gCursorFormatLogged;
 bool gPresentCopied; /* the last dtvPresent rewrote the console frame (the cursor is gone) */
+
+/* dtvfbcost=N: what a present costs, one line every N seconds while frames come (dtvCostSay).
+ * Sums of mach_absolute_time() ticks since the last line; all of it on the family's work loop. */
+uint32_t gFbCost;
+uint32_t gCostPresents;    /* presents that copied */
+uint64_t gCostSince;       /* when the last line was said */
+uint64_t gCostMap;         /* prepare() and the map of the surface */
+uint64_t gCostGrid;        /* the 1024 sampled pixels */
+uint64_t gCostCopy;        /* the copy into the console frame */
+uint64_t gCostUnmap;       /* the map's release and complete() */
+uint64_t gCostHeld;        /* a frame's swap taken, to its completion */
+uint64_t gCostAway;        /* that completion, to the next frame's swap taken */
+uint32_t gCostAwayMax;     /* the longest of these, in microseconds */
+uint64_t gFrameTakenAt;
+uint64_t gFrameDoneAt;
 uint32_t gCompletedLogged; /* completed swaps logged by dtvSwapComplete, at most 20 */
+
+/* dtvfbgpu=1, read once in start_hardware: the GPU's TFU copies each BGRA frame of the
+ * console's size into the console frame (the kernel's dtv_v3d_present), and the processor
+ * does not.  Off by default; any other value is off.  A frame the GPU refuses or fails is
+ * copied by the processor as before; after kFbGpuGiveUp failures in a row the GPU is left
+ * alone for good (the kernel's GPU may be wedged: nothing is gained by trying 60 times a
+ * second).  The cost line (dtvfbcost) tells the two apart at its end. */
+enum { kFbGpuGiveUp = 8 };
+uint32_t gFbGpu;            /* 1: on; 0: off (no argument, a bad one, or given up) */
+bool gFbGpuArgSeen;         /* the argument said 1: the cost line keeps its GPU part */
+uint32_t gGpuFailsInARow;   /* failures of dtv_v3d_present since the last success */
+uint32_t gLogGpuFail;       /* failure lines said: the first of a run, then by decade */
+uint32_t gLogGpuFirst;      /* the first GPU copies, one line each */
+uint32_t gGpuPresents;      /* frames copied by the GPU */
+/* dtvfbcost's GPU part: sums of nanoseconds over the frames the GPU copied since the
+ * last line, and how many they were. */
+uint64_t gCostGpuClean;
+uint64_t gCostGpuWait;
+uint64_t gCostGpuCopy;
+uint32_t gCostGpuN;
 
 /* Q168: the last surface actually copied, with its ID, its lock/unlock seeds and the sum
  * of the 1024 sampled pixels — a present carrying all of them again is unchanged, so its
@@ -1153,7 +1178,26 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 	 * layout is keyed by it. */
 	uint32_t fbuuid = 0;
 	bool haveFbuuid = PE_parse_boot_argn("dtvfbuuid", &fbuuid, sizeof(fbuuid));
-	if (haveFbuuid && fbuuid == 2) {
+	/* dtvfbuuid=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX (m27-hw-8): that identity, as a string, and no
+	 * EDID.  SkyLight gives the same display another uuid than CoreAnimation, from its attributes:
+	 * -[NSScreen _UUIDString] is E1B1AA43-6A8A-285C-48B0-B9BD9DAB9A9E in MenuBarAgent (m27-hw-5,
+	 * dtvscreenprobe), whose table of displays it keys, and the items of Control Center come with
+	 * CoreAnimation's.  CoreAnimation takes what is published here: with SkyLight's value the two
+	 * are one. */
+	char given[40] = {};
+	if (PE_parse_boot_arg_str("dtvfbuuid", given, sizeof(given)) && strlen(given) == 36) {
+		bool good = true;
+		for (unsigned i = 0; i < 36; i++) {
+			bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+			bool hex = (given[i] >= '0' && given[i] <= '9') || (given[i] >= 'A' && given[i] <= 'F');
+			good = good && (dash ? given[i] == '-' : hex);
+		}
+		if (good) {
+			self->setProperty("IOMFBUUID", given);
+		}
+		IOLog("DtvMobileFramebuffer: display identity IOMFBUUID %s %s (dtvfbuuid)\n", given,
+		    good ? "(36-character string)" : "refused: not an upper-case uuid");
+	} else if (haveFbuuid && fbuuid == 2) {
 		/* dtvfbuuid=2 (night lot A, Q182): the same identity as a 36-character string, the
 		 * form Cam396's ProjectMalum publishes (malum-kext/iomfb_pi5.cpp, MIT, Cam396), with
 		 * the 128-byte EDID of our panel beside it (dtvfbuuid=1's 16-byte data disabled the
@@ -1244,6 +1288,33 @@ DtvMobileFramebuffer::__kexthdr_slot_409(uint64_t a1, uint64_t a2, uint64_t, uin
 		    ? "a swap that presents nothing on layer 0 completes at once, as AppleParavirtDisplay's"
 		    : "the swap engine as it was");
 	}
+	/* dtvfbcost=N (1 to 60), off by default: what a present costs, every N seconds (dtvCostSay). */
+	uint32_t fbcost = 0;
+	if (PE_parse_boot_argn("dtvfbcost", &fbcost, sizeof(fbcost)) && fbcost >= 1 && fbcost <= 60) {
+		gFbCost = fbcost;
+		IOLog("DtvMobileFramebuffer: dtvfbcost=%u: a line of what a present costs every %u s\n",
+		    fbcost, fbcost);
+	}
+	/* dtvfbgpu=1, off by default: the GPU's TFU (the kernel's V3D service) copies each BGRA
+	 * frame of the console's size into the console frame.  Nothing is started here: the
+	 * kernel's service is up already (dtvgpu=1) or answers an errno, and the processor
+	 * copies.  The line says which, once; a bad value is off. */
+	uint32_t fbgpu = 0;
+	if (PE_parse_boot_argn("dtvfbgpu", &fbgpu, sizeof(fbgpu)) && fbgpu == 1) {
+		gFbGpu = 1;
+		gFbGpuArgSeen = true;
+	}
+	gGpuFailsInARow = 0;
+	gLogGpuFail = gLogGpuFirst = 0;
+	gGpuPresents = 0;
+	gCostGpuClean = gCostGpuWait = gCostGpuCopy = 0;
+	gCostGpuN = 0;
+	IOLog("DtvMobileFramebuffer: dtvfbgpu=%s: %s\n", gFbGpuArgSeen ? "1" : "off",
+	    gFbGpu != 0 ? "a BGRA frame of the console's size is copied to the console frame by "
+	    "the GPU's TFU (dtv_v3d_present), the others by the processor" :
+	    PE_parse_boot_argn("dtvfbgpu", &fbgpu, sizeof(fbgpu)) ?
+	    "only 1 turns it on, the processor copies" :
+	    "the processor copies (dtvfbgpu=1 to have the GPU's TFU do it)");
 	/* dtvfbcursor=1 (lot A, m27-mu-54), off by default: a hardware cursor plane on layer 1.
 	 * CursorPlane = 1 (32-bit) is what AppleParavirtDisplay publishes and what QuartzCore reads
 	 * for its hardware cursor; the two buffers are the cursor image and its save-under. */
@@ -1372,6 +1443,7 @@ DtvMobileFramebuffer::__kexthdr_slot_411(uint64_t a1, uint64_t a2, uint64_t, uin
 	/* Present layer 0 into the console frame. */
 	uint32_t layerMask = *(uint32_t *)(req + kSwap_LayerMask);
 	IOSurface *surface = *(IOSurface **)(req + kSwap_Surface0);
+	uint64_t takenAt = mach_absolute_time();
 	if ((layerMask & 1) != 0 && surface != nullptr) {
 		dtvPresent(surface);
 	}
@@ -1380,11 +1452,7 @@ DtvMobileFramebuffer::__kexthdr_slot_411(uint64_t a1, uint64_t a2, uint64_t, uin
 		gPresentedID = dtvSwapID(req);
 		gPresentedAt = mach_absolute_time();
 	}
-	/* Arm the retire timer: one swap per 16 ms, which also paces WindowServer like a
-	 * 60 Hz vsync. */
-	if (gRetireTimer != nullptr) {
-		gRetireTimer->setTimeoutMS(16);
-	}
+	dtvArmRetire(takenAt);
 	return 0;
 }
 
@@ -1555,6 +1623,11 @@ dtvSwapComplete(DtvMobileFramebuffer *self, const char *how)
 		}
 	}
 	self->IOMobileFramebufferLegacy::__kexthdr_slot_416(0, 0, 0, 0, 0, 0, 0);
+	if (gFrameTakenAt != 0) { /* dtvfbcost: the frame in the slot is done with */
+		gFrameDoneAt = mach_absolute_time();
+		gCostHeld += gFrameDoneAt - gFrameTakenAt;
+		gFrameTakenAt = 0;
+	}
 	if (gSwapExact == 0) {
 		return;
 	}
@@ -1676,6 +1749,19 @@ dtvSwapBeginExact(DtvMobileFramebuffer *self)
 		IOSurface *surface = *(IOSurface **)(req + kSwap_Surface0);
 		bool cursorChanged = gFbCursor && dtvCursorNote(req, layerMask);
 		if ((layerMask & 1) != 0 && surface != nullptr) {
+			uint64_t takenAt = mach_absolute_time();
+			if (gFbCost != 0) {
+				gFrameTakenAt = takenAt;
+				if (gFrameDoneAt != 0) {
+					uint64_t away = gFrameTakenAt - gFrameDoneAt;
+					uint64_t us = dtvCostMicros(away);
+
+					gCostAway += away;
+					if (us > gCostAwayMax) {
+						gCostAwayMax = us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
+					}
+				}
+			}
 			dtvPresent(surface);
 			if (gFbCursor) {
 				dtvCursorShow(gPresentCopied, cursorChanged);
@@ -1683,9 +1769,7 @@ dtvSwapBeginExact(DtvMobileFramebuffer *self)
 			gPresentedSwap = req;
 			gPresentedID = dtvSwapID(req);
 			gPresentedAt = mach_absolute_time();
-			if (gRetireTimer != nullptr) {
-				gRetireTimer->setTimeoutMS(16);
-			}
+			dtvArmRetire(takenAt);
 			break;
 		}
 		if (cursorChanged) {
@@ -1707,6 +1791,74 @@ dtvSwapBeginExact(DtvMobileFramebuffer *self)
 	}
 	gSwapBeginDepth--;
 	return 0;
+}
+
+uint64_t
+dtvCostMicros(uint64_t ticks)
+{
+	uint64_t ns = 0;
+
+	absolutetime_to_nanoseconds(ticks, &ns);
+	return ns / 1000;
+}
+
+/* dtvfbcost: the line, as means over the presents since the last one.  Its times are the
+ * kernel's: the serial log dates a line by when it came out, which is up to minutes later. */
+void
+dtvCostSay(void)
+{
+	uint64_t now = mach_absolute_time();
+	uint64_t us = dtvCostMicros(now - gCostSince);
+	uint32_t n = gCostPresents;
+
+	if (gCostSince != 0 && us < (uint64_t)gFbCost * 1000000ull) {
+		return;
+	}
+	if (gCostSince != 0 && n != 0) {
+		/* dtvfbgpu: the GPU's part, at the END of the line (a script reading the line from
+		 * its start finds what it always found): of the n presents, gCostGpuN went by the
+		 * GPU, and their clean, their wait for the GPU's lock and the TFU's copy are means
+		 * over those, which the kernel gives in nanoseconds, not in ticks.  Only while the
+		 * argument was given and a frame went by the GPU. */
+		char gpu[96];
+		if (gFbGpuArgSeen && gCostGpuN != 0) {
+			snprintf(gpu, sizeof(gpu), " gpu %u: clean %llu us wait %llu us copy %llu us",
+			    gCostGpuN, (unsigned long long)(gCostGpuClean / 1000 / gCostGpuN),
+			    (unsigned long long)(gCostGpuWait / 1000 / gCostGpuN),
+			    (unsigned long long)(gCostGpuCopy / 1000 / gCostGpuN));
+		} else {
+			gpu[0] = '\0';
+		}
+		IOLog("DtvMobileFramebuffer: cost over %llu ms: %u presents, each map %llu us grid %llu "
+		    "us copy %llu us unmap %llu us; swap held %llu us, then %llu us to the next frame "
+		    "(longest %u us)%s\n", (unsigned long long)(us / 1000), n,
+		    (unsigned long long)(dtvCostMicros(gCostMap) / n),
+		    (unsigned long long)(dtvCostMicros(gCostGrid) / n),
+		    (unsigned long long)(dtvCostMicros(gCostCopy) / n),
+		    (unsigned long long)(dtvCostMicros(gCostUnmap) / n),
+		    (unsigned long long)(dtvCostMicros(gCostHeld) / n),
+		    (unsigned long long)(dtvCostMicros(gCostAway) / n), gCostAwayMax, gpu);
+	}
+	gCostSince = now;
+	gCostPresents = 0;
+	gCostMap = gCostGrid = gCostCopy = gCostUnmap = gCostHeld = gCostAway = 0;
+	gCostAwayMax = 0;
+	gCostGpuClean = gCostGpuWait = gCostGpuCopy = 0;
+	gCostGpuN = 0;
+}
+
+/* One frame's swap per 1/60 s, which paces WindowServer like a vsync.  The period runs from the
+ * moment the swap was taken: the copy of the frame is part of it.  Armed after the copy for a
+ * whole period, the timer held each swap 27 ms on the Pi 5, 10 of them the copy (m27-desk-17). */
+void
+dtvArmRetire(uint64_t takenAt)
+{
+	const uint64_t period = 16667; /* microseconds */
+	uint64_t spent = dtvCostMicros(mach_absolute_time() - takenAt);
+
+	if (gRetireTimer != nullptr) {
+		gRetireTimer->setTimeoutUS(spent < period - 500 ? (uint32_t)(period - spent) : 500);
+	}
 }
 
 /* Copy layer 0's IOSurface into the console frame (section 5).  Q168: every logged
@@ -1742,6 +1894,7 @@ dtvPresent(IOSurface *surface)
 	}
 	uint64_t bytesPerRow = surfaceBytesPerRow;
 	uint64_t baseOffset = surfaceBaseOffset;
+	uint64_t tStart = mach_absolute_time();
 	/* Wire the surface for CPU access around a read-only map of its memory descriptor. */
 	surface->prepare();
 	IOMemoryDescriptor *desc = surface->getMemoryDescriptor();
@@ -1760,6 +1913,7 @@ dtvPresent(IOSurface *surface)
 		surface->complete();
 		return;
 	}
+	uint64_t tMapped = mach_absolute_time();
 	const uint8_t *src = (const uint8_t *)map->getAddress() + baseOffset;
 	uint8_t *dst = (uint8_t *)gConsoleMap->getAddress();
 	uint64_t dstRowBytes = gConsoleVideo.v_rowBytes;
@@ -1819,8 +1973,70 @@ dtvPresent(IOSurface *surface)
 	gLastLockSeed = lockSeed;
 	gLastUnlockSeed = unlockSeed;
 	gLastSampleSum = sampleSum;
-	if (format == 0x42475241u /* 'BGRA' */) {
+	uint64_t tGrid = mach_absolute_time();
+	/* dtvfbgpu=1: a BGRA frame of exactly the console's size, copied by the GPU's TFU.  The
+	 * kernel takes the surface's descriptor, not the map, and holds the surface wired for
+	 * its call: so the map, which only the sampling above needed, is released first, and the
+	 * copy runs without a kernel mapping of the 8 MB.  (A surface smaller than the console,
+	 * or of another format, keeps the processor's copy below: the kernel copies a whole
+	 * frame from its first texel.) */
+	bool gpuDone = false;
+	int gpuErr = 0;
+	uint64_t gpuClean = 0, gpuWait = 0, gpuCopy = 0;
+	if (gFbGpu != 0 && format == 0x42475241u /* 'BGRA' */ &&
+	    surfaceWidth == gConsoleVideo.v_width && surfaceHeight == gConsoleVideo.v_height) {
+		map->release();
+		map = nullptr;
+		gpuErr = dtv_v3d_present(desc, baseOffset, (uint32_t)bytesPerRow,
+		    (uint32_t)copyWidth, (uint32_t)copyHeight, &gpuClean, &gpuWait, &gpuCopy);
+		gpuDone = gpuErr == 0;
+		if (gpuDone) {
+			gPresentCopied = true;
+			gGpuPresents++;
+			gGpuFailsInARow = 0;
+			gCostGpuClean += gpuClean;
+			gCostGpuWait += gpuWait;
+			gCostGpuCopy += gpuCopy;
+			gCostGpuN++;
+			if (gLogGpuFirst < 8) {
+				gLogGpuFirst++;
+				IOLog("DtvMobileFramebuffer: present #%u copied by the GPU's TFU: %ux%u "
+				    "stride %llu, clean %llu us wait %llu us copy %llu us (of %u)\n", count,
+				    (uint32_t)copyWidth, (uint32_t)copyHeight,
+				    (unsigned long long)bytesPerRow,
+				    (unsigned long long)(gpuClean / 1000),
+				    (unsigned long long)(gpuWait / 1000),
+				    (unsigned long long)(gpuCopy / 1000), gLogGpuFirst);
+			}
+		} else {
+			/* A line at the first failure of a run, then one by decade of failures in all
+			 * (a run ends at the give-up, so a decade is runs that began again), and one at
+			 * the give-up: the frame is the processor's from then on. */
+			gGpuFailsInARow++;
+			uint32_t n = ++gLogGpuFail;
+			if (gGpuFailsInARow == 1 || n == 10 || n == 100 || n == 1000 || n == 10000 ||
+			    gGpuFailsInARow == kFbGpuGiveUp) {
+				IOLog("DtvMobileFramebuffer: present #%u: the GPU's TFU refused or failed "
+				    "(%d), the processor copies; %u in a row, %u in all%s\n", count, gpuErr,
+				    gGpuFailsInARow, n,
+				    gGpuFailsInARow >= kFbGpuGiveUp ? ", the GPU is left alone for good" : "");
+			}
+			if (gGpuFailsInARow >= kFbGpuGiveUp) {
+				gFbGpu = 0; /* for good: gFbGpuArgSeen keeps the argument's memory */
+			}
+		}
+	}
+	if (!gpuDone && format == 0x42475241u /* 'BGRA' */) {
 		/* BGRA bytes are the console's XRGB8888 little-endian word: memcpy per row. */
+		if (map == nullptr) {
+			/* The GPU failed: the surface is remapped for the processor's copy. */
+			map = desc->map(kIOMapReadOnly);
+			if (map == nullptr) {
+				surface->complete();
+				return;
+			}
+			src = (const uint8_t *)map->getAddress() + baseOffset;
+		}
 		for (uint64_t row = 0; row < copyHeight; row++) {
 			memcpy(dst + row * dstRowBytes, src + row * bytesPerRow, (size_t)copyWidth * 4);
 		}
@@ -1845,8 +2061,19 @@ dtvPresent(IOSurface *surface)
 			IOLog("DtvMobileFramebuffer: present format %#x not converted, skipped\n", format);
 		}
 	}
-	map->release();
+	uint64_t tCopied = mach_absolute_time();
+	if (map != nullptr) {
+		map->release();
+	}
 	surface->complete();
+	if (gFbCost != 0) {
+		gCostPresents++;
+		gCostMap += tMapped - tStart;
+		gCostGrid += tGrid - tMapped;
+		gCostCopy += tCopied - tGrid;
+		gCostUnmap += mach_absolute_time() - tCopied;
+		dtvCostSay();
+	}
 }
 
 /* --- dtvfbcursor: the cursor plane -------------------------------------------------------- */

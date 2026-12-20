@@ -1,0 +1,41 @@
+From 9f016f7c3deaf20ace52dce6599d3fb3a21c4751 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 18:31:39 -0400
+Subject: [PATCH] arm64: an unhandled bus error says where it happened (macOS
+ route)
+
+arm64_implementation_specific_error() panicked with its name alone. BCM2712
+has no platform error handler, and a register of a block that is off answers
+with a bus error: the panic now gives the syndrome, the address, the program
+counter and the thread.
+---
+ osfmk/arm64/sleh.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 1c839c4..358e364 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -553,8 +553,19 @@ __dead2 __unused
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ {
++#if DARWIN_TV_KEXT_ABI_MACOSX
++	/*
++	 * This board has no platform error handler, and a register whose block is off answers
++	 * with a bus error: say where.  An asynchronous one (an SError, class 0x2f in esr's bits
++	 * 31:26) comes some instructions after the access that caused it, and far says nothing.
++	 */
++	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%lx pc 0x%llx lr 0x%llx "
++	    "cpsr 0x%x thread %p\n", esr, (unsigned long)far, get_saved_state_pc(state),
++	    get_saved_state_lr(state), get_saved_state_cpsr(state), current_thread());
++#else
+ #pragma unused (state, esr, far)
+ 	panic_plain("Unhandled implementation specific error\n");
++#endif
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY
+-- 
+2.52.0
+

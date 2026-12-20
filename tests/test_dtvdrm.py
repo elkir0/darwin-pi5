@@ -7,9 +7,13 @@ against ``tests/dtvdrm_host.c`` under AddressSanitizer and
 UndefinedBehaviorSanitizer to verify every request/selector translation, BO
 mmap/munmap, framebuffer open, the import of an IOSurface by its ID
 (``drmPrimeFDToHandle()``, ``DTV_V3D_SEL_IMPORT_SURFACE``) and the size of a BO
-(``dtvdrm_bo_size()``), sync objects, unsupported ioctl logging, IOReturn
+(``dtvdrm_bo_size()``), an import the kernel answered but that could not be
+recorded (the handle is given back with ``DTV_V3D_SEL_FREE_BO``), sync objects,
+unsupported ioctl logging, IOReturn
 error mapping, and the submission statistics of ``dtvdrm_get_stats()`` (SUBMIT_CL
-and SUBMIT_CSD calls, failures, and the nanoseconds inside the kernel call).
+and SUBMIT_CSD calls, failures, and the nanoseconds inside the kernel call), plus
+the kernel-call totals beside them: the BOs created (with their bytes), mapped and
+closed, and every other kernel call together, succeeding and failing.
 """
 
 from __future__ import annotations
@@ -186,11 +190,20 @@ def test_dtvdrm_translation_layer(tmp_path: Path) -> None:
         "drmPrimeFDToHandle returns the kernel's handle",
         "dtvdrm_bo_size returns the size of the imported surface",
         "an old kernel's kIOReturnUnsupported gives -1 / EIO",
+        "an import that cannot be recorded gives -1 / ENOMEM",
+        "the half-way import gives the handle back with FREE_BO",
+        "the half-way import records no BO",
         "dtvdrm_bo_size of a handle never imported fails with ENOENT",
         "dtvdrm_get_stats makes no kernel call",
         "dtvdrm_get_stats counts the SUBMIT_CL calls and the failed one",
         "dtvdrm_get_stats counts the SUBMIT_CSD calls and the two failed",
         "dtvdrm_get_stats counts nanoseconds inside the kernel calls",
+        "stats: 257 creates counted, the bytes only of the 256 that succeeded",
+        "stats: 257 maps counted, succeeding and failing",
+        "stats: 257 closes counted, succeeding and failing",
+        "stats: 257 other kernel calls counted, succeeding and failing",
+        "stats: no submission figure moves for BO calls",
+        "dtvdrm_close's service_close counts as one other kernel call",
     ):
         assert check in passed, check
 

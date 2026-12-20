@@ -1,0 +1,1307 @@
+From 5c578bf256c836f77dea851daea19d84be4a29e7 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 16:50:53 -0400
+Subject: [PATCH] iokit: the GPU copies each frame to the console, dtvfbgpu=1
+ (macOS route)
+
+Our display class copies each frame of WindowServer, 8 MB, into the console's
+frame with the processor: 10 ms of the 16.7 a frame has. dtv_v3d_present()
+has the GPU's Texture Formatting Unit do it, behind the boot argument
+dtvfbgpu=1, after Project Malum's blit (MIT).
+
+The sources stay mapped in the GPU in a table of four, wired while they are
+in it; their rows are cleaned to the point of coherency before each copy. A
+job the TFU does not finish is stopped by the TFU's own reset, and the GPU is
+reset only if that fails. On any error the caller copies by the processor.
+---
+ config/Private.arm64.darwintv.exports |   6 +
+ iokit/Kernel/arm/DtvV3D.cpp           | 436 +++++++++++++++++++++-
+ iokit/Kernel/arm/dtv_v3d_hw.c         | 504 ++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.h         | 185 ++++++++++
+ iokit/Kernel/arm/dtv_v3d_kernel.h     |  20 +
+ 5 files changed, 1150 insertions(+), 1 deletion(-)
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index fe1e868..1eeaa4a 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -526,3 +526,9 @@ _dtv_platform_spi_irq
+ _dtv_platform_spi_unmask
+ _dtv_platform_fw_property
+ _dtv_platform_blob
++
++# The kernel C API that lets our kext have the GPU copy a frame into the console's frame
++# (iokit/Kernel/arm/DtvV3D.cpp, compiled under DARWIN_TV_KEXT_ABI_MACOSX) -- one call per
++# present, behind the boot argument dtvfbgpu=1, which answers 0 or an errno and leaves the
++# processor's copy to the caller on an errno.  (No colon in these comment lines.)
++_dtv_v3d_present
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 078a9cd..c85957c 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -42,6 +42,9 @@
+ #include <kern/sched_prim.h>
+ #include <kern/thread.h>
+ #include <libkern/OSAtomic.h>
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <sys/errno.h>
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #include <pexpert/arm/gicv2.h>
+ #include <pexpert/arm/protos.h>
+ #include <pexpert/device_tree.h>
+@@ -263,7 +266,6 @@ dtv_v3d_irq_handler(void *target __unused, void *refCon __unused,
+ 		thread_wakeup((event_t)&dtv_v3d_wait_event);
+ 	}
+ }
+-
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ /*
+  * The firmware mailbox lock shared with dtv_platform_fw_property()
+@@ -286,6 +288,15 @@ dtv_v3d_kern_mbox_unlock(void *ctx __unused)
+ 	dtv_fw_mbox_unlock_shared();
+ }
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * osfmk/arm/caches.c, clean_dcache(): declared in osfmk/arm/caches_internal.h without a
++ * C++ guard (the kernel's own C++ callers take flush_dcache64 from libkern.h), so here by
++ * name: it cleans the data cache to the point of coherency, by physical address.
++ */
++extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ static const struct dtv_v3d_ops dtv_v3d_kern_ops = {
+ 	dtv_v3d_kern_read32,
+ 	dtv_v3d_kern_write32,
+@@ -422,6 +433,134 @@ dtv_v3d_flush_memory(IOMemoryDescriptor *md, uint64_t size)
+ 	}
+ 	return done;
+ }
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * Clean the data cache to the point of coherency over size bytes of md from offset,
++ * by physical address, without invalidating: returns the bytes done.
++ *
++ * clean_dcache64(phys = TRUE) (osfmk/arm/caches.c, clean_dcache()) reaches each page
++ * through the kernel's physical aperture (phystokv_range()) and issues DC CVAC by
++ * virtual address, which the Cortex-A76 broadcasts to every core of the inner shareable
++ * domain: a dirty line in any core reaches memory, and every core keeps its copy.  That
++ * is the right operation for a source the GPU only reads.  dtv_v3d_flush_memory() (DC
++ * CIVAC: clean and invalidate) is for memory the GPU writes into, where no line fetched
++ * meanwhile may survive; to invalidate here would throw away the lines WindowServer
++ * reads again and rewrites a frame later.  The pages must be RAM the VM manages (those
++ * of a wired IOSurface): phystokv_range() panics outside the aperture.
++ */
++static uint64_t
++dtv_v3d_clean_memory(IOMemoryDescriptor *md, uint64_t offset, uint64_t size)
++{
++	uint64_t done = 0;
++	IOByteCount off = (IOByteCount)offset;
++	IOByteCount len;
++	IOByteCount md_len = md->getLength();
++
++	if (offset >= md_len) {
++		return 0;
++	}
++	len = (IOByteCount)(md_len - offset);
++	if (size < len) {
++		len = (IOByteCount)size;
++	}
++	while (off < offset + len) {
++		IOByteCount seg_len = 0;
++		addr64_t phys = md->getPhysicalSegment(off, &seg_len, kIOMemoryMapperNone);
++		if (phys == 0 || seg_len == 0) {
++			break;
++		}
++		if (seg_len > offset + len - off) {
++			seg_len = (IOByteCount)(offset + len - off);
++		}
++		clean_dcache64(phys, (unsigned)seg_len, TRUE);
++		done += seg_len;
++		off += seg_len;
++	}
++	return done;
++}
++
++/*
++ * What the source table (dtv_v3d_hw_present_source()) needs of an IOMemoryDescriptor:
++ * the physical address of the segment holding an offset, its page numbers, its retain and
++ * its release, and a place for the page numbers while it is mapped.  ctx is unused: the
++ * source is the descriptor.
++ */
++static uint64_t
++dtv_v3d_source_phys(void *ctx __unused, void *source, uint64_t offset, uint64_t *seg_len)
++{
++	IOByteCount len = 0;
++	addr64_t phys = ((IOMemoryDescriptor *)source)->getPhysicalSegment((IOByteCount)offset,
++	    &len, kIOMemoryMapperNone);
++
++	*seg_len = len;
++	return phys;
++}
++
++static bool
++dtv_v3d_source_pfns(void *ctx __unused, void *source, uint32_t npages, uint32_t *pfns)
++{
++	return dtv_v3d_collect_pfns((IOMemoryDescriptor *)source,
++	    (uint64_t)npages * DTV_V3D_PAGE_SIZE, pfns, npages);
++}
++
++/*
++ * A source in the table stays wired, and not only retained: the caller gives its surface back after each
++ * frame, and a page that is not wired may be moved or compressed before the next one while the GPU still maps
++ * the old one.  The caller holds it prepared here, so this prepare only counts.
++ */
++static void
++dtv_v3d_source_retain(void *ctx __unused, void *source)
++{
++	IOMemoryDescriptor *md = (IOMemoryDescriptor *)source;
++	IOReturn kr;
++
++	md->retain();
++	kr = md->prepare(kIODirectionNone);
++	if (kr != kIOReturnSuccess) {
++		IOLog("dtv gpu: a present's source could not be wired (0x%08x)\n", kr);
++	}
++}
++
++static void
++dtv_v3d_source_release(void *ctx __unused, void *source)
++{
++	IOMemoryDescriptor *md = (IOMemoryDescriptor *)source;
++
++	(void)md->complete(kIODirectionNone);
++	md->release();
++}
++
++static uint32_t *
++dtv_v3d_source_alloc_pages(void *ctx __unused, uint32_t npages)
++{
++	return (uint32_t *)IOMallocData((vm_size_t)npages * sizeof(uint32_t));
++}
++
++static void
++dtv_v3d_source_free_pages(void *ctx __unused, uint32_t *pages, uint32_t npages)
++{
++	if (pages != NULL) {
++		IOFreeData(pages, (vm_size_t)npages * sizeof(uint32_t));
++	}
++}
++
++static uint64_t
++dtv_v3d_source_clean(void *ctx __unused, void *source, uint64_t offset, uint64_t size)
++{
++	return dtv_v3d_clean_memory((IOMemoryDescriptor *)source, offset, size);
++}
++
++static const struct dtv_v3d_source_ops dtv_v3d_source_ops = {
++	dtv_v3d_source_phys,
++	dtv_v3d_source_clean,
++	dtv_v3d_source_pfns,
++	dtv_v3d_source_retain,
++	dtv_v3d_source_release,
++	dtv_v3d_source_alloc_pages,
++	dtv_v3d_source_free_pages,
++};
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /* Import lines and refusal lines already logged this boot. */
+ static volatile SInt32 dtv_v3d_import_logged;
+@@ -615,6 +754,15 @@ class DtvV3D : public IOService
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	uint64_t           fCsdJobs;            /* compute dispatches (fJobLock) */
+ 	uint64_t           fCsdFailed;          /* of them, those that did not answer 0 */
++	/*
++	 * The TFU presents (dtvfbgpu=1: DtvMobileFramebuffer's frames copied by the GPU),
++	 * under fPresentLock: how many were copied and how many failed (the source table's
++	 * own counters are the core's: dtv_v3d_hw_state.present_*).
++	 */
++	uint64_t           fPresents;
++	uint64_t           fPresentFailed;
++	uint32_t           fPresentMode;        /* dtvfbgpu: 0 off, 1 under fJobLock, 2 beside the core */
++	IOLock            *fPresentLock;        /* the source table, and the TFU of =2 */
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	void setupFramebuffer(void);
+@@ -638,6 +786,10 @@ class DtvV3D : public IOService
+ 	IOReturn submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	int copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64_t *tfu_ns);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	int present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint32_t width,
++	    uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOReturn waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args);
+ 	IOReturn openFB(struct dtv_v3d_fb *out);
+ 	IOReturn retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
+@@ -862,9 +1014,36 @@ DtvV3D::start(IOService *provider)
+ 		fCsdFailed = 0;
+ 		dtv_v3d_hw_set_csd(&dtv_v3d_hw_state, csd != 0);
+ 	}
++	/*
++	 * dtvfbgpu=1: DtvMobileFramebuffer's frames are copied to the console by the GPU's
++	 * TFU (DtvV3D::present), under fJobLock like every other job.  =2: the same, and the
++	 * TFU may run while a bin or render job is on the core (Linux runs the TFU in a queue
++	 * of its own).  Off without it, and a bad value is off.
++	 */
++	fPresents = 0;
++	fPresentFailed = 0;
++	fPresentMode = 0;
++	fPresentLock = IOLockAlloc();
++	{
++		uint32_t fbgpu = 0;
++		PE_parse_boot_argn("dtvfbgpu", &fbgpu, sizeof(fbgpu));
++		if (fbgpu == 1u || fbgpu == 2u) {
++			fPresentMode = fbgpu;
++		}
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	setupFramebuffer();
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (fPresentMode != 0 && fPresentLock != NULL) {
++		IOLog("dtv gpu: present by the TFU (dtvfbgpu=%u): %s%s\n", fPresentMode,
++		    fPresentMode == 2u ? "the copy of a frame may run beside a render job" :
++		    "the copy of a frame waits for the GPU's jobs",
++		    fHasFb ? "" : "; no console frame to copy to, the processor copies");
++	} else if (fPresentMode != 0) {
++		fPresentMode = 0; /* no lock: the TFU of =2 would have nothing to serialize it */
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	__asm__ volatile("dmb ishst" ::: "memory");
+ 	dtv_v3d_service = this;
+@@ -897,7 +1076,17 @@ DtvV3D::free(void)
+ 		pe_gicv2_disable(fCoreIntid);
+ 		fCoreIntid = 0;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* The sources the present's table holds are released before the GPU stops. */
++	dtv_v3d_hw_sources_release(&dtv_v3d_hw_state, &dtv_v3d_source_ops, NULL);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	dtv_v3d_hw_stop(&dtv_v3d_hw_state);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (fPresentLock != NULL) {
++		IOLockFree(fPresentLock);
++		fPresentLock = NULL;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (fJobLock != NULL) {
+ 		IOLockFree(fJobLock);
+ 		fJobLock = NULL;
+@@ -1667,6 +1856,251 @@ dtv_v3d_copy_surface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint6
+ 	}
+ 	return svc->copySurface(src, dst, flush_ns, tfu_ns);
+ }
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* --------------------------------------------------------------------------
++ * The present by the TFU (dtvfbgpu=1: DtvMobileFramebuffer's frames)
++ *
++ * WindowServer hands three IOSurfaces in turn.  To map one in the GPU walks its 2,025
++ * page numbers and writes as many page table entries, which costs what the TFU saves; so
++ * the sources already mapped are kept in the core's table (dtv_v3d_hw_present_source()),
++ * the least recently found thrown out.  Project Malum keeps its display buffers the same
++ * way, one slot for each, resolved again under the GPU lock when the physical address is
++ * not the slot's (malum-kext/v3d_display_mapping.hpp:8-31, MIT).
++ *
++ * Lock order: fJobLock (mode 1 only) -> fPresentLock -> fBoLock, as copySurface() takes
++ * fJobLock -> fBoLock.  fBoLock is held for the table only, never for the clean or the
++ * job.
++ * -------------------------------------------------------------------------- */
++
++#define DTV_V3D_LOG_PRESENT_FAILS   32       /* failure lines a boot, then one by decade */
++#define DTV_V3D_LOG_PRESENT_TOTALS  100000u  /* a line of totals every so many presents */
++
++static volatile SInt32 dtv_v3d_present_fail_logged;
++
++/*
++ * One frame copied by the TFU into the console's frame: the framebuffer BO (handle 1),
++ * mapped once at start, which the caller cannot name another way.  0, or an errno of
++ * enum dtv_v3d_status; on an errno the destination may hold anything, and the caller
++ * copies by the processor.
++ *
++ * dtvfbgpu=1: under fJobLock, as every job, so the TFU never meets a bin or render job,
++ * a map, an unmap or a reset.
++ * dtvfbgpu=2: fJobLock stays with the render jobs.  fPresentLock serializes the
++ * presents with each other and with the table, fBoLock the maps and unmaps with every
++ * other one, and the MMU registers are read back before the job, as a reset rewrites
++ * them.
++ * *wait_ns is the time taken by the lock(s) of the GPU, *clean_ns the cache maintenance
++ * and *copy_ns the TFU's job; each may be NULL.
++ *
++ * The source is cached RAM and the GPU is not coherent: its lines are cleaned to the
++ * point of coherency before the copy, over the rows copied only.  The destination is
++ * the console's frame, which the processor draws the cursor on right after: the TFU's
++ * job is waited for here, so the copy is complete when this returns 0.
++ */
++int
++DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint32_t width,
++    uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns)
++{
++	uint64_t t0, t1;
++	uint64_t src_len, need, clean_bytes = 0, clean_us = 0, copy_us = 0;
++	uint32_t src_gpu = 0, npages = 0;
++	bool hit = false;
++	bool reset = false;
++	bool last = false;
++	int rc;
++
++	if (clean_ns != NULL) {
++		*clean_ns = 0;
++	}
++	if (wait_ns != NULL) {
++		*wait_ns = 0;
++	}
++	if (copy_ns != NULL) {
++		*copy_ns = 0;
++	}
++	if (fPresentMode == 0u || fPresentLock == NULL) {
++		return DTV_V3D_ERR_UNSUPPORTED;
++	}
++	if (!fHasFb) {
++		return DTV_V3D_ERR_NOTFOUND;
++	}
++	if (src == NULL || stride == 0u || width == 0u || height == 0u ||
++	    width > fFbInfo.width || height > fFbInfo.height ||
++	    (uint64_t)stride < (uint64_t)width * 4ULL || (stride & 3u) != 0u ||
++	    (stride / 4u) > 0xffffu || (offset & 63u) != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	src_len = (uint64_t)src->getLength();
++	need = (uint64_t)(height - 1u) * (uint64_t)stride + (uint64_t)width * 4ULL;
++	if (src_len < DTV_V3D_PAGE_SIZE || offset > src_len || need > src_len - offset ||
++	    (src_len & (DTV_V3D_PAGE_SIZE - 1u)) != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	/*
++	 * The caller holds the surface wired and its descriptor for the whole call, and
++	 * the table retains the descriptor, so the pages cannot go under the copy.  The
++	 * descriptor is retained here too: the table may throw this source out for a
++	 * newer one while the copy runs.
++	 */
++	src->retain();
++
++	/* *wait_ns is the whole wait for the GPU: fJobLock (=1, which a render job may
++	 * hold for milliseconds) then fPresentLock (both modes, behind another present). */
++	t0 = mach_absolute_time();
++	if (fPresentMode == 1u) {
++		IOLockLock(fJobLock);
++	}
++	IOLockLock(fPresentLock);
++	t1 = mach_absolute_time();
++
++	if (fPresentMode == 2u && !dtv_v3d_hw_tfu_may_run_beside_core(&dtv_v3d_hw_state)) {
++		/* A reset is under way, or the MMU is not as this driver left it: not now. */
++		IOLockUnlock(fPresentLock);
++		if (fPresentMode == 1u) {
++			IOLockUnlock(fJobLock);
++		}
++		src->release();
++		return DTV_V3D_ERR_IO;
++	}
++
++	/* The source, from the table or mapped: fBoLock around the table only, which
++	 * serializes its map and unmap with every other one.  Then the rows cleaned to the
++	 * point of coherency and the blit, without fBoLock (a job of milliseconds must not
++	 * hold every BO's create and free): the table holds the mapping for the call, and
++	 * fPresentLock keeps the other presents out. */
++	IOLockLock(fBoLock);
++	rc = dtv_v3d_hw_present_source(&dtv_v3d_hw_state, &dtv_v3d_source_ops, NULL, src, src_len,
++	    &src_gpu, &npages, &hit);
++	IOLockUnlock(fBoLock);
++	if (rc == DTV_V3D_OK) {
++		rc = dtv_v3d_hw_present_blit(&dtv_v3d_hw_state, &dtv_v3d_source_ops, NULL, src,
++		    offset, src_gpu, stride, width, height, fFbInfo.offset, fFbInfo.stride,
++		    &clean_bytes, &clean_us, &copy_us);
++	}
++
++	fPresents++;
++	if (rc != DTV_V3D_OK) {
++		fPresentFailed++;
++	}
++	reset = rc != DTV_V3D_OK && dtv_v3d_hw_state.tfu_stuck;
++	IOLockUnlock(fPresentLock);
++
++	if (reset) {
++		/* The TFU did not come back from its own reset: the GPU is reset as submitCL()
++		 * resets it, under fJobLock (which waits for a job of the core to end) and
++		 * fBoLock (fPresentLock again, as the table is read under it).  With =1 this
++		 * thread holds fJobLock since the beginning, and an IOLock is not recursive. */
++		if (fPresentMode != 1u) {
++			IOLockLock(fJobLock);
++		}
++		IOLockLock(fPresentLock);
++		IOLockLock(fBoLock);
++		(void)dtv_v3d_hw_reset(&dtv_v3d_hw_state);
++		IOLockUnlock(fBoLock);
++		IOLockUnlock(fPresentLock);
++		if (fPresentMode != 1u) {
++			IOLockUnlock(fJobLock);
++		}
++	}
++
++	if (fPresentMode == 1u) {
++		IOLockUnlock(fJobLock);
++	}
++	src->release();
++
++	/* The core's times are microseconds (its ops->now_us), the lock's in mach ticks. */
++	if (clean_ns != NULL) {
++		*clean_ns = clean_us * 1000ULL;
++	}
++	if (wait_ns != NULL) {
++		absolutetime_to_nanoseconds(t1 - t0, wait_ns);
++	}
++	if (copy_ns != NULL) {
++		*copy_ns = copy_us * 1000ULL;
++	}
++
++	if (rc != DTV_V3D_OK && dtv_v3d_may_log(&dtv_v3d_present_fail_logged, &last)) {
++		IOLog("dtv gpu: present #%llu by the TFU failed (%d): %s%s, source %s the table, "
++		    "%llu bytes cleaned, the GPU %s%s\n",
++		    (unsigned long long)fPresents, rc,
++		    rc == DTV_V3D_ERR_TIMEOUT ? "the TFU did not finish" :
++		    rc == DTV_V3D_ERR_IO ? "an MMU violation or an uncleanable source" :
++		    rc == DTV_V3D_ERR_NOMEM ? "no mapping for the source" : "refused",
++		    dtv_v3d_hw_state.tfu_vios != 0u ? " (mmu violations)" : "",
++		    hit ? "found in" : "new to", (unsigned long long)clean_bytes,
++		    reset ? "reset" : "left as it was", last ? " (then quiet)" : "");
++	}
++	if (fPresents % DTV_V3D_LOG_PRESENT_TOTALS == 0u) {
++		IOLog("dtv gpu: %llu presents by the TFU, %llu failed; sources found mapped "
++		    "%llu times, mapped %llu, thrown out %llu, moved %llu, refused %llu\n",
++		    (unsigned long long)fPresents, (unsigned long long)fPresentFailed,
++		    (unsigned long long)dtv_v3d_hw_state.present_hits,
++		    (unsigned long long)dtv_v3d_hw_state.present_maps,
++		    (unsigned long long)dtv_v3d_hw_state.present_evictions,
++		    (unsigned long long)dtv_v3d_hw_state.present_changed,
++		    (unsigned long long)dtv_v3d_hw_state.present_refused);
++	}
++	return rc;
++}
++
++extern "C" int
++dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint32_t width,
++    uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns)
++{
++	DtvV3D *svc = dtv_v3d_service;
++	uint64_t clean = 0, wait = 0, copy = 0;
++	int rc;
++
++	if (clean_ns != NULL) {
++		*clean_ns = 0;
++	}
++	if (wait_ns != NULL) {
++		*wait_ns = 0;
++	}
++	if (copy_ns != NULL) {
++		*copy_ns = 0;
++	}
++	__asm__ volatile("dmb ishld" ::: "memory");
++	if (svc == NULL || !dtv_v3d_hw_state.started) {
++		return DTV_V3D_ERR_NOTFOUND;
++	}
++	rc = svc->present(src, offset, stride, width, height, &clean, &wait, &copy);
++	switch (rc) {
++	case DTV_V3D_OK:
++		break;
++	case DTV_V3D_ERR_INVAL:
++	case DTV_V3D_ERR_UNSUPPORTED:
++		rc = EINVAL;
++		break;
++	case DTV_V3D_ERR_NOMEM:
++		rc = ENOMEM;
++		break;
++	case DTV_V3D_ERR_TIMEOUT:
++		rc = ETIMEDOUT;
++		break;
++	case DTV_V3D_ERR_NOTFOUND:
++		rc = ENODEV;
++		break;
++	case DTV_V3D_ERR_IO:
++	default:
++		rc = EIO;
++		break;
++	}
++	if (clean_ns != NULL) {
++		*clean_ns = clean;
++	}
++	if (wait_ns != NULL) {
++		*wait_ns = wait;
++	}
++	if (copy_ns != NULL) {
++		*copy_ns = copy;
++	}
++	return rc;
++}
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ IOReturn
+ DtvV3D::waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args)
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index f69d695..4e22c3d 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -1958,3 +1958,507 @@ dtv_v3d_hw_tfu_copy(struct dtv_v3d_hw *hw, uint32_t src_gpu, uint32_t src_stride
+ 	hub_wr(hw, DTV_V3D_HUB_INT_CLR, DTV_V3D_HUB_IRQ_TFUC);
+ 	return DTV_V3D_OK;
+ }
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* --------------------------------------------------------------------------
++ * The TFU job of a present (dtvfbgpu=1), which may run beside a job of the core
++ * (dtvfbgpu=2)
++ *
++ * The TFU is a unit of the hub: its registers are its own (V3D_TFU_IIA..V3D_TFU_ICFG,
++ * L/drivers/gpu/drm/v3d/v3d_regs.h:99-147) and its completion raises the hub's TFUC
++ * (V3D_HUB_INT_TFUC, ibid. line 73, one bit of the hub's status register that no job of
++ * the core raises).  Linux gives it a scheduler queue of its own, next to the bin, render
++ * and compute queues (V3D_MAX_QUEUES, one queue state per unit: L/drivers/gpu/drm/v3d/
++ * v3d_drv.h:26,172; "tfu" among the queue names, ibid. line 33; the queue is started as
++ * "v3d_tfu" in v3d_sched.c:921), and its hub handler acknowledges TFUC while a render is
++ * running (L/drivers/gpu/drm/v3d/v3d_irq.c:150-163).  The two units share the hub's MMU,
++ * and so its three error bits and the violation registers, and a reset of the GPU stops
++ * both: this job reads those bits for its own end, and never resets more than the TFU.
++ * The register order and the ICFG are Project Malum's (malum-kext/v3d71_hw.cpp:966-982,
++ * MIT): the writing of ICFG starts the job.
++ * -------------------------------------------------------------------------- */
++
++bool
++dtv_v3d_hw_tfu_may_run_beside_core(const struct dtv_v3d_hw *hw)
++{
++	/*
++	 * A present never meets a map, a reset or the programming of the MMU if the caller
++	 * holds the service's locks as copySurface() does; with dtvfbgpu=2 it holds only the
++	 * one of the jobs, so the MMU registers are read back: the page-table base is the
++	 * one this driver programmed (MMU_PT_PA_BASE, L/drivers/gpu/drm/v3d/v3d_regs.h:180)
++	 * and the MMU is enabled, with the page-table-invalid and write-violation errors
++	 * answered by an abort, as dtv_v3d_mmu_init() programs them (ibid. lines 160-178).
++	 */
++	uint32_t ctl;
++
++	if (hw == NULL || !hw->started || hw->pt.virt == NULL) {
++		return false;
++	}
++	if (hub_rd(hw, DTV_V3D_MMU_PT_PA_BASE) != (uint32_t)(hw->pt.phys >> DTV_V3D_PAGE_SHIFT)) {
++		return false;
++	}
++	ctl = hub_rd(hw, DTV_V3D_MMU_CTL);
++	return (ctl & (DTV_V3D_MMU_CTL_EN | DTV_V3D_MMU_CTL_PTI_EN | DTV_V3D_MMU_CTL_PTI_ABORT |
++	    DTV_V3D_MMU_CTL_WRV_ABORT)) ==
++	    (DTV_V3D_MMU_CTL_EN | DTV_V3D_MMU_CTL_PTI_EN | DTV_V3D_MMU_CTL_PTI_ABORT |
++	    DTV_V3D_MMU_CTL_WRV_ABORT);
++}
++
++/* The hub's MMU error bits, as dtv_v3d_check_hub_errors() reads them, for a job that
++ * is not the core's: cleared and acknowledged, placed in hw->tfu_vio_* (not in the
++ * job_vio_* of a job of the core that may be running), and counted.  Returns the bits
++ * that were set. */
++static uint32_t
++dtv_v3d_tfu_hub_errors(struct dtv_v3d_hw *hw)
++{
++	uint32_t hub_sts = hub_rd(hw, DTV_V3D_HUB_INT_STS);
++	uint32_t mmu_bits = DTV_V3D_HUB_IRQ_MMU_WRV | DTV_V3D_HUB_IRQ_MMU_PTI |
++	    DTV_V3D_HUB_IRQ_MMU_CAP;
++	uint32_t err_bits = mmu_bits | DTV_V3D_HUB_IRQ_GMPV_V71;
++
++	if ((hub_sts & err_bits) == 0u) {
++		return 0u;
++	}
++
++	hub_wr(hw, DTV_V3D_HUB_INT_CLR, hub_sts & err_bits);
++
++	if ((hub_sts & mmu_bits) != 0u) {
++		uint32_t vio_id = hub_rd(hw, DTV_V3D_MMU_VIO_ID);
++		uint32_t vio_raw = hub_rd(hw, DTV_V3D_MMU_VIO_ADDR);
++		uint32_t shift = (hw->va_width > 32u) ? (hw->va_width - 32u) : 0u;
++		uint64_t vio_addr = (uint64_t)vio_raw << shift;
++
++		/* Write back MMU_CTL to acknowledge the latched fault bits.
++		 * L/drivers/gpu/drm/v3d/v3d_irq.c:202 */
++		hub_wr(hw, DTV_V3D_MMU_CTL, hub_rd(hw, DTV_V3D_MMU_CTL));
++		if (hw->tfu_vios++ == 0u) {
++			hw->tfu_vio_addr = vio_addr;
++			hw->tfu_vio_id = vio_id & 0x7fu;
++		}
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: mmu violation (a present's TFU job) hub_sts=0x%08x client=%s (0x%x) "
++		    "addr=0x%llx%s%s%s\n",
++		    hub_sts, dtv_v3d_v71_client_name(vio_id), vio_id & 0x7fu,
++		    (unsigned long long)vio_addr,
++		    (hub_sts & DTV_V3D_HUB_IRQ_MMU_WRV) ? " wrv" : "",
++		    (hub_sts & DTV_V3D_HUB_IRQ_MMU_PTI) ? " pti" : "",
++		    (hub_sts & DTV_V3D_HUB_IRQ_MMU_CAP) ? " cap" : "");
++	}
++
++	if ((hub_sts & DTV_V3D_HUB_IRQ_GMPV_V71) != 0u) {
++		uint32_t gmp_addr = hub_rd(hw, DTV_V3D_GMP_VIO_ADDR_V71);
++		hw->ops->log(hw->ctx,
++		    "dtv gpu: gmp violation (a present's TFU job) hub_sts=0x%08x addr=0x%08x\n",
++		    hub_sts, gmp_addr);
++	}
++
++	return hub_sts & err_bits;
++}
++
++int
++dtv_v3d_hw_tfu_present(struct dtv_v3d_hw *hw, const struct dtv_v3d_tfu_blit *blit)
++{
++	uint32_t src_stride_px, dst_stride_px;
++	uint32_t cs_before, cvtct_before, cvtct_want;
++	uint32_t iis, ioc, ios, icfg;
++	uint32_t cs = 0u;
++	uint32_t polls = 0u;
++	uint32_t stopped = 0u;
++	uint64_t t0;
++	bool done = false;
++	int rc = DTV_V3D_OK;
++
++	if (hw == NULL || !hw->started || blit == NULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if (hw->ver < 71u) {
++		return DTV_V3D_ERR_UNSUPPORTED;
++	}
++	if (blit->src_gpu == 0u || blit->dst_gpu == 0u ||
++	    blit->width == 0u || blit->height == 0u ||
++	    blit->width > DTV_V3D_TFU_MAX_DIM || blit->height > DTV_V3D_TFU_MAX_DIM ||
++	    blit->src_stride_bytes == 0u || blit->dst_stride_bytes == 0u ||
++	    (blit->src_stride_bytes & 3u) != 0u || (blit->dst_stride_bytes & 3u) != 0u ||
++	    (blit->src_gpu & 63u) != 0u || (blit->dst_gpu & 63u) != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	src_stride_px = blit->src_stride_bytes / 4u;
++	dst_stride_px = blit->dst_stride_bytes / 4u;
++	if (src_stride_px < blit->width || dst_stride_px < blit->width ||
++	    src_stride_px > 0xffffu || dst_stride_px > 0xffffu) {
++		return DTV_V3D_ERR_INVAL;
++	}
++
++	cs_before = hub_rd(hw, DTV_V3D_TFU_CS);
++	if ((cs_before & DTV_V3D_TFU_CS_BUSY) != 0u) {
++		/* Somebody else's job is on the TFU: not ours to wait for or to reset. */
++		return DTV_V3D_ERR_IO;
++	}
++	cvtct_before = (cs_before & DTV_V3D_TFU_CS_CVTCT_MASK) >> DTV_V3D_TFU_CS_CVTCT_SHIFT;
++	cvtct_want = (cvtct_before + 1u) & 0xffu;
++
++	/*
++	 * A raster of 4-byte texels in, the same out, one level, no YUV coefficient:
++	 * IIS the source's stride in texels, IOC the destination's (bit 4 NUMMM counts
++	 * mipmaps, none), IOS (height << 16) | width, and ICFG the blit's type with IOC
++	 * (malum-kext/v3d71_hw.cpp:1670-1676; M/src/broadcom/common/v3d_tfu.h:62-75).
++	 */
++	iis = src_stride_px;
++	ioc = (DTV_V3D_TFU_IOC_FMT_RASTER << DTV_V3D_TFU_IOC_FORMAT_SHIFT) |
++	    (dst_stride_px << DTV_V3D_TFU_IOC_STRIDE_SHIFT) |
++	    (0u << DTV_V3D_TFU_IOC_NUMMM_SHIFT);
++	ios = (blit->height << 16) | blit->width;
++	icfg = (DTV_V3D_TFU_BLIT_OTYPE << DTV_V3D_TFU_ICFG_OTYPE_SHIFT) | DTV_V3D_TFU_ICFG_IOC;
++
++	hw->tfu_vios = 0u;
++	hw->tfu_vio_id = 0u;
++	hw->tfu_vio_addr = 0u;
++	hw->tfu_stuck = false;
++
++	/* Project Malum's order, which is Linux's: the writing of ICFG starts the job.
++	 * L/drivers/gpu/drm/v3d/v3d_sched.c:360-375; malum-kext/v3d71_hw.cpp:971-982 */
++	hub_wr(hw, DTV_V3D_TFU_IIA, blit->src_gpu);
++	hub_wr(hw, DTV_V3D_TFU_IIS, iis);
++	hub_wr(hw, DTV_V3D_TFU_ICA, 0u);
++	hub_wr(hw, DTV_V3D_TFU_IUA, 0u);
++	hub_wr(hw, DTV_V3D_TFU_IOA, blit->dst_gpu);
++	hub_wr(hw, DTV_V3D_TFU_IOC, ioc);
++	hub_wr(hw, DTV_V3D_TFU_IOS, ios);
++	hub_wr(hw, DTV_V3D_TFU_COEF0, 0u);
++	hub_wr(hw, DTV_V3D_TFU_COEF1, 0u);
++	hub_wr(hw, DTV_V3D_TFU_COEF2, 0u);
++	hub_wr(hw, DTV_V3D_TFU_COEF3, 0u);
++	hw->ops->barrier(hw->ctx);
++	hub_wr(hw, DTV_V3D_TFU_ICFG, icfg);
++
++	t0 = hw->ops->now_us(hw->ctx);
++	for (;;) {
++		uint32_t cvtct;
++
++		if (dtv_v3d_tfu_hub_errors(hw) != 0u) {
++			/* The TFU's read or write went through a page the MMU refused: the job is
++			 * not the picture.  Stop it, as Linux's timeout does (a reset), but with
++			 * the TFU's own reset, and say so. */
++			rc = DTV_V3D_ERR_IO;
++			break;
++		}
++
++		cs = hub_rd(hw, DTV_V3D_TFU_CS);
++		cvtct = (cs & DTV_V3D_TFU_CS_CVTCT_MASK) >> DTV_V3D_TFU_CS_CVTCT_SHIFT;
++		if (cvtct == cvtct_want) {
++			done = true;
++			break;
++		}
++
++		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_TFU_TIMEOUT_US) {
++			break;
++		}
++		if (dtv_v3d_use_irq(hw)) {
++			dtv_v3d_wait_irq(hw, true, DTV_V3D_HUB_IRQ_TFUC);
++		} else {
++			polls++;
++			hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++		}
++	}
++
++	if (!done) {
++		/* Stop the job: TFURST is the TFU's own reset (V3D_TFU_CS_TFURST,
++		 * L/drivers/gpu/drm/v3d/v3d_regs.h:102), as dtv_v3d_hw_tfu_copy() uses it. */
++		hw->ops->log(hw->ctx,
++		    rc == DTV_V3D_ERR_IO ?
++		    "dtv gpu: present tfu stopped after an mmu violation (cs=0x%08x hub_sts=0x%08x)\n" :
++		    "dtv gpu: present tfu timeout (cs=0x%08x hub_sts=0x%08x)\n",
++		    cs, hub_rd(hw, DTV_V3D_HUB_INT_STS));
++		hub_wr(hw, DTV_V3D_TFU_CS, DTV_V3D_TFU_CS_TFURST);
++		t0 = hw->ops->now_us(hw->ctx);
++		for (;;) {
++			if ((hub_rd(hw, DTV_V3D_TFU_CS) & DTV_V3D_TFU_CS_TFURST) == 0u) {
++				stopped = 1u;
++				break;
++			}
++			if (hw->ops->now_us(hw->ctx) - t0 >= DTV_TFU_TIMEOUT_US) {
++				break;
++			}
++			hw->ops->delay_us(hw->ctx, 10u);
++		}
++		if (stopped == 0u) {
++			/* The TFU did not come back: the GPU is reset by the caller, under the
++			 * locks that keep the page table still. */
++			hw->tfu_stuck = true;
++		}
++		hub_wr(hw, DTV_V3D_HUB_INT_CLR, DTV_V3D_HUB_IRQ_TFUC);
++		return rc == DTV_V3D_OK ? DTV_V3D_ERR_TIMEOUT : rc;
++	}
++
++	hub_wr(hw, DTV_V3D_HUB_INT_CLR, DTV_V3D_HUB_IRQ_TFUC);
++	hw->tfu_last_us = hw->ops->now_us(hw->ctx) - t0;
++	return DTV_V3D_OK;
++}
++
++/*
++ * The source table of the presents, in the core so that the host tests exercise it: the
++ * shell (DtvV3D.cpp) gives the memory's page numbers and the retain and release of a
++ * descriptor through ops, and holds the lock that serializes this with the other maps.
++ *
++ * The pages must be the ones the source has NOW.  A wired IOSurface cannot move them
++ * (wired memory is not paged, compressed nor moved, and a page keeps its physical address
++ * until its wire count reaches 0), but a descriptor can be reused for another memory, and
++ * the table is keyed by a pointer: so the first and the last page number are read again
++ * at each call, and a source whose differ is mapped again, never trusted.
++ */
++int
++dtv_v3d_hw_present_source(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops,
++    void *ctx, void *source, uint64_t length, uint32_t *gpu_offset_out, uint32_t *npages_out,
++    bool *hit_out)
++{
++	struct dtv_v3d_source *slot = NULL;
++	struct dtv_v3d_source *oldest = NULL;
++	uint32_t npages;
++	uint32_t *all;
++	uint32_t first_pfn = 0u, last_pfn = 0u;
++	bool same_pages;
++	int rc;
++
++	if (hw == NULL || !hw->started || ops == NULL || ops->phys == NULL ||
++	    ops->clean == NULL ||
++	    ops->pfns == NULL || ops->retain == NULL || ops->release == NULL ||
++	    ops->alloc_pages == NULL || ops->free_pages == NULL ||
++	    source == NULL || gpu_offset_out == NULL || npages_out == NULL || hit_out == NULL ||
++	    length == 0u || (length & (DTV_V3D_PAGE_SIZE - 1u)) != 0u ||
++	    length > (uint64_t)DTV_V3D_PT_ENTRIES * DTV_V3D_PAGE_SIZE) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	npages = (uint32_t)(length >> DTV_V3D_PAGE_SHIFT);
++	*hit_out = false;
++	*gpu_offset_out = 0u;
++	*npages_out = 0u;
++	hw->source_clock++;
++
++	for (uint32_t i = 0; i < DTV_V3D_PRESENT_SOURCES; i++) {
++		struct dtv_v3d_source *s = &hw->sources[i];
++		uint64_t seg_len = 0;
++		uint64_t first, last;
++
++		if (!s->in_use) {
++			if (slot == NULL) {
++				slot = s;
++			}
++			continue;
++		}
++		if (s->source != source) {
++			if (oldest == NULL || s->used < oldest->used) {
++				oldest = s;
++			}
++			continue;
++		}
++		if (s->length != length) {
++			/* The same descriptor for another memory (an IOSurface's descriptor reused
++			 * after the surface was freed): the entry is nobody's now, and the key could
++			 * never find it again; it goes before the new one is mapped. */
++			hw->present_changed++;
++			(void)dtv_v3d_hw_unmap_bo(hw, s->gpu_offset, s->npages);
++			ops->release(ctx, s->source);
++			memset(s, 0, sizeof(*s));
++			slot = s;
++			oldest = NULL;
++			break;
++		}
++		/* Found: the pages it has now, its first and its last, against the mapping's. */
++		first = ops->phys(ctx, source, 0, &seg_len);
++		last = ops->phys(ctx, source, length - DTV_V3D_PAGE_SIZE, &seg_len);
++		same_pages = first != 0u && last != 0u &&
++		    (first & (DTV_V3D_PAGE_SIZE - 1u)) == 0u &&
++		    (last & (DTV_V3D_PAGE_SIZE - 1u)) == 0u &&
++		    (first >> DTV_V3D_PAGE_SHIFT) == s->first_pfn &&
++		    (last >> DTV_V3D_PAGE_SHIFT) == s->last_pfn;
++		if (same_pages) {
++			s->used = hw->source_clock;
++			*gpu_offset_out = s->gpu_offset;
++			*npages_out = s->npages;
++			*hit_out = true;
++			hw->present_hits++;
++			return DTV_V3D_OK;
++		}
++		/* It moved, or the descriptor is another memory's now: map it again. */
++		hw->present_changed++;
++		(void)dtv_v3d_hw_unmap_bo(hw, s->gpu_offset, s->npages);
++		ops->release(ctx, s->source);
++		memset(s, 0, sizeof(*s));
++		slot = s;
++		oldest = NULL;
++		break;
++	}
++	if (slot == NULL && oldest != NULL) {
++		hw->present_evictions++;
++		(void)dtv_v3d_hw_unmap_bo(hw, oldest->gpu_offset, oldest->npages);
++		ops->release(ctx, oldest->source);
++		memset(oldest, 0, sizeof(*oldest));
++		slot = oldest;
++	}
++	if (slot == NULL) {
++		hw->present_refused++;
++		return DTV_V3D_ERR_NOMEM;
++	}
++
++	/* Map it: its page numbers are all read here, once. */
++	rc = DTV_V3D_ERR_NOMEM;
++	all = ops->alloc_pages(ctx, npages);
++	if (all != NULL) {
++		if (ops->pfns(ctx, source, npages, all)) {
++			rc = dtv_v3d_hw_map_bo(hw, all, npages, gpu_offset_out);
++			if (rc == DTV_V3D_OK) {
++				first_pfn = all[0];
++				last_pfn = all[npages - 1u];
++			}
++		}
++		ops->free_pages(ctx, all, npages);
++	}
++	if (rc != DTV_V3D_OK) {
++		hw->present_refused++;
++		return rc;
++	}
++	ops->retain(ctx, source);
++	slot->source = source;
++	slot->length = length;
++	slot->gpu_offset = *gpu_offset_out;
++	slot->npages = npages;
++	slot->first_pfn = first_pfn;
++	slot->last_pfn = last_pfn;
++	slot->used = hw->source_clock;
++	slot->in_use = true;
++	*npages_out = npages;
++	hw->present_maps++;
++	return DTV_V3D_OK;
++}
++
++/*
++ * Empty the source table: every source unmapped and released.  The service's free()
++ * calls it before the GPU stops (the descriptors it holds must not outlive it), under the
++ * lock the caller serializes the table with.  The sources' GPU pages are gone after it.
++ */
++void
++dtv_v3d_hw_sources_release(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops,
++    void *ctx)
++{
++	if (hw == NULL || ops == NULL || ops->release == NULL) {
++		return;
++	}
++	for (uint32_t i = 0u; i < DTV_V3D_PRESENT_SOURCES; i++) {
++		struct dtv_v3d_source *s = &hw->sources[i];
++
++		if (s->in_use) {
++			if (hw->started && hw->pt.virt != NULL) {
++				(void)dtv_v3d_hw_unmap_bo(hw, s->gpu_offset, s->npages);
++			}
++			ops->release(ctx, s->source);
++			memset(s, 0, sizeof(*s));
++		}
++	}
++}
++
++/*
++ * The clean and the blit of a present whose source is mapped at src_gpu: the rows the
++ * TFU reads cleaned to the point of coherency (ops->clean, from offset to the last texel),
++ * then dtv_v3d_hw_tfu_present() into dst_gpu from its first texel.  The caller holds the
++ * source (wired, its descriptor) and keeps the mapping's page table still, or has made
++ * sure nothing else changes it.  Returns 0 or an errno of enum dtv_v3d_status; the three
++ * times and counts may be NULL.
++ */
++int
++dtv_v3d_hw_present_blit(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops, void *ctx,
++    void *source, uint64_t offset, uint32_t src_gpu, uint32_t src_stride_bytes,
++    uint32_t width, uint32_t height, uint32_t dst_gpu, uint32_t dst_stride_bytes,
++    uint64_t *clean_bytes, uint64_t *clean_us, uint64_t *copy_us)
++{
++	struct dtv_v3d_tfu_blit blit;
++	uint64_t need, cleaned;
++	uint64_t t0, t1, t2;
++	int rc;
++
++	/* The rows the TFU reads: from the first texel to the last, the rows' padding
++	 * between them included (one range), nothing past the last texel of the last row. */
++	need = (uint64_t)(height - 1u) * (uint64_t)src_stride_bytes + (uint64_t)width * 4ULL;
++	t0 = hw->ops->now_us(hw->ctx);
++	cleaned = ops->clean(ctx, source, offset, need);
++	t1 = hw->ops->now_us(hw->ctx);
++	if (cleaned < need) {
++		/* The source's pages are not all RAM the clean reaches: the GPU would read lines
++		 * the processor has not written back.  Nothing is copied. */
++		hw->present_refused++;
++		return DTV_V3D_ERR_IO;
++	}
++
++	blit.src_gpu = src_gpu + (uint32_t)offset;
++	blit.src_stride_bytes = src_stride_bytes;
++	blit.dst_gpu = dst_gpu;
++	blit.dst_stride_bytes = dst_stride_bytes;
++	blit.width = width;
++	blit.height = height;
++	if (clean_bytes != NULL) {
++		*clean_bytes = cleaned;
++	}
++	if (clean_us != NULL) {
++		*clean_us = t1 - t0;
++	}
++	rc = dtv_v3d_hw_tfu_present(hw, &blit);
++	t2 = hw->ops->now_us(hw->ctx);
++	if (copy_us != NULL) {
++		*copy_us = t2 - t1;
++	}
++	return rc;
++}
++
++int
++dtv_v3d_hw_present(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops, void *ctx,
++    void *source, uint64_t length, uint64_t offset, uint32_t src_stride_bytes,
++    uint32_t width, uint32_t height, uint32_t dst_gpu, uint32_t dst_stride_bytes,
++    bool *hit_out, uint64_t *clean_bytes, uint64_t *clean_us, uint64_t *copy_us)
++{
++	uint32_t src_gpu = 0u, npages = 0u;
++	bool hit = false;
++	int rc;
++
++	if (hit_out != NULL) {
++		*hit_out = false;
++	}
++	if (clean_bytes != NULL) {
++		*clean_bytes = 0u;
++	}
++	if (clean_us != NULL) {
++		*clean_us = 0u;
++	}
++	if (copy_us != NULL) {
++		*copy_us = 0u;
++	}
++	if (ops == NULL || source == NULL || width == 0u || height == 0u ||
++	    src_stride_bytes == 0u || dst_stride_bytes == 0u ||
++	    (src_stride_bytes & 3u) != 0u || (dst_stride_bytes & 3u) != 0u ||
++	    (uint64_t)src_stride_bytes < (uint64_t)width * 4ULL ||
++	    (uint64_t)dst_stride_bytes < (uint64_t)width * 4ULL ||
++	    (src_stride_bytes / 4u) > 0xffffu || (dst_stride_bytes / 4u) > 0xffffu ||
++	    width > DTV_V3D_TFU_MAX_DIM || height > DTV_V3D_TFU_MAX_DIM ||
++	    (offset & 63u) != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	{
++		uint64_t need = (uint64_t)(height - 1u) * (uint64_t)src_stride_bytes +
++		    (uint64_t)width * 4ULL;
++
++		if (offset > length || need > length - offset) {
++			return DTV_V3D_ERR_INVAL;
++		}
++	}
++
++	rc = dtv_v3d_hw_present_source(hw, ops, ctx, source, length, &src_gpu, &npages, &hit);
++	if (rc != DTV_V3D_OK) {
++		return rc;
++	}
++	if (hit_out != NULL) {
++		*hit_out = hit;
++	}
++	return dtv_v3d_hw_present_blit(hw, ops, ctx, source, offset, src_gpu, src_stride_bytes,
++	    width, height, dst_gpu, dst_stride_bytes, clean_bytes, clean_us, copy_us);
++}
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 0c2394d..70a4db9 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -169,6 +169,19 @@ extern "C" {
+ #define DTV_V3D_TFU_IOA             0x0720u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:135 */
+ #define DTV_V3D_TFU_IOS             0x0724u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:137 */
+ #define DTV_V3D_TFU_MAX_DIM         16384u          /* M/src/broadcom/common/v3d_tfu.h:30-33: 14-bit width and height in IOS */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The TFU's job of a present: a BGRA IOSurface copied texel for texel into the console's
++ * frame (no YUV coefficient, no mipmap, one level).  ICFG bit 0 is IOC (Mesa's
++ * V3D_TFU_ICFG_IOC, M/src/broadcom/common/v3d_tfu.h:75) and bits 23..16 are Mesa's output
++ * type (V3D_TFU_ICFG_OTYPE_SHIFT, ibid. line 73), where dtv_v3d_hw_tfu_copy() writes the
++ * texture format R32F (29).  The blit of a present writes 101 there, as the blits of a BGRA
++ * IOSurface that run on this board do (Project Malum, malum-kext/v3d71_hw.cpp:1676 "linear
++ * 32-bit raster blit", and v3d_diagnostics.hpp:43 "Raster input, RGBA8UI"; the job record
++ * itself is Pectin's, github.com/Cosmo/pectin b428f5c, MIT, ported with permission).
++ */
++#define DTV_V3D_TFU_BLIT_OTYPE     101u
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #define DTV_V3D_TFU_COEF0           0x0728u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:139 */
+ #define DTV_V3D_TFU_COEF1           0x072cu         /* L/drivers/gpu/drm/v3d/v3d_regs.h:143 */
+ #define DTV_V3D_TFU_COEF2           0x0730u         /* L/drivers/gpu/drm/v3d/v3d_regs.h:145 */
+@@ -328,6 +341,16 @@ extern "C" {
+ 
+ /* Capacity of the sorted free-range table for the first-fit GPU page allocator. */
+ #define DTV_V3D_VA_MAX_RANGES       1024u
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The source table of the presents (dtv_v3d_hw_present_source()).  WindowServer hands three
++ * surfaces in turn: to map one walks its 2,025 page numbers and writes as many page table
++ * entries, which costs what the TFU saves, so the sources already mapped are kept, the
++ * least recently found thrown out when the table is full.  Project Malum keeps its display
++ * buffers the same way, one slot for each (malum-kext/v3d_display_mapping.hpp:8-31, MIT).
++ */
++#define DTV_V3D_PRESENT_SOURCES     4u
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ enum dtv_v3d_status {
+ 	DTV_V3D_OK = 0,
+@@ -445,6 +468,48 @@ struct dtv_v3d_hw {
+ 	bool                      csd_enabled;
+ 	uint32_t                  csd_iprev;
+ 	uint64_t                  csd_last_us;
++	/*
++	 * The TFU job of a present (dtv_v3d_hw_tfu_present()): its MMU violations, counted and
++	 * placed as the core's jobs' are (the hub's error bits are shared with them, so a job
++	 * of the core may be the one at fault: the caller places it), the first one's address
++	 * and AXI client, and the time of the last job.
++	 */
++	uint32_t                  tfu_vios;
++	uint32_t                  tfu_vio_id;
++	uint64_t                  tfu_vio_addr;
++	uint64_t                  tfu_last_us;
++	/*
++	 * Set when the TFU did not answer its own reset (TFURST never cleared) after a job
++	 * of a present: the GPU is then reset by the caller, under the locks that keep the
++	 * page table still.  Unlike reset_wanted, it is about the TFU's job alone, so a
++	 * present beside a render job (=2) never resets the GPU for the render's sake.
++	 */
++	bool                      tfu_stuck;
++
++	/*
++	 * The table of the sources already mapped in the GPU for the presents
++	 * (dtv_v3d_hw_present_source()): what the caller's descriptor is (an opaque pointer
++	 * it retains while the source is in the table, through retain_source), its length, the
++	 * GPU offset of its mapping, its page count and the first and last page numbers the
++	 * mapping was made with; used gives the least-recently-found order.  Under the
++	 * caller's lock.
++	 */
++	struct dtv_v3d_source {
++		void     *source;
++		uint64_t  length;
++		uint64_t  used;
++		uint32_t  gpu_offset;
++		uint32_t  npages;
++		uint32_t  first_pfn;
++		uint32_t  last_pfn;
++		bool      in_use;
++	}                         sources[DTV_V3D_PRESENT_SOURCES];
++	uint64_t                  source_clock;
++	uint64_t                  present_hits;      /* found in the table */
++	uint64_t                  present_maps;      /* mapped: new to the table */
++	uint64_t                  present_evictions; /* thrown out for a newer source */
++	uint64_t                  present_changed;   /* a source whose pages moved: mapped again */
++	uint64_t                  present_refused;   /* neither found nor mapped */
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -546,6 +611,126 @@ int dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd
+  */
+ int dtv_v3d_hw_tfu_copy(struct dtv_v3d_hw *hw, uint32_t src_gpu, uint32_t src_stride_bytes,
+     uint32_t dst_gpu, uint32_t dst_stride_bytes, uint32_t width, uint32_t height);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* What the TFU of a present is asked to copy, in GPU addresses. */
++struct dtv_v3d_tfu_blit {
++	uint32_t src_gpu;            /* the source's first texel, 64-byte aligned */
++	uint32_t src_stride_bytes;
++	uint32_t dst_gpu;            /* the console frame's first texel, 64-byte aligned */
++	uint32_t dst_stride_bytes;
++	uint32_t width;
++	uint32_t height;
++};
++
++/*
++ * The TFU job of a present (dtvfbgpu=1): the same registers as dtv_v3d_hw_tfu_copy(), in
++ * the same order, with the ICFG the blits of a BGRA IOSurface use on this board
++ * (DTV_V3D_TFU_BLIT_OTYPE), and its own two rules.
++ *
++ *   - It never touches a register of the core (CORE0), and takes no lock of its caller:
++ *     with dtvfbgpu=2 it runs while a bin or render job is on the core (Linux runs the TFU
++ *     in a queue of its own, L/drivers/gpu/drm/v3d/v3d_sched.c:921 "v3d_tfu").  The hub's
++ *     MMU error bits are shared with the core's jobs: a violation read here is cleared
++ *     and acknowledged as the core's jobs do, and counted in hw->tfu_vios so the caller
++ *     can place it (the address is in hw->tfu_vio_addr, the AXI client in hw->tfu_vio_id).
++ *   - Its failures are its own: a job the TFU does not finish is stopped by TFURST, the
++ *     unit's own reset (as dtv_v3d_hw_tfu_copy() does), never by a reset of the GPU: a
++ *     render job may be running beside it, and the page table is still the one it uses.
++ *     A job that does not stop sets hw->tfu_stuck for the caller, who resets the GPU
++ *     under the locks that keep the page table still.  reset_wanted is left alone: it is
++ *     the core's jobs' flag, and the thread that ran that job is the one to act on it.
++ *
++ * Returns 0, or an errno of enum dtv_v3d_status; hw->tfu_last_us is the time of the job.
++ * The copy is COMPLETE when it returns 0: TFU_CS.CVTCT has advanced and TFU_CS is no
++ * longer busy (the same test as dtv_v3d_hw_tfu_copy(), which Project Malum's blit of a
++ * frame relies on too before its scanout flips to the buffer, malum-kext/v3d71_hw.cpp:
++ * 966-1000), so the processor may draw on the destination at once.
++ */
++int dtv_v3d_hw_tfu_present(struct dtv_v3d_hw *hw, const struct dtv_v3d_tfu_blit *blit);
++
++/*
++ * dtvfbgpu=2 only: whether the TFU may run while a job of the core is on the GPU.
++ * It answers a fact of the registers the two units share, read from the hub each time:
++ * the MMU's page-table base and controls, which a map or a reset rewrites.
++ */
++bool dtv_v3d_hw_tfu_may_run_beside_core(const struct dtv_v3d_hw *hw);
++
++/*
++ * How the source table reaches the memory behind a source: the kernel's IOMemoryDescriptor
++ * in DtvV3D.cpp, a fake in tests/dtv_v3d_host.c.
++ */
++struct dtv_v3d_source_ops {
++	/* The physical address of the segment holding offset, and its length from there:
++	 * 0 when there is none.  The page numbers are (address >> 12). */
++	uint64_t (*phys)(void *ctx, void *source, uint64_t offset, uint64_t *seg_len);
++	/*
++	 * Clean the data cache to the point of coherency over size bytes of the source from
++	 * offset (the rows the TFU reads: cached RAM the GPU is not coherent with), and
++	 * return the bytes done.  A clean, not a clean-and-invalidate: the GPU only reads.
++	 */
++	uint64_t (*clean)(void *ctx, void *source, uint64_t offset, uint64_t size);
++	/* The page numbers of the first npages 4 KiB pages of source, in order, as
++	 * dtv_v3d_hw_map_bo() takes them: false when one is not 4 KiB aligned or is beyond
++	 * DTV_V3D_PTE_PFN_LIMIT. */
++	bool     (*pfns)(void *ctx, void *source, uint32_t npages, uint32_t *pfns);
++	/* A source enters the table (the caller retains it) and leaves it (released). */
++	void     (*retain)(void *ctx, void *source);
++	void     (*release)(void *ctx, void *source);
++	/* A place for npages page numbers while the source is mapped (IOMallocData in the
++	 * kernel, malloc in the tests): NULL when there is none. */
++	uint32_t *(*alloc_pages)(void *ctx, uint32_t npages);
++	void     (*free_pages)(void *ctx, uint32_t *pages, uint32_t npages);
++};
++
++/*
++ * The source in the table, mapped in the GPU: found by source AND length, with the pages
++ * it has now (its first and last page numbers read again through phys() and compared
++ * with those of the mapping; a source that moved is mapped again), or mapped now, the
++ * least recently found thrown out when the table is full.  *gpu_offset_out is its GPU
++ * offset and *npages_out its page count; *hit_out says it was found mapped.  The caller
++ * holds source for the whole call and serializes this with dtv_v3d_hw_map_bo() and
++ * dtv_v3d_hw_unmap_bo() by its own lock (fBoLock in DtvV3D.cpp).  ERR_NOMEM when the
++ * source has no pages the GPU can map or the GPU's address space is full; ERR_INVAL
++ * when its length is not a whole number of 4 KiB pages.
++ */
++int dtv_v3d_hw_present_source(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops,
++    void *ctx, void *source, uint64_t length, uint32_t *gpu_offset_out, uint32_t *npages_out,
++    bool *hit_out);
++
++/*
++ * The clean and the blit of a present whose source is mapped at src_gpu: the rows the TFU
++ * reads cleaned to the point of coherency (ops->clean, from offset to the last texel),
++ * then dtv_v3d_hw_tfu_present() into dst_gpu from its first texel.  The caller holds the
++ * source (wired, its descriptor) and keeps the mapping in the table for the call.  Returns
++ * 0 or the errno of the clean's refusal (ERR_IO: a source the clean does not reach) or of
++ * the job; *clean_bytes, *clean_us and *copy_us (each may be NULL) say what was done.
++ */
++int dtv_v3d_hw_present_blit(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops,
++    void *ctx, void *source, uint64_t offset, uint32_t src_gpu, uint32_t src_stride_bytes,
++    uint32_t width, uint32_t height, uint32_t dst_gpu, uint32_t dst_stride_bytes,
++    uint64_t *clean_bytes, uint64_t *clean_us, uint64_t *copy_us);
++
++/* Empty the source table: every source unmapped and released (the service's free()). */
++void dtv_v3d_hw_sources_release(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops,
++    void *ctx);
++
++/*
++ * One present by the TFU, whole: the source found in the table or mapped
++ * (dtv_v3d_hw_present_source(), under the caller's lock), its rows cleaned to the point
++ * of coherency (ops->clean: only the bytes the TFU will read, from offset to the last
++ * texel), then the blit into dst_gpu from its first texel (dtv_v3d_hw_tfu_present()).
++ * Returns 0 or an errno of enum dtv_v3d_status; *hit_out says whether the source was
++ * found mapped, *clean_bytes the bytes cleaned, *clean_us and *copy_us the times of the
++ * clean and of the job (each of the five may be NULL).  The mapping's page numbers are
++ * the source's: a source of a length that is not a whole number of 4 KiB pages, or an
++ * offset that is not 64-byte aligned, is ERR_INVAL.
++ */
++int dtv_v3d_hw_present(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops, void *ctx,
++    void *source, uint64_t length, uint64_t offset, uint32_t src_stride_bytes,
++    uint32_t width, uint32_t height, uint32_t dst_gpu, uint32_t dst_stride_bytes,
++    bool *hit_out, uint64_t *clean_bytes, uint64_t *clean_us, uint64_t *copy_us);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #if defined(__cplusplus)
+ }
+diff --git a/iokit/Kernel/arm/dtv_v3d_kernel.h b/iokit/Kernel/arm/dtv_v3d_kernel.h
+index 9344951..0049b81 100644
+--- a/iokit/Kernel/arm/dtv_v3d_kernel.h
++++ b/iokit/Kernel/arm/dtv_v3d_kernel.h
+@@ -27,6 +27,26 @@ extern "C" {
+  */
+ int dtv_v3d_copy_surface(DtvSurface *src, DtvSurface *dst,
+     uint64_t *flush_ns, uint64_t *tfu_ns);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++class IOMemoryDescriptor;
++
++/*
++ * Copy a frame a kernel driver holds in src (an IOSurface's memory descriptor, wired and
++ * held by the caller for the whole call) into the console's frame with the GPU's TFU:
++ * the source is width x height texels of 4 bytes from offset, stride bytes apart, the
++ * destination the console's frame from its first texel.  Behind the boot argument
++ * dtvfbgpu=1 (DtvV3D::start).  Returns 0, or a BSD errno (positive: EINVAL, ENOMEM,
++ * ETIMEDOUT, ENODEV, EIO) when the GPU service is not started, the frame is not eligible,
++ * its mapping or its job fails: the destination is then anything, and the caller copies
++ * by the processor.  The copy is complete when it
++ * returns 0.  clean_ns, wait_ns and copy_ns (each may be NULL) receive the nanoseconds
++ * of the cache maintenance, of the wait for the GPU's lock and of the TFU's job.  May
++ * sleep: never from an interrupt or a spinlock.
++ */
++int dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride,
++    uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
++    uint64_t *copy_ns);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #if defined(__cplusplus)
+ }
+-- 
+2.52.0
+

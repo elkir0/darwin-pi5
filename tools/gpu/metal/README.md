@@ -62,7 +62,8 @@ All HakiOS `metal_*` boot arguments are renamed to `dtvmetal_*` (read from `kern
 | `dtvmetal_bisect=S` | unset (off) | Starts timed pipeline-group bisection after `S` seconds of uptime (optionally reading label names from `/usr/local/share/dtv-metal/bisect.txt`). |
 | `dtvmetal_bisect_names=a,b,...` | unset | Comma-separated pipeline label substrings defining bisection phases. |
 | `dtvmetal_bisect_group=G` | `-1` (all) | Refines bisection within hash group `G`. |
-| `dtvmetal_stats=N` | `0` (off) | One line of per-second counters of what a frame costs, printed at the end of a command buffer's run every N seconds (1 to 60) while something is drawn; off costs one test of a static per counted place. See "Per-second counters" below. |
+| `dtvmetal_cache=1` | `0` (off) | The shaders compiled for the V3D are kept on the disk for the next boot (Mesa's disk cache, `tools/gpu/mesa-patches/0018`), in `com.darwintv.gpu` of the per-user cache directory: the user's own, mode 0700, 64 MB at most. An entry of another build, or altered, is compiled again. |
+| `dtvmetal_stats=N` | `0` (off) | Two lines of per-second counters of what a frame costs, printed at the end of a command buffer's run every N seconds (1 to 60) while something is drawn; off costs one test of a static per counted place. See "Per-second counters" below. |
 
 Notes on HakiOS's non-`metal_*` boot arguments:
 
@@ -202,7 +203,7 @@ again.
 
 ## Per-second counters (`dtvmetal_stats=N`)
 
-One line through `rw_print` at the end of a command buffer's run once at least N seconds (1 to 60) have passed since the last, so an idle desktop prints nothing and the first line after an idle time says the real elapsed time.
+Two lines through `rw_print` at the end of a command buffer's run once at least N seconds (1 to 60) have passed since the last, so an idle desktop prints nothing and the first line after an idle time says the real elapsed time. The second line follows the first immediately; the first line does not change.
 Off (absent, 0, out of range) nothing is counted and each counted place costs one test of a static; on, the counters are atomic because several threads may hash or copy, and no lock is added to a path that has none.
 The first line's GPU figures are the totals since the process started.
 
@@ -217,8 +218,22 @@ stats 1.00 s: 14 buffers 212 draws 3 dispatches 1 blits | run 613 ms max 71 | gp
 - `compile 2 in 310 ms` are the pipelines made (render and compute) and their time from before the library call; a refused pipeline counts nothing.
 - `draws a buffer 15.1` is draws per buffer (`-` when no buffer ran); ms truncate to one decimal with `.0` dropped, MB = 1,000,000 bytes, and the line is at most 400 characters.
 
+A second line is printed right after the first, at most 400 characters like it:
+
+```
+stats+ draw 45 ms setup 20.1 ms finish 3 ms | textures 4 in 18.2 ms | away 900 ms max 120 | bo 12 new 33.1 MB 41 ms, 12 mapped 3 ms, 9 closed 1.2 ms, other 120 in 0.8 ms | variants 2 in 70.1 ms | import 3 draws 2 | cache 5 hits 2 misses
+```
+
+- `draw` is the time inside `MESA(render_draw, ...)`; `setup` is the rest of a draw's work in the plug-in, from the start of its item in the run to that call (it makes and refreshes textures, finds buffers); `finish` is the time inside the `rwa_finish` at the end of a run. The GPU's time is inside `draw` or `finish`, whichever submitted the job, and a shader v3d compiles at a draw because the state it was compiled for changed is inside `draw`.
+- `textures` are the Mesa textures made and their time, counted at `-newTextureWithDescriptor:`, the one call every creation in this file goes through; that time is part of `setup` when the texture is made there, and falls outside a run otherwise.
+- `away` is the time from one run's end (where `-dtvRunWork` releases the context lock) to the next run's start, summed, and the longest (`max`).
+- `bo` are dtvdrm's kernel calls since the last line: the BOs created (count, bytes, time in the call), mapped into the process, closed, and every other kernel call together; a call counts whether it succeeded or failed, except the bytes of a create, which only a successful one has.
+- `variants` are the config variants `libdtv-air` compiled inside a draw (`config_variant_for` in air_metal.c). `bo -` and `variants -` when there are no GPU figures, as the first line's `gpu -`.
+- `import N draws M` counts the surfaces imported (`dtvgpu_import=1`: textures made over one) and the buffers that drew into one.
+- `cache N hits M misses` is the disk cache's delta for the interval (`dtvmetal_cache=1`, or `RWA_SHADER_CACHE=1` on the Mac): shaders the disk gave and shaders compiled because it had none, read through `rwa_shader_cache_stats`; `cache -` when the library has no such function.
+
 Not included: the wait for the context lock before a run, `-copyFromBuffer:` copies, and time spent outside these methods.
-The arithmetic is `stats.h`, pure C and checked on the host (`tests/stats_host.c`, `tests/test_stats.py`); the GPU figures are `dtvdrm_get_stats` read through `rwa_gpu_stats`.
+The arithmetic is `stats.h`, pure C and checked on the host (`tests/stats_host.c`, `tests/test_stats.py`); the GPU figures are `dtvdrm_get_stats` read through `rwa_gpu_stats`, which also carries the `bo` and `variants` totals.
 
 ## Changes from HakiOS for tvOS 16.6 and AppleTVOS SDK
 

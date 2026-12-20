@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import re
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -170,6 +171,20 @@ MAX_VNODES_PROP = "kern.maxvnodes"
 # when asked (``tools.payload pack --utc-time``); the kernel does nothing without it.
 BOOT_UTC_PROP = "dtv-boot-utc"
 BOOT_UTC_MAX = (1 << 64) - 1
+
+# /chosen/dtv,blob-<name>: a blob the boot payload carries for a driver (a Wi-Fi firmware, its
+# NVRAM, a CLM), the bytes as the file holds them.  A driver asks the kernel for it with
+# dtv_platform_blob("name", ...) (kexts/DtvGraphics/DtvPlatform.h); the bytes stay where the
+# tree is, for good, so nothing is copied.  A property of the tree has a length of 31 bits (its
+# high bit is reserved) and a name of at most 31 characters with its NUL (the 32-byte name
+# field): the prefix "dtv,blob-" leaves 22 for the name.  The loader copies the tree whole and
+# bounds it by the payload's size only (bootloader/src/payload.c), as XNU's reader bounds a
+# property by the tree's end (pexpert/gen/device_tree.c): a 700 KB blob is far under every cap.
+# The tree carries a blob only when asked (``tools.payload pack --blob``).
+BLOB_PROP_PREFIX = "dtv,blob-"
+BLOB_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+BLOB_LENGTH_MAX = (1 << 31) - 1
+BLOB_NAME_MAX = MAX_NAME - 1 - len(BLOB_PROP_PREFIX)  # 22: the NUL and the prefix excluded
 
 # /chosen/unique-chip-id and /chosen/chip-id: XNU derives IOPlatformUUID only from these
 # two, /chosen/unique-chip-id of 8 bytes and /chosen/chip-id of 4 bytes
@@ -545,8 +560,12 @@ def _serialize(node: Node) -> bytes:
         raw_name = prop_name.encode()
         if len(raw_name) >= MAX_NAME:
             raise ValueError(f"property name too long: {prop_name!r}")
+        if len(value) > BLOB_LENGTH_MAX:
+            raise ValueError(
+                f"property {prop_name!r} is {len(value)} bytes: a property's length has 31 bits"
+            )
         out += raw_name.ljust(MAX_NAME, b"\0")
-        out += struct.pack("<I", len(value) & 0x7FFFFFFF)
+        out += struct.pack("<I", len(value))
         out += value
         out += b"\0" * (-len(value) & 3)
     for child in node.children:
@@ -667,6 +686,45 @@ def boot_utc(adt: bytes) -> int | None:
     if value is None or len(value) != 8:
         return None
     return int(struct.unpack("<Q", value)[0])
+
+
+def blob_name_valid(name: str) -> bool:
+    """Whether ``name`` can be the ``<name>`` of a ``dtv,blob-<name>`` property: 1 to 22
+    characters among letters, digits, ``.``, ``_`` and ``-``."""
+    return 0 < len(name) <= BLOB_NAME_MAX and all(c in BLOB_NAME_CHARS for c in name)
+
+
+def blob_prop_name(name: str) -> str:
+    """The property name of a blob (``BLOB_PROP_PREFIX`` and its name); ValueError when the
+    name cannot be one."""
+    if not blob_name_valid(name):
+        raise ValueError(
+            f"a blob's name is 1 to {BLOB_NAME_MAX} characters among letters, digits, '.', '_' "
+            f"and '-': {name!r}"
+        )
+    return BLOB_PROP_PREFIX + name
+
+
+def blob_value(adt: bytes, name: str) -> bytes | None:
+    """The bytes of the blob ``name`` of ``/chosen``, or ``None`` without it."""
+    return read_prop(adt, "/chosen", blob_prop_name(name))
+
+
+def blob_names(adt: bytes) -> list[str]:
+    """The names of the blobs ``/chosen`` carries, in the tree's order, or ``[]`` when the
+    tree lacks the node or ends inside it."""
+    try:
+        node = _find_node(adt, ["chosen"])
+        if node is None:
+            return []
+        props, _, _ = _node(adt, node)
+    except (IndexError, struct.error, UnicodeDecodeError):
+        return []
+    return [
+        prop_name[len(BLOB_PROP_PREFIX) :]
+        for prop_name, _ in props
+        if prop_name.startswith(BLOB_PROP_PREFIX)
+    ]
 
 
 def has_machine_identifier(adt: bytes) -> bool:
@@ -814,6 +872,7 @@ def build_adt(
     virtio_mmio: bool = False,
     pcie_ecam: bool = False,
     brcm_pcie: bool = False,
+    blobs: Sequence[tuple[str, bytes]] = (),
 ) -> bytes:
     """Build the device tree of a ``board`` for XNU.
 
@@ -894,6 +953,12 @@ def build_adt(
     logs ``dtv pcie: no brcm,bcm2712-pcie node, off`` and ``dtv xhci: no pcie node, off``
     and no USB disk is ever found (the smoke run of 2026-12-18, HIL_JOURNAL.md). It is only
     for a board whose ``Board`` carries one, and leaves the tree as before without it.
+
+    ``blobs`` adds ``/chosen/dtv,blob-<name>`` for each ``(name, bytes)``: a blob the payload
+    carries for a driver (BLOB_PROP_PREFIX), the bytes as they are. A name that is not 1 to 22
+    characters among letters, digits, ``.``, ``_`` and ``-``, an empty blob, one over 31 bits or
+    two blobs of one name raise ValueError. They come after ``dtv-boot-utc`` and ``boot-uuid``,
+    before the optional properties below. The tree is as before without them.
     """
     if timebase is None:
         timebase = board.timebase_hz
@@ -915,6 +980,16 @@ def build_adt(
         raise ValueError(f"{LP_SIP0_PROP}: {lp_sip0} does not fit in an unsigned 64-bit integer")
     if lp_sip1 is not None and not 0 <= lp_sip1 < (1 << 32):
         raise ValueError(f"{LP_SIP1_PROP}: {lp_sip1} does not fit in an unsigned 32-bit integer")
+    blob_props: list[tuple[str, bytes]] = []
+    for name, value in blobs:
+        prop_name = blob_prop_name(name)
+        if not value:
+            raise ValueError(f"{prop_name}: the blob is empty")
+        if len(value) > BLOB_LENGTH_MAX:
+            raise ValueError(f"{prop_name}: {len(value)} bytes, over the 31 bits of a property")
+        if any(existing == prop_name for existing, _ in blob_props):
+            raise ValueError(f"{prop_name}: two blobs of one name")
+        blob_props.append((prop_name, value))
     if virtio_mmio and board.virtio_mmio is None:
         raise ValueError("virtio-mmio is only supported on boards with a virtio-mmio bank")
     if pcie_ecam and board.pcie is None:
@@ -972,6 +1047,8 @@ def build_adt(
         chosen.prop(BOOT_UTC_PROP, u64(utc_time))
     if boot_uuid_data is not None:
         chosen.prop(BOOT_UUID_PROP, boot_uuid_data)
+    for prop_name, value in blob_props:
+        chosen.prop(prop_name, value)
     if reserved_ranges:
         chosen.prop("reserved-ranges", bytes(RESERVED_RANGES_MAX * RESERVED_RANGES_PAIR))
     if machine_identifier:

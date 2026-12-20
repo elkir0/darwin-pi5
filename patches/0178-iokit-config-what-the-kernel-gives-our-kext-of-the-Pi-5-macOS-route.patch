@@ -1,0 +1,1204 @@
+From 297424f1b51fd6d2f59da8f90ac96235049a2aa5 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 15:40:25 -0400
+Subject: [PATCH 178/179] iokit, config: what the kernel gives our kext of the
+ Pi 5 (macOS route)
+
+The kernel's side of kexts/DtvGraphics/DtvPlatform.h, exported to our kext
+only: register maps, RP1's place, DMA offset and interrupts (over DtvPCIe),
+BCM2712's own interrupts (over the GICv2), firmware property calls, and the
+blobs a payload carries in /chosen. The drivers of the board's devices are
+written against that header and nothing else.
+
+The property mailbox is a core of its own (dtv_fw_mbox.c), tested over a
+fake firmware. It shares one mutex with DtvV3D's clock calls, held around a
+whole transaction. A tag the firmware does not know is an error: it leaves
+the request in the answer's place under a status that says success.
+
+Everything answers ENODEV where there is no brcm,bcm2712-pcie node (QEMU).
+---
+ config/Private.arm64.darwintv.exports |  16 +
+ iokit/Kernel/arm/DtvPlatform.cpp      | 588 ++++++++++++++++++++++++++
+ iokit/Kernel/arm/DtvV3D.cpp           |  30 ++
+ iokit/Kernel/arm/dtv_fw_mbox.c        | 245 +++++++++++
+ iokit/Kernel/arm/dtv_fw_mbox.h        | 138 ++++++
+ iokit/Kernel/arm/dtv_v3d_hw.c         |  31 ++
+ iokit/Kernel/arm/dtv_v3d_hw.h         |  11 +
+ iokit/conf/files.arm64                |   2 +
+ 8 files changed, 1061 insertions(+)
+ create mode 100644 iokit/Kernel/arm/DtvPlatform.cpp
+ create mode 100644 iokit/Kernel/arm/dtv_fw_mbox.c
+ create mode 100644 iokit/Kernel/arm/dtv_fw_mbox.h
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 850129f..fe1e868 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -510,3 +510,19 @@ _dtv_usb_hid_info
+ _dtv_usb_hid_descriptor
+ _dtv_usb_hid_register
+ _dtv_usb_hid_unregister
++
++# The kernel C API of the board for our kexts on the macOS route
++# (iokit/Kernel/arm/DtvPlatform.cpp, compiled under DARWIN_TV_KEXT_ABI_MACOSX),
++# the contract of kexts/DtvGraphics/DtvPlatform.h -- MMIO mapping, the RP1
++# coordinates and its interrupts, the SPIs of BCM2712, one firmware property
++# call over the VideoCore mailbox, and a blob the payload carries in /chosen.
++# Every function answers ENODEV on a machine that is not the Pi 5.
++# (No colon in these comment lines.)
++_dtv_platform_map
++_dtv_platform_rp1
++_dtv_platform_rp1_irq
++_dtv_platform_rp1_irq_rearm
++_dtv_platform_spi_irq
++_dtv_platform_spi_unmask
++_dtv_platform_fw_property
++_dtv_platform_blob
+diff --git a/iokit/Kernel/arm/DtvPlatform.cpp b/iokit/Kernel/arm/DtvPlatform.cpp
+new file mode 100644
+index 0000000..99d4239
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvPlatform.cpp
+@@ -0,0 +1,588 @@
++/*
++ * DtvPlatform.cpp: the kernel's side of kexts/DtvGraphics/DtvPlatform.h (patch 0178),
++ * what the board gives our kexts on the macOS route (DARWIN_TV_KEXT_ABI_MACOSX).
++ *
++ * The contract is DtvPlatform.h; this file fills it over what the kernel already
++ * has: pe_arm_io_map() for MMIO, DtvPCIe's published RP1 coordinates
++ * (dtv_pcie_rp1.h) for RP1 and its interrupts, pexpert's GICv2 (gicv2.h) for the
++ * SPIs of BCM2712 itself, the VideoCore property mailbox (dtv_fw_mbox.c) for
++ * firmware property calls, and the device tree for the payload's blobs.
++ *
++ * Everything answers ENODEV on a machine that is not the Pi 5 (QEMU virt has no
++ * brcm,bcm2712-pcie node), and a driver that gets it gives up quietly.
++ *
++ * The firmware mailbox lock is shared with the one user there is today, the V3D
++ * clock calls of dtv_v3d_hw.c (dtv_v3d_mbox_prop_clk): DtvV3D.cpp takes the same
++ * mutex around its transactions through the mbox_lock/mbox_unlock ops, so two
++ * users cannot take each other's answer.  dtv_fw_mbox_lock_shared() and
++ * dtv_fw_mbox_unlock_shared() are that mutex, declared extern "C" here for
++ * DtvV3D.cpp.
++ *
++ * Sources:
++ *   - kexts/DtvGraphics/DtvPlatform.h (the contract)
++ *   - iokit/Kernel/arm/DtvPCIe.cpp, dtv_pcie_rp1.h, dtv_rp1_irq.h (RP1)
++ *   - pexpert/pexpert/arm/gicv2.h (SPIs)
++ *   - iokit/Kernel/arm/dtv_fw_mbox.h (the mailbox core)
++ *   - iokit/Kernel/arm/DtvV3D.cpp (the mailbox buffer allocation)
++ *   - Raspberry Pi Linux f8b81668 (GPL-2.0, read only) and the RP1 datasheet
++ *     for the peripheral-space size of the DTS ranges
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712) && defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <libkern/OSAtomic.h>
++#include <machine/machine_routines.h>
++#include <pexpert/arm/gicv2.h>
++#include <pexpert/arm/protos.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
++#include <string.h>
++
++#include "dtv_fw_mbox.h"
++#include "dtv_pcie_brcm.h"
++#include "dtv_pcie_rp1.h"
++#include "dtv_rp1_irq.h"
++
++/*
++ * The contract of kexts/DtvGraphics/DtvPlatform.h, mirrored here so the kernel
++ * side does not include into the kext's directory: the struct dtv_platform_rp1
++ * that dtv_platform_rp1() fills, and the prototypes of the functions this file
++ * exports (the kext binds them by name through
++ * config/Private.arm64.darwintv.exports).
++ */
++struct dtv_platform_rp1 {
++	uint64_t regs_phys;
++	uint64_t regs_size;
++	uint64_t dma_offset;
++	bool irq_ready;
++};
++
++extern "C" {
++volatile void *dtv_platform_map(uint64_t phys, uint32_t size);
++int dtv_platform_rp1(struct dtv_platform_rp1 *out);
++int dtv_platform_rp1_irq(uint32_t vec, bool level, void (*fn)(void *ctx, uint32_t vec),
++    void *ctx);
++void dtv_platform_rp1_irq_rearm(uint32_t vec);
++int dtv_platform_spi_irq(uint32_t spi, bool level, void (*fn)(void *ctx, uint32_t spi),
++    void *ctx);
++void dtv_platform_spi_unmask(uint32_t spi);
++int dtv_platform_fw_property(uint32_t tag, void *value, uint32_t bytes);
++int dtv_platform_blob(const char *name, const void **bytes, uint32_t *size);
++/* The firmware mailbox lock shared with DtvV3D.cpp (patch 0178). */
++void dtv_fw_mbox_lock_shared(void);
++void dtv_fw_mbox_unlock_shared(void);
++}
++
++/* --------------------------------------------------------------------------
++ * The board test: QEMU virt has no brcm,bcm2712-pcie node, and every function
++ * answers ENODEV there.
++ * -------------------------------------------------------------------------- */
++
++static bool
++dtv_platform_is_pi5(void)
++{
++	DTEntry node = NULL;
++
++	return SecureDTFindEntry("compatible", "brcm,bcm2712-pcie", &node) == kSuccess;
++}
++
++/* --------------------------------------------------------------------------
++ * MMIO
++ * -------------------------------------------------------------------------- */
++
++extern "C" volatile void *
++dtv_platform_map(uint64_t phys, uint32_t size)
++{
++	if (!dtv_platform_is_pi5() || size == 0u) {
++		return NULL;
++	}
++	return (volatile void *)pe_arm_io_map((vm_offset_t)phys, (vm_size_t)size);
++}
++
++/* --------------------------------------------------------------------------
++ * RP1, behind PCIe 2
++ * -------------------------------------------------------------------------- */
++
++/*
++ * The size of RP1's peripheral space: the ranges of the board's DTS
++ * (arch/arm64/boot/dts/broadcom/bcm2712-rpi-5-b.dts, &rp1) map RP1 bus
++ * 0xc0_40000000 to PCIe 0 with 0x410000 bytes; BAR1 is that PCIe address
++ * translated to the CPU by the firmware's outbound window (bar1_cpu).
++ */
++#define DTV_PLATFORM_RP1_REGS_SIZE 0x410000ULL
++
++/* BCM2712's peripherals start at 0x10_00000000; RAM is below (bcm2712.dtsi). */
++#define DTV_PLATFORM_RAM_LIMIT 0x1000000000ULL
++
++extern "C" int
++dtv_platform_rp1(struct dtv_platform_rp1 *out)
++{
++	struct dtv_rp1_info rp1;
++	uint64_t dma_offset = 0;
++	bool have_offset = false;
++	uint32_t i;
++
++	if (out == NULL || !dtv_platform_is_pi5()) {
++		return ENODEV;
++	}
++	memset(out, 0, sizeof(*out));
++	if (!dtv_pcie_get_rp1_info(&rp1) || !rp1.ready) {
++		return ENODEV;
++	}
++
++	/*
++	 * dma_offset: what an RP1 bus master adds to a CPU physical address of
++	 * RAM to reach it.  An inbound window maps PCIe [pcie_addr, +size) to
++	 * CPU [cpu_addr, +size), so a CPU address c is reached at the PCIe
++	 * address c + (pcie_addr - cpu_addr); RP1's interconnect passes that
++	 * PCIe address through to its masters (the dma-ranges of the DTS).
++	 * Every enabled window that covers RAM must agree on the delta,
++	 * otherwise no single offset covers all of RAM.
++	 */
++	for (i = 0u; i < DTV_BRCM_NUM_IN_WINS; i++) {
++		const struct dtv_pcie_brcm_in_win *w = &rp1.in_wins[i];
++		uint64_t delta;
++
++		if (!w->enabled || w->size == 0u || w->cpu_addr >= DTV_PLATFORM_RAM_LIMIT) {
++			continue; /* not RAM: the window of the MSI-X messages (mip0) */
++		}
++		delta = w->pcie_addr - w->cpu_addr;
++		if (!have_offset) {
++			dma_offset = delta;
++			have_offset = true;
++		} else if (dma_offset != delta) {
++			IOLog("dtv platform: RP1 inbound windows disagree on the DMA "
++			    "offset (0x%llx vs 0x%llx), no dma_offset\n",
++			    (unsigned long long)dma_offset, (unsigned long long)delta);
++			return ENODEV;
++		}
++	}
++	if (!have_offset) {
++		return ENODEV;
++	}
++
++	out->regs_phys = rp1.bar1_cpu;
++	out->regs_size = rp1.bar1_window_avail < DTV_PLATFORM_RP1_REGS_SIZE
++			     ? rp1.bar1_window_avail
++			     : DTV_PLATFORM_RP1_REGS_SIZE;
++	out->dma_offset = dma_offset;
++	out->irq_ready = rp1.irq_ready;
++	return 0;
++}
++
++extern "C" int
++dtv_platform_rp1_irq(uint32_t vec, bool level, void (*fn)(void *ctx, uint32_t vec), void *ctx)
++{
++	int rc;
++
++	if (fn == NULL || !dtv_platform_is_pi5()) {
++		return ENODEV;
++	}
++	/*
++	 * dtv_rp1_irq_register() wires the vector to its GIC SPI through mip0
++	 * and enables it in RP1's MSI-X table; it answers DTV_RP1_IRQ_EINVAL
++	 * for a vector out of range and DTV_RP1_IRQ_ENODEV when the link or
++	 * the MSI-X setup is not up.
++	 */
++	rc = dtv_rp1_irq_register(vec, level, (dtv_rp1_irq_fn)fn, ctx, NULL);
++	switch (rc) {
++	case DTV_RP1_IRQ_OK:
++		return 0;
++	case DTV_RP1_IRQ_EINVAL:
++		return EINVAL;
++	default:
++		return ENODEV;
++	}
++}
++
++extern "C" void
++dtv_platform_rp1_irq_rearm(uint32_t vec)
++{
++	dtv_rp1_irq_rearm(vec);
++}
++
++/* --------------------------------------------------------------------------
++ * Interrupts of BCM2712 itself (GIC-400 SPIs)
++ * -------------------------------------------------------------------------- */
++
++/*
++ * The SPIs taken through dtv_platform_spi_irq(), by SPI number.  An SPI
++ * already taken answers EBUSY; the table also carries what the handler
++ * wrapper and dtv_platform_spi_unmask() need.
++ */
++#define DTV_PLATFORM_MAX_SPI 256u /* the SPIs this board's devices use */
++
++struct dtv_platform_spi_slot {
++	void (*fn)(void *ctx, uint32_t spi);
++	void *ctx;
++	uint32_t intid;
++	bool level;
++	bool taken;
++};
++
++static struct dtv_platform_spi_slot dtv_platform_spi_slots[DTV_PLATFORM_MAX_SPI];
++static LCK_GRP_DECLARE(dtv_platform_lck_grp, "dtv_platform");
++static LCK_MTX_DECLARE(dtv_platform_spi_mtx, &dtv_platform_lck_grp);
++
++/*
++ * The wrapper pe_gicv2_install() is given: it finds the slot by the SPI
++ * number carried in refCon, masks a level-triggered interrupt before fn runs
++ * (it stays masked until dtv_platform_spi_unmask()), and calls fn.
++ */
++static void
++dtv_platform_spi_handler(void *target __unused, void *refCon, void *nub __unused,
++    int source __unused)
++{
++	uint32_t spi = (uint32_t)(uintptr_t)refCon;
++	struct dtv_platform_spi_slot *slot;
++
++	if (spi >= DTV_PLATFORM_MAX_SPI) {
++		return;
++	}
++	slot = &dtv_platform_spi_slots[spi];
++	if (slot->level) {
++		pe_gicv2_disable(slot->intid);
++	}
++	if (slot->fn != NULL) {
++		slot->fn(slot->ctx, spi);
++	}
++}
++
++extern "C" int
++dtv_platform_spi_irq(uint32_t spi, bool level, void (*fn)(void *ctx, uint32_t spi), void *ctx)
++{
++	uint32_t intid = 0;
++	kern_return_t kr;
++
++	if (fn == NULL || spi >= DTV_PLATFORM_MAX_SPI || !dtv_platform_is_pi5()) {
++		return ENODEV;
++	}
++
++	lck_mtx_lock(&dtv_platform_spi_mtx);
++	if (dtv_platform_spi_slots[spi].taken) {
++		lck_mtx_unlock(&dtv_platform_spi_mtx);
++		return EBUSY;
++	}
++
++	kr = pe_gicv2_configure_spi(spi, level ? 0 : 1, GICV2_PRIORITY_DEFAULT, &intid);
++	if (kr != KERN_SUCCESS) {
++		lck_mtx_unlock(&dtv_platform_spi_mtx);
++		return ENODEV;
++	}
++
++	dtv_platform_spi_slots[spi].fn = fn;
++	dtv_platform_spi_slots[spi].ctx = ctx;
++	dtv_platform_spi_slots[spi].intid = intid;
++	dtv_platform_spi_slots[spi].level = level;
++	dtv_platform_spi_slots[spi].taken = true;
++
++	pe_gicv2_install(intid, NULL, (int)spi, NULL, dtv_platform_spi_handler,
++	    (void *)(uintptr_t)spi);
++	kr = pe_gicv2_enable(intid);
++	if (kr != KERN_SUCCESS) {
++		dtv_platform_spi_slots[spi].taken = false;
++		dtv_platform_spi_slots[spi].fn = NULL;
++		lck_mtx_unlock(&dtv_platform_spi_mtx);
++		return ENODEV;
++	}
++	lck_mtx_unlock(&dtv_platform_spi_mtx);
++	return 0;
++}
++
++extern "C" void
++dtv_platform_spi_unmask(uint32_t spi)
++{
++	if (spi >= DTV_PLATFORM_MAX_SPI) {
++		return;
++	}
++	/* Hard-interrupt context: the slot is read only, never written here. */
++	if (dtv_platform_spi_slots[spi].taken && dtv_platform_spi_slots[spi].level) {
++		pe_gicv2_enable(dtv_platform_spi_slots[spi].intid);
++	}
++}
++
++/* --------------------------------------------------------------------------
++ * The VideoCore firmware mailbox (property channel 8)
++ * -------------------------------------------------------------------------- */
++
++/*
++ * The one lock of the firmware mailbox, shared with the V3D clock calls of
++ * dtv_v3d_hw.c: DtvV3D.cpp takes it around its transactions through the
++ * mbox_lock/mbox_unlock ops of struct dtv_v3d_ops, and dtv_platform_fw_property
++ * takes it inside the dtv_fw_mbox core.  Two users hold it around a whole
++ * transaction each, so neither takes the other's answer.
++ */
++static LCK_MTX_DECLARE(dtv_fw_mbox_shared_mtx, &dtv_platform_lck_grp);
++
++extern "C" void
++dtv_fw_mbox_lock_shared(void)
++{
++	lck_mtx_lock(&dtv_fw_mbox_shared_mtx);
++}
++
++extern "C" void
++dtv_fw_mbox_unlock_shared(void)
++{
++	lck_mtx_unlock(&dtv_fw_mbox_shared_mtx);
++}
++
++/* The mailbox registers of BCM2712 (dtv_v3d_hw.h: DTV_V3D_PHYS_MBOX). */
++#define DTV_PLATFORM_MBOX_PHYS 0x107c013880ULL
++#define DTV_PLATFORM_MBOX_SIZE 0x40u
++
++static struct dtv_fw_mbox dtv_platform_mbox;
++static bool dtv_platform_mbox_ready;
++static bool dtv_platform_mbox_tried;
++static LCK_MTX_DECLARE(dtv_platform_mbox_init_mtx, &dtv_platform_lck_grp);
++
++static uint32_t
++dtv_platform_mbox_rd32(void *ctx, uint32_t off)
++{
++	uintptr_t base = (uintptr_t)ctx;
++	uint32_t val = *(volatile uint32_t *)(base + off);
++
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++static void
++dtv_platform_mbox_wr32(void *ctx, uint32_t off, uint32_t val)
++{
++	uintptr_t base = (uintptr_t)ctx;
++
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++}
++
++static void
++dtv_platform_mbox_delay_us(void *ctx __unused, uint32_t us)
++{
++	if (us >= 1000u) {
++		IOSleep(us / 1000u);
++		us %= 1000u;
++	}
++	if (us > 0u) {
++		IODelay(us);
++	}
++}
++
++static uint64_t
++dtv_platform_mbox_now_us(void *ctx __unused)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000ULL;
++}
++
++static void
++dtv_platform_mbox_barrier(void *ctx __unused)
++{
++	__asm__ volatile("dmb osh" ::: "memory");
++}
++
++static void
++dtv_platform_mbox_lock(void *ctx __unused)
++{
++	dtv_fw_mbox_lock_shared();
++}
++
++static void
++dtv_platform_mbox_unlock(void *ctx __unused)
++{
++	dtv_fw_mbox_unlock_shared();
++}
++
++static void __attribute__((format(printf, 2, 3)))
++dtv_platform_mbox_log(void *ctx __unused, const char *fmt, ...)
++{
++	va_list ap;
++
++	va_start(ap, fmt);
++	IOLogv(fmt, ap);
++	va_end(ap);
++}
++
++static const struct dtv_fw_mbox_ops dtv_platform_mbox_ops = {
++	.rd32 = dtv_platform_mbox_rd32,
++	.wr32 = dtv_platform_mbox_wr32,
++	.delay_us = dtv_platform_mbox_delay_us,
++	.now_us = dtv_platform_mbox_now_us,
++	.barrier = dtv_platform_mbox_barrier,
++	.lock = dtv_platform_mbox_lock,
++	.unlock = dtv_platform_mbox_unlock,
++	.log = dtv_platform_mbox_log,
++};
++
++/*
++ * Bring up the mailbox once: map its registers and allocate the one-page DMA
++ * buffer, physically contiguous, below 1 GiB, write-combined (the CPU must not
++ * cache it: the firmware reads and writes it through the bus, and the board's
++ * bus masters are not coherent with the CPU's caches).  Write-combined, not
++ * device memory: an uncached (device) mapping made the kernel's bzero() fault
++ * on the board (alignment fault of DC ZVA, logs/uart_20261208-022028.log), so
++ * the buffer is zeroed by words, as DtvV3D.cpp does for its own.
++ */
++static int
++dtv_platform_mbox_init_locked(void)
++{
++	vm_offset_t va;
++	IOBufferMemoryDescriptor *md = NULL;
++	IOByteCount seg_len = 0;
++	addr64_t phys;
++	void *bytes;
++	size_t alloc_size;
++	volatile uint32_t *w;
++	size_t i;
++
++	if (dtv_platform_mbox_tried) {
++		return dtv_platform_mbox_ready ? 0 : ENODEV;
++	}
++	dtv_platform_mbox_tried = true;
++
++	if (!dtv_platform_is_pi5()) {
++		return ENODEV;
++	}
++
++	va = pe_arm_io_map((vm_offset_t)DTV_PLATFORM_MBOX_PHYS,
++	    (vm_size_t)DTV_PLATFORM_MBOX_SIZE);
++	if (va == 0) {
++		IOLog("dtv platform: cannot map the firmware mailbox at 0x%llx\n",
++		    (unsigned long long)DTV_PLATFORM_MBOX_PHYS);
++		return ENODEV;
++	}
++
++	/*
++	 * Two pages, as DtvV3D.cpp's alloc_contig does: a one-page allocation
++	 * with a physical mask below 4 GiB is downgraded to KMA_LOMEM by
++	 * IOKernelAllocateWithPhysicalRestrict() and the 1 GiB bound of the
++	 * firmware's mailbox window would not be enforced.
++	 */
++	alloc_size = DTV_MBOX_BUF_SIZE * 2u;
++	md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++	    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
++		kIOMemoryHostPhysicallyContiguous | kIOMemoryMapperNone |
++		kIOMapWriteCombineCache,
++	    (vm_size_t)alloc_size, (mach_vm_address_t)DTV_MBOX_DMA_MASK);
++	if (md == NULL) {
++		IOLog("dtv platform: firmware mailbox buffer alloc failed\n");
++		return ENODEV;
++	}
++	phys = md->getPhysicalSegment(0, &seg_len, kIOMemoryMapperNone);
++	bytes = md->getBytesNoCopy();
++	if (phys == 0 || bytes == NULL || seg_len < DTV_MBOX_BUF_SIZE ||
++	    (phys & (DTV_MBOX_ALIGN - 1u)) != 0u ||
++	    (phys + DTV_MBOX_BUF_SIZE - 1u) > DTV_MBOX_DMA_MASK) {
++		IOLog("dtv platform: firmware mailbox buffer invalid phys=0x%llx\n",
++		    (unsigned long long)phys);
++		md->release();
++		return ENODEV;
++	}
++
++	/* Zeroed by words: the memory is write-combined, not cached. */
++	w = (volatile uint32_t *)bytes;
++	for (i = 0u; i < alloc_size / sizeof(uint32_t); i++) {
++		w[i] = 0u;
++	}
++
++	memset(&dtv_platform_mbox, 0, sizeof(dtv_platform_mbox));
++	dtv_platform_mbox.ops = &dtv_platform_mbox_ops;
++	dtv_platform_mbox.ctx = (void *)va;
++	dtv_platform_mbox.buf = (volatile uint32_t *)bytes;
++	dtv_platform_mbox.buf_phys = phys;
++	dtv_platform_mbox.buf_words = DTV_MBOX_BUF_SIZE / 4u;
++	/* The descriptor stays alive for good: the buffer is never freed. */
++	dtv_platform_mbox_ready = true;
++	return 0;
++}
++
++/* Several drivers start at once and may all come here first: the ones that do not bring the
++ * mailbox up wait for the one that does, rather than be told there is none. */
++static int
++dtv_platform_mbox_init(void)
++{
++	int rc;
++
++	lck_mtx_lock(&dtv_platform_mbox_init_mtx);
++	rc = dtv_platform_mbox_init_locked();
++	lck_mtx_unlock(&dtv_platform_mbox_init_mtx);
++	return rc;
++}
++
++extern "C" int
++dtv_platform_fw_property(uint32_t tag, void *value, uint32_t bytes)
++{
++	int rc = dtv_platform_mbox_init();
++
++	if (rc != 0) {
++		return rc;
++	}
++	rc = dtv_fw_mbox_property(&dtv_platform_mbox, tag, value, bytes);
++	switch (rc) {
++	case DTV_FW_MBOX_OK:
++		return 0;
++	case DTV_FW_MBOX_EINVAL:
++		return EINVAL;
++	case DTV_FW_MBOX_EIO:
++		return EIO;
++	case DTV_FW_MBOX_ETIMEDOUT:
++		return ETIMEDOUT;
++	default:
++		return ENODEV;
++	}
++}
++
++/* --------------------------------------------------------------------------
++ * What the payload carries: blobs of /chosen
++ * -------------------------------------------------------------------------- */
++
++/*
++ * The device tree stays mapped and its pages are not reused after boot: the
++ * loader places the ADT between the kernel and topOfKernelData
++ * (docs/boot-flow.md), arm_vm_init maps that whole range AP_RWNA and slides
++ * the tree's pointer (PE_slide_devicetree), and the pages below
++ * topOfKernelData are static kernel memory, never handed to the page
++ * allocator (osfmk/arm64/arm_vm_init.c: static_memory_end).  The bytes of a
++ * property therefore stay where they are for good, and dtv_platform_blob
++ * answers a pointer into the tree without copying.
++ */
++extern "C" int
++dtv_platform_blob(const char *name, const void **bytes, uint32_t *size)
++{
++	DTEntry chosen = NULL;
++	void const *prop = NULL;
++	unsigned int prop_size = 0;
++	char prop_name[64];
++	size_t name_len;
++
++	if (name == NULL || bytes == NULL || size == NULL || !dtv_platform_is_pi5()) {
++		return ENODEV;
++	}
++	/* "dtv,blob-<name>", built by hand: snprintf() is not in the IOKit
++	 * headers' reach (kern/misc_protos.h has other deps, AppleARMSMP.cpp). */
++	name_len = strlen(name);
++	if (name_len == 0u || name_len > sizeof(prop_name) - 10u) {
++		return ENODEV;
++	}
++	memcpy(prop_name, "dtv,blob-", 9u);
++	memcpy(prop_name + 9u, name, name_len + 1u);
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess) {
++		return ENOENT;
++	}
++	if (SecureDTGetProperty(chosen, prop_name, &prop, &prop_size) != kSuccess ||
++	    prop == NULL || prop_size == 0u) {
++		return ENOENT;
++	}
++	*bytes = prop;
++	*size = (uint32_t)prop_size;
++	return 0;
++}
++
++#endif /* BCM2712 && DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index fa4f3fc..078a9cd 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -264,6 +264,28 @@ dtv_v3d_irq_handler(void *target __unused, void *refCon __unused,
+ 	}
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The firmware mailbox lock shared with dtv_platform_fw_property()
++ * (iokit/Kernel/arm/DtvPlatform.cpp, patch 0178): the V3D clock calls of
++ * dtv_v3d_hw.c take it around a whole transaction through these ops, so a
++ * kext's property call and a clock call cannot take each other's answer.
++ */
++extern "C" void dtv_fw_mbox_lock_shared(void);
++extern "C" void dtv_fw_mbox_unlock_shared(void);
++
++static void
++dtv_v3d_kern_mbox_lock(void *ctx __unused)
++{
++	dtv_fw_mbox_lock_shared();
++}
++
++static void
++dtv_v3d_kern_mbox_unlock(void *ctx __unused)
++{
++	dtv_fw_mbox_unlock_shared();
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ static const struct dtv_v3d_ops dtv_v3d_kern_ops = {
+ 	dtv_v3d_kern_read32,
+ 	dtv_v3d_kern_write32,
+@@ -276,6 +298,10 @@ static const struct dtv_v3d_ops dtv_v3d_kern_ops = {
+ 	dtv_v3d_kern_wait_prepare,
+ 	dtv_v3d_kern_wait_block,
+ 	dtv_v3d_kern_wait_cancel,
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_v3d_kern_mbox_lock,
++	dtv_v3d_kern_mbox_unlock,
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+ static const struct dtv_v3d_ops dtv_v3d_kern_ops_poll = {
+@@ -290,6 +316,10 @@ static const struct dtv_v3d_ops dtv_v3d_kern_ops_poll = {
+ 	NULL,
+ 	NULL,
+ 	NULL,
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_v3d_kern_mbox_lock,
++	dtv_v3d_kern_mbox_unlock,
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+ static IOReturn
+diff --git a/iokit/Kernel/arm/dtv_fw_mbox.c b/iokit/Kernel/arm/dtv_fw_mbox.c
+new file mode 100644
+index 0000000..1d6d05a
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_fw_mbox.c
+@@ -0,0 +1,245 @@
++/*
++ * dtv_fw_mbox.c: the VideoCore property mailbox (channel 8) as a plain-C core.
++ *
++ * See dtv_fw_mbox.h for the ops contract and the sources (L/ is raspberrypi/linux
++ * f8b81668, GPL-2.0, read only, never copied; M/ is Project Malum 95b707d, MIT).
++ *
++ * The transaction, after L/drivers/firmware/raspberrypi.c:95-121 and M/'s
++ * mbox_protocol.hpp transact():
++ *   1. Drain the RX FIFO of anything stale (a late answer to a call that timed
++ *      out, an answer on another channel): reading and dropping them here means
++ *      they cannot be taken for the answer of this call.
++ *   2. Stage the request in the DMA buffer: size, request code, the tag header
++ *      (tag, value bytes, request bytes), the value, the end tag.
++ *   3. Wait for TX FIFO space, bounded; send buf_phys | channel.
++ *   4. Poll the RX FIFO, bounded: an answer whose channel and buffer address
++ *      match the word sent, verbatim; anything else is drained and dropped.
++ *   5. Check the firmware's status word; copy the value out.
++ *
++ * Compiled in the kernel only on the macOS route (DARWIN_TV_KEXT_ABI_MACOSX,
++ * patch 0178): a kernel built without it compiles to exactly the same code as
++ * before.  The host test (tests/fw_mbox_host.c) defines the macro.
++ */
++
++#include "dtv_fw_mbox.h"
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* Words of the property packet around the value: size, code, tag, buf size,
++ * req size, then the value, then the end tag. */
++#define DTV_FW_HDR_WORDS 5u  /* words[0..4] before the value */
++#define DTV_FW_END_WORDS 1u  /* the end tag after the value */
++#define DTV_FW_VALUE_OFF 5u  /* first word of the value */
++
++/*
++ * Drain the RX FIFO of every entry that is not the answer to the word `msg`
++ * sent (channel and buffer address must match verbatim).  Returns true when
++ * the answer was seen.  Bounded by the timeout and by a count of drains, so a
++ * firmware that floods the FIFO cannot loop this for ever.
++ */
++static bool
++dtv_fw_mbox_wait_answer(struct dtv_fw_mbox *mb, uint32_t msg, uint64_t timeout_us,
++    uint32_t *sta_out)
++{
++	const struct dtv_fw_mbox_ops *ops = mb->ops;
++	uint64_t t0 = ops->now_us(mb->ctx);
++	uint32_t drained = 0u;
++	uint32_t sta = 0u;
++
++	for (;;) {
++		sta = ops->rd32(mb->ctx, DTV_MBOX_RD_STA);
++		if ((sta & DTV_MBOX_STA_EMPTY) == 0u) {
++			uint32_t reply = ops->rd32(mb->ctx, DTV_MBOX_RD);
++
++			if (reply == msg) {
++				*sta_out = sta;
++				return true;
++			}
++			/*
++			 * Not this call's answer: a late one, or another
++			 * channel's.  Drop it and keep waiting; M/'s
++			 * mbox_protocol.hpp does the same (kMaxDrainReads).
++			 */
++			drained++;
++			if (drained >= 64u) {
++				ops->log(mb->ctx,
++				    "dtv fw mbox: RX flooded (%u drained), giving up\n",
++				    drained);
++				*sta_out = sta;
++				return false;
++			}
++		}
++		if (ops->now_us(mb->ctx) - t0 >= timeout_us) {
++			*sta_out = sta;
++			return false;
++		}
++		ops->delay_us(mb->ctx, 10u);
++	}
++}
++
++int
++dtv_fw_mbox_check_buf(const struct dtv_fw_mbox *mb)
++{
++	if (mb == NULL || mb->ops == NULL || mb->buf == NULL || mb->buf_phys == 0u) {
++		return DTV_FW_MBOX_ENODEV;
++	}
++	if ((mb->buf_phys & (DTV_MBOX_ALIGN - 1u)) != 0u) {
++		return DTV_FW_MBOX_ENODEV;
++	}
++	if (mb->buf_phys + (uint64_t)mb->buf_words * 4u - 1u > DTV_MBOX_DMA_MASK) {
++		return DTV_FW_MBOX_ENODEV;
++	}
++	if (mb->buf_words < DTV_FW_HDR_WORDS + 256u + DTV_FW_END_WORDS) {
++		return DTV_FW_MBOX_ENODEV;
++	}
++	return DTV_FW_MBOX_OK;
++}
++
++int
++dtv_fw_mbox_property(struct dtv_fw_mbox *mb, uint32_t tag, void *value, uint32_t bytes)
++{
++	const struct dtv_fw_mbox_ops *ops;
++	volatile uint32_t *words;
++	uint32_t msg;
++	uint32_t value_words;
++	uint32_t answer;
++	uint32_t sta = 0u;
++	uint64_t t0;
++	bool tx_ok = false;
++	bool rx_ok = false;
++	uint32_t i;
++	int rc;
++
++	if (mb == NULL || mb->ops == NULL || value == NULL) {
++		return DTV_FW_MBOX_EINVAL;
++	}
++	if (bytes == 0u || bytes > 1024u || (bytes & 3u) != 0u) {
++		return DTV_FW_MBOX_EINVAL;
++	}
++	rc = dtv_fw_mbox_check_buf(mb);
++	if (rc != DTV_FW_MBOX_OK) {
++		return rc;
++	}
++
++	ops = mb->ops;
++	words = mb->buf;
++	value_words = bytes / 4u;
++	msg = ((uint32_t)mb->buf_phys & ~0xfu) | DTV_MBOX_CHAN_PROP;
++
++	if (ops->lock != NULL) {
++		ops->lock(mb->ctx);
++	}
++
++	/*
++	 * Step 1: drain stale RX entries before sending, so a late answer to a
++	 * previous call that timed out is not taken for this one's.  Bounded.
++	 */
++	{
++		uint32_t drained = 0u;
++
++		for (;;) {
++			sta = ops->rd32(mb->ctx, DTV_MBOX_RD_STA);
++			if ((sta & DTV_MBOX_STA_EMPTY) != 0u) {
++				break;
++			}
++			(void)ops->rd32(mb->ctx, DTV_MBOX_RD);
++			drained++;
++			if (drained >= 64u) {
++				break;
++			}
++		}
++	}
++
++	/* Step 2: stage the request. */
++	words[0] = (DTV_FW_HDR_WORDS + value_words + DTV_FW_END_WORDS) * 4u;
++	words[1] = DTV_FW_STATUS_REQ;
++	words[2] = tag;
++	words[3] = bytes; /* the value buffer's size */
++	words[4] = bytes; /* the request's size: the whole value is a request */
++	for (i = 0u; i < value_words; i++) {
++		words[DTV_FW_VALUE_OFF + i] = ((volatile uint32_t *)value)[i];
++	}
++	words[DTV_FW_VALUE_OFF + value_words] = DTV_FW_TAG_END;
++	ops->barrier(mb->ctx);
++
++	/* Step 3: wait for TX FIFO space, bounded; send. */
++	t0 = ops->now_us(mb->ctx);
++	for (;;) {
++		sta = ops->rd32(mb->ctx, DTV_MBOX_WRT_STA);
++		if ((sta & DTV_MBOX_STA_FULL) == 0u) {
++			tx_ok = true;
++			break;
++		}
++		if (ops->now_us(mb->ctx) - t0 >= DTV_MBOX_TIMEOUT_US) {
++			break;
++		}
++		ops->delay_us(mb->ctx, 10u);
++	}
++	if (!tx_ok) {
++		ops->log(mb->ctx, "dtv fw mbox: TX timeout tag=0x%08x (sta=0x%08x)\n", tag, sta);
++		if (ops->unlock != NULL) {
++			ops->unlock(mb->ctx);
++		}
++		return DTV_FW_MBOX_ETIMEDOUT;
++	}
++	ops->wr32(mb->ctx, DTV_MBOX_WRT, msg);
++
++	/* Step 4: poll for the answer, draining anything that is not it. */
++	rx_ok = dtv_fw_mbox_wait_answer(mb, msg, DTV_MBOX_TIMEOUT_US, &sta);
++	if (!rx_ok) {
++		ops->log(mb->ctx, "dtv fw mbox: RX timeout tag=0x%08x (sta=0x%08x)\n", tag, sta);
++		if (ops->unlock != NULL) {
++			ops->unlock(mb->ctx);
++		}
++		return DTV_FW_MBOX_ETIMEDOUT;
++	}
++
++	ops->barrier(mb->ctx);
++
++	/* Step 5: the firmware's status word, then the value out. */
++	if (words[1] != DTV_FW_STATUS_OK) {
++		ops->log(mb->ctx, "dtv fw mbox: tag=0x%08x firmware status=0x%08x\n", tag,
++		    words[1]);
++		if (ops->unlock != NULL) {
++			ops->unlock(mb->ctx);
++		}
++		return DTV_FW_MBOX_EIO;
++	}
++	/*
++	 * The tag's own length word: bit 31 says that the firmware knew the tag and
++	 * wrote an answer, the rest is the answer's length in bytes (the firmware's
++	 * property interface documentation).  A tag it does not know leaves the word,
++	 * and the request in the value's place, under an overall status that is
++	 * still "success": without this test the question would be the answer.
++	 */
++	answer = words[4];
++	if ((answer & DTV_FW_TAG_ANSWERED) == 0u) {
++		ops->log(mb->ctx, "dtv fw mbox: tag=0x%08x not answered (length word 0x%08x)\n",
++		    tag, answer);
++		if (ops->unlock != NULL) {
++			ops->unlock(mb->ctx);
++		}
++		return DTV_FW_MBOX_EIO;
++	}
++	/*
++	 * The whole buffer is handed over, whatever length the answer announces, as
++	 * L/drivers/firmware/raspberrypi.c does: the length is not to be relied on
++	 * (said once, for the first answer that is not the buffer's size).  A caller
++	 * that asks for less than the buffer zeroes what it sends.
++	 */
++	if ((answer & ~DTV_FW_TAG_ANSWERED) != bytes && !mb->length_said) {
++		mb->length_said = true;
++		ops->log(mb->ctx, "dtv fw mbox: tag=0x%08x answers %u bytes of %u\n", tag,
++		    answer & ~DTV_FW_TAG_ANSWERED, bytes);
++	}
++	for (i = 0u; i < value_words; i++) {
++		((uint32_t *)value)[i] = words[DTV_FW_VALUE_OFF + i];
++	}
++
++	if (ops->unlock != NULL) {
++		ops->unlock(mb->ctx);
++	}
++	return DTV_FW_MBOX_OK;
++}
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/dtv_fw_mbox.h b/iokit/Kernel/arm/dtv_fw_mbox.h
+new file mode 100644
+index 0000000..6c0372d
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_fw_mbox.h
+@@ -0,0 +1,138 @@
++/*
++ * dtv_fw_mbox.h: the VideoCore property mailbox (channel 8) as a plain-C core, for DarwinTV.
++ *
++ * One property call is one transaction: the request is staged in a DMA buffer, its
++ * bus address | the channel is written to the mailbox, and the answer is polled for.
++ * Every register access, delay, timestamp, barrier, lock and log line goes through
++ * struct dtv_fw_mbox_ops, given by the caller, so the same file is built in XNU and
++ * on the host against a fake mailbox (tests/fw_mbox_host.c).  The core allocates
++ * nothing and keeps no state of its own: the caller owns the struct dtv_fw_mbox and
++ * the DMA buffer.
++ *
++ * A late answer to a call that timed out must not be taken for the next one's: the
++ * core drains the RX FIFO of anything that is not the answer to the call it just
++ * sent (wrong channel, wrong buffer address) before and while it waits, and it
++ * checks the firmware's status word of the answer.
++ *
++ * Sources, cited by line below:
++ *   L/   raspberrypi/linux at commit f8b8166895782b81d2e3fb5cc08ee0320298bd98
++ *        (branch rpi-6.18.y, GPL-2.0, read only, never copied):
++ *        - drivers/mailbox/bcm2835-mailbox.c
++ *        - drivers/firmware/raspberrypi.c
++ *        - include/soc/bcm2835/raspberrypi-firmware.h
++ *   M/   Project Malum (build/ref-malum, commit 95b707d, MIT), malum-kext/
++ *        mbox_protocol.hpp and vc_mailbox.cpp: the drain of stale RX entries and
++ *        the address-and-channel check of the answer.
++ */
++
++#ifndef DTV_FW_MBOX_H
++#define DTV_FW_MBOX_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/* clang-format off: register tables stay aligned */
++/* Return codes: 0, or the negative of a Darwin errno (bsd/sys/errno.h). */
++#define DTV_FW_MBOX_OK        0
++#define DTV_FW_MBOX_EINVAL    (-22) /* bad argument */
++#define DTV_FW_MBOX_ENODEV    (-19) /* no mailbox, or its buffer is out of reach */
++#define DTV_FW_MBOX_EIO       (-5)  /* the firmware refused the tag */
++#define DTV_FW_MBOX_ETIMEDOUT (-60) /* the firmware did not answer in time */
++
++/*
++ * BCM2712 mailbox registers, from the mailbox base (0x107c013880 on the Pi 5).
++ * L/drivers/mailbox/bcm2835-mailbox.c:41-46
++ */
++#define DTV_MBOX_RD      0x00u /* L/bcm2835-mailbox.c:41: read answer */
++#define DTV_MBOX_RD_STA  0x18u /* L/bcm2835-mailbox.c:43: RX status */
++#define DTV_MBOX_WRT     0x20u /* L/bcm2835-mailbox.c:45: write request */
++#define DTV_MBOX_WRT_STA 0x38u /* L/bcm2835-mailbox.c:46: TX status */
++#define DTV_MBOX_STA_FULL  (1u << 31) /* L/bcm2835-mailbox.c:51 */
++#define DTV_MBOX_STA_EMPTY (1u << 30) /* L/bcm2835-mailbox.c:52 */
++
++/* The property channel.  L/drivers/firmware/raspberrypi.c:24 */
++#define DTV_MBOX_CHAN_PROP 8u
++
++/*
++ * The property-interface status words and the end tag.
++ * L/include/soc/bcm2835/raspberrypi-firmware.h:15-17,37
++ */
++#define DTV_FW_STATUS_REQ 0x00000000u /* request */
++#define DTV_FW_STATUS_OK  0x80000000u /* success */
++#define DTV_FW_STATUS_ERR 0x80000001u /* error */
++#define DTV_FW_TAG_END    0x00000000u
++#define DTV_FW_TAG_ANSWERED 0x80000000u /* in a tag's length word: the firmware answered it */
++
++/*
++ * The DMA buffer of a transaction: the VideoCore reads and writes it through the
++ * bus, so it must be physically contiguous, below 1 GiB (the firmware's mailbox
++ * window on BCM2712, L/arch/arm64/boot/dts/broadcom/bcm2712.dtsi:193), 16-byte
++ * aligned (the low 4 bits of the word sent carry the channel,
++ * L/drivers/firmware/raspberrypi.c:21), and not cached by the CPU.
++ */
++#define DTV_MBOX_DMA_MASK 0x3fffffffULL
++#define DTV_MBOX_ALIGN    16u
++
++/* One page carries the largest request of DtvPlatform.h (1024 bytes of value). */
++#define DTV_MBOX_BUF_SIZE 4096u
++
++/* The most a transaction waits for the firmware, in microseconds. */
++#define DTV_MBOX_TIMEOUT_US 500000u /* half a second, DtvPlatform.h */
++
++/* The most words a request carries: 2 header + 3 tag + 256 value + 1 end. */
++#define DTV_MBOX_MAX_WORDS (2u + 3u + 256u + 1u)
++/* clang-format on */
++
++struct dtv_fw_mbox_ops {
++	uint32_t (*rd32)(void *ctx, uint32_t off);
++	void (*wr32)(void *ctx, uint32_t off, uint32_t val);
++	void (*delay_us)(void *ctx, uint32_t us);
++	uint64_t (*now_us)(void *ctx);
++	void (*barrier)(void *ctx);
++	/*
++	 * lock/unlock serialize a whole transaction against every other user of
++	 * the same mailbox (the V3D clock calls of dtv_v3d_hw.c share the lock);
++	 * NULL means the caller serializes itself.
++	 */
++	void (*lock)(void *ctx);
++	void (*unlock)(void *ctx);
++	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
++};
++
++struct dtv_fw_mbox {
++	const struct dtv_fw_mbox_ops *ops;
++	void *ctx;
++	/* The DMA buffer, allocated once by the caller. */
++	volatile uint32_t *buf; /* CPU virtual address */
++	uint64_t buf_phys;	    /* CPU physical address, below DTV_MBOX_DMA_MASK */
++	uint32_t buf_words;	    /* words the buffer holds */
++	bool length_said; /* an answer of another length than the buffer was logged */
++};
++
++/*
++ * Check the buffer of `mb`: physically contiguous, 16-byte aligned, below
++ * DTV_MBOX_DMA_MASK, and large enough for the largest request.  Returns
++ * DTV_FW_MBOX_OK or DTV_FW_MBOX_ENODEV.
++ */
++int dtv_fw_mbox_check_buf(const struct dtv_fw_mbox *mb);
++
++/*
++ * One property call on the channel-8 mailbox: `value` holds the request's
++ * `bytes` (a multiple of 4, at most 1024) and receives the answer.  The tag
++ * header (tag, buffer size, request size) is built here; the value words are
++ * copied in and out.  Serialized by ops->lock around the whole transaction.
++ * Returns 0, DTV_FW_MBOX_EINVAL, DTV_FW_MBOX_ENODEV, DTV_FW_MBOX_EIO (the
++ * firmware refused the tag) or DTV_FW_MBOX_ETIMEDOUT.
++ */
++int dtv_fw_mbox_property(struct dtv_fw_mbox *mb, uint32_t tag, void *value, uint32_t bytes);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_FW_MBOX_H */
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 01a3249..f69d695 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -241,6 +241,17 @@ dtv_v3d_mbox_prop_clk(struct dtv_v3d_hw *hw, struct dtv_v3d_contig *mbuf,
+ 	uint32_t sta = 0u;
+ 	bool ok = false;
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * The firmware mailbox lock shared with dtv_platform_fw_property()
++	 * (DtvPlatform.cpp, patch 0178): held around the whole transaction, so
++	 * a kext's property call cannot take this one's answer.  NULL ops mean
++	 * the caller serializes itself (the host tests).
++	 */
++	if (hw->ops->mbox_lock != NULL) {
++		hw->ops->mbox_lock(hw->ctx);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	/*
+ 	 * Single-tag property packet: 2-word header + 3-word tag header +
+ 	 * 2-word payload ({clk_id, value}) + 1-word end tag = 32 bytes.
+@@ -271,6 +282,11 @@ dtv_v3d_mbox_prop_clk(struct dtv_v3d_hw *hw, struct dtv_v3d_contig *mbuf,
+ 	if (!ok) {
+ 		hw->ops->log(hw->ctx,
+ 		    "dtv gpu: clock mailbox TX timeout tag=0x%08x (sta=0x%08x)\n", tag, sta);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (hw->ops->mbox_unlock != NULL) {
++			hw->ops->mbox_unlock(hw->ctx);
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		return DTV_V3D_ERR_TIMEOUT;
+ 	}
+ 
+@@ -297,6 +313,11 @@ dtv_v3d_mbox_prop_clk(struct dtv_v3d_hw *hw, struct dtv_v3d_contig *mbuf,
+ 	if (!ok) {
+ 		hw->ops->log(hw->ctx,
+ 		    "dtv gpu: clock mailbox RX timeout tag=0x%08x (sta=0x%08x)\n", tag, sta);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (hw->ops->mbox_unlock != NULL) {
++			hw->ops->mbox_unlock(hw->ctx);
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		return DTV_V3D_ERR_TIMEOUT;
+ 	}
+ 
+@@ -306,12 +327,22 @@ dtv_v3d_mbox_prop_clk(struct dtv_v3d_hw *hw, struct dtv_v3d_contig *mbuf,
+ 		hw->ops->log(hw->ctx,
+ 		    "dtv gpu: clock mailbox tag=0x%08x firmware status=0x%08x\n",
+ 		    tag, words[1]);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (hw->ops->mbox_unlock != NULL) {
++			hw->ops->mbox_unlock(hw->ctx);
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		return DTV_V3D_ERR_IO;
+ 	}
+ 
+ 	if (out_val != NULL) {
+ 		*out_val = words[6];
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (hw->ops->mbox_unlock != NULL) {
++		hw->ops->mbox_unlock(hw->ctx);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return DTV_V3D_OK;
+ }
+ 
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 46a59e3..0c2394d 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -369,6 +369,17 @@ struct dtv_v3d_ops {
+ 	void     (*wait_prepare)(void *ctx, uint32_t timeout_us);
+ 	bool     (*wait_block)(void *ctx);
+ 	void     (*wait_cancel)(void *ctx);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * The lock of the firmware mailbox, shared with dtv_platform_fw_property
++	 * (iokit/Kernel/arm/DtvPlatform.cpp, patch 0178): the core takes it
++	 * around a whole clock transaction in dtv_v3d_mbox_prop_clk(), so the
++	 * V3D clock calls and a kext's property call cannot take each other's
++	 * answer.  NULL means the caller serializes itself (the host tests).
++	 */
++	void     (*mbox_lock)(void *ctx);
++	void     (*mbox_unlock)(void *ctx);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+ struct dtv_v3d_va_range {
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index af61d66..93e7c94 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -22,3 +22,5 @@ iokit/Kernel/arm/dtv_xhci.c                                    optional iokitcpp
+ iokit/Kernel/arm/dtv_usb_msd.c                                 optional iokitcpp
+ iokit/Kernel/arm/dtv_pcie_ecam.c                               optional iokitcpp
+ iokit/Kernel/arm/dtv_dwc3.c                                    optional iokitcpp
++iokit/Kernel/arm/dtv_fw_mbox.c                                 optional iokitcpp
++iokit/Kernel/arm/DtvPlatform.cpp                               optional iokitcpp
+-- 
+2.52.0
+

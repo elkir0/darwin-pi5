@@ -223,6 +223,241 @@ case_small_buffer(void)
 	check(n == 0 && small[0] == 'x', "size 0: the buffer is left alone");
 }
 
+/* The second line's example, field by field, and the exact text it must give (the
+ * README documents the same line). */
+static const char *EXAMPLE2 =
+	"stats+ draw 45 ms setup 20.1 ms finish 3 ms | textures 4 in 18.2 ms | "
+	"away 900 ms max 120 | bo 12 new 33.1 MB 41 ms, 12 mapped 3 ms, 9 closed 1.2 ms, "
+	"other 120 in 0.8 ms | variants 2 in 70.1 ms | import 3 draws 2 | cache 5 hits 2 misses";
+
+static void
+second_line(struct rw_stats_line *line)
+{
+	memset(line, 0, sizeof(*line));
+	line->draw_ns = 45000000ull;       /* 45 ms */
+	line->setup_ns = 20100000ull;      /* 20.1 ms */
+	line->finish_ns = 3000000ull;      /* 3 ms */
+	line->textures = 4;
+	line->textures_ns = 18200000ull;   /* 18.2 ms */
+	line->away_ns = 900000000ull;      /* 900 ms */
+	line->away_max_ns = 120000000ull;  /* 120 ms */
+	line->imports = 3;                 /* surfaces imported */
+	line->import_draws = 2;            /* buffers that drew into one */
+	line->cache_valid = true;          /* the disk cache's delta for the interval */
+	line->cache_hits = 5;
+	line->cache_misses = 2;
+	line->gpu_valid = true;
+	line->gpu.bo_new_calls = 12;
+	line->gpu.bo_new_bytes = 33100000ull;  /* 33.1 MB */
+	line->gpu.bo_new_ns = 41000000ull;     /* 41 ms */
+	line->gpu.bo_mapped_calls = 12;
+	line->gpu.bo_mapped_ns = 3000000ull;    /* 3 ms */
+	line->gpu.bo_closed_calls = 9;
+	line->gpu.bo_closed_ns = 1200000ull;    /* 1.2 ms */
+	line->gpu.other_calls = 120;
+	line->gpu.other_ns = 800000ull;         /* 0.8 ms */
+	line->gpu.variants = 2;
+	line->gpu.variants_ns = 70100000ull;    /* 70.1 ms */
+}
+
+/* The second line's exact text for a known interval, and the length the call returns. */
+static void
+case_second_example(void)
+{
+	struct rw_stats_line line;
+	char buf[512];
+	size_t n;
+
+	second_line(&line);
+	memset(buf, 'x', sizeof(buf));
+	n = rw_stats_format2(buf, sizeof(buf), &line);
+	check(strcmp(buf, EXAMPLE2) == 0, "line2: the exact text for a known interval");
+	check(n == strlen(EXAMPLE2) && n == strlen(buf),
+	      "line2: the returned length is the line's length");
+	printf("LINE2: %s\n", buf);
+}
+
+/* No GPU figures -- a library too old to have rwa_gpu_stats, or a screen with no
+ * V3D -- says "bo -" and "variants -", and the plug-in's own counters are
+ * unchanged in shape. */
+static void
+case_second_no_gpu(void)
+{
+	struct rw_stats_line line;
+	char buf[512];
+
+	second_line(&line);
+	line.gpu_valid = false;
+	memset(&line.gpu, 0, sizeof(line.gpu));
+	rw_stats_format2(buf, sizeof(buf), &line);
+	check(strcmp(buf,
+		     "stats+ draw 45 ms setup 20.1 ms finish 3 ms | textures 4 in 18.2 ms | "
+		     "away 900 ms max 120 | bo - | variants - | import 3 draws 2 | cache 5 hits 2 misses") == 0,
+	      "line2 no gpu: the line says \"bo -\" and \"variants -\"");
+	check(strstr(buf, "new") == NULL && strstr(buf, "mapped") == NULL,
+	      "line2 no gpu: no kernel-call figure is printed");
+}
+
+/* Zeros: every figure prints as 0, with no decimal and no dash. */
+static void
+case_second_zeros(void)
+{
+	struct rw_stats_line line;
+	char buf[512];
+
+	memset(&line, 0, sizeof(line));
+	line.gpu_valid = true;
+	line.cache_valid = true;
+	rw_stats_format2(buf, sizeof(buf), &line);
+	check(strcmp(buf,
+		     "stats+ draw 0 ms setup 0 ms finish 0 ms | textures 0 in 0 ms | "
+		     "away 0 ms max 0 | bo 0 new 0 MB 0 ms, 0 mapped 0 ms, 0 closed 0 ms, "
+		     "other 0 in 0 ms | variants 0 in 0 ms | import 0 draws 0 | cache 0 hits 0 misses") == 0,
+	      "line2 zeros: every figure prints as 0");
+}
+
+/* No rwa_shader_cache_stats to ask (a library too old to have it): the tail says
+ * "cache -", and the rest of the line is unchanged in shape. */
+static void
+case_second_no_cache(void)
+{
+	struct rw_stats_line line;
+	char buf[512];
+
+	second_line(&line);
+	line.cache_valid = false;
+	rw_stats_format2(buf, sizeof(buf), &line);
+	check(strcmp(buf,
+		     "stats+ draw 45 ms setup 20.1 ms finish 3 ms | textures 4 in 18.2 ms | "
+		     "away 900 ms max 120 | bo 12 new 33.1 MB 41 ms, 12 mapped 3 ms, 9 closed 1.2 ms, "
+		     "other 120 in 0.8 ms | variants 2 in 70.1 ms | import 3 draws 2 | cache -") == 0,
+	      "line2 no cache: the tail says \"cache -\"");
+	check(strstr(buf, "hits") == NULL, "line2 no cache: no cache figure is printed");
+}
+
+/* Huge counters: the line is capped at RW_STATS_LINE_MAX characters, NUL-
+ * terminated, and no figure comes out negative. */
+static void
+case_second_huge(void)
+{
+	struct rw_stats_line line;
+	char buf[512];
+	size_t n;
+
+	second_line(&line);
+	line.draw_ns = UINT64_MAX;
+	line.setup_ns = UINT64_MAX;
+	line.finish_ns = UINT64_MAX;
+	line.textures = UINT64_MAX;
+	line.textures_ns = UINT64_MAX;
+	line.away_ns = UINT64_MAX;
+	line.away_max_ns = UINT64_MAX;
+	line.imports = UINT64_MAX;
+	line.import_draws = UINT64_MAX;
+	line.cache_hits = UINT64_MAX;
+	line.cache_misses = UINT64_MAX;
+	line.gpu.bo_new_calls = UINT64_MAX;
+	line.gpu.bo_new_bytes = UINT64_MAX;
+	line.gpu.bo_new_ns = UINT64_MAX;
+	line.gpu.bo_mapped_calls = UINT64_MAX;
+	line.gpu.bo_mapped_ns = UINT64_MAX;
+	line.gpu.bo_closed_calls = UINT64_MAX;
+	line.gpu.bo_closed_ns = UINT64_MAX;
+	line.gpu.other_calls = UINT64_MAX;
+	line.gpu.other_ns = UINT64_MAX;
+	line.gpu.variants = UINT64_MAX;
+	line.gpu.variants_ns = UINT64_MAX;
+
+	memset(buf, 'x', sizeof(buf));
+	n = rw_stats_format2(buf, sizeof(buf), &line);
+	check(n <= RW_STATS_LINE_MAX, "line2 huge: the line stays within 400 characters");
+	check(n == strlen(buf) && buf[n] == '\0', "line2 huge: the line is NUL-terminated");
+	check(strchr(buf, '-') == NULL, "line2 huge: no negative figure is printed");
+}
+
+/* A small buffer truncates safely: NUL-terminated inside it, and what fits is the
+ * start of the full line. */
+static void
+case_second_small_buffer(void)
+{
+	struct rw_stats_line line;
+	char full[512];
+	char small[32];
+	size_t n;
+
+	second_line(&line);
+	rw_stats_format2(full, sizeof(full), &line);
+
+	memset(small, 'x', sizeof(small));
+	n = rw_stats_format2(small, sizeof(small), &line);
+	check(n < sizeof(small) && small[n] == '\0' && strlen(small) == n,
+	      "line2 small buffer: truncated and NUL-terminated inside it");
+	check(strncmp(small, full, n) == 0,
+	      "line2 small buffer: what fits is the start of the full line");
+	check(n == sizeof(small) - 1, "line2 small buffer: it fills the buffer but not past it");
+}
+
+/* Totals that went backwards -- a library reloaded, whose counters start again
+ * from zero -- subtract to zero in the appended fields too, and the second line
+ * built from that delta prints zeros, never a negative figure. */
+static void
+case_second_backwards(void)
+{
+	struct rwa_gpu_stats now, before, out;
+	struct rw_stats_line line;
+	char buf[512];
+
+	memset(&now, 0, sizeof(now));
+	memset(&before, 0, sizeof(before));
+	memset(&out, 0xff, sizeof(out));
+	before.bo_new_calls = 50;
+	before.bo_new_bytes = 9000000ull;
+	before.bo_new_ns = 8000000000ull;
+	before.bo_mapped_calls = 40;
+	before.bo_mapped_ns = 7000000000ull;
+	before.bo_closed_calls = 30;
+	before.bo_closed_ns = 6000000000ull;
+	before.other_calls = 20;
+	before.other_ns = 5000000000ull;
+	before.variants = 10;
+	before.variants_ns = 4000000000ull;
+	now.bo_new_calls = 5;       /* all of them smaller than before */
+	now.bo_new_bytes = 1000ull;
+	now.bo_new_ns = 1000ull;
+	now.bo_mapped_calls = 4;
+	now.bo_mapped_ns = 1000ull;
+	now.bo_closed_calls = 3;
+	now.bo_closed_ns = 1000ull;
+	now.other_calls = 2;
+	now.other_ns = 1000ull;
+	now.variants = 1;
+	now.variants_ns = 1000ull;
+
+	rw_gpu_stats_sub(&out, &now, &before);
+	check(out.bo_new_calls == 0 && out.bo_new_bytes == 0 && out.bo_new_ns == 0 &&
+	      out.bo_mapped_calls == 0 && out.bo_mapped_ns == 0 &&
+	      out.bo_closed_calls == 0 && out.bo_closed_ns == 0 &&
+	      out.other_calls == 0 && out.other_ns == 0 &&
+	      out.variants == 0 && out.variants_ns == 0,
+	      "line2 backwards: every appended field clamps at zero");
+
+	second_line(&line);
+	line.gpu = out;
+	rw_stats_format2(buf, sizeof(buf), &line);
+	check(strstr(buf, "| bo 0 new 0 MB 0 ms, 0 mapped 0 ms, 0 closed 0 ms, "
+			"other 0 in 0 ms | variants 0 in 0 ms") != NULL,
+	      "line2 backwards: the line prints zeros, no negative figure");
+
+	/* fields that did move forward still subtract exactly */
+	now.bo_new_calls = 50 + 7;
+	now.bo_new_bytes = 9000000ull + 42ull;
+	now.variants = 10 + 3;
+	rw_gpu_stats_sub(&out, &now, &before);
+	check(out.bo_new_calls == 7 && out.bo_new_bytes == 42 && out.variants == 3 &&
+	      out.bo_mapped_calls == 0 && out.other_calls == 0,
+	      "line2 backwards: the fields that moved forward subtract exactly");
+}
+
 /* Totals that went backwards -- a library reloaded, whose counters start again
  * from zero -- subtract to zero, never to a negative figure. */
 static void
@@ -275,14 +510,47 @@ case_backwards(void)
 static void
 case_sub(void)
 {
-	struct rwa_gpu_stats now = { 10, 1, 100, 5, 2, 50 };
-	struct rwa_gpu_stats before = { 4, 1, 40, 2, 0, 20 };
+	struct rwa_gpu_stats now = { .cl_calls = 10, .cl_failed = 1, .cl_ns = 100,
+				     .csd_calls = 5, .csd_failed = 2, .csd_ns = 50 };
+	struct rwa_gpu_stats before = { .cl_calls = 4, .cl_failed = 1, .cl_ns = 40,
+					.csd_calls = 2, .csd_failed = 0, .csd_ns = 20 };
 	struct rwa_gpu_stats out;
 
 	rw_gpu_stats_sub(&out, &now, &before);
 	check(out.cl_calls == 6 && out.cl_failed == 0 && out.cl_ns == 60 &&
 	      out.csd_calls == 3 && out.csd_failed == 2 && out.csd_ns == 30,
 	      "sub: each field is now minus before");
+
+	/* the appended fields subtract the same way */
+	now.bo_new_calls = 9;
+	now.bo_new_bytes = 5000;
+	now.bo_new_ns = 700;
+	now.bo_mapped_calls = 4;
+	now.bo_mapped_ns = 90;
+	now.bo_closed_calls = 2;
+	now.bo_closed_ns = 30;
+	now.other_calls = 11;
+	now.other_ns = 120;
+	now.variants = 3;
+	now.variants_ns = 800;
+	before.bo_new_calls = 4;
+	before.bo_new_bytes = 2000;
+	before.bo_new_ns = 200;
+	before.bo_mapped_calls = 1;
+	before.bo_mapped_ns = 40;
+	before.bo_closed_calls = 2;
+	before.bo_closed_ns = 30;
+	before.other_calls = 5;
+	before.other_ns = 20;
+	before.variants = 1;
+	before.variants_ns = 300;
+	rw_gpu_stats_sub(&out, &now, &before);
+	check(out.bo_new_calls == 5 && out.bo_new_bytes == 3000 && out.bo_new_ns == 500 &&
+	      out.bo_mapped_calls == 3 && out.bo_mapped_ns == 50 &&
+	      out.bo_closed_calls == 0 && out.bo_closed_ns == 0 &&
+	      out.other_calls == 6 && out.other_ns == 100 &&
+	      out.variants == 2 && out.variants_ns == 500,
+	      "sub: the appended fields subtract the same way");
 }
 
 /* Accumulate, snapshot, and see the counters reset: the interval's figures are
@@ -293,8 +561,11 @@ case_accumulate(void)
 {
 	struct rw_stats s = { 0 };
 	struct rw_stats_line line;
-	struct rwa_gpu_stats now = { 96, 0, 402000000ull, 1, 0, 600000ull };
-	struct rwa_gpu_stats now2 = { 100, 1, 402000000ull + 7000000ull, 1, 0, 600000ull };
+	struct rwa_gpu_stats now = { .cl_calls = 96, .cl_ns = 402000000ull,
+				     .csd_calls = 1, .csd_ns = 600000ull };
+	struct rwa_gpu_stats now2 = { .cl_calls = 100, .cl_failed = 1,
+				      .cl_ns = 402000000ull + 7000000ull,
+				      .csd_calls = 1, .csd_ns = 600000ull };
 
 	rw_stats_run(&s, 10, 1, 0, 50000000ull);
 	rw_stats_run(&s, 5, 2, 1, 70000000ull);
@@ -304,9 +575,25 @@ case_accumulate(void)
 	rw_stats_copy_out(&s, 3000, 4000);
 	rw_stats_hash(&s, 5000);
 	rw_stats_compile(&s, 6000);
+	rw_stats_draw(&s, 7000);
+	rw_stats_setup(&s, 8000);
+	rw_stats_finish(&s, 9000);
+	rw_stats_texture(&s, 10000);
+	rw_stats_texture(&s, 11000);
+	rw_stats_away(&s, 12000);
+	/* a shorter gap does not lower the longest */
+	rw_stats_away(&s, 5000);
+	rw_stats_import(&s);
+	rw_stats_import(&s);
+	rw_stats_import(&s);
+	rw_stats_import_draw(&s);
+	rw_stats_import_draw(&s);
+
+	struct rw_cache_stats cache_now = { .hits = 10, .misses = 3 };
+	struct rw_cache_stats cache_now2 = { .hits = 14, .misses = 3 };
 
 	memset(&line, 0, sizeof(line));
-	rw_stats_snapshot(&s, &line, &now);
+	rw_stats_snapshot(&s, &line, &now, &cache_now);
 	check(line.buffers == 3 && line.draws == 15 && line.dispatches == 3 &&
 	      line.blits == 1,
 	      "accumulate: the runs' buffers, draws, dispatches and blits");
@@ -318,27 +605,48 @@ case_accumulate(void)
 	check(line.hash_calls == 1 && line.hash_ns == 5000 &&
 	      line.compiles == 1 && line.compile_ns == 6000,
 	      "accumulate: the hashes and the compiles");
+	check(line.draw_ns == 7000 && line.setup_ns == 8000 && line.finish_ns == 9000 &&
+	      line.textures == 2 && line.textures_ns == 21000 &&
+	      line.away_ns == 17000 && line.away_max_ns == 12000,
+	      "accumulate: the second line's own counters, summed and longest kept");
+	check(line.imports == 3 && line.import_draws == 2,
+	      "accumulate: the surfaces imported and the buffers that drew into one");
 	check(line.gpu_valid && line.gpu.cl_calls == 96 &&
 	      line.gpu.cl_ns == 402000000ull && line.gpu.csd_calls == 1 &&
 	      line.gpu.csd_ns == 600000ull,
 	      "accumulate: the first GPU reading subtracts from zero");
+	check(line.cache_valid && line.cache_hits == 10 && line.cache_misses == 3,
+	      "accumulate: the first cache reading subtracts from zero");
 
 	/* the snapshot reset every counter, and the next delta is against `now` */
 	memset(&line, 0, sizeof(line));
-	rw_stats_snapshot(&s, &line, &now2);
+	rw_stats_snapshot(&s, &line, &now2, &cache_now2);
 	check(line.buffers == 0 && line.draws == 0 && line.run_ns == 0 &&
 	      line.run_max_ns == 0 && line.in_copies == 0 && line.hash_calls == 0 &&
-	      line.compiles == 0,
+	      line.compiles == 0 && line.draw_ns == 0 && line.setup_ns == 0 &&
+	      line.finish_ns == 0 && line.textures == 0 && line.textures_ns == 0 &&
+	      line.away_ns == 0 && line.away_max_ns == 0 && line.imports == 0 &&
+	      line.import_draws == 0,
 	      "accumulate: the snapshot resets the counters");
 	check(line.gpu_valid && line.gpu.cl_calls == 4 && line.gpu.cl_failed == 1 &&
 	      line.gpu.cl_ns == 7000000ull && line.gpu.csd_calls == 0 &&
 	      line.gpu.csd_ns == 0,
 	      "accumulate: the next GPU delta is against the last reading");
+	check(line.cache_valid && line.cache_hits == 4 && line.cache_misses == 0,
+	      "accumulate: the next cache delta is against the last reading");
+
+	/* totals that went backwards -- a reloaded library -- clamp at zero */
+	struct rw_cache_stats cache_back = { .hits = 2, .misses = 1 };
+	memset(&line, 0, sizeof(line));
+	rw_stats_snapshot(&s, &line, NULL, &cache_back);
+	check(line.cache_valid && line.cache_hits == 0 && line.cache_misses == 0,
+	      "accumulate: a cache total that went backwards clamps at zero");
 
 	/* no GPU reading at all: the line will say "gpu -" */
 	memset(&line, 0, sizeof(line));
-	rw_stats_snapshot(&s, &line, NULL);
+	rw_stats_snapshot(&s, &line, NULL, NULL);
 	check(!line.gpu_valid, "accumulate: no reading means no GPU figures");
+	check(!line.cache_valid, "accumulate: no reading means no cache figures");
 }
 
 /* Several threads hash and copy at once, as the plug-in's do: the counters are
@@ -378,7 +686,7 @@ case_threads(void)
 		pthread_join(threads[i], NULL);
 	}
 	memset(&line, 0, sizeof(line));
-	rw_stats_snapshot(&hammer_stats, &line, NULL);
+	rw_stats_snapshot(&hammer_stats, &line, NULL, NULL);
 	check(line.in_copies == runs && line.in_bytes == runs && line.in_ns == runs,
 	      "threads: no copy-in is lost");
 	check(line.out_copies == runs && line.out_bytes == 2 * runs &&
@@ -403,6 +711,13 @@ main(void)
 	case_ratio();
 	case_huge();
 	case_small_buffer();
+	case_second_example();
+	case_second_no_gpu();
+	case_second_zeros();
+	case_second_no_cache();
+	case_second_huge();
+	case_second_small_buffer();
+	case_second_backwards();
 	case_backwards();
 	case_sub();
 	case_accumulate();

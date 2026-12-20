@@ -1,0 +1,577 @@
+From edbdd6039705bf917a37ca2990013794bd034227 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 15:40:37 -0400
+Subject: [PATCH 179/179] iokit: the real-time clock of the Pi 5's PMIC,
+ dtvrtc=1 (macOS route)
+
+Off by default. With dtvrtc=1 the calendar starts from the PMIC's clock,
+read through the firmware, when it is not before the payload's time nor
+more than ten years after it; a board without a battery counts from
+power-on and keeps the payload's time, as today. The log says which, with
+the battery's voltage.
+
+PEGetUTCTimeOfDay() and PESetUTCTimeOfDay(), which the kernel's clock code
+calls, read and write it: a write at most once a minute unless the time
+moves by 2 s or more, never a time before the floor. RTC_TIME is the only
+register the code can write: the battery's charge voltage is a safety
+matter, and the alarm can switch the board on.
+---
+ iokit/Kernel/IOPlatformExpert.cpp | 181 ++++++++++++++++++++++++++++++
+ iokit/Kernel/IOStartIOKit.cpp     |   9 ++
+ iokit/Kernel/arm/dtv_rtc.c        | 145 ++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_rtc.h        | 155 +++++++++++++++++++++++++
+ iokit/conf/files.arm64            |   1 +
+ 5 files changed, 491 insertions(+)
+ create mode 100644 iokit/Kernel/arm/dtv_rtc.c
+ create mode 100644 iokit/Kernel/arm/dtv_rtc.h
+
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index ac84d9c..eb0f25d 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -1405,6 +1405,174 @@ PESyncNVRAM(void)
+ 	return TRUE;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The real-time clock of the Pi 5's PMIC, through the VideoCore firmware
++ * (dtv_rtc.c, patch 0179), behind the boot argument dtvrtc=1 (off by
++ * default).  The core's ops reach the firmware through
++ * dtv_platform_fw_property() (DtvPlatform.cpp, patch 0178); the policy —
++ * when the clock is trusted, when a write is worth the round trip — is the
++ * core's.  NEVER a register but RTC_TIME is written.
++ */
++#include <pexpert/device_tree.h>
++#include "arm/dtv_rtc.h"
++
++extern "C" int dtv_platform_fw_property(uint32_t tag, void *value, uint32_t bytes);
++extern "C" void dtv_rtc_kernel_init(void);
++
++static int
++dtv_rtc_kern_fw_property(void *ctx __unused, uint32_t tag, void *value, uint32_t bytes)
++{
++	return dtv_platform_fw_property(tag, value, bytes);
++}
++
++static uint64_t
++dtv_rtc_kern_now_us(void *ctx __unused)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000ULL;
++}
++
++static void __attribute__((format(printf, 2, 3)))
++dtv_rtc_kern_log(void *ctx __unused, const char *fmt, ...)
++{
++	va_list ap;
++
++	va_start(ap, fmt);
++	IOLogv(fmt, ap);
++	va_end(ap);
++}
++
++static const struct dtv_rtc_ops dtv_rtc_kern_ops = {
++	.fw_property = dtv_rtc_kern_fw_property,
++	.now_us = dtv_rtc_kern_now_us,
++	.log = dtv_rtc_kern_log,
++};
++
++static struct dtv_rtc dtv_rtc_state;
++static bool dtv_rtc_kernel_enabled;
++static bool dtv_rtc_kernel_init_done;
++
++/*
++ * The floor of the calendar: the payload's time in /chosen/dtv-boot-utc,
++ * the same property dtv_calendar_floor() of IOStartIOKit.cpp reads.  Below
++ * it the clock is not trusted (a battery-less board counts from power-on).
++ */
++static uint64_t
++dtv_rtc_kernel_floor_secs(void)
++{
++	DTEntry chosen = NULL;
++	void const *prop = NULL;
++	unsigned int size = 0;
++	uint64_t floor_secs = 0;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "dtv-boot-utc", &prop, &size) != kSuccess ||
++	    size != sizeof(floor_secs)) {
++		return 0;
++	}
++	memcpy(&floor_secs, prop, sizeof(floor_secs));
++	return floor_secs;
++}
++
++/*
++ * Called once from IOKitInitializeTime() (IOStartIOKit.cpp), after
++ * dtv_calendar_floor(): with dtvrtc=1, read RTC_TIME; when it is not before
++ * the payload's time nor more than ten years after it, it is the calendar;
++ * otherwise the floor stays.  Logs one line either way, with the battery's
++ * voltage when it can be read.
++ */
++extern "C" void
++dtv_rtc_kernel_init(void)
++{
++	uint32_t enable = 0;
++	uint32_t epoch = 0;
++	uint32_t bat_uv = 0;
++	uint64_t floor_secs;
++	clock_sec_t secs = 0;
++	clock_usec_t usecs = 0;
++	int rc;
++
++	if (dtv_rtc_kernel_init_done) {
++		return;
++	}
++	dtv_rtc_kernel_init_done = true;
++
++	PE_parse_boot_argn("dtvrtc", &enable, sizeof(enable));
++	if (enable == 0) {
++		return;
++	}
++
++	memset(&dtv_rtc_state, 0, sizeof(dtv_rtc_state));
++	dtv_rtc_state.ops = &dtv_rtc_kern_ops;
++	dtv_rtc_state.ctx = NULL;
++	floor_secs = dtv_rtc_kernel_floor_secs();
++	dtv_rtc_state.floor_secs = floor_secs;
++	dtv_rtc_kernel_enabled = true;
++
++	rc = dtv_rtc_read_time(&dtv_rtc_state, &epoch);
++	if (rc != DTV_RTC_OK) {
++		IOLog("dtv clock: RTC read failed (%d), the floor stays\n", rc);
++		return;
++	}
++	(void)dtv_rtc_read_battery_uv(&dtv_rtc_state, &bat_uv);
++
++	if (dtv_rtc_time_valid(&dtv_rtc_state, epoch)) {
++		/* off while it is set from itself: nothing to write back */
++		dtv_rtc_kernel_enabled = false;
++		clock_set_calendar_microtime((clock_sec_t)epoch, 0);
++		dtv_rtc_kernel_enabled = true;
++		IOLog("dtv clock: RTC %u (battery %u mV), the calendar starts there\n",
++		    epoch, bat_uv / 1000u);
++	} else {
++		clock_get_calendar_microtime(&secs, &usecs);
++		IOLog("dtv clock: RTC %u (battery %u mV) is %s the floor %llu, "
++		    "the calendar stays at %llu\n",
++		    epoch, bat_uv / 1000u,
++		    (uint64_t)epoch < floor_secs ? "before" : "too far after",
++		    (unsigned long long)floor_secs, (unsigned long long)secs);
++	}
++	dtv_rtc_state.logged = true;
++}
++
++/*
++ * PEGetUTCTimeOfDay() reads the clock (the kernel's only way to it, the GMT one calls it): with dtvrtc=1 and a read that
++ * answers, the RTC's time; otherwise the calendar, as before.  A
++ * battery-less board reads far before the floor and the calendar is kept.
++ */
++static long
++dtv_rtc_kernel_get(void)
++{
++	uint32_t epoch = 0;
++	int rc;
++
++	if (!dtv_rtc_kernel_enabled) {
++		return 0;
++	}
++	rc = dtv_rtc_read_time(&dtv_rtc_state, &epoch);
++	if (rc != DTV_RTC_OK || !dtv_rtc_time_valid(&dtv_rtc_state, epoch)) {
++		return 0;
++	}
++	return (long)epoch;
++}
++
++/*
++ * PESetUTCTimeOfDay() writes the clock (clock_set_calendar_microtime(), so settimeofday() and
++ * timed): with dtvrtc=1, RTC_TIME is written
++ * when the core's policy wants it (at most once a minute, only when the time
++ * differs by 2 s or more, never before the floor).
++ */
++static void
++dtv_rtc_kernel_set(long secs)
++{
++	if (!dtv_rtc_kernel_enabled || secs <= 0) {
++		return;
++	}
++	(void)dtv_rtc_write_time(&dtv_rtc_state, (uint32_t)secs);
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ long
+ PEGetGMTTimeOfDay(void)
+ {
+@@ -1430,6 +1598,16 @@ PEGetUTCTimeOfDay(clock_sec_t * secs, clock_usec_t * usecs)
+ 	if (gIOPlatform) {
+ 		gIOPlatform->getUTCTimeOfDay(secs, &nsecs);
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	{
++		long rtc = dtv_rtc_kernel_get();
++
++		if (rtc != 0) {
++			*secs = (clock_sec_t)rtc;
++			nsecs = 0;
++		}
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	assert(nsecs < NSEC_PER_SEC);
+ 	*usecs = nsecs / NSEC_PER_USEC;
+@@ -1442,6 +1620,9 @@ PESetUTCTimeOfDay(clock_sec_t secs, clock_usec_t usecs)
+ 	if (gIOPlatform) {
+ 		gIOPlatform->setUTCTimeOfDay(secs, usecs * NSEC_PER_USEC);
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_rtc_kernel_set((long)secs);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ }
+ 
+ coprocessor_type_t
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index 208af49..fa705a0 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -132,6 +132,15 @@ IOKitInitializeTime( void )
+ #if defined(BCM2837) || defined(BCM2712)
+ 	dtv_calendar_floor();
+ #endif
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	{
++		/* The PMIC's RTC through the firmware (dtv_rtc.c, patch 0179),
++		 * behind dtvrtc=1; defined in IOPlatformExpert.cpp. */
++		extern void dtv_rtc_kernel_init(void);
++
++		dtv_rtc_kernel_init();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ }
+ 
+ void
+diff --git a/iokit/Kernel/arm/dtv_rtc.c b/iokit/Kernel/arm/dtv_rtc.c
+new file mode 100644
+index 0000000..92c4315
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_rtc.c
+@@ -0,0 +1,145 @@
++/*
++ * dtv_rtc.c: the real-time clock of the Pi 5's PMIC, through the VideoCore
++ * firmware property mailbox, as a plain-C core.  See dtv_rtc.h for the
++ * contract and the sources (L/ is raspberrypi/linux f8b81668, GPL-2.0, read
++ * only, never copied; M/ is Project Malum 95b707d, MIT; P/ is Pectin, MIT,
++ * "ported with permission").
++ *
++ * A register read is a GET_RTC_REG property call whose value is {reg, 0};
++ * the answer's second word is the register.  A write is a SET_RTC_REG call
++ * whose value is {reg, what to write}.  L/drivers/rtc/rtc-rpi.c does exactly
++ * this with rpi_firmware_property().
++ *
++ * Compiled in the kernel only on the macOS route (DARWIN_TV_KEXT_ABI_MACOSX,
++ * patch 0179): a kernel built without it compiles to exactly the same code as
++ * before.  The host test (tests/rtc_host.c) defines the macro.
++ */
++
++#include "dtv_rtc.h"
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* One register call carries two words: the register number and its value. */
++#define DTV_RTC_CALL_BYTES 8u
++
++bool
++dtv_rtc_time_valid(const struct dtv_rtc *rtc, uint32_t epoch)
++{
++	uint64_t e = epoch;
++
++	if (rtc == NULL) {
++		return false;
++	}
++	if (e < rtc->floor_secs) {
++		return false;
++	}
++	if (e - rtc->floor_secs > DTV_RTC_MAX_AHEAD_SECS) {
++		return false;
++	}
++	return true;
++}
++
++bool
++dtv_rtc_write_wanted(const struct dtv_rtc *rtc, uint32_t epoch, uint64_t now_us)
++{
++	uint64_t elapsed_us;
++	uint64_t predicted;
++	uint64_t diff;
++
++	if (rtc == NULL) {
++		return false;
++	}
++	/* The first write, and any after a clock that went backwards. */
++	if (!rtc->written || now_us < rtc->last_us) {
++		return true;
++	}
++	elapsed_us = now_us - rtc->last_us;
++	/* Outside the window, always write. */
++	if (elapsed_us >= DTV_RTC_WRITE_MIN_INTERVAL_US) {
++		return true;
++	}
++	/*
++	 * Within the window: skip one that lands less than
++	 * DTV_RTC_WRITE_MIN_DIFF_SECS from where the clock already is (the
++	 * last value written plus the elapsed time, rounded to whole
++	 * seconds).  M/rtc_policy.hpp: WriteLimiter::should_write.
++	 */
++	predicted = (uint64_t)rtc->last_epoch + (elapsed_us + 500000ULL) / 1000000ULL;
++	diff = epoch >= predicted ? (uint64_t)epoch - predicted : predicted - (uint64_t)epoch;
++	return diff >= DTV_RTC_WRITE_MIN_DIFF_SECS;
++}
++
++/*
++ * One register read: GET_RTC_REG with {reg, 0}; the answer's second word is
++ * the register's value.  Never writes.
++ */
++static int
++dtv_rtc_read_reg(struct dtv_rtc *rtc, uint32_t reg, uint32_t *value_out)
++{
++	uint32_t value[2];
++	int rc;
++
++	if (rtc == NULL || rtc->ops == NULL || rtc->ops->fw_property == NULL ||
++	    value_out == NULL) {
++		return DTV_RTC_EINVAL;
++	}
++	value[0] = reg;
++	value[1] = 0u;
++	rc = rtc->ops->fw_property(rtc->ctx, DTV_RTC_TAG_GET, value, DTV_RTC_CALL_BYTES);
++	if (rc != 0) {
++		return rc;
++	}
++	*value_out = value[1];
++	return DTV_RTC_OK;
++}
++
++int
++dtv_rtc_read_time(struct dtv_rtc *rtc, uint32_t *epoch_out)
++{
++	return dtv_rtc_read_reg(rtc, DTV_RTC_REG_TIME, epoch_out);
++}
++
++int
++dtv_rtc_read_battery_uv(struct dtv_rtc *rtc, uint32_t *uv_out)
++{
++	return dtv_rtc_read_reg(rtc, DTV_RTC_REG_BBAT_VOLTS, uv_out);
++}
++
++int
++dtv_rtc_write_time(struct dtv_rtc *rtc, uint32_t epoch)
++{
++	uint32_t value[2];
++	uint64_t now_us;
++	int rc;
++
++	if (rtc == NULL || rtc->ops == NULL || rtc->ops->fw_property == NULL ||
++	    rtc->ops->now_us == NULL) {
++		return DTV_RTC_EINVAL;
++	}
++	/* Never a time before the floor. */
++	if (!dtv_rtc_time_valid(rtc, epoch)) {
++		return DTV_RTC_EINVAL;
++	}
++	now_us = rtc->ops->now_us(rtc->ctx);
++	if (!dtv_rtc_write_wanted(rtc, epoch, now_us)) {
++		/* The policy skipped it: not an error, just not written. */
++		return DTV_RTC_OK;
++	}
++	/*
++	 * The only register write of the core, and it is RTC_TIME: the charge
++	 * voltage of a battery is a safety matter, and the alarm can switch
++	 * the board on (see the header comment of dtv_rtc.h).
++	 */
++	value[0] = DTV_RTC_REG_TIME;
++	value[1] = epoch;
++	rc = rtc->ops->fw_property(rtc->ctx, DTV_RTC_TAG_SET, value, DTV_RTC_CALL_BYTES);
++	if (rc != 0) {
++		return rc;
++	}
++	rtc->written = true;
++	rtc->last_epoch = epoch;
++	rtc->last_us = now_us;
++	return DTV_RTC_OK;
++}
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/dtv_rtc.h b/iokit/Kernel/arm/dtv_rtc.h
+new file mode 100644
+index 0000000..b03371a
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_rtc.h
+@@ -0,0 +1,155 @@
++/*
++ * dtv_rtc.h: the real-time clock of the Pi 5's PMIC (DA9091), through the
++ * VideoCore firmware property mailbox, as a plain-C core for DarwinTV.
++ *
++ * The firmware exposes the PMIC's RTC as registers read and written with the
++ * property tags 0x00030087 (get) and 0x00038087 (set); the register numbers
++ * are those of Linux's drivers/rtc/rtc-rpi.c and of Project Malum's
++ * rtc_bcm2712.cpp (MIT).  The policy — when the clock is trusted, when a
++ * write is worth the mailbox round trip — is Malum's rtc_policy.hpp (MIT,
++ * which credits Pectin, MIT, "ported with permission": kept here).
++ *
++ * NEVER a register but RTC_TIME is written: the charge voltage of a battery
++ * is a safety matter, and the alarm can switch the board on.  The core has
++ * no function that could write another register, and the host test
++ * (tests/rtc_host.c) shows it.
++ *
++ * Every firmware call, timestamp and log line goes through
++ * struct dtv_rtc_ops, given by the caller, so the same file is built in XNU
++ * and on the host against a fake firmware (tests/rtc_host.c).  The core
++ * allocates nothing and keeps its state in a struct the caller owns.
++ *
++ * Sources, cited below:
++ *   L/   raspberrypi/linux f8b81668 (GPL-2.0, read only, never copied):
++ *        drivers/rtc/rtc-rpi.c (the register numbers and the two tags)
++ *   M/   Project Malum, build/ref-malum commit 95b707d (MIT):
++ *        malum-kext/rtc_bcm2712.cpp, rtc_policy.hpp, vc_mailbox.hpp
++ *   P/   Pectin (github.com/Cosmo/pectin, MIT), drivers/rtc/rtc_bcm2712.hpp
++ *        3c57ff2, "ported with permission" by Cosmo: the write limiter of
++ *        rtc_policy.hpp, kept here as dtv_rtc_write_wanted().
++ */
++
++#ifndef DTV_RTC_H
++#define DTV_RTC_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++/* clang-format off: register tables stay aligned */
++/* Return codes: 0, or the negative of a Darwin errno (bsd/sys/errno.h). */
++#define DTV_RTC_OK         0
++#define DTV_RTC_EINVAL     (-22) /* bad argument */
++#define DTV_RTC_ENODEV     (-19) /* no firmware, or the tag is not supported */
++#define DTV_RTC_EIO        (-5)  /* the firmware refused the call */
++#define DTV_RTC_ETIMEDOUT  (-60) /* the firmware did not answer */
++
++/*
++ * The PMIC RTC register numbers, as the firmware's GET/SET_RTC_REG tags take
++ * them.  L/drivers/rtc/rtc-rpi.c (enum at the top); M/rtc_bcm2712.hpp
++ * (kRtcReg*).  Only RTC_TIME is ever written (see the header comment).
++ */
++#define DTV_RTC_REG_TIME             0u /* RTC_TIME: seconds since 1970 */
++#define DTV_RTC_REG_ALARM            1u /* RTC_ALARM: never written here */
++#define DTV_RTC_REG_ALARM_PENDING    2u /* RTC_ALARM_PENDING: never written here */
++#define DTV_RTC_REG_ALARM_ENABLE     3u /* RTC_ALARM_ENABLE: never written here */
++#define DTV_RTC_REG_BBAT_CHG_VOLTS   4u /* charge voltage: never written here */
++#define DTV_RTC_REG_BBAT_CHG_VOLTS_MIN 5u /* read only */
++#define DTV_RTC_REG_BBAT_CHG_VOLTS_MAX 6u /* read only */
++#define DTV_RTC_REG_BBAT_VOLTS       7u /* battery voltage, read for the log */
++
++/* The firmware property tags.  L/drivers/rtc/rtc-rpi.c: RPI_FIRMWARE_GET/SET_RTC_REG */
++#define DTV_RTC_TAG_GET 0x00030087u
++#define DTV_RTC_TAG_SET 0x00038087u
++
++/*
++ * The write policy (M/rtc_policy.hpp, after P/'s WriteLimiter): a write is
++ * worth a mailbox round trip at most once a minute, and only when the time
++ * the system sets differs by 2 s or more from what the clock says (the last
++ * value written plus the elapsed time).  A real step — the first write, the
++ * first NTP sync, a change in System Settings — is always written.
++ */
++#define DTV_RTC_WRITE_MIN_INTERVAL_US 60000000ULL /* at most once a minute */
++#define DTV_RTC_WRITE_MIN_DIFF_SECS   2u
++
++/*
++ * How far ahead of the floor the clock may be and still be trusted: ten
++ * years.  A battery-less board counts from power-on and reads far before the
++ * floor; a clock wildly ahead is just as wrong.
++ */
++#define DTV_RTC_MAX_AHEAD_SECS (10ULL * 365u * 24u * 60u * 60u)
++/* clang-format on */
++
++struct dtv_rtc_ops {
++	/*
++	 * One firmware property call: the same contract as
++	 * dtv_platform_fw_property() of DtvPlatform.h.  `value` holds `bytes`
++	 * (a multiple of 4) of request and receives the answer.
++	 */
++	int (*fw_property)(void *ctx, uint32_t tag, void *value, uint32_t bytes);
++	uint64_t (*now_us)(void *ctx);
++	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
++};
++
++struct dtv_rtc {
++	const struct dtv_rtc_ops *ops;
++	void *ctx;
++	/* The floor: the payload's time, below which the clock is not trusted. */
++	uint64_t floor_secs;
++	/* The write limiter's state (M/rtc_policy.hpp: WriteLimiter). */
++	bool written;
++	uint32_t last_epoch;
++	uint64_t last_us;
++	/* One log line at boot, then quiet. */
++	bool logged;
++};
++
++/*
++ * Check that `epoch` may be the calendar: not before the floor, nor more
++ * than DTV_RTC_MAX_AHEAD_SECS after it.  A battery-less board reads far
++ * before the floor; that is the normal case on this bench, not an error.
++ */
++bool dtv_rtc_time_valid(const struct dtv_rtc *rtc, uint32_t epoch);
++
++/*
++ * The write limiter (M/rtc_policy.hpp: WriteLimiter::should_write, after P/):
++ * true when `epoch` should be written to the clock now.  The first write and
++ * any after DTV_RTC_WRITE_MIN_INTERVAL_US are always written; within the
++ * window, one that lands less than DTV_RTC_WRITE_MIN_DIFF_SECS from where
++ * the clock already is (the last value written plus the elapsed time) is
++ * skipped.
++ */
++bool dtv_rtc_write_wanted(const struct dtv_rtc *rtc, uint32_t epoch, uint64_t now_us);
++
++/*
++ * Read RTC_TIME through the firmware.  Returns 0 and the epoch in
++ * `*epoch_out`, or a negative errno.  Never writes anything.
++ */
++int dtv_rtc_read_time(struct dtv_rtc *rtc, uint32_t *epoch_out);
++
++/*
++ * Read RTC_BBAT_VOLTS (the battery's voltage, in microvolts) for the boot
++ * log.  Returns 0 and the voltage in `*uv_out`, or a negative errno.
++ */
++int dtv_rtc_read_battery_uv(struct dtv_rtc *rtc, uint32_t *uv_out);
++
++/*
++ * Write RTC_TIME through the firmware, when the policy wants it: `epoch`
++ * must not be before the floor, and dtv_rtc_write_wanted() must answer true.
++ * Records the write in the limiter's state.  Returns 0 when the write
++ * happened, DTV_RTC_OK without writing when the policy skipped it (the
++ * caller cannot tell the difference, and does not need to), or a negative
++ * errno.  This is the ONLY function of the core that writes a register, and
++ * it writes RTC_TIME only.
++ */
++int dtv_rtc_write_time(struct dtv_rtc *rtc, uint32_t epoch);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_RTC_H */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 93e7c94..0f1b43e 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -24,3 +24,4 @@ iokit/Kernel/arm/dtv_pcie_ecam.c                               optional iokitcpp
+ iokit/Kernel/arm/dtv_dwc3.c                                    optional iokitcpp
+ iokit/Kernel/arm/dtv_fw_mbox.c                                 optional iokitcpp
+ iokit/Kernel/arm/DtvPlatform.cpp                               optional iokitcpp
++iokit/Kernel/arm/dtv_rtc.c                                     optional iokitcpp
+-- 
+2.52.0
+

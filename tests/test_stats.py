@@ -33,6 +33,12 @@ EXAMPLE_LINE = (
     "draws a buffer 15.1"
 )
 
+EXAMPLE_LINE2 = (
+    "stats+ draw 45 ms setup 20.1 ms finish 3 ms | textures 4 in 18.2 ms | "
+    "away 900 ms max 120 | bo 12 new 33.1 MB 41 ms, 12 mapped 3 ms, 9 closed 1.2 ms, "
+    "other 120 in 0.8 ms | variants 2 in 70.1 ms | import 3 draws 2 | cache 5 hits 2 misses"
+)
+
 
 def compiler() -> str:
     for name in (os.environ.get("CC"), "clang", "cc"):
@@ -112,10 +118,34 @@ def test_stats_example_line(tmp_path: Path) -> None:
     assert len(EXAMPLE_LINE) <= 400
 
 
+def test_stats_second_line(tmp_path: Path) -> None:
+    """The second line the host prints for a known interval is the README's, exactly."""
+    binary = build(tmp_path)
+    ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=120, check=False)
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    lines = [ln for ln in ran.stdout.splitlines() if ln.startswith("LINE2: ")]
+    assert len(lines) == 1, ran.stdout
+    assert lines[0] == "LINE2: " + EXAMPLE_LINE2, lines[0]
+    assert len(EXAMPLE_LINE2) <= 400
+
+
 def test_plug_in_counts_nanoseconds_not_ticks() -> None:
     """stats.h wants nanoseconds; mach_absolute_time() counts ticks, 18.5 ns on the Pi 5."""
     source = (STATS_INC / "DtvMetalDevice.m").read_text()
-    calls = re.findall(r"\brw_stats_(?:run|hash|compile|copy_in|copy_out)\([^;]*;", source)
-    assert len(calls) == 7, calls
+    calls = re.findall(
+        r"\brw_stats_(?:run|hash|compile|copy_in|copy_out|draw|setup|finish|texture|away)\([^;]*;",
+        source,
+    )
+    assert len(calls) == 13, calls
     for call in calls:
-        assert "rw_stats_ns_since(" in call or "tb.numer / tb.denom" in call, call
+        assert (
+            "rw_stats_ns_since(" in call
+            or "rw_stats_ns_between(" in call
+            or "tb.numer / tb.denom" in call
+        ), call
+    # the between helper itself converts ticks to nanoseconds, as ns_since does
+    helper = re.search(
+        r"rw_stats_ns_between\(uint64_t t0, uint64_t t1\)\n\{(.*?)\n\}", source, re.DOTALL
+    )
+    assert helper is not None, "rw_stats_ns_between not found"
+    assert "tb.numer / tb.denom" in helper.group(1), helper.group(1)

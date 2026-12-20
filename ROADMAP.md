@@ -1,6 +1,6 @@
 # Roadmap
 
-> **2026-12-19:** the macOS 27.2.1 route has reached the desktop on the board ([`STATUS.md`](STATUS.md)); what comes next is
+> **2026-12-20:** the macOS 27.2.1 route has reached the desktop on the board ([`STATUS.md`](STATUS.md)); what comes next is
 > in [`NEXT_TASK.md`](NEXT_TASK.md). The text below dates from 2026-12-15 and is kept as the record of the plan. The branch
 > `macos-27` it names is this repository's `main`.
 

@@ -261,7 +261,16 @@ def test_v3d_driver_macos_variant_on_the_fake_gpu(tmp_path: Path) -> None:
     ``DARWIN_TV_KEXT_ABI_MACOSX``): a job that meets an MMU violation is waited for, one the
     GPU does not finish asks for a reset, and ``dtv_v3d_hw_reset`` resets the GPU; compute
     dispatches (``dtv_v3d_hw_submit_csd``) run only once ``dtv_v3d_hw_set_csd`` turns them on
-    (the boot argument ``dtvgpu_csd=1``). Skipped while no patch gives the core its reset."""
+    (the boot argument ``dtvgpu_csd=1``); and the TFU job of a present (``dtv_v3d_hw_tfu_present``,
+    ``dtvfbgpu=1``) with its table of sources: the blit done by the fake through the page
+    table and checked texel for texel, the source's lines cleaned to the point of coherency
+    over the rows copied (the fake reads only what was cleaned), a timeout, an MMU violation,
+    a TFU that does not come back from its reset, the job beside a render, and the table
+    (hit, miss, eviction, a descriptor reused for another length, a page that changed); and,
+    with the surface-ops door (0187), the decisions of an import: the bounds of the surface's
+    geometry, the clean-before machine (a seed moved and not by us, or the first use) and the
+    book of the ops (calls in progress, holds outstanding).
+    Skipped while no patch gives the core its reset."""
     files = sources(tmp_path)
     if b"dtv_v3d_hw_reset" not in (tmp_path / "dtv_v3d_hw.h").read_bytes():
         pytest.skip("no patch gives the V3D core dtv_v3d_hw_reset (the macOS variant's reset)")
@@ -287,5 +296,15 @@ def test_v3d_driver_macos_variant_on_the_fake_gpu(tmp_path: Path) -> None:
     checks = run_on_the_fake_gpu(
         files, tmp_path / "dtv_v3d_host_macos", ["-DDARWIN_TV_KEXT_ABI_MACOSX"]
     )
-    # 301 for the fault wait and the reset (0173), and the CSD scenarios on top (0174).
+    # 301 for the fault wait and the reset (0173), the CSD scenarios on top (0174), and
+    # the present's TFU job and its table of sources on top of those (0180).
     assert checks >= 370, checks
+    if b"dtv_v3d_hw_tfu_present" in (tmp_path / "dtv_v3d_hw.h").read_bytes():
+        assert checks >= 547, checks
+    if b"dtv_v3d_import_open" in (tmp_path / "dtv_v3d_hw.h").read_bytes():
+        # The import's decisions on top (0187): the bounds of the surface's
+        # geometry, the clean-before machine and the book of the surface ops.
+        assert checks >= 573, checks
+    if b"DTV_V3D_MAX_BOS" in (tmp_path / "dtv_v3d_hw.h").read_bytes():
+        # As many mappings as there can be at once, one in two freed (0190).
+        assert checks >= 582, checks

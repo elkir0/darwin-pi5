@@ -37,6 +37,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <malloc/malloc.h>
 #include <sys/sysctl.h>
@@ -67,6 +68,7 @@
 #include "null/null_sw_winsys.h"
 #ifdef GALLIUM_V3D
 #include "v3d/drm/v3d_drm_public.h"
+#include "util/disk_cache.h"
 #include <dtvdrm.h>
 #endif
 #ifdef GALLIUM_FREEDRENO
@@ -1953,6 +1955,83 @@ inline_config_enabled(void)
 }
 
 #ifdef GALLIUM_V3D
+/* dtvmetal_cache=1 (off by default): compiled shaders kept on disk between two
+ * boots, in Mesa's own disk cache (tools/gpu/mesa-patches/0018). Every boot
+ * recompiles every shader otherwise -- WindowServer spent 20 s compiling 45
+ * programs on one boot. Read once, the way boot_asks_for_txf_clamp reads its
+ * own; on the Mac, where no such boot argument exists, RWA_SHADER_CACHE=1 in
+ * the environment does. */
+static bool
+boot_asks_for_cache(void)
+{
+#ifdef __APPLE__
+   char args[1024] = "";
+   size_t size = sizeof(args) - 1;
+   const char *at;
+   if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0)
+      return false;
+   for (at = strstr(args, "dtvmetal_cache="); at; at = strstr(at + 1, "dtvmetal_cache="))
+      if (at == args || at[-1] == ' ')
+         return at[strlen("dtvmetal_cache=")] == '1';
+#endif
+   return false;
+}
+
+/* The directory the compiled shaders go in: RWA_SHADER_CACHE_DIR when it names
+ * one (the tests), otherwise the per-user cache directory confstr gives with
+ * com.darwintv.gpu under it. Never HOME and never the environment of the
+ * process: the processes this library runs in are Apple's own (WindowServer,
+ * uid 88; iconservicesagent, uid 501), and setenv is not thread safe and leaks
+ * into their children. Returns NULL when there is nowhere to put them. */
+static const char *
+shader_cache_dir(char *buf, size_t size)
+{
+   /* (not from the environment of a program that runs with more rights than its user) */
+   const char *override = geteuid() == getuid() && getegid() == getgid() && !issetugid()
+                             ? getenv("RWA_SHADER_CACHE_DIR") : NULL;
+   if (override && override[0])
+      return override;
+#ifdef __APPLE__
+   size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, size);
+   if (n == 0 || n > size)
+      return NULL;
+   buf[size - 1] = '\0';
+   size_t len = strlen(buf);
+   const char name[] = "com.darwintv.gpu";
+   if (len == 0 || len + (buf[len - 1] != '/') + sizeof(name) > size)
+      return NULL;
+   if (buf[len - 1] != '/')
+      buf[len++] = '/';
+   memcpy(buf + len, name, sizeof(name));
+   return buf;
+#else
+   (void)buf;
+   (void)size;
+   return NULL;
+#endif
+}
+
+/* Tell Mesa's disk cache whether it runs and where, before the first screen
+ * opens (the hook 0018 adds to disk_cache.h). Read once, like the other
+ * switches this file reads: the first device open decides for the process. */
+static void
+shader_cache_configure(void)
+{
+   static bool asked;
+   if (asked)
+      return;
+   asked = true;
+
+   if (!debug_get_bool_option("RWA_SHADER_CACHE", false) && !boot_asks_for_cache()) {
+      disk_cache_dtv_configure(NULL);
+      return;
+   }
+   char dir[1024];
+   disk_cache_dtv_configure(shader_cache_dir(dir, sizeof(dir)));
+}
+#endif
+
+#ifdef GALLIUM_V3D
 /* Set once a device has opened a V3D screen (rwa_device_open): rwa_gpu_stats answers
  * -1 until one has, because a software screen submits no GPU job and its dtvdrm
  * counters would stay at zero. Written with an atomic store, read with an atomic
@@ -2011,6 +2090,9 @@ rwa_device_open(char *why, size_t why_size)
          .options_info = &device->option_info,
       };
 
+      /* The disk cache, before the screen that would open it (0018): off unless
+       * dtvmetal_cache=1 or RWA_SHADER_CACHE=1 asked for it. */
+      shader_cache_configure();
       device->screen = v3d_drm_screen_create(fd, &config);
       if (device->screen) {
          /* rwa_gpu_stats answers 0 from here on: this process has a V3D screen. */
@@ -2188,11 +2270,21 @@ rwa_device_name(struct rwa_device *device)
 /*
  * The GPU's totals since the process started (air_metal.h), for a driver's
  * per-second line: dtvdrm's own counters, which count every SUBMIT_CL and
- * SUBMIT_CSD this process sent the kernel, whether or not anyone reads them.
- * -1 in a build without V3D, or while no device has opened a V3D screen (a
- * software screen submits no GPU job). No lock and no kernel call: only atomic
- * reads, so a driver may ask from any thread, a command buffer's run included.
+ * SUBMIT_CSD this process sent the kernel, whether or not anyone reads them, and
+ * every other kernel call too (the BOs created, mapped into the process and
+ * closed, and all the rest together); and this library's own count of the config
+ * variants compiled inside a draw (config_make_variant, below). -1 in a build
+ * without V3D, or while no device has opened a V3D screen (a software screen
+ * submits no GPU job). No lock and no kernel call: only atomic reads, so a driver
+ * may ask from any thread, a command buffer's run included.
  */
+/* The config variants compiled inside a draw, counted always (config_make_variant):
+ * two clock reads a variant are nothing beside a compile. Atomic, and no lock --
+ * a variant is made under the caller's serialisation of the device's context, as
+ * the rest of a draw is, but the counters must be safe from any thread all the
+ * same. */
+static uint64_t g_config_variants, g_config_variants_ns;
+
 int
 rwa_gpu_stats(struct rwa_gpu_stats *out)
 {
@@ -2209,10 +2301,38 @@ rwa_gpu_stats(struct rwa_gpu_stats *out)
    out->csd_calls = stats.csd_calls;
    out->csd_failed = stats.csd_failed;
    out->csd_ns = stats.csd_ns;
+   out->bo_new_calls = stats.bo_new_calls;
+   out->bo_new_bytes = stats.bo_new_bytes;
+   out->bo_new_ns = stats.bo_new_ns;
+   out->bo_mapped_calls = stats.bo_mapped_calls;
+   out->bo_mapped_ns = stats.bo_mapped_ns;
+   out->bo_closed_calls = stats.bo_closed_calls;
+   out->bo_closed_ns = stats.bo_closed_ns;
+   out->other_calls = stats.other_calls;
+   out->other_ns = stats.other_ns;
+   out->variants = __atomic_load_n(&g_config_variants, __ATOMIC_RELAXED);
+   out->variants_ns = __atomic_load_n(&g_config_variants_ns, __ATOMIC_RELAXED);
    return 0;
 #else
    (void)out;
    return -1;
+#endif
+}
+
+/* The disk cache's totals since the process started (air_metal.h): shaders the
+ * disk gave and shaders compiled because it had none. Both zero when the cache
+ * is off (dtvmetal_cache=1, RWA_SHADER_CACHE=1) or the build has no disk cache.
+ * Takes no lock, so a driver may ask from any thread. */
+void
+rwa_shader_cache_stats(uint64_t *hits, uint64_t *misses)
+{
+   if (hits == NULL || misses == NULL)
+      return;
+#ifdef GALLIUM_V3D
+   disk_cache_dtv_stats(hits, misses);
+#else
+   *hits = 0;
+   *misses = 0;
 #endif
 }
 
@@ -2522,6 +2642,34 @@ static bool
 format_is_depth_stencil(enum pipe_format f)
 {
    return format_has_depth(f) || format_has_stencil(f);
+}
+
+/*
+ * The format a texture of `want` is really made in. One case differs: MTLPixelFormatStencil8 on a GPU that has no
+ * stencil of its own. V3D tests the stencil of S8_UINT_Z24_UNORM and of Z32_FLOAT_S8X24_UINT and takes no S8_UINT
+ * (v3d_screen_is_format_supported), so Core Image, which wants one for the icons it draws, had none (Q180). It gets
+ * the first of the two: its depth is nobody's, never tested, written, cleared or given back (texture_has_depth), and
+ * a shader reads its stencil through a S8X24_UINT view, which is that plane of the same texels.
+ * RWA_NO_STENCIL8=1 asks for it where S8_UINT exists, so that a Mac can test it.
+ */
+static enum pipe_format
+format_made(struct pipe_screen *screen, enum pipe_format want, enum pipe_texture_target target,
+            unsigned samples, unsigned bind)
+{
+   if (want != PIPE_FORMAT_S8_UINT || !(bind & PIPE_BIND_DEPTH_STENCIL))
+      return want;
+   if (!debug_get_bool_option("RWA_NO_STENCIL8", false) &&
+       screen->is_format_supported(screen, want, target, samples, samples, bind))
+      return want;
+   return screen->is_format_supported(screen, PIPE_FORMAT_S8_UINT_Z24_UNORM, target, samples, samples, bind)
+             ? PIPE_FORMAT_S8_UINT_Z24_UNORM : want;
+}
+
+/* Whether the texture the program asked for has a depth: not that of a Stencil8 made as format_made says. */
+static bool
+texture_has_depth(const struct rwa_texture *t)
+{
+   return t->format != PIPE_FORMAT_S8X24_UINT && format_has_depth(t->res->format);
 }
 
 /*
@@ -2999,7 +3147,8 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * and a multisample one is its own count to both.
     */
    unsigned query_samples = samples > 1 ? samples : 0;
-   bool pretend = msaa_pretended(device->screen, fmt->pipe, target, query_samples, bind);
+   enum pipe_format made = format_made(device->screen, fmt->pipe, target, query_samples, bind);
+   bool pretend = msaa_pretended(device->screen, made, target, query_samples, bind);
    if (pretend)
       query_samples = 0;
 
@@ -3012,7 +3161,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * is (softpipe/sp_screen.c: "if (sample_count > 1) return false", and
     * caps->fake_sw_msaa, which asks the frontend to pretend with one sample).
     */
-   if (!device->screen->is_format_supported(device->screen, fmt->pipe, target,
+   if (!device->screen->is_format_supported(device->screen, made, target,
                                             query_samples, query_samples, bind)) {
       char ms[48] = "";
       if (query_samples)
@@ -3037,9 +3186,11 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    texture->pretended_samples = pretend ? samples : 0;
    texture->shader_read = read;
    texture->shader_write = write;
+   if (made != fmt->pipe)
+      texture->format = PIPE_FORMAT_S8X24_UINT;   /* what a shader reads of it: its stencil */
 
    struct pipe_resource templ = {
-      .target = target, .format = fmt->pipe,
+      .target = target, .format = made,
       .width0 = width, .height0 = height, .depth0 = depth,
       .array_size = array_size, .last_level = mips - 1, .nr_samples = query_samples,
       .bind = bind, .usage = PIPE_USAGE_DEFAULT };
@@ -3517,7 +3668,7 @@ rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
     * asking for the stencil of a Depth32Float texture believes it allocated a different
     * texture, and a buffer of zeros would be evidence for that belief.
     */
-   if (depth && !format_has_depth(format)) {
+   if (depth && !texture_has_depth(texture)) {
       say(why, why_size, "the depth of a %s texture, which has only a stencil aspect",
           texture->format_name);
       return -1;
@@ -6425,7 +6576,7 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
       pipe->clear(pipe, PIPE_CLEAR_COLOR0 << i, 0xffffffff, 0xff, NULL, &one, 0.0, 0);
    }
    unsigned zmask = 0;
-   if (clear_depth && depth && format_has_depth(depth->res->format))
+   if (clear_depth && depth && texture_has_depth(depth))
       zmask |= PIPE_CLEAR_DEPTH;
    if (clear_stencil && depth && format_has_stencil(depth->res->format))
       zmask |= PIPE_CLEAR_STENCIL;
@@ -6596,6 +6747,21 @@ rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3])
 {
    for (unsigned i = 0; i < 3; i++)
       compute->grid_threads[i] = threads ? threads[i] : 0;
+}
+
+unsigned
+rwa_compute_textures_written(const struct rwa_compute *compute)
+{
+   unsigned mask = 0;
+
+   for (unsigned i = 0; i < compute->info.num_resources; i++) {
+      const struct air_resource *r = &compute->info.resources[i];
+      unsigned index = r->alias ? r->alias_of : r->index;
+
+      if (r->kind == AIR_RESOURCE_IMAGE && r->write && r->argbuf_set == ~0u && index < 32)
+         mask |= 1u << index;
+   }
+   return mask;
 }
 
 void
@@ -7420,6 +7586,9 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
 struct rwa_depth_stencil {
    struct rwa_device *device;
    void *cso;
+   /* the same stencil with no depth test, for a pass whose attachment has no depth: there every depth passes in
+    * Metal, and the texture may have a plane of it all the same (format_made) */
+   void *cso_stencil_only;
 };
 
 /* MTLCompareFunction, spelled out so a refusal names what the caller passed. */
@@ -7591,6 +7760,15 @@ rwa_depth_stencil_create(struct rwa_device *device,
    }
    ds->device = device;
    ds->cso = device->pipe->create_depth_stencil_alpha_state(device->pipe, &dsa);
+   dsa.depth_enabled = 0;
+   dsa.depth_func = PIPE_FUNC_NEVER;
+   dsa.depth_writemask = 0;
+   if (ds->cso)
+      ds->cso_stencil_only = device->pipe->create_depth_stencil_alpha_state(device->pipe, &dsa);
+   if (ds->cso && !ds->cso_stencil_only) {
+      device->pipe->delete_depth_stencil_alpha_state(device->pipe, ds->cso);
+      ds->cso = NULL;
+   }
    if (!ds->cso) {
       say(why, why_size, "%s would not make a depth/stencil state of %s%s",
           rwa_device_name(device), compare_function_name(state->depth_compare_function),
@@ -7615,6 +7793,7 @@ rwa_depth_stencil_destroy(struct rwa_depth_stencil *state)
     */
    state->device->pipe->bind_depth_stencil_alpha_state(state->device->pipe, NULL);
    state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso);
+   state->device->pipe->delete_depth_stencil_alpha_state(state->device->pipe, state->cso_stencil_only);
    free(state);
 }
 
@@ -8031,6 +8210,7 @@ build_vertex_state(const struct air_shader_info *vinfo,
 }
 
 static double cost_now_ms(void);
+static uint64_t cost_now_ns(void);
 
 /*
  * MULTISAMPLING PRETENDED WITH ONE SAMPLE, where the screen asks for exactly that: softpipe sets
@@ -8784,6 +8964,10 @@ config_make_variant(struct rwa_render *render, const uint8_t *bytes, char *why,
 {
    struct rwa_device *device = render->device;
    struct rwa_config_variant *v = NULL;
+   /* dtvmetal_stats: the variant's whole making, from here to a successful return
+    * (rwa_gpu_stats) -- two clock reads a compile are nothing beside it. A variant
+    * that could not be made counts nothing, as a refused pipeline does. */
+   uint64_t t_variant = cost_now_ns();
 
    /* Evict the least recently used when the table is full. */
    if (render->config_variant_count == RWA_CONFIG_MAX_VARIANTS) {
@@ -8832,6 +9016,10 @@ config_make_variant(struct rwa_render *render, const uint8_t *bytes, char *why,
    }
 out:
    ralloc_free(mem);
+   if (v != NULL) {
+      __atomic_add_fetch(&g_config_variants, 1, __ATOMIC_RELAXED);
+      __atomic_add_fetch(&g_config_variants_ns, cost_now_ns() - t_variant, __ATOMIC_RELAXED);
+   }
    return v;
 }
 
@@ -9967,9 +10155,11 @@ rwa_render_create(struct rwa_device *device,
          return NULL;
       }
       unsigned q = samples > 1 ? samples : 0;
-      if (msaa_pretended(device->screen, fmt->pipe, PIPE_TEXTURE_2D, q, PIPE_BIND_DEPTH_STENCIL))
+      enum pipe_format made = format_made(device->screen, fmt->pipe, PIPE_TEXTURE_2D, q,
+                                          PIPE_BIND_DEPTH_STENCIL);
+      if (msaa_pretended(device->screen, made, PIPE_TEXTURE_2D, q, PIPE_BIND_DEPTH_STENCIL))
          q = 0;
-      if (!device->screen->is_format_supported(device->screen, fmt->pipe, PIPE_TEXTURE_2D,
+      if (!device->screen->is_format_supported(device->screen, made, PIPE_TEXTURE_2D,
                                                q, q, PIPE_BIND_DEPTH_STENCIL)) {
          char ms[48] = "";
          if (q)
@@ -10975,8 +11165,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
     * behaviour with no MTLDepthStencilState set: no test and no write.
     */
-   pipe->bind_depth_stencil_alpha_state(pipe, draw->depth_stencil ? draw->depth_stencil->cso
-                                                                  : render->dsa);
+   pipe->bind_depth_stencil_alpha_state(pipe, !draw->depth_stencil ? render->dsa
+                                              : draw->depth && !texture_has_depth(draw->depth)
+                                                   ? draw->depth_stencil->cso_stencil_only
+                                                   : draw->depth_stencil->cso);
    /* Metal keeps the reference value on the encoder and not in the state object, so it
     * is set per draw. Gallium's is one byte per face, which is the stencil buffer's
     * width; Metal's is a uint32 and only those bits can match anything.
@@ -11164,7 +11356,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * ignore it or touch a plane that is not there, and neither is worth finding out
        * at a draw. The format decides, and the format was checked at creation.
        */
-      if (draw->clear_depth && draw->depth && format_has_depth(draw->depth->res->format))
+      if (draw->clear_depth && draw->depth && texture_has_depth(draw->depth))
          mask |= PIPE_CLEAR_DEPTH;
       if (draw->clear_stencil && draw->depth &&
           format_has_stencil(draw->depth->res->format))
@@ -11291,6 +11483,16 @@ cost_now_ms(void)
    struct timespec ts;
    clock_gettime(CLOCK_MONOTONIC, &ts);
    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+/* The same clock in nanoseconds, for the counters (rwa_gpu_stats) that a line
+ * formats as milliseconds: CLOCK_MONOTONIC on both the guest and the host build. */
+static uint64_t
+cost_now_ns(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
 #ifdef GALLIUM_FREEDRENO

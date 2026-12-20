@@ -350,11 +350,14 @@ objcpp_link_args = ['-isysroot', '$sdk']
 pkg_config_libdir = '$pkgconfig_dir'
 EOF
 
-	# (the last --buildtype is the one Meson takes)
+	# (the last --buildtype is the one Meson takes; shader-cache comes after
+	# MESA_COMMON_OPTS's disabled for the same reason: only the v3d variants
+	# get the disk cache, dtvmetal_cache=1 / RWA_SHADER_CACHE=1 turns it on)
 	local meson_opts=(
 		--native-file "$native_file"
 		"${MESA_COMMON_OPTS[@]}"
 		--buildtype=debugoptimized
+		-Dshader-cache=enabled
 		-Dtools=[]
 		"-Dgallium-drivers=v3d,softpipe"
 	)
@@ -584,6 +587,7 @@ EOF
 	local meson_opts=(
 		--cross-file "$cross_file"
 		"${MESA_COMMON_OPTS[@]}"
+		-Dshader-cache=enabled
 		-Dtools=[]
 		"-Dgallium-drivers=v3d,softpipe"
 	)

@@ -641,6 +641,28 @@ int main(void)
 	check(drmPrimeFDToHandle(fd, (int)surface_id, &out_h) == -1 && errno == ENOMEM,
 	      "kIOReturnNoMemory from the import gives -1 / ENOMEM");
 
+	/* An import the kernel answered but that could not be recorded (no memory for
+	 * the BO table) must give the handle back with FREE_BO, so that no handle is
+	 * left behind that the library does not know (dtvdrm.c, keep_bo). */
+	dtvdrm_test_fail_next_bo_record = 1;
+	{
+		int calls_before_halfway = g_fake.method_calls;
+		uint32_t half_h = 0;
+		errno = 0;
+		check(drmPrimeFDToHandle(fd, 777, &half_h) == -1 && errno == ENOMEM && half_h == 0,
+		      "an import that cannot be recorded gives -1 / ENOMEM");
+		check(g_fake.method_calls == calls_before_halfway + 2 &&
+			  g_fake.last_selector == DTV_V3D_SEL_FREE_BO &&
+			  g_fake.last_scalars[0] == FAKE_IMPORT_HANDLE,
+		      "the half-way import gives the handle back with FREE_BO");
+		errno = 0;
+		check(dtvdrm_bo_size(fd, FAKE_IMPORT_HANDLE, &imported_size) == -1 && errno == ENOENT,
+		      "the half-way import records no BO");
+		check(dtvdrm_surface_import_unsupported() == 0,
+		      "a half-way import is not read as a kernel that imports no surface");
+	}
+	dtvdrm_test_fail_next_bo_record = 0;
+
 	int calls_before_bad_prime = g_fake.method_calls;
 	errno = 0;
 	check(drmPrimeFDToHandle(fd, -1, &out_h) == -1 && errno == EINVAL,
@@ -741,8 +763,92 @@ int main(void)
 		check(1, "dtvdrm_get_stats(NULL) is ignored");
 	}
 
+	/* 16b. The kernel-call totals (dtvdrm_get_stats): the BOs created (with their
+	 * bytes), mapped into the process and closed, and every other kernel call
+	 * together -- each counted whether the call succeeded or failed, except the
+	 * bytes of a BO created, which only a successful create has. Each kind is
+	 * called 256 times succeeding and once failing: a single fake call can measure
+	 * 0 ns on a clock whose tick is 41.67 ns (125/3 here), so the nanoseconds are
+	 * checked over the whole loop, where the sum cannot come out zero. */
+	{
+		struct dtvdrm_stats before, after;
+		struct drm_v3d_create_bo cbo2 = { .size = 4096u, .flags = 0u, .handle = 0u, .offset = 0u };
+		struct drm_v3d_mmap_bo mbo2 = { .handle = 42u, .flags = 0u, .offset = 0u };
+		struct drm_gem_close gclose2 = { .handle = 42u, .pad = 0u };
+		int ok = 1;
+
+		dtvdrm_get_stats(&before);
+		/* 256 creates that succeed, then one that fails: the calls and their time
+		 * are all counted, the bytes only of the successful ones */
+		for (int i = 0; i < 256; i++) {
+			ok &= drmIoctl(fd, DRM_IOCTL_V3D_CREATE_BO, &cbo2) == 0 && cbo2.handle == 42u;
+		}
+		check(ok, "stats: 256 BO creates succeed");
+		g_fake.next_method_kr = FAKE_IORETURN_NO_MEMORY;
+		errno = 0;
+		check(drmIoctl(fd, DRM_IOCTL_V3D_CREATE_BO, &cbo2) == -1 && errno == ENOMEM,
+		      "stats: a BO create that fails");
+		/* 256 maps that succeed, then one that fails */
+		check(drmIoctl(fd, DRM_IOCTL_V3D_MMAP_BO, &mbo2) == 0, "stats: MMAP_BO for the BO");
+		ok = 1;
+		for (int i = 0; i < 256; i++) {
+			ok &= dtvdrm_mmap(fd, 4096u, mbo2.offset) != MAP_FAILED;
+		}
+		check(ok, "stats: 256 maps succeed");
+		g_fake.next_map_kr = FAKE_IORETURN_IO_ERROR;
+		errno = 0;
+		check(dtvdrm_mmap(fd, 4096u, mbo2.offset) == MAP_FAILED && errno == EIO,
+		      "stats: a map that fails");
+		/* 256 closes that succeed, then one that fails */
+		ok = 1;
+		for (int i = 0; i < 256; i++) {
+			ok &= drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &gclose2) == 0;
+		}
+		check(ok, "stats: 256 closes succeed");
+		g_fake.next_method_kr = FAKE_IORETURN_IO_ERROR;
+		errno = 0;
+		check(drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &gclose2) == -1 && errno == EIO,
+		      "stats: a close that fails");
+		/* 256 other kernel calls that succeed, then one that fails */
+		ok = 1;
+		for (int i = 0; i < 256; i++) {
+			ok &= drmIoctl(fd, DRM_IOCTL_V3D_GET_PARAM, &gp) == 0;
+		}
+		check(ok, "stats: 256 GET_PARAMs succeed");
+		g_fake.next_method_kr = FAKE_IORETURN_BAD_ARGUMENT;
+		errno = 0;
+		check(drmIoctl(fd, DRM_IOCTL_V3D_GET_PARAM, &gp) == -1 && errno == EINVAL,
+		      "stats: a GET_PARAM that fails");
+		dtvdrm_get_stats(&after);
+		check(after.bo_new_calls == before.bo_new_calls + 257 &&
+		      after.bo_new_bytes == before.bo_new_bytes + 256ull * 4096ull &&
+		      after.bo_new_ns > before.bo_new_ns,
+		      "stats: 257 creates counted, the bytes only of the 256 that succeeded");
+		check(after.bo_mapped_calls == before.bo_mapped_calls + 257 &&
+		      after.bo_mapped_ns > before.bo_mapped_ns,
+		      "stats: 257 maps counted, succeeding and failing");
+		check(after.bo_closed_calls == before.bo_closed_calls + 257 &&
+		      after.bo_closed_ns > before.bo_closed_ns,
+		      "stats: 257 closes counted, succeeding and failing");
+		check(after.other_calls == before.other_calls + 257 &&
+		      after.other_ns > before.other_ns,
+		      "stats: 257 other kernel calls counted, succeeding and failing");
+		check(after.cl_calls == before.cl_calls && after.cl_failed == before.cl_failed &&
+		      after.cl_ns == before.cl_ns && after.csd_calls == before.csd_calls &&
+		      after.csd_failed == before.csd_failed && after.csd_ns == before.csd_ns,
+		      "stats: no submission figure moves for BO calls");
+	}
+
 	/* 17. Close and EBADF after close. */
-	check(dtvdrm_close(fd) == 0, "dtvdrm_close succeeds");
+	{
+		struct dtvdrm_stats before_close, after_close;
+
+		dtvdrm_get_stats(&before_close);
+		check(dtvdrm_close(fd) == 0, "dtvdrm_close succeeds");
+		dtvdrm_get_stats(&after_close);
+		check(after_close.other_calls == before_close.other_calls + 1,
+		      "dtvdrm_close's service_close counts as one other kernel call");
+	}
 	check(g_fake.close_calls == 1 && g_fake.last_closed_conn == 1u,
 	      "dtvdrm_close calls service_close with connection handle");
 	errno = 0;

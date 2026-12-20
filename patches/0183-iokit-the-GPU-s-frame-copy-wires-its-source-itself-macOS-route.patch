@@ -1,0 +1,87 @@
+From 8b8dee785bd4b91c0f27a976bc0898f554a678fe Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 19 Dec 2026 17:47:39 -0400
+Subject: [PATCH] iokit: the GPU's frame copy wires its source itself (macOS
+ route)
+
+dtv_v3d_present() asked the surface's descriptor for its physical pages
+on the word of its caller, who holds the surface with IOSurface::prepare().
+That call does not wire the descriptor, and IOGeneralMemoryDescriptor
+panics when an unwired one is asked: "IOGMD: not wired for the
+IODMACommand", at the first frame of the first boot with dtvfbgpu=1 on the
+Pi 5. present() now wires the descriptor for the length of the call; the
+table of sources keeps its own count, as before.
+---
+ iokit/Kernel/arm/DtvV3D.cpp       | 17 ++++++++++++-----
+ iokit/Kernel/arm/dtv_v3d_kernel.h |  4 ++--
+ 2 files changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index c85957c..c3325dc 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -506,7 +506,7 @@ dtv_v3d_source_pfns(void *ctx __unused, void *source, uint32_t npages, uint32_t
+ /*
+  * A source in the table stays wired, and not only retained: the caller gives its surface back after each
+  * frame, and a page that is not wired may be moved or compressed before the next one while the GPU still maps
+- * the old one.  The caller holds it prepared here, so this prepare only counts.
++ * the old one.  present() holds it wired here, so this prepare only counts.
+  */
+ static void
+ dtv_v3d_source_retain(void *ctx __unused, void *source)
+@@ -1939,12 +1939,17 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	}
+ 
+ 	/*
+-	 * The caller holds the surface wired and its descriptor for the whole call, and
+-	 * the table retains the descriptor, so the pages cannot go under the copy.  The
+-	 * descriptor is retained here too: the table may throw this source out for a
+-	 * newer one while the copy runs.
++	 * The descriptor is retained and WIRED here for the whole call: IOSurface::prepare(),
++	 * which the caller has done, does not wire it, and to ask an unwired one for a physical
++	 * address is a panic ("IOGMD: not wired for the IODMACommand", m27-hw-8).  The table
++	 * wires it too, for as long as it keeps the source, but may throw this one out for a
++	 * newer one while the copy runs.  Wiring what is wired already only counts.
+ 	 */
+ 	src->retain();
++	if (src->prepare(kIODirectionNone) != kIOReturnSuccess) {
++		src->release();
++		return DTV_V3D_ERR_NOMEM;
++	}
+ 
+ 	/* *wait_ns is the whole wait for the GPU: fJobLock (=1, which a render job may
+ 	 * hold for milliseconds) then fPresentLock (both modes, behind another present). */
+@@ -1961,6 +1966,7 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 		if (fPresentMode == 1u) {
+ 			IOLockUnlock(fJobLock);
+ 		}
++		(void)src->complete(kIODirectionNone);
+ 		src->release();
+ 		return DTV_V3D_ERR_IO;
+ 	}
+@@ -2008,6 +2014,7 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	if (fPresentMode == 1u) {
+ 		IOLockUnlock(fJobLock);
+ 	}
++	(void)src->complete(kIODirectionNone);
+ 	src->release();
+ 
+ 	/* The core's times are microseconds (its ops->now_us), the lock's in mach ticks. */
+diff --git a/iokit/Kernel/arm/dtv_v3d_kernel.h b/iokit/Kernel/arm/dtv_v3d_kernel.h
+index 0049b81..2bdaaaf 100644
+--- a/iokit/Kernel/arm/dtv_v3d_kernel.h
++++ b/iokit/Kernel/arm/dtv_v3d_kernel.h
+@@ -31,8 +31,8 @@ int dtv_v3d_copy_surface(DtvSurface *src, DtvSurface *dst,
+ class IOMemoryDescriptor;
+ 
+ /*
+- * Copy a frame a kernel driver holds in src (an IOSurface's memory descriptor, wired and
+- * held by the caller for the whole call) into the console's frame with the GPU's TFU:
++ * Copy a frame a kernel driver holds in src (an IOSurface's memory descriptor, held by the
++ * caller for the whole call and wired here) into the console's frame with the GPU's TFU:
+  * the source is width x height texels of 4 bytes from offset, stride bytes apart, the
+  * destination the console's frame from its first texel.  Behind the boot argument
+  * dtvfbgpu=1 (DtvV3D::start).  Returns 0, or a BSD errno (positive: EINVAL, ENOMEM,
+-- 
+2.52.0
+

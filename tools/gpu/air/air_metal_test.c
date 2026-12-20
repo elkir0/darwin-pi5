@@ -1765,6 +1765,103 @@ run_depth(const char *path, const char *func, const char *colorspec, const char 
 }
 
 /*
+ * --draw-stencil: a pass whose attachment is MTLPixelFormatStencil8 and nothing else, which is what Core Image makes
+ * to draw an icon. Three things are measured: the texture exists with the usage it asks (0, "anything"), the stencil
+ * test and its write are right, and NO DEPTH IS TESTED -- every state here compares depth with Never and writes it, so
+ * a plane of depth that the GPU's format brings along (RWA_NO_STENCIL8=1) would discard everything.
+ */
+static int
+run_stencil_only(const char *path, const char *func)
+{
+   enum { STENCIL8 = 253 };
+   struct metallib lib = { 0 };
+   char name[256], why[WHY] = "";
+   const uint8_t *bitcode = NULL;
+   size_t bitcode_size = 0;
+
+   if (!load_metallib(path, &lib) ||
+       !find_function(&lib, func, name, sizeof(name), &bitcode, &bitcode_size))
+      return 1;
+   setenv("RWA_SOFTWARE", "1", 0);
+   struct rwa_device *device = rwa_device_open(why, sizeof(why));
+   struct rwa_render_shape shape = { .color_count = 1, .sample_count = 1, .stencil_format = STENCIL8,
+                                     .color_format = { MTL_RGBA32_FLOAT } };
+   struct rwa_render_info info = { 0 };
+   struct rwa_render *render = device ? rwa_render_create(device, NULL, 0, NULL, bitcode, bitcode_size, func, &shape,
+                                                          &info, why, sizeof(why)) : NULL;
+   struct rwa_texture_shape ts = { .pixel_format = MTL_RGBA32_FLOAT, .type = MTL_TEXTURE_TYPE_2D, .width = TEX,
+                                   .height = TEX, .depth = 1, .array_length = 1, .mip_levels = 1, .sample_count = 1,
+                                   .usage = MTL_USAGE_SHADER_READ | 4 /* MTLTextureUsageRenderTarget */ };
+   struct rwa_texture *color = render ? rwa_texture_create(device, &ts, why, sizeof(why)) : NULL;
+   ts.pixel_format = STENCIL8;
+   ts.usage = 0;
+   struct rwa_texture *zs = color ? rwa_texture_create(device, &ts, why, sizeof(why)) : NULL;
+   struct rwa_buffer *buffer = zs ? rwa_buffer_create(device, 48, why, sizeof(why)) : NULL;
+   if (!buffer) {
+      printf("air_metal_test: a pass with a Stencil8 attachment: %s\n", why);
+      return 1;
+   }
+   static const struct { unsigned compare, pass_op, ref; float fill; bool clear, draws; unsigned left; } step[] = {
+      { 2, 0, 1, 0.25f, true,  false, 0 },   /* Equal 1 over 0: discarded */
+      { 7, 2, 7, 0.50f, false, true,  7 },   /* Always, Replace by 7 */
+      { 2, 0, 7, 0.75f, false, true,  7 },   /* Equal 7 over the 7 just written */
+      { 2, 0, 6, 1.00f, false, false, 7 },   /* and Equal 6 is discarded */
+   };
+   const unsigned origin[3] = { 0, 0, 0 }, extent[3] = { TEX, TEX, 1 };
+   float before = 0.0f, depth[TEX * TEX];
+   unsigned failed = 0;
+
+   for (unsigned s = 0; s < COUNT_OF(step); s++) {
+      struct rwa_depth_stencil_state st = {
+         .depth_compare_function = 0 /* Never */, .depth_write_enabled = 1,
+         .front = { .compare_function = step[s].compare, .depth_stencil_pass_operation = step[s].pass_op,
+                    .read_mask = 0xffffffff, .write_mask = 0xffffffff } };
+      st.back = st.front;
+      struct rwa_depth_stencil *ds = rwa_depth_stencil_create(device, &st, why, sizeof(why));
+      float *fill = rwa_buffer_map(buffer);
+      for (unsigned i = 0; i < 12; i++)
+         fill[i] = step[s].fill;
+      const float black[4] = { 0 };
+      const unsigned zero = 0;
+      const struct rwa_draw draw = {
+         .color = &color, .color_count = 1, .depth = zs, .depth_stencil = ds,
+         .clear_color = s == 0 ? black : NULL, .clear_stencil = step[s].clear ? &zero : NULL,
+         .stencil_reference = { step[s].ref, step[s].ref },
+         .fragment = { .buffers = &buffer, .buffer_count = 1 },
+         .primitive = 4, .vertex_count = 4 };
+      static float now[TEX * TEX * 4];
+      uint8_t left[TEX * TEX];
+      if (!ds || rwa_render_draw(render, &draw, why, sizeof(why)) != 0 ||
+          rwa_texture_read(color, 0, 0, origin, extent, now, 0, why, sizeof(why)) != 0 ||
+          rwa_depth_read(zs, 0, 0, origin, extent, NULL, left, why, sizeof(why)) != 0) {
+         printf("air_metal_test: draw-stencil, step %u: %s\n", s, why);
+         return 1;
+      }
+      rwa_depth_stencil_destroy(ds);
+      float want = step[s].draws ? step[s].fill : before;
+      for (unsigned i = 0; i < TEX * TEX; i++)
+         if (now[i * 4] != want || left[i] != step[s].left) {
+            printf("air_metal_test: draw-stencil, step %u, texel %u: %g (not %g), stencil %u (not %u)\n", s, i,
+                   (double)now[i * 4], (double)want, left[i], step[s].left);
+            failed++;
+            break;
+         }
+      before = want;
+   }
+   if (rwa_depth_read(zs, 0, 0, origin, extent, depth, NULL, why, sizeof(why)) == 0) {
+      printf("air_metal_test: draw-stencil: a Stencil8 texture gave a depth back\n");
+      failed++;
+   }
+   printf("air_metal_test: draw-stencil: %u of %u checks failed\n", failed, (unsigned)COUNT_OF(step) + 1);
+   rwa_buffer_destroy(buffer);
+   rwa_texture_destroy(zs);
+   rwa_texture_destroy(color);
+   rwa_render_destroy(render);
+   rwa_device_close(device);
+   return failed ? 1 : 0;
+}
+
+/*
  * --draw-ms: a multisample texture, filled the only way anything can fill one, and read
  * by the shader that declared it.
  *
@@ -6351,6 +6448,7 @@ run_dispatch_image(const char *path, const char *function, unsigned pixel_format
    const struct rwa_bindings bindings = { .textures = textures, .texture_count = 1 };
    const unsigned groups[3] = { 1, 1, 1 };
    const unsigned group_size[3] = { TEX, TEX, 1 };
+   printf("air_metal_test: the kernel writes textures 0x%x\n", rwa_compute_textures_written(compute));
    if (rwa_dispatch(compute, &bindings, groups, group_size, why, sizeof(why)) != 0) {
       printf("air_metal_test: rwa_dispatch: %s\n", why);
       goto out;
@@ -6512,6 +6610,14 @@ main(int argc, char **argv)
                        argc > 5 ? argv[5] : NULL);
    }
 
+   if (argc >= 2 && !strcmp(argv[1], "--draw-stencil")) {
+      if (argc < 4) {
+         fprintf(stderr, "usage: air_metal_test --draw-stencil FILE.metallib FUNCTION\n");
+         return 2;
+      }
+      return run_stencil_only(argv[2], argv[3]);
+   }
+
    /* --draw-ms is the draw whose TEXTURE is multisample, which takes two passes and not
     * one: nothing puts a known texel in a multisample texture from the processor, so the
     * first pass renders the fill into it and the second is the shader under test reading
@@ -6601,6 +6707,7 @@ main(int argc, char **argv)
                       "[MTLPixelFormat[:MTLTextureType][,...]]]\n"
                       "       air_metal_test --draw-depth FILE.metallib FUNCTION "
                       "[MTLPixelFormat[,...]|none [DEPTHFORMAT]]\n"
+                      "       air_metal_test --draw-stencil FILE.metallib FUNCTION\n"
                       "       air_metal_test --draw-ms FILE.metallib FUNCTION "
                       "[SAMPLES [FILLFUNCTION]]\n"
                       "       air_metal_test --draw-index FILE.metallib FUNCTION "

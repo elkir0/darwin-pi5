@@ -25,9 +25,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "drawable.h"
+#include "import.h"
 
 static void
 rwd_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
@@ -280,6 +282,22 @@ rwd_import_available(void)
 	return rwd_import() != NULL;
 }
 
+/* dtvgpu_import=N, read once: 1 unless the argument says more, since without it the kernel refuses each import anyway */
+static unsigned
+rwd_import_mode(void)
+{
+	static unsigned mode;
+
+	if (mode == 0) {
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *at = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 ? strstr(args, "dtvgpu_import=") : NULL;
+
+		mode = at != NULL && at[14] >= '2' && at[14] <= '9' ? (unsigned)(at[14] - '0') : 1;
+	}
+	return mode;
+}
+
 struct rwa_texture *
 rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigned long plane,
 			const struct rwa_texture_shape *want, struct rwd_surface *took,
@@ -312,6 +330,21 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 		rwd_say(why, why_size,
 			"that surface has no ID, so there is nothing to import "
 			"(a surface is given one when it is made shareable)");
+		return NULL;
+	}
+	/*
+	 * Import only a surface the descriptor means to DRAW INTO and never to
+	 * sample (import.h's rule): Mesa converts an imported, linear texture again
+	 * at every draw that samples it, which would eat the gain of the import, so
+	 * a surface that is both sampled and drawn keeps today's copy. Every other
+	 * use of a surface goes on being copied.
+	 */
+	if (!rw_import_usage_allows(want->usage, rwd_import_mode())) {
+		rwd_say(why, why_size,
+			"surface %u is asked for with usage %llu, not a render target "
+			"alone: it is copied, as a surface that is sampled as well as "
+			"drawn would be reconverted at every draw that reads it",
+			id, (unsigned long long)want->usage);
 		return NULL;
 	}
 	if (rwd_format_of_metal(want->pixel_format, &fourcc, &bytes_per_pixel, why,

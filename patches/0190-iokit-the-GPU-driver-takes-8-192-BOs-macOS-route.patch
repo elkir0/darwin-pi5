@@ -1,0 +1,336 @@
+From 723a35e5fd352ae8a781b68445a34cf7d8ce6500 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 20 Dec 2026 01:49:47 -0400
+Subject: [PATCH] iokit: the GPU driver takes 8,192 BOs (macOS route)
+
+The BO table of DtvV3D had 1,024 slots for every client together. The desktop
+of macOS 27 alone held 824 (iconservicesagent 626, WindowServer 198, m27-hw-35),
+and a creation past the last slot was refused without a line.
+
+- DTV_V3D_MAX_BOS is 8,192 and moves to dtv_v3d_hw.h, where the capacity of the
+  free list of GPU addresses follows from it: one more range than there can be
+  mappings. At 1,024 ranges the list could fill up first and lose address space.
+- The lowest handle that may be free is kept, and the release of a connection's
+  BOs goes on where it was: both read the table from its first slot each time.
+- A creation refused for want of a handle is logged, with who asked and how many
+  its connection holds; so is the count each time it doubles from 1,024.
+
+Static memory: 1.0 MB for the table, 58 KB for the list.
+---
+ iokit/Kernel/arm/DtvV3D.cpp    | 139 +++++++++++++++++++++++++++++++--
+ iokit/Kernel/arm/dtv_v3d_abi.h |  12 +--
+ iokit/Kernel/arm/dtv_v3d_hw.h  |  15 ++++
+ 3 files changed, 154 insertions(+), 12 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index abfe01a..e49a9b9 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -58,7 +58,9 @@
+ #include "dtv_v3d_hw.h"
+ #include "dtv_v3d_kernel.h"
+ 
++#if !defined(DARWIN_TV_KEXT_ABI_MACOSX) /* the macOS route's is in dtv_v3d_hw.h */
+ #define DTV_V3D_MAX_BOS             1024u
++#endif /* !DARWIN_TV_KEXT_ABI_MACOSX */
+ #define DTV_V3D_FB_HANDLE           1u
+ #define DTV_V3D_FIRST_CLIENT_HANDLE 2u
+ #define DTV_V3D_MAX_BO_BYTES        (256ULL << 20)
+@@ -648,6 +650,85 @@ dtv_v3d_note_freed(const struct dtv_v3d_bo *slot, uint32_t handle, bool by_owner
+ 	dtv_v3d_freed_next++;
+ }
+ 
++/*
++ * The BOs of clients in the table, the lowest handle that may be free (every one below it
++ * is in use), and the count whose crossing is logged next: 1,024, then each doubling. All
++ * under fBoLock.
++ */
++#define DTV_V3D_BO_FIRST_MARK       1024u
++
++static uint32_t dtv_v3d_bo_count;
++static uint32_t dtv_v3d_bo_lowest = DTV_V3D_FIRST_CLIENT_HANDLE;
++static uint32_t dtv_v3d_bo_mark = DTV_V3D_BO_FIRST_MARK;
++static volatile SInt32 dtv_v3d_full_logged;
++
++/*
++ * The lowest free handle, or 0 when the table is full. With 8,192 slots of 144 bytes a scan
++ * from the first one at every creation would read up to 1.1 MB. fBoLock held.
++ */
++static uint32_t
++dtv_v3d_bo_find_free(void)
++{
++	for (uint32_t h = dtv_v3d_bo_lowest; h < DTV_V3D_MAX_BOS; h++) {
++		if (!dtv_v3d_bo_table[h].in_use) {
++			dtv_v3d_bo_lowest = h;
++			return h;
++		}
++	}
++	dtv_v3d_bo_lowest = DTV_V3D_MAX_BOS;
++	return 0;
++}
++
++/* The handle of dtv_v3d_bo_find_free() is taken: the count if it crosses a mark, else 0. */
++static uint32_t
++dtv_v3d_bo_taken(uint32_t handle)
++{
++	dtv_v3d_bo_lowest = handle + 1u;
++	if (++dtv_v3d_bo_count < dtv_v3d_bo_mark) {
++		return 0;
++	}
++	dtv_v3d_bo_mark *= 2u;
++	return dtv_v3d_bo_count;
++}
++
++/* A slot of a client was emptied. fBoLock held. */
++static void
++dtv_v3d_bo_gone(uint32_t handle)
++{
++	dtv_v3d_bo_count--;
++	if (handle < dtv_v3d_bo_lowest) {
++		dtv_v3d_bo_lowest = handle;
++	}
++}
++
++static void
++dtv_v3d_log_bo_mark(uint32_t count)
++{
++	char name[24];
++
++	if (count == 0) {
++		return;
++	}
++	proc_selfname(name, (int)sizeof(name));
++	IOLog("dtv gpu: %u BOs in use of %u (the last by %s)\n", count,
++	    DTV_V3D_MAX_BOS - DTV_V3D_FIRST_CLIENT_HANDLE, name);
++}
++
++/* A creation refused for want of a handle; held, what the caller's connection has. */
++static void
++dtv_v3d_log_bo_full(uint32_t held)
++{
++	char name[24];
++	bool last = false;
++
++	if (!dtv_v3d_may_log(&dtv_v3d_full_logged, &last)) {
++		return;
++	}
++	proc_selfname(name, (int)sizeof(name));
++	IOLog("dtv gpu: no free BO handle for %s, which holds %u of %u%s\n", name, held,
++	    DTV_V3D_MAX_BOS - DTV_V3D_FIRST_CLIENT_HANDLE, last ? " (then quiet)" : "");
++}
++
+ /*
+  * The first MMU violation of a submission by client, placed: in a BO of the table
+  * (which, whose, named by the job or not), else in a BO freed lately (how long
+@@ -1091,6 +1172,11 @@ DtvV3D::start(IOService *provider)
+ 	}
+ 
+ 	bzero(dtv_v3d_bo_table, sizeof(dtv_v3d_bo_table));
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_v3d_bo_count = 0;
++	dtv_v3d_bo_lowest = DTV_V3D_FIRST_CLIENT_HANDLE;
++	dtv_v3d_bo_mark = DTV_V3D_BO_FIRST_MARK;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	fHasFb = false;
+ 	bzero(&fFbInfo, sizeof(fFbInfo));
+ 	fHubIntid = 0;
+@@ -1299,16 +1385,32 @@ DtvV3D::createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
+ 	}
+ 
+ 	IOLockLock(fBoLock);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint32_t held = 0;
++	uint32_t mark = 0;
++	handle = dtv_v3d_bo_find_free();
++	if (handle == 0) {
++		for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
++			if (dtv_v3d_bo_table[h].in_use && dtv_v3d_bo_table[h].owner == client) {
++				held++;
++			}
++		}
++	}
++#else
+ 	for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
+ 		if (!dtv_v3d_bo_table[h].in_use) {
+ 			handle = h;
+ 			break;
+ 		}
+ 	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (handle == 0) {
+ 		IOLockUnlock(fBoLock);
+ 		IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
+ 		md->release();
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		dtv_v3d_log_bo_full(held);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		return kIOReturnNoMemory;
+ 	}
+ 
+@@ -1323,8 +1425,14 @@ DtvV3D::createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
+ 		slot->map_cache = kIOMapWriteCombineCache;
+ 		slot->is_fb = false;
+ 		slot->in_use = true;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		mark = dtv_v3d_bo_taken(handle);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
+ 	IOLockUnlock(fBoLock);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_v3d_log_bo_mark(mark);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	IOFreeData(pfns, (vm_size_t)npages * sizeof(uint32_t));
+ 
+@@ -1486,6 +1594,9 @@ DtvV3D::importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *r
+ 			 */
+ 			slot->cpu_cached = OSDynamicCast(IOBufferMemoryDescriptor, md) != NULL;
+ 			slot->in_use = true;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++			(void)dtv_v3d_bo_taken(handle);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		}
+ 	}
+ 	IOLockUnlock(fBoLock);
+@@ -1577,6 +1688,9 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		surface = slot->surface;
+ 		bzero(slot, sizeof(*slot));
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		dtv_v3d_bo_gone(handle);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
+ 	IOLockUnlock(fBoLock);
+ 
+@@ -2451,6 +2565,13 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 	if (fImportMode) {
+ 		IOLockLock(fJobLock);
+ 	}
++	/*
++	 * Each turn goes on from the slot of the one before: from the first one, a client
++	 * of n BOs would read the table n times. A BO that another thread of the client
++	 * creates meanwhile below that slot is released by the call of free(), which no
++	 * method of the connection runs beside.
++	 */
++	uint32_t next = DTV_V3D_FIRST_CLIENT_HANDLE;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	for (;;) {
+ 		IOMemoryDescriptor *to_release = NULL;
+@@ -2462,7 +2583,11 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 		IOLockLock(fBoLock);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		for (uint32_t h = next; h < DTV_V3D_MAX_BOS; h++) {
++#else
+ 		for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 			struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
+ 			if (slot->in_use && !slot->is_fb && slot->owner == client) {
+ 				(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state,
+@@ -2478,6 +2603,10 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 				to_release = slot->memory;
+ 				surface = slot->surface;
+ 				bzero(slot, sizeof(*slot));
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				dtv_v3d_bo_gone(h);
++				next = h + 1u;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 				break;
+ 			}
+ 		}
+@@ -2820,6 +2949,7 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 	uint32_t handle = 0;
+ 	uint32_t gpu_offset = 0;
+ 	uint32_t existing = 0;
++	uint32_t mark = 0;
+ 	bool held = false;
+ 	bool cached = true;
+ 	int rc = DTV_V3D_OK;
+@@ -2906,12 +3036,7 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 		req->offset = slot->gpu_offset;
+ 		req->size = slot->size;
+ 	} else {
+-		for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
+-			if (!dtv_v3d_bo_table[h].in_use) {
+-				handle = h;
+-				break;
+-			}
+-		}
++		handle = dtv_v3d_bo_find_free();
+ 		if (handle != 0u) {
+ 			rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, pfns, npages, &gpu_offset);
+ 			if (rc == DTV_V3D_OK) {
+@@ -2933,10 +3058,12 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 				dtv_v3d_import_open(&slot->import_state, apple.seed);
+ 				slot->in_use = true;
+ 				held = false;           /* the slot owns the hold now */
++				mark = dtv_v3d_bo_taken(handle);
+ 			}
+ 		}
+ 	}
+ 	IOLockUnlock(fBoLock);
++	dtv_v3d_log_bo_mark(mark);
+ 
+ out:
+ 	if (pfns != NULL) {
+diff --git a/iokit/Kernel/arm/dtv_v3d_abi.h b/iokit/Kernel/arm/dtv_v3d_abi.h
+index a5d8382..3dffbd2 100644
+--- a/iokit/Kernel/arm/dtv_v3d_abi.h
++++ b/iokit/Kernel/arm/dtv_v3d_abi.h
+@@ -67,12 +67,12 @@ enum dtv_v3d_selector {
+ 	/* in: struct drm_v3d_submit_cl. Synchronous: returns when the render is
+ 	 * done; kIOReturnTimeout after DTV_V3D_SUBMIT_TIMEOUT_MS. Every BO stays
+ 	 * mapped whether the submission names it or not. bo_handles (a pointer
+-	 * in the caller, to bo_handle_count handles of uint32_t, at most 1024)
+-	 * names the BOs whose CPU caches are kept coherent: for each imported
+-	 * surface among them (DTV_V3D_SEL_IMPORT_SURFACE), the data cache is
+-	 * cleaned and invalidated before the job starts and again after it
+-	 * ends. Other handles are ignored; a pointer that cannot be read is
+-	 * kIOReturnBadArgument. */
++	 * in the caller, to bo_handle_count handles of uint32_t, at most 1024,
++	 * or 8192 on the macOS route) names the BOs whose CPU caches are kept
++	 * coherent: for each imported surface among them
++	 * (DTV_V3D_SEL_IMPORT_SURFACE), the data cache is cleaned and
++	 * invalidated before the job starts and again after it ends. Other
++	 * handles are ignored; a pointer that cannot be read is kIOReturnBadArgument. */
+ 	DTV_V3D_SEL_SUBMIT_CL = 5,
+ 	/* in and out: struct drm_v3d_wait_bo. Returns at once (submissions are
+ 	 * synchronous). */
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 3745f51..cb3f170 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -340,7 +340,9 @@ extern "C" {
+ #define DTV_V3D_OVERFLOW_PAGES      (DTV_V3D_OVERFLOW_BYTES >> DTV_V3D_PAGE_SHIFT)
+ 
+ /* Capacity of the sorted free-range table for the first-fit GPU page allocator. */
++#if !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define DTV_V3D_VA_MAX_RANGES       1024u
++#endif /* !DARWIN_TV_KEXT_ABI_MACOSX */
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ /*
+  * The source table of the presents (dtv_v3d_hw_present_source()).  WindowServer hands three
+@@ -350,6 +352,19 @@ extern "C" {
+  * buffers the same way, one slot for each (malum-kext/v3d_display_mapping.hpp:8-31, MIT).
+  */
+ #define DTV_V3D_PRESENT_SOURCES     4u
++/*
++ * The BO handles of all the clients together, 0 excluded (DtvV3D.cpp's table).  The desktop
++ * of macOS 27 alone holds 824 at once (icons and WindowServer, m27-hw-35), so 1,024 left no
++ * room for an application; Project Malum went to 8,192 as well.
++ */
++#define DTV_V3D_MAX_BOS             8192u
++/*
++ * Every mapping there can be at once -- the handles, the binner's overflow BOs, the sources
++ * of the presents -- and one more free range than mappings: the free list cannot overflow,
++ * which would lose GPU address space until the next boot.
++ */
++#define DTV_V3D_VA_MAX_RANGES       (DTV_V3D_MAX_BOS + DTV_V3D_OVERFLOW_COUNT + \
++	DTV_V3D_PRESENT_SOURCES + 1u)
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ enum dtv_v3d_status {
+-- 
+2.52.0
+

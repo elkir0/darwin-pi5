@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Sat, 19 Dec 2026 20:30:00 -0400
+Subject: [PATCH 17/17] v3d: a workgroup runs on every QPU
+
+get_compute_state_info gives the most threads a workgroup of this shader may
+have, and v3d answered with those of ONE QPU: 64 invocations, or 32 for a
+shader of two threads. A workgroup is not kept on one QPU. Its batches of 16
+go to all of them, which is why GL and Vulkan have 256 invocations with
+barriers on the same chip, whatever the shader's thread count: the least is
+two threads, and 12 QPUs then hold 24 batches of the 16 of such a group.
+
+Core Image dispatches groups of 256 to draw an icon, and libdtv-air, which
+asks this question before it dispatches, refused every one of them.
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3d_program.c b/src/gallium/drivers/v3d/v3d_program.c
+--- a/src/gallium/drivers/v3d/v3d_program.c
++++ b/src/gallium/drivers/v3d/v3d_program.c
+@@ -1198,7 +1198,10 @@ v3d_get_compute_state_info(struct pipe_context *pctx,
+         v3d_compute_state_bind(pctx, cso);
+         v3d_update_compiled_compute(v3d);
+ 
+-        info->max_threads = V3D_CHANNELS * v3d->prog.compute->prog_data.base->threads;
++        /* A workgroup is spread over all the QPUs, not kept on one. */
++        info->max_threads = MIN2(V3D_MAX_CSD_WG_SIZE,
++                                 V3D_CHANNELS * v3d->prog.compute->prog_data.base->threads *
++                                 v3d->screen->devinfo.qpu_count);
+         info->preferred_simd_size = V3D_CHANNELS;
+         info->private_memory = 0;
+ }
+-- 
+2.50.1

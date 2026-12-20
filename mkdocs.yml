@@ -96,6 +96,7 @@ nav:
       - "The APFS pivot: Project Malum read (2026-12-15)": research/2026-12-15-pivot-malum.md
       - "The APFS pivot: the OnePlus port's security kexts, APFS root and collection (2026-12-15)": research/2026-12-15-pivot-oneplus.md
       - "The APFS pivot: our side (2026-12-15)": research/2026-12-15-pivot-ours.md
+      - "The CYW43455 Wi-Fi: the first stage, and the two that follow (2026-12-19)": research/2026-12-19-wifi-cyw43455.md
   - Decisions:
       - Index: decisions/README.md
       - "0001 — Fresh repository": decisions/0001-fresh-repo.md

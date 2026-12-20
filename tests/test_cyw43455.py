@@ -1,0 +1,184 @@
+"""Host tests for the CYW43455 core of kexts/DtvGraphics (``dtv_cyw43455.c``).
+
+``tests/cyw43455_host.c`` includes ``dtv_cyw43455.c`` itself and runs it over a fake BCM2712
+SDIO2 host and a fake CYW43455: the four register windows the core maps, every SDIO command
+it issues (CMD0, CMD5, CMD3, CMD7, CMD52, CMD53 in byte and block mode), the card's function
+spaces (the CCCR, the FBRs, the CIS of the three functions), the chip's backplane behind
+function 1 (chipcommon, the EROM, the CR4, SDIO and D11 cores with their wrappers, the CR4's
+TCM compared byte by byte with the firmware), and an SDPCM peer on function 2 that speaks
+BCDC, answers the ioctls and iovars of the bring-up, keeps the sequence numbers and the credit
+window, and sends what each scenario asks: escan events, a glommed superframe, data frames, a
+truncated frame, a frame whose header does not check, a card that stops answering.
+
+The fake is strict on purpose and fails the test on what the real device refuses or on a use
+that would be a bug: a register access past its window or misaligned, a CMD53 whose block size
+is not the function's, a transfer to a function that is not enabled, F2 enabled before the
+firmware's mailbox, a TCM access while the CR4 runs, a frame sent with a stale sequence or no
+credit, a padding byte that is not zero, the interrupt line unmasked while the card still
+asserts it, two million register accesses without a delay (a busy loop), and the text of a
+network's name in a log line.  Every check prints one line on failure; the last line is
+"N checks, F failed".
+
+Nothing proprietary enters the tests: the firmware, the NVRAM and the CLM the fake serves are
+bytes of its own.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+KEXT = ROOT / "kexts" / "DtvGraphics"
+CORE_C = KEXT / "dtv_cyw43455.c"
+CORE_H = KEXT / "dtv_cyw43455.h"
+HOST_SOURCE = ROOT / "tests" / "cyw43455_host.c"
+
+BUILD_FLAGS = [
+    "-std=gnu11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-g",
+    "-O1",
+    "-fsanitize=address,undefined",
+    "-fno-sanitize-recover=all",
+]
+
+EXPECTED_CASES = [
+    "== identify: the host, the pins, the card and the chip",
+    "== no firmware in the payload: the driver stops cleanly",
+    "== the firmware up, a scan, the table and the lines",
+    "== the data path: twenty frames out, three in",
+    "== a glommed superframe",
+    "== a truncated frame",
+    "== a frame whose header does not check",
+    "== the card stops answering",
+    "== no credit: the sender waits",
+    "== the card keeps DAT1 asserted",
+    "== a scan the firmware never ends",
+    "== no interrupt line: the poll alone",
+    "== the country of the NVRAM",
+    "== the station: a join, the port, a leave",
+    "== the station: the joins that are refused",
+    "== the station: which networks it takes",
+    "== the station: messages played back, forged, flooded, a downgrade",
+    "== the station: data before the keys",
+    "== the station: the link lost and joined again",
+    "== the station: the group keys, a key the firmware refuses",
+    "== the station: the requests, the scans, no credit",
+    "== the station: other threads",
+]
+
+# A boot's worth of the core under ASan: well under this on the host.  A core with an unbounded
+# wait never returns, and the fake's clock moves only on a delay: the bound turns that into a
+# failure instead of a hang.
+RUN_TIMEOUT_S = 120
+
+
+def compiler() -> str:
+    for name in (os.environ.get("CC"), "clang", "cc"):
+        if name and shutil.which(name):
+            return name
+    pytest.skip("no host C compiler: install clang")
+
+
+def test_core_compiles_standalone_with_strict_warnings(tmp_path: Path) -> None:
+    """The core alone, C11, with no kernel header: a translation unit that includes it and
+    defines nothing (every function is static; the API is declared by its header)."""
+    cc = compiler()
+    tu = tmp_path / "core_alone.c"
+    tu.write_text('#include "dtv_cyw43455.c"\nint dtv_cyw_core_alone(void) { return 0; }\n')
+    obj = tmp_path / "core_alone.o"
+    built = subprocess.run(
+        [cc, *BUILD_FLAGS, f"-I{KEXT}", "-c", str(tu), "-o", str(obj)],
+        capture_output=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr.decode(errors="replace")
+    assert b"warning" not in built.stderr, built.stderr.decode(errors="replace")
+
+
+def test_core_header_compiles_alone(tmp_path: Path) -> None:
+    """The contract alone, in C and in C++ (the shell is C++), with no kernel header."""
+    cc = compiler()
+    for std, name in (("c11", "h_c.c"), ("c++17", "h_cpp.cpp")):
+        tu = tmp_path / name
+        tu.write_text(
+            '#include "dtv_cyw43455.h"\n'
+            "int dtv_cyw_header_alone(void) { return DTV_CYW_BUF_DATA; }\n"
+        )
+        obj = tmp_path / f"{name}.o"
+        built = subprocess.run(
+            [
+                cc,
+                f"-std={std}",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{KEXT}",
+                "-c",
+                str(tu),
+                "-o",
+                str(obj),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert built.returncode == 0, built.stderr.decode(errors="replace")
+
+
+def test_cyw43455_over_the_fake(tmp_path: Path) -> None:
+    cc = compiler()
+    binary = tmp_path / "cyw43455_host"
+    # The core and the WPA2 supplicant are separate translation units (their static
+    # helpers share names); the host file includes the core, the supplicant is compiled
+    # apart and linked.
+    wpa2_obj = tmp_path / "dtv_wpa2.o"
+    built = subprocess.run(
+        [cc, *BUILD_FLAGS, f"-I{KEXT}", "-c", str(KEXT / "dtv_wpa2.c"), "-o", str(wpa2_obj)],
+        capture_output=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr.decode(errors="replace")
+    linked = subprocess.run(
+        [
+            cc,
+            *BUILD_FLAGS,
+            f"-I{KEXT}",
+            f"-I{ROOT / 'tests'}",
+            str(HOST_SOURCE),
+            str(wpa2_obj),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert linked.returncode == 0, linked.stderr.decode(errors="replace")
+    assert b"warning" not in linked.stderr, linked.stderr.decode(errors="replace")
+
+    ran = subprocess.run([str(binary)], capture_output=True, check=False, timeout=RUN_TIMEOUT_S)
+    stdout = ran.stdout.decode(errors="replace")
+    stderr = ran.stderr.decode(errors="replace")
+    assert ran.returncode == 0, stdout + stderr
+    assert "runtime error" not in stderr, stderr
+    assert "AddressSanitizer" not in stderr, stderr
+
+    lines = stdout.splitlines()
+    assert lines, "the fake printed nothing"
+    match = re.fullmatch(r"(\d+) checks, 0 failed", lines[-1])
+    assert match is not None, "\n".join(lines[-20:])
+    checks = int(match.group(1))
+    assert checks >= 250, checks
+
+    seen = [ln for ln in lines if ln.startswith("== ")]
+    assert seen == EXPECTED_CASES, seen
+    assert not any(ln.startswith("FAIL") for ln in lines), "\n".join(
+        ln for ln in lines if ln.startswith("FAIL")
+    )

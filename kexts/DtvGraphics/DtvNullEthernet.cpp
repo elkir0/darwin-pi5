@@ -22,9 +22,14 @@
  * the boot argument dtvether_mac=xx:xx:xx:xx:xx:xx (a malformed or multicast value is refused and
  * the default kept).
  *
+ * With the boot argument dtveth=1 this class does not start: DtvEthernet then drives the
+ * Raspberry Pi 5's real controller (DtvEthernet.cpp, over dtv_gem.c), and two IOEthernetControllers
+ * would both be en0.  Without the argument the boot is exactly what it was (DtvEthArg.h).
+ *
  * The log strings keep at least one constant in __TEXT: ld -kext -segaddr asserts when
  * __TEXT is empty (ADR 0020).
  */
+#include "DtvEthArg.h"
 #include "IOEthernetController.h"
 
 #include <IOKit/IOLib.h>
@@ -75,36 +80,8 @@ enum {
 	kDtvFeatureNoBSDWait   = 0x00000001,
 };
 
-static int
-dtvHexDigit(char c)
-{
-	if (c >= '0' && c <= '9') return c - '0';
-	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-	return -1;
-}
-
-/* "xx:xx:xx:xx:xx:xx", one or two hex digits per byte; a multicast address (bit 0 of the
- * first byte set) is refused. */
-static bool
-dtvParseMac(const char *text, IOEthernetAddress *address)
-{
-	for (unsigned int i = 0; i < 6; i++) {
-		unsigned int byte = 0;
-		unsigned int digits = 0;
-		while (digits < 2) {
-			int digit = dtvHexDigit(text[0]);
-			if (digit < 0) break;
-			byte = byte * 16 + (unsigned int)digit;
-			text++;
-			digits++;
-		}
-		if (digits == 0 || (i < 5 && *text != ':') || (i == 5 && *text != '\0')) return false;
-		if (i < 5) text++;
-		address->bytes[i] = (uint8_t)byte;
-	}
-	return (address->bytes[0] & 1) == 0;
-}
+/* dtvHexDigit and dtvParseMac are in DtvEthArg.h, shared with DtvEthernet: one parser for
+ * the one argument, dtvether_mac. */
 
 class DtvNullEthernet : public IOEthernetController
 {
@@ -142,6 +119,12 @@ OSDefineMetaClassAndStructors(DtvNullEthernet, IOEthernetController);
 bool
 DtvNullEthernet::start(IOService *provider)
 {
+	/* dtveth=1: the Raspberry Pi 5's real controller (DtvEthernet) is driven instead, and two
+	 * IOEthernetControllers would both be en0.  Silent here, as a driver that is off: without
+	 * the argument this class starts exactly as before. */
+	if (dtvEthWanted()) {
+		return false;
+	}
 	IOLog("DtvNullEthernet: start\n");
 	if (!IONetworkController::start(provider)) {
 		IOLog("DtvNullEthernet: IONetworkController::start failed\n");
@@ -152,7 +135,7 @@ DtvNullEthernet::start(IOService *provider)
 	char arg[32] = {};
 	if (PE_parse_boot_arg_str("dtvether_mac", arg, sizeof(arg))) {
 		IOEthernetAddress parsed;
-		if (dtvParseMac(arg, &parsed)) {
+		if (dtvParseMac(arg, parsed.bytes)) {
 			fAddress = parsed;
 			IOLog("DtvNullEthernet: dtvether_mac %s accepted\n", arg);
 		} else {

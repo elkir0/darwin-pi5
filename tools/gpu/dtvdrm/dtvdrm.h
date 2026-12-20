@@ -48,13 +48,28 @@ int dtvdrm_surface_import_unsupported(void);
  * the nanoseconds spent inside each kind's kernel call. The kernel driver is
  * synchronous, so that time is the GPU's, waiting included.
  *
- * Always counted -- two clock reads a job are nothing beside a job -- with atomic
+ * The appended fields are every OTHER kernel call, timed the same way so that the
+ * line can name all of the processor's time in the kernel: the BOs created (count,
+ * bytes, nanoseconds in the call), the BOs mapped into the process (dtvdrm_mmap:
+ * count, ns), the BOs closed (every DTV_V3D_SEL_FREE_BO call: count, ns), and every
+ * remaining kernel call together (count, ns). A call is counted whether it
+ * succeeded or failed -- the processor spent the time either way -- except the
+ * bytes of a BO created, which only a successful create has.
+ *
+ * Always counted -- two clock reads a call are nothing beside a call -- with atomic
  * 64-bit counters and no lock held across the kernel call. Makes no kernel call
  * itself. A NULL out is ignored.
+ *
+ * The structure has grown by appending: this shim is linked into libdtv-air.dylib
+ * and the two are always installed together, so both are rebuilt from the same tree.
  */
 struct dtvdrm_stats {
 	uint64_t cl_calls, cl_failed, cl_ns;
 	uint64_t csd_calls, csd_failed, csd_ns;
+	uint64_t bo_new_calls, bo_new_bytes, bo_new_ns;
+	uint64_t bo_mapped_calls, bo_mapped_ns;
+	uint64_t bo_closed_calls, bo_closed_ns;
+	uint64_t other_calls, other_ns;
 };
 void dtvdrm_get_stats(struct dtvdrm_stats *out);
 
@@ -90,6 +105,10 @@ struct dtvdrm_kernel_ops {
 #ifdef DTVDRM_TEST
 /* Install fake kernel ops for host testing (pass NULL to restore defaults). */
 void dtvdrm_set_kernel_ops(const struct dtvdrm_kernel_ops *ops);
+/* Host tests: set to make the next recording of a new BO handle fail, so an
+import that succeeded at the kernel but could not be recorded is seen to give
+the handle back with FREE_BO (dtvdrm.c, keep_bo's free_on_failure). */
+extern int dtvdrm_test_fail_next_bo_record;
 #endif
 
 #ifdef __cplusplus

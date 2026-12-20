@@ -33,6 +33,7 @@ import sys
 import time
 import uuid
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,6 +42,8 @@ from tools.adt.adt import (
     BOARDS,
     BOOT_UTC_MAX,
     asmb_sip,
+    blob_names,
+    blob_prop_name,
     boot_utc,
     boot_uuid,
     boot_uuid_bytes,
@@ -54,6 +57,7 @@ from tools.adt.adt import (
     has_virtio_mmio,
     max_vnodes,
     owner_preboot_uuid,
+    read_prop,
     reserved_ranges_text,
     root_matching,
     trust_cache_range,
@@ -73,6 +77,10 @@ PAGE_16K = 0x4000
 # (bootloader/src/boot.c); the bytes of a segment at vmaddr V follow at
 # phys_base + KERNEL_HEADER_OFFSET + (V - virt_base).
 KERNEL_HEADER_OFFSET = PAGE_16K
+
+# The room of boot_args.CommandLine, its NUL included: pexpert/pexpert/arm64/boot.h of
+# xnu-12377.121.6, and bootloader/include/boot_args.h, which refuses a longer line on the board.
+BOOT_LINE_LENGTH = 1024
 # The loader maps the image with blocks of this size, whose index comes from the
 # virtual address (bootloader/src/boot.c, L2_BLOCK_32M). The page below the image
 # must sit at the same place in a block as its link address does, or the loader stops.
@@ -275,6 +283,7 @@ def build_payload(
     virtio_mmio: bool = False,
     pcie_ecam: bool = False,
     brcm_pcie: bool = False,
+    blobs: Sequence[tuple[str, bytes]] = (),
 ) -> tuple[bytes, PayloadHeader]:
     """Pack a kernel Mach-O, an ADT and a command line into payload.bin.
 
@@ -350,6 +359,16 @@ def build_payload(
     ``/arm-io/pcie2``, the BCM2712 root complex to RP1 of the Pi 5, without which DtvPCIe and
     DtvXHCI stay off on the board. All three need the ADT built here, which carries
     ``/arm-io``. Without them, the tree is as before.
+
+    ``blobs`` asks the ADT built here for ``/chosen/dtv,blob-<name>`` for each ``(name,
+    bytes)``: a blob the payload carries for a driver (a Wi-Fi firmware, its NVRAM, a CLM),
+    which the kernel gives it with ``dtv_platform_blob("name", ...)``. The bytes are the
+    file's; the tree holds them, the loader copies the tree whole, and nothing else is
+    placed: a 700 KB blob grows the ADT by as much, far under the payload's cap (64 MiB for
+    the default loader, 128 MiB for the lab's) and under the 31 bits of a property's length.
+    A name that is not 1 to 22 characters among letters, digits, ``.``, ``_`` and ``-`` or an
+    empty blob raises ValueError, as does ``adt`` given from outside (the node is built
+    here). Without them, the tree is as before.
     """
     macho = parse_macho(kernel)
     lowest_kernel = min(seg.vmaddr for seg in macho.segments)
@@ -449,6 +468,8 @@ def build_payload(
         raise ValueError("--pcie-ecam needs the ADT built here, which carries /arm-io")
     if brcm_pcie and adt is not None:
         raise ValueError("--pcie-brcm needs the ADT built here, which carries /arm-io")
+    if blobs and adt is not None:
+        raise ValueError("--blob needs the ADT built here, which carries /chosen")
 
     if adt is None:
         adt = build_adt(
@@ -474,8 +495,14 @@ def build_payload(
             virtio_mmio=virtio_mmio,
             pcie_ecam=pcie_ecam,
             brcm_pcie=brcm_pcie,
+            blobs=blobs,
         )
     cmdline_bytes = cmdline.encode() + b"\0"
+    if len(cmdline_bytes) > BOOT_LINE_LENGTH:
+        raise ValueError(
+            f"the command line is {len(cmdline_bytes)} bytes with its NUL: "
+            f"the kernel's boot_args has room for {BOOT_LINE_LENGTH}"
+        )
 
     if virt_base < KERNEL_HEADER_OFFSET:
         raise ValueError("virt_base is below the page the loader keeps under the image")
@@ -643,6 +670,28 @@ def utc_time_arg(value: str) -> int:
     return seconds
 
 
+def blob_arg(value: str) -> tuple[str, bytes]:
+    """The value of ``pack --blob``: ``NAME=FILE``, a driver's blob the payload carries as
+    ``/chosen/dtv,blob-<name>``. The name is 1 to 22 characters among letters, digits, ``.``,
+    ``_`` and ``-``; the file is read here, at packing, and must not be empty."""
+    name, separator, path = value.partition("=")
+    if not separator or not name or not path:
+        raise argparse.ArgumentTypeError(
+            "--blob takes NAME=FILE: the name a driver asks dtv_platform_blob for, and the file"
+        )
+    try:
+        blob_prop_name(name)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"--blob {value!r}: {error}") from None
+    try:
+        data = Path(path).read_bytes()
+    except OSError as error:
+        raise argparse.ArgumentTypeError(f"--blob {value!r}: {error}") from None
+    if not data:
+        raise argparse.ArgumentTypeError(f"--blob {value!r}: {path} is empty")
+    return name, data
+
+
 def boot_uuid_arg(value: str) -> str:
     """The value of ``pack --boot-uuid``: a UUID, or ``new``, one made here, a new one at
     each packing as the boot loader of a Mac makes one at each boot."""
@@ -707,6 +756,10 @@ def info_text(data: bytes) -> str:
     uuid_text = boot_uuid(adt)
     if uuid_text is not None:
         lines.append(f"chosen:     boot UUID {uuid_text} (kern.bootuuid)")
+    for name in blob_names(adt):
+        value = read_prop(adt, "/chosen", blob_prop_name(name))
+        size = len(value) if value is not None else 0
+        lines.append(f"chosen:     dtv,blob-{name} ({size} bytes)")
     rm = root_matching(adt)
     if rm is not None:
         lines.append(f"chosen:     root-matching {rm}")
@@ -857,6 +910,19 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     pack.add_argument(
+        "--blob",
+        type=blob_arg,
+        action="append",
+        default=[],
+        metavar="NAME=FILE",
+        help=(
+            "carry FILE in the ADT as /chosen/dtv,blob-NAME, a blob the payload carries for a "
+            "driver (cyw43455-fw=..., cyw43455-nvram=..., cyw43455-clm=...), which the kernel "
+            "gives it with dtv_platform_blob; repeatable; the name is 1 to 22 characters among "
+            "letters, digits, '.', '_' and '-'"
+        ),
+    )
+    pack.add_argument(
         "--trust-cache",
         type=Path,
         metavar="FILE",
@@ -942,6 +1008,10 @@ def main(argv: list[str] | None = None) -> int:
             "give no --trust-cache-base or --trust-cache-size"
         )
 
+    blob_names_given = [name for name, _ in args.blob]
+    repeated = sorted({name for name in blob_names_given if blob_names_given.count(name) > 1})
+    if repeated:
+        parser.error("--blob: two blobs of one name: " + ", ".join(repeated))
     try:
         blob, header = build_payload(
             args.kernel.read_bytes(),
@@ -971,6 +1041,7 @@ def main(argv: list[str] | None = None) -> int:
             virtio_mmio=args.virtio_mmio,
             pcie_ecam=args.pcie_ecam,
             brcm_pcie=args.pcie_brcm,
+            blobs=tuple(args.blob),
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
