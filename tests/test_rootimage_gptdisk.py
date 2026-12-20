@@ -497,9 +497,9 @@ def test_apple_hdiutil_and_diskutil_parse_gpt(tmp_path: Path) -> None:
     )
     whole_disk: str | None = None
     for line in attach.stdout.splitlines():
-        token = line.split()[0] if line.split() else ""
-        if token.startswith("/dev/disk"):
-            whole_disk = token
+        # The container's synthesized disk may be listed before the image's own.
+        if line.startswith("/dev/disk") and "GUID_partition_scheme" in line:
+            whole_disk = line.split()[0]
             break
     assert whole_disk is not None, f"could not find attached disk in: {attach.stdout!r}"
 
