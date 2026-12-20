@@ -8,7 +8,7 @@ addresses `tools/prelink` plans for its segments, and placed after the prelinked
 
 ## DtvGraphics
 
-One kext, eleven classes (ADR 0018 point 2):
+One kext, twelve classes (ADR 0018 point 2):
 
 - `DtvMetalAccelerator`, an `IOAccelerator` matching on `IOResources` and carrying
   `MetalPluginName` / `MetalPluginClassName` — what macOS 13.5's Metal reads on services
@@ -139,6 +139,21 @@ One kext, eleven classes (ADR 0018 point 2):
   set before the access point has M4, an access to the card under the lock. On the board, with the
   firmware 7.45.234 of Raspberry Pi OS, which is not ours to give, it scans both bands (`m27-hw-15`,
   `m27-hw-16`); **no network was joined there yet**.
+- `AppleSMC`, a plain `IOService` over the core `dtv_smc.c`, with the user client
+  `DtvSMCUserClient`: the SMC service this machine does not have. libSMC finds the service by
+  CLASS name -- `SMCOpenConnectionWithDefaultService` calls `IOServiceMatching("AppleSMC")` -- so
+  the class is named `AppleSMC` (Apple's own kext of that name, `com.apple.driver.AppleSMC`, is not
+  in our collection); off unless the boot argument is `dtvsmc=1`. It answers as an SMC whose keys
+  are the few sensors this board really has -- `#KEY`, the die temperature under the names Project
+  Malum uses (`Tp01`, `Tp05`, `TC0P`, `TC0D`, `Tg0f`), and `FNum` / `F0Ac` while `DtvFan` runs,
+  read from `DtvFan`'s export, never the tachometer register a second time; without `dtvfan` there
+  is no fan key -- so `PerfPowerServices`' enumeration by index ends: an index past the end answers
+  the result byte `0xb8`, which this Mac's libSMC turns into -4 in `SMCGetKeyFromIndex`
+  (`_SMCGetKeyFromIndex` at 0x1958CD094; any other nonzero byte becomes -3 and the loop would never
+  end -- Malum's 0x84 is wrong here). The wire structure is the 168 bytes `_SMCKextCall` passes
+  (selector 2, both directions), not Malum's 80; the die temperature is cached, at most one
+  firmware call a second; every write is refused. The protocol and the number formats are after
+  Project Malum's (MIT), corrected against the libSMC binary where the two disagree.
 
 ## The network guard
 
@@ -174,8 +189,8 @@ scripts/build-kext.sh --kernel K --kernel-symbols K_UNSTRIPPED --collection KC \
 The steps, all under `build/kexts/` (git-ignored): `tools/kexthdr generate` writes the
 declarations of Apple's classes into `build/kexts/gen/`; the sources compile with Xcode's
 clang against the variant's exported headers; `tools.prelink --external-plan` writes
-`build/kexts/plan.json` (one address per kext segment, the 16 KiB-aligned end of its family);
-`ld -kext -segaddr` links the kext there; `tools/kexthdr check` compares the eleven classes' vtables
+`build/kexts/plan.json` (one address per kext segment: the 16 KiB-aligned end of its family, or its largest hole when the end is too narrow);
+`ld -kext -segaddr` links the kext there; `tools/kexthdr check` compares the twelve classes' vtables
 with Apple's slot by slot; `tools/prelink --external-kext` places the kext and writes the
 image and its report.
 
@@ -231,6 +246,13 @@ and the linked `build/kexts/DtvGraphics`.
   `temperature-millicelsius`, `fan-duty`, `fan-rpm` and `throttled`. After Project Malum's (MIT).
 - `DtvPowerButton` (`DtvPowerButton.cpp` over `dtv_pwrbtn.c`; `dtvbutton=1`): the power button as an `IOHIDDevice` with one
   Consumer Power key, polled every 20 ms. It reconfigures nothing. After Project Malum's (MIT).
+- `AppleSMC` (`DtvSMC.cpp` over the core `dtv_smc.c`; `dtvsmc=1`, off without it): the SMC service
+  libSMC looks up by class name, so the class is named `AppleSMC` (Apple's own kext of that name is
+  not in the collection). It answers `#KEY`, the die temperature under Malum's names, and the fan
+  keys while `DtvFan` runs, so `SMCGetKeyFromIndex` answers -4 on an index past the end (result byte
+  `0xb8`) and the enumeration ends. Writes are refused; the temperature is read at most once a
+  second. After Project Malum's (MIT), with the result byte and the structure size corrected
+  against this Mac's libSMC.
 
 Both are written against `DtvPlatform.h`, what kernel patch 0178 gives our kext of the board, as every driver of a device of
 the Pi 5 is. A core has no kernel header and is tested on the host over a strict fake (`tests/dtv_fan_host.c`).

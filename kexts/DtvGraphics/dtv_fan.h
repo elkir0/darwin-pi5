@@ -148,6 +148,16 @@ void dtv_fan_stop(struct dtv_fan_state *s);
  */
 void dtv_fan_shutdown(struct dtv_fan_state *s);
 
+/*
+ * What DtvSMC reads through its ops' fan call: the fan as DtvFan knows it, exported by the
+ * shell (DtvFan.cpp) -- never the tachometer register a second time.  present is false when
+ * dtvfan is off, when the fan core is not running, or when DtvFan never started: there is
+ * then no fan key at all.  speed_known is false when the tachometer has never seen a pulse,
+ * and rpm is then not a speed.  This core never calls it; the declaration lives here because
+ * the function is DtvFan's export, and DtvSMC.cpp includes this header to reach it.
+ */
+void dtv_fan_shared_reading(bool *present, bool *speed_known, uint32_t *rpm);
+
 #if defined(__cplusplus)
 }
 #endif

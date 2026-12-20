@@ -14,8 +14,10 @@ Each family of segments -- ``__TEXT_EXEC`` -> ``__PLK_TEXT_EXEC``, ``__TEXT`` ->
 ``__DATA_CONST`` -> ``__PLK_DATA_CONST``, ``__DATA`` -> ``__PRELINK_DATA``, ``__LINKEDIT`` ->
 ``__PLK_LINKEDIT`` -- becomes one segment whose base and size are 16 KiB multiples, and the
 closure's own offsets inside each family are preserved, exactly as the old-format ``emit()``
-copies a coalesced kernelcache.  A collection's ``__LINKINFO`` (a kext's symbol sets) has no
-legacy family
+copies a coalesced kernelcache.  Between two closure modules a family therefore keeps the holes
+where the collection held kexts the closure did not take: they stay zero-filled unless
+:mod:`tools.prelink.external` places an external kext segment in one.  A collection's
+``__LINKINFO`` (a kext's symbol sets) has no legacy family
 of its own, and neither has its ``__LINKEDIT``: every kext of a collection points at the one
 collection-wide linkedit slice, so both kinds of bytes travel in ``__PLK_LINKEDIT``, the segment
 XNU maps for coalesced kext linkedit data (``osfmk/arm64/arm_vm_init.c:1437``), so nothing is

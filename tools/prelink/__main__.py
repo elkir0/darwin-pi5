@@ -14,9 +14,10 @@ closure whose class the kernel already defines.
 
 One kext of ours joins the image in two runs (ADR 0020).  ``--external-plist Info.plist
 --external-plan plan.json`` adds the kext's libraries to the roots, places the closure and writes
-the address of each of its segments -- the 16 KiB-aligned end of its family -- with the
-``ld -kext -segaddr`` flags, and no image; ``--external-plist Info.plist --external-kext linked``
-emits the image with the kext linked at those addresses placed after the closure.
+the address of each of its segments -- either the 16 KiB-aligned end of its family or its largest
+16 KiB-aligned interior hole -- with the ``ld -kext -segaddr`` flags, and no image;
+``--external-plist Info.plist --external-kext linked`` emits the image with the kext linked at
+those addresses placed in its planned spots.
 
 Three options serve the security kexts of ADR 0023's P1.  ``--rebind MODULE:OLD=NEW`` (repeatable)
 binds the one pointer site of ``MODULE`` that targets the kernel symbol ``OLD`` to the kernel
@@ -245,15 +246,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--external-plan",
         type=Path,
         metavar="PLAN_JSON",
-        help="write the JSON plan -- one address per segment of the kext, the 16 KiB-aligned end "
-        "of its family, and the ld -kext -segaddr flags -- and exit without writing an image",
+        help="write the JSON plan -- one address per segment of the kext, at the 16 KiB-aligned "
+        "end of its family or in its largest interior hole, and the ld -kext -segaddr flags -- "
+        "and exit without writing an image",
     )
     external.add_argument(
         "--external-kext",
         type=Path,
         metavar="KEXT",
         help="the kext of --external-plist, linked by ld -kext at the addresses of the plan: "
-        "placed after the closure, its pointers resolved and listed for KASLR",
+        "placed in its planned family spots, its pointers resolved and listed for KASLR",
     )
     parser.add_argument("--quiet", action="store_true", help="write nothing on success")
     return parser

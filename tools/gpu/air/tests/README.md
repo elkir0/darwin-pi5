@@ -25,3 +25,19 @@ binaries:
 - `bufcolor.ll` — fragment shader outputting `float4` from `[[buffer(0)]]` (`--draw-depth` depth + stencil)
 - `rt2uint.ll` — fragment shader writing non-zero `uint4` to render target 2 (`--draw-index`)
 - `image_write.ll` — compute kernel writing a constant `float4` to a write-only `texture2d<float, access::write>` at slot 0 (`--dispatch-image`)
+
+Authored for darwin-pi5 (MIT licence) to exercise a buffer argument whose metadata
+carries no `air.address_space` entry, as older AIR (metallib 2.4) writes it -- each is
+what `xcrun --sdk macosx metal -S -emit-llvm` writes for the Metal source named in its
+header, with the `air.address_space` pair taken out, so the address space comes from the
+argument's own pointer type. Run by `tests/test_air_address_space.py`:
+
+- `as_kernel.ll` — kernel, a constant buffer read (`ptr addrspace(2)`) and a device buffer written (`ptr addrspace(1)`), no entries (compute dispatch)
+- `as_kernel_with.ll` — the same kernel WITH the `air.address_space` pairs; must give the same words
+- `as_threadgroup.ll` — kernel, a device buffer and a threadgroup buffer (`ptr addrspace(3)`) written, read back and stored; dispatched by `tests/air_threadgroup_host.c`, which gives the length `air_metal_test` cannot
+- `as_vertex.ll` + `as_fragment.ll` — a vertex function reading a constant buffer and a fragment function reading a constant and a device buffer, no entries; packed into one `.metallib` by the test for one `--draw-vertex`
+- `as_argbuf_constant.ll` — kernel taking an argument buffer holding a value (`air.indirect_constant`), the set arriving as `ptr addrspace(2)`, no entry
+- `as_argbuf_device.ll` — the same set arriving as `ptr addrspace(1)`, written through, read back and stored; no entry
+- `as_argbuf_device_with.ll` — the same kernel WITH the entry; must give the same words
+- `as_not_pointer.ll` / `as_not_pointer_with.ll` — an `air.buffer` argument that is an `i32`, without and with the entry; both refused as not a pointer
+- `as_addrspace0.ll` / `as_addrspace4.ll` — buffer arguments whose pointer type is in address space 0 / 4, no entry; refused with the number

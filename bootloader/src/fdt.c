@@ -346,6 +346,29 @@ int fdt_prop(const struct fdt *fdt, int node, const char *name, struct fdt_prop 
 	return 0;
 }
 
+/*
+ * The root's "model" property, as the firmware's tree carries it ("Raspberry
+ * Pi 5 Model B Rev 1.1", the NUL included in the length): the pointer, and
+ * the length in *len. 0 when the tree has no root or no such property; fdt
+ * may be 0. The loader reads the revision of the board at the end of it
+ * (adt_product_revision).
+ */
+const uint8_t *fdt_model(const struct fdt *fdt, int *len)
+{
+	struct fdt_prop prop;
+	int root;
+
+	if (fdt == 0) {
+		return 0;
+	}
+	root = fdt_root(fdt);
+	if (root < 0 || fdt_prop(fdt, root, "model", &prop) == 0) {
+		return 0;
+	}
+	*len = prop.len;
+	return prop.data;
+}
+
 /* Length of text. */
 static int text_length(const char *text)
 {

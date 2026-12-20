@@ -3,7 +3,13 @@
 What comes next is in [`NEXT_TASK.md`](https://github.com/elkir0/darwin-pi5/blob/main/NEXT_TASK.md). This page is the log of how
 it got there, the latest state first; each entry was true on its date.
 
-**2026-12-20: the GPU driver takes 8,192 buffers at once** (patch 0190). It had 1,024 places, of which the desktop alone
+**2026-12-20, afternoon: the GPU's arithmetic is right, and the machine says its name.** Project Malum's shader tests, run through our translator, showed three faults; checking the corrections on the board with some 180 small kernels of known results showed more. Mended: 64-bit integers and constant tables (the program died), negative 8- and 16-bit numbers, the writing of half floats, threadgroup memory, integer vertex attributes, and a multiply in a branch, which is a fault of Mesa's `v3d` compiler (Mesa patches 0020 and 0021). All of them are exact on the board's GPU (`m27-hw-59`, `m27-hw-60`). "About This Mac" says Raspberry Pi 5 and Broadcom BCM2712, with the revision the loader reads from the firmware (`m27-hw-61`). The desktop lost nothing: 38 to 41 images a second in the moved window, no crash, no GPU fault.
+
+**2026-12-20, noon: nothing runs for nothing.** The services of macOS that looped or crashed on the Pi 5 are quiet (`m27-hw-58`): three minutes after a start the processor is 95 % idle, where it was 43 % in the morning after ten, and no program has crashed. The moved window keeps 37 to 41 images a second, without the dips. macOS sees its disks and mounts them by itself (Q187), the voices of the speech synthesis live (kernel patch 0194), and the temperature of the chip and the speed of the fan are where a Mac's tools look for them (`dtvsmc=1`). `diskutil` answers, with Apple's `lifs.kext` in our kernel. Not tried: a key in FAT or exFAT, which the same extension should make readable. Chess still draws 3 to 4 images a second.
+
+**2026-12-20, morning: the first application on the GPU.** Apple's Chess, written for Metal, opens from cold on the Pi 5 and plays against itself, drawn by the board's GPU with its reflections and shadows (`m27-hw-49`). A game drawn there runs at 3 to 4 images a second. A window moves at 32 images a second on average, 40 at the best. Faults that had nothing to do with it are gone: the Pi's counter ran at 54 MHz where macOS's userland is written for 24, so that programs which wait in a loop burned the processor; no program had OpenGL; the scheduler of background work hung at every start; Apple's push service crashed every ten seconds; "Macintosh HD" had no picture (Q180). Only the programs named in `dtvmetal_procs=` have the GPU: WindowServer, the icon service and Chess.
+
+**2026-12-20, night: the GPU driver takes 8,192 buffers at once** (patch 0190). It had 1,024 places, of which the desktop alone
 took 824. On the board (`m27-hw-37`): 7,575 buffers taken beside the desktop's 615, none lost, and a moved window keeps
 its 32 images a second.
 

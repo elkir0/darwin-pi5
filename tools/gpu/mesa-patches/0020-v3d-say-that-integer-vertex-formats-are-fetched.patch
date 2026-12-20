@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Sun, 20 Dec 2026 14:20:00 -0400
+Subject: [PATCH 20/20] v3d: say that integer vertex formats are fetched
+
+is_format_supported() listed no UINT or SINT format for a vertex buffer, though
+v3d_vertex_state_create() packs them: the attribute record has a bit that makes
+the fetch hand over integers ("Read as int/uint"), set for a pure integer
+format, and the default of a missing fourth channel is then the integer 1. v3dv
+says it fetches them all (v3dv_formats.c).
+
+GL does not show it: the state tracker never asks about the integer formats.
+libdtv-air asks before it makes a pipeline, so a Metal vertex descriptor with
+MTLVertexFormatUShort2 and the like was refused.
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -490,6 +490,33 @@
+                 case PIPE_FORMAT_B10G10R10A2_USCALED:
+                 case PIPE_FORMAT_R10G10B10A2_SSCALED:
+                 case PIPE_FORMAT_B10G10R10A2_SSCALED:
++                /* Integers the shader reads as integers: the attribute record
++                 * has a bit for it (v3d_vertex_state_create()).
++                 */
++                case PIPE_FORMAT_R32G32B32A32_UINT:
++                case PIPE_FORMAT_R32G32B32_UINT:
++                case PIPE_FORMAT_R32G32_UINT:
++                case PIPE_FORMAT_R32_UINT:
++                case PIPE_FORMAT_R16G16B16A16_UINT:
++                case PIPE_FORMAT_R16G16B16_UINT:
++                case PIPE_FORMAT_R16G16_UINT:
++                case PIPE_FORMAT_R16_UINT:
++                case PIPE_FORMAT_R8G8B8A8_UINT:
++                case PIPE_FORMAT_R8G8B8_UINT:
++                case PIPE_FORMAT_R8G8_UINT:
++                case PIPE_FORMAT_R8_UINT:
++                case PIPE_FORMAT_R32G32B32A32_SINT:
++                case PIPE_FORMAT_R32G32B32_SINT:
++                case PIPE_FORMAT_R32G32_SINT:
++                case PIPE_FORMAT_R32_SINT:
++                case PIPE_FORMAT_R16G16B16A16_SINT:
++                case PIPE_FORMAT_R16G16B16_SINT:
++                case PIPE_FORMAT_R16G16_SINT:
++                case PIPE_FORMAT_R16_SINT:
++                case PIPE_FORMAT_R8G8B8A8_SINT:
++                case PIPE_FORMAT_R8G8B8_SINT:
++                case PIPE_FORMAT_R8G8_SINT:
++                case PIPE_FORMAT_R8_SINT:
+                         break;
+                 default:
+                         return false;

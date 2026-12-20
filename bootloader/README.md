@@ -55,6 +55,12 @@ On a board with a firmware device tree, the loader:
    and still reads the tree once the identity map is gone, so it is handed over at the kernel
    address `virtBase + (ADT - physBase)`.
 
+On the Pi 5, before it patches the ADT, it sets the counter of the cores to 24 MHz, the rate of
+every Mac, which some of macOS's programs have written in (`src/counter.c`). It measures the result
+against the 1 MHz system timer, puts the divider back if the rate is not right, and prints the one
+it hands over (`counter:`). `dtvcounter=0` in the payload's command line leaves the firmware's
+54 MHz.
+
 Without a valid payload it prints `no valid payload at` and stops. Without a device tree it
 still hands off: the payload's own window is then the only memory limit.
 

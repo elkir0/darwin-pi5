@@ -38,7 +38,6 @@
  * __TEXT is empty (ADR 0020).
  */
 #include "IOBlockStorageDevice.h"
-#include "DtvMediaIcon.h"
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -463,7 +462,6 @@ bool DtvVirtioBlock::start(IOService *provider)
 
 	IOLog("dtv virtio-blk: slot %u, %llu sectors, block size %u, features 0x%llx\n", fSlot,
 	      (unsigned long long)fCapacity, fBlockSize, (unsigned long long)fFeatures);
-	dtv_media_icon_standard(this);
 	registerService();
 	return true;
 }

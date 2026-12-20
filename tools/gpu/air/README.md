@@ -128,6 +128,28 @@ reads them, and where an operation makes or reads a member as the other kind a c
 NIR gives to a copy or a vector (uint, which only means "bits") was taken at its word, and a half that went through one
 reached its reader as its raw bits. `tests/test_air_half.py`.
 
+### Numbers that are not 32 bits wide (DarwinTV, 2026-12-20)
+
+Found by running Project Malum's AIR test shaders (`tests/graphics/air-unit`, MIT) through this directory, then
+about 180 small kernels of our own on softpipe and on the board:
+
+- **64-bit integers** (`lower_int64`): V3D has none, nobody lowered them, and Mesa's compiler calls `abort()` on the
+  first. They are lowered as Mesa's Vulkan driver does it. `RWA_LOWER_INT64=1` makes softpipe run the same code,
+  which is how its arithmetic is tested without a board.
+- **8- and 16-bit values** (`widen_16bit`): a value the pass had replaced lost its width, so a negative `short` or
+  `char` out of a buffer was a large positive number, and two halves packed in a word were wrong. A store of one kept
+  the widened value: on the V3D a `half4` was written as 16 bytes, over what follows it.
+- **Saturating, halving and other operations** (`air_intrinsics.c`): written out where NIR's own operation stops at 32
+  bits or is missing from a driver.
+- **Constant tables** indexed at run time: `load_constant` aborts on V3D too. They are the uniforms of GL's default block
+  there (`constant_data_to_uniforms_instr`).
+- **Threadgroup buffers**: V3D's compiler has to be told that their size comes with the dispatch
+  (`has_variable_shared_mem`). It used address 0 as their base.
+- **A buffer whose metadata names no address space** (AIR of metallib 2.4): its pointer type says it.
+
+Not taken: `madsat` on 64 bits, a threadgroup pointer made into an integer and back, both refused with a sentence.
+`tests/test_air_int64.py`, `test_air_narrow.py`, `test_air_v3d_code.py`, `test_air_address_space.py`.
+
 ### Per-configuration variant compilation of a fragment stage with a run-time `config_buffer` (DarwinTV, 2026-12-19)
 
 CoreAnimation draws with a GENERIC fragment shader while a configuration's own pipeline is being made: one

@@ -555,3 +555,97 @@ repository) that asks the driver for buffers of 4 KiB until it is refused, and t
 - **The moved window:** 32 images a second before the fill and 32 to 34 after, where `m27-hw-35` gave 30: no slower; one boot
   does not tell more. No panic, no MMU violation, no GPU reset.
 - Not tried: a real application with many buffers.
+
+## 2026-12-20 06:53-09:51 AST (10:53-13:51Z) — Chess on the GPU, the disk's icon, and a counter at 24 MHz (gpu25, `m27-hw-38` to `m27-hw-49`)
+
+The author asked for a real application on the GPU; Apple's Chess is written for Metal, works without a network and holds nothing of
+anyone's. From `m27-hw-40` on the guest runs scripts taken from the bench's TFTP root, so most trials needed no restart.
+
+| Boot | Prelink, kernel | What was tried | Result |
+|---|---|---|---|
+| `m27-hw-38` (`uart_20261220-065338`) | `g1-hw18`, w44 | `Chess` in `dtvmetal_procs=` | no window; it takes all the memory in two minutes and is killed |
+| `m27-hw-39` (`uart_20261220-070238`) | `g1-hw18` | its stacks | it asks OpenGL for a format, is refused, and asks again for ever |
+| `m27-hw-40` (`uart_20261220-070926`) | `g1-hw18` | each step of OpenGL's start | the software renderer fails the trust check, which fails on a path that names nothing |
+| `m27-hw-41` (`uart_20261220-071824`) | `g1-hw19`, w45 | patch 0191 | OpenGL works. Chess waits for the voices, they for `dasd`, it for `ospredictiond`; `dasd` restarted by hand, **Chess opens, drawn by the processor** |
+| `m27-hw-42` (`uart_20261220-073127`, `-073749`) | `g1-hw19` | `launchctl disable` of that daemon; the stored prediction | macOS takes both back. **The disk's icon**, live |
+| `m27-hw-43` (`uart_20261220-075234`) | `g1-hw20`, w46 | patch 0192 | `dasd` works, Chess opens by itself; still OpenGL: it wants an Apple2 GPU |
+| `m27-hw-44` (`uart_20261220-075907`) | `g1-hw20` | `dtvmetal_apple2=Chess` | Metal. MetalPerformanceShaders refuses to write sRGB; then no depth texture, and a SIGBUS in the copy of the image |
+| `m27-hw-45` (`uart_20261220-081548`) | `g1-hw21`, w47 | patch 0193, sRGB stores, depth textures | it waits for Game Center, which waits for `apsd`, which crashes |
+| `m27-hw-46` (`uart_20261220-082437`) | `g1-hw21` | `sub-product-type` | `apsd` stays up. A black window, the GPU reads anywhere; Mesa patch 0019, live: **Chess drawn by the GPU**; then its shadows |
+| `m27-hw-47` (`uart_20261220-084308`) | `g1-hw21` | all of it from cold | `apsd` stays up, and the board drowns: load 286, no idle time |
+| `m27-hw-48` (`uart_20261220-090439`) | `g1-hw21` | scripts with a time limit, stacks of the two that burn | `imagent` and `axassetsd` wait in a loop, and a wait lasts 0.000 s |
+| `m27-hw-49` (`uart_20261220-092609`) | `g1-hw21` | the loader sets the counter to 24 MHz | the load falls from 138 to 22 in two and a half minutes; Chess opens from cold. The wallpaper is red: it is a film, and one plane of two is taken |
+| `m27-hw-49` again (`uart_20261220-094048`) | `g1-hw21`, plug-in `ae676a720014` | both planes | **the new reference** |
+
+- **What a frame of Chess costs:** 77 ms, 62 of them on the GPU (907×680, 40 draws, a reflection and its blur, a shadow map), and
+  63 ms more for the window server to show it, 46 on the GPU. So 7 images a second at the very best when the two
+  take turns on one GPU. Counted over 36 s of a game from cold: 3 to 4. What holds it there beyond the cost was not looked for.
+- **The moved window** (`dtv-move.js`, 20 s), the reference of the last days: 31.7 images a second on average once it is under way, 40 at the best, 16 at the worst (two seconds each); 24.1 on the boot before, whose load was still falling. The last days gave 30 to 34.
+- **Wrong turns, for the record:** the blur of MetalPerformanceShaders was suspected of the first hang; Chess was said to have
+  Metal off by default (it is on, a real Mac answers 1 too).
+- **The screen stayed black once** (`uart_20261220-073127`): WindowServer ran and presented nothing. The next start of the same set was
+  right. Not explained.
+- **Not tried:** the mouse in Chess. macOS refuses events made by a program without the user's consent, and that was left alone; the
+  bench's PiKVM has no USB link to the board. The game was started with the computer on both sides.
+- Still in loops at each start: `mobileactivationd` and `filecoordinationd` (15 crashes each in ten minutes), and five voices of
+  the speech synthesis (50 each). `PerfPowerServices` keeps one core busy, looking for the keys of an SMC there is not. `launchd`
+  takes a good part of another, with its log on the serial line. On this boot the processor was 43 % idle at rest.
+- **The film of the wallpaper** was seen right at rest; nobody has watched it move: the PiKVM gives single pictures.
+- Not changed: QEMU's counter (62.5 MHz), where the same waits are as wrong.
+
+## 2026-12-20 10:31-12:33 AST (14:31-16:33Z) — the services that ran for nothing (gpu25, `m27-hw-50` to `m27-hw-58`)
+
+Each service was read by a worker of the fleet (Mistral 5 Flash, Gemini 4 Neon) over the crash reports and stacks taken here, and each answer was
+tried on the board before it was believed.
+
+| Boot | Prelink, kernel | What was tried | Result |
+|---|---|---|---|
+| `m27-hw-49` (`uart_20261220-103123`) | `g1-hw21`, w47 | the crash reports, DiskArbitration asked for each volume | one exception in PlugInKit for five voices and a widget; no disk has a description |
+| `m27-hw-50` (`uart_20261220-104056`) | `g1-hw21` | no `launchd_log_serial=1` | `launchd` at nine minutes: 30 s of processor, not 5 min 57 s; 70 % idle, not 43 % |
+| `m27-hw-51` (`uart_20261220-105646`) | `g1-hw21` | a volume at `/System/Volumes/Hardware` for `mobileactivationd` | it makes its folders, then stops at the Secure Enclave's answer. Given up |
+| `m27-hw-52` (`uart_20261220-110445`) | `g1-hw22` | `IOMediaIcon` left on the disks; `mobileactivationd` hidden | **every volume has its description**, macOS mounts them, `filecoordinationd` lives |
+| `m27-hw-53` (`uart_20261220-111139`) | `g1-hw23` | `AppleSMC`, `dtvsmc=1` | 57.6 C, 5083 turns a minute, "index 8 answers -4"; **`PerfPowerServices` at 0 %**, 1.6 s in all |
+| `m27-hw-54` (`uart_20261220-113002`) | `g1-hw24`, w48 | the container taken from Sandbox call 0x42 | wrong: the call is never made, the voices go on dying |
+| `m27-hw-55` (`uart_20261220-113746`) | `g1-hw24s`, w48t | a trace of what `MauiAUSP` asks | it gives its container with call 0 |
+| `m27-hw-56` (`uart_20261220-114450`) | `g1-hw25`, w49 | patch 0194 | **no crash at all** |
+| `m27-hw-57` (`uart_20261220-120959`) | `g1-hw26t`, w49 | Apple's `lifs.kext`, placed by a trial of the tool | `fskitd` stays up, **`diskutil list` in 2 s** |
+| `m27-hw-58` (`uart_20261220-122518`) | `g1-hw26`, w49 | the same by the tool itself | `diskutil` in 1 s, no crash in eight minutes; **the new reference** |
+
+- **At rest** (`m27-hw-56`): 95 % idle at three minutes, 91 to 94 % before and after the window was moved.
+- **The moved window** (20 s): 36.5 to 40.8 images a second in every period of two seconds but the first; in the morning 31.7 on average, 16 at
+  the worst. 1117 moves, where it made 858.
+- **Chess:** 132 images in the measure, as in the morning: what holds it is its own drawing (78 ms an image, 61 on the GPU), not the processor.
+- **Left on the disk of the bench:** an empty APFS volume, "Hardware" (`disk1s6`), from the trial of `m27-hw-51`. macOS mounts it and shows it on the desktop, without a
+  picture. Left there: taking it off is a deletion, and the author's to say.
+- **`diskutil` waited for ever:** `storagekitd` asks `fskitd` for the file systems that are extensions, and `fskitd` left at once with 1 for want of Apple's
+  `lifs.kext`. With it in, our own kext did not fit any more: the tool now uses a hole between two of Apple's. The moved window in `m27-hw-58`: 37.0 to 40.3 images a second.
+- **Not tried:** a key in FAT or exFAT. `diskutil` offers both; a disk in memory cannot be made here (`hdiutil` has no driver in our kernel).
+
+## 2026-12-20 14:16-14:39 AST (18:16-18:39Z) — the translator's arithmetic on the real V3D (gpu25, `m27-hw-59`, `m27-hw-60`)
+
+Project Malum's AIR test shaders, run through `tools/gpu/air` on the Mac, had shown three faults. Their corrections were tried on the board with small
+kernels whose every result is known beforehand, sent over the bench's TFTP root and run as root beside the desktop. Prelink `g1-hw26` throughout.
+
+| Boot | Update | What was run | Result |
+|---|---|---|---|
+| `m27-hw-59` (`uart_20261220-141642`) | `u46` | 68 kernels of 64-bit integers, 88 of 8- and 16-bit values, 5 draws | 148 of 156 exact, the draws right. **The other eight were right on softpipe** |
+| the same | the library of the kit | smaller kernels around the eight | three causes: a conditional multiply (Mesa), the offsets of constant tables, threadgroup memory at address 0 |
+| the same | a newer library | 24 + 68 + 88 kernels, 5 draws, then 10 more with large private arrays | **all exact**, no MMU violation; 32 before, at address 0 |
+| `m27-hw-60` (`uart_20261220-142712`) | `u47` | the desktop, Chess, 46 draws with integer vertex attributes | the draws exact; moved window 38.0 to 41.0 images a second; Chess 132 images in the measure, as before; no panic, no GPU fault. **The new reference** |
+
+- **Wrong before, on the board as well:** a negative `short` or `char` read from a buffer, a `half4` written to one (16 bytes for 8), threadgroup buffers,
+  constant tables indexed at run time (the process died), 64-bit integers (the same). No log of a boot shows one of the two aborts: nothing that ran here used them.
+- **The fault is Mesa's** for the conditional multiply: any integer multiply in a branch could spoil the next one. Corrected here (patch 0021), not sent anywhere.
+- A program cannot load a library by `@executable_path` from `/private/var/tmp` ("security policy does not allow @ path expansion"); an absolute path is taken.
+
+## 2026-12-20 14:45-15:07 AST (18:45-19:07Z) — the machine says its name (gpu25, `m27-hw-60`, `m27-hw-61`)
+
+| Boot | What was tried | Result |
+|---|---|---|
+| `m27-hw-60` again (`uart_20261220-144510`) | "About This Mac" as it was | "Mac", chip "Unknown" (`screen_20261220-144946`) |
+| `m27-hw-61` (`uart_20261220-145947`) | `product-name`, `product-description`, `product-soc-name` in `/product`; the loader writes the revision of the board, from the firmware's tree | **"Raspberry Pi 5", "Broadcom BCM2712"** (`screen_20261220-150429`); `product: Raspberry Pi 5 (Model B, Rev 1.1)` on the console. **The new reference** |
+
+- Only the displayed names changed: `hw.model`, `hw.product` and `ProductType` answer what they did. No crash report in the five minutes after, no GPU fault. The serial number stays
+  "Unavailable", as there is none.
+- The window does not show the revision, which macOS has all the same (`PhysicalHardwareNameString`). The picture is macOS's own for a machine it does not know.
+- Not done: the kinds of the cores and the maker of the memory for System Information, which Project Malum publishes in the live registry.

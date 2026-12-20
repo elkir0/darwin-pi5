@@ -1,0 +1,64 @@
+From 867403c602f0611eaef6ae766ae18cc5bc1c2dc9 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 20 Dec 2026 07:15:57 -0400
+Subject: [PATCH] security: the rootless check of a path that names nothing
+ answers instead of failing (macOS route)
+
+macOS lets the call succeed and writes the error of the lookup where 1 means
+trusted (measured on 27.0.1: 2, 20 and 63).  Ours failed, and libsystem_sandbox's
+gpu_bundle_is_path_trusted(), which looks in the shared cache after "not
+trusted", gave up: OpenGL's software renderer, which exists in the cache alone,
+was refused, and CGLChoosePixelFormat() answered kCGLBadCodeModule to everyone.
+A program that asks for a format until it gets one (Chess) then never stops.
+
+EPERM has the value 1, so it is answered 0: never "trusted" by accident.  Only
+in the macOS variant.
+---
+ security/mac_dtv_rootless.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/security/mac_dtv_rootless.c b/security/mac_dtv_rootless.c
+index be1a0fa..6a46b40 100644
+--- a/security/mac_dtv_rootless.c
++++ b/security/mac_dtv_rootless.c
+@@ -20,7 +20,8 @@
+  * a question.
+  *
+  * Layout of the argument, read from libsystem_sandbox 13.5 (rootless_check_trusted_internal):
+- *    0  user_addr_t  result   64-bit, written back: 1 when trusted, 0 when not
++ *    0  user_addr_t  result   64-bit, written back: 1 when trusted, 0 when not, and the errno of
++ *                             the lookup when the path names nothing (macOS 27.0.1: 2, 20, 63)
+  *    8  uint64_t     1
+  *   16  user_addr_t  the operation, "file-write-data"
+  *   24  uint64_t     1 when the subject is a path, 0xf0 when it is a file descriptor
+@@ -30,6 +31,11 @@
+  *   56  user_addr_t  the storage class, or NULL
+  *   64  five more words, zero
+  *
++ * A path that names nothing is an answer, not a failure of the call.  libsystem_sandbox tells the
++ * two apart: gpu_bundle_is_path_trusted() goes on to look in the shared cache after "not trusted",
++ * and gives up after a failure.  OpenGL's software renderer lives in the cache alone, so with a
++ * failure here CGL had no renderer at all (kCGLBadCodeModule).
++ *
+  * Switch: the boot-argument dtv_rootless_sf=0 turns the answer off (the call then succeeds and
+  * writes nothing, as the stub did before), so one kernel measures both.  The first call prints one line.
+  *
+@@ -190,9 +196,14 @@ dtv_rootless_syscall(proc_t p __unused, int call, user_addr_t uarg)
+ 			error = vnode_lookup(path, 0, &vp, ctx);
+ 		}
+ 		zfree(ZV_NAMEI, path);
+-		if (error) {
++		if (error == EFAULT) {
+ 			return error;
+ 		}
++		if (error) {
++			/* a path that names nothing: the call succeeds, the answer is the lookup's error (never 1) */
++			trusted = error == EPERM ? 0 : (uint64_t)error;
++			return copyout(&trusted, arg.result, sizeof(trusted));
++		}
+ 	} else if (arg.type == DTV_ROOTLESS_BY_FD) {
+ 		error = file_vnode((int)arg.subject, &vp);
+ 		if (error) {
+-- 
+2.52.0
+

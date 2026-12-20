@@ -1322,7 +1322,9 @@ run_depth(const char *path, const char *func, const char *colorspec, const char 
    const struct rwa_texture_shape zts = {
       .pixel_format = zformat, .type = MTL_TEXTURE_TYPE_2D,
       .width = TEX, .height = TEX, .depth = 1, .array_length = 1, .mip_levels = 1,
-      .sample_count = 1, .usage = 4 /* MTLTextureUsageRenderTarget */,
+      /* a render target a shader may read and write: what an MTKView asks for when its program says so (Chess), and
+       * Metal makes it, though no shader stores to a depth format */
+      .sample_count = 1, .usage = MTL_USAGE_SHADER_READ | MTL_USAGE_SHADER_WRITE | 4 /* MTLTextureUsageRenderTarget */,
    };
    struct rwa_texture *zt = rwa_texture_create(device, &zts, why, sizeof(why));
    if (!zt) {
@@ -6376,18 +6378,22 @@ run_blend(const char *path, const char *func)
  *
  *   air_metal_test --dispatch-image FILE[.metallib|.bc] FUNCTION MTLPIXELFORMAT
  *
- * MTLPixelFormatRGBA32Float (125) prints floats as they are, RGBA8Unorm (70) each byte over
- * 255.
+ * MTLPixelFormatRGBA32Float (125) prints floats as they are; RGBA8Unorm (70), BGRA8Unorm (80) and their _sRGB
+ * (71, 81) each byte over 255, in the order they lie in memory and not decoded: what is asked is what was stored.
  */
 #define MTL_RGBA8_UNORM 70
+#define MTL_RGBA8_SRGB  71
+#define MTL_BGRA8_UNORM 80
+#define MTL_BGRA8_SRGB  81
 
 static int
 run_dispatch_image(const char *path, const char *function, unsigned pixel_format)
 {
-   if (pixel_format != MTL_RGBA32_FLOAT && pixel_format != MTL_RGBA8_UNORM) {
+   if (pixel_format != MTL_RGBA32_FLOAT && pixel_format != MTL_RGBA8_UNORM && pixel_format != MTL_RGBA8_SRGB &&
+       pixel_format != MTL_BGRA8_UNORM && pixel_format != MTL_BGRA8_SRGB) {
       fprintf(stderr, "air_metal_test: pixel format %u: --dispatch-image reads back "
-                      "MTLPixelFormatRGBA32Float (%u) and RGBA8Unorm (%u)\n", pixel_format,
-              MTL_RGBA32_FLOAT, MTL_RGBA8_UNORM);
+                      "MTLPixelFormatRGBA32Float (%u), RGBA8Unorm (%u, %u with _sRGB) and BGRA8Unorm (%u, %u)\n",
+              pixel_format, MTL_RGBA32_FLOAT, MTL_RGBA8_UNORM, MTL_RGBA8_SRGB, MTL_BGRA8_UNORM, MTL_BGRA8_SRGB);
       return 2;
    }
    bool is_float = pixel_format == MTL_RGBA32_FLOAT;

@@ -284,6 +284,34 @@ def test_air_host_image_write_formatted(llvm_as_bin: str, tmp_path: Path) -> Non
     assert all("format=r8g8b8a8_unorm" in ln for ln in stores), stores
 
 
+@pytest.mark.parametrize(
+    ("pixel_format", "want"),
+    [
+        (
+            "71",
+            (0.537099, 0.735357, 0.880825, 1.0),
+        ),  # RGBA8Unorm_sRGB: the colour encoded, not the alpha
+        ("80", (0.75, 0.5, 0.25, 1.0)),  # BGRA8Unorm: blue first in memory
+        ("81", (0.880825, 0.735357, 0.537099, 1.0)),  # BGRA8Unorm_sRGB: both
+    ],
+)
+def test_air_host_image_write_converted(
+    llvm_as_bin: str, tmp_path: Path, pixel_format: str, want: tuple[float, ...]
+) -> None:
+    """The 8-bit formats v3d's image unit has not: bound as RGBA8Unorm, converted by the shader."""
+    bc = _assemble(llvm_as_bin, "image_write", tmp_path)
+    env = {"RWA_FORMAT_IMAGES": "1", "RWA_PRINT_CS": "1"}
+    res = _run_air_test(["--dispatch-image", bc, "image_write", pixel_format], env=env)
+    out = res.stdout + res.stderr
+    assert res.returncode == 0, out
+    for texel in _image_texels(out):
+        for got, expected in zip(texel, want, strict=True):
+            assert abs(got - expected) <= 1 / 255, out
+    stores = _image_store_lines(out)
+    assert stores, out
+    assert all("format=r8g8b8a8_unorm" in ln for ln in stores), stores
+
+
 def test_air_host_image_write_unformatted_by_default(
     llvm_as_bin: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

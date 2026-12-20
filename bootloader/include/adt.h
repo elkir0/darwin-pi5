@@ -25,5 +25,18 @@ int adt_put_u32(uint8_t *adt, const char *path, const char *name, uint32_t value
  */
 int adt_put_u64_at(uint8_t *adt, const char *path, const char *name, unsigned int index,
 		   uint64_t value);
+/*
+ * The revision of the board in /product, which only the firmware's tree
+ * knows. model is the "model" string of that tree and len its length there,
+ * the NUL included and not trusted. When model ends with " Rev D.D" (D one
+ * digit 0-9, nothing after it but the NUL) and the text of /product's
+ * product-name and product-description each contain "Rev " followed by
+ * exactly three characters and ")", those three characters become the
+ * revision's, in place, in both properties. Returns 1 when both were
+ * written, 0 when nothing was: no such node or property, a model of another
+ * shape, a property that is not a C string. Never writes outside a property,
+ * never one of the two alone.
+ */
+int adt_product_revision(uint8_t *adt, const char *model, int len);
 
 #endif /* DARWINTV_ADT_H */

@@ -197,6 +197,7 @@ for pair in \
     DtvPowerButton:IOHIDDevice \
     DtvUSBHIDPointer:IOHIDEventDriver \
     DtvFan:IOService \
+    AppleSMC:IOService \
     DtvWiFi:IOService; do
     python3 -m tools.kexthdr check --collection "$COLLECTION" --class "${pair#*:}" \
         --kext "$KEXT" --kext-class "${pair%%:*}"

@@ -320,9 +320,8 @@ rwd_texture_for_surface(struct rwa_device *mesa_device, void *iosurface, unsigne
 	}
 	if (plane != 0) {
 		rwd_say(why, why_size,
-			"plane %lu of a surface was asked for; this driver "
-			"imports plane 0 only, and CoreAnimation's drawables never ask for another",
-			plane);
+			"plane %lu of a surface is asked for, format %u, %ux%u: only plane 0 is imported",
+			plane, want->pixel_format, want->width, want->height);
 		return NULL;
 	}
 	id = rwd_surface_id(iosurface);

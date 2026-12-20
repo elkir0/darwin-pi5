@@ -2,20 +2,23 @@
 
 The closure moves as one rigid body (:mod:`tools.prelink.layout`); a kext of ours cannot join it,
 because it is not part of the collection.  It is linked instead with ``ld -kext`` and one
-``-segaddr`` per segment, at addresses this module gives it, and placed after the closure:
+``-segaddr`` per segment, at addresses this module gives it:
 
-1. :func:`plan_external` gives each segment of the kext the 16 KiB-aligned end of its family in
-   the image -- ``__TEXT`` -> ``__PRELINK_TEXT``, ``__TEXT_EXEC`` -> ``__PLK_TEXT_EXEC``,
+1. :func:`plan_external` gives each segment of the kext either the 16 KiB-aligned end of its
+   family in the image -- ``__TEXT`` -> ``__PRELINK_TEXT``, ``__TEXT_EXEC`` -> ``__PLK_TEXT_EXEC``,
    ``__DATA_CONST`` -> ``__PLK_DATA_CONST``, ``__DATA`` -> ``__PRELINK_DATA``, ``__LINKEDIT`` ->
-   ``__PLK_LINKEDIT`` -- and the ``ld`` flags that link it there.  The plan depends on the kernel,
-   the collection, the roots (the kext's ``OSBundleLibraries`` among them) and the placement
-   options, never on the kext;
+   ``__PLK_LINKEDIT`` -- or, when the room at the end is less than 1 MiB and narrower than the
+   family's largest 16 KiB-aligned hole between two closure modules, the start of that hole
+   (``__TEXT`` and ``__LINKEDIT`` always stay at the end), together with the ``ld`` flags that
+   link it there.  The plan depends on the kernel, the collection, the roots (the kext's
+   ``OSBundleLibraries`` among them) and the placement options, never on the kext;
 2. the linker does every instruction-level relocation: local pointers and every PC-relative pair
    between the kext's own segments come out final, and only 64-bit pointer relocations
    (``ARM64_RELOC_UNSIGNED``, length 3) are left in ``LC_DYSYMTAB``;
 3. :class:`ExternalKext` reads the linked kext and refuses what it does not understand, and
    :func:`tools.prelink.emit.emit` copies its segments to their planned addresses, extends each
-   family over them (:func:`grow_placement`), resolves every external pointer by name -- the
+   family over end-placed segments and checks hole-placed ones against their hole and every module
+   segment of the family (:func:`grow_placement`), resolves every external pointer by name -- the
    kernel's exports first, then the closure's symbols at their placed addresses -- and lists every
    pointer slot in ``_PrelinkLinkKASLROffsets`` (:func:`place_external`).
 
@@ -47,7 +50,7 @@ from tools.prelink.errors import (
     SymbolError,
     UnsupportedFormat,
 )
-from tools.prelink.layout import ALIGNMENT, LINKEDIT, PRELINK_TEXT, Placement
+from tools.prelink.layout import ALIGNMENT, LINKEDIT, PRELINK_TEXT, Family, Placement
 from tools.prelink.macho import (
     LC_DYLD_CHAINED_FIXUPS,
     LC_SEGMENT_64,
@@ -71,7 +74,7 @@ from tools.prelink.metadata import (
     write_prelink_info,
 )
 
-# Each segment ld -kext emits, and the family of the image it is appended to, in plan order.
+# Each segment ld -kext emits, and the family of the image it joins, in plan order.
 EXTERNAL_TARGETS: Final = (
     ("__TEXT", PRELINK_TEXT),
     ("__TEXT_EXEC", "__PLK_TEXT_EXEC"),
@@ -80,6 +83,13 @@ EXTERNAL_TARGETS: Final = (
     ("__LINKEDIT", LINKEDIT),
 )
 EXTERNAL_FAMILY: Final = dict(EXTERNAL_TARGETS)
+# A segment stays at the end of its family when at least this much room follows it there.
+END_ROOM_THRESHOLD: Final = 0x100000
+PLACE_END: Final = "end"
+PLACE_HOLE: Final = "hole"
+# __PRELINK_TEXT's sparse header index lists headers in address order and __PLK_LINKEDIT is one
+# gapless union, so neither family ever places an external kext segment in an interior hole.
+END_ONLY_FAMILIES: Final = frozenset({PRELINK_TEXT, LINKEDIT})
 KERNEL_INTERFACE_PREFIX: Final = "com.apple.kpi."
 BUNDLE_EXECUTABLE_KEY: Final = "CFBundleExecutable"
 PRELINK_BUNDLE_PATH_KEY: Final = "_PrelinkBundlePath"
@@ -176,19 +186,41 @@ class PlannedSegment:
     family: str
     address: int
     room: int | None
+    place: str = PLACE_END
+    between: tuple[str, str] | None = None
+
+    def summary(self) -> dict[str, Any]:
+        """The JSON placement of this segment: ``"end"`` or ``"hole"`` with its neighbours."""
+        entry: dict[str, Any] = {"place": self.place}
+        if self.between is not None:
+            entry["between"] = list(self.between)
+        return entry
+
+
+@dataclass(frozen=True, slots=True)
+class _Hole:
+    """One 16 KiB-aligned interior hole between two module segments of a family."""
+
+    address: int
+    room: int
+    below: str
+    above: str
 
 
 @dataclass(frozen=True, slots=True)
 class ExternalPlan:
-    """One address per kext segment: the 16 KiB-aligned end of its family in the image."""
+    """One address per kext segment: the aligned end of its family or its largest hole."""
 
     segments: tuple[PlannedSegment, ...]
 
-    def address(self, segment: str) -> int:
-        for planned in self.segments:
-            if planned.segment == segment:
-                return planned.address
+    def planned(self, segment: str) -> PlannedSegment:
+        for item in self.segments:
+            if item.segment == segment:
+                return item
         raise PlacementError(f"the plan has no address for {segment}")
+
+    def address(self, segment: str) -> int:
+        return self.planned(segment).address
 
     @property
     def ld_flags(self) -> list[str]:
@@ -199,12 +231,13 @@ class ExternalPlan:
         return flags
 
     def summary(self) -> dict[str, Any]:
-        """The plan without its inputs: segment addresses, linker flags and room."""
+        """The plan without its inputs: segment addresses, linker flags, room and placement."""
         return {
             "segments": {planned.segment: _hex(planned.address) for planned in self.segments},
             "families": {planned.segment: planned.family for planned in self.segments},
             "ld_flags": self.ld_flags,
             "room": {planned.segment: planned.room for planned in self.segments},
+            "placement": {planned.segment: planned.summary() for planned in self.segments},
         }
 
 
@@ -357,15 +390,53 @@ def add_external_interfaces(
     return replace(closure, interfaces=tuple(merged[name] for name in sorted(merged)))
 
 
-def plan_external(kernel: MachO, closure: Closure, placement: Placement) -> ExternalPlan:
-    """Give each kext segment the 16 KiB-aligned end of its family in the image.
+def _largest_hole(family: Family, placement: Placement) -> _Hole | None:
+    """The largest 16 KiB-aligned hole between two module segments of ``family``, first of equals.
 
-    ``room`` is how many bytes of address space the segment may take before the next segment of
-    the image -- another family or a segment of the kernel -- or ``None`` when nothing follows the
-    family (``__PRELINK_INFO``, which the tool writes itself, moves after the families).  For
-    ``__TEXT`` it leaves out the page the sparse header index needs at the tail of
-    ``__PRELINK_TEXT``.
+    Each hole runs from ``align_up(end of every module segment below, 0x4000)`` to the start of
+    the next module segment, in image addresses; its room is the difference.
     """
+    ordered = sorted(family.segments, key=lambda item: (item.address, item.end))
+    if len(ordered) < 2:
+        return None
+    best: _Hole | None = None
+    high_end = placement.translate(ordered[0].end)
+    high_module = ordered[0].module
+    for placed in ordered[1:]:
+        next_start = placement.translate(placed.address)
+        hole_start = align_up(high_end, ALIGNMENT)
+        if next_start > hole_start:
+            room = next_start - hole_start
+            if best is None or room > best.room:
+                best = _Hole(address=hole_start, room=room, below=high_module, above=placed.module)
+        seg_end = placement.translate(placed.end)
+        if seg_end > high_end:
+            high_end = seg_end
+            high_module = placed.module
+    return best
+
+
+def plan_external(kernel: MachO, closure: Closure, placement: Placement) -> ExternalPlan:
+    """Give each kext segment its planned address in its family.
+
+    A segment stays at the 16 KiB-aligned end of its family when the room there is unlimited
+    (``None``), at least :data:`END_ROOM_THRESHOLD` (1 MiB), or at least as large as the family's
+    largest 16 KiB-aligned hole; otherwise it goes to the start of that largest hole (the first of
+    equals).  ``__TEXT`` (``__PRELINK_TEXT``) and ``__LINKEDIT`` (``__PLK_LINKEDIT``) always stay
+    at the end: the sparse header index lists headers in address order, and the linkedit is one
+    gapless union.
+
+    ``room`` is how many bytes of address space the segment may take at its chosen address: to the
+    next segment of the image -- another family or a segment of the kernel -- or ``None`` when
+    nothing follows the family (``__PRELINK_INFO``, which the tool writes itself, moves after the
+    families), leaving out the page the sparse header index needs at the tail of ``__PRELINK_TEXT``
+    for ``__TEXT``; or, in a hole, to the start of the next module segment.
+    """
+    _ = closure
+    return _plan_external(kernel, placement)
+
+
+def _plan_external(kernel: MachO, placement: Placement) -> ExternalPlan:
     families = {family.target: family for family in placement.families}
     spans = _image_spans(kernel, placement)
     planned: list[PlannedSegment] = []
@@ -374,15 +445,43 @@ def plan_external(kernel: MachO, closure: Closure, placement: Placement) -> Exte
         if family is None:
             raise PlacementError(
                 f"the closure has no {target} family, so the external kext's {segment} has no "
-                "family to extend"
+                "family to place it in"
             )
         start = placement.translate(family.address)
-        address = align_up(start + family.size, ALIGNMENT)
-        following = [begin for name, begin, _end in spans if name != target and begin >= address]
-        room = min(following) - address if following else None
-        if room is not None and target == PRELINK_TEXT:
-            room = max(0, room - _index_reserve(len(placement.headers) + 1))
-        planned.append(PlannedSegment(segment=segment, family=target, address=address, room=room))
+        end_address = align_up(start + family.size, ALIGNMENT)
+        following = [
+            begin for name, begin, _end in spans if name != target and begin >= end_address
+        ]
+        end_room = min(following) - end_address if following else None
+        if end_room is not None and target == PRELINK_TEXT:
+            end_room = max(0, end_room - _index_reserve(len(placement.headers) + 1))
+        hole = None if target in END_ONLY_FAMILIES else _largest_hole(family, placement)
+        if (
+            hole is not None
+            and end_room is not None
+            and end_room < END_ROOM_THRESHOLD
+            and hole.room > end_room
+        ):
+            planned.append(
+                PlannedSegment(
+                    segment=segment,
+                    family=target,
+                    address=hole.address,
+                    room=hole.room,
+                    place=PLACE_HOLE,
+                    between=(hole.below, hole.above),
+                )
+            )
+        else:
+            planned.append(
+                PlannedSegment(
+                    segment=segment,
+                    family=target,
+                    address=end_address,
+                    room=end_room,
+                    place=PLACE_END,
+                )
+            )
     return ExternalPlan(segments=tuple(planned))
 
 
@@ -671,14 +770,24 @@ class ExternalKext:
             )
 
 
-def grow_placement(placement: Placement, kernel: MachO, kext: ExternalKext) -> Placement:
-    """The placement with each family extended over the kext segment appended to it.
+def grow_placement(
+    placement: Placement,
+    kernel: MachO,
+    kext: ExternalKext,
+    plan: ExternalPlan | None = None,
+) -> Placement:
+    """Extend families over end-placed kext segments and verify hole-placed ones.
 
-    Families stay 16 KiB multiples; ``__PRELINK_TEXT`` keeps room at its tail for the sparse header
-    index, now one header longer, which is laid out as :mod:`tools.prelink.layout` lays it out.  A
-    family that would reach the next segment of the image -- another family or a segment of the
-    kernel -- is refused.  The kext's header joins ``headers``, so the index lists it.
+    A segment placed at the end extends its family to a 16 KiB multiple; ``__PRELINK_TEXT`` keeps
+    room at its tail for the sparse header index, now one header longer, which is laid out as
+    :mod:`tools.prelink.layout` lays it out.  A family that would reach the next segment of the
+    image -- another family or a segment of the kernel -- is refused.
+
+    A segment placed in a hole does not grow its family.  It must lie wholly inside the hole that
+    was planned and overlap no module segment of the family (not only its two neighbours);
+    otherwise it is refused.  The kext's header joins ``headers``, so the index lists it.
     """
+    resolved_plan = _plan_external(kernel, placement) if plan is None else plan
     families = {family.target: family for family in placement.families}
     headers = (*placement.headers, (kext.identifier, kext.text.address))
     sizes: dict[str, int] = {}
@@ -686,7 +795,36 @@ def grow_placement(placement: Placement, kernel: MachO, kext: ExternalKext) -> P
     for segment in kext.segments.values():
         target = EXTERNAL_FAMILY[segment.name]
         family = families[target]
+        planned = resolved_plan.planned(segment.name)
         start = placement.translate(family.address)
+        if planned.place == PLACE_HOLE:
+            if target in END_ONLY_FAMILIES:
+                raise PlacementError(
+                    f"{kext.label} does not fit: its {segment.name} at {segment.address:#x}.."
+                    f"{segment.end:#x} cannot be placed in a hole of {target}"
+                )
+            hole_end = planned.address + (planned.room or 0)
+            if planned.room is None or segment.address < planned.address or segment.end > hole_end:
+                between = (
+                    f" between {planned.between[0]} and {planned.between[1]}"
+                    if planned.between is not None
+                    else ""
+                )
+                raise PlacementError(
+                    f"{kext.label} does not fit: its {segment.name} at {segment.address:#x}.."
+                    f"{segment.end:#x} does not lie inside the planned {target} hole at "
+                    f"{planned.address:#x}..{hole_end:#x}{between}"
+                )
+            for placed in family.segments:
+                begin = placement.translate(placed.address)
+                stop = placement.translate(placed.end)
+                if segment.address < stop and begin < segment.end:
+                    raise PlacementError(
+                        f"{kext.label} does not fit: its {segment.name} at "
+                        f"{segment.address:#x}..{segment.end:#x} overlaps {placed.module}'s "
+                        f"{placed.segment.name} at {begin:#x}..{stop:#x} in {target}"
+                    )
+            continue
         end = align_up(max(segment.end, start + family.size), ALIGNMENT)
         if target == PRELINK_TEXT:
             end += _index_reserve(len(headers))
@@ -755,7 +893,7 @@ def place_external(
         start = segment.address - placement.translate(family.address)
         blob = blobs[target]
         if start < 0 or start + segment.size > len(blob):  # pragma: no cover - grow_placement
-            raise EmissionError(f"{kext.label} {segment.name} lies outside the grown {target}")
+            raise EmissionError(f"{kext.label} {segment.name} lies outside {target}")
         payload = kext.data[segment.file_offset : segment.file_offset + segment.file_size]
         blob[start : start + len(payload)] = payload
         starts[segment.name] = placement.translate(family.address)
@@ -1069,6 +1207,7 @@ def external_report(
                 "file_size": segment.file_size,
                 "family": EXTERNAL_FAMILY[segment.name],
                 "file_offset": file_offsets[segment.name],
+                **plan.planned(segment.name).summary(),
             }
             for segment in kext.segments.values()
         ],
@@ -1127,7 +1266,11 @@ def _hex(value: int) -> str:
 
 
 __all__ = [
+    "END_ONLY_FAMILIES",
+    "END_ROOM_THRESHOLD",
     "EXTERNAL_TARGETS",
+    "PLACE_END",
+    "PLACE_HOLE",
     "ExternalInfo",
     "ExternalKext",
     "ExternalLibraries",

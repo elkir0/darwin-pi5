@@ -18,6 +18,7 @@ patch or of copied files is reproduced below the table.
 | [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) | BSD-2-Clause-Patent (`LICENSE`, Copyright (c) 2026 yzddMr6 and contributors) for its own work; APSL-2.0 for its kernel patches, derived from XNU (`NOTICE`) | Same XNU tag as the macOS 27 route (`xnu-12377.121.6`), read at `5c7882b` in the clone `third_party/refs/yzddmr6_onepluspad-2pro-macos-5c7882b` (ADR 0023, point 5). Four of its kernel patches are ported as `0137` to `0140` (APSL-2.0), each with its upstream number and a row in the provenance table of `patches/README.md`; `tools/prelink` adapts three mechanisms of its builder (the FIPS re-seal, the pointer rebinds, interior pointers), and `kexts/DtvGraphics/DtvVirtioBlock.cpp` follows its `IOBlockStorageDevice` subclass pattern; each place carries an `Upstream:` line (text below) |
 | [Cam396/ProjectMalum](https://github.com/Cam396/ProjectMalum) | MIT (`LICENSE`, Copyright (c) 2026 cam396) for its own tooling and documentation; its patches of third-party projects keep their upstream licences (`THIRD_PARTY_NOTICES.md`) | Read at `fbeba67` in the clone `third_party/refs/cam396_projectmalum-fbeba67` (ADR 0023, point 5; the author agreed with cam396 that its work is reused with credit). `tools/trustcache` clears the constraint category as its packer `pr13_malum_pack.py` does; `scripts/mkapfs-macos.sh` prints the volume-group bind after its `malum-xlate/apfs_grow.c`; `DtvVirtioBlock.cpp` takes the `IOStorageCompletion` layout its `malum-kext/vma2_kpi.hpp` checked on macOS 27; `tools/adt/nvram.py` carries its `malum-xlate/nvram.py`, the empty CHRP bank of `/chosen/nvram-proxy-data`; patch `0143` takes the placement of its Big Sur PAC design (after validation), not its code. At `95b707d`, the device logic of its Ethernet, NVMe and PCIe 1, fan, power button, Wi-Fi and IOSurface import is ported or followed in `kexts/DtvGraphics/` and in patches `0178`, `0182` and `0189`. Each place names it (text below) |
 | [Cosmo/pectin](https://github.com/Cosmo/pectin), through Project Malum | MIT | Mesa patches `0013` and `0014` (register allocation, copy propagation) are from Malum's commit `52e93a5`, by Devran Cosmo Uenal. The vertex fixes in `tools/gpu/air/air_metal.c` are after Malum's `f2e64b4` and `ffacb84`, by cam396. The Wi-Fi driver (`kexts/DtvGraphics/dtv_cyw43455.c`, `dtv_wpa2.c`) follows Pectin's port (`60541f9`) as Malum carries it at `95b707d` |
+| [Cosmo/pectin](https://github.com/Cosmo/pectin) and [Arm Trusted Firmware-A](https://github.com/ARM-software/arm-trusted-firmware) | MIT (Copyright (c) 2026 pectin contributors) and BSD-3-Clause (Copyright (c) 2024, Mario Bălănică) | `bootloader/src/counter.c`: the value of the divider for 24 MHz and the check against the system timer come from Pectin `0e524ef` (`third_party/tf-a`, `rpi5_setup.c`), and the SMC's protocol and number formats of `kexts/DtvGraphics/dtv_smc.c` from Pectin `60541f9`, both read in Project Malum at `95b707d` (`malum-xlate/rpi5/rpi5_setup.c`, `malum-kext/smc_pi5.cpp`); the address of the divider from TF-A (`plat/rpi/rpi5/include/rpi_hw.h`) (texts below) |
 | [Inokinoki/xnu-bcm2711-hackintosh](https://github.com/Inokinoki/xnu-bcm2711-hackintosh) | Apache-2.0 | Research reference on the same XNU tag; no code is copied |
 | [Raspberry Pi Linux](https://github.com/raspberrypi/linux) | GPL-2.0 | Device-tree facts and hardware addresses; no code is copied |
 | [Raspberry Pi documentation](https://www.raspberrypi.com/documentation/) | CC BY-SA 4.0 / custom | Hardware and boot-flow reference |
@@ -271,4 +272,63 @@ Note: The MIT License above applies to original tooling, build/test harnesses,
 and documentation authored in this lab repository. Patches and separate source
 forks derived from upstream third-party projects remain under their respective
 upstream licenses as documented in THIRD_PARTY_NOTICES.md.
+```
+
+## Cosmo/pectin and Arm Trusted Firmware-A
+
+For `bootloader/src/counter.c` and `kexts/DtvGraphics/dtv_smc.c`. Pectin's licence, as Project Malum carries it (`licenses/pectin.txt`, `95b707d`):
+
+```text
+MIT License
+
+Copyright (c) 2026 pectin contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+The BSD-3-Clause of the file it comes from:
+
+```text
+Copyright (c) 2024, Mario Bălănică <mariobalanica02@gmail.com>
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+
+* Neither the name of the copyright holder nor the names of its contributors
+  may be used to endorse or promote products derived from this software without
+  specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```

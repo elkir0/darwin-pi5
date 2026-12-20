@@ -47,6 +47,8 @@ COORDINATE_READS_VERTEX_ID = "Vertex ID read by coordinate shader"
 COORDINATE_READS_INSTANCE_ID = "Instance ID read by coordinate shader"
 VERTEX_READS_VERTEX_ID = "Base Instance ID read by vertex shader"
 VERTEX_READS_INSTANCE_ID = "Fragment shader does Z writes"
+COORDINATE_READS_BASE_INSTANCE = "Base Instance ID read by coordinate shader"
+VERTEX_READS_BASE_INSTANCE = "Turn off early-z test"
 
 SHADERS = """
 #include <metal_stdlib>
@@ -194,6 +196,10 @@ def test_the_instance_number_is_loaded_for_both_vertex_stages(library: Path) -> 
     assert record[VERTEX_READS_VERTEX_ID] == "1"
     assert record[COORDINATE_READS_INSTANCE_ID] == "1"
     assert record[VERTEX_READS_INSTANCE_ID] == "1"
+    # [[instance_id]] counts from the base instance, so the shader reads that one too. Without
+    # its bits (Mesa patch 0019) it reads a vertex attribute in its place.
+    assert record[COORDINATE_READS_BASE_INSTANCE] == "1"
+    assert record[VERTEX_READS_BASE_INSTANCE] == "1"
     assert_one_attribute_read_by_both(done.stderr)
 
 

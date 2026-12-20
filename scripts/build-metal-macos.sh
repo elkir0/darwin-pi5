@@ -27,7 +27,7 @@ Usage: scripts/build-metal-macos.sh [--arch arm64|arm64e] [--help]
 Build the macOS Metal device bundle and the discovery probe, in <dir>:
   - <dir>/DtvMetal.bundle/Contents/MacOS/DtvMetal  (ARCH MH_BUNDLE, ad-hoc signed)
   - <dir>/DtvMetal.bundle/Contents/Info.plist       (platform MacOSX, min 13.0)
-  - <dir>/rw_null_air.h                             (Metal 3.0 / macOS 13.0 AIR, embedded)
+  - <dir>/rw_null_air.h, <dir>/rw_depth_air.h       (Metal 3.0 / macOS 13.0 AIR, embedded)
   - <dir>/dtv-metal-probe                           (ARCH MH_EXECUTE, ad-hoc signed)
 
 Requires Xcode with the MacOSX SDK and Metal toolchain (`xcrun --sdk macosx`).
@@ -85,7 +85,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 METAL_SRC_DIR="$ROOT/tools/gpu/metal"
 DEVICE_SRC="$METAL_SRC_DIR/DtvMetalDevice.m"
 DRAWABLE_SRC="$METAL_SRC_DIR/drawable.m"
-RW_NULL_METAL="$METAL_SRC_DIR/rw_null.metal"
 PLIST_SRC="$METAL_SRC_DIR/Info-macos.plist"
 PROBE_SRC="$METAL_SRC_DIR/dtv_metal_probe.m"
 
@@ -94,8 +93,6 @@ BUNDLE_DIR="$OUT_DIR/DtvMetal.bundle"
 CONTENTS_DIR="$BUNDLE_DIR/Contents"
 BUNDLE_BIN="$CONTENTS_DIR/MacOS/DtvMetal"
 BUNDLE_PLIST="$CONTENTS_DIR/Info.plist"
-RW_NULL_AIR="$OUT_DIR/rw_null.air"
-RW_NULL_HDR="$OUT_DIR/rw_null_air.h"
 PROBE_BIN="$OUT_DIR/dtv-metal-probe"
 
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
@@ -132,21 +129,24 @@ MACOS_METAL_FLAGS=(
 
 mkdir -p "$CONTENTS_DIR/MacOS"
 
-# 1. Compile rw_null.metal -> rw_null.air -> rw_null_air.h: the null fragment
-#    shader stand-in for dtvmetal_generic=2, embedded in the device as a C array.
+# 1. Compile NAME.metal -> NAME.air -> NAME_air.h, the fragment shaders embedded in the
+#    device as C arrays: rw_null, the stand-in of dtvmetal_generic=2, and rw_depth, the one
+#    of a pipeline that draws depth alone. One entry point a module, as libdtv-air wants.
 #    The AIR is architecture-independent; it is rebuilt in each output tree so that the
 #    device of one tree is compiled with nothing but its own files.
-echo "==> Building $RW_NULL_HDR (Metal 3.0 / macOS 13.0 AIR)"
-"$METAL" "${MACOS_METAL_FLAGS[@]}" -c "$RW_NULL_METAL" -o "$RW_NULL_AIR"
-python3 - "$RW_NULL_AIR" "$RW_NULL_HDR" <<'PY'
+for name in rw_null rw_depth; do
+	echo "==> Building $OUT_DIR/${name}_air.h (Metal 3.0 / macOS 13.0 AIR)"
+	"$METAL" "${MACOS_METAL_FLAGS[@]}" -c "$METAL_SRC_DIR/$name.metal" -o "$OUT_DIR/$name.air"
+	python3 - "$OUT_DIR/$name.air" "$OUT_DIR/${name}_air.h" "$name" <<'PY'
 import sys
-data = open(sys.argv[1], "rb").read()
+data, name = open(sys.argv[1], "rb").read(), sys.argv[3]
 rows = [", ".join(f"0x{b:02x}" for b in data[i : i + 16]) for i in range(0, len(data), 16)]
 with open(sys.argv[2], "w", encoding="utf-8") as f:
-    f.write("/* Generated from tools/gpu/metal/rw_null.metal by scripts/build-metal-macos.sh. */\n")
-    f.write("static const unsigned char rw_null_air[] = {\n\t" + ",\n\t".join(rows) + "\n};\n")
-    f.write(f"static const unsigned int rw_null_air_len = {len(data)}u;\n")
+    f.write(f"/* Generated from tools/gpu/metal/{name}.metal by scripts/build-metal-macos.sh. */\n")
+    f.write(f"static const unsigned char {name}_air[] = {{\n\t" + ",\n\t".join(rows) + "\n};\n")
+    f.write(f"static const unsigned int {name}_air_len = {len(data)}u;\n")
 PY
+done
 
 # 2. Build the bundle's executable. Metal.framework of the macOS SDK exports
 #    _MTLDevice and the _MTL* base classes, so they link directly. libdtv-air.dylib

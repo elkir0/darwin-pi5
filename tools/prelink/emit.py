@@ -264,9 +264,10 @@ def emit(
 
     ``external`` is one kext of ours, linked by ``ld -kext`` at the addresses
     :func:`tools.prelink.external.plan_external` gives this kernel, collection and closure (ADR
-    0020): its vmaddrs are checked against the plan recomputed here, its segments extend the
-    families, its pointer slots are resolved and listed with the closure's KASLR offsets, and its
-    ``Info.plist`` becomes one more ``__PRELINK_INFO`` entry after the closure's modules, which
+    0020): its vmaddrs are checked against the plan recomputed here, each segment either extends
+    its family at the end or fills a planned hole inside it without growing the family, its
+    pointer slots are resolved and listed with the closure's KASLR offsets, and its ``Info.plist``
+    becomes one more ``__PRELINK_INFO`` entry after the closure's modules, which
     ``drop_personalities`` does not touch.  The closure must already hold the libraries of the
     kext that are modules of the collection (:func:`tools.prelink.external.external_roots`); the
     kernel interfaces it names are added to the emitted entries when the closure lacks them.
@@ -345,7 +346,7 @@ def emit(
         closure = add_external_interfaces(closure, entries, external.info)
         external_plan = plan_external(kernel, closure, placement)
         external.check_plan(external_plan)
-        placement = grow_placement(placement, kernel, external)
+        placement = grow_placement(placement, kernel, external, external_plan)
     kernel_spans = _SpanIndex(
         (segment.address, segment.end) for segment in kernel_image.segments if segment.mapped
     )

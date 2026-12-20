@@ -40,6 +40,7 @@ full Metal object graph (`DtvMetalBuffer`, `DtvMetalTexture`, `DtvMetalSampler`,
 | `drawable.h` | Public interface for the IOSurface-to-texture bridge. Ported from `oosexgang/hakios-xnu-kernel` (`userland/userland/src/board/drawable.h`). | APSL-2.0 |
 | `drawable.m` | IOSurface metadata validation and `rwa_texture_from_surface` bridge. Ported from `oosexgang/hakios-xnu-kernel` (`userland/userland/src/drawable.m`). | APSL-2.0 |
 | `rw_null.metal` | Stand-in discard fragment shader embedded as `rw_null_air.h` at build time for `dtvmetal_generic=2`. Ported from `oosexgang/hakios-xnu-kernel` (`components/metal/src/rw_null.metal`). | APSL-2.0 |
+| `rw_depth.metal` | Empty fragment shader embedded as `rw_depth_air.h` at build time, for a pipeline with no fragment function and no colour attachment (a shadow map). | MIT |
 | `air_metal.h` | C ABI contract (`rwa_*`) with `libdtv-air.dylib`. Copied from `oosexgang/hakios-xnu-kernel` (`components/metal/tools/mesa/air/air_metal.h`). | MIT |
 | `dtv_metal_probe.m` | `dtv-metal-probe`: toggles `MetalPluginName`/`MetalPluginClassName` on `IOAcceleratorES`, queries Metal discovery, and clears the properties. Adapted from `oosexgang/hakios-xnu-kernel` (`components/metal/src/metal_props.c`). | APSL-2.0 |
 | `Info-macos.plist` | `DtvMetal.bundle` bundle metadata for the macOS 13.5 build (`NSPrincipalClass` = `DtvMetalDevice`, `CFBundleSupportedPlatforms` `MacOSX`, `LSMinimumSystemVersion` `13.0`). | MIT |
@@ -53,6 +54,7 @@ All HakiOS `metal_*` boot arguments are renamed to `dtvmetal_*` (read from `kern
 | --- | --- | --- |
 | `dtvmetal_profile=N` | `30004` on tvOS, `10000` on macOS | Value returned by `-featureProfile` (`30004` = `MTLFeatureSet_tvOS_GPUFamily1_v4`; tvOS 16.6 aborts on HakiOS's `0`/`1`. macOS 13.5's `initLimits` accepts `6`–`9` and `10000`–`10002` only, so the macOS build answers `10000` = `MTLFeatureSet_macOS_GPUFamily1_v1`). |
 | `dtvmetal_procs=a,b,...` | unset (all) | Comma-separated allowlist of process names (`getprogname()`) that receive a `DtvMetalDevice`; other processes get `nil`. |
+| `dtvmetal_apple2=a,b,...` | unset (none) | Comma-separated list of process names told yes when they ask `-supportsFamily:` for `MTLGPUFamilyApple2`, and for `MTLGPUFamilyApple1`. The truthful answer stays no for everybody else (no tile shading, no extended-range formats). For a program whose use of the family is served: Apple's Chess needs it to choose Metal over OpenGL and to write a `BGRA8Unorm_sRGB` texture from a kernel. |
 | `dtvmetal_fc=1` | `0` (off) | Enables `_MTLFunctionInternal` specialization hooks so function constant values are registered with `rwa_constants_register`. |
 | `dtvmetal_generic=0\|1\|2` | `2` | Controls CoreAnimation's generic uber shader (`fc_generic`): `0` refuses it, `1` compiles it, `2` substitutes `rw_null_fragment` (discard). |
 | `dtvmetal_fetch=0` | on | CoreAnimation's fragment shaders are given `fc_framebuffer_fetch` true: those that blend by themselves, or whose image is what they draw over, return NaN or black without it. `0` leaves the constant as CoreAnimation gives it. |

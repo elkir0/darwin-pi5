@@ -197,6 +197,25 @@ air_fmod(nir_builder *b, nir_def *x, nir_def *y)
    return nir_bcsel(b, nir_feq_imm(b, r, 0.0), sx, r);
 }
 
+/* a + b or a - b held to the range of its type, at any width. Written out: NIR has an operation for each,
+ * and not every driver here does ("Unknown NIR opcode: iadd_sat", an abort on softpipe), nor does its 32-bit
+ * one stop where a widened 8- or 16-bit value ends. */
+static nir_def *
+saturated(nir_builder *b, nir_def *x, nir_def *y, bool is_signed, bool subtract)
+{
+   unsigned bits = x->bit_size;
+   nir_def *r = subtract ? nir_isub(b, x, y) : nir_iadd(b, x, y);
+   if (!is_signed)
+      return subtract ? nir_bcsel(b, nir_ult(b, x, y), nir_imm_intN_t(b, 0, bits), r)
+                      : nir_bcsel(b, nir_ult(b, r, x), nir_imm_intN_t(b, -1, bits), r);
+   /* it went past the end when the sign is not x's and y's sign could do that; the end is x's */
+   nir_def *past = nir_iand(b, nir_ixor(b, r, x),
+                            subtract ? nir_ixor(b, x, y) : nir_ixor(b, r, y));
+   nir_def *end = nir_ixor(b, nir_ishr_imm(b, x, bits - 1),
+                           nir_imm_intN_t(b, (int64_t)u_uintN_max(bits - 1), bits));
+   return nir_bcsel(b, nir_ilt_imm(b, past, 0), end, r);
+}
+
 /* -- the families ------------------------------------------------------- */
 
 static bool
@@ -578,15 +597,31 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "abs")) {
       r = is_float ? nir_fabs(&c->b, a[0]) : nir_iabs(&c->b, a[0]);
    } else if (!strcmp(op, "abs_diff")) {
-      r = is_signed ? nir_iabs(&c->b, nir_isub(&c->b, a[0], a[1]))
+      /* the larger less the smaller, signed too: its result is unsigned, and the difference of two
+       * signed values may not fit in one */
+      r = is_signed ? nir_isub(&c->b, nir_imax(&c->b, a[0], a[1]), nir_imin(&c->b, a[0], a[1]))
                     : nir_isub(&c->b, nir_umax(&c->b, a[0], a[1]),
                                nir_umin(&c->b, a[0], a[1]));
    } else if (!strcmp(op, "add_sat")) {
-      r = is_signed ? nir_iadd_sat(&c->b, a[0], a[1]) : nir_uadd_sat(&c->b, a[0], a[1]);
+      r = saturated(&c->b, a[0], a[1], is_signed, false);
    } else if (!strcmp(op, "sub_sat")) {
-      r = is_signed ? nir_isub_sat(&c->b, a[0], a[1]) : nir_usub_sat(&c->b, a[0], a[1]);
+      r = saturated(&c->b, a[0], a[1], is_signed, true);
+   } else if (!strcmp(op, "hadd") || !strcmp(op, "rhadd")) {
+      /* (a + b) >> 1 and (a + b + 1) >> 1 without the bit the sum would need. Written out, as NIR's own
+       * hadd is one more instruction that not every driver here has */
+      nir_def *x = nir_ixor(&c->b, a[0], a[1]);
+      nir_def *half = is_signed ? nir_ishr_imm(&c->b, x, 1) : nir_ushr_imm(&c->b, x, 1);
+      r = op[0] == 'h' ? nir_iadd(&c->b, nir_iand(&c->b, a[0], a[1]), half)
+                       : nir_isub(&c->b, nir_ior(&c->b, a[0], a[1]), half);
    } else if (!strcmp(op, "mul_hi")) {
-      r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
+      unsigned bits = a[0]->bit_size;
+      if (bits < 32) {
+         /* (the high half of a 32-bit product is not that of a narrow one: widen_16bit, air_metal.c) */
+         r = is_signed ? nir_imul(&c->b, nir_i2i32(&c->b, a[0]), nir_i2i32(&c->b, a[1]))
+                       : nir_imul(&c->b, nir_u2u32(&c->b, a[0]), nir_u2u32(&c->b, a[1]));
+         r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, r, bits), bits);
+      } else
+         r = is_signed ? nir_imul_high(&c->b, a[0], a[1]) : nir_umul_high(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "popcount")) {
       /* (NIR's bit_count, like find_lsb and find_msb, answers 32 bits whatever it counts:
        * back to the argument's width, as Metal's answer is) */
@@ -604,7 +639,12 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       nir_def *lsb = nir_u2uN(&c->b, nir_find_lsb(&c->b, a[0]), w);
       r = nir_bcsel(&c->b, nir_ieq_imm(&c->b, a[0], 0), nir_imm_intN_t(&c->b, w, w), lsb);
    } else if (!strcmp(op, "reverse_bits")) {
-      r = nir_bitfield_reverse(&c->b, a[0]);
+      unsigned bits = a[0]->bit_size;
+      if (bits < 32)
+         r = nir_u2uN(&c->b, nir_ushr_imm(&c->b, nir_bitfield_reverse(&c->b, nir_u2u32(&c->b, a[0])),
+                                          32 - bits), bits);
+      else
+         r = nir_bitfield_reverse(&c->b, a[0]);
    } else if (!strcmp(op, "rotate")) {
       r = nir_urol(&c->b, a[0], nir_u2u32(&c->b, a[1]));
    } else if (!strcmp(op, "extract_bits")) {

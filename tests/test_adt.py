@@ -397,19 +397,54 @@ def test_manifest_properties_carry_a_boot_nonce_hash_of_our_own(build: Callable[
     assert read_prop(build(), "/chosen", "BNCH") is None
 
 
-@pytest.mark.parametrize("build", [pi5_adt, virt_adt], ids=["pi5", "virt"])
-def test_tree_carries_an_empty_product_node(build: Callable[[], bytes]) -> None:
-    """/product: a node of its own, and nothing in it yet.
+@pytest.mark.parametrize(
+    ("build", "board"),
+    [(pi5_adt, PI5), (virt_adt, QEMU_VIRT)],
+    ids=["pi5", "virt"],
+)
+def test_tree_carries_a_product_node(build: Callable[[], bytes], board: Board) -> None:
+    """/product: a node of its own, with the type of the machine in it.
 
     com.apple.security.AppleImage4 looks the node up by its path and stops with "failed to
     get ephemeral data mode property: 19" (ENODEV) without it; the property it reads there,
     ephemeral-data-mode, may be missing. On a device of Apple's the boot loader builds the
     node at each boot, and the tree of the IPSW keeps no trace of it (docs/ipsw.md).
+    sub-product-type is what MobileGestalt answers to ProductTypeDescForAnalytics, without
+    which apsd of macOS 27.2.1 aborts at each start; it is the board's own name.
+    product-name and product-description are the name "About This Mac" shows on a Mac
+    ("MacBook Pro (14-inch, Nov 2024)"), and product-soc-name its chip ("Apple M4"); the
+    loader fills the "Rev 1.x" of the first two with the revision of the board, in place.
     """
     _props, children = parse_tree(build())
     product_props, product_children = children["product"]
-    assert product_props == {"name": b"product\0"}
+    name = board.product_name.encode() + b"\0"
+    assert product_props == {
+        "name": b"product\0",
+        "sub-product-type": board.model.encode() + b"\0",
+        "product-name": name,
+        "product-description": name,
+        "product-soc-name": board.soc_name.encode() + b"\0",
+    }
     assert product_children == {}
+    blob = build()
+    assert read_prop(blob, "/product", "product-name") == name
+    assert read_prop(blob, "/product", "product-description") == name
+    assert read_prop(blob, "/product", "product-soc-name") == board.soc_name.encode() + b"\0"
+    # Nothing else of the machine's identity moves: compatible, model and
+    # sub-product-type are what they were.
+    assert read_prop(blob, "/", "compatible") == board.compatible.encode() + b"\0"
+    assert read_prop(blob, "/", "model") == board.model.encode() + b"\0"
+    assert read_prop(blob, "/product", "sub-product-type") == board.model.encode() + b"\0"
+
+
+def test_the_pi5_product_name_carries_the_placeholder_the_loader_fills() -> None:
+    """ "Rev 1.x" has the length of the revision the loader writes in place
+    ("1.1"), so the property keeps its size and the tree its layout."""
+    assert PI5.product_name == "Raspberry Pi 5 (Model B, Rev 1.x)"
+    assert PI5.soc_name == "Broadcom BCM2712"
+    placeholder = PI5.product_name.index("Rev 1.x")
+    assert PI5.product_name[placeholder + 4 : placeholder + 7] == "1.x"
+    assert len("1.x") == len("1.1")
 
 
 OPTIONS_CMDLINE = "debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress options-probe=1"

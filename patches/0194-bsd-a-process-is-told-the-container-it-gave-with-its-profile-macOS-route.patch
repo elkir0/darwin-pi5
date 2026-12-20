@@ -1,0 +1,263 @@
+From 5941b2c0c6cbd996ecbc75005ae7832a11b00219 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 20 Dec 2026 11:49:46 -0400
+Subject: [PATCH] bsd: a process is told the container it gave with its profile
+ (macOS route)
+
+A sandboxed process of macOS gives the kernel its profile and the path of its container with one call
+(Sandbox call 0, from libsystem_secinit), and others ask for that path (call 4). The stand-in for the
+Sandbox forgot the first and refused the second. PlugInKit then stops every app extension at its first
+message: five voices of the speech synthesis, a widget and several Spotlight importers died and were
+started again without end, about fifty times each in ten minutes, each time with a crash report.
+
+The path is remembered for the process that gives it, and told to it, to a process of the same user and to
+root. Nothing is confined and nothing is granted: ADR 0019's profile only, dtvsbcontainer=0 turns it off.
+---
+ bsd/kern/amfi_static.c | 215 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 215 insertions(+)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index 8c84fbc..0d65ca6 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -433,6 +433,8 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, amfi_static_policy_start);
+  */
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #include <sys/proc_private.h>   /* proc_task(), for dtv_sb_check_answer() below */
++#include <sys/kauth.h>          /* kauth_cred_proc_ref(), for dtv_sb_container_get() below */
++#include <kern/locks.h>         /* LCK_MTX_DECLARE, for the container table's mutex */
+ #include <kern/zalloc.h>       /* ZV_NAMEI, for dtv_sb_check_xpc_service() below */
+ /* security/mac_dtv_rootless.c (ADR 0017) */
+ extern int dtv_rootless_syscall(struct proc *p, int call, user_addr_t arg);
+@@ -752,6 +754,208 @@ dtv_sb_lookup_answer(user_addr_t arg)
+ 	}
+ 	return 0;
+ }
++
++/*
++ * The container a process gives with its profile, remembered and answered.
++ *
++ * A sandboxed process enters its sandbox by itself: libsystem_secinit asks
++ * secinitd for a profile and a container and gives both to the kernel, with
++ * SYSCALL_SET_USERLAND_PROFILE: __mac_syscall("Sandbox", 0, arg), whose argument
++ * is the profile, its length, the container's path and the path's length (read
++ * on the board: a trace of MauiAUSP, m27-hw-55).  Apple's kernel keeps the path
++ * and gives it back to sandbox_container_path_for_pid(), __mac_syscall("Sandbox",
++ * 4, arg): the pid, 0, the buffer, its size, 0 (libsystem_sandbox 27.2.1,
++ * +0xb18); the audit token's form (+0xf5c) has the pid's version in the second
++ * word and 1 in the last.
++ *
++ * Our stand-in answered 0 to the first and forgot it, and ENOENT to the second.
++ * PlugInKit asks for the container when an extension answers its host's first
++ * message (checkEnvironment:, +0x1cd64) and raises an exception when there is
++ * none, "plugin has invalid sandbox or container: error %d path %s": the five
++ * voice extensions and others died at every start and were started again, about
++ * fifty times each in ten minutes (m27-hw-49).
++ *
++ * The path is now remembered for the process that gives it, and for no other:
++ * nobody can name a container for somebody else.  It is told to the process
++ * itself, to one of the same uid and to root, as on a Mac (27.0.1: 0 and the
++ * path; another uid's question, EPERM).  Every other question keeps the answer
++ * it had.  No profile is applied either way: this is what the process said of
++ * itself, not a confinement.  A record is found by the pid and the version of
++ * the live process together, so a pid used again never has a dead process's
++ * container, and the place of a dead process is taken when none is free.
++ *
++ * Under the permissive development profile only (ADR 0019), in the macOS
++ * variant; dtvsbcontainer=0 turns it off.
++ */
++TUNABLE(int, dtv_sb_container_enabled, "dtvsbcontainer", 1);
++
++#define DTV_SB_CONTAINER_PATHS 256    /* the processes remembered at once */
++#define DTV_SB_CONTAINER_PATH_MAX 256 /* the longest path remembered; a longer one is not */
++
++static LCK_GRP_DECLARE(dtv_sb_container_lck_grp, "dtv_sb_container");
++static LCK_MTX_DECLARE(dtv_sb_container_lck, &dtv_sb_container_lck_grp);
++
++static struct dtv_sb_container {
++	pid_t pid;
++	uint32_t pidversion;
++	uint16_t len; /* the path's length, the NUL not counted */
++	char path[DTV_SB_CONTAINER_PATH_MAX];
++} dtv_sb_containers[DTV_SB_CONTAINER_PATHS];
++
++static int dtv_sb_container_announced;      /* the first answer, printed once */
++static int dtv_sb_container_full_announced; /* the table full, printed once */
++
++/* Whether the caller may hear of the target's container: root, or a process of the same uid. */
++static boolean_t
++dtv_sb_container_may_ask(struct proc *p, proc_t target)
++{
++	kauth_cred_t cred;
++	uid_t caller_uid, target_uid;
++
++	cred = kauth_cred_proc_ref(p);
++	caller_uid = kauth_cred_getuid(cred);
++	kauth_cred_unref(&cred);
++	cred = kauth_cred_proc_ref(target);
++	target_uid = kauth_cred_getuid(cred);
++	kauth_cred_unref(&cred);
++	return caller_uid == 0 || caller_uid == target_uid ? TRUE : FALSE;
++}
++
++/* The process gives its own container with its profile (Sandbox call 0): it is remembered. */
++static void
++dtv_sb_container_set(struct proc *p, user_addr_t arg)
++{
++	user_addr_t words[4]; /* the profile, its length, the container's path, the path's length */
++	char path[DTV_SB_CONTAINER_PATH_MAX];
++	pid_t pid = proc_pid(p);
++	uint32_t live = (uint32_t)proc_pidversion(p);
++	boolean_t full = FALSE;
++	size_t done;
++	int slot = -1;
++	int i;
++
++	if (dtv_sb_container_enabled == 0 || !dtv_permissive_on()) {
++		return;
++	}
++	if (copyin(arg, words, sizeof(words)) != 0 || words[2] == 0 ||
++	    copyinstr(words[2], path, sizeof(path), &done) != 0 || done <= 1) {
++		return; /* a profile without a container, or a path too long to remember */
++	}
++	lck_mtx_lock(&dtv_sb_container_lck);
++	for (i = 0; i < DTV_SB_CONTAINER_PATHS; i++) {
++		if (dtv_sb_containers[i].pid == pid) {
++			slot = i; /* its own record, or one of a dead process that had this pid */
++			break;
++		}
++		if (slot < 0 && dtv_sb_containers[i].pid == 0) {
++			slot = i;
++		}
++	}
++	for (i = 0; slot < 0 && i < DTV_SB_CONTAINER_PATHS; i++) {
++		/* No place is free: take the first whose process is gone. */
++		proc_t owner = proc_find(dtv_sb_containers[i].pid);
++
++		if (owner == PROC_NULL ||
++		    (uint32_t)proc_pidversion(owner) != dtv_sb_containers[i].pidversion) {
++			slot = i;
++		}
++		if (owner != PROC_NULL) {
++			proc_rele(owner);
++		}
++	}
++	if (slot >= 0) {
++		memcpy(dtv_sb_containers[slot].path, path, done);
++		dtv_sb_containers[slot].len = (uint16_t)(done - 1);
++		dtv_sb_containers[slot].pidversion = live;
++		dtv_sb_containers[slot].pid = pid;
++	} else if (!dtv_sb_container_full_announced) {
++		dtv_sb_container_full_announced = 1;
++		full = TRUE;
++	}
++	lck_mtx_unlock(&dtv_sb_container_lck);
++	if (full) {
++		printf("dtv: Sandbox container table full, a container is not remembered (ADR 0019)\n");
++	}
++}
++
++/* A container path is asked for (Sandbox call 4): 1 when it is given, 0 when the answer is the old one. */
++static int
++dtv_sb_container_get(struct proc *p, user_addr_t arg)
++{
++	user_addr_t words[5];
++	struct dtv_sb_container record;
++	proc_t target;
++	uint32_t live;
++	pid_t pid;
++	boolean_t found = FALSE;
++	int slot = -1;
++	int i;
++	int error;
++
++	if (dtv_sb_container_enabled == 0 || !dtv_permissive_on()) {
++		return 0;
++	}
++	if (copyin(arg, words, sizeof(words)) != 0 || words[0] == 0 || words[2] == 0 ||
++	    words[3] == 0) {
++		return 0; /* another layout: unchanged */
++	}
++	pid = (pid_t)(int32_t)words[0];
++	lck_mtx_lock(&dtv_sb_container_lck);
++	/*
++	 * The pid must still live as the process that gave the path: the version is the
++	 * live process's, not a word of the caller's.  In the audit token's form the
++	 * caller's version must be that one too.
++	 */
++	if (pid == proc_pid(p)) {
++		target = p;
++	} else {
++		target = proc_find(pid);
++		if (target == PROC_NULL) {
++			lck_mtx_unlock(&dtv_sb_container_lck);
++			return 0;
++		}
++	}
++	live = (uint32_t)proc_pidversion(target);
++	if ((words[4] == 1 && (uint32_t)words[1] != live) ||
++	    !dtv_sb_container_may_ask(p, target)) {
++		if (target != p) {
++			proc_rele(target);
++		}
++		lck_mtx_unlock(&dtv_sb_container_lck);
++		return 0;
++	}
++	if (target != p) {
++		proc_rele(target);
++	}
++	for (i = 0; i < DTV_SB_CONTAINER_PATHS; i++) {
++		if (dtv_sb_containers[i].pid == pid && dtv_sb_containers[i].pidversion == live) {
++			slot = i;
++			break;
++		}
++	}
++	if (slot >= 0) {
++		/* Copied under the lock; the answer is written from the copy. */
++		memcpy(&record, &dtv_sb_containers[slot], sizeof(record));
++		found = TRUE;
++	}
++	lck_mtx_unlock(&dtv_sb_container_lck);
++	if (!found) {
++		return 0; /* no path remembered */
++	}
++	/* The buffer must hold the whole path: a truncated path is not an answer. */
++	if ((size_t)words[3] < (size_t)record.len + 1) {
++		return 0;
++	}
++	error = copyout(record.path, words[2], (size_t)record.len + 1);
++	if (error != 0) {
++		return 0;
++	}
++	if (!dtv_sb_container_announced) {
++		dtv_sb_container_announced = 1;
++		printf("dtv: Sandbox container path given back to the process that set it (ADR 0019)\n");
++	}
++	return 1;
++}
+ #endif
+ 
+ static uint64_t amfi_static_sandbox_seen;
+@@ -779,8 +983,19 @@ amfi_static_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		return dtv_rootless_syscall(p, call, arg);
+ #endif
+ 	case 4:         /* container path (audit token / pid) */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (dtv_sb_container_get(p, arg)) {
++			return 0;
++		}
++#endif
++		OS_FALLTHROUGH;
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	case 0:         /* a process gives its profile and its container */
++		dtv_sb_container_set(p, arg);
++		return 0;
++#endif
+ 	case 6:         /* the consumption of an extension (27.2.1: libsystem_sandbox +0x1124) */
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		if (dtv_permissive_on()) {
+-- 
+2.52.0
+

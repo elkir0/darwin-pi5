@@ -1,0 +1,43 @@
+From f8af18d81a866540b0e60d56f163089a8fae2bd9 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 20 Dec 2026 08:12:19 -0400
+Subject: [PATCH] pexpert: the BCM2712 has uncached normal memory (macOS route)
+
+HAS_UCNORMAL_MEM tells the tree that the cores have uncached memory that is
+still Normal memory; the Cortex-A76 has it, as every ARMv8 core.  Without it
+the real time mapping of DRAM is Device memory and an unaligned access to it is
+an alignment fault.  CoreAnimation has the images of a CAMetalLayer mapped so:
+Chess of macOS 27.2.1, whose window is 907 pixels wide, died in memmove() at
+the end of its first row (SIGBUS, EXC_ARM_DA_ALIGN).  Only in the macOS variant.
+---
+ pexpert/pexpert/arm64/BCM2712.h | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/pexpert/pexpert/arm64/BCM2712.h b/pexpert/pexpert/arm64/BCM2712.h
+index 3f9758d..37209c4 100644
+--- a/pexpert/pexpert/arm64/BCM2712.h
++++ b/pexpert/pexpert/arm64/BCM2712.h
+@@ -33,6 +33,20 @@
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+ 
+ #define __ARM_16K_PG__            1
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/*
++ * The Cortex-A76 has uncached memory that is still Normal memory (MAIR 0x44),
++ * as every ARMv8 core has; this is how the tree asks for it.  Without it the
++ * "real time" mapping of DRAM (VM_WIMG_RT, kIOMapRealTimeCache) is Device
++ * memory, and an unaligned access to it is an alignment fault.  It is how
++ * CoreAnimation has the images of a CAMetalLayer mapped: a program that drew
++ * one 907 pixels wide died in memmove() at the end of its first row (Chess on
++ * macOS 27.2.1, SIGBUS, EXC_ARM_DA_ALIGN).  Of the ten cache modes of an
++ * IOSurface five faulted so on this board; this mends the one that is used.
++ */
++#define HAS_UCNORMAL_MEM          1
++#endif
+ 
+ /*
+  * The arm64 sources include <pexpert/arm64/apple_arm64_cpu.h>, whose core
+-- 
+2.52.0
+

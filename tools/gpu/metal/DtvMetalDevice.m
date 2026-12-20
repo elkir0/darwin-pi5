@@ -301,6 +301,7 @@ extern kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry
 #include "drawable.h"
 #include "follow.h"                 /* when a texture over a buffer looks at it again, pure C */
 #include "import.h"                 /* the import decisions of dtvgpu_import=1, pure C */
+#include "rw_depth_air.h"           /* rw_depth.metal: the fragment shader of a pipeline that draws depth alone */
 #include "rw_null_air.h"            /* rw_null.metal: the generic uber shader's stand-in (rw_generic_mode) */
 #include "pages.h"                  /* whether a program's pages changed: their check sum, pure C */
 #include "stats.h"                  /* the per-second counters of dtvmetal_stats=N, pure C */
@@ -1619,6 +1620,37 @@ rw_bisect_within(void)
 - (unsigned)dtvWrittenTextures:(id *)out;
 @end
 
+/*
+ * Where the pixels of one plane of a surface are. A surface of one picture has no planes (the count is 0) and
+ * answers for itself; a video's has two, the brightness of every pixel and the colour of every fourth one, and
+ * macOS 27's own wallpaper is such a video ('x420', 3840x2160). false when there is no such plane or no pixels.
+ */
+struct rw_plane {
+	uint8_t *base;
+	size_t row, width, height, element;
+};
+
+static bool
+rw_surface_plane(IOSurfaceRef surface, size_t plane, struct rw_plane *out)
+{
+	size_t planes = IOSurfaceGetPlaneCount(surface);
+
+	if (planes == 0) {
+		*out = (struct rw_plane){ IOSurfaceGetBaseAddress(surface), IOSurfaceGetBytesPerRow(surface),
+					  IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
+					  IOSurfaceGetBytesPerElement(surface) };
+		return plane == 0 && out->base != NULL && out->row != 0;
+	}
+	if (plane >= planes) {
+		return false;
+	}
+	*out = (struct rw_plane){ IOSurfaceGetBaseAddressOfPlane(surface, plane),
+				  IOSurfaceGetBytesPerRowOfPlane(surface, plane),
+				  IOSurfaceGetWidthOfPlane(surface, plane), IOSurfaceGetHeightOfPlane(surface, plane),
+				  IOSurfaceGetBytesPerElementOfPlane(surface, plane) };
+	return out->base != NULL && out->row != 0;
+}
+
 @interface DtvMetalTexture : _MTLResource {
 	DtvMetalDevice *_owner;
 	struct rwa_texture *_texture;
@@ -1627,6 +1659,7 @@ rw_bisect_within(void)
 	/* a copy of a surface the GPU could not take (newTextureWithDescriptor:iosurface:plane:): the surface, and
 	 * what is needed to copy it again while its owner is still drawing into it */
 	IOSurfaceRef _copiedFrom;
+	NSUInteger _plane;         /* which plane of it: a video's picture has two, brightness and colour */
 	/* ... or of part of a buffer (-[DtvMetalBuffer newTextureWithDescriptor:offset:bytesPerRow:]) */
 	id _copiedFromBuffer;
 	NSUInteger _bufferOffset, _bufferRow;
@@ -1646,7 +1679,7 @@ rw_bisect_within(void)
 - (instancetype)initWithDtvDevice:(DtvMetalDevice *)device
 			  texture:(struct rwa_texture *)texture
 			    shape:(const struct rwa_texture_shape *)shape;
-- (void)copyFromSurface:(IOSurfaceRef)surface;
+- (void)copyFromSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
 - (void)writeBackToSurface;
 /* the IOSurface -writeBackToSurface writes, or NULL (dtvmetal_async keeps it in use until then) */
@@ -1881,16 +1914,9 @@ rw_register_linked(id linked, NSData *stage_air, NSString *label)
 	ensure_spi(self);
 }
 
-/*
- * Boot-arg dtvmetal_procs="name name ...": the programs this device exists in; elsewhere Metal
- * finds no device, and a framework that has a way without one takes it. The window server's
- * compositor is what this driver serves well; RenderBox (SwiftUI's renderer) wants visible
- * function tables, vector function constants and framebuffer reads it does not have yet, and
- * the home screen came out black through it while its CPU path draws it whole. Unset: every
- * program.
- */
-static BOOL
-rw_metal_wanted_here(void)
+/* Whether a boot-arg that lists programs ("arg=name,name") names this one: 1 yes, 0 no, -1 no such argument. */
+static int
+rw_named_here(const char *arg)
 {
 	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
@@ -1898,10 +1924,10 @@ rw_metal_wanted_here(void)
 	size_t n = strlen(me);
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
-	    (at = strstr(args, "dtvmetal_procs=")) == NULL) {
-		return YES;
+	    (at = strstr(args, arg)) == NULL) {
+		return -1;
 	}
-	at += strlen("dtvmetal_procs=");
+	at += strlen(arg);
 	if (*at == '"') {
 		at++;
 	}
@@ -1913,11 +1939,25 @@ rw_metal_wanted_here(void)
 			end++;
 		}
 		if ((size_t)(end - at) == n && strncmp(at, me, n) == 0) {
-			return YES;
+			return 1;
 		}
 		at = *end == ',' ? end + 1 : end;
 	}
-	return NO;
+	return 0;
+}
+
+/*
+ * Boot-arg dtvmetal_procs="name name ...": the programs this device exists in; elsewhere Metal
+ * finds no device, and a framework that has a way without one takes it. The window server's
+ * compositor is what this driver serves well; RenderBox (SwiftUI's renderer) wants visible
+ * function tables, vector function constants and framebuffer reads it does not have yet, and
+ * the home screen came out black through it while its CPU path draws it whole. Unset: every
+ * program.
+ */
+static BOOL
+rw_metal_wanted_here(void)
+{
+	return rw_named_here("dtvmetal_procs=") != 0;
 }
 
 /*
@@ -2106,6 +2146,27 @@ rw_screen_probe(void)
 }
 
 /*
+ * Boot-arg dtvmetal_apple2=name,name: the programs told yes when they ask for MTLGPUFamilyApple2, and for Apple1, which
+ * every Apple2 GPU is. The truthful answer is no (below), and a program that asks so as to use what the family promises
+ * must hear it. So the yes is given by name, to programs whose use of it has been read and is served. Unset: nobody.
+ *
+ * Apple's Chess (27.2.1) draws with Metal when Apple2 is yes and with OpenGL when it is no. What it takes of the family is
+ * one thing: the reflection of its pieces is blurred by MetalPerformanceShaders into a BGRA8Unorm_sRGB texture, and a
+ * kernel may write that format from Apple2 on (libdtv-air encodes it in the shader). MetalPerformanceShaders stops the
+ * program if the format cannot be written, and Metal's table of formats (MTLPixelFormatGetInfoForDevice) asks Apple1
+ * first: with no there, it reads the table of an old Mac, whatever is said of Apple2.
+ */
+static BOOL
+rw_apple2_said_here(void)
+{
+	static dispatch_once_t once;
+	static BOOL said;
+
+	dispatch_once(&once, ^{ said = rw_named_here("dtvmetal_apple2=") == 1; });
+	return said;
+}
+
+/*
  * QuartzCore of tvOS 16.6 asks -supportsFamily: MTLGPUFamilyApple2 (1002) four times when it makes
  * its Metal context (QuartzCore+0x14d05c to +0x14d0d4) and keeps the answers as bits 1, 4, 9 and 10
  * of the flags at 0xa2c. Bit 9 is its reading of the extended-range formats: its table from an
@@ -2130,7 +2191,9 @@ rw_screen_probe(void)
 	BOOL answer;
 	NSInteger family = (NSInteger)gpuFamily;
 
-	if (family >= 1002 && family <= 1009) {
+	if ((family == 1001 || family == 1002) && rw_apple2_said_here()) {
+		answer = YES;
+	} else if (family >= 1002 && family <= 1009) {
 		answer = NO;
 	} else {
 		answer = [super supportsFamily:gpuFamily];
@@ -2168,8 +2231,9 @@ rw_screen_probe(void)
 			unknown[unknown_count++] = family;
 		}
 		rw_print("supportsFamily %ld: %s%s\n", (long)family, answer ? "yes" : "no",
-		         family >= 1002 && family <= 1009 ?
-		             " (no extended-range formats, no tile shading: not an Apple2 GPU)" : "");
+		         family < 1001 || family > 1009 || (family == 1001 && !answer) ? "" : answer ?
+		             " (dtvmetal_apple2= names this program; there is still no tile shading)" :
+		             " (no extended-range formats, no tile shading: not an Apple2 GPU)");
 	}
 	return answer;
 }
@@ -2246,18 +2310,25 @@ static NSData *rw_function_air(id function);
 	id vertex = [descriptor vertexFunction];
 	id fragment = [descriptor fragmentFunction];
 
-	if (fragment == nil) {
-		return [self fail:error with:@"the descriptor has no fragment function, and this "
-					     @"driver has nothing to draw without one"];
+	/* A pipeline with no fragment function draws depth alone: a shadow map (Chess). Gallium wants a fragment
+	 * shader, so it gets one that does nothing (rw_depth.metal). With a colour to write it would be a mistake. */
+	BOOL depth_alone = fragment == nil && vertex != nil;
+	for (NSUInteger i = 0; depth_alone && i < 8; i++) {
+		depth_alone = (NSUInteger)[[[descriptor colorAttachments] objectAtIndexedSubscript:i] pixelFormat] == 0;
 	}
-	if (![fragment respondsToSelector:bitcode] ||
+	if (fragment == nil && !depth_alone) {
+		return [self fail:error with:@"the descriptor has no fragment function but has a colour "
+					     @"attachment, and nothing would write it"];
+	}
+	if ((fragment != nil && ![fragment respondsToSelector:bitcode]) ||
 	    (vertex != nil && ![vertex respondsToSelector:bitcode])) {
 		return [self fail:error with:@"a function in this descriptor does not answer "
 					     @"bitcodeData, so its AIR cannot be read"];
 	}
-	NSData *fragment_air = rw_function_air(fragment);
-	const char *fragment_entry = [[fragment name] UTF8String];
-	if (rw_generic_mode() == 2 &&
+	NSData *fragment_air = depth_alone ?
+	    [NSData dataWithBytesNoCopy:(void *)rw_depth_air length:rw_depth_air_len freeWhenDone:NO] : rw_function_air(fragment);
+	const char *fragment_entry = depth_alone ? "rw_depth_fragment" : [[fragment name] UTF8String];
+	if (!depth_alone && rw_generic_mode() == 2 &&
 	    rw_is_generic(objc_getAssociatedObject(fragment, &rw_key_base), objc_getAssociatedObject(fragment, &rw_key_values))) {
 		static unsigned stood_in;
 		if (++stood_in <= 4 || stood_in % 50 == 0) {
@@ -3467,18 +3538,18 @@ static NSData *rw_function_air(id function);
 		 * What that loses is the sharing: a later change to the surface is not seen. The
 		 * surfaces this happens to are icons and other pictures made once and shown.
 		 */
-		id copy = (p == 0 && [d textureType] == MTLTextureType2D) ? [self newTextureWithDescriptor:d] : nil;
+		id copy = nil;
+		struct rw_plane from;
 
+		if ([d textureType] == MTLTextureType2D && rw_surface_plane((IOSurfaceRef)s, p, &from) &&
+		    shape.width <= from.width && shape.height <= from.height) {
+			copy = [self newTextureWithDescriptor:d];
+		}
 		if (copy != nil && [copy isKindOfClass:[DtvMetalTexture class]]) {
-			const void *base = IOSurfaceGetBaseAddress((IOSurfaceRef)s);
-			size_t row = IOSurfaceGetBytesPerRow((IOSurfaceRef)s);
-
 			/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
-			[(DtvMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s];
-			if (base != NULL && row != 0) {
-				RW_AGAIN("a surface the GPU cannot take as it is, copied instead (%s)\n", why);
-				return copy;
-			}
+			[(DtvMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s plane:p];
+			RW_AGAIN("a surface the GPU cannot take as it is, copied instead (%s)\n", why);
+			return copy;
 		}
 		[copy release];
 		RW_AGAIN("no drawable: %s\n", why);
@@ -4197,10 +4268,8 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
  * changed: a surface copied once was copied before its owner had drawn it (black).
  */
 static uint64_t
-rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
+rw_surface_hash(const uint8_t *base, size_t row, size_t rows, size_t bytes)
 {
-	const uint8_t *base = IOSurfaceGetBaseAddress(surface);
-	size_t row = IOSurfaceGetBytesPerRow(surface);
 	uint64_t h = 1469598103934665603ull;
 	/* dtvmetal_stats: the hash counts itself here, in the one function every call goes
 	 * through. A copy's own clock never covers it -- in -copyFromSurface: the copy's
@@ -4209,9 +4278,6 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
 	 * is one test of a static. */
 	uint64_t t_hash = rw_stats_period() != 0 ? mach_absolute_time() : 0;
 
-	if (base == NULL) {
-		return 0;
-	}
 	for (size_t y = 0; y < rows; y += 3) {
 		const uint64_t *w = (const uint64_t *)(base + y * row);
 
@@ -4229,10 +4295,8 @@ rw_surface_hash(IOSurfaceRef surface, size_t rows, size_t bytes)
  * BGRA and left the right half of an 8-byte surface ('RGhA', the RGBA16Float of the icons) unhashed -- a change there
  * that the seed did not announce was never copied in (reports/night-c). */
 static size_t
-rw_surface_row_bytes(IOSurfaceRef surface, size_t width, size_t row)
+rw_surface_row_bytes(size_t element, size_t width, size_t row)
 {
-	size_t element = IOSurfaceGetBytesPerElement(surface);
-
 	if (element == 0 || element > 16) {
 		element = 4;
 	}
@@ -4343,15 +4407,14 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 	return packed;
 }
 
-- (void)copyFromSurface:(IOSurfaceRef)surface
+- (void)copyFromSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
 	BOOL locked = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
-	const void *base = IOSurfaceGetBaseAddress(surface);
-	size_t row = IOSurfaceGetBytesPerRow(surface);
+	struct rw_plane from;
 
-	if (base != NULL && row != 0) {
-		size_t row_bytes = rw_surface_row_bytes(surface, _shape.width, row);
-		uint64_t h = rw_surface_hash(surface, _shape.height, row_bytes);
+	if (rw_surface_plane(surface, plane, &from)) {
+		size_t row_bytes = rw_surface_row_bytes(from.element, _shape.width, from.row);
+		uint64_t h = rw_surface_hash(from.base, from.row, _shape.height, row_bytes);
 
 		if (_copiedFrom != NULL && h == _copiedHash) {
 			_copiedStable++;
@@ -4361,12 +4424,15 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 			 * which counts itself there -- is not inside this copy's time. */
 			uint64_t t_copy = rw_stats_period() != 0 ? mach_absolute_time() : 0;
 			[self replaceRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height) mipmapLevel:0
-				  withBytes:base bytesPerRow:row];
+				  withBytes:from.base bytesPerRow:from.row];
 			if (t_copy != 0) {
 				rw_stats_copy_in(&rw_counters, (uint64_t)row_bytes * _shape.height,
 						 rw_stats_ns_since(t_copy));
 			}
-			rw_say_surface_colour(surface, base, row, _shape.width, _shape.height, true);
+			if (IOSurfaceGetPlaneCount(surface) == 0) {
+				rw_say_surface_colour(surface, from.base, from.row, _shape.width, _shape.height,
+						      true);
+			}
 			_copiedStable = 0;
 			_copiedHash = h;
 		}
@@ -4376,6 +4442,7 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 	}
 	if (_copiedFrom == NULL) {
 		_copiedFrom = (IOSurfaceRef)CFRetain(surface);
+		_plane = plane;
 	}
 	_copiedAt = mach_absolute_time();
 	_copiedSeed = IOSurfaceGetSeed(surface);
@@ -4501,28 +4568,32 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 		return;
 	}
 	BOOL locked = IOSurfaceLock(_copiedFrom, 0, NULL) == kIOReturnSuccess;
-	void *base = IOSurfaceGetBaseAddress(_copiedFrom);
-	size_t row = IOSurfaceGetBytesPerRow(_copiedFrom);
-	size_t width = MIN((size_t)_shape.width, IOSurfaceGetWidth(_copiedFrom));
-	size_t height = MIN((size_t)_shape.height, IOSurfaceGetHeight(_copiedFrom));
+	struct rw_plane to;
+	bool there = rw_surface_plane(_copiedFrom, _plane, &to);
+	size_t width = there ? MIN((size_t)_shape.width, to.width) : 0;
+	size_t height = there ? MIN((size_t)_shape.height, to.height) : 0;
 
-	if (base != NULL && row != 0 && width != 0 && height != 0) {
+	if (width != 0 && height != 0) {
 		/* dtvmetal_stats: as above, the clock stops at getBytes; the rw_surface_hash
 		 * below (which counts itself) runs after it */
 		uint64_t t_copy = rw_stats_period() != 0 ? mach_absolute_time() : 0;
-		[self getBytes:base bytesPerRow:row fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+		[self getBytes:to.base bytesPerRow:to.row fromRegion:MTLRegionMake2D(0, 0, width, height)
+		    mipmapLevel:0];
 		if (t_copy != 0) {
 			rw_stats_copy_out(&rw_counters,
-					 (uint64_t)rw_surface_row_bytes(_copiedFrom, width, row) * height,
+					 (uint64_t)rw_surface_row_bytes(to.element, width, to.row) * height,
 					 rw_stats_ns_since(t_copy));
 		}
-		rw_say_surface_colour(_copiedFrom, base, row, width, height, false);
+		if (IOSurfaceGetPlaneCount(_copiedFrom) == 0) {
+			rw_say_surface_colour(_copiedFrom, to.base, to.row, width, height, false);
+		}
 	}
 	if (locked) {
 		IOSurfaceUnlock(_copiedFrom, 0, NULL);
 	}
-	if (base != NULL && row != 0) {
-		_copiedHash = rw_surface_hash(_copiedFrom, _shape.height, rw_surface_row_bytes(_copiedFrom, _shape.width, row));
+	if (there) {
+		_copiedHash = rw_surface_hash(to.base, to.row, MIN((size_t)_shape.height, to.height),
+					      rw_surface_row_bytes(to.element, _shape.width, to.row));
 	}
 	_copiedSeed = IOSurfaceGetSeed(_copiedFrom);
 	_copiedAt = mach_absolute_time();
@@ -4648,7 +4719,7 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 		 * enough to be seen); copied only when it has changed */
 		if (IOSurfaceGetSeed(_copiedFrom) != _copiedSeed ||
 		    (mach_absolute_time() - _copiedAt) * tb.numer / tb.denom > (_copiedStable < 20 ? 100000000ull : 250000000ull)) {
-			[self copyFromSurface:_copiedFrom];
+			[self copyFromSurface:_copiedFrom plane:_plane];
 		}
 	}
 	return _texture;

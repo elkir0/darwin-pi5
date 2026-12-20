@@ -46,8 +46,8 @@ XNU does **not** understand an FDT. The loader builds an ADT with:
     /memory-map
   /cpus/cpu0
     state = "running", reg, timebase-frequency, clock frequencies
-    # timebase-frequency must come from CNTFRQ_EL0; the 54 MHz clk_osc in the
-    # DTS is not the ARM generic timer frequency.
+    # timebase-frequency is the rate the loader measured: 24 MHz on the Pi 5, which
+    # it sets itself (bootloader/src/counter.c), else CNTFRQ_EL0.
   /arm-io
     ranges = <0, 0x107c000000, 0x04000000>
     /uart0    compatible "arm,pl011", reg <0x001001000, 0x200>

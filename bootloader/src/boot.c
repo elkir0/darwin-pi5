@@ -46,6 +46,7 @@
 #include "adt.h"
 #include "board.h"
 #include "boot_args.h"
+#include "counter.h"
 #include "fdt.h"
 #include "payload.h"
 #include "pl011.h"
@@ -289,6 +290,27 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 	/* 3. The ADT, with what only the running board knows. */
 	adt = (uint8_t *)(uintptr_t)adt_pa;
 	copy_block(adt, info->adt, header->adt_size);
+	cntfrq = counter_start(cntfrq, (const char *)adt_prop(adt, "/chosen", "boot-args", &len));
+	pl011_puts(PL011_BASE, "counter: ");
+	pl011_put_hex(PL011_BASE, cntfrq);
+	pl011_puts(PL011_BASE, "\n");
+	{
+		/* The revision of the board, which only the firmware's tree knows: its
+		 * /model ends with it ("Raspberry Pi 5 Model B Rev 1.1"), and the loader
+		 * writes it into the "Rev 1.x" of /product's product-name and
+		 * product-description, in place. An older payload carries no such
+		 * properties: that is not an error, and nothing is printed. */
+		int model_len = 0;
+		const uint8_t *model = fdt_model(fdt, &model_len);
+
+		if (model != 0 && adt_product_revision(adt, (const char *)model, model_len) != 0) {
+			uint8_t *name = adt_prop(adt, "/product", "product-name", &len);
+
+			pl011_puts(PL011_BASE, "product: ");
+			pl011_puts(PL011_BASE, (const char *)name);
+			pl011_puts(PL011_BASE, "\n");
+		}
+	}
 	if (adt_put_u64(adt, "/chosen", "dram-base", phys_base) == 0 ||
 	    adt_put_u64(adt, "/chosen", "dram-size", mem_size) == 0 ||
 	    adt_put_u32(adt, "/cpus/cpu0", "timebase-frequency", (uint32_t)cntfrq) == 0) {

@@ -175,3 +175,89 @@ int adt_put_u32(uint8_t *adt, const char *path, const char *name, uint32_t value
 {
 	return put_le(adt, path, name, 0, value, 4u);
 }
+
+/*
+ * The three characters of the revision at the end of model, or 0. model is
+ * the "model" string of the firmware's tree and len its length there, the
+ * NUL included and not trusted to be there: the revision is read only when
+ * the string ends with " Rev D.D" (D one digit 0-9, nothing after it but the
+ * NUL at model[len - 1]), as "Raspberry Pi 5 Model B Rev 1.1" does. Any
+ * other shape -- another board's model, a revision of more than three
+ * characters, a missing NUL -- has no revision here.
+ */
+static const char *model_revision(const char *model, int len)
+{
+	if (model == 0 || len < 9 || model[len - 1] != '\0' || model[len - 2] < '0' ||
+	    model[len - 2] > '9' || model[len - 3] != '.' || model[len - 4] < '0' ||
+	    model[len - 4] > '9' || model[len - 5] != ' ' || model[len - 6] != 'v' ||
+	    model[len - 7] != 'e' || model[len - 8] != 'R' || model[len - 9] != ' ') {
+		return 0;
+	}
+	return model + len - 4;
+}
+
+/*
+ * The offset, in the C string at p (len bytes), of the three characters after
+ * "Rev " when they are exactly three and are followed by ")"; -1 when the
+ * string has no such place. The string must hold its NUL within its len
+ * bytes, and the place is looked for in the text before it, so the three
+ * bytes the caller writes at the offset stay inside the property.
+ */
+static int rev_place(const uint8_t *p, int len)
+{
+	int text = 0;
+	int i;
+
+	while (text < len && p[text] != 0) {
+		text++;
+	}
+	if (text == len) {
+		return -1;
+	}
+	for (i = 0; i + 8 <= text; i++) {
+		if (p[i] == 'R' && p[i + 1] == 'e' && p[i + 2] == 'v' && p[i + 3] == ' ' &&
+		    p[i + 7] == ')') {
+			return i + 4;
+		}
+	}
+	return -1;
+}
+
+/*
+ * The revision of the board in /product, which only the running board knows:
+ * the firmware's tree names it at the end of /model, and the payload's tree
+ * keeps a placeholder of the same length in the product-name and
+ * product-description of /product ("Rev 1.x", for a "Rev 1.1"). Both places
+ * are found before either is written, so the two properties change together
+ * or not at all. Returns 1 when both were written, 0 when nothing was.
+ */
+int adt_product_revision(uint8_t *adt, const char *model, int len)
+{
+	const char *revision = model_revision(model, len);
+	uint8_t *name;
+	uint8_t *description;
+	int name_len = 0;
+	int description_len = 0;
+	int name_at;
+	int description_at;
+	int i;
+
+	if (revision == 0) {
+		return 0;
+	}
+	name = adt_prop(adt, "/product", "product-name", &name_len);
+	description = adt_prop(adt, "/product", "product-description", &description_len);
+	if (name == 0 || description == 0) {
+		return 0;
+	}
+	name_at = rev_place(name, name_len);
+	description_at = rev_place(description, description_len);
+	if (name_at < 0 || description_at < 0) {
+		return 0;
+	}
+	for (i = 0; i < 3; i++) {
+		name[name_at + i] = (uint8_t)revision[i];
+		description[description_at + i] = (uint8_t)revision[i];
+	}
+	return 1;
+}

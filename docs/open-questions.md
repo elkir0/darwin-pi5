@@ -2011,7 +2011,10 @@ history; it is how the next agent knows what was already tried.
   read. It points at the speed of the QEMU guest rather than at the image (an inference); a harvest of the SSD after a
   board run would settle it (`scripts/harvest-apfs.sh` on the SSD's image, read-only).
 - **Q180 — why are the Dock's background and the disk icon missing from the `m27-mu-37` frame, where the menu bar,
-  the « Macintosh HD » label and the Dock's Finder and Trash icons are drawn?** Opened (2026-12-17, Q168's chain).
+  the « Macintosh HD » label and the Dock's Finder and Trash icons are drawn?** **Answered (2026-12-20,
+  `m27-hw-42`):** the disk's icon is there, after a restart too. The picture macOS looks for is in a kext that
+  `kernelmanagerd` cannot place on our kernel; it is now given where macOS keeps a picture of the user's
+  (`tools/guest-update/volume-icon.sh`). The Dock's background had followed the wallpaper. What was tried before: Opened (2026-12-17, Q168's chain).
   In `m27-mu-36` the disk icon appeared at T+25 min and disappeared with the display sleep (`reports/q168f`:
   the icon does not vanish, the screen sleeps); on the `gpu3` base of `m27-mu-37` the screen stays awake and the
   icon is absent from the T+55 frame; the Dock never connects to the window server's backdrop and loops on its
@@ -2078,7 +2081,7 @@ history; it is how the next agent knows what was already tried.
   give 0. A Mac finds their picture by `DAMediaIcon`, then the path of `com.apple.iokit.IOStorageFamily`. That path is
   `kernelmanagerd`'s to give (`KextManagerCreateURLForBundleIdentifier`), which reads it in the kernel file Apple booted: even
   running (`m27-hw-24`, `hw.use_kernelmanagerd` made 1) it answers "not found". A medium that names no icon gets the standard
-  one, so the kext takes `IOMediaIcon` off the media of our disks (`kexts/DtvGraphics/DtvMediaIcon.cpp`). In `m27-hw-26` the
+  one, so the kext took `IOMediaIcon` off the media of our disks (`DtvMediaIcon.cpp`, gone since: Q187). In `m27-hw-26` the
   Data volume has a picture (635 pixels), but it is the blank document's, not a disk's; `/` still has none. macOS 27 draws both as
   `com.apple.storage-internal`, whose picture is in `IOStorageFamily.kext` too (`m27-hw-30`): every way leads to that path.
   Tried without success (`m27-hw-33`, `-34`): the collection of the kexts, with our kernel's identifier, at
@@ -2313,3 +2316,8 @@ history; it is how the next agent knows what was already tried.
   runs (no panic, no `dtv crash` of a desktop process). The recipe, the table and the criteria are in
   `configs/macos-27/lab/README.md`, « The desktop on the Pi 5 »; the facts in `docs/facts.md`. Left open elsewhere:
   the clock and Control Center (Q182), the disk icon's image (Q180), and Metal on the V3D instead of softpipe.
+- **Q187 — why did `diskarbitrationd` know no disk?** **Answered (2026-12-20, `m27-hw-52`):** our own kext did it. `DtvMediaIcon` took
+  `IOMediaIcon` off every medium of our disks, a first answer to Q180 that did not give the icon; the daemon makes no disk of a medium
+  without that name. `diskutil` printed nothing, `DADiskCopyDescription()` was NULL for every volume, `filecoordinationd` read the path of
+  a volume in that NULL and died in a loop. The code is gone: each volume has its description, macOS mounts what it finds, and the
+  picture of "Macintosh HD" stays (`tools/guest-update/volume-icon.sh`). A disk with no picture of its own is drawn without one, as before Q180.

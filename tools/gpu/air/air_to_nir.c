@@ -2542,8 +2542,16 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
                                 "its %u bytes", m->name ? m->name : "unnamed",
                              name ? name : "unnamed", (unsigned)size);
       }
+      /* Older AIR writes no air.address_space here either, and the 2 this
+       * assumed would read a device set's values out of constant memory: the
+       * parameter's own pointer type says which of the two it is, and 2 is
+       * kept only when the type says neither. */
       uint64_t as = 2;
-      md_key_int(node, "air.address_space", &as);
+      if (!md_key_int(node, "air.address_space", &as)) {
+         const struct air_type *at = c->fn->args[param].type;
+         if (at->kind == AIR_TYPE_POINTER && (at->addrspace == 1 || at->addrspace == 2))
+            as = at->addrspace;
+      }
       if (as != 1 && as != 2)
          return air_error(c, "interface: an argument buffer (%s) with values in it in "
                              "address space %u", name ? name : "unnamed", (unsigned)as);
@@ -3537,11 +3545,24 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    /* resources */
    if (md_key(node, "air.buffer") >= 0) {
       uint64_t as = 0, index = 0, size = 0;
-      md_key_int(node, "air.address_space", &as);
+      bool has_as = md_key_int(node, "air.address_space", &as);
       md_key_int(node, "air.location_index", &index);
       md_key_int(node, "air.buffer_size", &size);
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
+      const char *aname = md_key_str(node, "air.arg_name");
+
+      /* Older AIR (metallib 2.4) writes no air.address_space in a buffer
+       * argument's metadata, and the 0 that left here refused every one of
+       * them: the argument's own pointer type says which address space it is
+       * instead (1 device, 2 constant, 3 threadgroup). An argument that is
+       * not a pointer says nothing at all, and is refused either way, with or
+       * without the entry. */
+      if (t->kind != AIR_TYPE_POINTER)
+         return air_error(c, "interface: an air.buffer argument (%s) that is not a pointer",
+                          aname ? aname : "unnamed");
+      if (!has_as)
+         as = t->addrspace;
 
       struct air_ptr p = { .binding = index, .pointee = t->elem };
       enum air_resource_kind rk;
@@ -7352,13 +7373,14 @@ global_to_constant_data(struct air_ctx *c, const struct air_global *g, unsigned 
    if (!const_bytes(c, g->init, g->value_type, bytes))
       return false;
    unsigned end = at + (unsigned)size;
+   /* (whole vec4s: V3D reads it by those, constant_word in air_metal.c) */
    uint8_t *grown = rerzalloc_size(c->nir, c->nir->constant_data, c->nir->constant_data_size,
-                                   ALIGN_POT(end, 4));
+                                   ALIGN_POT(end, 16));
    if (!grown)
       return false;
    memcpy(grown + at, bytes, size);
    c->nir->constant_data = grown;
-   c->nir->constant_data_size = ALIGN_POT(end, 4);
+   c->nir->constant_data_size = ALIGN_POT(end, 16);
    *offset = at;
    return true;
 }

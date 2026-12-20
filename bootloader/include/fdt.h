@@ -102,6 +102,11 @@ int fdt_path(const struct fdt *fdt, const char *path);
 int fdt_children(const struct fdt *fdt, int parent, uint32_t *cursor);
 int fdt_prop(const struct fdt *fdt, int node, const char *name, struct fdt_prop *prop);
 /*
+ * The root's "model" property: the pointer, and the length in *len (the NUL
+ * included). 0 when the tree has no root or no such property; fdt may be 0.
+ */
+const uint8_t *fdt_model(const struct fdt *fdt, int *len);
+/*
  * Effective #address-cells or #size-cells of a node, for the reg of its
  * children: the node's own property, else the nearest ancestor's, else dflt.
  */

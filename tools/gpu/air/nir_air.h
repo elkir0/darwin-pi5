@@ -191,8 +191,9 @@ struct air_varying {
  * has to). */
 #define AIR_BUFFER_ID_INPUT 0x7d00
 
-/* The constant buffer a load of the shader's constant data becomes on a driver without
- * load_constant (air_shader_info.constant_data): past Metal's 31 buffer indices. */
+/* The constant buffer a load of the shader's constant data becomes on softpipe, a driver without
+ * load_constant (air_shader_info.constant_data): past Metal's 31 buffer indices. (V3D has no slot left there:
+ * constant_data_to_uniforms_instr, air_metal.c.) */
 #define AIR_CONSTANT_DATA_UBO 31
 
 enum air_tess_domain {

@@ -83,9 +83,47 @@ class DtvFan : public IOService
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
 	void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
+
+	/* What dtv_fan_shared_reading (dtv_fan.h) copies out for DtvSMC. */
+	void sharedReading(bool *present, bool *speed_known, uint32_t *rpm);
 };
 
 OSDefineMetaClassAndStructors(DtvFan, IOService);
+
+/*
+ * The one running instance, for dtv_fan_shared_reading: set when start() succeeds, cleared
+ * in stop() and free(), so a reader never finds a driver that is going away.  The sample it
+ * copies out is written by the tick thread; a reader on another thread can see a value mid-
+ * update, which for a sensor read is a stale sample at worst, never a wrong register.
+ */
+static DtvFan *gSharedFan = nullptr;
+
+extern "C" void dtv_fan_shared_reading(bool *present, bool *speed_known, uint32_t *rpm)
+{
+	DtvFan *self = gSharedFan;
+
+	if (self == nullptr) {
+		*present = false;
+		*speed_known = false;
+		*rpm = 0u;
+		return;
+	}
+	self->sharedReading(present, speed_known, rpm);
+}
+
+void DtvFan::sharedReading(bool *present, bool *speed_known, uint32_t *rpm)
+{
+	if (!fFan.running) {
+		/* dtvfan is off, or the bring-up failed: there is no fan key. */
+		*present = false;
+		*speed_known = false;
+		*rpm = 0u;
+		return;
+	}
+	*present = true;
+	*speed_known = fFan.sample.tach_known;
+	*rpm = fFan.sample.rpm;
+}
 
 /* --- The ops the core sees ------------------------------------------------------------------ */
 
@@ -265,6 +303,7 @@ bool DtvFan::start(IOService *provider)
 		IOLog("dtv fan: no thread call: off\n");
 		return false;
 	}
+	gSharedFan = this; /* dtv_fan_shared_reading can copy the sample out from now on */
 	thread_call_enter(fTick);
 	return true;
 }
@@ -272,6 +311,7 @@ bool DtvFan::start(IOService *provider)
 void DtvFan::stop(IOService *provider)
 {
 	fStopping = true;
+	gSharedFan = nullptr;
 	if (fTick != nullptr) {
 		(void)thread_call_cancel_wait(fTick);
 	}
@@ -281,6 +321,7 @@ void DtvFan::stop(IOService *provider)
 
 void DtvFan::free(void)
 {
+	gSharedFan = nullptr;
 	if (fTick != nullptr) {
 		(void)thread_call_free(fTick);
 		fTick = nullptr;

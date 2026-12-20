@@ -421,8 +421,13 @@ def test_the_cache_evicts_at_its_size_cap(library: Path, tmp_path: Path) -> None
     assert total <= 16 * 1024 + 4 * 4096, f"the cap did not hold: {total} bytes in items"
 
     # what remains is used (a hit), what was evicted is compiled again (a miss);
-    # the pseudo-LRU picks at random, so a pair is not guaranteed to survive whole
-    last = dryrun(library, pairs[-1][0], pairs[-1][1], cache_dir=cache, extra_env=cap)
-    assert last.returncode == 0, last.stderr
-    hits, misses = cache_counts(last)
-    assert hits > 0 and hits + misses == 3, last.stdout
+    # the pseudo-LRU picks at random, and about every other time nothing of the last pair
+    # is left: one hit in many runs is what shows that the cache still serves
+    for _ in range(40):
+        last = dryrun(library, pairs[-1][0], pairs[-1][1], cache_dir=cache, extra_env=cap)
+        assert last.returncode == 0, last.stderr
+        hits, misses = cache_counts(last)
+        assert hits + misses == 3, last.stdout
+        if hits > 0:
+            break
+    assert hits > 0, last.stdout

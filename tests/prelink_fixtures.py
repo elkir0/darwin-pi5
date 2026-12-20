@@ -302,17 +302,30 @@ class Container:
     space, its file offset unchanged (see :func:`collection`).
     """
 
-    def __init__(self, size: int = ROOT_SIZE, *, gap: int = 0) -> None:
+    def __init__(
+        self,
+        size: int = ROOT_SIZE,
+        *,
+        gap: int = 0,
+        regions: Mapping[str, tuple[int, int, int]] | None = None,
+    ) -> None:
         self.data = bytearray(size)
-        self.regions = {
-            name: (COLLECTION_BASE + offset + _region_gap(name, gap), offset)
-            for name, offset in ROOT_SEGMENTS.items()
-        }
+        if regions is not None:
+            self.regions = dict(regions)
+        else:
+            self.regions = {
+                name: (
+                    COLLECTION_BASE + offset + _region_gap(name, gap),
+                    offset,
+                    ROOT_LINKEDIT_SIZE if name == "__LINKEDIT" else PAGE,
+                )
+                for name, offset in ROOT_SEGMENTS.items()
+            }
 
     def offset(self, address: int) -> int:
         """File offset of the collection address ``address``."""
-        for base, offset in self.regions.values():
-            if base <= address < base + PAGE:
+        for base, offset, size in self.regions.values():
+            if base <= address < base + size:
                 return offset + address - base
         raise ValueError(f"{address:#x} is outside the fixture's collection regions")
 
@@ -426,6 +439,43 @@ def _standalone(
     return bytes(image)
 
 
+def _layout_regions(
+    gap: int,
+    region_sizes: Mapping[str, int] | None,
+    region_gaps: Mapping[str, int] | None,
+) -> tuple[dict[str, tuple[int, int, int]], int]:
+    """Compute ``name -> (vmaddr, file_offset, size)`` and total file size for root regions."""
+    if region_sizes is None and region_gaps is None:
+        return (
+            {
+                name: (
+                    COLLECTION_BASE + offset + _region_gap(name, gap),
+                    offset,
+                    ROOT_LINKEDIT_SIZE if name == "__LINKEDIT" else PAGE,
+                )
+                for name, offset in ROOT_SEGMENTS.items()
+            },
+            ROOT_SIZE,
+        )
+    regions: dict[str, tuple[int, int, int]] = {}
+    file_cursor = 0
+    vm_cursor = COLLECTION_BASE
+    for name in ROOT_SEGMENTS:
+        default_size = ROOT_LINKEDIT_SIZE if name == "__LINKEDIT" else PAGE
+        size = (region_sizes or {}).get(name, default_size)
+        if size <= 0 or size % PAGE:
+            raise ValueError(f"region {name} size {size:#x} is not a positive 16 KiB multiple")
+        after = (region_gaps or {}).get(name, 0)
+        if after < 0 or after % PAGE:
+            raise ValueError(f"region {name} gap {after:#x} is not a non-negative 16 KiB multiple")
+        if name == "__PRELINK_TEXT":
+            after += gap
+        regions[name] = (vm_cursor, file_cursor, size)
+        file_cursor += size
+        vm_cursor += size + after
+    return regions, file_cursor
+
+
 def collection(
     *,
     sites: Sequence[Site] = (),
@@ -435,18 +485,26 @@ def collection(
     info_entries: Sequence[Mapping[str, Any]] | None = None,
     modules: Sequence[str] = ("com.example.alpha", "com.example.beta"),
     linkedit_slices: Mapping[str, tuple[int, int] | None] | None = None,
+    linkinfo_slices: Mapping[str, tuple[int, int]] | None = None,
     text_words: Mapping[str, Sequence[int]] | None = None,
     data_words: Mapping[str, Sequence[int]] | None = None,
     personalities: Mapping[str, Mapping[str, Any]] | None = None,
     module_symbols: Mapping[str, Sequence[tuple[str, str, int]]] | None = None,
     gap: int = 0,
     extra_sections: Mapping[str, Mapping[str, Sequence[tuple[str, int, int]]]] | None = None,
+    region_sizes: Mapping[str, int] | None = None,
+    region_gaps: Mapping[str, int] | None = None,
+    module_offsets: Mapping[str, Mapping[str, int]] | None = None,
+    segment_bytes: Mapping[tuple[str, str], bytes] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Build an ``MH_FILESET`` collection and the addresses a test wants to name.
 
     ``linkedit_slices`` maps a module to its ``__LINKEDIT`` slice of the root's ``__LINKEDIT`` as
     ``(offset, size)``; a module mapped to ``None`` gets the legacy empty ``__LINKEDIT``.  Without
     the parameter every module shares :data:`DEFAULT_LINKEDIT_SLICE`, as in a real collection.
+
+    ``linkinfo_slices`` maps a module to a ``__LINKINFO`` segment slice ``(offset, size)`` inside
+    the root's ``__LINKEDIT`` region, letting a test create an interior hole in ``__PLK_LINKEDIT``.
 
     ``text_words`` maps a module to the instruction words to place at the start of its
     ``__TEXT_EXEC,__text`` section.  A module named there is built as arm64e
@@ -474,24 +532,39 @@ def collection(
     address space, as in a real collection.  Addresses a caller gives in the gap-less layout (site
     targets, ``kernel_symbols``) move the same way; the branch fixtures assume no gap.  With
     ``gap=0`` the collection is byte for byte the one this fixture always built.
+
+    ``region_sizes``, ``region_gaps``, ``module_offsets`` and ``segment_bytes`` override root
+    region sizes, inter-region virtual-address gaps, per-module within-region segment offsets and
+    initial module segment bytes; when all four are omitted the collection is byte for byte the
+    one this fixture always built.
     """
     if gap % PAGE:
         raise ValueError(f"gap {gap:#x} is not a 16 KiB multiple")
-    container = Container(gap=gap)
+    custom_layout = any(x is not None for x in (region_sizes, region_gaps, module_offsets))
+    regions, total_size = _layout_regions(gap, region_sizes, region_gaps)
+    container = Container(total_size, gap=gap, regions=regions)
     # Recognisable linkedit content keyed by the file offset, so a test can tell which
     # collection byte landed where in an emitted image.  The symtab and the chained-fixup payload
     # are written over it below, as in a real linkedit.
-    linkedit_start = ROOT_SEGMENTS["__LINKEDIT"]
-    container.data[linkedit_start:ROOT_SIZE] = bytes(
-        offset & 0xFF for offset in range(linkedit_start, ROOT_SIZE)
+    linkedit_vmaddr, linkedit_start, linkedit_region_size = regions["__LINKEDIT"]
+    container.data[linkedit_start : linkedit_start + linkedit_region_size] = bytes(
+        offset & 0xFF for offset in range(linkedit_start, linkedit_start + linkedit_region_size)
     )
     bases = {
         identifier: COLLECTION_BASE + MODULE_LAYOUT[identifier]["__TEXT"] for identifier in modules
     }
     bases.update(module_bases or {})
-    addresses: dict[str, Any] = {"bases": dict(bases), "kmod": {}, "sites": [], "linkedit": {}}
+    addresses: dict[str, Any] = {
+        "bases": dict(bases),
+        "kmod": {},
+        "sites": [],
+        "linkedit": {},
+        "segments": {},
+    }
     entries: list[tuple[str, int, int]] = []
 
+    kernel_code_vmaddr, kernel_code_fileoff, _ = regions["__TEXT_EXEC"]
+    kernel_data_vmaddr, kernel_data_fileoff, _ = regions["__DATA"]
     kernel_commands = bytearray()
     for name, address, size, file_offset, max_prot, init_prot, section in (
         # Every segment of the kernel entry carries one section, so a symbol's n_sect ordinal is
@@ -499,27 +572,27 @@ def collection(
         ("__TEXT", COLLECTION_BASE, 0x4000, KERNEL_HEADER_OFFSET, 1, 1, "__const"),
         (
             "__TEXT_EXEC",
-            _moved(KERNEL_CODE, gap),
+            kernel_code_vmaddr,
             0x800,
-            container.offset(_moved(KERNEL_CODE, gap)),
+            kernel_code_fileoff,
             5,
             5,
             "__text",
         ),
         (
             "__DATA",
-            _moved(KERNEL_DATA, gap),
+            kernel_data_vmaddr,
             0x800,
-            container.offset(_moved(KERNEL_DATA, gap)),
+            kernel_data_fileoff,
             3,
             3,
             "__data",
         ),
         (
             "__LINKEDIT",
-            _moved(COLLECTION_BASE + ROOT_SEGMENTS["__LINKEDIT"], gap),
-            ROOT_LINKEDIT_SIZE,
-            ROOT_SEGMENTS["__LINKEDIT"],
+            linkedit_vmaddr,
+            linkedit_region_size,
+            linkedit_start,
             1,
             1,
             None,
@@ -538,12 +611,21 @@ def collection(
             initial_protection=init_prot,
             sections=sections,
         )
+    if custom_layout and kernel_symbols is KERNEL_SYMBOLS:
+        placed_kernel_symbols = [
+            ("_kernel_alpha", kernel_code_vmaddr + 0x08, 2),
+            ("_kernel_beta", kernel_code_vmaddr + 0x40, 2),
+        ]
+    else:
+        placed_kernel_symbols = [
+            (name, _moved(value, gap), section) for name, value, section in kernel_symbols
+        ]
     nlist, strings = symbol_table(
-        [(name, _moved(value, gap), section, True) for name, value, section in kernel_symbols]
+        [(name, value, section, True) for name, value, section in placed_kernel_symbols]
     )
-    symtab_offset = ROOT_SEGMENTS["__LINKEDIT"] + 0x100
+    symtab_offset = linkedit_start + 0x100
     kernel_commands += symtab_command(
-        symtab_offset, len(kernel_symbols), symtab_offset + len(nlist), len(strings)
+        symtab_offset, len(placed_kernel_symbols), symtab_offset + len(nlist), len(strings)
     )
     container.data[symtab_offset : symtab_offset + len(nlist)] = nlist
     container.data[symtab_offset + len(nlist) : symtab_offset + len(nlist) + len(strings)] = strings
@@ -553,20 +635,36 @@ def collection(
     )
     entries.append(("com.apple.kernel", COLLECTION_BASE, KERNEL_HEADER_OFFSET))
 
-    module_symtab_offset = ROOT_SEGMENTS["__LINKEDIT"] + MODULE_SYMTAB_OFFSET
+    module_symtab_offset = linkedit_start + MODULE_SYMTAB_OFFSET
+    seg_addresses: dict[str, dict[str, int]] = {}
     for identifier in modules:
         base = bases[identifier]
         layout = MODULE_LAYOUT[identifier]
         words = (text_words or {}).get(identifier, ())
         arm64e = text_words is not None and identifier in text_words
         commands = bytearray()
+        seg_addresses[identifier] = {}
+        seg_file_offsets: dict[str, int] = {}
         for name in ("__TEXT", "__TEXT_EXEC", "__DATA_CONST", "__DATA"):
-            address = base + layout[name] - layout["__TEXT"] + _segment_gap(name, gap)
+            if custom_layout:
+                region = _region_of(name)
+                reg_vmaddr, reg_fileoff, _reg_size = regions[region]
+                default_within = layout[name] - ROOT_SEGMENTS[region]
+                within = (module_offsets or {}).get(identifier, {}).get(name, default_within)
+                address = reg_vmaddr + within
+                file_offset = reg_fileoff + within
+                if name == "__TEXT":
+                    base = address
+            else:
+                address = base + layout[name] - layout["__TEXT"] + _segment_gap(name, gap)
+                file_offset = layout[name]
+            seg_addresses[identifier][name] = address
+            seg_file_offsets[name] = file_offset
             size = MODULE_SIZE[name]
             max_prot, init_prot = MODULE_PROTECTION[name]
             flags = TEXT_SECTION_FLAGS if name == "__TEXT_EXEC" and words else 0
             sections = [
-                section_record(MODULE_SECTION[name], name, address, size, layout[name], flags=flags)
+                section_record(MODULE_SECTION[name], name, address, size, file_offset, flags=flags)
             ]
             extras = (extra_sections or {}).get(identifier, {}).get(name, ())
             for extra_name, extra_offset, extra_size in extras:
@@ -581,22 +679,42 @@ def collection(
                         name,
                         address + extra_offset,
                         extra_size,
-                        layout[name] + extra_offset,
+                        file_offset + extra_offset,
                     )
                 )
             commands += segment_command(
                 name,
                 address,
                 size,
-                layout[name],
+                file_offset,
                 size,
                 max_protection=max_prot,
                 initial_protection=init_prot,
                 sections=sections,
             )
+            custom_bytes = (segment_bytes or {}).get((identifier, name))
+            if custom_bytes is not None:
+                if len(custom_bytes) > size:
+                    raise ValueError(
+                        f"segment_bytes for {identifier} {name} is {len(custom_bytes):#x} bytes, "
+                        f"larger than {size:#x}"
+                    )
+                container.data[file_offset : file_offset + len(custom_bytes)] = custom_bytes
+        addresses["segments"][identifier] = dict(seg_addresses[identifier])
+        ncmds = 5
+        if linkinfo_slices and identifier in linkinfo_slices:
+            li_offset, li_size = linkinfo_slices[identifier]
+            commands += segment_command(
+                "__LINKINFO",
+                linkedit_vmaddr + li_offset,
+                li_size,
+                linkedit_start + li_offset,
+                li_size,
+            )
+            ncmds += 1
         slice_offset, slice_size = _linkedit_slice(linkedit_slices, identifier)
-        linkedit_address = COLLECTION_BASE + ROOT_SEGMENTS["__LINKEDIT"] + slice_offset + gap
-        linkedit_file_offset = ROOT_SEGMENTS["__LINKEDIT"] + slice_offset
+        linkedit_address = linkedit_vmaddr + slice_offset
+        linkedit_file_offset = linkedit_start + slice_offset
         commands += segment_command(
             "__LINKEDIT", linkedit_address, slice_size, linkedit_file_offset, slice_size
         )
@@ -610,7 +728,7 @@ def collection(
             placed = [
                 (
                     name,
-                    base + layout[segment] - layout["__TEXT"] + offset + _segment_gap(segment, gap),
+                    seg_addresses[identifier][segment] + offset,
                     MODULE_ORDINAL[segment],
                 )
                 for name, segment, offset in declared
@@ -628,11 +746,12 @@ def collection(
             addresses.setdefault("module_symbols", {})[identifier] = {
                 name: value for name, value, _ordinal in placed
             }
+            ncmds += 1
         container.set(
             base,
             mach_header(
                 MH_KEXT_BUNDLE,
-                5 + (1 if declared else 0),
+                ncmds,
                 len(commands),
                 subtype=CPU_SUBTYPE_ARM64E if arm64e else 0,
             )
@@ -640,7 +759,7 @@ def collection(
         )
         if words:
             packed = b"".join(struct.pack("<I", word) for word in words)
-            start = layout["__TEXT_EXEC"]
+            start = seg_file_offsets["__TEXT_EXEC"]
             container.data[start : start + len(packed)] = packed
         module_data_words = (data_words or {}).get(identifier, ())
         if module_data_words:
@@ -649,16 +768,18 @@ def collection(
                 raise ValueError(
                     f"{identifier} has more data words than fit before its kmod_info at +0x10"
                 )
-            start = layout["__DATA"]
+            start = seg_file_offsets["__DATA"]
             container.data[start : start + len(packed)] = packed
-        kmod = base + layout["__DATA"] - layout["__TEXT"] + 0x10 + gap
+        kmod = seg_addresses[identifier]["__DATA"] + 0x10
         container.set(kmod, _kmod_info(identifier, base))
         addresses["kmod"][identifier] = kmod
-        entries.append((identifier, base, layout["__TEXT"]))
+        entries.append((identifier, base, seg_file_offsets["__TEXT"]))
         addresses["bases"][identifier] = base
 
     starts: dict[str, dict[int, int]] = {}
-    for region, page, chunk in _chain_pages(sites, bases, gap):
+    for region, page, chunk in _chain_pages(
+        sites, seg_addresses, regions, gap, custom_layout=custom_layout
+    ):
         for index, item in enumerate(chunk):
             following = chunk[index + 1] if index + 1 < len(chunk) else None
             step = (following[0] - item[0]) // 4 if following else 0
@@ -667,12 +788,12 @@ def collection(
         starts.setdefault(region, {})[page] = chunk[0][0] % PAGE
     chained = chained_starts(
         [
-            (ROOT_SEGMENTS[region] + _region_gap(region, gap), 0, dict(pages))
+            (regions[region][0] - COLLECTION_BASE, 0, dict(pages))
             for region, pages in starts.items()
         ],
         pointer_format=pointer_format,
     )
-    chained_offset = ROOT_SEGMENTS["__LINKEDIT"] + 0x2000
+    chained_offset = linkedit_start + 0x2000
     container.data[chained_offset : chained_offset + len(chained)] = chained
 
     entries_payload = (
@@ -680,18 +801,13 @@ def collection(
         if info_entries is not None
         else default_entries(modules, addresses, personalities)
     )
-    container.set(
-        COLLECTION_BASE + ROOT_SEGMENTS["__PRELINK_INFO"] + _region_gap("__PRELINK_INFO", gap),
-        _prelink_info(entries_payload),
-    )
+    container.set(regions["__PRELINK_INFO"][0], _prelink_info(entries_payload))
     root_commands = bytearray()
-    for name, offset in ROOT_SEGMENTS.items():
-        address = COLLECTION_BASE + offset + _region_gap(name, gap)
-        size = ROOT_LINKEDIT_SIZE if name == "__LINKEDIT" else PAGE
+    for name, (address, offset, size) in regions.items():
         sections = (
             ()
             if name == "__LINKEDIT"
-            else (section_record(_root_section(name), name, address, PAGE, offset),)
+            else (section_record(_root_section(name), name, address, size, offset),)
         )
         root_commands += segment_command(
             name,
@@ -711,36 +827,30 @@ def collection(
         mach_header(MH_FILESET, len(ROOT_SEGMENTS) + 1 + len(entries), len(root_commands))
         + root_commands,
     )
-    addresses["kernel"] = {name: _moved(value, gap) for name, value, _section in kernel_symbols}
+    addresses["kernel"] = {name: value for name, value, _section in placed_kernel_symbols}
     addresses["collection_base"] = COLLECTION_BASE
-    addresses["regions"] = {
-        name: COLLECTION_BASE + offset + _region_gap(name, gap)
-        for name, offset in ROOT_SEGMENTS.items()
-    }
+    addresses["regions"] = {name: address for name, (address, _offset, _size) in regions.items()}
     return bytes(container.data), addresses
 
 
 def _chain_pages(
-    sites: Sequence[Site], bases: Mapping[str, int], gap: int = 0
+    sites: Sequence[Site],
+    seg_addresses: Mapping[str, Mapping[str, int]],
+    regions: Mapping[str, tuple[int, int, int]],
+    gap: int = 0,
+    *,
+    custom_layout: bool = False,
 ) -> Iterable[tuple[str, int, list[tuple[int, int, str]]]]:
     """Group sites by the root region and page that back them, lowest address first."""
     grouped: dict[tuple[str, int], list[tuple[int, int, str]]] = {}
     for site in sites:
-        layout = MODULE_LAYOUT[site.module]
-        address = (
-            bases[site.module]
-            + layout[site.segment]
-            - layout["__TEXT"]
-            + site.offset
-            + _segment_gap(site.segment, gap)
-        )
+        address = seg_addresses[site.module][site.segment] + site.offset
         region = _region_of(site.segment)
-        grouped.setdefault((region, address // PAGE), []).append(
-            (address, _moved(site.target, gap), site.module)
-        )
+        target = site.target if custom_layout else _moved(site.target, gap)
+        grouped.setdefault((region, address // PAGE), []).append((address, target, site.module))
     ordered = sorted(grouped.items(), key=lambda item: (ROOT_SEGMENTS[item[0][0]], item[0][1]))
     for (region, page), chunk in ordered:
-        base = COLLECTION_BASE + ROOT_SEGMENTS[region] + _region_gap(region, gap)
+        base = regions[region][0]
         yield region, page - base // PAGE, sorted(chunk)
 
 
@@ -922,6 +1032,7 @@ def scene(
     info_entries: Sequence[Mapping[str, Any]] | None = None,
     modules: Sequence[str] = ("com.example.alpha", "com.example.beta"),
     linkedit_slices: Mapping[str, tuple[int, int] | None] | None = None,
+    linkinfo_slices: Mapping[str, tuple[int, int]] | None = None,
     text_words: Mapping[str, Sequence[int]] | None = None,
     data_words: Mapping[str, Sequence[int]] | None = None,
     personalities: Mapping[str, Mapping[str, Any]] | None = None,
@@ -931,31 +1042,63 @@ def scene(
     slack: int = SLACK,
     gap: int = 0,
     extra_sections: Mapping[str, Mapping[str, Sequence[tuple[str, int, int]]]] | None = None,
+    region_sizes: Mapping[str, int] | None = None,
+    region_gaps: Mapping[str, int] | None = None,
+    module_offsets: Mapping[str, Mapping[str, int]] | None = None,
+    segment_bytes: Mapping[tuple[str, str], bytes] | None = None,
 ) -> Scene:
     """A kernel plus a collection, with one pointer site of each interesting kind by default.
 
     ``module_symbols`` gives a module of the collection symbols of its own, and ``native_symbols``
     replaces the native kernel's table; both default to the fixture's own, so a scene that names
-    neither is the same scene this fixture always built.  ``gap`` and ``extra_sections`` go to
-    :func:`collection`.
+    neither is the same scene this fixture always built.  ``gap``, ``extra_sections``,
+    ``region_sizes``, ``region_gaps``, ``module_offsets``, ``segment_bytes`` and
+    ``linkinfo_slices`` go to :func:`collection`.
     """
     if sites is None:
-        sites = (
-            Site(
-                "com.example.alpha",
-                "__DATA_CONST",
-                0x08,
-                module_address("com.example.alpha", "__TEXT", 0x10),
-            ),
-            Site(
-                "com.example.alpha",
-                "__DATA",
-                0x100,
-                module_address("com.example.beta", "__TEXT_EXEC", 0x18),
-            ),
-            Site("com.example.beta", "__DATA_CONST", 0x08, KERNEL_CODE + 0x08),
-            Site("com.example.beta", "__DATA", 0x100, KERNEL_CODE + 0x40),
-        )
+        if any(x is not None for x in (region_sizes, region_gaps, module_offsets)):
+            regions, _ = _layout_regions(gap, region_sizes, region_gaps)
+
+            def seg_addr(module: str, seg: str, offset: int) -> int:
+                region = _region_of(seg)
+                default_within = MODULE_LAYOUT[module][seg] - ROOT_SEGMENTS[region]
+                within = (module_offsets or {}).get(module, {}).get(seg, default_within)
+                return regions[region][0] + within + offset
+
+            kernel_code = regions["__TEXT_EXEC"][0]
+            sites = (
+                Site(
+                    "com.example.alpha",
+                    "__DATA_CONST",
+                    0x08,
+                    seg_addr("com.example.alpha", "__TEXT", 0x10),
+                ),
+                Site(
+                    "com.example.alpha",
+                    "__DATA",
+                    0x100,
+                    seg_addr("com.example.beta", "__TEXT_EXEC", 0x18),
+                ),
+                Site("com.example.beta", "__DATA_CONST", 0x08, kernel_code + 0x08),
+                Site("com.example.beta", "__DATA", 0x100, kernel_code + 0x40),
+            )
+        else:
+            sites = (
+                Site(
+                    "com.example.alpha",
+                    "__DATA_CONST",
+                    0x08,
+                    module_address("com.example.alpha", "__TEXT", 0x10),
+                ),
+                Site(
+                    "com.example.alpha",
+                    "__DATA",
+                    0x100,
+                    module_address("com.example.beta", "__TEXT_EXEC", 0x18),
+                ),
+                Site("com.example.beta", "__DATA_CONST", 0x08, KERNEL_CODE + 0x08),
+                Site("com.example.beta", "__DATA", 0x100, KERNEL_CODE + 0x40),
+            )
     collection_bytes, addresses = collection(
         sites=sites,
         pointer_format=pointer_format,
@@ -964,12 +1107,17 @@ def scene(
         info_entries=info_entries,
         modules=modules,
         linkedit_slices=linkedit_slices,
+        linkinfo_slices=linkinfo_slices,
         text_words=text_words,
         data_words=data_words,
         personalities=personalities,
         module_symbols=module_symbols,
         gap=gap,
         extra_sections=extra_sections,
+        region_sizes=region_sizes,
+        region_gaps=region_gaps,
+        module_offsets=module_offsets,
+        segment_bytes=segment_bytes,
     )
     return Scene(
         kernel=nat_kernel(marker=marker, slack=slack, symbols=native_symbols),

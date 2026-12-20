@@ -1,0 +1,118 @@
+From 2594960651908c64c0705c7574fcf0c336e0b026 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 20 Dec 2026 07:50:07 -0400
+Subject: [PATCH] bsd: dasd's lookup of the charging predictor is refused, as
+ its own profile refuses it (macOS route)
+
+On mains power dasd asks com.apple.OSIntelligence.charging how long the machine
+will stay plugged in.  ospredictiond declares that service and never opens it on
+macOS, so the question has no answer: asked by an unsandboxed program it waits
+for ever on a real Mac too.  There dasd is refused at once, since
+com.apple.dasd.sb ("deny default") does not name the service.  No profile is
+enforced here: dasd hung, and with it every program that submits a background
+task: axassetsd, so the voices of the speech synthesis, so Chess.
+
+The Sandbox stand-in answers launchd's check of that one lookup "refused".  It
+never grants anything.  dtvsblookup=0 turns it off.  Only in the macOS variant.
+---
+ bsd/kern/amfi_static.c | 77 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 77 insertions(+)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index a815997..8c84fbc 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -678,6 +678,80 @@ dtv_sb_check_answer(struct proc *p, user_addr_t arg)
+ 	}
+ 	return 1;
+ }
++
++/*
++ * A lookup Apple's own profile refuses, refused here too.
++ *
++ * No profile is enforced on these boards, so a daemon can ask a service its profile keeps from it
++ * ("(deny default)" and a list).  Most of the time it is answered and nothing is lost.  Not here:
++ * on a Mac that runs on mains power dasd asks com.apple.OSIntelligence.charging how long it will
++ * stay plugged in.  ospredictiond declares that service and never opens it on macOS, so the
++ * question waits for ever: the same call from an unsandboxed program waits for ever on a real Mac
++ * too (27.0.1, more than six minutes).  There dasd gets a refusal at once, because
++ * com.apple.dasd.sb does not name the service.  Here the whole scheduler of background work hung,
++ * and with it every program that submits a task (the voices of the speech synthesis, Chess).
++ *
++ * launchd asks before it hands out a service: sandbox_check_by_audit_token(token, "mach-lookup",
++ * SANDBOX_FILTER_GLOBAL_NAME, name), whose argument libsystem_sandbox 27.2.1 lays out as
++ *    0 the verdict's address (64 bits, not zero when refused)   8 the pid   16 the operation
++ *   24 the filter, 6 for a service's name                      32 the name
++ *
++ * It refuses, it never grants; dtvsblookup=0 turns it off.
++ */
++TUNABLE(int, dtv_sb_lookup_enabled, "dtvsblookup", 1);
++
++#define DTV_SB_FILTER_GLOBAL_NAME 6
++#define DTV_SB_OPERATION_LOOKUP   "mach-lookup"
++
++static const struct {
++	const char *process;
++	const char *service;
++} dtv_sb_lookup_refused[] = {
++	{ "dasd", "com.apple.OSIntelligence.charging" },
++};
++
++static int dtv_sb_lookup_announced;
++
++/* 1 when the lookup is refused (the verdict is written), 0 when the caller's answer stands. */
++static int
++dtv_sb_lookup_answer(user_addr_t arg)
++{
++	user_addr_t words[5];
++	char service[64];
++	char operation[sizeof(DTV_SB_OPERATION_LOOKUP) + 1];
++	char process[32] = "";
++	uint64_t verdict = 1;
++	size_t done;
++
++	if (dtv_sb_lookup_enabled == 0 || copyin(arg, words, sizeof(words)) != 0 ||
++	    words[0] == 0 || words[2] == 0 || words[3] != DTV_SB_FILTER_GLOBAL_NAME ||
++	    copyinstr(words[4], service, sizeof(service), &done) != 0) {
++		return 0;
++	}
++	for (size_t i = 0; i < sizeof(dtv_sb_lookup_refused) / sizeof(dtv_sb_lookup_refused[0]); i++) {
++		if (strcmp(service, dtv_sb_lookup_refused[i].service) != 0) {
++			continue;
++		}
++		if (copyinstr(words[2], operation, sizeof(operation), &done) != 0 ||
++		    strcmp(operation, DTV_SB_OPERATION_LOOKUP) != 0) {
++			return 0;
++		}
++		proc_name((pid_t)(int32_t)words[1], process, sizeof(process));
++		if (strcmp(process, dtv_sb_lookup_refused[i].process) != 0) {
++			continue;
++		}
++		if (copyout(&verdict, words[0], sizeof(verdict)) != 0) {
++			return 0;
++		}
++		if (!dtv_sb_lookup_announced) {
++			dtv_sb_lookup_announced = 1;
++			printf("dtv: the lookup of %s by %s refused, as its profile does (dtvsblookup)\n",
++			    service, process);
++		}
++		return 1;
++	}
++	return 0;
++}
+ #endif
+ 
+ static uint64_t amfi_static_sandbox_seen;
+@@ -699,6 +773,9 @@ amfi_static_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		if (dtv_sb_check_answer(p, arg)) {
+ 			return 0;
+ 		}
++		if (dtv_sb_lookup_answer(arg)) {
++			return 0;
++		}
+ 		return dtv_rootless_syscall(p, call, arg);
+ #endif
+ 	case 4:         /* container path (audit token / pid) */
+-- 
+2.52.0
+

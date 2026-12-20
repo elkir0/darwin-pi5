@@ -65,7 +65,6 @@
  * __TEXT is empty (ADR 0020).
  */
 #include "IOBlockStorageDevice.h"
-#include "DtvMediaIcon.h"
 
 #include "dtv_nvme.h"
 #include "dtv_nvme_platform.h"
@@ -960,7 +959,6 @@ void DtvNVMe::bringUp()
 	      (unsigned long long)fBounceBlocks);
 	/* In the power plane, so that systemWillShutdown comes at a power off. */
 	joinPMtree(this);
-	dtv_media_icon_standard(this);
 	registerService();
 	return;
 

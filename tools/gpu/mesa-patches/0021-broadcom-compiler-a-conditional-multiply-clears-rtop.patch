@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Sun, 20 Dec 2026 14:40:00 -0400
+Subject: [PATCH 21/21] broadcom/compiler: a conditional multiply clears RTOP too
+
+A 32-bit multiply is MULTOP, which leaves the cross products in RTOP, and
+UMUL24, which adds them and clears RTOP. When its result goes straight into a
+NIR register inside non-uniform control flow, ntq_store_def() put the
+condition of the execution mask on the UMUL24 itself. MULTOP has none, so in the
+channels that were masked out RTOP kept its value, and the next UMUL24_RTOP0,
+the 24-bit multiply that counts on RTOP being zero, added it shifted by 24.
+That can be a multiply of the next batch of threads.
+
+Seen on the Pi 5 (V3D 7.1.10.2) with a 64-bit multiply by 3 in one side of an
+if, whose high half is made of 24-bit multiplies: 4 results of 256 one too high.
+Softpipe and the same multiply outside of an if are right.
+
+The multiply now runs in all channels, and a conditional MOV stores it, as is
+already done after the signals that cannot have a condition.
+
+Generated-by: LLM
+---
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -862,10 +862,17 @@
+                 /* If the previous instruction can't be predicated for
+                  * the store into the nir_register, then emit a MOV
+                  * that can be.
++                 *
++                 * The UMUL24 of a 32-bit multiply is one of those: it adds
++                 * RTOP, which the MULTOP before it set in every channel, and
++                 * clears it, but only where its condition holds. In the other
++                 * channels the next UMUL24_RTOP0 would add what was left.
+                  */
+                 if (is_reused_uniform ||
+                     (vir_in_nonuniform_control_flow(c) &&
+-                     is_ld_signal(&c->defs[last_inst->dst.index]->qpu.sig))) {
++                     (is_ld_signal(&c->defs[last_inst->dst.index]->qpu.sig) ||
++                      (last_inst->qpu.type == V3D_QPU_INSTR_TYPE_ALU &&
++                       last_inst->qpu.alu.mul.op == V3D_QPU_M_UMUL24)))) {
+                         result = vir_MOV(c, result);
+                         last_inst = c->defs[result.index];
+                 }

@@ -363,8 +363,16 @@ class Board:
     offsets into ``soc_base``, not absolute addresses; a ``soc_base`` of 0
     would mean "no SoC" to XNU, which then finds no console.
 
+    ``product_name`` is the name "About This Mac" shows for the machine and
+    ``soc_name`` the name it shows for its chip: /product's product-name,
+    product-description and product-soc-name.  The loader fills the revision
+    of the board into the "Rev 1.x" of the first two, in place
+    (bootloader/src/adt.c), which is why the placeholder has the length of
+    the real thing.
+
     ``timebase_hz`` is a placeholder in the tree: the bootloader replaces
-    ``timebase-frequency`` with ``CNTFRQ_EL0`` before starting the kernel.
+    ``timebase-frequency`` with the rate of the counter before starting the kernel:
+    the 24 MHz it sets on the Pi 5, else ``CNTFRQ_EL0`` (``bootloader/src/counter.c``).
 
     ``uart_spi`` is the shared peripheral interrupt of the console, as the
     device tree of the machine numbers it: the controller takes it as 32 plus
@@ -401,6 +409,8 @@ class Board:
 
     compatible: str
     model: str
+    product_name: str
+    soc_name: str
     soc_base: int
     soc_size: int
     uart_reg: tuple[int, int]
@@ -423,6 +433,10 @@ class Board:
 PI5 = Board(
     compatible="brcm,bcm2712",
     model="Raspberry Pi 5 Model B",
+    # What "About This Mac" shows; the loader fills "1.x" with the revision of
+    # the board the firmware's tree names, in place (bootloader/src/adt.c).
+    product_name="Raspberry Pi 5 (Model B, Rev 1.x)",
+    soc_name="Broadcom BCM2712",
     soc_base=0x107C000000,
     soc_size=0x04000000,
     uart_reg=(0x001001000, 0x200),
@@ -477,6 +491,8 @@ PI5 = Board(
 QEMU_VIRT = Board(
     compatible="linux,dummy-virt",
     model="QEMU virt machine",
+    product_name="QEMU virt machine",
+    soc_name="QEMU",
     soc_base=0x08000000,
     soc_size=0x02000000,
     uart_reg=(0x01000000, 0x1000),
@@ -1007,7 +1023,21 @@ def build_adt(
     # data mode property: 19" when it does not exist (ENODEV), while a property it reads
     # there, ephemeral-data-mode, may be missing.  The identity of the product goes in it
     # when a boot asks for it (docs/research/2026-12-06-ios-sweet-notes.md, section 5).
-    root.child("product")
+    #
+    # sub-product-type is what MobileGestalt answers to ProductTypeDescForAnalytics ("Mac16,1"
+    # on a MacBook Pro of 2024).  apsd of macOS 27.2.1 puts the answer in a dictionary without
+    # looking at it: with none it aborts, every ten seconds, and whoever waits for the push
+    # service waits for ever (gamed, so the window of Chess).  The board's own name, as /model.
+    #
+    # product-name and product-description are the name "About This Mac" shows on a Mac
+    # ("MacBook Pro (14-inch, Nov 2024)"), product-soc-name its chip ("Apple M4"); the loader
+    # fills the "Rev 1.x" of the first two with the revision of the board, in place, which is
+    # why the placeholder has the length of the real thing.
+    product = root.child("product")
+    product.prop("sub-product-type", board.model)
+    product.prop("product-name", board.product_name)
+    product.prop("product-description", board.product_name)
+    product.prop("product-soc-name", board.soc_name)
 
     chosen = root.child("chosen")
     chosen.prop("dram-base", u64(dram_base))

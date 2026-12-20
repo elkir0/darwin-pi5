@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Sun, 20 Dec 2026 08:40:00 -0400
+Subject: [PATCH 19/19] v3d: say that a shader reads the base instance
+
+A vertex shader of this compiler that reads the base instance takes it from the
+VPM, between the instance and the vertex number (ntq_setup_vs_inputs), and the
+shader state record has a bit that makes the hardware put it there, for the
+coordinate and for the vertex shader. v3dv sets both bits. The Gallium driver
+set neither: the shader read the next value of its input, a vertex attribute,
+as the base instance, and what it indexed with it was anywhere.
+
+GL does not show it here: gl_InstanceID leaves the base out, and gl_BaseInstance
+is of an extension this driver does not expose. Metal's [[instance_id]] counts
+from the base, so every instanced draw of libdtv-air reads both. The pieces of
+Apple's Chess fetched their matrices at addresses of no buffer (MMU violations
+of the L2T client) and its window stayed black.
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -563,10 +563,14 @@
+                                 v3d->prog.cs->prog_data.vs->uses_vid;
+                         shader.instance_id_read_by_coordinate_shader =
+                                 v3d->prog.cs->prog_data.vs->uses_iid;
++                        shader.base_instance_id_read_by_coordinate_shader =
++                                v3d->prog.cs->prog_data.vs->uses_biid;
+                         shader.vertex_id_read_by_vertex_shader =
+                                 v3d->prog.vs->prog_data.vs->uses_vid;
+                         shader.instance_id_read_by_vertex_shader =
+                                 v3d->prog.vs->prog_data.vs->uses_iid;
++                        shader.base_instance_id_read_by_vertex_shader =
++                                v3d->prog.vs->prog_data.vs->uses_biid;
+                 }
+                 return;
+         }
+@@ -692,10 +696,14 @@
+                         v3d->prog.cs->prog_data.vs->uses_vid;
+                 shader.instance_id_read_by_coordinate_shader =
+                         v3d->prog.cs->prog_data.vs->uses_iid;
++                shader.base_instance_id_read_by_coordinate_shader =
++                        v3d->prog.cs->prog_data.vs->uses_biid;
+                 shader.vertex_id_read_by_vertex_shader =
+                         v3d->prog.vs->prog_data.vs->uses_vid;
+                 shader.instance_id_read_by_vertex_shader =
+                         v3d->prog.vs->prog_data.vs->uses_iid;
++                shader.base_instance_id_read_by_vertex_shader =
++                        v3d->prog.vs->prog_data.vs->uses_biid;
+ 
+ #if V3D_VERSION == 42
+                 shader.address_of_default_attribute_values =
+-- 
+2.50.1

@@ -48,6 +48,7 @@
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
+#include "nir_format_convert.h"
 #include "nir_air.h"
 #include "nir_serialize.h"
 
@@ -583,6 +584,20 @@ w16_moves(const nir_alu_instr *alu, unsigned src)
    return alu->op == nir_op_mov || nir_op_is_vec(alu->op) || (alu->op == nir_op_bcsel && src > 0);
 }
 
+/* the intrinsics that calculate with their operand and have no type index to say so */
+static enum w16_kind
+w16_computes(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ddx: case nir_intrinsic_ddx_coarse: case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddy: case nir_intrinsic_ddy_coarse: case nir_intrinsic_ddy_fine:
+      return W16_FLOAT;
+   default:
+      return nir_intrinsic_has_reduction_op(intr)
+                ? w16_kind_of(nir_op_infos[nir_intrinsic_reduction_op(intr)].output_type) : W16_NONE;
+   }
+}
+
 /* what makes the value */
 static enum w16_kind
 w16_made(nir_def *def)
@@ -602,6 +617,8 @@ w16_made(nir_def *def)
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(p);
       if (intr->intrinsic == nir_intrinsic_load_deref)
          return w16_kind_of(nir_get_nir_type_for_glsl_type(nir_src_as_deref(intr->src[0])->type));
+      if (w16_computes(intr) != W16_NONE)
+         return w16_computes(intr);
       return nir_intrinsic_has_dest_type(intr) ? w16_kind_of(nir_intrinsic_dest_type(intr)) : W16_NONE;
    }
    default:
@@ -635,6 +652,8 @@ w16_read(nir_src *src)
          return src == &intr->src[1]
                    ? w16_kind_of(nir_get_nir_type_for_glsl_type(nir_src_as_deref(intr->src[0])->type))
                    : W16_NONE;
+      if (src == &intr->src[0] && w16_computes(intr) != W16_NONE)
+         return w16_computes(intr);
       return nir_intrinsic_has_src_type(intr) && src == &intr->src[0]
                 ? w16_kind_of(nir_intrinsic_src_type(intr)) : W16_NONE;
    }
@@ -655,7 +674,8 @@ w16_find(unsigned *of, unsigned i)
  * Which 16-bit values are integers: the result is a set of them, by def index. NIR does not say, and a
  * widened half and a widened integer are different bits, so the two ends of every move have to agree.
  * The values joined by moves and phis make one group, and a group is one kind: what makes its members,
- * a number if they differ; failing that what reads them; failing that a number. Where an operation
+ * a number if they differ; failing that what reads them; failing that an integer, as a value that only
+ * goes from memory to memory has to keep its bits, a NaN's too. Where an operation
  * makes or reads a member as the other kind -- as_type<half>(ushort), or a half's sign taken with an
  * iand -- a `mov` is put between them and listed in `casts`: there widen_16bit changes the bits.
  */
@@ -710,7 +730,7 @@ w16_kinds(nir_function_impl *impl, void *mem, struct set *casts)
          unsigned g = w16_find(of, def->index);
          bool is_int = made[g] & (1u << W16_FLOAT) ? false
                        : made[g] & (1u << W16_INT) ? true
-                       : read[g] & (1u << W16_FLOAT) ? false : (read[g] & (1u << W16_INT)) != 0;
+                       : !(read[g] & (1u << W16_FLOAT));
          const enum w16_kind kind = is_int ? W16_INT : W16_FLOAT, own = w16_made(def);
          nir_def *group = def;
 
@@ -780,6 +800,30 @@ w16_load(nir_builder *b, nir_intrinsic_instr *intr, bool as_int)
    return nir_vec(b, c, intr->def.num_components);
 }
 
+/* `to` stands for `from` from here on: it takes its number, under which widen_16bit has written down the
+ * width and the kind. Without it whatever read a value this pass had replaced no longer knew that it was
+ * narrow: a short out of a buffer was never sign-extended, so -1 was 65535, and two halves packed into a
+ * word went in as the low 16 bits of the float32s they had become. */
+static void
+w16_stands_for(nir_def *to, nir_def *from)
+{
+   unsigned number = to->index;
+   to->index = from->index;
+   from->index = number;
+}
+
+/* the bits a widened value is in memory, for its store */
+static nir_def *
+w16_bits(nir_builder *b, nir_def *x, bool is_int)
+{
+   if (is_int)
+      return x;
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < x->num_components; i++)
+      c[i] = nir_pack_half_2x16(b, nir_vec2(b, nir_channel(b, x, i), nir_imm_float(b, 0)));
+   return nir_vec(b, c, x->num_components);
+}
+
 static nir_alu_type
 w16_type32(nir_alu_type t)
 {
@@ -840,28 +884,31 @@ widen_16bit(nir_shader *nir)
                                               0xffff)
                                : nir_channel(&b, nir_unpack_half_2x16(&b, v), 0);
                   }
-                  nir_def_replace(&alu->def, nir_vec(&b, c, x->num_components));
+                  r = nir_vec(&b, c, x->num_components);
+                  w16_stands_for(r, def);
+                  nir_def_replace(&alu->def, r);
                   progress = true;
                   break;
                }
                switch (alu->op) {
                case nir_op_f2f16:
-                  r = sw ? x : w16_quantize(&b, x);
+                  r = sw ? nir_mov(&b, x) : w16_quantize(&b, x);
                   break;
+               /* (a copy: what comes out is 32 bits wide, and x stays known as narrow) */
                case nir_op_f2f32:
                   if (sw)
-                     r = x;
+                     r = nir_mov(&b, x);
                   break;
                case nir_op_u2u8: case nir_op_u2u16: case nir_op_i2i8: case nir_op_i2i16:
                   /* to a narrower or the same width: the low bits; to a wider one: as it is */
-                  r = sw && sw <= dw ? x
+                  r = sw && sw <= dw ? nir_mov(&b, x)
                                      : nir_iand_imm(&b, sw ? x : nir_u2u32(&b, x), BITFIELD_MASK(dw));
                   if (sw && sw < dw && (alu->op == nir_op_i2i8 || alu->op == nir_op_i2i16))
                      r = nir_iand_imm(&b, w16_sext(&b, x, sw), BITFIELD_MASK(dw));
                   break;
                case nir_op_u2u32:
                   if (sw)
-                     r = x;
+                     r = nir_mov(&b, x);
                   break;
                /* a half of a word (what nir_lower_pack makes of a narrow load out of a wider
                 * one): its bits, or the half they are where what reads it reads a float --
@@ -895,15 +942,24 @@ widen_16bit(nir_shader *nir)
                case nir_op_u2f16: case nir_op_u2f32:
                   if (alu->op == nir_op_u2f16 || sw)
                      r = nir_u2f32(&b, sw ? x : nir_u2u32(&b, x));
+                  if (alu->op == nir_op_u2f16)
+                     r = w16_quantize(&b, r);
                   break;
                case nir_op_i2f16: case nir_op_i2f32:
                   if (alu->op == nir_op_i2f16 || sw)
                      r = nir_i2f32(&b, sw ? w16_sext(&b, x, sw) : nir_i2i32(&b, x));
+                  if (alu->op == nir_op_i2f16)
+                     r = w16_quantize(&b, r);
                   break;
                case nir_op_f2u8: case nir_op_f2u16: case nir_op_f2i8: case nir_op_f2i16:
                   r = nir_iand_imm(&b, alu->op == nir_op_f2u8 || alu->op == nir_op_f2u16 ? nir_f2u32(&b, x)
                                                                                          : nir_f2i32(&b, x),
                                    BITFIELD_MASK(dw));
+                  break;
+               /* (nir_opt_algebraic makes it of the comparison air_intrinsics.c writes) */
+               case nir_op_uadd_sat:
+                  if (dw)
+                     r = nir_umin_imm(&b, nir_iadd(&b, x, nir_ssa_for_alu_src(&b, alu, 1)), BITFIELD_MASK(dw));
                   break;
                case nir_op_b2f16:
                   r = nir_b2f32(&b, x);
@@ -951,6 +1007,8 @@ widen_16bit(nir_shader *nir)
                   break;
                }
                if (r) {
+                  if (dw)
+                     w16_stands_for(r, def);
                   nir_def_replace(&alu->def, r);
                   progress = true;
                   break;
@@ -983,6 +1041,7 @@ widen_16bit(nir_shader *nir)
                      b.cursor = nir_after_instr(instr);
                      nir_def *m = nir_iand_imm(&b, &alu->def, BITFIELD_MASK(dw));
                      nir_def_rewrite_uses_after(&alu->def, m);
+                     w16_stands_for(m, &alu->def);
                      break;
                   }
                   default:
@@ -1002,7 +1061,9 @@ widen_16bit(nir_shader *nir)
                          : as_int ? nir_const_value_for_uint(lc->value[i].u16, 32)
                                   : nir_const_value_for_float(_mesa_half_to_float(lc->value[i].u16), 32);
                b.cursor = nir_before_instr(instr);
-               nir_def_replace(def, nir_build_imm(&b, def->num_components, 32, v));
+               nir_def *wide = nir_build_imm(&b, def->num_components, 32, v);
+               w16_stands_for(wide, def);
+               nir_def_replace(def, wide);
                progress = true;
                break;
             }
@@ -1027,8 +1088,41 @@ widen_16bit(nir_shader *nir)
                if (dw && (intr->intrinsic == nir_intrinsic_load_ubo ||
                           intr->intrinsic == nir_intrinsic_load_ssbo)) {
                   b.cursor = nir_before_instr(instr);
-                  nir_def_replace(def, w16_load(&b, intr, BITSET_TEST(is_int, def->index)));
+                  nir_def *wide = w16_load(&b, intr, BITSET_TEST(is_int, def->index));
+                  w16_stands_for(wide, def);
+                  nir_def_replace(def, wide);
                   progress = true;
+                  break;
+               }
+               /* The memory a driver reads and writes itself keeps its narrow access, with the value
+                * widened after a load and narrowed before a store. A store whose value only got wider
+                * wrote a half4 as 16 bytes, over what follows it. */
+               if (dw && (intr->intrinsic == nir_intrinsic_load_shared ||
+                          intr->intrinsic == nir_intrinsic_load_scratch)) {
+                  b.cursor = nir_after_instr(instr);
+                  nir_def *wide = nir_u2u32(&b, def);
+                  if (!BITSET_TEST(is_int, def->index)) {
+                     nir_def *c[NIR_MAX_VEC_COMPONENTS];
+                     for (unsigned i = 0; i < def->num_components; i++)
+                        c[i] = nir_channel(&b, nir_unpack_half_2x16(&b, nir_channel(&b, wide, i)), 0);
+                     wide = nir_vec(&b, c, def->num_components);
+                  }
+                  nir_def_rewrite_uses_after(def, wide);
+                  w16_stands_for(wide, def);
+                  progress = true;
+                  break;
+               }
+               if (intr->intrinsic == nir_intrinsic_store_ssbo ||
+                   intr->intrinsic == nir_intrinsic_store_shared ||
+                   intr->intrinsic == nir_intrinsic_store_scratch) {
+                  nir_def *v = intr->src[0].ssa;
+                  unsigned vw = WIDTH(v);
+                  if (vw) {
+                     b.cursor = nir_before_instr(instr);
+                     v = w16_bits(&b, v, BITSET_TEST(is_int, v->index));
+                     nir_src_rewrite(&intr->src[0], nir_u2uN(&b, v, vw));
+                     progress = true;
+                  }
                   break;
                }
                if (dw) {
@@ -1099,6 +1193,39 @@ constant_data_to_ubo(nir_shader *nir)
                                               nir_metadata_control_flow, NULL);
    nir->info.num_ubos = MAX2(nir->info.num_ubos, AIR_CONSTANT_DATA_UBO + 1);
    return progress;
+}
+
+/* And as the uniforms of GL's default block, for V3D: its compiler has no load_constant either (an abort),
+ * and slot 31 is taken there, as it has Metal's buffer n at n + 1. Slot 0 is what that leaves free: the
+ * default block, which nothing else here uses (bind_stage). The driver takes its offsets for vec4s
+ * (v3d_nir_lower_uniform_offset_to_bytes), so a load takes the vec4 and picks its word. */
+static nir_def *
+constant_word(nir_builder *b, nir_def *byte)
+{
+   nir_def *vec4 = nir_load_uniform(b, 4, 32, nir_ushr_imm(b, byte, 4), .base = 0,
+                                    .range = DIV_ROUND_UP(b->shader->constant_data_size, 16),
+                                    .dest_type = nir_type_uint32);
+   return nir_vector_extract(b, vec4, nir_iand_imm(b, nir_ushr_imm(b, byte, 2), 3));
+}
+
+static bool
+constant_data_to_uniforms_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_constant)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   unsigned bits = intr->def.bit_size, n = intr->def.num_components;
+   nir_def *at = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
+   nir_def *c[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned k = 0; k < n; k++) {
+      nir_def *byte = nir_iadd_imm(b, at, k * bits / 8);
+      nir_def *word = constant_word(b, byte);
+      c[k] = bits == 64 ? nir_pack_64_2x32_split(b, word, constant_word(b, nir_iadd_imm(b, byte, 4)))
+           : bits == 32 ? word
+           : nir_u2uN(b, nir_ushr(b, word, nir_ishl_imm(b, nir_iand_imm(b, byte, 3), 3)), bits);
+   }
+   nir_def_replace(&intr->def, nir_vec(b, c, n));
+   return true;
 }
 
 static bool
@@ -1485,6 +1612,73 @@ declare_system_values(nir_shader *nir)
    }
 }
 
+static bool
+has_64bit_values(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (def && def->bit_size == 64)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* 64-bit integers on a GPU that has none. V3D has no 64-bit ALU; Mesa's GL front end lowers them before
+ * the driver sees the shader, and nothing on this path did, so the first one reached the v3d compiler,
+ * which has no case for it and calls abort(): the process that had asked for the pipeline died
+ * ("Unknown NIR ALU inst: u2u64", found with Project Malum's shader tests).
+ *
+ * With every option bit, as Mesa's Vulkan driver for the same GPU has it (v3dv_pipeline.c): the Gallium
+ * driver's own table leaves out the saturating additions, the extracts and find_lsb. That table is shared
+ * and constant, so the pass sees a copy of it. nir_lower_int64 knows only some of the operations:
+ * nir_opt_algebraic rewrites the others (a rotate, a saturating add, hadd) under the same bits, into 64-bit
+ * ones again, hence the loop. The loads and stores of 64 bits that stay are split by the v3d compiler. */
+static void
+lower_int64(nir_shader *nir)
+{
+   const struct nir_shader_compiler_options *driver = nir->options;
+   struct nir_shader_compiler_options all = *driver;
+   bool progress;
+
+   if (!has_64bit_values(nir))
+      return;
+   all.lower_int64_options = (nir_lower_int64_options)~0;
+   nir->options = &all;
+   do {
+      progress = false;
+      NIR_PASS(progress, nir, nir_lower_int64);
+      NIR_PASS(progress, nir, nir_lower_64bit_phis);
+      NIR_PASS(progress, nir, nir_lower_pack);
+      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_opt_copy_prop);
+      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(progress, nir, nir_opt_dce);
+   } while (progress);
+   nir->options = driver;
+}
+
+/* RWA_LOWER_INT64=1: softpipe runs the code lower_int64 makes instead of its own 64-bit instructions, so
+ * that the arithmetic the Pi's GPU will do can be checked on a machine without one (tests/test_air_int64.py).
+ * The options stay changed here: with softpipe's, its optimiser makes 64-bit additions out of the pairs of
+ * 32-bit ones again. */
+static void
+lower_int64_if_asked(nir_shader *nir)
+{
+   static struct nir_shader_compiler_options all;
+   const char *v = getenv("RWA_LOWER_INT64");
+
+   if (!v || strcmp(v, "1"))
+      return;
+   lower_int64(nir);
+   all = *nir->options;
+   all.lower_int64_options = (nir_lower_int64_options)~0;
+   nir->options = &all;
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -1513,13 +1707,14 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       NIR_PASS(_, nir, constant_data_to_ubo);
       NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes,
                &(nir_lower_mem_access_bit_sizes_options){
-                  .callback = sw_mem_access_size_align, .modes = nir_var_mem_ssbo,
+                  .callback = sw_mem_access_size_align, .modes = nir_var_mem_ssbo | nir_var_mem_shared,
                   .may_lower_unaligned_stores_to_atomics = true });
       /* (its byte of a dword comes out as unpack_32_4x8, which widen_16bit does not take
        * apart: to shifts and masks first) */
       NIR_PASS(_, nir, nir_lower_pack);
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
+      lower_int64_if_asked(nir);
       NIR_PASS(_, nir, widen_16bit);
       /* nor a fused multiply-add: TGSI's MAD is not one, and nir_to_tgsi has no case for ffma
        * ("Unknown NIR opcode: ffma", QuartzCore's simple_rim_lpf): split, as for llvmpipe below */
@@ -1546,9 +1741,13 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
        * pixel 00000000 after it (logs/uart_20261208-154313.log, dtvmetal_sync=1) -- where softpipe
        * drew the boot screen from the same shaders widened. Widened the same way here, and without
        * ffma, which v3d has no case for and no lowering option asking to split. */
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, constant_data_to_uniforms_instr,
+               nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_lower_pack);
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
+      /* (before widen_16bit, which then finds the 16-bit results of 64-bit values as any others) */
+      lower_int64(nir);
       NIR_PASS(_, nir, widen_16bit);
       NIR_PASS(_, nir, nir_shader_alu_pass, lp_split_ffma, nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -2645,6 +2844,27 @@ format_is_depth_stencil(enum pipe_format f)
 }
 
 /*
+ * THE 8-BIT FORMATS THE IMAGE UNIT DOES NOT HAVE, written as the one it has.
+ *
+ * Metal lets a kernel write BGRA8Unorm on every GPU and the _sRGB formats from Apple2 on, with the encoding done by
+ * the store. The V3D's image unit does neither: the driver refuses B8G8R8A8_UNORM as a shader image ("maybe we can
+ * implement a swizzle-on-writes", v3d_screen.c) and has no sRGB store, since OpenGL has none. Both are four bytes a
+ * texel like R8G8B8A8_UNORM, so the image is bound as that and the shader does the rest: red and blue change places,
+ * and the colour (not the alpha) is encoded before a store and decoded after a load. MetalPerformanceShaders' Gaussian
+ * blur wants it for Chess, whose reflection is a BGRA8Unorm_sRGB texture.
+ *
+ * Only where the library writes the format into the shader (rwa_device::format_images): softpipe packs by the bound
+ * format by itself. Any other format is returned as it is.
+ */
+static enum pipe_format
+image_unit_format(enum pipe_format format, bool *swap, bool *srgb)
+{
+   *swap = format == PIPE_FORMAT_B8G8R8A8_UNORM || format == PIPE_FORMAT_B8G8R8A8_SRGB;
+   *srgb = format == PIPE_FORMAT_R8G8B8A8_SRGB || format == PIPE_FORMAT_B8G8R8A8_SRGB;
+   return *swap || *srgb ? PIPE_FORMAT_R8G8B8A8_UNORM : format;
+}
+
+/*
  * The format a texture of `want` is really made in. One case differs: MTLPixelFormatStencil8 on a GPU that has no
  * stencil of its own. V3D tests the stencil of S8_UINT_Z24_UNORM and of Z32_FLOAT_S8X24_UINT and takes no S8_UINT
  * (v3d_screen_is_format_supported), so Core Image, which wants one for the icons it draws, had none (Q180). It gets
@@ -3074,11 +3294,11 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * depth format would be declined with a sentence about the GPU that is really about
     * the question.
     *
-    * MTLTextureUsageShaderWrite on one is refused rather than dropped: Metal has no
-    * depth format a shader stores to and Gallium has no image binding for one, so the
-    * texture could only be bound where it would not be written -- which is the shape of
-    * failure this library exists to avoid. With usage 0, Metal's "assume anything", the
-    * write is simply not assumed.
+    * MTLTextureUsageShaderWrite on one is dropped, with usage 0 and without: Metal has no depth format a shader
+    * stores to, so the flag promises nothing, and Metal makes the texture all the same. It was refused here until
+    * Apple's Chess asked MTKView for a depth texture of usage 7 (read, write, render target): it got none, and
+    * every draw of its window was dropped for want of a depth attachment. A shader that did declare a store to one
+    * is refused when it is bound (check_bindings), where the store is.
     */
    /* A multisample texture is the other kind a shader cannot store to, and both sides
     * say so. Metal's MSL has no writable multisample texture at all -- texture2d_ms
@@ -3101,12 +3321,6 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       write = false;
 
    bool depth_stencil = format_is_depth_stencil(fmt->pipe);
-   if (depth_stencil && (usage & RWA_USAGE_SHADER_WRITE)) {
-      say(why, why_size, "a %s of %s with MTLTextureUsageShaderWrite: no shader stores to "
-                         "a depth or stencil texture, in Metal or on this GPU, so there is "
-                         "no binding this could be given", type_name, fmt->name);
-      return NULL;
-   }
    if (depth_stencil)
       write = false;
 
@@ -3161,8 +3375,14 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
     * is (softpipe/sp_screen.c: "if (sample_count > 1) return false", and
     * caps->fake_sw_msaa, which asks the frontend to pretend with one sample).
     */
+   /* (a written image of a format the image unit has not is bound as another: the driver is asked about that one) */
+   bool swap = false, srgb = false;
+   enum pipe_format stored = device->format_images ? image_unit_format(made, &swap, &srgb) : made;
+   unsigned asked = bind & ~(stored != made ? PIPE_BIND_SHADER_IMAGE : 0);
    if (!device->screen->is_format_supported(device->screen, made, target,
-                                            query_samples, query_samples, bind)) {
+                                            query_samples, query_samples, asked) ||
+       (asked != bind && !device->screen->is_format_supported(device->screen, stored, target, query_samples,
+                                                              query_samples, PIPE_BIND_SHADER_IMAGE))) {
       char ms[48] = "";
       if (query_samples)
          snprintf(ms, sizeof(ms), " of %u samples per texel", query_samples);
@@ -5025,6 +5245,41 @@ image_intrinsic_takes_format(nir_intrinsic_op op)
    }
 }
 
+/* One image intrinsic of a format the image unit has not: the value it stores or loads, converted. */
+static void
+convert_image_texel(nir_builder *b, nir_intrinsic_instr *intr, bool swap, bool srgb)
+{
+   static const unsigned bgra[4] = { 2, 1, 0, 3 };
+   bool store = intr->intrinsic == nir_intrinsic_image_store;
+   bool load = intr->intrinsic == nir_intrinsic_image_load;
+
+   if (!store && !load)
+      return;
+   b->cursor = store ? nir_before_instr(&intr->instr) : nir_after_instr(&intr->instr);
+
+   nir_def *texel = store ? nir_pad_vec4(b, intr->src[3].ssa) : &intr->def;
+   if (load && texel->num_components != 4)
+      return;   /* (the frontend always loads four) */
+   if (texel->bit_size != 32)
+      texel = nir_f2f32(b, texel);
+   if (srgb) {
+      nir_def *rgb = nir_trim_vector(b, texel, 3);
+      rgb = store ? nir_format_linear_to_srgb(b, nir_fsat(b, rgb)) : nir_format_srgb_to_linear(b, rgb);
+      texel = nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1), nir_channel(b, rgb, 2),
+                       nir_channel(b, texel, 3));
+   }
+   if (swap)
+      texel = nir_swizzle(b, texel, bgra, 4);
+   if (store) {
+      nir_src_rewrite(&intr->src[3], texel);
+      nir_intrinsic_set_src_type(intr, nir_type_float32);
+   } else {
+      if (intr->def.bit_size != 32)
+         texel = nir_f2fN(b, texel, intr->def.bit_size);
+      nir_def_rewrite_uses_after(&intr->def, texel);
+   }
+}
+
 static void
 format_images_for(nir_shader *cs, const enum pipe_format formats[RWA_MAX_TEXTURES],
                   struct rwa_device *device, const char *entry)
@@ -5032,8 +5287,11 @@ format_images_for(nir_shader *cs, const enum pipe_format formats[RWA_MAX_TEXTURE
    bool said = false;
 
    nir_foreach_function_impl(impl, cs) {
+      nir_builder b = nir_builder_create(impl);
+      bool converted = false;
+
       nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
+         nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
@@ -5047,7 +5305,12 @@ format_images_for(nir_shader *cs, const enum pipe_format formats[RWA_MAX_TEXTURE
             enum pipe_format format = constant && index < RWA_MAX_TEXTURES ? formats[index]
                                                                            : PIPE_FORMAT_NONE;
             if (format != PIPE_FORMAT_NONE) {
-               nir_intrinsic_set_format(intr, format);
+               bool swap, srgb;
+               nir_intrinsic_set_format(intr, image_unit_format(format, &swap, &srgb));
+               if (swap || srgb) {
+                  convert_image_texel(&b, intr, swap, srgb);
+                  converted = true;
+               }
                continue;
             }
 
@@ -5075,6 +5338,7 @@ format_images_for(nir_shader *cs, const enum pipe_format formats[RWA_MAX_TEXTURE
                        device->screen->get_name(device->screen));
          }
       }
+      nir_progress(converted, impl, nir_metadata_control_flow);
    }
    if (said)
       fflush(stderr);
@@ -5134,6 +5398,11 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
    cs->info.workgroup_size[1] = block[1];
    cs->info.workgroup_size[2] = block[2];
    cs->info.workgroup_size_variable = false;
+   /* A threadgroup buffer is sized at the dispatch (variable_shared_mem), and V3D's compiler has to hear of
+    * it here: with no threadgroup variable of its own the kernel had no base for that memory, and every
+    * access went to address 0 and up (an MMU violation, what came back being what the cache still held). */
+   cs->info.cs.has_variable_shared_mem =
+      compute->dynamic_threadgroup || compute->info.imageblock_pixel_bytes;
    fold_threadgroup_bases(cs, compute->threadgroup_len,
                           compute->info.imageblock_pixel_bytes * block[0] * block[1]);
    fold_grid_threads(cs, grid_slot);
@@ -6087,13 +6356,13 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
    void *samplers[RWA_MAX_TEXTURES + 8] = { 0 };
    unsigned num_views = 0, num_images = 0, num_samplers = 0;
 
-   /* the module's constant tables, where softpipe reads them (constant_data_to_ubo); ir3 takes
-    * load_constant itself and uploads them with the shader */
-   if (device->software && info->constant_data_size) {
+   /* the module's constant tables, where softpipe reads them (constant_data_to_ubo) and where V3D does
+    * (constant_data_to_uniforms_instr); ir3 takes load_constant itself and uploads them with the shader */
+   if ((device->software || device->ubo_base) && info->constant_data_size) {
       struct pipe_constant_buffer cdata = {
          .user_buffer = info->constant_data, .buffer_size = info->constant_data_size,
       };
-      pipe->set_constant_buffer(pipe, stage, AIR_CONSTANT_DATA_UBO + device->ubo_base, &cdata);
+      pipe->set_constant_buffer(pipe, stage, device->ubo_base ? 0 : AIR_CONSTANT_DATA_UBO, &cdata);
    }
 
    for (unsigned i = 0; i < info->num_resources; i++) {
@@ -6296,9 +6565,10 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (t && image_view_level(r, bindings, table, table_count, t, name, &level, why,
                                    why_size) != 0)
             return -1;
+         bool swap, srgb;
          images[r->index] = (struct pipe_image_view){
             .resource = t->res,
-            .format = TEXFMT(t),
+            .format = device->format_images ? image_unit_format(TEXFMT(t), &swap, &srgb) : TEXFMT(t),
             /* what the shader does with it, from the metadata rather than assumed: a
              * read-write image told it is write-only reads zeros on some drivers.
              */

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### The shader translator's arithmetic, and the machine's name (2026-12-20)
+
+- Fixed: shaders with 64-bit integers or constant tables indexed at run time no longer abort on V3D; negative `short` and `char` values, `half`
+  stores, saturating operations, threadgroup buffers and buffers without an address space are translated right. 156 kernels and 46 draws are
+  compared with known results, on softpipe in the tests and on the board.
+- Fixed in Mesa (patches 0020, 0021): v3d's integer vertex formats, and a conditional 32-bit multiply that spoiled the next one.
+- Added: `product-name`, `product-description` and `product-soc-name` in the device tree; the loader writes the board's revision in them.
+
 ### The Pi 5's own devices (2026-12-19, in progress)
 
 After Project Malum's drivers (MIT). Every one is off unless its boot argument is given.
@@ -39,6 +47,49 @@ After Project Malum's drivers (MIT). Every one is off unless its boot argument i
 - **Fixed:** kernel patch 0180: two drivers that looked the device tree up at the same time could panic the kernel.
 - **Fixed:** with `dtvmetal_async`, the plug-in read pages that CoreAnimation had already given back (WindowServer, signal
   11, one boot in five): they are now read during the commit. `isComplete` no longer says yes while work is left to run.
+
+### A processor at rest (2026-12-20, `m27-hw-50` to `m27-hw-58`)
+
+Services of macOS that ran for nothing took more than half of the processor, for ever. Three minutes after a start it is now 95 %
+idle, where it was 43 % after ten, and nothing crashes any more. The moved window keeps 37 to 41 images a second without a dip.
+
+- **Fixed:** every app extension died at its first message and was started again: the five voices of the speech synthesis, 50 times
+  each in ten minutes, a widget, the importers of Spotlight (kernel patch 0194).
+- **Fixed:** `diskarbitrationd` knew no disk, so macOS mounted none by itself and `filecoordinationd` crashed in a loop. Our kext took the
+  name of an icon off the disks, an old try for the desktop's icon (Q180), and that daemon refuses a disk without one.
+  `DtvMediaIcon` is gone (Q187).
+- **Fixed:** `diskutil` answers. It waited for ever for `fskitd`, which stopped at each start: it needs Apple's `lifs.kext`, the kernel's side of the file
+  systems that are extensions. That kext is linked in now, and `tools/prelink` can place a segment of ours in a hole between two of Apple's, for want of room
+  after them.
+- **Added:** `AppleSMC` (`dtvsmc=1`): the temperature of the chip and the speed of the fan, where macOS looks for a Mac's sensors.
+  `PerfPowerServices` counted to four billion for want of an answer, one core busy; it has used 1.6 s since. After Project Malum's
+  driver, with its end-of-list code corrected.
+- **Changed:** `mobileactivationd` is not started (`dtvhidepath=`). It needs a Secure Enclave, the Pi has none, and it stopped itself at every
+  start. Nothing tells macOS that the machine is activated.
+
+### The first application on the GPU, and the disk's icon (2026-12-20, `m27-hw-38` to `m27-hw-49`)
+
+Apple's Chess opens on the Pi 5 and is drawn by its GPU: wood, reflections, shadows. On the way, faults that had nothing to do
+with it:
+
+- **Fixed:** "Macintosh HD" has its picture on the desktop (Q180). `tools/guest-update/volume-icon.sh` uses the place macOS
+  keeps for a picture of the user's, on the Data volume, with the system's own picture.
+- **Fixed:** no program had OpenGL, not even the software one (kernel patch 0191).
+- **Fixed:** macOS's scheduler of background work hung at every start, and whoever asked it for a task with it (kernel patch
+  0192).
+- **Fixed:** Apple's push service crashed every ten seconds, and whoever waited for it waited for ever. It wants the type of
+  the machine, which our device tree did not give (`/product`, `sub-product-type`).
+- **Fixed:** a program whose Metal window has an odd width died while its image was copied (kernel patch 0193).
+- **Fixed:** an instanced draw read the matrices of its objects anywhere in memory (Mesa patch 0019).
+- **Fixed:** every wait of macOS's Swift programs lasted 0.000 s, and whoever waited in a loop burned a core: `imagent` two and
+  a half of them, `axassetsd` one, a load of 286. That code counts in ticks of 24 MHz, the rate of every Mac, and the Pi 5
+  counts at 54. The loader now sets the counter to 24 MHz and measures it (`bootloader/src/counter.c`, `dtvcounter=0` leaves it
+  alone). Found by Project Malum, which does it in its firmware.
+- **Fixed:** macOS's own wallpaper is a film, which those waits had kept from starting. Its pictures come in two planes, and
+  the GPU plug-in took the first alone: a red desktop. It takes both.
+- **Added:** kernels can write `BGRA8Unorm` and the two `_sRGB` formats on the V3D; pipelines without a fragment function
+  (shadow maps); depth textures that also ask for shader writes.
+- **Added:** `dtvmetal_apple2=NAME`: says yes to the programs named when they ask for an Apple2 GPU. Chess wants one.
 
 ### Room for applications on the GPU (2026-12-20, `m27-hw-37`)
 

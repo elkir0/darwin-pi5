@@ -645,6 +645,21 @@ def test_report_prints_the_cells_in_use(driver: Driver) -> None:
     assert bare in driver.report(build(Node("", {})))
 
 
+def test_the_root_model_accessor(driver: Driver) -> None:
+    """fdt_model: the root's "model", the pointer and the length (the NUL
+    included) -- the same property fdt_report prints as "fdt:     model ".
+    Absent without the property, without a root, and with no tree at all; the
+    loader reads the revision of the board at the end of it
+    (adt_product_revision, tests/test_loader_adt.py)."""
+    tree = build(bench_tree())
+    assert driver.run(tree, "model") == "model: Raspberry Pi 5 Model B Rev 1.1\nmodel len: 31\n"
+    root = bench_tree()
+    del root.props["model"]
+    assert driver.run(build(root), "model") == "model: absent\n"
+    assert driver.run(build(Node("", {})), "model") == "model: absent\n"
+    assert driver.run(b"", "model") == "model: absent\n"
+
+
 def test_a_node_that_declares_its_cells_is_read_with_them(driver: Driver) -> None:
     """Own cells win over the ancestors', on both nodes."""
     tree = build(

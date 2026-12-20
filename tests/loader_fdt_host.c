@@ -7,6 +7,7 @@
  * with synthetic flattened device trees: no hardware, QEMU, dtc or bench.
  *
  *   loader_fdt_host <tree.dtb> report
+ *   loader_fdt_host <tree.dtb> model                     the root's model (fdt_model)
  *   loader_fdt_host <tree.dtb> limit <base> <window>     hexadecimal, as 0x...
  *   loader_fdt_host <tree.dtb> cells <path> <property>   effective cells, or 99
  *   loader_fdt_host <tree.dtb> initrd
@@ -137,6 +138,31 @@ void pl011_put_hex32(uintptr_t base, uint32_t value)
 	for (i = 0; i < 8; i++) {
 		pl011_putc(base, "0123456789abcdef"[(value >> (28u - i * 4u)) & 0xfu]);
 	}
+}
+
+/* The root's model, as fdt_model gives it: the text and its length, the NUL
+ * included; "absent" when the tree has no root or no such property. */
+static void report_model(struct fdt *fdt, int ok)
+{
+	char text[129];
+	const uint8_t *model;
+	int len = 0;
+	int i;
+
+	model = ok ? fdt_model(fdt, &len) : 0;
+	if (model == 0) {
+		pl011_puts(0, "model: absent\n");
+		return;
+	}
+	for (i = 0; i < len && i < (int)sizeof(text) - 1; i++) {
+		text[i] = (char)model[i];
+	}
+	text[i] = '\0';
+	pl011_puts(0, "model: ");
+	pl011_puts(0, text);
+	pl011_puts(0, "\nmodel len: ");
+	put_number((uint32_t)len);
+	pl011_putc(0, '\n');
 }
 
 static void report_limit(const struct fdt *fdt, const char *base, const char *window)
@@ -322,6 +348,8 @@ int main(int argc, char **argv)
 		} else {
 			pl011_puts(0, "no tree\n");
 		}
+	} else if (argc == 3 && string_is(argv[2], "model")) {
+		report_model(&fdt, ok);
 	} else if (argc == 5 && string_is(argv[2], "limit")) {
 		report_limit(ok ? &fdt : 0, argv[3], argv[4]);
 	} else if (argc == 5 && string_is(argv[2], "cells")) {
