@@ -649,3 +649,23 @@ kernels whose every result is known beforehand, sent over the bench's TFTP root 
   "Unavailable", as there is none.
 - The window does not show the revision, which macOS has all the same (`PhysicalHardwareNameString`). The picture is macOS's own for a machine it does not know.
 - Not done: the kinds of the cores and the maker of the memory for System Information, which Project Malum publishes in the live registry.
+
+## 2026-12-20 15:48-16:18 AST (19:48-20:18Z) — Apple's applications, and the web (gpu25, `m27-hw-62`)
+
+`m27-hw-61` with a Metal device for Safari, WebKit's GPU process, Maps and Grapher (`dtvmetal_procs=`, `dtvmetal_apple2=`). Each application was opened
+from the guest, one at a time (`uart_20261220-154835`); the details are in `docs/research/2026-12-20-applications-malum-pectin.md`.
+
+| What | Result |
+|---|---|
+| Safari | **not on the disk**: the recipe does not install the App cryptex |
+| A `WKWebView` of ours on a local page | the content process stops in `Gigacage::ensureGigacage()` (`EXC_BREAKPOINT`, then `SIGKILL`) |
+| The address space of a process | `0x102bdc000` to `0x7fffe00000`; 64 GiB refused, 32 GiB reserved at `0x380000000`, with or without the extended-addressing entitlement |
+| Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor | a window in 8 to 12 s, drawn right; the processor 75 to 95 % idle 10 s after |
+| Maps | drawn through our Metal device (its grid, its panels), 73 % idle; no map, by our network guard |
+| Grapher | a window on screen, nothing drawn in it (OpenGL) |
+| Preview | the picture with one white rectangle over a part of it |
+| QuickTime Player | no window |
+
+- No panic, no GPU fault in the boot.
+- **The script loop of the guest stopped** after its 241st script: no `curl` of it after 16:13:36. The Pi was powered off at 16:18 and the bench disarmed.
+- The same web page on a Mac (27.0.1): JavaScript in 12 to 190 ms a test; canvas, WebGL, CSS and scrolling at 60 images a second.

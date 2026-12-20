@@ -55,7 +55,8 @@ Because it is source, you can read it, change it, add a `printf` and rebuild it 
 | NVMe | used under QEMU; **no disk tried on the board yet** |
 | Chess | works, drawn in 3D by the GPU; **slow**, 3 to 4 images a second during a game |
 | Sensors, `diskutil`, speech voices | temperature and fan speed where macOS looks for them; disks are listed and mounted |
-| JavaScriptCore | runs a script; Safari has not been tried |
+| Apple's applications | Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor open and draw; Maps draws, without maps; OpenGL apps draw nothing |
+| The web | **does not work yet**: Safari is not installed, and WebKit stops at its start ([`ROADMAP.md`](ROADMAP.md)) |
 | Sound, Bluetooth, App Store, Apple ID | not there |
 
 The drivers for the board's devices are recent, each behind a boot argument that is off by default
