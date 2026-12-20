@@ -10,7 +10,7 @@
   </p>
 </div>
 
-![The macOS 27.2.1 desktop on a Raspberry Pi 5, captured on HDMI](docs/assets/screens/2026-12-19-desktop.jpg)
+![The macOS 27.2.1 desktop on a Raspberry Pi 5, captured on HDMI](docs/assets/screens/2026-12-20-desktop.jpg)
 
 This is an HDMI capture of a Raspberry Pi 5. The kernel under it is not Apple's binary: it is Apple's published XNU
 source, with the patches of this repository, compiled with Xcode. The userland is macOS 27.2.1 (26B131), from your own
@@ -45,7 +45,7 @@ Because it is source, you can read it, change it, add a `printf` and rebuild it 
 |---|---|
 | Boot to the desktop from a USB SSD | works, 4 to 5 minutes |
 | Wallpaper, windows, text, shadows, Dock, glass | works, drawn by the GPU |
-| Clock and Control Center in the menu bar, icons of folders and disks | works; the startup volume's own icon is **missing** |
+| Clock and Control Center in the menu bar, icons of folders and disks | works; the startup volume's own icon only with changes not in this repository yet |
 | Four cores | works |
 | USB keyboard and mouse | works |
 | Speed | a moved window changes about 30 times a second on HDMI, in one test scene |
@@ -53,6 +53,7 @@ Because it is source, you can read it, change it, add a `printf` and rebuild it 
 | Fan, power button, real-time clock | works; the clock is only read |
 | Wi-Fi | hears the networks of both bands; **joining one is tested only against a fake card** |
 | NVMe | used under QEMU; **no disk tried on the board yet** |
+| Chess | opens and draws its board in 3D, but is **unstable**: it can hang or quit |
 | JavaScriptCore | runs a script; Safari has not been tried |
 | Sound, Bluetooth, App Store, Apple ID | not there |
 
@@ -60,11 +61,12 @@ The drivers for the board's devices are recent, each behind a boot argument that
 ([`kexts/README.md`](kexts/README.md)), and they have run on one board only. Boots last minutes, not days. The journal of
 every run is [`HIL_JOURNAL.md`](HIL_JOURNAL.md), failures included.
 
-The captures are from 19 December, before the clock and the icons were there.
+The desktop and Chess were captured on 20 December, on a work in progress that is ahead of this repository; Spotlight and
+System Settings on 19 December, before the clock and the icons were there.
 
-| | |
-|---|---|
-| ![Spotlight](docs/assets/screens/2026-12-19-spotlight.jpg) | ![System Settings](docs/assets/screens/2026-12-19-settings.jpg) |
+| | | |
+|---|---|---|
+| ![Chess](docs/assets/screens/2026-12-20-chess.jpg) | ![Spotlight](docs/assets/screens/2026-12-19-spotlight.jpg) | ![System Settings](docs/assets/screens/2026-12-19-settings.jpg) |
 
 ## How it fits together
 
