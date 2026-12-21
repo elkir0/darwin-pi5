@@ -1,0 +1,80 @@
+From 8d06e61f44f325e54d890e9ff859564f8d767446 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 20 Dec 2026 18:30:53 -0400
+Subject: [PATCH] osfmk: the macOS variant gives its processes a 47-bit address
+ space, T0SZ and T1SZ 17 (M27)
+
+WebKit's Gigacage reserves ranges larger than the 32 GiB a 39-bit space
+left: Gigacage::ensureGigacage() stopped every web content process
+(m27-hw-62).  BCM2712's board header asked for a sub-page L1 table
+(__ARM64_PMAP_SUBPAGE_L1__, T0SZ 25).  The macOS variant now undefines
+it, as Apple's VMAPPLE.h does: T0SZ and T1SZ are 17, the user pmaps have
+a full L1 table, and MACH_VM_MAX_ADDRESS_RAW is macOS's own,
+0x00007FFFFE000000.
+
+The user size alone cannot be raised (kernel w50, HAS_ARM_INDEPENDENT_TNSZ
+with T1SZ kept at 25): osfmk/arm/pmap walks kernel and user tables with
+the same page-table attributes, so a 47-bit user mask indexes past the
+eight L1 entries of a 39-bit kernel root, and that kernel hung before its
+first line under QEMU (m27-mu-71).  The symmetric form boots to
+WindowServer under QEMU (m27-mu-72) and to the desktop on the board
+(m27-hw-67): a process's map ends at 0x7ffffe000000, 1 TiB reserved in
+one range (32 GiB before), the moved window and Chess as before.
+
+The default (tvOS) build keeps its sub-page tables.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/mach/arm/vm_param.h       | 10 +++++-----
+ pexpert/pexpert/arm64/BCM2712.h | 11 +++++++++++
+ 2 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index b8a9f35..104189c 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -150,13 +150,13 @@ extern int PAGE_SHIFT_CONST;
+ #elif defined(XNU_PLATFORM_iPhoneOS) && defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ /*
+  * DarwinTV: the macOS kext-ABI variant runs macOS's userland on a kernel of the
+- * embedded platform, whose user pmaps end at 39 bits (BCM2712's sub-page L1,
+- * T0SZ 25).  Its processes get all of it, 2 MiB short of 512 GiB, as macOS
+- * stops 2 MiB short of 128 TiB: macOS 27's libmalloc maps its pointer ranges
+- * at a fixed 455 GiB and up, to 0x7FFE000000.
++ * embedded platform.  Its user pmaps have a full L1 table (BCM2712.h: T0SZ 17,
++ * 47 bits), and its processes get all of it, 2 MiB short of 128 TiB, as on
++ * macOS.  (With 39 bits, 2 MiB short of 512 GiB, WebKit's Gigacage could not
++ * reserve its ranges.)
+  */
+ #undef MACH_VM_MAX_ADDRESS_RAW
+-#define MACH_VM_MAX_ADDRESS_RAW 0x0000007FFFE00000ULL
++#define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #endif /* defined(XNU_PLATFORM_iPhoneOS) && (EXTENDED_USER_VA_SUPPORT || DARWIN_TV_KEXT_ABI_MACOSX) */
+ /* threshold for allocations to be placed in the large file range */
+ #define VM_LARGE_FILE_THRESHOLD (1ULL << 30)
+diff --git a/pexpert/pexpert/arm64/BCM2712.h b/pexpert/pexpert/arm64/BCM2712.h
+index 37209c4..0ad5755 100644
+--- a/pexpert/pexpert/arm64/BCM2712.h
++++ b/pexpert/pexpert/arm64/BCM2712.h
+@@ -46,6 +46,17 @@
+  * IOSurface five faulted so on this board; this mends the one that is used.
+  */
+ #define HAS_UCNORMAL_MEM          1
++
++/*
++ * A 47-bit user address space, as macOS has: no sub-page L1 table, so T0SZ and
++ * T1SZ are 17, as in Apple's VMAPPLE.h.  WebKit's Gigacage reserves ranges
++ * larger than the 32 GiB a 39-bit space left (Gigacage::ensureGigacage() died
++ * in every web content process).  The user size alone cannot be raised: this
++ * pmap (osfmk/arm/pmap) walks kernel and user tables with the same attributes,
++ * so a 47-bit user mask with a 39-bit kernel root indexes past the kernel's
++ * eight L1 entries (kernel w50 hung before its first line under QEMU).
++ */
++#undef __ARM64_PMAP_SUBPAGE_L1__
+ #endif
+ 
+ /*
+-- 
+2.52.0
+

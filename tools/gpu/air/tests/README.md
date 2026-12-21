@@ -41,3 +41,14 @@ argument's own pointer type. Run by `tests/test_air_address_space.py`:
 - `as_argbuf_device_with.ll` — the same kernel WITH the entry; must give the same words
 - `as_not_pointer.ll` / `as_not_pointer_with.ll` — an `air.buffer` argument that is an `i32`, without and with the entry; both refused as not a pointer
 - `as_addrspace0.ll` / `as_addrspace4.ll` — buffer arguments whose pointer type is in address space 0 / 4, no entry; refused with the number
+
+Authored for darwin-pi5 (MIT licence) to guard the four faults Project Malum's AIR unit-test
+shaders found (build/ref-cases/RAPPORT.md, rows 5, 7, 8; Project Malum commit 94f0eb9, MIT).
+Run by `tests/test_air_malum.py`:
+
+- `facing_i8.ll` — fragment shader taking `[[front_facing]]` as an `i8`: the 1-bit boolean system
+  value must be widened by `b2i8`, not `u2u8`, which asserts in the V3D compiler (nir_to_vir.c)
+- `parr_device.ll` — a local array of two device pointers read at a run-time index; compiles and runs
+- `parr_two_kinds.ll` — two local arrays, one of device and one of threadgroup pointers; compiles and runs
+- `parr_mixed.ll` — ONE local array holding both a device and a threadgroup pointer, read back at a
+  run-time index; refused with a sentence, which a load cannot tell the two memories apart

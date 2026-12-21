@@ -992,6 +992,11 @@ DtvEthernet::start(IOService *provider)
 		OSData *mac = OSData::withBytes(fAddress.bytes, sizeof(fAddress.bytes));
 
 		interfaceService->setProperty("IOBuiltin", true);
+		/* The only wired interface: user space finds the machine's own MAC by
+		 * IOPropertyMatch {IOPrimaryInterface: true} under IOEthernetInterface (Project
+		 * Malum b576465, malum-kext/eth_registry.cpp, MIT).  A plain truth about en0,
+		 * so no boot argument; set before the interface is registered below. */
+		interfaceService->setProperty("IOPrimaryInterface", true);
 		if (mac) {
 			interfaceService->setProperty("IOMACAddress", mac);
 			mac->release();
@@ -1183,6 +1188,13 @@ DtvEthernet::__kexthdr_slot_316(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
 	IOLockUnlock(fTxLock);
 	if (first) {
 		IOLog("dtv gem: the interface is open\n");
+	}
+	/* The family writes IOPrimaryInterface again from isPrimaryInterface() when it gives the
+	 * interface its unit number, and that is false here (no "built-in" property above the
+	 * controller): the value set before registration read No on the board (m27-hw-65).  The
+	 * interface is opened after it is named, so the truth is set again here. */
+	if (fInterface != nullptr) {
+		reinterpret_cast<IOService *>(fInterface)->setProperty("IOPrimaryInterface", true);
 	}
 	return kIOReturnSuccess;
 }

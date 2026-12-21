@@ -1529,10 +1529,16 @@ fit(struct air_ctx *c, nir_def *def, const struct air_type *t)
       def = nir_trim_vector(&c->b, def, want);
    else if (def->num_components < want)
       def = nir_pad_vector(&c->b, def, want);
-   if (def->bit_size != bits)
-      def = air_type_is_float(air_type_scalar(t))
-               ? nir_u2fN(&c->b, def, bits)
-               : nir_u2uN(&c->b, def, bits);
+   if (def->bit_size != bits) {
+      /* a boolean becomes an integer by b2iN, not u2uN: u2u8 of a 1-bit value is
+       * invalid NIR and asserts in the V3D compiler (nir_to_vir.c), which Project
+       * Malum's facing_fragment ([[front_facing]] taken as an i8) reaches */
+      bool from_bool = def->bit_size == 1;
+      bool to_float = air_type_is_float(air_type_scalar(t));
+      def = from_bool
+               ? (to_float ? nir_b2fN(&c->b, def, bits) : nir_b2iN(&c->b, def, bits))
+               : (to_float ? nir_u2fN(&c->b, def, bits) : nir_u2uN(&c->b, def, bits));
+   }
    return def;
 }
 
@@ -4976,12 +4982,19 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       uint64_t size = air_type_alloc_size(c->m, in->aux_type) * count;
       unsigned align = MAX2(in->align, air_type_abi_align(c->m, in->aux_type));
       c->scratch_size = ALIGN_POT(c->scratch_size, MAX2(align, 1));
+      uint64_t base = c->scratch_size;
       struct air_ptr p = {
          .class = AIR_PTR_SCRATCH,
          .offset = nir_imm_int(&c->b, c->scratch_size),
          .pointee = in->aux_type,
       };
       c->scratch_size += size;
+      /* record the alloca, so that a store of a pointer into it can be checked against
+       * the others (struct air_scratch_alloca: one local must not mix memories) */
+      c->scratch_allocas = reralloc(c->mem_ctx, c->scratch_allocas,
+                                    struct air_scratch_alloca, c->num_scratch_allocas + 1);
+      c->scratch_allocas[c->num_scratch_allocas++] = (struct air_scratch_alloca){
+         .base = base, .size = size, .classes = 0 };
       air_set(c, &in->base, air_val_ptr(c, p));
       return true;
    }
@@ -5114,6 +5127,30 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
           * say -- a texture, a function -- goes on to the slots below */
          nir_def *words = ptr_encode(c, sv);
          if (words) {
+            /* One local must not mix threadgroup and other pointers: a load back at a
+             * run-time index chooses among the places by the second word, and a place
+             * the load's pointer type filters out (place_fits) is read as the wrong
+             * memory -- Project Malum's ptr_array_mixed read a device buffer through
+             * a threadgroup pointer stored into the same array. */
+            if (p->kind == AIR_VAL_PTR && p->ptr.class == AIR_PTR_SCRATCH &&
+                sv->kind == AIR_VAL_PTR) {
+               uint64_t slot;
+               if (ptr_slot_of(&p->ptr, &slot)) {
+                  uint64_t off = slot - 1;
+                  unsigned cls = sv->ptr.class == AIR_PTR_SHARED ? 2u : 1u;
+                  for (unsigned i = 0; i < c->num_scratch_allocas; i++) {
+                     struct air_scratch_alloca *a = &c->scratch_allocas[i];
+                     if (off < a->base || off >= a->base + a->size)
+                        continue;
+                     if (a->classes && a->classes != cls)
+                        return air_error(c, "instruction: a local holding both threadgroup "
+                                            "and other pointers, which a load at a run-time "
+                                            "index cannot tell apart");
+                     a->classes |= cls;
+                     break;
+                  }
+               }
+            }
             if (p->kind == AIR_VAL_PTR_SELECT)
                return store_through_choice(c, p, words, MAX2(in->align, 4));
             return air_store_ptr(c, p->ptr, words, MAX2(in->align, 4));

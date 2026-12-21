@@ -1,0 +1,255 @@
+From 85afc20b65685e6b4a1c5a5aa24992277a5b322c Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 20 Dec 2026 18:58:36 -0400
+Subject: [PATCH] arm64: FRINT32Z, FRINT32X, FRINT64Z and FRINT64X are emulated
+ at EL0 (macOS route)
+
+macOS 27's JavaScriptCore emits FRINT32Z in its JIT code with no feature
+check, as every Mac core has FEAT_FRINTTS (Armv8.5); the kernel says
+hw.optional.arm.FEAT_FRINTTS: 0 all the same.  The Cortex-A76 takes the
+word as undefined: once the 47-bit address space let the web content
+process start (patch 0195), it died of SIGILL on 0x1e684001,
+frint32z d1, d0 (m27-hw-67).
+
+osfmk/arm64/dtv_frintts.h computes the four scalar forms, single and
+double, in integer arithmetic, as dtv_jscvt.h does FJCVTZS (patch 0187);
+sleh.c applies them to the saved registers, sets FPSR's cumulative bits,
+clears the rest of the vector register and counts them ("frintts" in the
+dtvtrap=1 line).  tests/test_frintts.py compares the header with the
+instructions of the Mac it runs on: 164,702,976 cases, the four rounding
+modes, FZ on and off.  Not testable under QEMU's cortex-a76 for its
+purpose; on the board the content process no longer dies (m27-hw-68:
+376,079 emulated, no SIGILL) and the bench page's tests run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/arm64/dtv_frintts.h | 137 ++++++++++++++++++++++++++++++++++++++
+ osfmk/arm64/sleh.c        |  39 +++++++++++
+ 2 files changed, 176 insertions(+)
+ create mode 100644 osfmk/arm64/dtv_frintts.h
+
+diff --git a/osfmk/arm64/dtv_frintts.h b/osfmk/arm64/dtv_frintts.h
+new file mode 100644
+index 0000000..74f898b
+--- /dev/null
++++ b/osfmk/arm64/dtv_frintts.h
+@@ -0,0 +1,137 @@
++/*
++ * DarwinTV: FRINT32Z, FRINT32X, FRINT64Z and FRINT64X (FEAT_FRINTTS, Armv8.5) in integer
++ * arithmetic, for a core that does not have them.  WebKit's JavaScript JIT emits frint32z with no
++ * feature check, as every core Apple ships macOS on has the group; the Cortex-A76 takes it as
++ * undefined (the web content process died of SIGILL on 0x1e684001, frint32z d1, d0).
++ *
++ * The instruction rounds the operand to an integral value (toward zero for the Z forms, by
++ * FPCR.RMode for the X forms) and answers it as a float of the same precision, a zero result
++ * keeping the operand's sign.  When the rounded value lies outside the range of a signed N-bit
++ * integer, or the operand is a NaN or an infinity, the answer is the most negative such integer as
++ * a float and FPSR.IOC is set, alone: an out-of-range rounding sets no IXC, even when bits were
++ * lost.  A denormal operand rounds as its own value, or flushes to a signed zero with FPSR.IDC
++ * when FPCR.FZ is set.  No kernel header and no floating point: tests/test_frintts.py compares it
++ * with the instructions of the Mac it runs on.
++ */
++#ifndef _ARM64_DTV_FRINTTS_H_
++#define _ARM64_DTV_FRINTTS_H_
++
++#include <stdint.h>
++
++#define DTV_FRINTTS_MASK      0xFF3E7C00u     /* 000 11110 ptype 1 0100xx 10000 rn rd */
++#define DTV_FRINTTS_WORD      0x1E284000u     /* frint32z sd, sn: 0x1e284000 | n << 5 | d */
++#define DTV_FRINTTS_PTYPE_BAD 0x00800000u     /* ptype 10 and 11 are not these instructions */
++
++#ifndef DTV_FPSR_IOC
++#define DTV_FPSR_IOC    0x01u           /* cumulative: invalid operation */
++#define DTV_FPSR_IXC    0x10u           /* cumulative: inexact */
++#define DTV_FPSR_IDC    0x80u           /* cumulative: a denormal was taken as zero */
++#define DTV_FPCR_FZ     (1u << 24)      /* denormal operands are zeros */
++#endif
++#define DTV_FPCR_RMODE  (3u << 22)      /* the rounding mode the X forms round by */
++
++/*
++ * bits: the operand, in the low 32 bits when dbl is 0.  dbl: 0 single, 1 double.  fpcr: the FPCR.
++ * n64: 0 for the FRINT32 forms (a signed 32-bit range), 1 for the FRINT64 forms (64-bit).  xform: 0
++ * the Z form (toward zero), 1 the X form (FPCR.RMode).  *fpsr: the cumulative bits to add.
++ * Returns the result bits, of the same precision as the operand.
++ */
++static inline uint64_t
++dtv_frintts(uint64_t bits, unsigned dbl, uint32_t fpcr, unsigned n64, unsigned xform,
++    uint32_t *fpsr)
++{
++	const unsigned shift = dbl ? 52u : 23u;       /* the fraction's width */
++	const unsigned bias = dbl ? 1023u : 127u;
++	const uint64_t signbit = 1ull << (dbl ? 63u : 31u);
++	const uint64_t fracmask = (1ull << shift) - 1u;
++	const unsigned expmask = dbl ? 0x7ffu : 0xffu;
++	const unsigned intbits = n64 ? 64u : 32u;
++	const uint64_t indef = signbit | (uint64_t)(intbits - 1u + bias) << shift; /* -2^(N-1) */
++	const unsigned sign = (bits & signbit) != 0;
++	const unsigned biased = (unsigned)(bits >> shift) & expmask;
++	const uint64_t fraction = bits & fracmask;
++	uint64_t mantissa, whole, lost;
++	int e, rshift;
++
++	bits &= signbit | (uint64_t)expmask << shift | fracmask;
++	*fpsr = 0;
++	if (biased == expmask) {                  /* a NaN or an infinity */
++		*fpsr = DTV_FPSR_IOC;
++		return indef;
++	}
++	if (biased == 0 && fraction == 0) {       /* a zero: itself, sign and all */
++		return bits;
++	}
++	if (biased == 0 && (fpcr & DTV_FPCR_FZ) != 0) {  /* a denormal taken as a signed zero */
++		*fpsr = DTV_FPSR_IDC;
++		return bits & signbit;
++	}
++	if (biased == 0) {                        /* a denormal, rounded at its own value */
++		mantissa = fraction;
++		e = 1 - (int)bias;
++	} else {
++		mantissa = fraction | 1ull << shift;
++		e = (int)biased - (int)bias;
++	}
++	rshift = (int)shift - e;                  /* the value is mantissa / 2^rshift */
++	if (rshift <= 0) {
++		/*
++		 * An integral value already, so exact.  In range unless it is +2^(N-1) or more,
++		 * or below -2^(N-1): -2^(N-1) itself is in range.
++		 */
++		if (e >= (int)intbits - 1 &&
++		    (!sign || e != (int)intbits - 1 || mantissa != 1ull << shift)) {
++			*fpsr = DTV_FPSR_IOC;
++			return indef;
++		}
++		return bits;
++	}
++	/* the magnitude truncated toward zero, and the bits the truncation lost */
++	whole = rshift < 64 ? mantissa >> rshift : 0;   /* mantissa < 2^53: 0 for rshift >= 53 */
++	lost = rshift < 64 ? mantissa & ((1ull << rshift) - 1u) : mantissa;
++	if (xform) {
++		switch ((fpcr & DTV_FPCR_RMODE) >> 22) {
++		case 0:                                /* to nearest, ties to even */
++			if (rshift < 64) {
++				const uint64_t tie = 1ull << (rshift - 1);
++
++				if (lost > tie || (lost == tie && (whole & 1u) != 0)) {
++					whole++;
++				}
++			}
++			break;
++		case 1:                                /* toward +inf: up, but not for a negative */
++			if (!sign && lost != 0) {
++				whole++;
++			}
++			break;
++		case 2:                                /* toward -inf: down, but not for a positive */
++			if (sign && lost != 0) {
++				whole++;
++			}
++			break;
++		default:                               /* toward zero, as the Z forms */
++			break;
++		}
++	}
++	/* in range of the signed N-bit integer once rounded: -2^(N-1) is, +2^(N-1) is not */
++	if (sign ? whole > 1ull << (intbits - 1u) : whole >= 1ull << (intbits - 1u)) {
++		*fpsr = DTV_FPSR_IOC;             /* alone: an out-of-range rounding sets no IXC */
++		return indef;
++	}
++	if (lost == 0) {                          /* integral already: the operand itself */
++		return bits;
++	}
++	*fpsr = DTV_FPSR_IXC;
++	if (whole == 0) {                         /* a zero result keeps the operand's sign */
++		return sign ? signbit : 0;
++	}
++	{
++		const unsigned msb = 63u - (unsigned)__builtin_clzll(whole);
++
++		return (sign ? signbit : 0) | (uint64_t)(msb + bias) << shift |
++		    ((whole << (shift - msb)) & fracmask);
++	}
++}
++
++#endif /* _ARM64_DTV_FRINTTS_H_ */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 6d5c373..3698a24 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -40,6 +40,7 @@
+ #include <arm64/dtv_pac.h>
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ #include <arm64/dtv_jscvt.h>
++#include <arm64/dtv_frintts.h>
+ #endif
+ 
+ #include <kern/clock.h>
+@@ -1222,6 +1223,7 @@ enum dtv_trap_class {
+ 	DTV_TRAP_SHA3,        /* eor3, bcax, rax1, xar, with dtvsha3=1 */
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ 	DTV_TRAP_JSCVT,       /* fjcvtzs (FEAT_JSCVT) */
++	DTV_TRAP_FRINTTS,     /* frint32z/x, frint64z/x (FEAT_FRINTTS) */
+ #endif
+ 	DTV_TRAP_UNKNOWN,     /* not emulated: becomes SIGILL */
+ 	DTV_TRAP_COUNT
+@@ -1244,6 +1246,7 @@ static const char * const dtv_trap_names[DTV_TRAP_COUNT] = {
+ 	"sha3",
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ 	"jscvt",
++	"frintts",
+ #endif
+ 	"sigill"
+ };
+@@ -1467,6 +1470,37 @@ dtv_emulate_jscvt_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 	set_user_saved_state_pc(state, get_saved_state_pc(state) + 4);
+ 	return TRUE;
+ }
++
++/*
++ * FRINT32Z, FRINT32X, FRINT64Z and FRINT64X (FEAT_FRINTTS, Armv8.5), which WebKit's JavaScript
++ * JIT emits with no feature check: every core Apple ships macOS on has them, and the Cortex-A76
++ * takes them as undefined (the web content process died of SIGILL on 0x1e684001, frint32z d1, d0,
++ * in m27-hw-67).  Computed on the saved registers, as FJCVTZS above; a scalar write clears the
++ * rest of the 128-bit vector register.  Returns TRUE when the instruction was emulated.
++ */
++static boolean_t
++dtv_emulate_frintts_at_el0(arm_saved_state_t *state, uint32_t instr)
++{
++	arm_neon_saved_state_t *ns = current_thread()->machine.uNeon;
++	unsigned int rd = instr & 0x1F, form = (instr >> 15) & 3u, dbl = (instr >> 22) & 1u;
++	uint64_t result;
++	uint32_t fpsr;
++	union dtv_q n, dd;
++
++	if ((instr & DTV_FRINTTS_MASK) != DTV_FRINTTS_WORD ||
++	    (instr & DTV_FRINTTS_PTYPE_BAD) != 0 || ns == NULL || !is_saved_state64(state)) {
++		return FALSE;
++	}
++	dtv_q_read(ns, (instr >> 5) & 0x1F, &n);
++	result = dtv_frintts(dbl ? n.d[0] : (uint32_t)n.d[0], dbl, ns->ns_64.fpcr, form >> 1,
++	    form & 1u, &fpsr);
++	ns->ns_64.fpsr |= fpsr;
++	dd.d[0] = dbl ? result : (uint32_t)result;
++	dd.d[1] = 0;                               /* a scalar write clears the rest of the vector */
++	bcopy(&dd.q, &ns->ns_64.v.q[rd], sizeof(dd.q));
++	set_user_saved_state_pc(state, get_saved_state_pc(state) + 4);
++	return TRUE;
++}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+@@ -1739,6 +1773,11 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		dtv_trap_note(DTV_TRAP_JSCVT, instr, get_saved_state_pc(state) - 4);
+ 		return;
+ 	}
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++	    dtv_emulate_frintts_at_el0(state, instr)) {
++		dtv_trap_note(DTV_TRAP_FRINTTS, instr, get_saved_state_pc(state) - 4);
++		return;
++	}
+ #endif
+ 	/* DarwinTV (M0): emulate the PAC encodings the static rewrite left behind. */
+ 	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
+-- 
+2.52.0
+

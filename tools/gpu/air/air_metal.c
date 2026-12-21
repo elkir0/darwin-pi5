@@ -11620,7 +11620,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       for (unsigned c = 0; c < 4; c++)
          clear.f[c] = draw->clear_color ? draw->clear_color[c] : 0.0f;
       if (draw->clear_color)
-         mask |= PIPE_CLEAR_COLOR;
+         /* only the targets actually bound: PIPE_CLEAR_COLOR is all eight, and
+          * clearing an unbound one asserts in the V3D's render-cache flush
+          * (v3dx_rcl.c:323, !stores_pending) -- Project Malum's clear_color row */
+         for (unsigned i = 0; i < draw->color_count && i < 8; i++)
+            mask |= PIPE_CLEAR_COLOR0 << i;
       /* An aspect is cleared only if the attachment has it: clearing the stencil of a
        * Depth32Float buffer is a caller's mistake, but Gallium's clear would either
        * ignore it or touch a plane that is not there, and neither is worth finding out

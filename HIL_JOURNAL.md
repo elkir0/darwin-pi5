@@ -534,7 +534,7 @@ Nobody at the bench but the program: everything below came by the network. Boots
 | `m27-hw-36` (`uart_20261219-223615`) | `g1-hw17` | five icons drawn from nothing | 47 and 24 s; without the cache 42 s; with it again 24 s |
 
 - **No panic** in these boots, with the fan, the button, the Ethernet, the NVMe driver and the Wi-Fi on.
-- **The power button** (19:45:55, pressed by Anthony): down, then up 0.48 s later, both given to macOS. Too short for its dialog.
+- **The power button** (19:45:55, pressed by the author): down, then up 0.48 s later, both given to macOS. Too short for its dialog.
 - **The Wi-Fi's firmware** is a copy of the one of the bench's own Raspberry Pi 4, the same chip. It is in no repository. Nothing
   was joined: that takes a password, which is the author's to type.
 - **What a frame costs now**, the window moving: 27 ms on the submission thread, of which 12 of drawing, 4 of waiting for the GPU,
@@ -669,3 +669,149 @@ from the guest, one at a time (`uart_20261220-154835`); the details are in `docs
 - No panic, no GPU fault in the boot.
 - **The script loop of the guest stopped** after its 241st script: no `curl` of it after 16:13:36. The Pi was powered off at 16:18 and the bench disarmed.
 - The same web page on a Mac (27.0.1): JavaScript in 12 to 190 ms a test; canvas, WebGL, CSS and scrolling at 60 images a second.
+
+
+## 2026-12-20 17:23-18:13 AST (21:23-22:13Z) — the guest's script loop, and the cores at 2.4 GHz (gpu25, `m27-hw-63` to `m27-hw-66`)
+
+Prelink `g1-hw26` (kernel w49) for the first two boots; `g1-hw28` and `g1-hw30` are the same kernel with `DtvClock` and `DtvSysInfo` in our kext.
+Each measure is the bench's `measure-desktop.sh` (a window moved for 20 s, then Chess for 40 s), run as soon as the guest takes scripts.
+
+| Boot | Update, prelink | What was tried | Result |
+|---|---|---|---|
+| `m27-hw-63` (`uart_20261220-172349`) | `u48`, `g1-hw26` | the script loop started from `run.sh` in a process group of its own | the loop did not outlive the update's launchd job: not one line of it, no script read |
+| `m27-hw-64` (`uart_20261220-173006`) | `u49`, `g1-hw26` | the loop as a launchd job of its own (`com.darwintv.gloop`); the reference measured | moved window 37.3 to 39.6 images a second; Chess 132 images, 78 ms an image, 61 on the GPU; **300 trivial scripts of 300 in 11 min**, and one more 22.9 min after `run.sh begins` |
+| `m27-hw-65` (`uart_20261220-175638`) | `u49`, `g1-hw28` | `dtvclock=1`, `dtvsysinfo=1` | **ARM at 1,500 MHz** (min 1,500, max 2,400) in all 13 samples, 91 to 211 s after power-on; V3D 500 MHz; one core of a Perl loop 6.06 s, four at once 6.37 s |
+| `m27-hw-66` (`uart_20261220-180448`) | `u49`, `g1-hw30` | `dtvclock=2`: the ARM clock asked at the firmware's maximum, with the guard | ARM asked 2,400 MHz, answered 2,400; V3D 500 → 500 MHz. **Moved window 44.8 to 47.8 images a second; Chess 213 images, 44 ms an image, 32 on the GPU**; the Perl loop 3.87 s on one core, 5.84 to 6.05 s on four; at most 68.0 C under 90 s of load on four cores, throttled word 0 |
+
+- **Why u47's loop stopped after its 241st script:** not a count. `dtv-update.sh` gives `run.sh` 1,200 turns of its wait (`sleep 1` and a
+  `kill -0`, about 22 minutes on the board) and then kills it: `run.sh ended with 143 after 1200 s` at 16:14:00, 22.5 min after
+  `run.sh begins`. The loop lived inside `run.sh`. Started in a process group of its own (`u48`), it still died with the update's job;
+  bootstrapped by `run.sh` as a launchd job of its own (`u49`), it lives as long as the boot. The bench's tools are outside the repository.
+- **The cores ran at the firmware's minimum.** Nothing asked for more; the firmware's turbo is over before the kernel starts (85 s after
+  power-on). At 2,400 MHz the processor-bound parts follow the clock (one core 1.57 times faster, Chess's engine up in 11.5 s for 15.5);
+  Chess's frame, 78 to 44 ms, was mostly the processor's even in what our statistics count as the GPU's. Four cores at once gained only
+  1.09 times in this loop; why is not measured (the firmware's measured clock, `GET_CLOCK_RATE_MEASURED`, answers 0 for ARM and V3D).
+- **The V3D runs at its minimum too: 500 of 1,150 MHz.** It was not raised: asking the firmware for a GPU clock is the author's decision.
+- **System Information** now says the memory's maker (Micron, JEDEC 0xff, read by the firmware's `readmr 5`) and the firmware's version.
+  `cluster-type` "P" on the live registry changes nothing there: it reads `hw.perflevel0.name`, "Standard", and counts 4 cores.
+- **`IOPrimaryInterface` on `en0`:** set before the interface is registered, it read No (`m27-hw-65`): the family writes it again from
+  `isPrimaryInterface()` when it gives the interface its unit number. Set again when the interface is opened, it reads Yes (`m27-hw-66`).
+- No panic, no GPU fault, no crash of WindowServer or Chess in the four boots.
+
+## 2026-12-20 18:17-18:31 AST (22:17-22:31Z) — a 47-bit address space for every process (gpu25, `m27-hw-67`)
+
+Kernel w51 = patches 0001 to 0195, prelink `g1-hw31` (our kext as in `g1-hw30`), the arguments of `m27-hw-66` (`dtvclock=2`). Under QEMU first: kernel w50
+(the user space alone at 47 bits) hung before its first line (`m27-mu-71`); w51 (T0SZ and T1SZ 17, as `VMAPPLE.h`) ran 25 minutes to WindowServer and
+loginwindow without a panic (`m27-mu-72`).
+
+| What | `m27-hw-66` (39 bits) | `m27-hw-67` (47 bits, `uart_20261220-181712`) |
+|---|---|---|
+| A process's map (`kits/va.c`) | `0x102428000` to `0x7fffe00000` (507 GiB) | `0x104158000` to `0x7ffffe000000` (131,067 GiB) |
+| The largest range reserved | 32 GiB at `0x380000000` (64 GiB refused) | **1,024 GiB** at `0x7f8a000000`, the same as the user |
+| A `WKWebView` on the bench page (`kits/web.m`) | the content process stops in `Gigacage::ensureGigacage()` | **past the Gigacage**: the page starts and its first test runs (`js_int=6857`), then the content process dies of SIGILL |
+| Moved window | 44.8 to 47.8 images a second | 43.5 to 49.0 |
+| Chess | 213 images, 44 ms an image | 216 images, 44 ms |
+
+- The SIGILL is on `0x1e684001`, `frint32z d1, d0`, in the JIT's code: FEAT_FRINTTS is Armv8.5, the Cortex-A76 does not have it, and JavaScriptCore runs it
+  without asking, as it runs FJCVTZS (emulated since patch 0187). It is the next thing to emulate.
+- No panic, no GPU fault in the boot; the desktop came up in 216 s.
+
+## 2026-12-20 18:33-18:40 AST (22:33-22:40Z) — Safari on the disk, and an output device (gpu25, `m27-hw-67`)
+
+The same boot as above. Both were installed while the desktop ran, by the bench's script loop, as root; both stay on the SSD.
+
+| What | How | Result |
+|---|---|---|
+| The App cryptex (Safari and its services) | the restore image's `Cryptex1,AppOS` (`141-12233-179.dmg`, a raw APFS image of 54 MB) attached read-only on the Mac, its content carried by `ditto -c` (48 MB) and laid out in `/System/Volumes/Preboot/Cryptexes/App`, owners root | 3,254 entries; the links `/Applications/Safari.app` and `/System/Cryptexes/App` were already on the disk; `codesign --verify --strict` of Safari passes. **Safari opens in 19.5 s and draws the bench page's heading** (`screen_20261220-183634.jpg`); its content process dies of the same SIGILL (FRINT32Z) and Safari reloads the page; `SafariWidgetExtension` quits unexpectedly |
+| `DtvNullAudio.driver` (`tools/audio/null`, after Project Malum) | the arm64e build in `/Library/Audio/Plug-Ins/HAL`, then `killall coreaudiod` | before: no output device; after: **"Raspberry Pi Null Audio"**, default output and system output device, 2 channels at 48,000 Hz, transport Virtual; `afplay` of a 1.49 s sound returns after 3.15 s, with the program's start |
+
+- Nothing of the system volume was touched. The cryptex's content is Apple's and stays on the bench's disk only.
+
+## 2026-12-20 18:51-19:12 AST (22:51-23:12Z) — the web page runs (gpu25, `m27-hw-68`)
+
+Kernel w52 = patches 0001 to 0196 (0196: FRINT32Z, FRINT32X, FRINT64Z and FRINT64X emulated at EL0), prelink `g1-hw32`, the arguments of `m27-hw-66`.
+Before the boot, `libdtv-air.dylib` built with the translator's four corrections (`tools/gpu/air`) replaced the old one on the SSD (the old kept as
+`libdtv-air.dylib.u47`).
+
+| What | Result |
+|---|---|
+| `kits/web.m` on `kits/bench.html` | **the content process lives**: JavaScript integers 6,821 ms, floats 2,695, sort 3,770, JSON 90, DOM 123; an idle page 60.0 images a second; **canvas 2D 60.1 images a second, worst frame 27 ms**, drawn right (`screen_20261220-190604.jpg`). WebGL: a context, then no frame in 460 s (WebKit's GPU process has no Metal device in this set) |
+| Traps (`dtvtrap=1`, end of the boot) | 376,079 FRINTTS emulated, no SIGILL; 30,136,799 FJCVTZS since power-on |
+| Translator: 64-bit `mad_sat` on the V3D | unsigned and signed, **256 of 256 exact** each, with six control kernels exact (`air_kernel_host` built for the board against the new library) |
+| Desktop with the new library | moved window 45.3 to 47.5 images a second, Chess 211 images, 44 ms an image; no panic, no GPU fault |
+| `tools/cryptex/install-app-cryptex.sh` | moved the hand-made `Cryptexes/App` aside, laid out the archive made by `tools/cryptex/app-cryptex.sh` from the restore image (3,254 of 3,254 entries), Safari's signature valid, `ok` |
+
+- JavaScript is 35 to 550 times slower than on a Mac. The traps are the first suspect (30 million FJCVTZS), not measured apart from the processor.
+
+## 2026-12-20 19:18-19:33 AST (23:18-23:33Z) — the clock follows the load (gpu25, `m27-hw-69`)
+
+Kernel w52, prelink `g1-hw33` (our kext with the DtvClock governor), update `u50` (`u49` with `DtvNullAudio.driver` and the new `libdtv-air.dylib`),
+`dtvclock=3`, and for this boot only a Metal device for WebKit's GPU process (`com.apple.WebKit.GPU` in `dtvmetal_procs` and `dtvmetal_apple2`).
+
+| What | Result |
+|---|---|
+| The governor (`dtvclock=3`, after Pectin's) | 10 levels, 1,500 to 2,400 MHz; `ARM 1500 -> 2400 MHz (load 81.9%)` at once, back to 1,500 at 10 %; after 5 min: 89.7 s at 1,500 MHz, 208.7 s at 2,400, a few tenths at the levels between |
+| Moved window, Chess | 45.0 to 48.8 images a second, Chess 214 images, 44 ms an image: **as at 2,400 MHz fixed** (`m27-hw-66`); no panic, no GPU fault |
+| The cost of one emulated instruction (`kits/trapcost.c`) | FRINT32Z 240 ns, FJCVTZS 229 ns, against 1.1 ns for a native FRINTZ: the 376,079 FRINTTS of the web page cost about 0.09 s, **not** what makes its JavaScript slow |
+| The web page with a Metal device for WebKit's GPU process | JavaScript as before (integers 6,904 ms); canvas 2D **39.1** images a second, worst frame 237 ms (60.1 without the device); WebGL: still no frame |
+
+- Without a Metal device WebKit draws its canvas faster: the reference keeps WebKit's GPU process without one. WebGL goes through ANGLE, which compiles
+  its shaders from source at run time; the translator takes Apple's compiled AIR only (inferred, not traced).
+- `u50` installed its 14 files; the null audio device and the new library are now the update's, not only the SSD's.
+
+## 2026-12-20 19:41-20:00 AST (23:41-00:00Z) — the HVS read by our kext (gpu25, `m27-hw-70` to `m27-hw-72`)
+
+Kernel w52, our kext with `DtvHvs` (`dtvhvs=1` reads the HVS6's channels; `dtvhvs=2` also tries one flip to a buffer of ours and back), the governor, `u50`.
+
+| Boot | What | Result |
+|---|---|---|
+| `m27-hw-70` (`uart_20261220-194153`) | `dtvhvs=2` | not one line: the shell never called its bring-up (a wiring fault no host test of the core could see) |
+| `m27-hw-71` (`uart_20261220-194814.log`) | the same, bring-up called | **HVS6 layout D0, version register 0x2454.** Channel 1 scans the console frame: 1920x1080, pitch 7680, at 0x3f400000, format 7, its frame counter stepping at 60 Hz; channel 0 runs 640x480 with no plane; channel 2 is off. The flip: **refused, nothing written** (`the list is not one plane and its END word`). Moved window 44.5 to 47.0 images a second, Chess 214 images; no panic |
+| `m27-hw-72` (`uart_20261220-195637.log`) | `dtvhvs=1`, the list's raw words | channel 1, list 0x3e0: `600cc007 00000000 0000fff0 0437077f 800001c2 01992000 3f400000 00001e00`, then `b0b0b0b0` |
+
+- The firmware's plane says 32 words in its NEXT field (bits 29:24 of `0x600cc007`) where Pectin's lists count their own 9; what lies at word 32 is not read
+  yet. Next: read past it, then build the list as Pectin does (the eight words, its context word, an END) and flip once.
+- Not wired into the frame path: each frame is still copied by the TFU (8.5 to 9.5 ms in these boots).
+
+## 2026-12-20 20:03-20:24 AST (00:03-00:24Z) — the JIT's signed calls, rewritten once (gpu25, `m27-hw-72`, `m27-hw-73`)
+
+| Boot | What | JavaScript on the bench page (ms): integers, floats, sort, JSON, DOM |
+|---|---|---|
+| `m27-hw-68` | the JIT as macOS sets it | 6,821 · 2,695 · 3,770 · 90 · 123 |
+| `m27-hw-72` (`uart_20261220-195637`) | `JSC_useJIT=0` by `launchctl setenv`: not in the content process's environment | 6,844 · 2,689 · 3,749 · 93 · 128 |
+| the same | `__XPC_JSC_useJIT=0` in the client's environment: `JSC_useJIT=0` in the content process | **23,358 · 1,822 · 503 · 52 · 110**: the interpreter beats the JIT except on integers |
+| `m27-hw-73` (`uart_20261220-201313.log`) | kernel w53, `dtvpacjit=1` (patch 0197) | **6,892 · 259 · 234 · 55 · 116**; canvas 2D 59.8 images a second |
+
+- Apple's precompiled code has its PAC words rewritten once by the pager (patch 0143); the JIT's code is generated, never paged in, so each of its `retab`,
+  `blraa` and `autia` trapped (about 235 ns). Patch 0197 rewrites the word in place at its first trap when the page is the process's JIT memory: 128 words and
+  more in the first minute (`d65f0fff` retab → `d65f03c0` ret, `d73f0e1e` blraab → `d63f0200` blr), no crash.
+- The integer test is 30,222,154 FJCVTZS emulated (the `jscvt` count went from 131 to 30,222,154 over the page): FJCVTZS has no one-word equivalent here.
+- Desktop with `dtvpacjit=1`: moved window 45.0 to 47.3 images a second, Chess 210 images, no panic, no GPU fault.
+
+## 2026-12-20 20:36-20:50 AST (00:36-00:50Z) — the first page flip on the HVS (gpu25, `m27-hw-74`, `m27-hw-75`)
+
+Kernel w53, `dtvhvs=2`, the reference's other arguments (`dtvclock=3 dtvsysinfo=1 dtvpacjit=1`). The firmware's own list is not copied: the flip builds Pectin's list
+from its eight words (word 0 with NEXT 9, word 4 the context word `0xc0c0c0c0`, the pointer words ours, two END words) at Pectin's list base, 0x600.
+
+| Boot | Result |
+|---|---|
+| `m27-hw-74` (`uart_20261220-203638.log`) | **the HVS took our list**: the screen showed our buffer, a copy of the console frame at 120 s with a white band 64 pixels high across its top (`screen_20261220-203952.jpg`). It stayed there: the hold, given the core's context and reading it as its own, slept 142,844,664 ms, and the firmware's list never came back in that boot |
+| `m27-hw-75` (`uart_20261220-204232.log`) | `armed list 0x600 (10 words), FRCNT 44 -> 46, LACT 0x600: taken`, 3 s on screen, then `back to the firmware's list 0x3e0, FRCNT 34 -> 36, LACT 0x3e0: taken`: **flip proved**. The desktop came up as always; moved window 43.8 to 47.5 images a second, Chess 202 images; no panic, no GPU fault |
+
+- Each frame is still copied by the TFU (8.4 to 9.8 ms in this boot): the flip is proved, not used. Using it means two buffers WindowServer's frames go to, and a list
+  armed per frame, in `DtvMobileFramebuffer`.
+
+## 2026-12-20 20:54-21:15 AST (00:54-01:15Z) — the reference at the end of the night (gpu25, `m27-hw-76`)
+
+Kernel w53 (patches 0001 to 0197), prelink `g1-hw39` (our kext at `455a86b`), update `u50`, the reference's arguments plus `dtvclock=3 dtvsysinfo=1 dtvpacjit=1`
+(`dtvhvs` off). Log `uart_20261220-205450.log`.
+
+| What | Result |
+|---|---|
+| Desktop | in 220 s; moved window 43.3 to 47.0 images a second, Chess 207 images in 40 s (44 ms an image, 32 on the GPU) |
+| The bench page (`kits/web.m`) | integers 6,838 ms, floats 248, sort 234, JSON 63, DOM 143; an idle page 59.4 images a second, canvas 2D 59.9 |
+| Faults | no panic, no GPU fault, no crash of WindowServer or Chess |
+
+- The first measure of this boot gave 38.5 to 44.3 images a second: Safari, left open on the bench page in `m27-hw-73`, had been reopened at login and ran in
+  the background (the processor 80 % idle before the measure, not 91 to 96). Quit, the numbers above.
+- Against the morning's reference (`m27-hw-64`: 37.3 to 39.6 images a second, Chess 132 images): the cores' clock, nothing else of the frame path.

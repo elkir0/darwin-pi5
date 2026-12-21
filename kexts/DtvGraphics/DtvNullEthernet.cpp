@@ -184,6 +184,11 @@ DtvNullEthernet::start(IOService *provider)
 	fInterface = iface;
 	IOService *interfaceService = reinterpret_cast<IOService *>(iface);
 	interfaceService->setProperty("IOBuiltin", true);
+	/* This interface is en0 too (dtveth is off, so DtvEthernet is not running): the same
+	 * IOPrimaryInterface truth as DtvEthernet's -- user space finds the machine's own MAC by
+	 * IOPropertyMatch {IOPrimaryInterface: true} under IOEthernetInterface (Project Malum
+	 * b576465, malum-kext/eth_registry.cpp, MIT).  Set before the interface is registered. */
+	interfaceService->setProperty("IOPrimaryInterface", true);
 	OSData *interfaceMac = OSData::withBytes(fAddress.bytes, sizeof(fAddress.bytes));
 	if (interfaceMac) {
 		interfaceService->setProperty("IOMACAddress", interfaceMac);
@@ -261,8 +266,13 @@ uint64_t
 DtvNullEthernet::__kexthdr_slot_316(uint64_t a1, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
     uint64_t)
 {
-	/* slot 316, IONetworkController::enable(IONetworkInterface*). */
+	/* slot 316, IONetworkController::enable(IONetworkInterface*).  The family wrote
+	 * IOPrimaryInterface again (false) when it named the interface: set it once more, as
+	 * DtvEthernet does. */
 	IOLog("DtvNullEthernet: enable(IONetworkInterface*) %p\n", (void *)a1);
+	if (a1 != 0) {
+		reinterpret_cast<IOService *>(a1)->setProperty("IOPrimaryInterface", true);
+	}
 	return kIOReturnSuccess;
 }
 

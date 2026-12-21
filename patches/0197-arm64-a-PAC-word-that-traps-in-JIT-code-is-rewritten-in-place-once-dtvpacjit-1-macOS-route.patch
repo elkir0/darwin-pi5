@@ -1,0 +1,138 @@
+From c9cf3d564e483ebaadf09c5b06755b8d0ad60419 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 20 Dec 2026 20:20:35 -0400
+Subject: [PATCH] arm64: a PAC word that traps in JIT code is rewritten in
+ place, once (dtvpacjit=1, macOS route)
+
+Apple's text is rewritten by the post-validation PAC pager when it is
+paged in (patch 0143), so its signed calls and returns no longer trap.
+JavaScriptCore's JIT code is never paged in: each retab, blraa and
+autia it generates took an exception, about 235 ns on the board.  With
+the JIT off a web page's sort ran seven times faster than with it
+(m27-hw-72).
+
+With dtvpacjit=1, after the EL0 emulation of such a word, sleh.c looks
+the PC up in the current map under the map's interlock; when the entry
+is used_for_jit (MAP_JIT memory, private to the process), it writes the
+word dtv_pac_rewrite() gives (the pager's own one-for-one table: retab
+-> ret, blraa -> blr, autia -> nop, ...) through the kernel's physical
+aperture, since the JIT maps its code read-execute, with a
+compare-and-swap, then cleans the line to PoU and invalidates the
+instruction cache.  The keys are disabled on this core: only the time
+changes.  File-backed text is never written.  A line is printed at each
+power of two of the words rewritten.
+
+On the board (m27-hw-73): the page's floating-point test 2,689 -> 259
+ms, its sort 3,749 -> 234 ms, JSON 90 -> 55, DOM 128 -> 116; the moved
+window and Chess as before; no crash.  Not run under QEMU (no WebKit
+there); off by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: x <x@x>
+---
+ osfmk/arm64/sleh.c | 74 ++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 74 insertions(+)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 3698a24..4856cd2 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -71,6 +71,9 @@
+ #include <vm/vm_fault.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map_xnu.h>
++#if DARWIN_TV_KEXT_ABI_MACOSX
++#include <vm/vm_map_lock_internal.h>
++#endif
+ 
+ #include <sys/errno.h>
+ #include <sys/kdebug.h>
+@@ -1511,6 +1514,72 @@ dtv_emulate_frintts_at_el0(arm_saved_state_t *state, uint32_t instr)
+  * the architectural state QEMU's pauth_helper.c gives them.  Returns TRUE when
+  * the instruction was emulated and the saved PC advanced (or branched).
+  */
++#if DARWIN_TV_KEXT_ABI_MACOSX
++/*
++ * DarwinTV (M27), dtvpacjit=1: a PAC instruction that traps in a page the process mapped for its
++ * JIT is rewritten in place, once, into the word the post-validation PAC pager writes in Apple's
++ * code (dtv_pac_rewrite(): retab -> ret, blraa -> blr, autia/pacia -> nop, ...), so it traps no
++ * more.  Apple's text is rewritten by the pager when it is paged in; JavaScriptCore's JIT code is
++ * not paged in, so each of its signed calls and returns took an exception: a sort in a web page
++ * ran seven times faster with the JIT off (m27-hw-72).  The keys are disabled on this core, so the
++ * rewrite changes nothing a program can observe but the time.  Only an entry marked used_for_jit
++ * (MAP_JIT memory, private to the process) is ever written, through the kernel's physical
++ * aperture, since the JIT maps its code read-execute; never file-backed text, which other
++ * processes share and the code signature covers (corecrypto keeps Apple's bytes, patch 0143).
++ */
++static int dtv_pacjit_mode = -1;
++static uint64_t dtv_pacjit_healed;
++
++static void
++dtv_pacjit_heal(uint64_t pc, uint32_t instr)
++{
++	vm_map_t map = current_map();
++	vm_map_entry_t entry;
++	volatile uint32_t *word;
++	uint64_t healed;
++	uint32_t out = instr;
++	bool jit = false;
++	ppnum_t pn;
++
++	if (dtv_pacjit_mode < 0) {
++		int mode = 0;
++
++		dtv_pacjit_mode = PE_parse_boot_argn("dtvpacjit", &mode, sizeof(mode)) ? mode : 0;
++	}
++	if (dtv_pacjit_mode != 1 || (pc & 3) != 0 || map == VM_MAP_NULL) {
++		return;
++	}
++	(void)dtv_pac_rewrite(instr, &out);
++	if (out == instr) {
++		return;                         /* no one-for-one word: it keeps trapping */
++	}
++	vm_map_ilk_lock_shared(map);
++	entry = vm_map_lookup(map, pc);
++	if (entry != VM_MAP_ENTRY_NULL && !entry->is_sub_map && entry->used_for_jit) {
++		jit = true;
++	}
++	vm_map_ilk_unlock_shared(map);
++	if (!jit) {
++		return;
++	}
++	pn = pmap_find_phys(vm_map_pmap(map), (addr64_t)pc);
++	if (pn == 0) {
++		return;
++	}
++	word = (volatile uint32_t *)phystokv(((pmap_paddr_t)ptoa(pn)) | (pc & PAGE_MASK));
++	if (!os_atomic_cmpxchg((uint32_t *)(uintptr_t)word, instr, out, relaxed)) {
++		return;                         /* rewritten meanwhile, or not that word any more */
++	}
++	CleanPoU_DcacheRegion((vm_offset_t)(uintptr_t)word, sizeof(uint32_t));
++	InvalidatePoU_Icache();
++	healed = os_atomic_inc(&dtv_pacjit_healed, relaxed);
++	if ((healed & (healed - 1)) == 0) {     /* 1, 2, 4, 8, ...: a line at each power of two */
++		printf("dtv pacjit: %llu PAC words rewritten in JIT code (last %08x -> %08x at 0x%llx)\n",
++		    healed, instr, out, pc);
++	}
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ static boolean_t
+ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ {
+@@ -1781,7 +1850,12 @@ handle_uncategorized(arm_saved_state_t *state)
+ #endif
+ 	/* DarwinTV (M0): emulate the PAC encodings the static rewrite left behind. */
+ 	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
++		uint64_t dtv_pac_pc = get_saved_state_pc(state);
++
+ 		if (dtv_emulate_pac_at_el0(state, instr)) {
++#if DARWIN_TV_KEXT_ABI_MACOSX
++			dtv_pacjit_heal(dtv_pac_pc, instr);
++#endif
+ 			return;
+ 		}
+ 		/* DarwinTV (M2): name the instruction the process is about to die on. */
+-- 
+2.52.0
+

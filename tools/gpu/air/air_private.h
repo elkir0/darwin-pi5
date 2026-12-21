@@ -91,6 +91,16 @@ struct air_ptr_numeric {
    uint64_t phis[16];        /* (the function's number in the module << 32) | the phi's value id */
 };
 
+/* A scratch alloca, recorded so that a store of a pointer into it can be checked against
+ * the others: one local must not mix threadgroup and other pointers, which a load back at
+ * a run-time index cannot tell apart (Project Malum's ptr_array_mixed reads the wrong
+ * buffer that way). */
+struct air_scratch_alloca {
+   uint64_t base;            /* byte offset in scratch memory */
+   uint64_t size;            /* bytes */
+   unsigned classes;         /* bit 0: a non-threadgroup pointer stored; bit 1: threadgroup */
+};
+
 struct air_val {
    enum air_val_kind kind;
    nir_def *def;
@@ -303,6 +313,11 @@ struct air_ctx {
 
    unsigned scratch_size;
    unsigned shared_size;
+
+   /* the scratch allocas of this translation, for the check that one local does not mix
+    * threadgroup and other pointers (struct air_scratch_alloca) */
+   struct air_scratch_alloca *scratch_allocas;
+   unsigned num_scratch_allocas;
 
    /* module-scope variables, by their air_global */
    struct hash_table *globals;

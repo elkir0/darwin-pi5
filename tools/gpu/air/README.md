@@ -147,8 +147,9 @@ about 180 small kernels of our own on softpipe and on the board:
   (`has_variable_shared_mem`). It used address 0 as their base.
 - **A buffer whose metadata names no address space** (AIR of metallib 2.4): its pointer type says it.
 
-Not taken: `madsat` on 64 bits, a threadgroup pointer made into an integer and back, both refused with a sentence.
-`tests/test_air_int64.py`, `test_air_narrow.py`, `test_air_v3d_code.py`, `test_air_address_space.py`.
+Not taken: a threadgroup pointer made into an integer and back, refused with a sentence.
+`tests/test_air_int64.py`, `test_air_narrow.py`, `test_air_v3d_code.py`, `test_air_address_space.py`,
+`test_air_malum.py`.
 
 ### Per-configuration variant compilation of a fragment stage with a run-time `config_buffer` (DarwinTV, 2026-12-19)
 

@@ -80,6 +80,7 @@ EXPECTED_SCENARIOS = [
     "test_refusals",
     "test_identify_bits",
     "test_buffers_given_back",
+    "test_wakeup_window",
 ]
 
 # Checks the suite runs today: it may only grow.

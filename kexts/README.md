@@ -244,6 +244,33 @@ and the linked `build/kexts/DtvGraphics`.
   connector, on RP1's PWM1, regulated once a second on the firmware's temperature by Raspberry Pi OS's curve. Whatever is in
   doubt is full speed: a temperature that cannot be read, a driver that stops, a system that powers off. It publishes
   `temperature-millicelsius`, `fan-duty`, `fan-rpm` and `throttled`. After Project Malum's (MIT).
+- `DtvClock` (`DtvClock.cpp` over the cores `dtv_clock.c` and `dtv_clockgov.c`; `dtvclock=1|2|3`, off without it): the ARM cores' clock through the
+  VideoCore firmware's property tags. `dtvclock=1` logs one line of the ARM, V3D and CORE clocks (rate and measured), the
+  temperature, the core voltage and the throttle word at the start and then every 10 s for 120 s. `dtvclock=2` also raises
+  the ARM clock once to the firmware's announced maximum -- every rate asked clamped into the clock's own [min, max], the
+  rate the firmware answers recorded, V3D re-requested at its previous rate if the ARM change moved it -- and then logs
+  every 10 s for 600 s with a thermal guard on each sample: at 80 C (or when the temperature cannot be read) the ARM
+  clock drops to its minimum and is never raised again in that boot; after the 600 s the guard goes on every 10 s,
+  silent, for the whole boot. `dtvclock=3` runs a load governor instead of the fixed maximum (the core `dtv_clockgov.c`,
+  a C11 port of Pectin's `drivers/power/cpu_dvfs_governor.hpp`, MIT, commit `3c57ff2`, with Pectin's defaults): every
+  100 ms it reads each CPU's idle ticks from the kernel (`processor_info` with `PROCESSOR_CPU_LOAD_INFO`, the counters top
+  and Activity Monitor read), takes the busiest CPU's load, and follows it -- above 50 % the top level at once, held 50
+  samples (5 s) before re-evaluating; otherwise the level that would run the work at 40 %, frequency-scaled, with a
+  one-step hysteresis -- writing `SET_CLOCK_RATE(ARM, level)` only when the level changes, clamped into [min, max], the
+  answered rate checked and recorded. The thermal guard runs on the same 10 s cadence with the same lines; when it fires
+  the governor stops for the boot. One line is logged at each of the first 20 changes, then one summary line every 60 s
+  (the time spent at each level, the changes, the last load), and nothing more. Only ARM and the V3D re-request are ever
+  written (the governor writes ARM only). Tag values from Linux's
+  `include/soc/bcm2835/raspberrypi-firmware.h` (facts), the V3D re-request after Pectin's `platform/bcm2712/vc_mailbox.cpp`
+  and the governor after its `drivers/power/cpu_dvfs_governor.hpp` (MIT, commit `3c57ff2`).
+- `DtvSysInfo` (`DtvSysInfo.cpp` over the core `dtv_sysinfo.c`; `dtvsysinfo=1`, off without it): what System Information
+  and user space read about the machine, published on the LIVE `IODeviceTree` registry entries after boot (the boot device
+  tree is not changed): `/chosen` `effective-production-status-ap` = 1 (shipping silicon, not a dev-fused prototype),
+  `dram-vendor-id` / `dram-vendor` from the firmware's gencmd `readmr 5` (the LPDDR4X's JEDEC manufacturer) and
+  `system-firmware-version` from gencmd `bootloader_version` (first 2 lines, made one line); `/cpus/cpu0..3`
+  `cluster-type` = "P" and `/cpus` `p-core-count` = 4, only when there are exactly 4 CPUs. Each property is `OSData`,
+  like the DeviceTree properties it lives next to. After Project Malum's `sysinfo_pi5.cpp` (MIT, `b576465`), itself
+  ported from Pectin with permission.
 - `DtvPowerButton` (`DtvPowerButton.cpp` over `dtv_pwrbtn.c`; `dtvbutton=1`): the power button as an `IOHIDDevice` with one
   Consumer Power key, polled every 20 ms. It reconfigures nothing. After Project Malum's (MIT).
 - `AppleSMC` (`DtvSMC.cpp` over the core `dtv_smc.c`; `dtvsmc=1`, off without it): the SMC service
@@ -253,6 +280,23 @@ and the linked `build/kexts/DtvGraphics`.
   `0xb8`) and the enumeration ends. Writes are refused; the temperature is read at most once a
   second. After Project Malum's (MIT), with the result byte and the structure size corrected
   against this Mac's libSMC.
+- `DtvHvs` (`DtvHvs.cpp` over the core `dtv_hvs.c`; `dtvhvs=1|2`, off without it): the HVS, the
+  BCM2712's display compositor, which scans the frame the firmware set up. `dtvhvs=1` maps its
+  registers and logs a snapshot of every channel — enabled, mode, frame counter, the list armed
+  and the list running, and the first plane decoded (format, position, size, pitch, address) —
+  at 0 s and every 10 s to 60 s. `dtvhvs=2` does that too and, 30 s in, proves one page flip:
+  a contiguous buffer below 4 GiB is filled with the frame on screen and a 64-pixel white band
+  across its top, the core copies the firmware's display list into the free part of the list
+  memory and points the copy at the buffer, the HVS takes it at its next frame, the band stays
+  3 s, and the firmware's list is armed again. Nothing else is ever written: only the copy's
+  words and the channel's list pointer. Any doubt — a disabled channel, a plane that is not
+  linear, unscaled RGBA8888 of at most 4096x4096, a list that does not end where its first word
+  says, a plane larger than the console frame — is logged and nothing is written. The flip is
+  not wired into the frame path yet (`DtvMobileFramebuffer` still copies each frame). After
+  Pectin's (MIT, commit `3c57ff2`, `drivers/display/`); tested on the host over a fake register
+  file that holds a firmware-like list built from Pectin's own words (`tests/dtv_hvs_host.c`),
+  and by thirty mutations of the core, twenty-eight of them caught by a check and the two
+  others shown to change nothing. **Not run on the Pi 5 yet.**
 
-Both are written against `DtvPlatform.h`, what kernel patch 0178 gives our kext of the board, as every driver of a device of
+They are written against `DtvPlatform.h`, what kernel patch 0178 gives our kext of the board, as every driver of a device of
 the Pi 5 is. A core has no kernel header and is tested on the host over a strict fake (`tests/dtv_fan_host.c`).

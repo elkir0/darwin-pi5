@@ -31,6 +31,7 @@
  * check prints one line on failure; the last line is "N checks, F failed".
  */
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -233,6 +234,16 @@ struct fake {
 	pthread_t thread;
 	int thread_running;
 	struct dtv_nvme_req thread_reqs[FAKE_IO_ENTRIES];
+
+	/* Scripting the sleep gate: pause the completion thread at the top of sleep_us, after
+	 * its look and before its sleep, and note when its reads of the core's state are done. */
+	bool gate_armed;
+	bool gate_held;
+	bool gate_open;
+	pthread_cond_t gate_cond;
+	bool post_read_armed;
+	bool post_read_done;
+	pthread_cond_t post_read_cond;
 };
 
 static struct fake g;
@@ -1495,17 +1506,56 @@ static void fake_sleep_us(void *ctx, uint32_t us, uint64_t seq)
 {
 	bool fresh;
 	bool in_flight;
+	bool held;
 
 	(void)ctx;
 	pthread_mutex_lock(&g.mutex);
-	if (g.core_lock_depth != 0 && pthread_equal(g.core_lock_owner, pthread_self())) {
+	if (g.gate_armed) {
+		/* A test pauses the thread here: after its look at the queues, before its
+		 * sleep, holding no lock. */
+		g.gate_armed = false;
+		g.gate_held = true;
+		pthread_cond_signal(&g.gate_cond);
+		while (!g.gate_open) {
+			pthread_cond_wait(&g.gate_cond, &g.mutex);
+		}
+		g.gate_held = false;
+	}
+	held = g.core_lock_depth != 0 && pthread_equal(g.core_lock_owner, pthread_self());
+	if (held) {
 		g.sleeps_with_lock++;
 		fake_strict("sleep_us called with the core's lock held");
 	}
+	pthread_mutex_unlock(&g.mutex);
+	/*
+	 * The core moves its queue counters and its wake counter together, inside its own
+	 * lock: a submit queues the request, then marks the command in flight, then bumps
+	 * the counter, all under that lock.  Read them under the same lock.  Without it the
+	 * checks below can see a submit half done -- a request queued with the counter not
+	 * yet bumped -- and report a wake-up lost that cannot happen: the submitter still
+	 * holds the lock, so its wake has not been sent yet, and the thread's own look,
+	 * which takes the lock after `seq` was read, cannot have seen the queue empty while
+	 * this submit held it.
+	 */
+	if (!held) {
+		pthread_mutex_lock(&g_core_lock);
+	}
+	pthread_mutex_lock(&g.mutex);
 	in_flight = g_core != NULL && (g_core->io_outstanding != 0u || g_core->ready_head != NULL);
 	/* Fresh: no request was submitted since the thread's last look.  Then its wake, if
 	 * any, is still to come, and the sleep is a real one. */
 	fresh = g_core == NULL || g_core->wake_seq == seq;
+	pthread_mutex_unlock(&g.mutex);
+	if (!held) {
+		pthread_mutex_unlock(&g_core_lock);
+	}
+	pthread_mutex_lock(&g.mutex);
+	if (g.post_read_armed) {
+		/* A test waits here for the reads above to have happened. */
+		g.post_read_armed = false;
+		g.post_read_done = true;
+		pthread_cond_signal(&g.post_read_cond);
+	}
 	g.sleeps++;
 	if (!fresh) {
 		/* A request came since the look: its wake may be gone.  sleep_us() is told so
@@ -1842,6 +1892,11 @@ static void fake_reset(uint32_t mdts, uint8_t vwc, uint16_t oncs, uint64_t nsze,
 	g.sleeps = g.idle_sleeps = g.max_sleep_busy = 0u;
 	g.spins = g.wakes = g.wakes_lost = g.stale_sleeps = 0u;
 	g.sleeps_with_lock = g.delays_with_lock_over = g.sleeps_not_busy = 0u;
+	g.gate_armed = false;
+	g.gate_held = false;
+	g.gate_open = false;
+	g.post_read_armed = false;
+	g.post_read_done = false;
 	g.log_text[0] = '\0';
 	pthread_mutex_unlock(&g.mutex);
 }
@@ -3020,6 +3075,101 @@ static void test_buffers_given_back(void)
 	host_buf_free(&hb[2]);
 }
 
+/* ---- 12. The sleep state is read under the core's lock -------------------------------------- */
+
+/*
+ * The window the intermittent CI failure lived in.  A submit queues its request (list_add)
+ * and bumps the wake counter only at the end of submit_chunk, all under the core's lock, so
+ * between the two the core's state says "a request is waiting" while the counter still says
+ * "nothing submitted since the thread's look".  A reader that does not take the core's lock
+ * can see that half-done submit and report a wake-up lost that cannot happen: the submitter
+ * still holds the lock, so its wake has not been sent, and the thread's own look, which
+ * takes the lock after `seq` was read, cannot have seen the queue empty while this submit
+ * held it.
+ *
+ * This scenario forces exactly that interleaving.  The completion thread is paused at the
+ * gate at the top of sleep_us -- after its look (the queue is idle, so the sleep is the idle
+ * one, us == UINT32_MAX) and after it read `seq`, holding no lock.  The main thread then
+ * holds the core's lock with a request queued by the real list_add of dtv_nvme_submit and
+ * the counter not yet bumped, and only then lets the thread read.  With the read under the
+ * core's lock the thread blocks until the submit below completes and sees the bumped
+ * counter (a stale sleep, not an idle one); without it, the thread reads the half-done
+ * submit and the strict check fires.
+ */
+static void test_wakeup_window(void)
+{
+	static struct host_buf hb;
+	static struct host_req h;
+	struct dtv_nvme_req *head = NULL, *tail = NULL;
+	struct timespec deadline;
+	unsigned int f0 = failures;
+	int rc;
+
+	printf("== the sleep state is read under the core's lock: a submit paused between queueing its request and bumping the wake counter\n");
+	begin(0u, 7u, DTV_NVME_VWC_PRESENT, FAKE_ONCS, 16384u, 9u);
+	pthread_mutex_init(&h.mutex, NULL);
+	host_buf_make(&hb, 4u * 512u, 1u, 0u);
+	host_req_fill(&h, &hb, DTV_NVME_OP_READ, 100u, 4u);
+	req_prepare(&h);
+	thread_start();
+
+	/* Pause the completion thread at the gate of its next sleep_us. */
+	pthread_mutex_lock(&g.mutex);
+	g.gate_open = false;
+	g.gate_held = false;
+	g.gate_armed = true;
+	while (!g.gate_held) {
+		pthread_cond_wait(&g.gate_cond, &g.mutex);
+	}
+	pthread_mutex_unlock(&g.mutex);
+
+	/* The submit, paused between queueing the request and bumping the counter: the real
+	 * lock and the real list_add of dtv_nvme_submit. */
+	fake_lock(NULL);
+	list_add(&g_n.ready_head, &g_n.ready_tail, &h.req);
+
+	/* Let the thread read, and wait for its reads to be done.  Without the read under the
+	 * core's lock it sees the half-done submit at once and the strict check fires; with
+	 * it, the thread blocks on the lock until the submit below completes, so the wait
+	 * times out and the submit is completed here. */
+	pthread_mutex_lock(&g.mutex);
+	g.post_read_done = false;
+	g.post_read_armed = true;
+	g.gate_open = true;
+	pthread_cond_signal(&g.gate_cond);
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_nsec += 500000000L;
+	if (deadline.tv_nsec >= 1000000000L) {
+		deadline.tv_sec += 1;
+		deadline.tv_nsec -= 1000000000L;
+	}
+	while (!g.post_read_done) {
+		if (pthread_cond_timedwait(&g.post_read_cond, &g.mutex, &deadline) == ETIMEDOUT) {
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g.mutex);
+
+	/* Complete the submit: the real feed_ready of dtv_nvme_submit, which bumps the counter
+	 * and rings the doorbell, then the real unlock, wake and call_back, in the submit's
+	 * order. */
+	feed_ready(&g_n, &head, &tail);
+	fake_unlock(NULL);
+	wake(&g_n);
+	call_back(&g_n, head);
+
+	/* The request completes once, well, and the thread saw the bumped counter: its sleep
+	 * was stale, not an idle sleep with a command in flight. */
+	rc = req_wait(&h);
+	CHECK(rc == DTV_NVME_OK);
+	pthread_mutex_lock(&g.mutex);
+	CHECK(g.stale_sleeps >= 1u);
+	pthread_mutex_unlock(&g.mutex);
+	thread_join();
+	host_buf_free(&hb);
+	CHECK(failures == f0);
+}
+
 /* ---- The scenarios, in order ----------------------------------------------------------------- */
 
 int main(void)
@@ -3028,6 +3178,8 @@ int main(void)
 
 	memset(&g, 0, sizeof(g));
 	pthread_mutex_init(&g.mutex, NULL);
+	pthread_cond_init(&g.gate_cond, NULL);
+	pthread_cond_init(&g.post_read_cond, NULL);
 	g.next_bus = 0x100000ull;
 	g.cap_mqes = 0x7fffu;
 	g.disk = (uint8_t *)calloc(1, FAKE_DISK_BLOCKS * 512u);
@@ -3047,6 +3199,7 @@ int main(void)
 	test_refusals();
 	test_identify_bits();
 	test_buffers_given_back();
+	test_wakeup_window();
 	printf("%u checks, %u failed\n", checks, failures);
 	/* What the fake holds is given back: the leak check at exit has nothing to find. */
 	dtv_nvme_release(&g_n);

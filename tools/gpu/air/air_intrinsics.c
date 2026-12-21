@@ -216,6 +216,57 @@ saturated(nir_builder *b, nir_def *x, nir_def *y, bool is_signed, bool subtract)
    return nir_bcsel(b, nir_ilt_imm(b, past, 0), end, r);
 }
 
+/* x * y + z held to the range of its type (Metal's mad_sat), at any width. Below 64 bits the
+ * product and the sum fit in 64 bits whatever the inputs, so they are computed there and held
+ * to the ends; at 64 bits the product is taken at double width -- (imul_high, imul) -- and z
+ * added into it, and the double-width sum is held to the ends by comparing its high half with
+ * the low half's sign. Written out, as saturated() is: NIR has no mad_sat opcode.
+ *
+ * (Project Malum's air-unit cases found the 64-bit form refused with a sentence; the V3D path
+ * lowers the 64-bit ops afterwards, lower_int64 in air_metal.c.) */
+static nir_def *
+mad_saturated(nir_builder *b, nir_def *x, nir_def *y, nir_def *z, bool is_signed)
+{
+   unsigned bits = x->bit_size;
+   if (bits < 64) {
+      /* widened to 64 bits, where x * y + z cannot overflow: the product of two
+       * 32-bit values and a 32-bit addend stay inside 64 bits, signed or not */
+      nir_def *x64 = is_signed ? nir_i2i64(b, x) : nir_u2u64(b, x);
+      nir_def *y64 = is_signed ? nir_i2i64(b, y) : nir_u2u64(b, y);
+      nir_def *z64 = is_signed ? nir_i2i64(b, z) : nir_u2u64(b, z);
+      nir_def *sum = nir_iadd(b, nir_imul(b, x64, y64), z64);
+      int64_t lo = is_signed ? -(int64_t)u_uintN_max(bits - 1) - 1 : 0;
+      int64_t hi = is_signed ? (int64_t)u_uintN_max(bits - 1) : (int64_t)u_uintN_max(bits);
+      nir_def *clamped = is_signed
+                            ? nir_imax(b, nir_imin(b, sum, nir_imm_int64(b, hi)),
+                                       nir_imm_int64(b, lo))
+                            : nir_umax(b, nir_umin(b, sum, nir_imm_int64(b, hi)),
+                                       nir_imm_int64(b, lo));
+      return is_signed ? nir_i2iN(b, clamped, bits) : nir_u2uN(b, clamped, bits);
+   }
+   nir_def *lo = nir_imul(b, x, y);
+   if (!is_signed) {
+      /* the high half of the product non-zero means it alone is past the end */
+      nir_def *hi = nir_umul_high(b, x, y);
+      nir_def *sum = saturated(b, lo, z, false, false);
+      return nir_bcsel(b, nir_ine_imm(b, hi, 0), nir_imm_intN_t(b, -1, bits), sum);
+   }
+   /* signed: the product at double width, plus z sign-extended into it */
+   nir_def *hi = nir_imul_high(b, x, y);
+   nir_def *sum_lo = nir_iadd(b, lo, z);
+   nir_def *carry = nir_bcsel(b, nir_ult(b, sum_lo, lo), nir_imm_intN_t(b, 1, bits),
+                              nir_imm_intN_t(b, 0, bits));
+   nir_def *z_hi = nir_ishr_imm(b, z, bits - 1);  /* 0 or -1: z's sign, at double width */
+   nir_def *sum_hi = nir_iadd(b, nir_iadd(b, hi, z_hi), carry);
+   /* the double-width sum fits when sum_hi is sum_lo's own sign extension */
+   nir_def *fits = nir_ieq(b, sum_hi, nir_ishr_imm(b, sum_lo, bits - 1));
+   /* past the end: a non-negative high half is too large, a negative one too small */
+   nir_def *end = nir_bcsel(b, nir_ige_imm(b, sum_hi, 0),
+                            nir_imm_intN_t(b, (int64_t)u_uintN_max(bits - 1), bits),
+                            nir_imm_intN_t(b, -(int64_t)u_uintN_max(bits - 1) - 1, bits));
+   return nir_bcsel(b, fits, sum_lo, end);
+}
+
 /* -- the families ------------------------------------------------------- */
 
 static bool
@@ -606,6 +657,8 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = saturated(&c->b, a[0], a[1], is_signed, false);
    } else if (!strcmp(op, "sub_sat")) {
       r = saturated(&c->b, a[0], a[1], is_signed, true);
+   } else if (!strcmp(op, "mad_sat") && !is_float && argc == 3) {
+      r = mad_saturated(&c->b, a[0], a[1], a[2], is_signed);
    } else if (!strcmp(op, "hadd") || !strcmp(op, "rhadd")) {
       /* (a + b) >> 1 and (a + b + 1) >> 1 without the bit the sum would need. Written out, as NIR's own
        * hadd is one more instruction that not every driver here has */

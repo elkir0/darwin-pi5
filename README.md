@@ -10,7 +10,7 @@
   </p>
 </div>
 
-![The macOS 27.2.1 desktop on a Raspberry Pi 5, captured on HDMI: About This Mac says Raspberry Pi 5, with Apple's Chess behind it](docs/assets/screens/2026-12-20-about-this-mac.jpg)
+![Safari on the macOS 27.2.1 desktop of a Raspberry Pi 5, captured on HDMI: a test page measures JavaScript and animates a canvas at 60 images a second](docs/assets/screens/2026-12-20-safari.jpg)
 
 This is an HDMI capture of a Raspberry Pi 5. The kernel under it is not Apple's binary: it is Apple's published XNU
 source, with the patches of this repository, compiled with Xcode. The userland is macOS 27.2.1 (26B131), from your own
@@ -28,7 +28,7 @@ If you know of an earlier one, open an issue and this sentence will change.
 Apple has not published macOS 27's kernel source. The newest tag is `xnu-12377.121.6`, the macOS 26 generation.
 This repository makes that kernel run macOS 27's userland on a board Apple never supported:
 
-- **179 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
+- **182 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
   explained in [`docs/patches.md`](docs/patches.md).
 - **A board configuration for the BCM2712**: GIC-400, the architectural timer, PL011, PCIe and the RP1, USB (xHCI), SD card,
   four cores by PSCI.
@@ -39,7 +39,7 @@ This repository makes that kernel run macOS 27's userland on a board Apple never
 
 Because it is source, you can read it, change it, add a `printf` and rebuild it in a couple of minutes on a Mac.
 
-## Where it stands (20 December 2026)
+## Where it stands (20 December 2026, night)
 
 | | On a real Pi 5 (4 GB) |
 |---|---|
@@ -48,16 +48,16 @@ Because it is source, you can read it, change it, add a `printf` and rebuild it 
 | Clock and Control Center in the menu bar, icons of folders and disks | works |
 | Four cores | works |
 | USB keyboard and mouse | works |
-| Speed | a moved window changes about 40 times a second, in one test scene; at rest the processor is 85 to 95 % idle |
+| Speed | the cores run at 1,500 to 2,400 MHz following the load (the firmware's minimum before 20 December); a moved window changes 45 to 48 times a second, in one test scene; at rest the processor is 85 to 95 % idle |
 | Ethernet | works, kept to the local network by a guard of ours |
-| Fan, power button, real-time clock | works; the clock is only read |
+| Fan, power button, real-time clock | works; the clock is read, and written at a limited rate (the write was never tried on the board) |
 | Wi-Fi | hears the networks of both bands; **joining one is tested only against a fake card** |
 | NVMe | used under QEMU; **no disk tried on the board yet** |
-| Chess | works, drawn in 3D by the GPU; **slow**, 3 to 4 images a second during a game |
+| Chess | works, drawn in 3D by the GPU; about 5 images a second during a game (213 in 40 s) |
 | Sensors, `diskutil`, speech voices | temperature and fan speed where macOS looks for them; disks are listed and mounted |
 | Apple's applications | Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor open and draw; Maps draws, without maps; OpenGL apps draw nothing |
-| The web | **does not work yet**: Safari is not installed, and WebKit stops at its start ([`ROADMAP.md`](ROADMAP.md)) |
-| Sound, Bluetooth, App Store, Apple ID | not there |
+| The web | **works in part**: Safari opens and draws pages, a canvas animates at 60 images a second, JavaScript's floats and sorting take about 250 ms on our test page; whole-number arithmetic is slow (one instruction the Pi's processor lacks, emulated), and WebGL draws nothing ([`ROADMAP.md`](ROADMAP.md)) |
+| Sound, Bluetooth, App Store, Apple ID | a silent output device, so that apps can play; no sound out; the rest not there |
 
 The drivers for the board's devices are recent, each behind a boot argument that is off by default
 ([`kexts/README.md`](kexts/README.md)), and they have run on one board only. Boots last minutes, not days. The journal of

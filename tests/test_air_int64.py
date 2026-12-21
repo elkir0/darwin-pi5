@@ -11,8 +11,7 @@ arithmetic in Python is the expected value. On softpipe the dispatch runs with
 ``RWA_LOWER_INT64=1``, which makes the library run the code ``lower_int64`` makes instead of its
 own 64-bit instructions -- the arithmetic the Pi's GPU will do, checked on a machine without one.
 On host-v3d the fake kernel computes nothing; the test is that the pipeline compiles and the
-process does not abort. ``u_madsat`` is left out: the translator refuses it (madsat is not
-supported). Skips when either build or the Metal toolchain is absent.
+process does not abort. Skips when either build or the Metal toolchain is absent.
 
 SPDX-License-Identifier: MIT
 """
@@ -127,6 +126,12 @@ CASES: list[tuple[str, str, Callable[[int, int, int, int, int], int]]] = [
     ("s_adds", "addsat(x, y)", lambda a, b, x, y, s: sat(x + y, -(2**63), 2**63 - 1)),
     ("u_subs", "subsat(a, b)", lambda a, b, x, y, s: max(0, a - b)),
     ("s_subs", "subsat(x, y)", lambda a, b, x, y, s: sat(x - y, -(2**63), 2**63 - 1)),
+    ("u_madsat", "madsat(a, b, a)", lambda a, b, x, y, s: min(M, a * b + a)),
+    (
+        "s_madsat",
+        "madsat(x, y, x)",
+        lambda a, b, x, y, s: sat(x * y + x, -(2**63), 2**63 - 1),
+    ),
     ("u_toint", "int(a)", lambda a, b, x, y, s: sx(a, 32)),
     ("u_toushort", "ushort(a)", lambda a, b, x, y, s: a & 0xFFFF),
     ("u_toshort", "short(a)", lambda a, b, x, y, s: sx(a, 16)),
