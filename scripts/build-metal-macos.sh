@@ -29,6 +29,9 @@ Build the macOS Metal device bundle and the discovery probe, in <dir>:
   - <dir>/DtvMetal.bundle/Contents/Info.plist       (platform MacOSX, min 13.0)
   - <dir>/rw_null_air.h, <dir>/rw_depth_air.h       (Metal 3.0 / macOS 13.0 AIR, embedded)
   - <dir>/dtv-metal-probe                           (ARCH MH_EXECUTE, ad-hoc signed)
+  - <dir>/heap-probe                                (ARCH MH_EXECUTE, ad-hoc signed; the board's MTLHeap test)
+  - <dir>/msaa-probe                                (ARCH MH_EXECUTE, ad-hoc signed; the 4x
+                                                     MSAA render-and-resolve test)
 
 Requires Xcode with the MacOSX SDK and Metal toolchain (`xcrun --sdk macosx`).
 EOF
@@ -87,6 +90,8 @@ DEVICE_SRC="$METAL_SRC_DIR/DtvMetalDevice.m"
 DRAWABLE_SRC="$METAL_SRC_DIR/drawable.m"
 PLIST_SRC="$METAL_SRC_DIR/Info-macos.plist"
 PROBE_SRC="$METAL_SRC_DIR/dtv_metal_probe.m"
+HEAP_PROBE_SRC="$METAL_SRC_DIR/tests/heap_probe.m"
+MSAA_PROBE_SRC="$METAL_SRC_DIR/tests/msaa_probe.m"
 
 OUT_DIR="$ROOT/build/gpu/$OUT_NAME"
 BUNDLE_DIR="$OUT_DIR/DtvMetal.bundle"
@@ -94,6 +99,8 @@ CONTENTS_DIR="$BUNDLE_DIR/Contents"
 BUNDLE_BIN="$CONTENTS_DIR/MacOS/DtvMetal"
 BUNDLE_PLIST="$CONTENTS_DIR/Info.plist"
 PROBE_BIN="$OUT_DIR/dtv-metal-probe"
+HEAP_PROBE_BIN="$OUT_DIR/heap-probe"
+MSAA_PROBE_BIN="$OUT_DIR/msaa-probe"
 
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 CLANG="$(xcrun --sdk macosx -f clang)"
@@ -187,6 +194,40 @@ echo "==> Building $PROBE_BIN (macOS $ARCH MH_EXECUTE)"
 echo "==> Signing $PROBE_BIN"
 codesign --force --sign - "$PROBE_BIN"
 
+# 4. Build heap-probe (MH_EXECUTE): the board-side MTLHeap test (tools/gpu/metal/tests/
+#    heap_probe.m). Same -target as the bundle, so --arch arm64e writes the arm64e slice the
+#    board's userland runs. It needs only Foundation and Metal: it talks to the device through
+#    the public protocol, exactly as an application does.
+echo "==> Building $HEAP_PROBE_BIN (macOS $ARCH MH_EXECUTE)"
+"$CLANG" "${MACOS_OBJC_FLAGS[@]}" \
+	-framework Foundation \
+	-framework Metal \
+	-lobjc \
+	"$HEAP_PROBE_SRC" \
+	-o "$HEAP_PROBE_BIN"
+
+echo "==> Signing $HEAP_PROBE_BIN"
+codesign --force --sign - "$HEAP_PROBE_BIN"
+
+# 5. Build msaa-probe (MH_EXECUTE): the 4x MSAA render-and-resolve test
+#    (tools/gpu/metal/tests/msaa_probe.m). Same -target as the bundle, so --arch arm64e
+#    writes the arm64e slice the board's userland runs. It needs only Foundation and
+#    Metal: it talks to the device through the public protocol, exactly as an application
+#    does, and it runs against whichever device the machine answers (DtvMetalDevice on
+#    the board, Apple's own GPU on a Mac).
+echo "==> Building $MSAA_PROBE_BIN (macOS $ARCH MH_EXECUTE)"
+"$CLANG" "${MACOS_OBJC_FLAGS[@]}" \
+	-framework Foundation \
+	-framework Metal \
+	-lobjc \
+	"$MSAA_PROBE_SRC" \
+	-o "$MSAA_PROBE_BIN"
+
+echo "==> Signing $MSAA_PROBE_BIN"
+codesign --force --sign - "$MSAA_PROBE_BIN"
+
 echo "==> Produced:"
 echo "    $BUNDLE_DIR"
 echo "    $PROBE_BIN"
+echo "    $HEAP_PROBE_BIN"
+echo "    $MSAA_PROBE_BIN"

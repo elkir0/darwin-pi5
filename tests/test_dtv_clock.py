@@ -4,20 +4,37 @@
 of the ARM, V3D and CORE clocks with the temperature, the core voltage and the throttle word,
 the one-line format, the raise of the ARM clock to the firmware's announced maximum (every rate
 asked clamped into the clock's own [min, max], the answered rate recorded, V3D re-requested when
-the ARM change moved it), and the thermal guard that drops the ARM clock to its minimum at 80 C
-and latches.  The core reaches the board only through ``struct dtv_clock_ops``; this test builds
-it unchanged with ``tests/dtv_clock_host.c`` under AddressSanitizer and
-UndefinedBehaviorSanitizer, over a strict fake firmware.
+the ARM change moved it), the raise of the V3D clock to its announced maximum under
+``dtvclock_v3d=1`` (the target remembered in the state, re-asked when an ARM change or a
+governor ARM write moves the V3D, and by the watchdog on each guard tick), the same for the CORE
+clock under ``dtvclock_core=1`` (``dtv_clock_raise_core``, ``dtv_clock_core_keep``), and the
+thermal guard that drops the ARM clock -- and the V3D and CORE too when a target was set -- to
+its minimum at 80 C and latches.  The core reaches the board only through ``struct
+dtv_clock_ops``; this test builds it unchanged with ``tests/dtv_clock_host.c`` under
+AddressSanitizer and UndefinedBehaviorSanitizer, over a strict fake firmware.
 
-The fake is strict: it fails the test on a SET_CLOCK_RATE to a clock other than ARM or V3D, on a
-rate outside the clock's announced [min, max], on a skip_setting_turbo other than 0, on a wrong
-byte count, and on an unknown tag; it records every SET whether or not it honours it, so "no SET
-at all" is checkable.  It also models a firmware that caps the rate it actually sets and answers
-that, and an ARM change that moves V3D.  The scenarios cover the sample and the exact format
-line, the failed tags counted, the raise setting exactly the max, the answered (clamped) rate
-recorded, every refusal writing nothing, the V3D re-request when moved and not when unmoved
-(clamped into V3D's own bounds), the guard at 79999 and at 80000 with its latch, the latch
-surviving a failed write, and no SET ever out of range.
+The fake is strict: it fails the test on a SET_CLOCK_RATE to a clock other than ARM, CORE or
+V3D, on a rate outside the clock's announced [min, max], on a skip_setting_turbo other than 0, on
+a wrong byte count, and on an unknown tag; it records every SET whether or not it honours it, so
+"no SET at all" is checkable.  It also models a firmware that caps the rate it actually sets and
+answers that, and an ARM change that moves V3D or CORE.  The scenarios cover the sample and the
+exact format line, the failed tags counted, the raise setting exactly the max, the answered
+(clamped) rate recorded, every refusal writing nothing, the V3D re-request when moved and not
+when unmoved (clamped into V3D's own bounds), the guard at 79999 and at 80000 with its latch, the
+latch surviving a failed write, and no SET ever out of range.  They also cover the V3D raise of
+``dtvclock_v3d=1``: ``dtv_clock_raise_v3d`` setting exactly the fake's V3D max (the answered and
+read-back rates recorded when the firmware caps), every refusal writing nothing, an ARM raise or
+a governor ARM write that moves the V3D re-asking the target when one was set and the previous
+rate when not (a target outside the bounds announced now clamped into them), the guard dropping
+both clocks to their minima when a target is set and only ARM when not, and the watchdog
+``dtv_clock_v3d_keep`` re-asking the target on drift and doing nothing when latched, at the
+target, or unreadable.  Mirroring them, the CORE raise of ``dtvclock_core=1``:
+``dtv_clock_raise_core`` setting exactly the fake's CORE max (the answered and read-back rates
+recorded when the firmware caps), every refusal writing nothing, an ARM raise or a governor ARM
+write that moves the CORE re-asking the target when one was set and no CORE tag at all when not,
+the guard dropping the CORE to its minimum when a target is set and only ARM when not, and the
+watchdog ``dtv_clock_core_keep`` re-asking the target on drift and doing nothing when latched, at
+the target, or unreadable.
 
 The core must also compile alone, strictly, as C11.
 """
@@ -62,10 +79,22 @@ EXPECTED_SCENARIOS = [
     "test_guard_drops_to_min_and_latches",
     "test_guard_latches_even_when_the_write_fails",
     "test_never_a_set_out_of_range",
+    "test_raise_v3d_sets_exactly_max",
+    "test_raise_v3d_refused_writes_nothing",
+    "test_arm_raise_reasks_the_target_when_set",
+    "test_governor_write_reasks_the_target_when_set",
+    "test_guard_drops_v3d_too_when_a_target_is_set",
+    "test_v3d_keep_reasks_the_target_on_drift",
+    "test_raise_core_sets_exactly_max",
+    "test_raise_core_refused_writes_nothing",
+    "test_arm_raise_reasks_core_target_when_set",
+    "test_governor_write_reasks_core_target_when_set",
+    "test_guard_drops_core_too_when_a_target_is_set",
+    "test_core_keep_reasks_the_target_on_drift",
 ]
 
 # Checks the suite runs today: it may only grow.
-MIN_CHECKS = 153
+MIN_CHECKS = 614
 
 
 def compiler() -> str:

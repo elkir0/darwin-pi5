@@ -231,6 +231,29 @@ void rwa_texture_destroy(struct rwa_texture *texture);
  */
 struct rwa_texture *rwa_texture_view(struct rwa_texture *of, unsigned pixel_format, char *why,
                                      size_t why_size);
+
+/*
+ * The same view with a SWIZZLE, which is
+ * -newTextureViewWithPixelFormat:textureType:levels:slices:swizzle: on the Metal side: each
+ * of the view's four channels is read from one of the texel's own, or replaced by a constant,
+ * so a BGRA layer can be shown as RGBA and a one-channel texture read as rrr1.
+ *
+ * `swizzle` is {red, green, blue, alpha} in MTLTextureSwizzle's own encoding (Zero 0, One 1,
+ * Red 2, Green 3, Blue 4, Alpha 5). Red, Green, Blue and Alpha name the channels of the texel
+ * AS THE VIEW'S FORMAT DECODES IT -- a view in another format swizzles what that format reads
+ * out of the shared memory, not the bytes as they lie.
+ *
+ * The swizzle is honoured where the view is sampled: the sampler view made for a bound
+ * texture composes it with the swizzle the format already needs (bind_stage, air_metal.c),
+ * so a format that reads a channel it does not have as 0 keeps doing so. rwa_texture_view
+ * above is this with the identity swizzle {Red, Green, Blue, Alpha}, and every caller of it
+ * is unchanged.
+ *
+ * NULL and a sentence on anything, as rwa_texture_view.
+ */
+struct rwa_texture *rwa_texture_view_swizzled(struct rwa_texture *of, unsigned pixel_format,
+                                              const unsigned swizzle[4], char *why,
+                                              size_t why_size);
 struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
 					     const struct rwa_texture_shape *shape,
 					     int surface_id, unsigned offset,

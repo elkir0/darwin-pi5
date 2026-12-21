@@ -1977,6 +1977,55 @@ test_jobs(void)
 	    "render MMU violation logged client L2T, wrv, and addr 0xbeef0000");
 	fg.render_mmu_fault = false;
 
+#if defined(DTV_V3D_JOB_TIME)
+	/*
+	 * 5j: The times of a job (hw->last_bin_us, hw->last_render_us; DtvV3D.cpp's
+	 * dtvgpu_jobtime).  The fake's clock stands still: it advances by the delays of
+	 * the polls only.  A job of bin_delay_polls polls ends at the (n + 1)'th read of
+	 * the status, so after n delays of 10 us.  The bin's first read raises OUTOMEM,
+	 * and the overflow it is given takes a delay like any other poll: the bin takes
+	 * 40 us, of which the overflow's stall is 10, and the render 70.
+	 */
+	uint64_t t_job = fg.now_us;
+	check(hw.last_bin_us == 0u, "job time: no job yet, 0 (polling)");
+	fg.bin_delay_polls = 3u;
+	fg.render_delay_polls = 7u;
+	fg.bin_oom_remaining = 1u;
+	memset(&sub, 0, sizeof(sub));
+	sub.bcl_start = 0x00206000u;
+	sub.bcl_end   = 0x00206100u;
+	sub.rcl_start = 0x00207000u;
+	sub.rcl_end   = 0x00207100u;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && hw.overflow_used == 1u,
+	    "job time: a bin+render job with one overflow succeeds (polling)");
+	check(hw.last_bin_us == 40u, "job time: the bin took 40 us to FLDONE, overflow stall "
+	    "included (polling): %llu", (unsigned long long)hw.last_bin_us);
+	check(hw.last_render_us == 70u,
+	    "job time: the render took 70 us, to FRDONE (polling): %llu",
+	    (unsigned long long)hw.last_render_us);
+	check(fg.now_us - t_job == hw.last_bin_us + hw.last_render_us,
+	    "job time: the two cover the whole job, from its start (polling)");
+	/* A job without a bin list: measured from the start, and no bin time left over. */
+	t_job = fg.now_us;
+	fg.render_delay_polls = 2u;
+	sub.bcl_end = sub.bcl_start;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && hw.last_bin_us == 0u,
+	    "job time: a job without a bin list has last_bin_us 0 (polling)");
+	check(hw.last_render_us == 20u && fg.now_us - t_job == 20u,
+	    "job time: its render is timed from the start: %llu (polling)",
+	    (unsigned long long)hw.last_render_us);
+	/* A job that is not started leaves the times of the job before. */
+	sub.rcl_end = sub.rcl_start;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_ERR_INVAL && hw.last_bin_us == 0u && hw.last_render_us == 20u,
+	    "job time: a job refused before it starts leaves the last times (polling)");
+	fg.bin_oom_remaining = 0u;
+	fg.bin_delay_polls = 3u;
+	fg.render_delay_polls = 3u;
+#endif /* DTV_V3D_JOB_TIME */
+
 	/* 5i: Invalid arguments rejected. */
 	memset(&sub, 0, sizeof(sub));
 	sub.rcl_start = 0x1000u;
@@ -2915,6 +2964,56 @@ test_csd(const struct dtv_v3d_ops *ops, const char *mode)
 	check(fg.live_allocs == 0u, "csd (%s): stop frees all allocations", mode);
 }
 #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX) && defined(DTV_V3D_JOB_TIME)
+
+/* --------------------------------------------------------------------------
+ * Scenario 11b: The times of a job behind the interrupt waits (dtvgpu_jobtime)
+ *
+ * A job that is not done at its first read of the status is waited for once: the
+ * fake's clock stands still except in that wait, which the interrupt ends after
+ * 50 us.  So each stage takes 50 us up to its done bit, where a stamp taken at
+ * the submit instead would read 0.
+ * -------------------------------------------------------------------------- */
+static void
+test_job_time_irq(void)
+{
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	struct drm_v3d_submit_cl sub;
+	uint64_t t_job;
+	int rc;
+
+	fake_gpu_init(&fg);
+	fg.hw = &hw;
+	rc = dtv_v3d_hw_start(&hw, &g_fake_irq_ops, &fg, &g_fake_bases);
+	check(rc == DTV_V3D_OK, "job time (irq): start succeeds");
+
+	memset(&sub, 0, sizeof(sub));
+	sub.bcl_start = 0x00200000u;
+	sub.bcl_end   = 0x00200100u;
+	sub.rcl_start = 0x00201000u;
+	sub.rcl_end   = 0x00201100u;
+	t_job = fg.now_us;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && hw.last_bin_us == 50u && hw.last_render_us == 50u,
+	    "job time (irq): the bin and the render each took the 50 us of their wait: %llu, %llu",
+	    (unsigned long long)hw.last_bin_us, (unsigned long long)hw.last_render_us);
+	check(fg.now_us - t_job == 100u && hw.wait_woken == 2u,
+	    "job time (irq): two waits woke the job, and nothing else took time");
+
+	/* Without a bin list, the render's wait is the whole job. */
+	t_job = fg.now_us;
+	sub.bcl_end = sub.bcl_start;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && hw.last_bin_us == 0u && hw.last_render_us == 50u &&
+	    fg.now_us - t_job == 50u,
+	    "job time (irq): no bin list, the render timed from the start");
+
+	dtv_v3d_hw_stop(&hw);
+	check(fg.live_allocs == 0u, "job time (irq): stop frees all allocations");
+}
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX && DTV_V3D_JOB_TIME */
 
 #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
 
@@ -3916,6 +4015,9 @@ main(void)
 	test_fault_wait_and_reset(&g_fake_irq_ops, "irq");
 	test_csd(&g_fake_ops, "polling");
 	test_csd(&g_fake_irq_ops, "irq");
+#if defined(DTV_V3D_JOB_TIME)
+	test_job_time_irq();
+#endif
 	test_present_blit(&g_fake_ops, "polling");
 	test_present_blit(&g_fake_irq_ops, "irq");
 	test_present_table(&g_fake_ops, "polling");

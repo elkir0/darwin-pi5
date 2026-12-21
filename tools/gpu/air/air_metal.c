@@ -340,6 +340,10 @@ struct rwa_texture {
    enum pipe_format format;         /* a VIEW's format (rwa_texture_view); NONE: the resource's */
    struct rwa_texture_shape shape;
    const char *format_name;         /* the MTLPixelFormat, spelled out */
+   /* a VIEW's swizzle (rwa_texture_view_swizzled), one PIPE_SWIZZLE_* per channel: the
+    * identity {X, Y, Z, W} on every texture not made with one, and composed into the sampler
+    * view's own swizzle when the texture is bound to a shader (bind_stage) */
+   unsigned char swizzle[4];
    unsigned layers;                 /* array slices, or the six faces of a cube */
    /* the samples per texel asked for, on a screen that pretends multisampling with one
     * (msaa_pretended): what the texture answers to as an attachment; 0 when it has them */
@@ -3402,6 +3406,12 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    texture->device = device;
    texture->shape = *shape;
    texture->format_name = fmt->name;
+   /* the identity swizzle, until a view of this texture is made with another
+    * (rwa_texture_view_swizzled) */
+   texture->swizzle[0] = PIPE_SWIZZLE_X;
+   texture->swizzle[1] = PIPE_SWIZZLE_Y;
+   texture->swizzle[2] = PIPE_SWIZZLE_Z;
+   texture->swizzle[3] = PIPE_SWIZZLE_W;
    texture->layers = array_size;
    texture->pretended_samples = pretend ? samples : 0;
    texture->shader_read = read;
@@ -3601,6 +3611,37 @@ rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t 
    t->format = fmt->pipe;
    t->shape.pixel_format = mtl_format;
    t->format_name = fmt->name;
+   /* a view made without a swizzle has the identity one, whatever its parent carries */
+   t->swizzle[0] = PIPE_SWIZZLE_X;
+   t->swizzle[1] = PIPE_SWIZZLE_Y;
+   t->swizzle[2] = PIPE_SWIZZLE_Z;
+   t->swizzle[3] = PIPE_SWIZZLE_W;
+   return t;
+}
+
+/* MTLTextureSwizzle's six values in Gallium's PIPE_SWIZZLE_*, which is the encoding
+ * air_metal.h promises: Zero, One, Red, Green, Blue, Alpha. */
+static const unsigned char mtl_swizzle_to_pipe[6] = {
+   PIPE_SWIZZLE_0, PIPE_SWIZZLE_1, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W,
+};
+
+struct rwa_texture *
+rwa_texture_view_swizzled(struct rwa_texture *of, unsigned mtl_format, const unsigned swizzle[4],
+                          char *why, size_t why_size)
+{
+   struct rwa_texture *t = rwa_texture_view(of, mtl_format, why, why_size);
+
+   if (!t)
+      return NULL;
+   for (unsigned i = 0; i < 4; i++) {
+      if (swizzle[i] >= ARRAY_SIZE(mtl_swizzle_to_pipe)) {
+         say(why, why_size, "a view's channel %u is swizzled with %u, which is not one of "
+                            "MTLTextureSwizzle's six values", i, swizzle[i]);
+         rwa_texture_destroy(t);
+         return NULL;
+      }
+      t->swizzle[i] = mtl_swizzle_to_pipe[swizzle[i]];
+   }
    return t;
 }
 
@@ -6548,6 +6589,27 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (!t->view) {
             struct pipe_sampler_view tmpl = { 0 };
             u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
+            /* The view's own swizzle (rwa_texture_view_swizzled), COMPOSED with the
+             * template's and not substituted for it: the template already carries what the
+             * format needs (a channel the format does not have reads as 0), and the view's
+             * channels name the texel as that format decodes it, so the two stack -- the
+             * format's first, the view's on top, which is util_format_compose_swizzles'
+             * order. The identity composes to the template unchanged, so a texture with no
+             * swizzle is bound exactly as before. */
+            if (t->swizzle[0] != PIPE_SWIZZLE_X || t->swizzle[1] != PIPE_SWIZZLE_Y ||
+                t->swizzle[2] != PIPE_SWIZZLE_Z || t->swizzle[3] != PIPE_SWIZZLE_W) {
+               const unsigned char base[4] = { (unsigned char)tmpl.swizzle_r,
+                                               (unsigned char)tmpl.swizzle_g,
+                                               (unsigned char)tmpl.swizzle_b,
+                                               (unsigned char)tmpl.swizzle_a };
+               unsigned char composed[4];
+
+               util_format_compose_swizzles(base, t->swizzle, composed);
+               tmpl.swizzle_r = (enum pipe_swizzle)composed[0];
+               tmpl.swizzle_g = (enum pipe_swizzle)composed[1];
+               tmpl.swizzle_b = (enum pipe_swizzle)composed[2];
+               tmpl.swizzle_a = (enum pipe_swizzle)composed[3];
+            }
             t->view = pipe->create_sampler_view(pipe, t->res, &tmpl);
             if (!t->view) {
                say(why, why_size, "%s would not make a sampler view of the %s bound at "

@@ -250,10 +250,22 @@ def run_on_the_fake_gpu(files: list[Path], binary: Path, defines: list[str]) -> 
     return int(match.group(1))
 
 
+# What a core that keeps the times of its last CL job announces in its header; the harness
+# then runs the scenarios of it (dtv_v3d_host.c, "job time").
+JOB_TIME = b"#define DTV_V3D_JOB_TIME 1"
+JOB_TIME_DEFINES = ["-DDTV_V3D_JOB_TIME"]
+
+
 def test_v3d_driver_on_the_fake_gpu(tmp_path: Path) -> None:
     files = sources(tmp_path)
-    checks = run_on_the_fake_gpu(files, tmp_path / "dtv_v3d_host", [])
+    job_time = JOB_TIME in (tmp_path / "dtv_v3d_hw.h").read_bytes()
+    checks = run_on_the_fake_gpu(
+        files, tmp_path / "dtv_v3d_host", JOB_TIME_DEFINES if job_time else []
+    )
     assert checks >= 150, checks
+    if job_time:
+        # 8 for the times of a job (the polling half of scenario 5j).
+        assert checks >= 158, checks
 
 
 def test_v3d_driver_macos_variant_on_the_fake_gpu(tmp_path: Path) -> None:
@@ -293,8 +305,11 @@ def test_v3d_driver_macos_variant_on_the_fake_gpu(tmp_path: Path) -> None:
         )
         assert built.returncode == 0, built.stderr.decode(errors="replace")
         assert b"warning" not in built.stderr.lower(), built.stderr.decode(errors="replace")
+    job_time = JOB_TIME in (tmp_path / "dtv_v3d_hw.h").read_bytes()
     checks = run_on_the_fake_gpu(
-        files, tmp_path / "dtv_v3d_host_macos", ["-DDARWIN_TV_KEXT_ABI_MACOSX"]
+        files,
+        tmp_path / "dtv_v3d_host_macos",
+        ["-DDARWIN_TV_KEXT_ABI_MACOSX", *(JOB_TIME_DEFINES if job_time else [])],
     )
     # 301 for the fault wait and the reset (0173), the CSD scenarios on top (0174), and
     # the present's TFU job and its table of sources on top of those (0180).
@@ -308,3 +323,7 @@ def test_v3d_driver_macos_variant_on_the_fake_gpu(tmp_path: Path) -> None:
     if b"DTV_V3D_MAX_BOS" in (tmp_path / "dtv_v3d_hw.h").read_bytes():
         # As many mappings as there can be at once, one in two freed (0190).
         assert checks >= 582, checks
+    if job_time:
+        # The times of a job: the polling half of scenario 5j, and the waits of the
+        # interrupts (scenario 11b) on top.
+        assert checks >= 595, checks

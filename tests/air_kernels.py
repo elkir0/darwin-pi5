@@ -21,6 +21,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS_SRC = ROOT / "tests" / "air_kernel_host.c"
 AIR_INCLUDE = ROOT / "tools" / "gpu" / "air"
+FIXTURE_DIR = ROOT / "tools" / "gpu" / "air" / "tests"
 
 HOST_DIR = ROOT / "build" / "gpu" / "host"
 HOST_DYLIB = HOST_DIR / "libdtv-air.dylib"
@@ -62,6 +63,86 @@ def require_metal() -> None:
     probe = ["xcrun", "--sdk", "macosx", "metal", "--version"]
     if subprocess.run(probe, capture_output=True, check=False).returncode != 0:
         pytest.skip(METAL_HINT)
+
+
+def find_llvm_as() -> str | None:
+    """llvm-as on PATH or in Homebrew's llvm, the way tests/test_air_host.py looks for it."""
+    found = shutil.which("llvm-as")
+    if found:
+        return found
+    for candidate in (
+        Path("/opt/homebrew/opt/llvm/bin/llvm-as"),
+        Path("/opt/homebrew/opt/llvm@22/bin/llvm-as"),
+        Path("/usr/local/opt/llvm/bin/llvm-as"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    opt_root = Path("/opt/homebrew/opt")
+    if opt_root.is_dir():
+        for p in sorted(opt_root.glob("llvm@*/bin/llvm-as"), reverse=True):
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
+    return None
+
+
+def assemble_fixture(llvm_as: str, name: str, out_dir: Path) -> Path:
+    """tools/gpu/air/tests/NAME.ll assembled to NAME.bc in `out_dir`."""
+    src = FIXTURE_DIR / f"{name}.ll"
+    assert src.is_file(), f"missing AIR test fixture: {src}"
+    dst = out_dir / f"{name}.bc"
+    res = subprocess.run(
+        [llvm_as, "-o", str(dst), str(src)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res.returncode == 0, f"llvm-as failed on {src.name}:\n{res.stderr}"
+    return dst
+
+
+def pack_metallib(modules: list[tuple[str, int, bytes]]) -> bytes:
+    """Pack (name, TYPE, bitcode) modules into an MTLB container; TYPE 0 is a vertex
+    function, 1 a fragment one.
+
+    The layout air_metal_test's parse_functions, air_metallib_parse and v3d-dryrun all
+    read: a 0x58-byte header (total size at 0x10, function list at 0x18, its end at 0x20,
+    the bitcode section at 0x48/0x50), then the list -- a count and one entry per
+    function, each a size word counting from itself, NAME/TYPE/OFFT/MDSZ tags and an
+    ENDT -- then the modules themselves, OFFT offsets relative to the section. A bare
+    .bc is one entry point, and a draw needs two, so the pair is packed here.
+    """
+    entries = b""
+    section = b""
+    for name, ftype, code in modules:
+        offset = len(section)
+        section += code
+        nb = name.encode()
+        fields = b"NAME" + struct.pack("<H", len(nb)) + nb
+        fields += b"TYPE" + struct.pack("<H", 1) + bytes([ftype])
+        fields += b"OFFT" + struct.pack("<H", 24) + b"\0" * 16 + struct.pack("<Q", offset)
+        fields += b"MDSZ" + struct.pack("<H", 8) + struct.pack("<Q", len(code))
+        fields += b"ENDT" + b"\0" * 4
+        size = 4 + len(fields)
+        pad = (-size) % 8
+        entries += struct.pack("<I", size + pad) + fields + b"\0" * pad
+    funcs = struct.pack("<I", len(modules)) + entries
+    funcs_off = 0x58
+    list_end = funcs_off + len(funcs)
+    bc_off = (list_end + 7) & ~7
+    total = bc_off + len(section)
+    header = bytearray(0x58)
+    header[0:4] = b"MTLB"
+    struct.pack_into("<H", header, 4, 2)
+    struct.pack_into("<Q", header, 0x10, total)
+    struct.pack_into("<Q", header, 0x18, funcs_off)
+    struct.pack_into("<Q", header, 0x20, list_end)
+    struct.pack_into("<Q", header, 0x48, bc_off)
+    struct.pack_into("<Q", header, 0x50, len(section))
+    out = bytes(header) + funcs
+    out += b"\0" * (bc_off - len(out)) + section
+    assert len(out) == total
+    return out
 
 
 def _xcrun_find(*args: str) -> str:
@@ -178,15 +259,32 @@ def run_kernel(
     *,
     software: bool,
     extra_env: dict[str, str] | None = None,
+    texture: tuple[Path, int, int, int, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """One dispatch of one kernel through the harness; the output buffer lands in `output_path`."""
+    """One dispatch of one kernel through the harness; the output buffer lands in `output_path`.
+
+    `texture` is (TEX.bin, PIXELFORMAT, WIDTH, HEIGHT, SWIZZLE): the harness writes TEX.bin's
+    bytes into a texture of that shape and binds a view of it, with that swizzle, at texture
+    index 0 (tests/air_kernel_host.c).
+    """
     env = {**os.environ, **ALWAYS_ENV}
     if software:
         env["RWA_SOFTWARE"] = "1"
     if extra_env:
         env.update(extra_env)
+    command = [
+        str(harness),
+        str(bitcode),
+        function,
+        str(threads),
+        str(input_path),
+        str(output_path),
+    ]
+    if texture is not None:
+        tex_path, pixel_format, width, height, swizzle = texture
+        command += [str(tex_path), str(pixel_format), str(width), str(height), swizzle]
     return subprocess.run(
-        [str(harness), str(bitcode), function, str(threads), str(input_path), str(output_path)],
+        command,
         env=env,
         capture_output=True,
         text=True,

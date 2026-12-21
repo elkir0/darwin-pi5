@@ -9,18 +9,26 @@
  * (build/gpu/host) and against the V3D one over the fake kernel (build/gpu/host-v3d), and
  * against the library on the Pi.
  *
- * usage: air_draw_host [--no-clear] VS.bc VSNAME FS.bc FSNAME VERTEXFORMAT VERTICES.bin
+ * usage: air_draw_host [--no-clear] [--samples N] [--size N] [--resolve]
+ *                      [--clear r,g,b,a]
+ *                      VS.bc VSNAME FS.bc FSNAME VERTEXFORMAT VERTICES.bin
  *                      STRIDE PIXELFORMAT OUT.bin
  *
  * VS.bc and FS.bc are one function's module each (cut out of a .metallib), named by VSNAME
  * and FSNAME. The draw is a triangle strip of 4 vertices read from VERTICES.bin, fetched
  * from buffer index 0 of the vertex descriptor at stride STRIDE: attribute 0 is a float4
  * (MTLVertexFormatFloat4, 31) at offset 0 and attribute 1 is VERTEXFORMAT at offset 16. The
- * target is 8x8 of PIXELFORMAT, cleared to 0.5 in each channel so that a draw covering
- * nothing is seen; --no-clear keeps what the target holds instead, because on the fake
- * kernel a clear colour trips Mesa's assert(!stores_pending) in v3dx_rcl.c. The pixel
- * (4, 4) is read back as a float4 and written to OUT.bin (16 bytes). The first line on
- * stdout is the device's name; any error is one line on stderr and exit 1.
+ * target is 8x8 of PIXELFORMAT (--size N makes it NxN), cleared to 0.5 in each channel so
+ * that a draw covering nothing is seen (--clear r,g,b,a chooses another clear colour);
+ * --no-clear keeps what the target holds instead, because on the fake kernel a clear colour
+ * trips Mesa's assert(!stores_pending) in v3dx_rcl.c. --samples N makes the pipeline and the
+ * target N-sample (the target is then a MTLTextureType2DMultisample), and --resolve copies
+ * the target into a fresh one-sample texture of the same format with rwa_texture_copy after
+ * the draw and reads THAT back -- the render-and-resolve path of a multisample pass. The
+ * pixel (4, 4) is read back as a float4 and written to OUT.bin (16 bytes) for the float
+ * formats; for RGBA8Unorm (70) the WHOLE target is read back as raw texels (N*N*4 bytes),
+ * which is what a test that analyzes the grid needs. The first line on stdout is the
+ * device's name; any error is one line on stderr and exit 1.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -38,9 +46,11 @@
 /* Metal's own numbers (MTLVertexFormat, MTLPixelFormat, MTLTextureType, MTLTextureUsage,
  * MTLPrimitiveType, MTLVertexStepFunction). */
 #define VERTEX_FORMAT_FLOAT4 31u
+#define PIXEL_FORMAT_RGBA8_UNORM 70u
 #define PIXEL_FORMAT_RGBA16_FLOAT 115u
 #define PIXEL_FORMAT_RGBA32_FLOAT 125u
 #define TEXTURE_TYPE_2D 2u
+#define TEXTURE_TYPE_2D_MULTISAMPLE 4u
 #define TEXTURE_USAGE_READ_AND_TARGET 5u
 #define PRIMITIVE_TRIANGLE_STRIP 4u
 #define STEP_FUNCTION_PER_VERTEX 1u
@@ -56,8 +66,8 @@
 static int usage(const char *program)
 {
 	fprintf(stderr,
-		"usage: %s [--no-clear] VS.bc VSNAME FS.bc FSNAME VERTEXFORMAT VERTICES.bin "
-		"STRIDE PIXELFORMAT OUT.bin\n",
+		"usage: %s [--no-clear] [--samples N] [--size N] [--resolve] [--clear r,g,b,a] "
+		"VS.bc VSNAME FS.bc FSNAME VERTEXFORMAT VERTICES.bin STRIDE PIXELFORMAT OUT.bin\n",
 		program);
 	return 1;
 }
@@ -142,19 +152,41 @@ int main(int argc, char **argv)
 {
 	const char *args[9];
 	unsigned nargs = 0;
-	bool no_clear = false;
+	bool no_clear = false, resolve = false;
 	unsigned vertex_format, stride, pixel_format;
+	unsigned samples = 1, target_size = TARGET_SIZE;
+	float clear_color[4] = {0.5f, 0.5f, 0.5f, 0.5f};
 	size_t vs_size, fs_size, vertices_size;
 	uint8_t *vs, *fs, *vertices_bytes;
 	char why[WHY] = "";
 
 	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--no-clear") == 0)
+		if (strcmp(argv[i], "--no-clear") == 0) {
 			no_clear = true;
-		else if (nargs < 9)
+		} else if (strcmp(argv[i], "--resolve") == 0) {
+			resolve = true;
+		} else if (strcmp(argv[i], "--samples") == 0) {
+			if (i + 1 >= argc || !number(argv[++i], &samples) || samples == 0) {
+				fprintf(stderr, "--samples needs a whole number above zero\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--size") == 0) {
+			if (i + 1 >= argc || !number(argv[++i], &target_size) || target_size == 0) {
+				fprintf(stderr, "--size needs a whole number above zero\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--clear") == 0) {
+			if (i + 1 >= argc ||
+			    sscanf(argv[++i], "%f,%f,%f,%f", &clear_color[0], &clear_color[1],
+				   &clear_color[2], &clear_color[3]) != 4) {
+				fprintf(stderr, "--clear needs four numbers, r,g,b,a\n");
+				return 1;
+			}
+		} else if (nargs < 9) {
 			args[nargs++] = argv[i];
-		else
+		} else {
 			return usage(argv[0]);
+		}
 	}
 	if (nargs != 9)
 		return usage(argv[0]);
@@ -190,7 +222,7 @@ int main(int argc, char **argv)
 	const struct rwa_render_shape shape = {
 	    .color_format = {pixel_format},
 	    .color_count = 1,
-	    .sample_count = 1,
+	    .sample_count = samples,
 	    .vertex_attribute =
 		{
 		    {.format = VERTEX_FORMAT_FLOAT4, .offset = 0, .buffer_index = 0},
@@ -212,13 +244,13 @@ int main(int argc, char **argv)
 
 	const struct rwa_texture_shape target_shape = {
 	    .pixel_format = pixel_format,
-	    .type = TEXTURE_TYPE_2D,
-	    .width = TARGET_SIZE,
-	    .height = TARGET_SIZE,
+	    .type = samples > 1 ? TEXTURE_TYPE_2D_MULTISAMPLE : TEXTURE_TYPE_2D,
+	    .width = target_size,
+	    .height = target_size,
 	    .depth = 1,
 	    .array_length = 1,
 	    .mip_levels = 1,
-	    .sample_count = 1,
+	    .sample_count = samples,
 	    .usage = TEXTURE_USAGE_READ_AND_TARGET,
 	};
 	struct rwa_texture *target = rwa_texture_create(device, &target_shape, why, sizeof(why));
@@ -236,12 +268,11 @@ int main(int argc, char **argv)
 	}
 	memcpy(rwa_buffer_map(vertices), vertices_bytes, vertices_size);
 
-	const float clear[4] = {0.5f, 0.5f, 0.5f, 0.5f};
 	const struct rwa_vertex_stream stream = {.buffer = vertices, .offset = 0};
 	const struct rwa_draw draw = {
 	    .color = &target,
 	    .color_count = 1,
-	    .clear_color = no_clear ? NULL : clear,
+	    .clear_color = no_clear ? NULL : clear_color,
 	    .primitive = PRIMITIVE_TRIANGLE_STRIP,
 	    .vertex_start = 0,
 	    .vertex_count = VERTICES,
@@ -258,17 +289,92 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* One texel of PIXELFORMAT is what rwa_texture_read gives back (16 bytes for
-	 * RGBA32Float, 8 for RGBA16Float), and the float4 it names. Only the two float
-	 * formats this program is asked for, named rather than approximated. */
+	/* --resolve: the resolve of a multisample pass, which is what
+	 * MTLStoreActionMultisampleResolve becomes in the plug-in -- rwa_texture_copy
+	 * from the attachment into a one-sample texture of the same format and size,
+	 * and that texture is what is read back. */
+	struct rwa_texture *read_back = target;
+
+	if (resolve) {
+		const struct rwa_texture_shape resolve_shape = {
+		    .pixel_format = pixel_format,
+		    .type = TEXTURE_TYPE_2D,
+		    .width = target_size,
+		    .height = target_size,
+		    .depth = 1,
+		    .array_length = 1,
+		    .mip_levels = 1,
+		    .sample_count = 1,
+		    .usage = TEXTURE_USAGE_READ_AND_TARGET,
+		};
+		struct rwa_texture *resolved =
+		    rwa_texture_create(device, &resolve_shape, why, sizeof(why));
+		const unsigned origin[3] = {0, 0, 0};
+		const unsigned region[3] = {target_size, target_size, 1};
+
+		if (!resolved) {
+			fprintf(stderr, "rwa_texture_create (resolve): %s\n", why);
+			return 1;
+		}
+		if (rwa_texture_copy(target, 0, 0, origin, region, resolved, 0, 0, origin, why,
+				     sizeof(why)) != 0) {
+			fprintf(stderr, "rwa_texture_copy: %s\n", why);
+			return 1;
+		}
+		if (rwa_finish(device, why, sizeof(why)) != 0) {
+			fprintf(stderr, "rwa_finish: %s\n", why);
+			return 1;
+		}
+		read_back = resolved;
+	}
+
+	/* What rwa_texture_read gives back depends on the format, named rather than
+	 * approximated: RGBA8Unorm comes back as the WHOLE target, raw texels, because
+	 * a test that analyzes a grid -- the MSAA resolve test -- needs every pixel;
+	 * the float formats come back as the one texel at (4, 4), the float4 the old
+	 * tests name (16 bytes for RGBA32Float, 8 for RGBA16Float). */
+	if (pixel_format == PIXEL_FORMAT_RGBA8_UNORM) {
+		uint8_t *texels = malloc((size_t)target_size * target_size * 4);
+		const unsigned origin[3] = {0, 0, 0};
+		const unsigned region[3] = {target_size, target_size, 1};
+		FILE *out;
+
+		if (!texels) {
+			fprintf(stderr, "out of memory reading back %ux%u\n", target_size,
+				target_size);
+			return 1;
+		}
+		if (rwa_texture_read(read_back, 0, 0, origin, region, texels, 0, why,
+				     sizeof(why)) != 0) {
+			fprintf(stderr, "rwa_texture_read: %s\n", why);
+			free(texels);
+			return 1;
+		}
+		out = fopen(args[8], "wb");
+		if (!out) {
+			free(texels);
+			return perr(args[8]);
+		}
+		if (fwrite(texels, 4, (size_t)target_size * target_size, out) !=
+		    (size_t)target_size * target_size) {
+			fclose(out);
+			free(texels);
+			return perr(args[8]);
+		}
+		free(texels);
+		if (fclose(out) != 0)
+			return perr(args[8]);
+		return 0;
+	}
 	switch (pixel_format) {
 	case PIXEL_FORMAT_RGBA32_FLOAT:
 	case PIXEL_FORMAT_RGBA16_FLOAT:
 		break;
 	default:
 		fprintf(stderr,
-			"pixel format %u: this program reads back only RGBA32Float (125) and "
-			"RGBA16Float (115)\n",
+			"pixel format %u: this program reads back RGBA8Unorm (70) as a whole "
+			"grid, and only RGBA32Float (125) and RGBA16Float (115) as one "
+			"pixel\n",
 			pixel_format);
 		return 1;
 	}
@@ -276,7 +382,7 @@ int main(int argc, char **argv)
 	const unsigned origin[3] = {PIXEL_X, PIXEL_Y, 0};
 	const unsigned region[3] = {1, 1, 1};
 
-	if (rwa_texture_read(target, 0, 0, origin, region, texel, 0, why, sizeof(why)) != 0) {
+	if (rwa_texture_read(read_back, 0, 0, origin, region, texel, 0, why, sizeof(why)) != 0) {
 		fprintf(stderr, "rwa_texture_read: %s\n", why);
 		return 1;
 	}

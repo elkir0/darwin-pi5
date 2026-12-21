@@ -52,3 +52,15 @@ Run by `tests/test_air_malum.py`:
 - `parr_two_kinds.ll` — two local arrays, one of device and one of threadgroup pointers; compiles and runs
 - `parr_mixed.ll` — ONE local array holding both a device and a threadgroup pointer, read back at a
   run-time index; refused with a sentence, which a load cannot tell the two memories apart
+
+Authored for darwin-pi5 (MIT licence) to test the iteration cap of `air_cap_loops`
+(tools/gpu/air/air_to_nir.c), each what `xcrun --sdk macosx metal -S -emit-llvm` writes for
+the Metal source named in its header. Run by `tests/test_air_loop_cap.py`, which packs them
+into one `.metallib` per fragment and draws them with `v3d-dryrun` (`V3D_DEBUG=shaderdb`):
+
+- `caploop_vs.ll` — the vertex half of the two draws: a quad from `[[vertex_id]]` alone
+- `caploop3x3.ll` — fragment shader whose only loops have a constant trip count (a 3x3
+  nested loop of texture samples, like Chess's shadow filter): unrolled when the cap spares
+  the loops Mesa's loop analysis proves bounded, rolled with the cap on every loop
+- `caploopbuf.ll` — fragment shader whose loop trip count is read from a buffer: keeps its
+  cap either way

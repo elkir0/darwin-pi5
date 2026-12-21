@@ -1,0 +1,201 @@
+From b5af7ad2eb67c50d805c2e4d2bf4c3b2be160aa7 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 21 Dec 2026 01:25:23 -0400
+Subject: [PATCH] iokit: the time of each GPU job of one named program, bin and
+ render (dtvgpu_jobtime=NAME, macOS route)
+
+A diagnostic, off without the boot-arg: the core keeps the times of its
+last CL job (start to FLDONE, FLDONE to FRDONE), and DtvV3D::submitCL
+prints one line per job of the process named, with the sizes of its
+control lists, its BO count and the binner overflow it took, up to
+dtvgpu_jobtime_n lines (2000).
+---
+ iokit/Kernel/arm/DtvV3D.cpp   | 64 +++++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.c | 11 ++++--
+ iokit/Kernel/arm/dtv_v3d_hw.h | 17 ++++++++++
+ 3 files changed, 90 insertions(+), 2 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index e49a9b9..0bd162e 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -932,6 +932,21 @@ dtv_v3d_register_surface_ops(const struct dtv_v3d_surface_ops *ops)
+  * DtvV3D service
+  * -------------------------------------------------------------------------- */
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/*
++ * dtvgpu_jobtime=NAME, a diagnostic off without it: one line per CL job of the process
++ * NAME, with the times the core keeps for its last job (dtv_v3d_hw.h: last_bin_us,
++ * last_render_us), up to dtvgpu_jobtime_n lines (2000).  The name is compared whole, so
++ * a name buffer holds what proc_selfname() can write: a process's p_name, 2 * MAXCOMLEN
++ * + 1 characters (osfmk/mach/resource_monitors.h, proc_name_t).
++ */
++#define DTV_V3D_JOBTIME_NAME     33
++static char        dtv_v3d_jobtime_name[DTV_V3D_JOBTIME_NAME];
++static uint32_t    dtv_v3d_jobtime_max;
++static uint32_t    dtv_v3d_jobtime_logged; /* lines printed (fJobLock) */
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ class DtvV3D : public IOService
+ {
+ 	OSDeclareDefaultStructors(DtvV3D);
+@@ -1251,6 +1266,18 @@ DtvV3D::start(IOService *provider)
+ 			fPresentMode = fbgpu;
+ 		}
+ 	}
++	/* The job-time diagnostic (DtvV3D::submitCL), off unless a process is named. */
++	dtv_v3d_jobtime_max = 2000u;
++	dtv_v3d_jobtime_logged = 0;
++	(void)PE_parse_boot_argn("dtvgpu_jobtime_n", &dtv_v3d_jobtime_max,
++	    sizeof(dtv_v3d_jobtime_max));
++	if (PE_parse_boot_arg_str("dtvgpu_jobtime", dtv_v3d_jobtime_name,
++	    (int)sizeof(dtv_v3d_jobtime_name)) && dtv_v3d_jobtime_name[0] != '\0') {
++		IOLog("dtv gpu: job times of \"%s\" (dtvgpu_jobtime): up to %u lines\n",
++		    dtv_v3d_jobtime_name, dtv_v3d_jobtime_max);
++	} else {
++		dtv_v3d_jobtime_name[0] = '\0'; /* a bad value is off */
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	setupFramebuffer();
+@@ -1862,6 +1889,16 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	uint64_t flushed = 0;
+ 	uint64_t submits, import_submits, total_flushed;
+ 	uint64_t irqs, woken, timed_out;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * The job's times, sizes and overflow BOs, kept under fJobLock for its line
++	 * (dtvgpu_jobtime): a reset clears the last.
++	 */
++	uint64_t bin_us, render_us, bcl_bytes, rcl_bytes;
++	uint32_t overflow;
++	bool jobtime = false;
++	char jobtime_name[DTV_V3D_JOBTIME_NAME];
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	bool first_import = false;
+ 	int rc;
+ 
+@@ -1891,6 +1928,26 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	}
+ 	rc = dtv_v3d_hw_submit_cl(&dtv_v3d_hw_state, args);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	bin_us = dtv_v3d_hw_state.last_bin_us;
++	render_us = dtv_v3d_hw_state.last_render_us;
++	overflow = dtv_v3d_hw_state.overflow_used;
++	/*
++	 * A submission the core refuses (a bad argument) started no job and has no time
++	 * of its own: the core leaves it the times of the job before, which are not its.
++	 */
++	if (dtv_v3d_jobtime_name[0] != '\0' && rc != DTV_V3D_ERR_INVAL &&
++	    rc != DTV_V3D_ERR_UNSUPPORTED) {
++		proc_selfname(jobtime_name, (int)sizeof(jobtime_name));
++		jobtime = strcmp(jobtime_name, dtv_v3d_jobtime_name) == 0 &&
++		    dtv_v3d_jobtime_logged < dtv_v3d_jobtime_max;
++		if (jobtime) {
++			dtv_v3d_jobtime_logged++;
++			bcl_bytes = args->bcl_end > args->bcl_start ?
++			    args->bcl_end - args->bcl_start : 0u;
++			rcl_bytes = args->rcl_end > args->rcl_start ?
++			    args->rcl_end - args->rcl_start : 0u;
++		}
++	}
+ 	/*
+ 	 * Under fBoLock: the table stays still while the violation is placed, and no
+ 	 * map or unmap flushes the MMU while the reset programs it again. A job the
+@@ -1933,6 +1990,13 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 		IOFreeData(handles, handles_size);
+ 	}
+ 
++	if (jobtime) {
++		IOLog("dtv gpu: job %llu by %s: bin %llu us, render %llu us, bcl %llu bytes, "
++		    "rcl %llu bytes, %u BOs, overflow %u, rc %d\n",
++		    (unsigned long long)submits, jobtime_name, (unsigned long long)bin_us,
++		    (unsigned long long)render_us, (unsigned long long)bcl_bytes,
++		    (unsigned long long)rcl_bytes, count, overflow, rc);
++	}
+ 	if (first_import) {
+ 		IOLog("dtv gpu: first submission naming an imported surface: %u imported BOs, "
+ 		    "%llu bytes cleaned and invalidated (%d)\n", imports,
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 2957989..c0295f7 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -1345,6 +1345,7 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 	uint64_t deadline_us;
+ 	struct dtv_v3d_q57_snap q57;
+ 	int rc;
++	uint64_t start_us, bin_done_us;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	/*
+ 	 * An MMU violation does not end the wait: the job is still on the GPU, and a
+@@ -1380,8 +1381,11 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 	hw->job_vio_id = 0u;
+ 	hw->job_vio_addr = 0u;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-	deadline_us = hw->ops->now_us(hw->ctx) +
+-	    (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL;
++	start_us = hw->ops->now_us(hw->ctx);
++	deadline_us = start_us + (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL;
++	hw->last_bin_us = 0u;
++	hw->last_render_us = 0u;
++	bin_done_us = start_us;
+ 
+ 	/* --- Bin stage (optional: skipped when bcl_start == bcl_end) --- */
+ 	if (args->bcl_start != args->bcl_end) {
+@@ -1446,6 +1450,8 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 				}
+ 
+ 				if ((bin_bits & DTV_V3D_CORE_IRQ_FLDONE) != 0u) {
++					bin_done_us = hw->ops->now_us(hw->ctx);
++					hw->last_bin_us = bin_done_us - start_us;
+ 					break;
+ 				}
+ 			}
+@@ -1504,6 +1510,7 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 					dtv_v3d_q57_capture(hw, csts, &q57);
+ 				}
+ 				core_wr(hw, DTV_V3D_CORE_INT_CLR, DTV_V3D_CORE_IRQ_FRDONE);
++				hw->last_render_us = hw->ops->now_us(hw->ctx) - bin_done_us;
+ 				break;
+ 			}
+ 
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index cb3f170..5599a8b 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -431,6 +431,12 @@ struct dtv_v3d_overflow_bo {
+ 	bool                  mapped;
+ };
+ 
++/*
++ * The core keeps the times of its last CL job (struct dtv_v3d_hw: last_bin_us,
++ * last_render_us), for DtvV3D.cpp's diagnostic dtvgpu_jobtime.
++ */
++#define DTV_V3D_JOB_TIME 1
++
+ struct dtv_v3d_hw {
+ 	const struct dtv_v3d_ops *ops;
+ 	void                     *ctx;
+@@ -453,6 +459,17 @@ struct dtv_v3d_hw {
+ 	struct dtv_v3d_contig     scratch;
+ 	struct dtv_v3d_overflow_bo overflow[DTV_V3D_OVERFLOW_COUNT];
+ 	uint32_t                  overflow_used;
++	/*
++	 * The time of the last CL job (dtv_v3d_hw_submit_cl), for a diagnostic of the
++	 * caller (DtvV3D.cpp, dtvgpu_jobtime): last_bin_us from its start to FLDONE,
++	 * 0 when the job had no bin list; last_render_us from FLDONE (or the start
++	 * without one) to FRDONE, before the optional cache clean.  Both are 0 from
++	 * the start of a job until it is done, and a job that did not finish keeps the
++	 * time it had waited; a submission refused before it starts leaves the job's
++	 * before.
++	 */
++	uint64_t                  last_bin_us;
++	uint64_t                  last_render_us;
+ 
+ 	struct dtv_v3d_va_range   va_ranges[DTV_V3D_VA_MAX_RANGES];
+ 	uint32_t                  va_range_count;
+-- 
+2.52.0
+

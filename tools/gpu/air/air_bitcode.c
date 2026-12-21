@@ -321,7 +321,8 @@ air_bs_init(struct air_bitstream *bs, void *mem_ctx, const void *data, size_t si
 
    const uint8_t *b = data;
    if (size < 4 || b[0] != 'B' || b[1] != 'C' || b[2] != 0xc0 || b[3] != 0xde) {
-      bs_fail(bs, "not LLVM bitcode (no 'BC' 0xC0DE magic)");
+      bs_fail(bs, "not LLVM bitcode (no 'BC' 0xC0DE magic; it begins %02x %02x %02x %02x)",
+              size > 0 ? b[0] : 0, size > 1 ? b[1] : 0, size > 2 ? b[2] : 0, size > 3 ? b[3] : 0);
       return false;
    }
    bs->pos = 32;

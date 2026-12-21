@@ -3,8 +3,9 @@
  * dtv_clock.c (see dtv_clock.h for the tags, the policy and the sources, and kexts/README.md
  * for how a driver is made here).
  *
- * Off by default: without the boot argument dtvclock= (or with dtvclock=0) this start() logs
- * nothing, reads nothing and returns false.  dtvclock=1 logs one sample of the clocks, the
+ * Off by default: without the boot argument dtvclock= (or with dtvclock=0) this start() reads
+ * nothing and returns false, logging at most the one line that says an ignored dtvclock_v3d=1
+ * or dtvclock_core=1 (below).  dtvclock=1 logs one sample of the clocks, the
  * temperature, the core voltage and the throttle word at the start, then one every 10 s for
  * 120 s (13 lines), and stops.  dtvclock=2 logs one sample, calls the thermal guard on it,
  * raises the ARM clock to the firmware's announced maximum and logs the result (the rate asked,
@@ -28,6 +29,26 @@
  * fires the governor stops for the boot.  One line is logged at each of the first 20 changes,
  * then one summary line every 60 s (the time spent at each level, the changes, the last
  * load), and nothing more.
+ *
+ * dtvclock_v3d=1 -- only with dtvclock=2 or 3; with any other mode, or none, it is said once
+ * and ignored -- also raises the V3D clock to the firmware's announced maximum: in mode 2
+ * after the ARM raise, in mode 3 at the governor's start (after the guard, so a die already
+ * hot is cooled first and the raise refuses on the latch), each logged as one line
+ * "dtvclock: v3d: asked .. MHz, answered .. MHz, reads .. MHz".  The target the raise
+ * remembers is what an ARM change re-asks when it moves the V3D (dtv_clock_raise,
+ * dtv_clock_set_arm), instead of the previous rate; the guard drops the V3D to its own
+ * minimum too when it fires, and its line says so; and on each 10 s guard tick a V3D no
+ * longer at the target is logged (the first 4 times only) and asked again.
+ *
+ * dtvclock_core=1 -- only with dtvclock=2 or 3; with any other mode, or none, it is said once
+ * and ignored -- does the same for the CORE clock (id 4): in mode 2 after the ARM raise (and
+ * after the V3D raise when both are given), in mode 3 at the governor's start, each logged as
+ * one line "dtvclock: core: asked .. MHz, answered .. MHz, reads .. MHz".  The target the
+ * raise remembers is re-asked when an ARM change moves the CORE (dtv_clock_raise,
+ * dtv_clock_set_arm); the guard drops the CORE to its own minimum too when it fires, and its
+ * line says so; and on each 10 s guard tick a CORE no longer at the target is logged (the
+ * first 4 times only) and asked again.  Without dtvclock_core=1 no CORE tag is ever called
+ * outside the sample.
  *
  * Stopping the driver leaves the clock where it is:
  * the firmware keeps its own over-temperature and under-voltage protection (Pectin
@@ -90,8 +111,12 @@ class DtvClock : public IOService
 	thread_call_t fTick = nullptr;
 	volatile bool fStopping = false;
 	struct dtv_clock_state fClock = {};
-	uint32_t fMode = 0;  /* 1, 2 or 3, from dtvclock= in start() */
-	uint32_t fTicks = 0; /* the ticks run so far */
+	uint32_t fMode = 0;	/* 1, 2 or 3, from dtvclock= in start() */
+	bool fV3D = false;	/* dtvclock_v3d=1, with dtvclock=2 or 3 */
+	uint32_t fV3DLogs = 0;	/* the V3D drift lines logged so far (the first 4) */
+	bool fCore = false;	/* dtvclock_core=1, with dtvclock=2 or 3 */
+	uint32_t fCoreLogs = 0; /* the CORE drift lines logged so far (the first 4) */
+	uint32_t fTicks = 0;	/* the ticks run so far */
 	uint32_t fLimit =
 	    0; /* the ticks the mode runs: 13 (120 s) or 61 (600 s); 3 runs for the boot */
 
@@ -119,6 +144,10 @@ class DtvClock : public IOService
 	static int fwProperty(void *ctx, uint32_t tag, void *value, uint32_t bytes);
 	void tick();
 	void logSample(struct dtv_clock_sample *out);
+	void v3dRaise();  /* dtvclock_v3d=1: the V3D raise and its one line */
+	void v3dWatch();  /* dtvclock_v3d=1: the watchdog on a guard tick */
+	void coreRaise(); /* dtvclock_core=1: the CORE raise and its one line */
+	void coreWatch(); /* dtvclock_core=1: the watchdog on a guard tick */
 	void govTick();
 	void govStart(uint64_t now);
 	void govEval(uint64_t now);
@@ -153,11 +182,81 @@ void DtvClock::tickTrampoline(thread_call_param_t param0, thread_call_param_t pa
  * wrapper uses, so the line reaches the serial console. */
 void DtvClock::logSample(struct dtv_clock_sample *out)
 {
-	char line[160];
+	char line[192]; /* the sample line grew with CORE's bounds */
 
 	dtv_clock_sample(&fClock, out);
 	dtv_clock_format(out, line, sizeof(line));
 	IOLog("%s", line);
+}
+
+/* dtvclock_v3d=1: raise the V3D clock to the firmware's announced maximum, one log line. */
+void DtvClock::v3dRaise()
+{
+	struct dtv_clock_raise_one rv;
+	int rc = dtv_clock_raise_v3d(&fClock, &rv);
+
+	if (rc == 0) {
+		IOLog("dtvclock: v3d: asked %u MHz, answered %u MHz, reads %u MHz\n",
+		      rv.asked_hz / 1000000u, rv.answered_hz / 1000000u, rv.readback_hz / 1000000u);
+	} else {
+		IOLog("dtvclock: v3d: raise refused (errno %d)%s\n", -rc,
+		      fClock.latched ? ": the guard has fired" : "");
+	}
+}
+
+/* dtvclock_v3d=1, on a guard tick: a V3D no longer at the target is asked again (the core's
+ * dtv_clock_v3d_keep does the read, the compare and the re-ask); the drift is logged the
+ * first 4 times only. */
+void DtvClock::v3dWatch()
+{
+	uint32_t seen = 0u;
+	uint32_t reasked = 0u;
+	int rc;
+
+	if (!fV3D) {
+		return;
+	}
+	rc = dtv_clock_v3d_keep(&fClock, &seen, &reasked);
+	if (rc > 0 && fV3DLogs < 4u) {
+		IOLog("dtvclock: v3d: at %u MHz, not the target %u MHz: asked %u MHz again\n",
+		      seen / 1000000u, fClock.v3d_target_hz / 1000000u, reasked / 1000000u);
+		fV3DLogs++;
+	}
+}
+
+/* dtvclock_core=1: raise the CORE clock to the firmware's announced maximum, one log line. */
+void DtvClock::coreRaise()
+{
+	struct dtv_clock_raise_one r;
+	int rc = dtv_clock_raise_core(&fClock, &r);
+
+	if (rc == 0) {
+		IOLog("dtvclock: core: asked %u MHz, answered %u MHz, reads %u MHz\n",
+		      r.asked_hz / 1000000u, r.answered_hz / 1000000u, r.readback_hz / 1000000u);
+	} else {
+		IOLog("dtvclock: core: raise refused (errno %d)%s\n", -rc,
+		      fClock.latched ? ": the guard has fired" : "");
+	}
+}
+
+/* dtvclock_core=1, on a guard tick: a CORE no longer at the target is asked again (the core's
+ * dtv_clock_core_keep does the read, the compare and the re-ask); the drift is logged the
+ * first 4 times only. */
+void DtvClock::coreWatch()
+{
+	uint32_t seen = 0u;
+	uint32_t reasked = 0u;
+	int rc;
+
+	if (!fCore) {
+		return;
+	}
+	rc = dtv_clock_core_keep(&fClock, &seen, &reasked);
+	if (rc > 0 && fCoreLogs < 4u) {
+		IOLog("dtvclock: core: at %u MHz, not the target %u MHz: asked %u MHz again\n",
+		      seen / 1000000u, fClock.core_target_hz / 1000000u, reasked / 1000000u);
+		fCoreLogs++;
+	}
 }
 
 void DtvClock::tick()
@@ -185,12 +284,26 @@ void DtvClock::tick()
 		 * blind. */
 		uint32_t temp =
 		    sample.temp_millic != 0u ? sample.temp_millic : DTV_CLOCK_GUARD_MILLIC;
+		uint32_t v3d_asked = 0u;
+		uint32_t core_asked = 0u;
 
-		rc = dtv_clock_guard(&fClock, temp, &asked);
+		rc = dtv_clock_guard(&fClock, temp, &asked, &v3d_asked, &core_asked);
 		if (rc > 0) {
-			IOLog("dtvclock: guard: %u.%u C >= 80 C: ARM -> %u MHz (the minimum), "
+			char extra[48] = "";
+			char core_extra[40] = "";
+
+			if (v3d_asked != 0u) {
+				snprintf(extra, sizeof(extra), ", V3D -> %u MHz (its minimum)",
+					 v3d_asked / 1000000u);
+			}
+			if (core_asked != 0u) {
+				snprintf(core_extra, sizeof(core_extra),
+					 ", CORE -> %u MHz (its minimum)", core_asked / 1000000u);
+			}
+			IOLog("dtvclock: guard: %u.%u C >= 80 C: ARM -> %u MHz (the minimum)%s%s, "
 			      "latched: no raise again this boot\n",
-			      temp / 1000u, (temp % 1000u) / 100u, asked / 1000000u);
+			      temp / 1000u, (temp % 1000u) / 100u, asked / 1000000u, extra,
+			      core_extra);
 		} else if (rc < 0) {
 			IOLog("dtvclock: guard: %u.%u C >= 80 C: the minimum could not be written "
 			      "(errno %d), latched all the same\n",
@@ -199,6 +312,7 @@ void DtvClock::tick()
 		if (fTicks == 0u) {
 			struct dtv_clock_raise r;
 			char extra[48] = "";
+			char core_extra[32] = "";
 
 			rc = dtv_clock_raise(&fClock, &r);
 			if (rc == 0) {
@@ -206,16 +320,35 @@ void DtvClock::tick()
 					snprintf(extra, sizeof(extra), ", V3D re-asked %u MHz",
 						 r.v3d_reasked_hz / 1000000u);
 				}
+				if (r.core_reasked_hz != 0u) {
+					snprintf(core_extra, sizeof(core_extra),
+						 ", CORE re-asked %u MHz",
+						 r.core_reasked_hz / 1000000u);
+				}
 				IOLog("dtvclock: raise: ARM asked %u MHz, answered %u MHz; V3D %u "
 				      "-> %u "
-				      "MHz%s\n",
+				      "MHz%s%s\n",
 				      r.asked_hz / 1000000u, r.answered_hz / 1000000u,
-				      r.v3d_before_hz / 1000000u, r.v3d_after_hz / 1000000u, extra);
+				      r.v3d_before_hz / 1000000u, r.v3d_after_hz / 1000000u, extra,
+				      core_extra);
 			} else {
 				IOLog("dtvclock: raise refused (errno %d)%s\n", -rc,
 				      fClock.latched ? ": the guard has fired" : "");
 			}
+			if (fV3D) {
+				/* dtvclock_v3d=1: the V3D raise after the ARM raise. */
+				v3dRaise();
+			}
+			if (fCore) {
+				/* dtvclock_core=1: the CORE raise after the ARM raise, and after
+				 * the V3D raise when both are given. */
+				coreRaise();
+			}
 		}
+		/* The V3D watchdog on every guard tick. */
+		v3dWatch();
+		/* The CORE watchdog on every guard tick. */
+		coreWatch();
 	}
 	fTicks++;
 	if (fStopping) {
@@ -426,6 +559,8 @@ void DtvClock::govTick()
 	if (now >= fGovNextGuardNs) {
 		struct dtv_clock_sample sample;
 		uint32_t asked = 0u;
+		uint32_t v3d_asked = 0u;
+		uint32_t core_asked = 0u;
 		uint32_t temp;
 		int rc;
 
@@ -434,11 +569,23 @@ void DtvClock::govTick()
 		/* A temperature that cannot be read counts as hot: the clock is not left
 		 * raised blind. */
 		temp = sample.temp_millic != 0u ? sample.temp_millic : DTV_CLOCK_GUARD_MILLIC;
-		rc = dtv_clock_guard(&fClock, temp, &asked);
+		rc = dtv_clock_guard(&fClock, temp, &asked, &v3d_asked, &core_asked);
 		if (rc > 0) {
-			IOLog("dtvclock: guard: %u.%u C >= 80 C: ARM -> %u MHz (the minimum), "
+			char extra[48] = "";
+			char core_extra[40] = "";
+
+			if (v3d_asked != 0u) {
+				snprintf(extra, sizeof(extra), ", V3D -> %u MHz (its minimum)",
+					 v3d_asked / 1000000u);
+			}
+			if (core_asked != 0u) {
+				snprintf(core_extra, sizeof(core_extra),
+					 ", CORE -> %u MHz (its minimum)", core_asked / 1000000u);
+			}
+			IOLog("dtvclock: guard: %u.%u C >= 80 C: ARM -> %u MHz (the minimum)%s%s, "
 			      "latched: no raise again this boot\n",
-			      temp / 1000u, (temp % 1000u) / 100u, asked / 1000000u);
+			      temp / 1000u, (temp % 1000u) / 100u, asked / 1000000u, extra,
+			      core_extra);
 		} else if (rc < 0) {
 			IOLog("dtvclock: guard: %u.%u C >= 80 C: the minimum could not be written "
 			      "(errno %d), latched all the same\n",
@@ -449,6 +596,21 @@ void DtvClock::govTick()
 			IOLog("dtvclock: gov: the guard has fired: the governor stops for this "
 			      "boot\n");
 		}
+		/* The V3D watchdog on the guard tick. */
+		v3dWatch();
+		/* The CORE watchdog on the guard tick. */
+		coreWatch();
+	}
+
+	/* dtvclock_v3d=1: the V3D raise at the governor's start, after the guard above, so a
+	 * die already hot is cooled first and the raise refuses on the latch, as in mode 2. */
+	if (fTicks == 0u && fV3D) {
+		v3dRaise();
+	}
+	/* dtvclock_core=1: the CORE raise at the governor's start too, after the V3D raise
+	 * when both are given. */
+	if (fTicks == 0u && fCore) {
+		coreRaise();
 	}
 
 	/* The governor, every 100 ms (stretched after a boost: rate_mult is what the last
@@ -494,10 +656,26 @@ bool DtvClock::start(IOService *provider)
 {
 	static const struct dtv_clock_ops kOps = {fwProperty};
 	int mode = 0;
+	int v3d = 0;
+	int core = 0;
+	bool on = false;
 
-	/* OFF BY DEFAULT: without dtvclock= (or with 0) nothing is logged, nothing is read and
-	 * start() fails, as a driver that has no device here would. */
-	if (!PE_parse_boot_argn("dtvclock", &mode, sizeof(mode)) || mode == 0) {
+	(void)PE_parse_boot_argn("dtvclock_v3d", &v3d, sizeof(v3d));
+	(void)PE_parse_boot_argn("dtvclock_core", &core, sizeof(core));
+	on = PE_parse_boot_argn("dtvclock", &mode, sizeof(mode)) && mode != 0;
+	if (v3d == 1 && (!on || (mode != 2 && mode != 3))) {
+		/* dtvclock_v3d takes effect only with dtvclock=2 or 3. */
+		IOLog("dtvclock: dtvclock_v3d=1 needs dtvclock=2 or 3: ignored\n");
+		v3d = 0;
+	}
+	if (core == 1 && (!on || (mode != 2 && mode != 3))) {
+		/* dtvclock_core takes effect only with dtvclock=2 or 3. */
+		IOLog("dtvclock: dtvclock_core=1 needs dtvclock=2 or 3: ignored\n");
+		core = 0;
+	}
+	/* OFF BY DEFAULT: without dtvclock= (or with 0) nothing is read and start() fails, as
+	 * a driver that has no device here would. */
+	if (!on) {
 		return false;
 	}
 	if (mode != 1 && mode != 2 && mode != 3) {
@@ -508,6 +686,8 @@ bool DtvClock::start(IOService *provider)
 		return false;
 	}
 	fMode = (uint32_t)mode;
+	fV3D = (v3d == 1);
+	fCore = (core == 1);
 	fLimit = fMode == 1u ? 13u : (fMode == 2u ? 61u : 0u); /* 3 runs for the boot */
 	fClock.ops = &kOps;
 	fClock.ctx = this;

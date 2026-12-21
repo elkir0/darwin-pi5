@@ -57,6 +57,21 @@ DtvMetalAccelerator::start(IOService *provider)
 		IOLog("DtvMetalAccelerator: MetalPluginName ../../../Library/Extensions/DtvMetal "
 		    "(dtvmetal_plugin=data, ADR 0023)\n");
 	}
+	/*
+	 * dtvgl=1, off by default: OpenGL's renderer over Metal.  CGL lists a hardware renderer for an
+	 * IOAccelerator that names its bundle in IOGLBundleName, as every Apple GPU's accelerator does
+	 * ("AppleMetalOpenGLRenderer", which runs OpenGL on the process's Metal device); without it the
+	 * board offers only "Apple Software Renderer" (m27-hw-80).  With it, and dtvmetal_apple5= naming
+	 * the program, a context on the V3D clears but draws nothing: the renderer makes its functions
+	 * with -newFunctionWithGLCoreIR:inputsDescription:functionType:, Apple's own IR, which the Metal
+	 * plug-in cannot read (m27-hw-82).  So it stays off, and a program without it keeps the software
+	 * renderer, which draws.
+	 */
+	int gl = 0;
+	if (PE_parse_boot_argn("dtvgl", &gl, sizeof(gl)) && gl == 1) {
+		setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+		IOLog("DtvMetalAccelerator: IOGLBundleName AppleMetalOpenGLRenderer (dtvgl=1)\n");
+	}
 	OSString *pluginName = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 	OSString *pluginClass = OSDynamicCast(OSString, getProperty("MetalPluginClassName"));
 	IOLog("DtvMetalAccelerator: IOAccelerator::start %d, MetalPluginName %s, "

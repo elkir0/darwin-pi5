@@ -32,6 +32,27 @@ full Metal object graph (`DtvMetalBuffer`, `DtvMetalTexture`, `DtvMetalSampler`,
   `libdtv-air.dylib`), falling back to CPU-copied textures with read-in / write-back synchronization
   when zero-copy import is unavailable (such as under QEMU `softpipe`).
 
+## Heaps
+
+`-[DtvMetalDevice newHeapWithDescriptor:]` makes `DtvMetalHeap` objects (the `MTLHeap`
+conformance declared at load, as the buffer declares `MTLBuffer`; automatic type only -- a
+placement heap is refused by name with the plug-in's log, and one deduplicated line per heap
+made carries its size and storage mode). A heap here is accounting, not suballocation: every
+resource made from it is an ordinary buffer or texture of the device -- its own Mesa
+allocation, made by the device's own entry points -- and the heap accounts its size against
+the descriptor's, refusing an allocation that does not fit what is left (nil, as Metal does)
+and giving the space back when the resource is released. Resources made from a heap answer
+`-heap` and `-heapOffset`; `-makeAliasable` stays a no-op and `-isAliasable` NO, because no
+memory is ever shared. The heap answers the same storage mode, cache mode and hazard tracking
+as its resources (shared, write-combined, untracked: what was asked for does not change what
+was given), and the device's size-and-align methods answer what the heap accounts with. The
+accounting arithmetic is pure C in `heap_account.h`, checked on the host by
+`tests/heap_account_host.c` under ASan/UBSan; `tests/heap_probe.m`, built as `<dir>/heap-probe`
+by `scripts/build-metal-macos.sh`, is the board-side test (a 4 MiB heap, three buffers written
+and read back, `usedSize` checked, one freed and allocated again, a texture, an over-commit
+refused). Textures are accounted with `ctrace.h`'s bytes-per-texel table, so a pixel format
+outside it is refused from a heap by name.
+
 ## Files and licences
 
 | File | Purpose | Licence |

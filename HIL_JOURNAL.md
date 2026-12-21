@@ -815,3 +815,148 @@ Kernel w53 (patches 0001 to 0197), prelink `g1-hw39` (our kext at `455a86b`), up
 - The first measure of this boot gave 38.5 to 44.3 images a second: Safari, left open on the bench page in `m27-hw-73`, had been reopened at login and ran in
   the background (the processor 80 % idle before the measure, not 91 to 96). Quit, the numbers above.
 - Against the morning's reference (`m27-hw-64`: 37.3 to 39.6 images a second, Chess 132 images): the cores' clock, nothing else of the frame path.
+- The boot ended with a clean `shutdown -h now` (so that the session would not reopen Safari): `syncing disks... Killing all processes`, `CPU halted`, then 30 s
+  later the port's known `panic ... Halt/Restart Timed Out @IOPlatformExpert.cpp:902` (this platform cannot power itself off; seen since 2026-12-07,
+  `docs/open-questions.md`). The bench cut the power at 21:19 and was disarmed.
+
+## 2026-12-20 21:54-22:20 AST (01:54-02:20Z) — the V3D asked for its maximum, and nothing faster (gpu25, `m27-hw-77`, `m27-hw-78`)
+
+With the author's leave, `dtvclock_v3d=1` asks the V3D (clock 5) for the firmware's announced maximum, with the guard of `dtvclock=2`. Same prelink in both
+boots (`g1-hw40`, kernel w53), `dtvclock=2` (ARM at 2,400 MHz), `dtvpacjit=1`.
+
+| What | `m27-hw-77` (`uart_20261220-215434.log`): `dtvclock_v3d=1` | `m27-hw-78` (`uart_20261220-220814.log`): V3D left alone |
+|---|---|---|
+| V3D's rate | `asked 1150 MHz, answered 1150 MHz, reads 1150 MHz`; 1,150 in every sample | 500 MHz |
+| A compute kernel of pure arithmetic (16 threads, 60 million iterations each, result exact in both) | 1.725, 1.702, 1.707 s | 1.811, 1.753, 1.756 s |
+| Moved window | 46.5 to 49.0 images a second | 44.8 to 46.8 |
+| Chess | 214 images, 43 ms an image, 32 on the GPU | 211 images, 45 ms, 33 on the GPU |
+| Chess for 4 minutes | 56.5 to 60.9 C, throttled word 0, no GPU fault | — |
+
+- **The firmware takes the rate and reports it, and the GPU does not run faster**: the same arithmetic kernel is 3 % quicker, within what separates two runs.
+  The clock that drives the V3D's processors is not the one clock 5 names, or something else holds them (CORE, clock 4, stays at 500 MHz in both); not
+  known. `GET_CLOCK_RATE_MEASURED` answers 0 and cannot tell.
+- `dtvclock_v3d=1` stays off by default. No panic, no GPU fault in either boot (the panic of the first boot's log is the known halt timeout of its clean shutdown).
+
+## 2026-12-20 22:45-23:00 AST (02:45-03:00Z) — CORE asked for its maximum too, and still nothing faster (gpu25, `m27-hw-79`)
+
+With the author's leave, `dtvclock_core=1` asks CORE (clock 4) for the firmware's announced maximum, with the same guard. Prelink `g1-hw41`, kernel w53,
+`dtvclock=2 dtvclock_v3d=1 dtvclock_core=1`. Log `uart_20261220-224523.log`.
+
+| What | `m27-hw-79`: CORE and V3D at their maxima | `m27-hw-77`: V3D only | `m27-hw-78`: neither |
+|---|---|---|---|
+| Rates read back | ARM 2,400, V3D 1,150, **CORE 910** (min 500, max 910) | V3D 1,150, CORE 500 | V3D 500, CORE 500 |
+| The arithmetic kernel (16 threads, 60 million iterations) | 1.778, 1.776, 1.754 s | 1.725, 1.702, 1.707 s | 1.811, 1.753, 1.756 s |
+| Moved window | 45.8 to 47.8 images a second | 46.5 to 49.0 | 44.8 to 46.8 |
+| Chess | 212 images, 32 ms on the GPU | 214, 32 ms | 211, 33 ms |
+| Chess for 4 minutes | 59.2 C at most, throttled word 0 | 60.9 C at most | — |
+
+- Neither clock the firmware lets us ask changes how fast the GPU computes: the rate it reports moves, the work does not. What clocks the V3D's processors on
+  this board is not known; the firmware's measured clock (`GET_CLOCK_RATE_MEASURED`) answers 0, so it cannot be read.
+- `dtvclock_core=1` stays off by default. No panic, no GPU fault, the guard never fired.
+
+## 2026-12-20 23:11-23:18 AST (03:11-03:18Z) — a GPU job against the system timer: the V3D works at 1,150 MHz (gpu25, `m27-hw-76` and before)
+
+Two compute loops of known length (16 threads, one per workgroup), their code read from the V3D compiler (`V3D_DEBUG=cs`): `alu` is 8 instructions an
+iteration (five, and three branch delay slots), `alu2` 13. Results checked against the same loops computed on the Mac.
+
+| Measure | What | Result |
+|---|---|---|
+| The kernel's own timer (`csd job ... done in`, from the job's start to its CSD_DONE) | `alu`, 60 million iterations | 1,669,570 to 1,669,572 us with V3D and CORE at 500 MHz (`m27-hw-78`); 1,669,572 to 1,669,577 us with V3D 1,150 and CORE 910 (`m27-hw-79`) |
+| `mach_absolute_time` around dispatch and finish (timebase 125/3: the 24 MHz system timer), `m27-hw-76` (`uart_20261220-231133.log`) | `alu`, 30 million | 848.2 and 851.7 ms (predicted at 1,150 MHz: 834.8 ms and fixed costs) |
+| the same | `alu2`, 30 million | 1,370.0 ms twice (predicted 1,356.5 ms and fixed costs) |
+| the difference | 600 million cycles | 521.8 ms: **1.1499 GHz** |
+
+- **The GPU executes at its maximum, 1,150 MHz, while it works**, and the firmware reports 500 for clock 5: asking it for 1,150 (or CORE for 910) could
+  change nothing, which is what `m27-hw-77` to `m27-hw-79` measured. Chess's 32 ms on the GPU a frame are held by something else.
+- `alu2` at 60 million iterations (2,713 ms predicted) was stopped at 2.0 s by the driver's job timeout and the GPU reset; the next job failed with it.
+  Two runs were slower (1.45, 1.92 s): jobs waiting behind WindowServer's.
+- The bench was disarmed at 23:18 after a clean shutdown (and the known halt timeout).
+
+## 2026-12-20 23:26 AST to 2026-12-21 00:40 (03:26-04:40Z) — runtime Metal, OpenGL over Metal, heaps and swizzled views (gpu25, `m27-hw-80` to `m27-hw-82`)
+
+Sets: prelinks `g1-hw41` (kernel w53, the kext of `e8fd8b8`) and `g1-hw42` (the same with `dtvgl=1`), update u50, the reference line (`m27-hw-76`) plus
+`dtvmetal_apple5=mtlsrc,Grapher dtvgl=1` and, in `dtvmetal_procs`, the probes (`mtlsrc`), Grapher and `com.apple.WebKit.GPU`.
+
+| Measure | Result |
+|---|---|
+| `newLibraryWithSource:` in a probe (a kernel compiled at run time, dispatched, read back), `m27-hw-80` | 0.77 s as root the first time, 0.05 s after; the values right. Runtime compilation is not what WebGL and Grapher lack |
+| CGL without `dtvgl`, `m27-hw-80` | one renderer, "Apple Software Renderer"; a triangle drawn right in software |
+| CGL with `dtvgl=1` and no Apple family, `m27-hw-81` | AppleMetalOpenGLRenderer loaded, then "Unknown GPU!!" and an abort (`GLDDeviceRec::initWithDisplayMask` wants Apple7 or Apple5) |
+| CGL with `dtvgl=1` and `dtvmetal_apple5=` (`m27-hw-82`) | renderer "V3D 7.1.10.2", "2.1 Metal - 91.7", framebuffer complete, the clear right, the triangle not drawn: the render pipeline is refused, its functions made by `newFunctionWithGLCoreIR:`, a 76-byte record and not a module |
+| Swizzled views (`tools/gpu/metal` probe `swz`, RGBA8 0.2 0.4 0.6 0.8) | (R,G,B,A), (B,G,R,A), (R,R,R,1), (0,G,1,A), each with read() and sample(): 8 of 8 right; keys 0, 0x5020304, 0x1020202, 0x5010300 |
+| `MTLHeap` (`tools/gpu/metal/tests/heap_probe.m`) | 24 of 24 checks right |
+| WebGL in Safari with the WebKit GPU process on our device | a context, lost at once (`isContextLost` true, `getError` 37442); the GPU process draws CoreAnimation through our device; no ANGLE pipeline is asked for. ANGLE wants Apple1 or Mac2 and hears no to both (to be tried with `dtvmetal_apple2=` naming the GPU process) |
+
+- **A plug-in built without `--arch arm64e` stops WindowServer**: dyld refuses an arm64 bundle in the arm64e WindowServer, Metal finds no device and
+  `WSSystemCanCompositeWithMetal` aborts, every 30 s. The first replacement also broke the bundle's seal (a backup left in `Contents/MacOS`). Both
+  undone; the bundle in `/Library/GPUBundles` is now the arm64e build of `c30e8c9`, the library that of `627c6e9`, and the old ones are kept in
+  `/private/var/tmp/plugsave` and `libdtv-air.dylib.u50`.
+- Killing WindowServer twice in a row (to swap the plug-in) left the board's Ethernet silent; the loop could not fetch scripts and the board was
+  powered off without a clean shutdown. A later boot replayed the last script left in the TFTP root (a shutdown): the root is emptied before each boot now.
+- No panic of ours, no GPU fault.
+
+## 2026-12-21 00:46-01:38 AST (04:46-05:38Z) — WebGL's lost context, 4x MSAA, where a Chess frame goes, Preview and QuickTime (gpu25, `m27-hw-83` to `m27-hw-86`)
+
+| Boot | Prelink, kernel | What was tried | Result |
+|---|---|---|---|
+| `m27-hw-83` | `g1-hw42`, w53 | the WebKit GPU process on our device, told Apple1 and Apple2 (`dtvmetal_apple2=`) | the WebGL context is lost at once (`isContextLost` true, error 37442); CoreAnimation in the GPU process draws through our device |
+| `m27-hw-84` | `g1-hw42` | the same, told Apple1 to Apple5 (`dtvmetal_apple5=`) | still lost at once; ANGLE asks our device for no library and no pipeline; the system log says nothing |
+| `m27-hw-85` | `g1-hw42` | `dtvmetal_msaa=mtlsrc,Chess`, the plug-in of `a9b46b7` | `msaa_probe`: 10 of 10, 152 edge pixels strictly between (as on an M4); Chess does not ask for four samples: 206 images, 32 ms of GPU an image, the window moved at 42.5 to 47.5 images a second, as the reference |
+| `m27-hw-86` | `g1-hw43`, w54 (patch 0198) | `dtvgpu_jobtime=Chess dtvgpu_jobtime_n=900`; Preview with Metal | 635 jobs of Chess, below; Preview stops in Core Image |
+
+Chess's GPU jobs (`m27-hw-86`, medians over 134 frames; a frame is three render jobs):
+
+| Job | Bin list, render list, BOs | Bin | Render |
+|---|---|---|---|
+| first | 1,805 bytes, 861, 50 | 1.71 ms (p90 2.16) | 3.68 ms (p90 5.21) |
+| second | 1,443 bytes, 597, 75 | 0.75 ms (p90 0.87) | 1.91 ms (p90 2.50) |
+| third, the main pass | 1,666 bytes, 777, 86 | 1.17 ms (p90 1.58) | **12.00 ms** (p90 14.43) |
+
+- About 21 ms of the 32 ms a frame the plug-in counts on the GPU are these jobs; the rest is the reflection's blur (compute, about 0.6 ms a
+  dispatch), copies, and waiting behind WindowServer's jobs on the one GPU. The main pass's tile rendering is the largest part: fragment work.
+  No binner overflow, no failed job.
+- **Preview**: without Metal its image view stays white, for a PNG as for a HEIC (`sips` decodes the same HEIC, 3840x2160, in 2 s). With
+  Metal, Preview stops: `+[IKImageContentView _clampImageAlphaTo01:]` makes a `CIColorKernel` from a string and Core Image dereferences
+  NULL in `CIKernelReflection::consolidate`. A probe that only calls `+[CIColorKernel kernelWithString:]` stops the same way on our device
+  and works on an M4; our plug-in is asked nothing between the device and the fault but `supportsFamily: 1007`.
+- **QuickTime Player** opens a movie given on its command line and shows its window with the first image decoded (VideoToolbox's decoder
+  runs). Without a movie it showed no window in 30 s; the open panel's service logged "listener failed to activate: xpc_error=[1:
+  Operation not permitted]", which was first taken for the cause. It is not: `m27-hw-87` shows an Open panel drawn whole (below).
+- Safari's start page draws right in the reference configuration (WebKit's GPU process without our device). With our device in the GPU
+  process, a page's content is not repainted (the address bar and the title change, the page does not).
+- No panic, no GPU fault.
+
+## 2026-12-21 01:40-03:52 AST (05:40-07:52Z) — two hours of applications, the traps counted, Chess's shadow loop unrolled, and the Open panel (gpu25, `m27-hw-87`)
+
+Prelink `g1-hw43` (kernel w54, patches 0001-0198), the reference line (`m27-hw-76`'s), the plug-in of `a9b46b7`; log
+`uart_20261221-014008` (the boot began at 01:40).
+
+- **Two hours** (soak script outside the repository, run by the guest's loop): every round opens Calculator, TextEdit, System Settings,
+  Activity Monitor, Photos and Chess (playing itself), leaves them a minute and quits them. **34 rounds in 119 minutes, all six up in every
+  round**, WindowServer the same process throughout (pid 180), no new crash report, no crash or kill on the console, no panic, no GPU
+  fault; the load average after each round 1.3 to 6.9, free memory 497 to 694 MB.
+- **The traps counted** (`dtvtrap=1`): at +909 s, 22.9 million (17.6 million `retaa`/`retab`, 1.5 million `braa`/`brab`, 3.5 million
+  `blraa`/`blrab`, 82,000 PAC instructions, 144,000 SHA-3); at +7,558 s, 116.7 million (94.7, 6.3, 15.0 million, 366,000, 361,000). Between
+  the two, about 14,100 traps a second: at about 235 ns each, 3.3 ms of one core a second, 0.3 %. No FJCVTZS or FRINT32Z in this run (no web page).
+- **Chess with the loop cap fixed** (`3d75310`, the library installed during the boot, Chess opened after it): 28 ms of GPU an image in two runs
+  (207 and 202 images in 40 s), where `m27-hw-76`, `-79` and `-85` gave 32 to 33 ms. The number of images does not move: Chess draws when
+  its pieces move (a `sample` during a game finds it waiting on its engine, the plug-in in 8 of 564 samples); a frame it draws costs 43 to 44 ms
+  on the submission thread, 28 of them on the GPU. On the Mac, `fsChess`'s V3D code goes from 267 instructions and 3 loops to 253 and 1.
+- **The Open panel works**: a program of ours (AppKit, `NSOpenPanel`) shows it 880x448, visible for 20 s, and the capture has it whole:
+  Recents, Shared, Favorites, Documents, Cancel and Open. The "listener failed to activate" line of `m27-hw-85` is not a fault of the panel.
+
+## 2026-12-21 04:06-04:15 AST (08:06-08:15Z) — WindowServer's surfaces drawn in place, measured again (gpu25, `m27-hw-88`)
+
+`m27-hw-87`'s set plus `dtvgpu_import=2` (patch 0189: the GPU draws into WindowServer's IOSurfaces themselves); log `uart_20261221-040648`.
+The bench's measure (a window moved for 20 s, then Chess for 40 s):
+
+| | Reference (`m27-hw-85`) | `dtvgpu_import=2` |
+|---|---|---|
+| Moved window, images a second | 42.5 to 47.5 | 36.8 to 40.0 |
+| Run on the submission thread, ms an image | 20 to 21 | 23 to 25 |
+| Copy out of each frame, ms | 8.3 to 10.0 | 0 |
+| WindowServer's GPU time, ms an image | 27 | 37 |
+
+- The copy goes, and the GPU's time grows by more than it saved: drawing into the imported surfaces costs WindowServer 10 ms an image more
+  on the GPU. The picture is right (the capture shows the desktop, Chess and Safari's start page drawn as in the reference). The copy stays.
+- No panic, no GPU fault, no failed job.

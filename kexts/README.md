@@ -259,8 +259,16 @@ and the linked `build/kexts/DtvGraphics`.
   one-step hysteresis -- writing `SET_CLOCK_RATE(ARM, level)` only when the level changes, clamped into [min, max], the
   answered rate checked and recorded. The thermal guard runs on the same 10 s cadence with the same lines; when it fires
   the governor stops for the boot. One line is logged at each of the first 20 changes, then one summary line every 60 s
-  (the time spent at each level, the changes, the last load), and nothing more. Only ARM and the V3D re-request are ever
-  written (the governor writes ARM only). Tag values from Linux's
+  (the time spent at each level, the changes, the last load), and nothing more. `dtvclock_v3d=1` (only with `dtvclock=2`
+  or `3`, otherwise said once and ignored) also raises the V3D clock to the firmware's announced maximum under the same
+  guard -- the target an ARM change or a governor ARM write re-asks instead of the previous rate, dropped to its own
+  minimum when the guard fires, and re-asked on each 10 s guard tick when the V3D drifts from it (logged the first 4
+  times). `dtvclock_core=1` (only with `dtvclock=2` or `3`, otherwise said once and ignored) does the same for the CORE
+  clock (id 4) -- raised to the firmware's announced maximum after the ARM raise (and after the V3D raise when both are
+  given), the target re-asked when an ARM change or a governor ARM write moves the CORE, dropped to its own minimum
+  when the guard fires, and re-asked on each 10 s guard tick when the CORE drifts from it (logged the first 4 times).
+  Only ARM, CORE and the V3D are ever written (without `dtvclock_v3d=1` the V3D only ever gets its previous rate
+  re-asked, without `dtvclock_core=1` the CORE is never written, and the governor writes ARM only). Tag values from Linux's
   `include/soc/bcm2835/raspberrypi-firmware.h` (facts), the V3D re-request after Pectin's `platform/bcm2712/vc_mailbox.cpp`
   and the governor after its `drivers/power/cpu_dvfs_governor.hpp` (MIT, commit `3c57ff2`).
 - `DtvSysInfo` (`DtvSysInfo.cpp` over the core `dtv_sysinfo.c`; `dtvsysinfo=1`, off without it): what System Information

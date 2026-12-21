@@ -7849,16 +7849,30 @@ scratch_write(nir_builder *b, nir_variable **words, unsigned o, unsigned bytes, 
 }
 
 /*
- * Every loop of a render stage gets an iteration cap. A loop whose trip count comes out of a
- * buffer -- RenderBox's uber_fragment counts its blur taps in a 16-bit int against a count in
- * its constants -- never ends when that count is wrong, and on the Adreno a fragment shader
- * that never ends is the whole GPU stopped: run glass25, "no answer", the CP done with its
- * indirect buffer and waiting for the shader core, every process's draws after it lost. A
- * capped loop is wrong pixels in one draw instead. Compute kernels are left alone (MPS loops
- * over whole rows). AIR_LOOP_CAP=N on the Mac: another cap; 0: none.
+ * Every loop of a render stage gets an iteration cap, unless its trip count is proved bounded.
+ * A loop whose trip count comes out of a buffer -- RenderBox's uber_fragment counts its blur
+ * taps in a 16-bit int against a count in its constants -- never ends when that count is
+ * wrong, and on the Adreno a fragment shader that never ends is the whole GPU stopped: run
+ * glass25, "no answer", the CP done with its indirect buffer and waiting for the shader core,
+ * every process's draws after it lost. A capped loop is wrong pixels in one draw instead.
+ * Compute kernels are left alone (MPS loops over whole rows). AIR_LOOP_CAP=N on the Mac:
+ * another cap, on every loop as it always did; 0: none. Only the default, with no
+ * AIR_LOOP_CAP in the environment, spares the bounded loops (skip_bounded).
+ *
+ * The cap also lands on loops whose trip count is a constant, and there it costs the
+ * unrolling: the cap's break is a second exit beside the loop's own test, Mesa's loop
+ * analysis then sees one exit made of two conditions, cannot compute the trip count, and
+ * nir_opt_loop_unroll leaves the loop rolled. Apple's Chess fragment shader fsChess filters
+ * its shadow through a constant 3x3 loop (for i in -1..1, for j in -1..1, a shadow compare
+ * sample each): with the cap on every loop its V3D shader-db line reads 267 instructions
+ * and 3 loops; with AIR_LOOP_CAP=0 it reads 251 instructions and 1 loop -- the 3x3
+ * unrolled, the one loop left running over a light count read from a buffer, which must
+ * stay capped. So a loop goes uncapped when the analysis proves a maximum trip count
+ * (max_trip_count) non-zero and at most the limit; the guessed trip count comes from array
+ * indexing, is not a proof, and proves nothing here.
  */
 static bool
-air_cap_loops(nir_shader *nir, unsigned limit)
+air_cap_loops(nir_shader *nir, unsigned limit, bool skip_bounded)
 {
    bool progress = false;
 
@@ -7878,8 +7892,22 @@ air_cap_loops(nir_shader *nir, unsigned limit)
       }
       if (count == 0)
          continue;
+      bool bounded[ARRAY_SIZE(loops)] = {false};
+      if (skip_bounded) {
+         /* the analysis runs on SSA, which this point of the pipeline has -- the cap's own
+          * counter is the only variable added below, and it is lowered after; read every
+          * loop's bound before capping any, a cap being a CFG change the analysis did not
+          * see */
+         nir_metadata_require(impl, nir_metadata_loop_analysis, (nir_variable_mode)0, 0);
+         for (unsigned i = 0; i < count; i++)
+            bounded[i] = loops[i]->info != NULL && loops[i]->info->max_trip_count != 0 &&
+                         loops[i]->info->max_trip_count <= limit;
+      }
       nir_builder b = nir_builder_create(impl);
+      bool capped = false;
       for (unsigned i = 0; i < count; i++) {
+         if (bounded[i])
+            continue;
          nir_variable *v = nir_local_variable_create(impl, glsl_uint_type(), "air_loop_cap");
          b.cursor = nir_before_cf_node(&loops[i]->cf_node);
          nir_store_var(&b, v, nir_imm_int(&b, 0), 1);
@@ -7892,9 +7920,12 @@ air_cap_loops(nir_shader *nir, unsigned limit)
          /* the builder's jump does not give the phis after the loop a source for the new exit */
          nir_insert_phi_undef(nir_cf_node_as_block(nir_cf_node_next(&loops[i]->cf_node)),
                               nir_if_first_then_block(nif));
+         capped = true;
       }
-      nir_progress(true, impl, nir_metadata_none);
-      progress = true;
+      if (capped) {
+         nir_progress(true, impl, nir_metadata_none);
+         progress = true;
+      }
    }
    return progress;
 }
@@ -8506,7 +8537,9 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
    if (stage != MESA_SHADER_COMPUTE) {
       const char *cap = getenv("AIR_LOOP_CAP");
       unsigned limit = cap != NULL ? (unsigned)strtoul(cap, NULL, 0) : 16384;
-      if (limit != 0 && air_cap_loops(c.nir, limit)) {
+      /* an explicit AIR_LOOP_CAP asks for the cap on every loop, as it always did;
+       * only the default spares the loops the analysis proves bounded */
+      if (limit != 0 && air_cap_loops(c.nir, limit, cap == NULL)) {
          NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
          NIR_PASS(_, c.nir, nir_opt_dce);
       }

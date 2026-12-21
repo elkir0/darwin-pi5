@@ -231,6 +231,29 @@ void rwa_texture_destroy(struct rwa_texture *texture);
  */
 struct rwa_texture *rwa_texture_view(struct rwa_texture *of, unsigned pixel_format, char *why,
                                      size_t why_size);
+
+/*
+ * The same view with a SWIZZLE, which is
+ * -newTextureViewWithPixelFormat:textureType:levels:slices:swizzle: on the Metal side: each
+ * of the view's four channels is read from one of the texel's own, or replaced by a constant,
+ * so a BGRA layer can be shown as RGBA and a one-channel texture read as rrr1.
+ *
+ * `swizzle` is {red, green, blue, alpha} in MTLTextureSwizzle's own encoding (Zero 0, One 1,
+ * Red 2, Green 3, Blue 4, Alpha 5). Red, Green, Blue and Alpha name the channels of the texel
+ * AS THE VIEW'S FORMAT DECODES IT -- a view in another format swizzles what that format reads
+ * out of the shared memory, not the bytes as they lie.
+ *
+ * The swizzle is honoured where the view is sampled: the sampler view made for a bound
+ * texture composes it with the swizzle the format already needs (bind_stage, air_metal.c),
+ * so a format that reads a channel it does not have as 0 keeps doing so. rwa_texture_view
+ * above is this with the identity swizzle {Red, Green, Blue, Alpha}, and every caller of it
+ * is unchanged.
+ *
+ * NULL and a sentence on anything, as rwa_texture_view.
+ */
+struct rwa_texture *rwa_texture_view_swizzled(struct rwa_texture *of, unsigned pixel_format,
+                                              const unsigned swizzle[4], char *why,
+                                              size_t why_size);
 struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
 					     const struct rwa_texture_shape *shape,
 					     int surface_id, unsigned offset,
@@ -628,6 +651,10 @@ void rwa_threadgroup_memory_at(struct rwa_compute *compute, unsigned index, unsi
  * kernel runs behind `thread_position_in_grid < threads`, and [[threads_per_grid]] is the
  * count given and not the groups times their size. */
 void rwa_grid_threads(struct rwa_compute *compute, const unsigned threads[3]);
+/* Which of Metal's texture indices the kernel writes, one bit each: what a driver that keeps a
+ * texture as a copy of somebody's memory has to give back after a dispatch. A member of an
+ * argument buffer has no such index and is not among them. */
+unsigned rwa_compute_textures_written(const struct rwa_compute *compute);
 
 /* A render pipeline whose vertex function is a post-tessellation one: the vertices each patch is
  * drawn with -- a drawPatches is a draw of that many vertices, triangles, an instance a patch,
@@ -733,6 +760,12 @@ int rwa_gpu_stats(struct rwa_gpu_stats *out);
  * Both zero when the cache is off and in a build without it. Takes no lock and makes no
  * kernel call, so a driver may ask from any thread. */
 void rwa_shader_cache_stats(uint64_t *hits, uint64_t *misses);
+
+/* With RWA_PROBE's bit 0 set: the samples the last of the first 256 draws passed (all ones:
+ * not counted). Bit 1 draws with an opaque white fragment stage (air_metal.c, the probes). */
+uint64_t rwa_probe_last_samples(void);
+/* and the primitives it generated (PIPE_QUERY_PRIMITIVES_GENERATED; all ones: not counted) */
+uint64_t rwa_probe_last_prims(void);
 
 /*
  * ---------------------------------------------------------------------------------------

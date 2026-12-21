@@ -92,7 +92,17 @@
  * `device` one the GPU cannot fetch from is refused by name, because the shader may write
  * it and a copy would lose the writes.
  *
- * What is NOT here, and is not pretended: heaps, blit encoders, events, multisample
+ * HEAPS are here, as ACCOUNTING rather than suballocation. A heap of this driver
+ * (DtvMetalHeap, below) is an object over the descriptor's size: -newBufferWithLength:options:
+ * and -newTextureWithDescriptor: on it make an ORDINARY buffer or texture of this device --
+ * its own Mesa allocation, exactly as the device's own entry points make -- and account the
+ * size against the heap's. An allocation that does not fit what is left is refused (nil, as
+ * Metal does) and the space comes back when the resource is released; the offsets are
+ * bookkeeping in that accounting space (heap_account.h, pure C and checked on the
+ * host), not addresses in a shared mapping, which is why -makeAliasable stays a no-op and
+ * nothing ever aliases. Placement heaps are refused by name, as other refusals are.
+ *
+ * What is NOT here, and is not pretended: blit encoders, events, multisample
  * resolve, and the rectangle half of a viewport -- the rest of docs/metal.md 10.8.
  *
  * Every line this file writes carries the PROCESS it was written by
@@ -305,6 +315,7 @@ extern kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry
 #include "rw_null_air.h"            /* rw_null.metal: the generic uber shader's stand-in (rw_generic_mode) */
 #include "pages.h"                  /* whether a program's pages changed: their check sum, pure C */
 #include "stats.h"                  /* the per-second counters of dtvmetal_stats=N, pure C */
+#include "heap_account.h"     /* a heap's accounting of its size: the free ranges, pure C */
 
 /*
  * ctrace.h decodes a texel by MTLPixelFormat's NUMBER, because it has no Metal headers to read
@@ -581,7 +592,7 @@ rw_make_tolerant(void)
 		"DtvMetalSampler", "DtvMetalDepthStencilState", "DtvMetalComputePipeline",
 		"DtvMetalRenderPipeline", "DtvMetalCommandQueue", "DtvMetalCommandBuffer",
 		"DtvMetalRenderEncoder", "DtvMetalComputeEncoder", "DtvMetalBlitEncoder",
-		"DtvMetalArgumentEncoder" };
+		"DtvMetalArgumentEncoder", "DtvMetalHeap" };
 
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		Class c = objc_getClass(names[i]);
@@ -608,6 +619,8 @@ static struct {
 					      size_t);
 	void (*compute_destroy)(struct rwa_compute *);
 	struct rwa_texture *(*texture_view)(struct rwa_texture *, unsigned, char *, size_t);
+	struct rwa_texture *(*texture_view_swizzled)(struct rwa_texture *, unsigned,
+						     const unsigned *, char *, size_t);
 	struct rwa_texture *(*texture_create)(struct rwa_device *,
 					      const struct rwa_texture_shape *, char *, size_t);
 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -769,6 +782,10 @@ mesa_available(void)
 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
 	*(void **)&mesa.texture_view = dlsym(mesa.handle, "rwa_texture_view");
+	/* rwa_texture_view_swizzled: looked up but NOT required, like depth_read below -- a
+	 * library without it is older than this driver, and a swizzled view is then refused by
+	 * name where it is asked for rather than answered with one that reads wrong colours. */
+	*(void **)&mesa.texture_view_swizzled = dlsym(mesa.handle, "rwa_texture_view_swizzled");
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
@@ -1651,10 +1668,62 @@ rw_surface_plane(IOSurfaceRef surface, size_t plane, struct rw_plane *out)
 	return out->base != NULL && out->row != 0;
 }
 
+/*
+ * MTLHeap. Not one big allocation suballocated -- every resource made from it is an ordinary
+ * buffer or texture of this device, its own Mesa allocation -- but an ACCOUNTING object over
+ * the descriptor's size: an allocation that does not fit what is left is refused (nil, as
+ * Metal does), and the space comes back when the resource is released. The offsets are
+ * bookkeeping in that accounting space (heap_account.h), not addresses in a shared
+ * mapping, which is why -makeAliasable stays a no-op and nothing here ever aliases.
+ *
+ * The base is _MTLObjectWithLabel and not _MTLResource: a heap is not a resource, and this
+ * base is what gives -label/-setLabel: (Apple's own _MTLHeap descends from it too, through
+ * _MTLAllocation on macOS 27 and directly on macOS 13). The MTLHeap conformance is declared
+ * at +load the way the buffer declares MTLBuffer.
+ */
+@interface DtvMetalHeap : _MTLObjectWithLabel {
+	DtvMetalDevice *_owner;
+	struct rw_heap_account _account;   /* the free ranges and the used bytes */
+	os_unfair_lock _lock;
+}
+- (instancetype)initWithDtvDevice:(DtvMetalDevice *)device size:(NSUInteger)size;
+/* account `size` bytes at `align`: YES and the offset, or NO when nothing left fits */
+- (BOOL)dtvTake:(NSUInteger)size align:(NSUInteger)align offset:(NSUInteger *)offset;
+/* give back what -dtvTake:align:offset: took; called from the resource's -dealloc */
+- (void)dtvGiveBack:(NSUInteger)offset size:(NSUInteger)size;
+/* acceleration structures are refused by the device by name; a heap answers the same refusal */
+- (id)dtvRefuseAccelerationStructure;
+/* the MTLHeap members, declared here so the device's -newHeapWithDescriptor: can read them
+ * before this class's implementation is reached; the conformance itself is declared at +load */
+- (id)device;
+- (NSUInteger)size;
+- (NSUInteger)usedSize;
+- (NSUInteger)currentAllocatedSize;
+- (NSUInteger)storageMode;
+- (NSUInteger)cpuCacheMode;
+- (NSUInteger)hazardTrackingMode;
+- (NSUInteger)resourceOptions;
+- (NSUInteger)type;
+- (NSUInteger)allocatedSize;
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment;
+- (NSUInteger)setPurgeableState:(NSUInteger)state;
+- (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options;
+- (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options offset:(NSUInteger)offset;
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset;
+- (id)newAccelerationStructureWithSize:(NSUInteger)size;
+- (id)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset;
+- (id)newAccelerationStructureWithDescriptor:(id)descriptor;
+- (id)newAccelerationStructureWithDescriptor:(id)descriptor offset:(NSUInteger)offset;
+@end
+
 @interface DtvMetalTexture : _MTLResource {
 	DtvMetalDevice *_owner;
 	struct rwa_texture *_texture;
 	struct rwa_texture_shape _shape;
+	/* the swizzle this texture's channels are read with: the identity on one made from a
+	 * descriptor, the one a view was made with (-newTextureViewWithPixelFormat:...swizzle:) */
+	MTLTextureSwizzleChannels _swizzle;
 	int _responsibleProcess;   /* as on the buffer: accounting, not behaviour */
 	/* a copy of a surface the GPU could not take (newTextureWithDescriptor:iosurface:plane:): the surface, and
 	 * what is needed to copy it again while its owner is still drawing into it */
@@ -1675,6 +1744,10 @@ rw_surface_plane(IOSurfaceRef surface, size_t plane, struct rw_plane *out)
 	/* dtvmetal_dtrace: the number this texture prints as, from the first trace that names it;
 	 * a small number rather than a pointer, since a pointer says nothing across two boots */
 	unsigned _traceId;
+	/* made from a heap (-[DtvMetalHeap newTextureWithDescriptor:]): the heap, retained, where
+	 * its bytes sit in the heap's accounting, and what they account. nil for an ordinary one */
+	DtvMetalHeap *_heap;
+	NSUInteger _heapOffset, _heapSize;
 }
 - (instancetype)initWithDtvDevice:(DtvMetalDevice *)device
 			  texture:(struct rwa_texture *)texture
@@ -1687,6 +1760,16 @@ rw_surface_plane(IOSurfaceRef surface, size_t plane, struct rw_plane *out)
 /* the imported IOSurface this texture draws into, or NULL; set once at creation */
 - (void)dtvSetImportedSurface:(IOSurfaceRef)surface;
 - (IOSurfaceRef)dtvImportedSurface;
+/* the swizzle a view was made with; set once at creation, the identity everywhere else */
+- (void)dtvSetSwizzle:(MTLTextureSwizzleChannels)swizzle;
+/* a view of the whole texture in another format and with a swizzle, through the compiler
+ * library: the identity swizzle goes through rwa_texture_view, as every caller before
+ * swizzles had it, and any other through rwa_texture_view_swizzled */
+- (id)dtvTextureViewWithPixelFormat:(NSUInteger)format
+			textureType:(NSUInteger)type
+			     levels:(NSRange)levels
+			     slices:(NSRange)slices
+			    swizzle:(MTLTextureSwizzleChannels)swizzle;
 /* the run finished: move an imported surface's seed, pixels complete first; YES when it moved one */
 - (BOOL)dtvFinishImportedSurface;
 /* And what a trace of the draws (`dtvmetal_dtrace=N`) needs of a copy: the surface a texture is
@@ -1697,6 +1780,8 @@ rw_surface_plane(IOSurfaceRef surface, size_t plane, struct rw_plane *out)
 - (uint64_t)dtvCopiedAt;
 - (uint32_t)dtvCopiedSeed;
 - (unsigned)dtvTraceId;
+/* made from a heap: record the heap (retained), the offset and the accounted size */
+- (void)dtvSetHeap:(DtvMetalHeap *)heap offset:(NSUInteger)offset size:(NSUInteger)size;
 @property (readonly) struct rwa_texture *mesaTexture;
 /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
  * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
@@ -1762,8 +1847,15 @@ rw_surface_plane(IOSurfaceRef surface, size_t plane, struct rw_plane *out)
 	unsigned _callerEpoch;    /* ... and the command buffer that last looked */
 	unsigned _changes;        /* what may have changed the bytes, counted for the textures over them (follow.h) */
 	BOOL _contentsGiven;      /* the program has -contents, and may write there without telling */
+	/* made from a heap (-[DtvMetalHeap newBufferWithLength:options:]): the heap, retained,
+	 * where its bytes sit in the heap's accounting, and what they account. nil for an
+	 * ordinary buffer, which is every buffer not made from a heap */
+	DtvMetalHeap *_heap;
+	NSUInteger _heapOffset, _heapSize;
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
+/* made from a heap: record the heap (retained), the offset and the accounted size */
+- (void)dtvSetHeap:(DtvMetalHeap *)heap offset:(NSUInteger)offset size:(NSUInteger)size;
 /* the bytes, for this driver: -contents is the program's */
 - (void *)dtvContents;
 - (unsigned)dtvChanges;
@@ -1905,6 +1997,38 @@ rw_register_linked(id linked, NSData *stage_air, NSString *label)
 		keep[i] = nil;
 	}
 	return count > 0 ? registered : nil;
+}
+
+/*
+ * The size and alignment a texture descriptor occupies in a heap's accounting: the one answer
+ * -heapTextureSizeAndAlignWithDescriptor: gives and the heap accounts with, so an application
+ * that sizes its heap with the device's answer is never refused over arithmetic it was not
+ * told about. {0,0} when the pixel format is not one ctrace.h decodes (a depth or stencil
+ * format, say): such a texture is refused from a heap by name, and the device's answer says
+ * so with {0,0} rather than a number that would not be accounted.
+ */
+static MTLSizeAndAlign
+rw_heap_size_and_align_for_texture(MTLTextureDescriptor *descriptor)
+{
+	uint64_t slices = [descriptor arrayLength];
+	uint64_t type = [descriptor textureType];
+	struct rw_heap_size_and_align r;
+
+	if (slices == 0) {
+		slices = 1;
+	}
+	if (type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray) {
+		slices *= 6;
+	}
+	r = rw_heap_texture_size_and_align([descriptor width] != 0 ? [descriptor width] : 1,
+					   [descriptor height] != 0 ? [descriptor height] : 1,
+					   [descriptor depth] != 0 ? [descriptor depth] : 1,
+					   slices,
+					   [descriptor sampleCount] != 0 ? [descriptor sampleCount] : 1,
+					   [descriptor mipmapLevelCount] != 0 ?
+					   [descriptor mipmapLevelCount] : 1,
+					   rw_ct_bytes_per_texel((unsigned)[descriptor pixelFormat]));
+	return (MTLSizeAndAlign){ (NSUInteger)r.size, (NSUInteger)r.align };
 }
 
 @implementation DtvMetalDevice
@@ -2167,6 +2291,23 @@ rw_apple2_said_here(void)
 }
 
 /*
+ * Boot-arg dtvmetal_apple5=name,name: the programs told yes for MTLGPUFamilyApple1 to Apple5. macOS's OpenGL over Metal
+ * (AppleMetalOpenGLRenderer, which CGL loads when the accelerator names it, dtvgl=1) takes a device that is not an AMD,
+ * NVIDIA or Intel one only if it answers yes to Apple7 or Apple5, and stops the program otherwise ("Unknown GPU!!",
+ * GLDDeviceRec::initWithDisplayMask, m27-hw-81). Said by name, like Apple2 above, to programs that use OpenGL. Unset:
+ * nobody.
+ */
+static BOOL
+rw_apple5_said_here(void)
+{
+	static dispatch_once_t once;
+	static BOOL said;
+
+	dispatch_once(&once, ^{ said = rw_named_here("dtvmetal_apple5=") == 1; });
+	return said;
+}
+
+/*
  * QuartzCore of tvOS 16.6 asks -supportsFamily: MTLGPUFamilyApple2 (1002) four times when it makes
  * its Metal context (QuartzCore+0x14d05c to +0x14d0d4) and keeps the answers as bits 1, 4, 9 and 10
  * of the flags at 0xa2c. Bit 9 is its reading of the extended-range formats: its table from an
@@ -2192,6 +2333,8 @@ rw_apple2_said_here(void)
 	NSInteger family = (NSInteger)gpuFamily;
 
 	if ((family == 1001 || family == 1002) && rw_apple2_said_here()) {
+		answer = YES;
+	} else if (family >= 1001 && family <= 1005 && rw_apple5_said_here()) {
 		answer = YES;
 	} else if (family >= 1002 && family <= 1009) {
 		answer = NO;
@@ -2232,7 +2375,7 @@ rw_apple2_said_here(void)
 		}
 		rw_print("supportsFamily %ld: %s%s\n", (long)family, answer ? "yes" : "no",
 		         family < 1001 || family > 1009 || (family == 1001 && !answer) ? "" : answer ?
-		             " (dtvmetal_apple2= names this program; there is still no tile shading)" :
+		             " (dtvmetal_apple2= or dtvmetal_apple5= names this program; there is still no tile shading)" :
 		             " (no extended-range formats, no tile shading: not an Apple2 GPU)");
 	}
 	return answer;
@@ -2610,6 +2753,21 @@ static NSData *rw_function_air(id function);
 		 * specification was declined 80 times over 42 lives of backboardd before the
 		 * vertex layout existed, and that number had to be counted by hand. */
 		RW_AGAIN("this render pipeline is refused: %s\n", why);
+		/* what the bytes were, once: a module this driver cannot read is named by its first
+		 * bytes. macOS's OpenGL over Metal makes its functions with
+		 * -newFunctionWithGLCoreIR:inputsDescription:functionType:, and their bitcodeData is a
+		 * 76-byte record beginning 02 00 00 00 10 00 00 00, not a module (m27-hw-82). */
+		if (strstr(why, "not LLVM bitcode") != NULL) {
+			NSData *which = fragment_air;
+			const uint8_t *b = [which bytes];
+			char hex[3 * 64 + 1] = "";
+
+			for (NSUInteger k = 0; b != NULL && k < [which length] && k < 64; k++) {
+				snprintf(hex + 3 * k, sizeof(hex) - 3 * k, "%02x ", b[k]);
+			}
+			RW_ONCE("the fragment function's bitcodeData, %lu bytes, begins: %s\n",
+				(unsigned long)[which length], hex);
+		}
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
 	/* and what the library made of it, in GALLIUM's bits: for any mask but All, None,
@@ -3423,23 +3581,41 @@ static NSData *rw_function_air(id function);
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
 
 /*
- * One sample, STILL -- and this one needs its reason written down, because it is now the
- * narrower statement of the two this driver could make.
+ * Boot-arg dtvmetal_msaa=name,name: the programs told yes when they ask for four samples,
+ * parsed like dtvmetal_apple2= (rw_named_here). Unset: nobody is told yes.
+ */
+static BOOL
+rw_msaa_said_here(void)
+{
+	static dispatch_once_t once;
+	static BOOL said;
+
+	dispatch_once(&once, ^{ said = rw_named_here("dtvmetal_msaa=") == 1; });
+	return said;
+}
+
+/*
+ * One sample always, and four to the programs dtvmetal_msaa= names; two, eight and
+ * everything else stay no -- the V3D does 4x MSAA and no other count (Mesa's
+ * src/broadcom/common/v3d_limits.h: V3D_MAX_SAMPLES 4, and v3d_screen_is_format_supported
+ * refuses every count above one that is not it).
  *
- * The compiler library does make multisample textures since docs/metal.md 10.34: the
- * Adreno gives 2 and 4 samples, a render pass of that count fills one, and a shader reads
- * one with read(coord, sample). So "count == 1" is no longer what this device CAN do with
- * a multisample texture.
+ * The reason the yes waited until now is gone. The compiler library has made multisample
+ * textures and rendered into them since docs/metal.md 10.34, and the half that was missing
+ * -- an application that is told four samples makes a four-sample attachment and then asks
+ * for its result in a one-sample texture, MTLStoreActionMultisampleResolve or
+ * MTLRenderPassColorAttachmentDescriptor.resolveTexture -- exists now: the pass records the
+ * resolveTexture and endEncoding copies the attachment into it through the library's
+ * rwa_texture_copy, whose blit path is Gallium's resolve (on the V3D, the tile buffer's
+ * own). RenderBox draws into an attachment and asks for its resolve, and with none the
+ * texture it showed held nothing (run glass21).
  *
- * It is what this device can do with one for an APPLICATION, and that is what the
- * selector asks. An application that is told four samples makes a four-sample attachment
- * and then asks for its result in a one-sample texture -- MTLStoreActionMultisampleResolve,
- * or MTLRenderPassColorAttachmentDescriptor.resolveTexture -- and this driver has neither:
- * the contract stores what it has and resolves nothing. AppleMetalGLRenderer is exactly
- * such an application (its own six multisample fragment shaders are the ones 10.34 is
- * about), and a GL context given an MSAA config it cannot resolve is worse off than one
- * given none. So the yes waits for the resolve, and the measurement of the texture does
- * not wait for the yes: a test binds one without asking.
+ * The four-sample yes is given BY NAME, for the reason dtvmetal_apple2= gives its own: a
+ * program that worked with one sample must not wake up one morning drawing a different
+ * picture because the device answered differently. An application told four samples makes
+ * four-sample attachments, resolves them and reads the result back, so a regression in a
+ * program that worked with 1 sample is opt-in and not an ambush: the programs named are
+ * the ones whose use of four samples has been read and is served.
  *
  * Note also that -supportsTextureSampleCount: is not a second answer to keep in step. It
  * is one instruction in _MTLDevice (0x181a17890) that tail-calls -supportsSampleCount:,
@@ -3447,7 +3623,15 @@ static NSData *rw_function_air(id function);
  * both, and without it that forward would die on an unrecognized selector naming OUR
  * class (docs/metal.md 10.1's trap).
  */
-- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsSampleCount:(NSUInteger)count
+{
+	if (count == 4 && rw_msaa_said_here()) {
+		RW_ONCE("supportsSampleCount: four samples yes (dtvmetal_msaa= names this "
+			"program; the resolve is made at endEncoding)\n");
+		return YES;
+	}
+	return count == 1;
+}
 - (MTLSize)sparseTileSizeWithTextureType:(NSUInteger)type
 			     pixelFormat:(NSUInteger)format
 			     sampleCount:(NSUInteger)samples
@@ -3477,18 +3661,60 @@ static NSData *rw_function_air(id function);
 	return 16;   /* a placeholder: the real figure is per format and belongs to Mesa */
 }
 
-/* Heaps are suballocation of one big allocation, and nothing here suballocates yet. Metal's
- * contract allows nil and a zero size-and-align, so these decline rather than lie. */
-- (id)newHeapWithDescriptor:(id)descriptor { (void)descriptor; return nil; }
+/*
+ * Heaps are here, as accounting rather than suballocation (the file's header says what that
+ * means): a heap makes ordinary buffers and textures of this device and accounts their sizes
+ * against the descriptor's. The two size-and-align methods answer what the heap accounts
+ * with, so an application that sizes its heap from them is never refused over arithmetic it
+ * was not told about; {0,0} remains the answer for what cannot be accounted (a zero length, a
+ * pixel format outside ctrace.h's table).
+ */
+- (id)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
+{
+	DtvMetalHeap *heap;
+
+	if (descriptor == nil || [descriptor size] == 0) {
+		rw_print("a heap needs a non-zero size\n");
+		return nil;
+	}
+	if ([descriptor type] != MTLHeapTypeAutomatic) {
+		RW_AGAIN("a heap of type %lu was asked for; this driver makes automatic heaps only, "
+			 "and refuses a placement heap by name\n",
+			 (unsigned long)[descriptor type]);
+		return nil;
+	}
+	heap = [[DtvMetalHeap alloc] initWithDtvDevice:self size:[descriptor size]];
+	if (heap == nil) {
+		return nil;
+	}
+	/* one line per heap made, deduplicated the way a repeated line is: a boot shows who uses
+	 * heaps, with the size and the storage mode the heap answers */
+	RW_AGAIN("heap of %lu bytes, storage mode %lu, cpu cache mode %lu\n",
+		 (unsigned long)[heap size], (unsigned long)[heap storageMode],
+		 (unsigned long)[heap cpuCacheMode]);
+	if ([descriptor storageMode] != [heap storageMode] ||
+	    [descriptor cpuCacheMode] != [heap cpuCacheMode]) {
+		RW_ONCE("a heap was asked for storage mode %lu and cpu cache mode %lu; every allocation "
+			"of this device is shared, write-combined memory, and the heap answers what its "
+			"resources answer\n",
+			(unsigned long)[descriptor storageMode],
+			(unsigned long)[descriptor cpuCacheMode]);
+	}
+	return heap;
+}
+
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(NSUInteger)options
 {
-	(void)length; (void)options;
-	return (MTLSizeAndAlign){ 0, 0 };
+	struct rw_heap_size_and_align r;
+
+	(void)options;   /* one kind of memory here: the size does not depend on the options */
+	r = rw_heap_buffer_size_and_align(length);
+	return (MTLSizeAndAlign){ (NSUInteger)r.size, (NSUInteger)r.align };
 }
-- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(id)descriptor
+
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	(void)descriptor;
-	return (MTLSizeAndAlign){ 0, 0 };
+	return rw_heap_size_and_align_for_texture(descriptor);
 }
 
 /* Everything else the two protocols require and this driver has not built. Each returns the
@@ -3944,6 +4170,203 @@ rw_destroy(enum rw_kind kind, void *object)
 	}
 }
 
+@implementation DtvMetalHeap
+
++ (void)load
+{
+	/* The way the buffer declares MTLBuffer and the texture MTLTexture: the conformance is
+	 * what an application's conformsToProtocol: reads. Apple's own _MTLHeap does not declare
+	 * it either (measured on macOS 27.2: class_conformsToProtocol answers NO) -- the concrete
+	 * driver classes do -- so declaring it here tells the same truth. */
+	Protocol *p = objc_getProtocol("MTLHeap");
+
+	if (p != NULL && !class_conformsToProtocol(self, p) && !class_addProtocol(self, p)) {
+		rw_print("class_addProtocol(MTLHeap) refused\n");
+	}
+}
+
+- (instancetype)initWithDtvDevice:(DtvMetalDevice *)device size:(NSUInteger)size
+{
+	self = [super init];
+	if (self == nil) {
+		return nil;
+	}
+	_owner = device;
+	_lock = OS_UNFAIR_LOCK_INIT;
+	rw_heap_account_init(&_account, size);
+	return self;
+}
+
+- (void)dealloc
+{
+	rw_heap_account_destroy(&_account);
+	[super dealloc];
+}
+
+- (BOOL)dtvTake:(NSUInteger)size align:(NSUInteger)align offset:(NSUInteger *)offset
+{
+	uint64_t at = 0;
+	bool ok;
+
+	os_unfair_lock_lock(&_lock);
+	ok = rw_heap_account_take(&_account, size, align, &at);
+	os_unfair_lock_unlock(&_lock);
+	if (ok) {
+		*offset = (NSUInteger)at;
+	}
+	return ok ? YES : NO;
+}
+
+- (void)dtvGiveBack:(NSUInteger)offset size:(NSUInteger)size
+{
+	os_unfair_lock_lock(&_lock);
+	rw_heap_account_give_back(&_account, offset, size);
+	os_unfair_lock_unlock(&_lock);
+}
+
+- (id)device           { return _owner; }
+/* the page-rounded size; immutable after -init, so it is read without the lock */
+- (NSUInteger)size     { return (NSUInteger)_account.size; }
+- (NSUInteger)usedSize
+{
+	NSUInteger used;
+
+	os_unfair_lock_lock(&_lock);
+	used = (NSUInteger)_account.used;
+	os_unfair_lock_unlock(&_lock);
+	return used;
+}
+
+/* The heap reserves no backing store of its own -- every resource made from it is an ordinary
+ * allocation of this device -- so what is "currently allocated" is what live resources hold. */
+- (NSUInteger)currentAllocatedSize { return [self usedSize]; }
+
+/* The same answers the buffer and the texture give: every allocation of this device is one
+ * kind of memory -- shared, write-combined, hazard-untracked -- and a heap's resources are
+ * ordinary allocations of it, so the heap answers what they answer rather than what the
+ * descriptor asked for (the ask is logged at creation when it differs). */
+- (NSUInteger)storageMode        { return 0; }   /* MTLStorageModeShared */
+- (NSUInteger)cpuCacheMode       { return 1; }   /* MTLCPUCacheModeWriteCombined */
+- (NSUInteger)hazardTrackingMode { return 0; }   /* MTLHazardTrackingModeDefault */
+- (NSUInteger)resourceOptions    { return 0; }
+/* automatic only: a placement heap is refused by name at creation, so this never answers other */
+- (NSUInteger)type               { return 0; }   /* MTLHeapTypeAutomatic */
+/* <MTLAllocation> (macOS 15+): the heap's whole accounted size */
+- (NSUInteger)allocatedSize      { return [self size]; }
+
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
+{
+	uint64_t best;
+
+	os_unfair_lock_lock(&_lock);
+	best = rw_heap_account_max_available(&_account, alignment);
+	os_unfair_lock_unlock(&_lock);
+	return (NSUInteger)best;
+}
+
+/* MTLPurgeableStateNonVolatile (2), for the buffer's own reason: this memory is held from
+ * creation to destruction, so there is no volatile state to change or report. */
+- (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
+
+- (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
+{
+	struct rw_heap_size_and_align r = rw_heap_buffer_size_and_align(length);
+	NSUInteger offset = 0;
+	id buffer;
+
+	if (r.size == 0 ||
+	    ![self dtvTake:(NSUInteger)r.size align:(NSUInteger)r.align offset:&offset]) {
+		RW_AGAIN("a buffer of %lu bytes does not fit what is left of a heap of %lu bytes\n",
+			 (unsigned long)length, (unsigned long)[self size]);
+		return nil;
+	}
+	/* an ordinary buffer of this device, made by the device's own entry point */
+	buffer = [_owner newBufferWithLength:length options:options];
+	if (buffer == nil) {
+		[self dtvGiveBack:offset size:(NSUInteger)r.size];
+		return nil;
+	}
+	[buffer dtvSetHeap:self offset:offset size:(NSUInteger)r.size];
+	return buffer;
+}
+
+/* Placement heaps are refused by name at creation, so the offset: variants -- which
+ * MTLHeap's contract restricts to placement heaps -- answer the same refusal rather than
+ * leaving the selector unanswered (an unrecognized selector is terminate()). */
+- (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options offset:(NSUInteger)offset
+{
+	(void)length; (void)options; (void)offset;
+	RW_ONCE("a buffer at an offset in a heap was asked for; offsets belong to placement heaps, "
+		"which this driver refuses by name\n");
+	return nil;
+}
+
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+	MTLSizeAndAlign r = rw_heap_size_and_align_for_texture(descriptor);
+	NSUInteger offset = 0;
+	id texture;
+
+	if (r.size == 0) {
+		RW_ONCE("a texture from a heap was asked for in a pixel format this driver does not "
+			"account (the table is ctrace.h's); refused by name\n");
+		return nil;
+	}
+	if (![self dtvTake:r.size align:r.align offset:&offset]) {
+		RW_AGAIN("a texture of %lu bytes does not fit what is left of a heap of %lu bytes\n",
+			 (unsigned long)r.size, (unsigned long)[self size]);
+		return nil;
+	}
+	texture = [_owner newTextureWithDescriptor:descriptor];
+	if (texture == nil) {
+		[self dtvGiveBack:offset size:r.size];
+		return nil;
+	}
+	[texture dtvSetHeap:self offset:offset size:r.size];
+	return texture;
+}
+
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
+{
+	(void)descriptor; (void)offset;
+	RW_ONCE("a texture at an offset in a heap was asked for; offsets belong to placement heaps, "
+		"which this driver refuses by name\n");
+	return nil;
+}
+
+- (id)dtvRefuseAccelerationStructure
+{
+	RW_ONCE("an acceleration structure from a heap was asked for; this driver refuses "
+		"acceleration structures by name, as the device does\n");
+	return nil;
+}
+
+- (id)newAccelerationStructureWithSize:(NSUInteger)size
+{
+	(void)size;
+	return [self dtvRefuseAccelerationStructure];
+}
+
+- (id)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset
+{
+	(void)size; (void)offset;
+	return [self dtvRefuseAccelerationStructure];
+}
+
+- (id)newAccelerationStructureWithDescriptor:(id)descriptor
+{
+	(void)descriptor;
+	return [self dtvRefuseAccelerationStructure];
+}
+
+- (id)newAccelerationStructureWithDescriptor:(id)descriptor offset:(NSUInteger)offset
+{
+	(void)descriptor; (void)offset;
+	return [self dtvRefuseAccelerationStructure];
+}
+
+@end
+
 @implementation DtvMetalBuffer
 
 + (void)load
@@ -3992,6 +4415,15 @@ rw_destroy(enum rw_kind kind, void *object)
 	         (unsigned long)length);
 	[self release];
 	return nil;
+}
+
+/* Made from a heap: the heap is retained (it never retains its resources, so there is no
+ * cycle), and its -dealloc gives the accounted space back. */
+- (void)dtvSetHeap:(DtvMetalHeap *)heap offset:(NSUInteger)offset size:(NSUInteger)size
+{
+	_heap = [heap retain];
+	_heapOffset = offset;
+	_heapSize = size;
 }
 
 /* The check sum of memory that is mapped uncached for the processor, a buffer's own: copied out by blocks, which memcpy
@@ -4076,6 +4508,11 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
 
 - (void)dealloc
 {
+	if (_heap != nil) {
+		/* the space comes back when the resource is released, as MTLHeap's contract says */
+		[_heap dtvGiveBack:_heapOffset size:_heapSize];
+		[_heap release];
+	}
 	if (_mesa != NULL) {
 		rw_destroy(RW_A_BUFFER, _mesa);
 	}
@@ -4116,8 +4553,8 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
  * a path that then believes the resource was purged: see -addPurgedResource: on the command
  * buffer.) */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-- (id)heap                      { return nil; }
-- (NSUInteger)heapOffset        { return 0; }
+- (id)heap                      { return _heap; }
+- (NSUInteger)heapOffset        { return _heapOffset; }
 - (BOOL)isAliasable             { return NO; }
 - (void)makeAliasable           { }
 
@@ -4128,8 +4565,8 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
  * protocol demands instead of what our own tests happen to send.
  *
  * Aliasing: nothing here aliases anything. Every buffer is its own GEM allocation (or its
- * own Mesa allocation), there are no heaps and -makeAliasable does nothing, so "does this
- * overlap that" is NO for every pair, for certain.
+ * own Mesa allocation) -- a heap accounts sizes but shares no memory -- and -makeAliasable
+ * does nothing, so "does this overlap that" is NO for every pair, for certain.
  *
  * Completion: by default this driver's -commit runs the recorded work, and nothing hands a
  * resource back to a caller before the submission it was part of has been made: YES and a
@@ -4245,11 +4682,27 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
 	_owner = device;
 	_texture = texture;
 	_shape = *shape;
+	_swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+						 MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
 	return self;
+}
+
+/* Made from a heap: the heap is retained (it never retains its resources, so there is no
+ * cycle), and its -dealloc gives the accounted space back. */
+- (void)dtvSetHeap:(DtvMetalHeap *)heap offset:(NSUInteger)offset size:(NSUInteger)size
+{
+	_heap = [heap retain];
+	_heapOffset = offset;
+	_heapSize = size;
 }
 
 - (void)dealloc
 {
+	if (_heap != nil) {
+		/* the space comes back when the resource is released, as MTLHeap's contract says */
+		[_heap dtvGiveBack:_heapOffset size:_heapSize];
+		[_heap release];
+	}
 	if (_texture != NULL) {
 		rw_destroy(RW_A_TEXTURE, _texture);
 	}
@@ -4475,6 +4928,8 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 	_importEnd.pixels_done = false;
 	_importEnd.seed_moved = false;
 }
+
+- (void)dtvSetSwizzle:(MTLTextureSwizzleChannels)swizzle { _swizzle = swizzle; }
 
 - (IOSurfaceRef)dtvImportedSurface
 {
@@ -4765,8 +5220,8 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
  * the compiler library's is held until it is destroyed, so there is no volatile state to
  * report and zero was not a state at all. */
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
-- (id)heap                         { return nil; }
-- (NSUInteger)heapOffset           { return 0; }
+- (id)heap                         { return _heap; }
+- (NSUInteger)heapOffset           { return _heapOffset; }
 - (BOOL)isAliasable                { return NO; }
 - (void)makeAliasable              { }
 
@@ -4868,9 +5323,8 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 	return YES;
 }
 
-/* A view of a texture is another texture over the same memory, and the compiler library has
- * no call for that yet; nil is the honest answer, and it is better than a view that aliases
- * nothing. */
+/* A view of a texture is another texture over the same memory: the whole texture, in
+ * another format, with the identity swizzle -- the four-argument call below. */
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 {
 	return [self newTextureViewWithPixelFormat:format textureType:_shape.type
@@ -4883,29 +5337,77 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
  * REQUIRE: 27 methods with no answer anywhere in this chain before this section. The same
  * three kinds as everywhere else -- served, true by construction, or refused out loud.
  *
- * The two view calls are the only ones here that hand nothing back, and they say so: a view
- * is a second texture over the first one's memory, and rwa has no call that makes one. A
- * view that aliased nothing would be found much later, by a picture that did not change.
+ * The two view calls serve a second texture over the first one's memory, in another format
+ * and with a swizzle, through the compiler library's rwa_texture_view and
+ * rwa_texture_view_swizzled; what they do not serve -- a view of part of a texture, or as
+ * another type -- is said out loud where it is asked for.
  */
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
 			     levels:(NSRange)levels
 			     slices:(NSRange)slices
 {
+	return [self dtvTextureViewWithPixelFormat:format textureType:type levels:levels
+						     slices:slices
+						    swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,
+							       MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
+							       MTLTextureSwizzleAlpha)];
+}
+- (id)newTextureViewWithPixelFormat:(NSUInteger)format
+			textureType:(NSUInteger)type
+			     levels:(NSRange)levels
+			     slices:(NSRange)slices
+			    swizzle:(MTLTextureSwizzleChannels)swizzle
+{
+	return [self dtvTextureViewWithPixelFormat:format textureType:type levels:levels
+						     slices:slices
+						    swizzle:swizzle];
+}
+
+/* The one body both view calls share. The identity swizzle is today's behaviour exactly --
+ * rwa_texture_view, the call every caller before swizzles had -- and any other swizzle goes
+ * through rwa_texture_view_swizzled, which a library too old to have is refused by name
+ * rather than answered with a view that reads the wrong colours. */
+- (id)dtvTextureViewWithPixelFormat:(NSUInteger)format
+			textureType:(NSUInteger)type
+			     levels:(NSRange)levels
+			     slices:(NSRange)slices
+			    swizzle:(MTLTextureSwizzleChannels)swizzle
+{
 	/* The whole texture in another format (the window server's _sRGB views of its BGRA8
 	 * layers); a view of some of its levels or slices, or as another type, is not one this
 	 * library makes yet, and is said. */
 	char why[256] = "";
 	struct rwa_texture *view;
+	bool identity = swizzle.red == MTLTextureSwizzleRed &&
+			swizzle.green == MTLTextureSwizzleGreen &&
+			swizzle.blue == MTLTextureSwizzleBlue &&
+			swizzle.alpha == MTLTextureSwizzleAlpha;
 
 	if (type != _shape.type || levels.location != 0 || slices.location != 0) {
 		RW_ONCE("a texture view of part of a texture, or as another type, is not "
 			"implemented; the whole texture is viewed\n");
 	}
-	if (mesa.texture_view == NULL ||
-	    (view = MESA(texture_view, _texture, (unsigned)format, why, sizeof(why))) == NULL) {
-		RW_AGAIN("no texture view: %s\n", why);
-		return nil;
+	if (identity) {
+		if (mesa.texture_view == NULL ||
+		    (view = MESA(texture_view, _texture, (unsigned)format, why, sizeof(why))) == NULL) {
+			RW_AGAIN("no texture view: %s\n", why);
+			return nil;
+		}
+	} else {
+		unsigned channels[4] = { (unsigned)swizzle.red, (unsigned)swizzle.green,
+					 (unsigned)swizzle.blue, (unsigned)swizzle.alpha };
+
+		if (mesa.texture_view_swizzled == NULL) {
+			RW_AGAIN("no swizzled texture view: this compiler library has no "
+				 "rwa_texture_view_swizzled, so it is older than this driver\n");
+			return nil;
+		}
+		if ((view = MESA(texture_view_swizzled, _texture, (unsigned)format, channels, why,
+				 sizeof(why))) == NULL) {
+			RW_AGAIN("no texture view: %s\n", why);
+			return nil;
+		}
 	}
 	struct rwa_texture_shape shape = _shape;
 
@@ -4914,21 +5416,12 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 		DtvMetalTexture *made = [[DtvMetalTexture alloc] initWithDtvDevice:_owner
 								      texture:view
 										shape:&shape];
+		[made dtvSetSwizzle:swizzle];
 		/* A view draws into the same memory: if the root is an imported surface,
 		 * the view is too, and the run's end moves its seed as well. */
 		[made dtvSetImportedSurface:_importedSurface];
 		return made;
 	}
-}
-- (id)newTextureViewWithPixelFormat:(NSUInteger)format
-			textureType:(NSUInteger)type
-			     levels:(NSRange)levels
-			     slices:(NSRange)slices
-			    swizzle:(MTLTextureSwizzleChannels)swizzle
-{
-	(void)swizzle;
-	return [self newTextureViewWithPixelFormat:format textureType:type levels:levels
-					    slices:slices];
 }
 - (id)newSharedTextureHandle { return nil; }   /* nothing here is shared between processes */
 
@@ -4939,15 +5432,28 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 {
 	return (_shape.type == 3 || _shape.type == 4) ? 6 : 1;
 }
-/* The identity swizzle, and it is the truth rather than a default: a texture of this driver
- * is made from a descriptor's format alone and nothing reorders its channels, so red reads
- * as red. MTLTextureSwizzleChannelsDefault is that same quadruple. */
+/* The swizzle this texture's channels are read with. A texture made from a descriptor has
+ * the identity -- nothing reorders its channels, so red reads as red -- and a view answers
+ * the one it was made with, which is what the GPU applies when it samples that view.
+ * MTLTextureSwizzleChannelsDefault is the identity quadruple. */
 - (MTLTextureSwizzleChannels)swizzle
 {
-	return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
-					     MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+	return _swizzle;
 }
-- (unsigned int)swizzleKey { return 0; }   /* the key of "nothing is swizzled" */
+/* 0 for the identity, as every texture of this driver answered before views had a swizzle, and
+ * for any other swizzle Apple's own key: the four channels a byte each, red in the low byte (an
+ * M4 answers 0x5020304 for (B,G,R,A) and 0x1020202 for (R,R,R,One), measured on macOS 27.2). Apple
+ * answers 0x5040302 for the identity; this driver keeps 0 there so that no texture made before
+ * this change keys differently now. */
+- (unsigned int)swizzleKey
+{
+	if (_swizzle.red == MTLTextureSwizzleRed && _swizzle.green == MTLTextureSwizzleGreen &&
+	    _swizzle.blue == MTLTextureSwizzleBlue && _swizzle.alpha == MTLTextureSwizzleAlpha) {
+		return 0;
+	}
+	return (unsigned int)_swizzle.red | (unsigned int)_swizzle.green << 8 |
+	       (unsigned int)_swizzle.blue << 16 | (unsigned int)_swizzle.alpha << 24;
+}
 /* Nothing here is a view, so every texture is its own root, and nil is what Apple's own
  * resource answers for one that was allocated rather than derived. */
 - (id)rootResource { return nil; }
@@ -4955,9 +5461,9 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 /*
  * True by construction, and each is a sentence about this driver rather than a shrug:
  *
- *   - nothing aliases: each texture is its own allocation of the compiler library's, there
- *     are no heaps, and -makeAliasable does nothing, so "does this overlap that" is NO for
- *     every pair, for certain;
+ *   - nothing aliases: each texture is its own allocation of the compiler library's -- a heap
+ *     accounts sizes but shares no memory -- and -makeAliasable does nothing, so "does this
+ *     overlap that" is NO for every pair, for certain;
  *   - nothing is compressed: the library allocates surfaces with no lossless-compression
  *     metadata, so there is no compression and nothing to feed back;
  *   - nothing is sparse: there is no tail, so its size and its first mipmap are zero;
@@ -9822,8 +10328,8 @@ rw_say_sync_inputs(DtvMetalWork *work)
 - (void)useHeap:(id)heap
 {
 	(void)heap;
-	RW_ONCE("-useHeap: is a no-op here, for -useResource:'s reason, and "
-		"this driver has no heaps to make resident in any case\n");
+	RW_ONCE("-useHeap: is a no-op here, for -useResource:'s reason: a heap of this driver "
+		"accounts sizes but shares no memory, so there is no residency to arrange\n");
 }
 - (void)useHeap:(id)heap stages:(NSUInteger)stages             { (void)heap; (void)stages; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count     { (void)heaps; (void)count; }

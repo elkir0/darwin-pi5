@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: MIT -->
 
-As of 2026-12-20, night. Where it stands: [`README.md`](README.md) and [`STATUS.md`](STATUS.md). What this plan is built
+As of 2026-12-21, night. Where it stands: [`README.md`](README.md) and [`STATUS.md`](STATUS.md). What this plan is built
 from (Apple's applications tried on the board, every branch of Project Malum and Pectin's recent work, the small
 faults left open): [the note of 2026-12-20](docs/research/2026-12-20-applications-malum-pectin.md). The plan of
 2026-12-15, kept as a record, is at the end.
@@ -20,7 +20,7 @@ in 8 to 12 s and draw right; Maps draws through our Metal device, without maps. 
 19.5 s (`m27-hw-67`), a web page's canvas 2D draws at 60.1 images a second (`m27-hw-68`), and CoreAudio has a null
 output device (`DtvNullAudio`). JavaScript's floats and sort take about 250 ms with patch 0197 (`dtvpacjit=1`), its
 integers 6.7 s (FJCVTZS emulated); WebGL draws nothing, and the V3D
-still runs at 500 of its 1,150 MHz. What does not work yet is below.
+runs at its maximum, 1,150 MHz, while it works, whatever the firmware reports. What does not work yet is below.
 
 ## 1. The web (first)
 
@@ -34,7 +34,7 @@ integers are slow (FJCVTZS emulated) and WebGL draws nothing.
 | A null audio output | **Done** (`DtvNullAudio`, `tools/audio/null`, `m27-hw-67`). "Raspberry Pi Null Audio" (2 channels, 48,000 Hz, Virtual), default output device; `afplay` of a 1.49 s sound returns in 3.15 s | Done |
 | Then measure Safari | Measured in Safari itself (`m27-hw-73`, `dtvpacjit=1`): integers 6,736 ms, floats 253, sort 242, JSON 80, DOM 203, an idle page 60.6 images a second, canvas 2D 59.9; WebGL draws no frame. Scrolling and CSS wait for WebGL's test, which never ends | S |
 | JavaScript: FJCVTZS in the JIT's code | The JIT is on; its signed calls and returns trapped until patch 0197 rewrote them in place (`dtvpacjit=1`, `m27-hw-73`: floats 2,695 → 259 ms, sort 3,770 → 234). The integer test stays at 6.9 s: 30 million FJCVTZS, each emulated at about 230 ns, and FJCVTZS has no one-word equivalent on this core (it wraps modulo 2^32 and sets Z) | M |
-| WebGL and Grapher: shaders compiled from source at run time (`newLibraryWithSource:`), not traced | WebGL returns a context and draws no frame in 460 s (`m27-hw-68`, `m27-hw-69`), and Grapher's OpenGL window stays empty (`m27-hw-62`). WebGL goes through ANGLE, which compiles shaders from source at run time; our translator takes Apple's compiled AIR only (inferred, not traced) | M |
+| WebGL: ANGLE in WebKit's GPU process | Runtime compilation is not the gap: `newLibraryWithSource:` compiles and runs a kernel in 0.05 s (`m27-hw-80`). With WebKit's GPU process on our device the WebGL context is lost at creation (`isContextLost`, error 37442), told Apple1 and Apple2 (`m27-hw-83`) or Apple1 to Apple5 (`m27-hw-84`); ANGLE asks our device for no library and no pipeline and the system log says nothing, so the next step is a trace of ANGLE's display setup in the GPU process. With our device there, a page's content is not repainted either | M |
 
 ## 2. The screen
 
@@ -50,9 +50,9 @@ integers are slow (FJCVTZS emulated) and WebGL draws nothing.
 | Step | Why | Size |
 |---|---|---|
 | The processor's clock and its governor | **Done** (`DtvClock`, `dtvclock=1|2|3`, `m27-hw-65`, `m27-hw-66`, `m27-hw-69`). The cores ran at the firmware's minimum, 1,500 MHz; now 2,400 MHz under load with a 10-level governor and an 80 °C guard (at most 68.0 °C under 90 s on four cores, throttled word 0). Moved window 37.3–39.6 to 45.0–48.8 images a second; Chess 132 to 213–214 images in 40 s (78 to 44 ms an image) | Done |
-| The V3D's clock: 500 of 1,150 MHz | Clock 5 (V3D) runs at its minimum, 500 MHz, and does not move when ARM is raised to 2,400 MHz; the firmware announces 1,150 MHz as its maximum (`m27-hw-65`, `m27-hw-66`). Raising the GPU clock is the author's decision | S, the author's decision |
-| Measure where a Chess frame goes | 44 ms an image, 32 of them on the GPU (`m27-hw-66`): what the GPU does in them | S |
-| The 10 ms copy out of each frame | a third of the moved window's frame cost | M |
+| The GPU's clock | **Answered** (`m27-hw-76`): two compute loops of 8 and 13 instructions an iteration, timed against the system timer, take 32 and 52 cycles an iteration at 1,150 MHz (848 and 1,370 ms for 30 million; the difference alone gives 1.150 GHz), with the firmware reporting 500 MHz. The GPU already works at its maximum: asking V3D or CORE for more changes nothing (`m27-hw-77` to `m27-hw-79`), and Chess's 32 ms on the GPU are held by something else | Done |
+| Measure where a Chess frame goes | **Done** (patch 0198, `dtvgpu_jobtime=Chess`, `m27-hw-86`): three render jobs a frame, medians bin 1.71 and render 3.68 ms, bin 0.75 and render 1.91, bin 1.17 and render **12.00** for the main pass. `fsChess`'s constant 3x3 shadow loop now unrolls (`3d75310`: the loop cap spares proved-bounded loops): 28 ms of GPU an image instead of 32 (`m27-hw-87`). Chess draws when its pieces move (about 5 images a second on average, a `sample` finds it waiting on its engine); a frame costs 43 ms on the submission thread, 28 of them on the GPU | Done |
+| The 10 ms copy out of each frame | a third of the moved window's frame cost. Drawing in place instead (`dtvgpu_import=2`, `m27-hw-88`) removes the copy and costs more: WindowServer's GPU time 27 → 37 ms an image, the moved window 42.5–47.5 → 36.8–40.0 images a second. Next: why the GPU renders slower into an imported surface (its layout, the cache maintenance of each job) | M |
 | The kernel's submission without waiting | the plug-in already commits from its own thread; the kernel waits for each job | L |
 | First-draw compiles | a cold boot spends tens of seconds compiling shaders the disk cache does not hold yet | M |
 
@@ -60,11 +60,11 @@ integers are slow (FJCVTZS emulated) and WebGL draws nothing.
 
 | Step | Why | Size |
 |---|---|---|
-| OpenGL | Grapher's window is on screen and empty; shares the runtime-compiled shader question (`newLibraryWithSource:`) in section 1 | M |
-| Preview's white rectangle | one tile of a HEIC picture is not drawn | S to find |
-| QuickTime Player's missing window | its open panel is not shown | S to find |
-| Metal features apps ask for | MSAA 4x, heaps, `Depth24Stencil8`, ASTC, swizzled views, then argument buffers | M each |
-| Compute without faults | compute jobs still fault (`dtvgpu_csd=1`), so they are off by default | M |
+| OpenGL | With `dtvgl=1` and `dtvmetal_apple5=` a CGL context on the V3D is made ("V3D 7.1.10.2", 2.1 Metal) and clears right, but draws nothing: Apple's renderer makes its functions with `newFunctionWithGLCoreIR:inputsDescription:functionType:`, its own IR (a 76-byte record as `bitcodeData`), which the plug-in cannot read (`m27-hw-82`). Without the flags OpenGL keeps the software renderer, which draws | L |
+| Preview's white picture | Found (`m27-hw-85`, `m27-hw-86`): Preview's image view (`IKImageContentView`) makes a `CIColorKernel` from a string; with a Metal device Core Image dereferences NULL in `CIKernelReflection::consolidate` (a probe of `kernelWithString:` alone does the same on our device, works on an M4), and without one the view stays white, for PNG as for HEIC (`sips` decodes the HEIC in 2 s) | M |
+| QuickTime Player without a movie | No window in 30 s when opened alone (`m27-hw-85`); given a movie it shows it, first image decoded. The Open panel itself works (`m27-hw-87`: drawn whole, from a program of ours), so the cause is QuickTime's own | S to find |
+| Metal features apps ask for | **Heaps, swizzled views and 4x MSAA done** (`m27-hw-82`, `m27-hw-85`: 24 of 24, 8 of 8, 10 of 10 on the board; MSAA offered by name, `dtvmetal_msaa=`). Left: `Depth24Stencil8` (Apple's GPUs have none either), ASTC, argument buffers | M each |
+| Compute without faults | On in every reference boot (`dtvgpu_csd=1`): no compute fault in the night's boots (`m27-hw-80` to `-87`, Chess's blur about 25 dispatches a second, two hours of applications). Still behind the argument; to be made the default after a longer run | S |
 
 ## 5. The board's devices
 
@@ -82,9 +82,9 @@ integers are slow (FJCVTZS emulated) and WebGL draws nothing.
 
 | Step | Why | Size |
 |---|---|---|
-| Count the traps | `dtvtrap=1` counts by class; no total was ever written down | S |
+| Count the traps | **Done** (`m27-hw-87`): 22.9 million in the first 909 s, 116.7 million in 2 h 06; about 14,100 a second at rest and under the applications (mostly `retaa`/`retab`), 0.3 % of one core | Done |
 | corecrypto's PAC words | they trap at each execution, as its self-test must see Apple's bytes; Malum rewrites them when the self-test does not run, and reports boot traps from about 59 million to 1.7 million. A security decision first | M |
-| Hold the desktop for hours | every driver on, and look at what crashes in a loop | M |
+| Hold the desktop for hours | **Two hours done** (`m27-hw-87`): 34 rounds of six applications opened and quit, all up every round, WindowServer the same process, no crash, no panic, no GPU fault. Next: a whole night, and with Safari | M |
 
 ## 7. Installing it
 
