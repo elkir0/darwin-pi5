@@ -72,6 +72,17 @@
 #include "v3d/drm/v3d_drm_public.h"
 #include "util/disk_cache.h"
 #include <dtvdrm.h>
+/* v3d_resource.c, from mesa-patches/0022 and 0023: v3d's own headers are not on this file's path */
+struct pipe_box;
+extern bool v3d_dtv_rename_on_clear;
+bool v3d_dtv_read_texture(struct pipe_context *pctx, struct pipe_resource *prsc, unsigned level,
+                          const struct pipe_box *box, void *dst, size_t dst_stride);
+/* (mesa-patches/0024) */
+struct v3d_dtv_reading;
+struct v3d_dtv_reading *v3d_dtv_reading_create(struct pipe_resource *prsc);
+void v3d_dtv_reading_read(struct v3d_dtv_reading *reading, uint32_t width, uint32_t height,
+                          void *dst, uint32_t dst_stride);
+void v3d_dtv_reading_destroy(struct v3d_dtv_reading *reading);
 #endif
 #ifdef GALLIUM_FREEDRENO
 #include "freedreno/drm/freedreno_drm_public.h"
@@ -94,6 +105,10 @@
  * of the boot, so every later dispatch would be vacuous too (docs/air.md section 5).
  */
 #define RWA_FENCE_TIMEOUT_NS 2000000000ull
+
+/* On V3D the kernel itself ends a job after two seconds, and with its queue (dtvgpu_queue=1) a
+ * fence stands behind a command buffer's jobs and other processes': longer than any of them. */
+#define RWA_V3D_FENCE_TIMEOUT_NS 30000000000ull
 
 /* How many texture slots a dispatch fills, and the bound is not Gallium's 32: sixteen
  * is where air_run stops, by name, and that refusal is what keeps freedreno's own
@@ -233,6 +248,13 @@ struct rwa_device {
     */
    bool software;
 
+   /* Whether the driver is Mesa's v3d; and dtvmetal_syncdisp=1 (RWA_SYNC_DISPATCH=1): each
+    * dispatch flushed and waited for, as before rwa_draw_wait(0) spoke for dispatches too. */
+   bool v3d, sync_dispatch;
+
+   /* rwa_texture_copy may use the GPU; not with dtvmetal_gpucopy=0 (RWA_NO_GPU_COPY=1). */
+   bool gpu_copy;
+
    /* Whether the context runs compute shaders at all. Mesa's v3d sets its compute hooks
     * (create_compute_state, bind_compute_state, delete_compute_state, launch_grid) only
     * when the kernel answers DRM_V3D_PARAM_SUPPORTS_CSD with 1 (v3d_program.c,
@@ -322,6 +344,9 @@ struct rwa_buffer {
    struct pipe_transfer *xfer;
    void *map;
    size_t size;
+   /* The GPU was given this buffer to write since the processor last waited for it
+    * (buffer_wait). */
+   bool gpu_wrote;
 
    /* The encodings an MTLArgumentEncoder recorded into this buffer, and this buffer's
     * place in the device's list of buffers that hold any -- joined when the first member
@@ -421,6 +446,26 @@ struct rwa_slot {
    unsigned declared_bits;         /* 16 for half/short/ushort, 32 for the rest */
 };
 
+/* One compiled state of a kernel and what was folded into it: the threadgroup's size, the
+ * lengths its threadgroup bases come from, whether its body is guarded on the thread count,
+ * the buffers it compares, and the format of the image at each index on a device that formats
+ * its images (rwa_device::format_images; NONE elsewhere). What a kernel does not use is zero. */
+#define RWA_COMPUTE_VARIANTS 16
+
+struct rwa_compute_key {
+   unsigned block[3];
+   unsigned guarded;
+   unsigned tg_len[32];
+   unsigned buffer_ids[64];
+   enum pipe_format image_formats[RWA_MAX_TEXTURES];
+};
+
+struct rwa_compute_variant {
+   void *cso;
+   uint64_t used;
+   struct rwa_compute_key key;
+};
+
 struct rwa_compute {
    struct rwa_device *device;
    void *mem_ctx;                 /* the translation: NIR, info, and the strings in it */
@@ -447,15 +492,16 @@ struct rwa_compute {
     */
    bool compare_sampler[RWA_MAX_TEXTURES];
 
-   /* One compiled state, not a cache. The threadgroup size is a dispatch argument in
-    * Metal and a shader constant to both Gallium drivers here, so the state belongs to
-    * a size; a caller that alternates two sizes recompiles each time, which is a cost
-    * no caller here pays and cheaper than an eviction policy a library cannot choose.
+   /* The compiled states, the last RWA_COMPUTE_VARIANTS used. The threadgroup size is a
+    * dispatch argument in Metal and a shader constant to both Gallium drivers here, so a
+    * state belongs to a size, and to the other things folded into it. One state was kept
+    * until Apple's OpenGL came: its kernels that unroll quads are dispatched 4,096 times an
+    * image with changing arguments, and each dispatch compiled (m27-hw-111, two thirds of
+    * Grapher's time).
     */
-   void *cso;
-   unsigned cso_block[3];
-   unsigned cso_tg_len[32];       /* the lengths its threadgroup bases were folded from */
-   bool cso_guarded;              /* ... and whether it is the partial-group variant */
+   struct rwa_compute_variant *variants[RWA_COMPUTE_VARIANTS];
+   uint64_t variant_clock;
+   unsigned variants_made;
 
    /* the threads the next dispatch asks for (rwa_grid_threads), zero for whole groups; a
     * count the groups do not divide is run by the variant that guards its body on it, which
@@ -463,12 +509,9 @@ struct rwa_compute {
    unsigned grid_threads[3];
    unsigned grid_words[4];        /* ... as the constant buffer that hands them over */
    /* for a kernel that compares buffers (AIR_BUFFER_ID_INPUT), the next dispatch's buffer
-    * per index, as the first index bound to it, and the offset each is bound at, two words
-    * an index; and what the compiled state was folded from */
-   unsigned buffer_ids[64], cso_buffer_ids[64];
-   /* on a device that formats its images (rwa_device::format_images), the format of the
-    * image each index of the compiled state was given (format_images_for); NONE elsewhere */
-   enum pipe_format cso_image_formats[RWA_MAX_TEXTURES];
+    * per index, as the first index bound to it, and how far after that index's offset each is
+    * bound, two words an index */
+   unsigned buffer_ids[64];
 };
 
 /* The argument-buffer recorder, whose own block is further down beside the encode calls
@@ -2164,6 +2207,8 @@ inline_config_enabled(void)
    return on;
 }
 
+static bool config_switch(const char *name, const char *arg);
+
 #ifdef GALLIUM_V3D
 /* dtvmetal_cache=1 (off by default): compiled shaders kept on disk between two
  * boots, in Mesa's own disk cache (tools/gpu/mesa-patches/0018). Every boot
@@ -2303,6 +2348,9 @@ rwa_device_open(char *why, size_t why_size)
       /* The disk cache, before the screen that would open it (0018): off unless
        * dtvmetal_cache=1 or RWA_SHADER_CACHE=1 asked for it. */
       shader_cache_configure();
+      /* a texture an open job samples gets new memory when it is cleared whole, so that the
+       * job stays open (mesa-patches/0022): dtvmetal_norename=1 goes back to Mesa's flush */
+      v3d_dtv_rename_on_clear = !config_switch("RWA_NO_RENAME", "dtvmetal_norename=1");
       device->screen = v3d_drm_screen_create(fd, &config);
       if (device->screen) {
          /* rwa_gpu_stats answers 0 from here on: this process has a V3D screen. */
@@ -2393,7 +2441,10 @@ no_gpu:
     */
    device->ubo_offset_align = MAX2(device->screen->caps.constant_buffer_offset_alignment, 1);
    device->ssbo_offset_align = MAX2(device->screen->caps.shader_buffer_offset_alignment, 1);
-   device->ubo_base = !strncmp(device->screen->get_name(device->screen), "V3D", 3) ? 1 : 0;
+   device->v3d = !strncmp(device->screen->get_name(device->screen), "V3D", 3);
+   device->sync_dispatch = config_switch("RWA_SYNC_DISPATCH", "dtvmetal_syncdisp=1");
+   device->gpu_copy = device->v3d && !config_switch("RWA_NO_GPU_COPY", "dtvmetal_gpucopy=0");
+   device->ubo_base = device->v3d ? 1 : 0;
 
    /* Whether a compute state's images take the format of what is bound (format_images_for):
     * what the screen says it cannot do without, v3d's false and softpipe's true.
@@ -2618,6 +2669,42 @@ void *
 rwa_buffer_map(struct rwa_buffer *buffer)
 {
    return buffer->map;
+}
+
+/*
+ * Before the processor touches a buffer's bytes: the jobs not submitted yet that use it are,
+ * and those that write it (that use it, for a `write`) have ended. The map made for the wait is
+ * the buffer's own memory. For a read, nothing at all when no draw or dispatch was given the
+ * buffer to write since the last wait.
+ */
+static void
+buffer_wait(struct rwa_buffer *buffer, bool write)
+{
+   struct pipe_context *pipe = buffer->device->pipe;
+   struct pipe_transfer *xfer = NULL;
+
+   if (!write && !buffer->gpu_wrote)
+      return;
+   if (pipe_buffer_map(pipe, buffer->res, write ? PIPE_MAP_READ_WRITE : PIPE_MAP_READ, &xfer))
+      pipe_buffer_unmap(pipe, xfer);
+   buffer->gpu_wrote = false;
+}
+
+void
+rwa_buffer_wait(struct rwa_buffer *buffer, int write)
+{
+   buffer_wait(buffer, write);
+}
+
+int
+rwa_queued(const struct rwa_device *device)
+{
+#ifdef GALLIUM_V3D
+   return device->v3d && dtvdrm_queued(device->drm_fd);
+#else
+   (void)device;
+   return 0;
+#endif
 }
 
 size_t
@@ -3877,6 +3964,13 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
        !caller_stride(texture, &box, stride, &row, why, why_size))
       return -1;
 
+#ifdef GALLIUM_V3D
+   /* straight into the caller's rows, on several cores when it is large */
+   if (!texture->device->software &&
+       v3d_dtv_read_texture(pipe, texture->res, level, &box, bytes, row))
+      return 0;
+#endif
+
    struct pipe_transfer *xfer = NULL;
    const uint8_t *map = pipe->texture_map(pipe, texture->res, level, PIPE_MAP_READ, &box,
                                           &xfer);
@@ -3900,6 +3994,41 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
 
    pipe->texture_unmap(pipe, xfer);
    return 0;
+}
+
+/* The image of a texture read once its jobs have ended, without the context (air_metal.h). */
+struct rwa_reading *
+rwa_reading_create(struct rwa_texture *texture)
+{
+#ifdef GALLIUM_V3D
+   if (texture->device->v3d)
+      return (struct rwa_reading *)v3d_dtv_reading_create(texture->res);
+#endif
+   (void)texture;
+   return NULL;
+}
+
+void
+rwa_reading_read(struct rwa_reading *reading, unsigned width, unsigned height, void *bytes,
+                 size_t stride)
+{
+#ifdef GALLIUM_V3D
+   v3d_dtv_reading_read((struct v3d_dtv_reading *)reading, width, height, bytes,
+                        (uint32_t)stride);
+#else
+   (void)reading, (void)width, (void)height, (void)bytes, (void)stride;
+#endif
+}
+
+void
+rwa_reading_destroy(struct rwa_reading *reading)
+{
+#ifdef GALLIUM_V3D
+   if (reading)
+      v3d_dtv_reading_destroy((struct v3d_dtv_reading *)reading);
+#else
+   (void)reading;
+#endif
 }
 
 /*
@@ -5153,8 +5282,11 @@ rwa_compute_destroy(struct rwa_compute *compute)
 {
    if (!compute)
       return;
-   if (compute->cso)
-      delete_compute_state(compute->device, compute->cso);
+   for (unsigned i = 0; i < RWA_COMPUTE_VARIANTS; i++) {
+      if (compute->variants[i])
+         delete_compute_state(compute->device, compute->variants[i]->cso);
+      free(compute->variants[i]);
+   }
    /* and the states built for the samplers the shader declared itself. Nothing is
     * unbound first, for the reason rwa_sampler_destroy gives: a dispatch leaves
     * nothing of its own bound.
@@ -5419,22 +5551,27 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
    bool guarded = grid_slot >= 0;
    bool formats = device->format_images && image_formats;
 
-   /* the threadgroup bases matter only to a kernel with a buffer past index 0 */
-   bool bases = compute->info.threadgroup_buffers & ~1u;
-   if (compute->cso && compute->cso_block[0] == block[0] &&
-       compute->cso_block[1] == block[1] && compute->cso_block[2] == block[2] &&
-       compute->cso_guarded == guarded &&
-       (!compute->info.compares_buffers ||
-        !memcmp(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids))) &&
-       (!bases || !memcmp(compute->cso_tg_len, compute->threadgroup_len,
-                          sizeof(compute->threadgroup_len))) &&
-       (!formats || !memcmp(compute->cso_image_formats, image_formats,
-                            sizeof(compute->cso_image_formats))))
-      return compute->cso;
+   struct rwa_compute_key key = { .block = { block[0], block[1], block[2] }, .guarded = guarded };
 
-   if (compute->cso) {
-      delete_compute_state(device, compute->cso);
-      compute->cso = NULL;
+   /* the threadgroup bases matter only to a kernel with a buffer past index 0 */
+   if (compute->info.threadgroup_buffers & ~1u)
+      memcpy(key.tg_len, compute->threadgroup_len, sizeof(key.tg_len));
+   if (compute->info.compares_buffers)
+      memcpy(key.buffer_ids, compute->buffer_ids, sizeof(key.buffer_ids));
+   if (formats)
+      memcpy(key.image_formats, image_formats, sizeof(key.image_formats));
+
+   /* the one asked for, or else an empty place or the one unused for longest */
+   unsigned place = 0;
+   for (unsigned i = 0; i < RWA_COMPUTE_VARIANTS; i++) {
+      struct rwa_compute_variant *v = compute->variants[i];
+
+      if (v && !memcmp(&v->key, &key, sizeof(key))) {
+         v->used = ++compute->variant_clock;
+         return v->cso;
+      }
+      if (compute->variants[place] && (!v || v->used < compute->variants[place]->used))
+         place = i;
    }
 
    nir_shader *cs = nir_shader_clone(NULL, compute->nir);
@@ -5514,15 +5651,26 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
       }
    }
 
-   compute->cso = cso;
-   compute->cso_block[0] = block[0];
-   compute->cso_block[1] = block[1];
-   compute->cso_block[2] = block[2];
-   memcpy(compute->cso_tg_len, compute->threadgroup_len, sizeof(compute->threadgroup_len));
-   compute->cso_guarded = guarded;
-   memcpy(compute->cso_buffer_ids, compute->buffer_ids, sizeof(compute->buffer_ids));
-   if (formats)
-      memcpy(compute->cso_image_formats, image_formats, sizeof(compute->cso_image_formats));
+   struct rwa_compute_variant *v = compute->variants[place];
+   if (v) {
+      delete_compute_state(device, v->cso);
+   } else if (!(v = compute->variants[place] = calloc(1, sizeof(*v)))) {
+      delete_compute_state(device, cso);
+      say(why, why_size, "out of memory keeping the compiled shader");
+      return NULL;
+   }
+   v->cso = cso;
+   v->key = key;
+   v->used = ++compute->variant_clock;
+   /* a kernel that keeps compiling costs a millisecond a dispatch: say which, and for what */
+   if (++compute->variants_made == 4 * RWA_COMPUTE_VARIANTS) {
+      fprintf(stderr, "rwa: %s has been compiled %u times, now for groups of %ux%ux%u%s%s%s\n",
+              compute->info.entry_point ? compute->info.entry_point : "a kernel",
+              compute->variants_made, block[0], block[1], block[2], guarded ? ", guarded" : "",
+              compute->info.threadgroup_buffers & ~1u ? ", with threadgroup buffers" : "",
+              compute->info.compares_buffers ? ", comparing buffers" : "");
+      fflush(stderr);
+   }
    return cso;
 }
 
@@ -5547,6 +5695,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
  * for all the draws of a command buffer (rwa_finish) turns it off: waited for one by one, the window server's
  * hundreds of draws a frame were as many submissions, each a millisecond of the processor waiting for the GPU and of
  * the GPU waiting for the processor (27 October: 650 submissions a second, the GPU busy a third of the time).
+ * On v3d it speaks for the dispatches too (rwa_dispatch_buffers).
  */
 static bool rwa_draws_waited = true;
 
@@ -5564,6 +5713,37 @@ rwa_draw_wait(int wait)
    rwa_draws_waited = wait;
 }
 
+/* Wait for a flush's fence: 0, or -1 and a sentence. Asks only the screen, never the context. */
+static int
+fence_or_say_why(struct pipe_screen *screen, bool v3d, struct pipe_fence_handle *fence,
+                 const char *what, char *why, size_t why_size)
+{
+   errno = 0;
+   if (screen->fence_finish(screen, NULL, fence,
+                            v3d ? RWA_V3D_FENCE_TIMEOUT_NS : RWA_FENCE_TIMEOUT_NS))
+      return 0;
+   if (v3d) {
+      if (errno == ETIME)
+         say(why, why_size, "the GPU did not finish the %s within %u seconds", what,
+             (unsigned)(RWA_V3D_FENCE_TIMEOUT_NS / 1000000000ull));
+      else
+         say(why, why_size, "the GPU failed a job of the %s (%s): it faulted or ran past the "
+                            "kernel's two seconds, and what it was to write is not all there",
+             what, strerror(errno));
+      return -1;
+   }
+   say(why, why_size, "the GPU did not finish the %s within two seconds. Anything in "
+                      "the buffers is what was put there, not what the shader "
+                      "computed. The likeliest reason is the shader's input: a "
+                      "kernel whose buffers carry counts, indices or sentinels, "
+                      "given values it was never written for, loops on a condition "
+                      "that never comes -- both kernels measured this way turned out "
+                      "to be exactly that (docs/air.md section 5). And one timeout "
+                      "wedges this GPU for the rest of the boot, so every later "
+                      "dispatch in it is vacuous too", what);
+   return -1;
+}
+
 static int
 finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                   char *why, size_t why_size)
@@ -5579,22 +5759,52 @@ finish_or_say_why(struct rwa_device *device, bool required, const char *what,
       return -1;
    }
 
-   bool done = device->screen->fence_finish(device->screen, NULL, fence,
-                                            RWA_FENCE_TIMEOUT_NS);
+   int rc = fence_or_say_why(device->screen, device->v3d, fence, what, why, why_size);
    device->screen->fence_reference(device->screen, &fence, NULL);
-   if (!done) {
-      say(why, why_size, "the GPU did not finish the %s within two seconds. Anything in "
-                         "the buffers is what was put there, not what the shader "
-                         "computed. The likeliest reason is the shader's input: a "
-                         "kernel whose buffers carry counts, indices or sentinels, "
-                         "given values it was never written for, loops on a condition "
-                         "that never comes -- both kernels measured this way turned out "
-                         "to be exactly that (docs/air.md section 5). And one timeout "
-                         "wedges this GPU for the rest of the boot, so every later "
-                         "dispatch in it is vacuous too", what);
-      return -1;
+   return rc;
+}
+
+/* A flush waited for later (air_metal.h). It holds the screen and not the context, whose
+ * calls are its owner's alone. */
+struct rwa_fence {
+   struct pipe_screen *screen;
+   struct pipe_fence_handle *fence;
+   bool v3d;
+};
+
+struct rwa_fence *
+rwa_flush_fence(struct rwa_device *device, char *why, size_t why_size)
+{
+   struct rwa_fence *f = calloc(1, sizeof(*f));
+   if (!f) {
+      say(why, why_size, "out of memory making a fence");
+      return NULL;
    }
-   return 0;
+   f->screen = device->screen;
+   f->v3d = device->v3d;
+   device->pipe->flush(device->pipe, &f->fence, 0);
+   if (!f->fence) {
+      say(why, why_size, "the GPU driver gave no fence for the work, so nothing can tell "
+                         "whether it finished");
+      free(f);
+      return NULL;
+   }
+   return f;
+}
+
+int
+rwa_fence_wait(struct rwa_fence *fence, char *why, size_t why_size)
+{
+   return fence_or_say_why(fence->screen, fence->v3d, fence->fence, "work", why, why_size);
+}
+
+void
+rwa_fence_destroy(struct rwa_fence *fence)
+{
+   if (!fence)
+      return;
+   fence->screen->fence_reference(fence->screen, &fence->fence, NULL);
+   free(fence);
 }
 
 /* What the shader calls a texture slot, in the words a Metal programmer wrote it in,
@@ -6294,6 +6504,10 @@ struct rwa_bound {
       struct pipe_resource *copy, *home;
       unsigned offset, size;
    } back[PIPE_MAX_SHADER_BUFFERS];
+   /* the buffers bound to be written, marked so once the stage has run (unbind_stage): the
+    * binding itself reads other bytes of them through the processor, and waits for that */
+   unsigned num_wrote;
+   struct rwa_buffer *wrote[PIPE_MAX_SHADER_BUFFERS];
 };
 
 /*
@@ -6340,6 +6554,7 @@ image_view_level(const struct air_resource *r, const struct rwa_bindings *bindin
          return -1;
       }
       uint32_t v = 0;
+      buffer_wait((struct rwa_buffer *)b, false);
       memcpy(&v, (const uint8_t *)b->map + at, r->level_bytes);
       if (r->level_float) {
          float f;
@@ -6524,6 +6739,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                    name, r->index, boffset);
                return -1;
             }
+            buffer_wait(b, false);
             if (left)
                pipe->buffer_subdata(pipe, copy, PIPE_MAP_WRITE, 0, (unsigned)left,
                                     (const char *)b->map + boffset);
@@ -6536,8 +6752,11 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
                pipe_resource_reference(&copy, NULL);   /* (cannot happen: one per slot) */
          }
          num_ssbo = MAX2(num_ssbo, r->index + 1);
-         if (r->write)
+         if (r->write) {
             writable |= 1u << r->index;
+            if (bound->num_wrote < ARRAY_SIZE(bound->wrote))
+               bound->wrote[bound->num_wrote++] = b;
+         }
          break;
 
       case AIR_RESOURCE_CONSTANT_BUFFER: {
@@ -6576,6 +6795,7 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
              * megabyte of uniforms, uploaded for every draw, was 60% of its processor time on Adreno 830) */
             size_t want = r->size && r->size <= left ? r->size : MIN2(left, RWA_UNSIZED_UPLOAD);
 
+            buffer_wait(b, false);
             cb.user_buffer = (const char *)b->map + boffset;
             cb.buffer_offset = 0;
             cb.buffer_size = (unsigned)want;
@@ -6830,6 +7050,8 @@ unbind_stage(struct rwa_device *device, mesa_shader_stage stage,
              const struct rwa_bound *bound)
 {
    struct pipe_context *pipe = device->pipe;
+   for (unsigned i = 0; i < bound->num_wrote; i++)
+      bound->wrote[i]->gpu_wrote = true;
    for (unsigned i = 0; i < bound->num_back; i++) {
       struct pipe_resource *copy = bound->back[i].copy, *home = bound->back[i].home;
       if (bound->back[i].size) {
@@ -6946,6 +7168,39 @@ layer_or_z(const struct rwa_texture *t, unsigned slice, unsigned z)
    return t->res->target == PIPE_TEXTURE_3D ? z : slice;
 }
 
+/*
+ * The format a copy from `src` to `dst` is drawn in by the GPU, or NONE for one that goes through
+ * the processor as Gallium's resource_copy_region does on v3d: which waits for the source and
+ * reads it back. Integers of the texel's size, so that the bits arrive as they are whatever the
+ * two formats say (sRGB, NaNs, channels out of order). Not worth a job below a tile's size.
+ */
+static enum pipe_format
+copy_on_gpu_format(const struct rwa_texture *src, const struct rwa_texture *dst,
+                   const unsigned size[3])
+{
+   struct pipe_screen *screen = src->device->screen;
+   enum pipe_format sf = src->res->format, df = dst->res->format, f;
+
+   if (!src->device->gpu_copy || src->res == dst->res || size[2] > 1 ||
+       src->res->nr_samples > 1 || size[0] * size[1] < 64 * 64 ||
+       src->res->target == PIPE_BUFFER || dst->res->target == PIPE_BUFFER ||
+       !util_format_is_plain(sf) || !util_format_is_plain(df) ||
+       util_format_is_depth_or_stencil(sf) || util_format_is_depth_or_stencil(df))
+      return PIPE_FORMAT_NONE;
+   switch (util_format_get_blocksize(sf)) {
+   case 1:  f = PIPE_FORMAT_R8_UINT; break;
+   case 2:  f = PIPE_FORMAT_R16_UINT; break;
+   case 4:  f = PIPE_FORMAT_R32_UINT; break;
+   case 8:  f = PIPE_FORMAT_R32G32_UINT; break;
+   case 16: f = PIPE_FORMAT_R32G32B32A32_UINT; break;
+   default: return PIPE_FORMAT_NONE;
+   }
+   return screen->is_format_supported(screen, f, src->res->target, 0, 0,
+                                      PIPE_BIND_SAMPLER_VIEW) &&
+          screen->is_format_supported(screen, f, dst->res->target, 0, 0, PIPE_BIND_RENDER_TARGET)
+             ? f : PIPE_FORMAT_NONE;
+}
+
 int
 rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level,
                  const unsigned src_origin[3], const unsigned size[3],
@@ -6966,10 +7221,13 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
    /* a multisample source into a one-sample destination is a resolve, which only a blit does */
    if (util_format_get_blocksize(sf) == util_format_get_blocksize(df) &&
        MAX2(src->res->nr_samples, 1) == MAX2(dst->res->nr_samples, 1)) {
-      pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
-                                 layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
-                                 src_level, &box);
-      return 0;
+      sf = df = copy_on_gpu_format(src, dst, size);
+      if (sf == PIPE_FORMAT_NONE) {
+         pipe->resource_copy_region(pipe, dst->res, dst_level, dst_origin[0], dst_origin[1],
+                                    layer_or_z(dst, dst_slice, dst_origin[2]), src->res,
+                                    src_level, &box);
+         return 0;
+      }
    }
    struct pipe_blit_info blit = { 0 };
    blit.src.resource = src->res;
@@ -6987,6 +7245,27 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
    return 0;
 }
 
+/* The whole of a tiled texture stored over a surface's memory by the GPU (air_metal.h). */
+int
+rwa_texture_copy_out(struct rwa_texture *src, struct rwa_texture *surface, char *why,
+                     size_t why_size)
+{
+   const struct pipe_resource *from = src->res, *to = surface->res;
+   const unsigned size[3] = { from->width0, from->height0, 1 }, origin[3] = { 0, 0, 0 };
+
+   if (!src->device->v3d || from->width0 != to->width0 || from->height0 != to->height0 ||
+       from->target != to->target || from->last_level || to->last_level ||
+       from->array_size > 1 || from->nr_samples > 1 || to->nr_samples > 1 ||
+       util_format_get_blocksize(from->format) != util_format_get_blocksize(to->format) ||
+       copy_on_gpu_format(src, surface, size) == PIPE_FORMAT_NONE) {
+      say(why, why_size, "the GPU does not copy a %ux%u %s texture into a %ux%u %s surface",
+          from->width0, from->height0, util_format_short_name(from->format), to->width0,
+          to->height0, util_format_short_name(to->format));
+      return -1;
+   }
+   return rwa_texture_copy(src, 0, 0, origin, size, surface, 0, 0, origin, why, why_size);
+}
+
 int
 rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
                 size_t dst_offset, size_t size, char *why, size_t why_size)
@@ -6995,6 +7274,14 @@ rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *ds
       say(why, why_size, "a copy of %zu bytes from offset %zu of %zu to offset %zu of %zu", size,
           src_offset, src->size, dst_offset, dst->size);
       return -1;
+   }
+   if (src->device->v3d) {
+      /* Gallium's copy is made by the processor on v3d, and gives a buffer copied whole new
+       * memory: dst->map, which the caller keeps for the buffer's life, would be the old. */
+      buffer_wait(src, false);
+      buffer_wait(dst, true);
+      memmove((char *)dst->map + dst_offset, (const char *)src->map + src_offset, size);
+      return 0;
    }
    struct pipe_box box;
    u_box_1d((int)src_offset, (int)size, &box);
@@ -7010,6 +7297,12 @@ rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t valu
    if (offset + size > dst->size) {
       say(why, why_size, "a fill of %zu bytes at offset %zu of %zu", size, offset, dst->size);
       return -1;
+   }
+   if (dst->device->v3d) {
+      /* (as in rwa_buffer_copy) */
+      buffer_wait(dst, true);
+      memset((char *)dst->map + offset, value, size);
+      return 0;
    }
    uint32_t word = value * 0x01010101u;
    dst->device->pipe->clear_buffer(dst->device->pipe, dst->res, (unsigned)offset,
@@ -7036,6 +7329,7 @@ rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_p
       say(why, why_size, "a buffer copy past the buffer's %zu bytes", buffer->size);
       return -1;
    }
+   buffer_wait(buffer, !to_texture);
    if (to_texture) {
       pipe->texture_subdata(pipe, texture->res, level, PIPE_MAP_WRITE, &box,
                             (const char *)buffer->map + offset, (unsigned)bytes_per_row,
@@ -7265,11 +7559,12 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
       grid_slot = (int)slot;
    }
 
-   /* which indices are one buffer and the offsets they are bound at, for a kernel that
-    * compares them */
+   /* which indices are one buffer and how far apart they are bound, for a kernel that
+    * compares them (equal or not, nothing else): a buffer bound at one index is itself
+    * wherever it is bound, and a caller that streams through it compiles once */
    for (unsigned k = 0; compute->info.compares_buffers && k < 32; k++) {
       compute->buffer_ids[2 * k] = k;
-      compute->buffer_ids[2 * k + 1] = table && k < table_count ? (unsigned)table[k].offset : 0;
+      compute->buffer_ids[2 * k + 1] = 0;
       struct rwa_buffer *bk = k < bindings->buffer_count ? bindings->buffers[k] : NULL;
       if (!bk && table && k < table_count)
          bk = table[k].buffer;
@@ -7278,7 +7573,10 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
          if (!bj && table && j < table_count)
             bj = table[j].buffer;
          if (bj == bk) {
-            compute->buffer_ids[2 * k] = compute->buffer_ids[2 * j];
+            compute->buffer_ids[2 * k] = j;
+            compute->buffer_ids[2 * k + 1] =
+               (table && k < table_count ? (unsigned)table[k].offset : 0) -
+               (table && j < table_count ? (unsigned)table[j].offset : 0);
             break;
          }
       }
@@ -7338,7 +7636,12 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
     * and call it a result. rwa_finish is for a caller that wants to wait again, or to
     * wait for work dispatched through another pipeline of the same device.
     */
-   int rc = finish_or_say_why(device, true, "dispatch", why, why_size);
+   /* Except for a driver that waits once for all the work of a command buffer
+    * (rwa_draw_wait(0)), as its draws do: v3d submitted the dispatch, what reads its results
+    * on the processor waits for them (buffer_wait, Mesa's maps), and rwa_finish says whether
+    * it came back. */
+   int rc = rwa_draws_waited || !device->v3d || device->sync_dispatch
+               ? finish_or_say_why(device, true, "dispatch", why, why_size) : 0;
    unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
    return rc;
 }
@@ -9842,6 +10145,7 @@ config_variant_for(struct rwa_render *render, const struct rwa_draw *draw, char 
       return NULL;
    if (boffset + render->config_size > b->size)
       return NULL;
+   buffer_wait(b, false);
    const uint8_t *bytes = (const uint8_t *)b->map + boffset;
    /* Look for a variant with the same bytes. */
    render->config_clock++;
@@ -11723,6 +12027,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          return -1;
       }
       index_start = (unsigned)(draw->index_buffer_offset / index_size);
+      buffer_wait(draw->index_buffer, false);
       index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
                   draw->index_buffer_offset, draw->vertex_count, index_size, &min_index,
                   &max_index);

@@ -3,6 +3,8 @@
 What comes next is in [`NEXT_TASK.md`](https://github.com/elkir0/darwin-pi5/blob/main/NEXT_TASK.md). This page is the log of how
 it got there, the latest state first; each entry was true on its date.
 
+**2026-12-22, night: a daily profile, the GPU that no longer waits, the web through a relay.** The GPU's jobs are queued in the kernel and the next image is encoded while the GPU draws the last one (`dtvgpu_queue=1`, `dtvmetal_fence=1`); the GPU itself writes each picture back to its surface (`dtvmetal_gpuout=1`). On the board (`m27-hw-120`): translucent boxes in Safari 20 to 23 images a second (6.5 the evening before), a moved window 49 to 55 on a fresh desktop, 26 to 30 with several glass windows open (44 to 48), Chess 243 and 251 images in 40 s (206 to 234), Grapher's Toroid 4.3 a second (about 1), the CSS animation 43 to 45 (42 to 44), no GPU fault. The window server keeps a part of the GPU for itself, the last change of a window is always shown, and the login window is drawn after the window server has died. Two boot profiles are versioned (`daily`, `minimal`, [`docs/boot-profiles.md`](boot-profiles.md)), and no option names a program any more. Safari shows ten real sites through a relay that refuses everything outside a list ([`docs/web-access.md`](web-access.md)): the network guard stays closed, Apple's names and the home network are refused, three bad certificates too. **Browsing freely is not safe**: no Sandbox and no AMFI enforcement stand around WebKit. Used without a pause by the endurance script (applications, Grapher, WebGL, two sites, sound), the `daily` profile had held 3 h 10 when it was read, with no crash and no GPU fault, and was still running (`m27-hw-122`). A read of the root disk stayed once without an answer; it is now recovered and tried again (patch 0209), which the board has not had to show yet. Still wrong: an icon that macOS has to compose anew comes out as noise or an empty grid (the cached ones are right), `locationd` crashes once in about one boot in three and is started again, and the login window's background is green after the window server's death.
+
 **2026-12-21, night: sound by DMA with a volume that acts, six resolutions, Grapher, and Safari's animations from the start.** The audio DMA's request line is 13 on the bench's D0 stepping, not the C1's 17; Core Audio's frames now go through its ring, 47,975 a second recorded, none lost, and the volume and the mute act (`m27-hw-103`, `-109`). With `dtvfbmodes=1` macOS draws in six sizes, from 1024x768 to 1920x1080, scaled by the HVS on an unchanged signal (`m27-hw-109` to `-112`). A variant of CoreAnimation's shader is made by partial evaluation, in 1 to 16 ms instead of about 50, and the browser benchmark's CSS animation runs at 42 to 44 images a second in a new Safari, where it ran at about 1 (`m27-hw-113`). OpenGL draws in a window, and Grapher shows its 3D and 2D documents (`m27-hw-112`); before its last corrections it took every GPU handle and the window server down, three times. The sound, the sizes and OpenGL are off in the reference line.
 
 **2026-12-21, afternoon and evening: WebGL draws in Safari, the monitor's EDID is read, FJCVTZS in the vector, Core Image and OpenGL on the GPU, and applications play on HDMI.** WebKit's GPU process asks our device `supportsFamily` 2002 (MTLGPUFamilyMac2), and ANGLE takes its Metal backend on macOS only from a device that answers yes; `dtvmetal_mac2=` answers yes for the programs it names, and a view now writes back through the texture it views, so a known scene draws in WebGL 1 and 2 in Safari, 9 of 9 pixels read back right, a rotating triangle at 58.5 images a second for 60 s with no context lost (`2a7f2b6`, `m27-hw-90`). The firmware refuses GET_EDID_BLOCK, the per-display tag answers on display 7 (HDMI1), and the monitor is the PiKVM's capture dongle, « HDMI TO USB », preferred 1920x1080 at 60 Hz (`DtvEdid`, `dtvedid=1`, `ae5bf87`, `m27-hw-91`). FJCVTZS is computed in the EL0 synchronous vector itself (patch 0200, `dtvjscvt_fast=1`): 117 ns each instead of about 230, 2,000,058 of 2,000,058 right, and Safari's integer test 6,806 → 3,357 ms (`m27-hw-92`). Behind `dtvmetal_ci=` the plug-in answers a `[[stitchable]]` function's arguments and return type from its AIR, the device's compiler being nil, and Core Image stitches its program and runs it on the V3D, the probe's pixel 8 34 81 255 as on an M4, Preview showing a PNG and a HEIC; behind `dtvgl=1` Apple's GLCoreIR records are converted on the board by Apple's own converter and a CGL context draws its triangle, but a program that touches OpenGL must be named in `dtvmetal_apple5=` (`15894dc`, `m27-hw-94`). `DtvHdmiAudio` (`dtvhdmiaudio=1|2`) finds the picture on HDMI1 and programs MAI, InfoFrame, N/CTS and DMA40 channel 10 on DREQ 17, but the DMA waits on a DREQ that never comes (`m27-hw-93`, `-94`); the MAI itself consumes, and fed by the processor it gave the first sound (`m27-hw-95`, `-96`). With `dtvhdmiaudio=3` a kernel thread feeds it from the ring of a Core Audio plug-in, "Raspberry Pi HDMI" (`tools/audio/hdmi`): a 1 kHz tone played by `afplay` is recorded whole by the PiKVM's capture dongle, -23.0 dBFS RMS as expected, alone and with Chess open (`843c713`, `m27-hw-101`). Between the two, the desktop held three hours of applications and Safari with WebGL on, 60 rounds, with no crash, panic or GPU fault (`m27-hw-97`).
@@ -37,8 +39,8 @@ image (Q180), the mouse of a composite USB receiver, the bright colours of some 
 
 **2026-12-19, evening: an NVMe driver, used under QEMU.** `dtvnvme=1` brings an NVMe disk up as an `IOBlockStorageDevice` (`DtvNVMe` over the core `dtv_nvme.c`: one I/O queue pair, PRP lists, polled completions, a bounded time for every command and one reset-and-retry, a flush when the system asks for one, a shutdown notice at power off). macOS 27.2.1 wrote 68 MiB of random data to QEMU's `nvme` controller in three places, the last blocks of the disk among them, and the image read from the Mac has the same SHA-256 (`m27-nvme-01`). On the Pi 5 the connector (PCIe 1) is empty: its bring-up, ported from Project Malum, ends there in a quarter of a second (`m27-hw-12`); no disk was tried on it.
 
-**Snapshot:** 2026-12-21 · **Phase:** pre-alpha · **The route:** macOS 27.2.1 on `xnu-12377.121.6` (branch
-`macos-27`), on the board since 2026-12-18; device by device, [the board today](#the-board-today-2026-12-21). The 13.5
+**Snapshot:** 2026-12-22 · **Phase:** pre-alpha · **The route:** macOS 27.2.1 on `xnu-12377.121.6` (branch
+`macos-27`), on the board since 2026-12-18; device by device, [the board today](#the-board-today-2026-12-22). The 13.5
 route is frozen at its QEMU state (tag `macos-13.5-frozen`,
 [ADR 0022](decisions/0022-macos-27-on-xnu-12377-on-a-branch.md)).
 
@@ -119,43 +121,42 @@ Pi 5; under QEMU, `dtvmetal_async` on four vCPUs (Q183): 0 panic and a desktop f
   the card's driver, Apple's HFS+ as a root, the GPU through Mesa's `v3d` (gates G2a and G2b,
   2026-12-08), four CPUs by PSCI `CPU_ON`, network boot by TFTP.
 
-## The board today (2026-12-21)
+## The board today (2026-12-22)
 
-On the bench unit (Pi 5 Model B, 4 GB, rev `c04171`), macOS 27.2.1 from a USB SSD with the reference boot line: each
-driver of ours is behind a boot argument, off by default (`kexts/README.md`). Every row was measured on the board and
+On the bench unit (Pi 5 Model B, 4 GB, rev `c04171`), macOS 27.2.1 from a USB SSD with the `daily` profile
+([`docs/boot-profiles.md`](boot-profiles.md)): each driver of ours is behind a boot argument, off without it (`kexts/README.md`). Every row was measured on the board and
 written in `HIL_JOURNAL.md`, unless it says otherwise.
 
 | Device | State | Runs |
 |---|---|---|
 | Processor, four Cortex-A76 | the four cores; 1,500 to 2,400 MHz with a governor and an 80 °C guard (`dtvclock=3`), 68.0 °C at most under 90 s on four cores; what this core lacks (PAC, FJCVTZS, FRINT32Z) is emulated: about 14,100 traps a second, 0.3 % of one core | `m27-hw-65`, `-66`, `-69`, `-87` |
 | Memory | 4 GB, the only size tried | the bench unit |
-| GPU, V3D 7.1 | Metal through Mesa's `v3d` for WindowServer and the programs `dtvmetal_procs=` names; it executes at 1,150 MHz while it works; compute behind `dtvgpu_csd=1`; WebGL draws in Safari (`dtvmetal_mac2=`), Core Image runs (`dtvmetal_ci=`) and OpenGL draws in a window, Grapher's 3D included (`dtvgl=1`, the program named in `dtvmetal_apple5=`) | `m27-hw-49`, `-76`, `-80` to `-94`, `-112` |
-| Display (HVS, HDMI) | macOS draws 1920x1080 in the firmware's framebuffer (one display, 32 bits, pitch 7680); each frame copied by the TFU (8.4 to 9.8 ms); smaller resolutions, from 1024x768 to 1600x900, scaled by the HVS on the same signal (`dtvfbmodes=1`, off in the reference); frames are not flipped yet; the monitor's EDID is read (`dtvedid=1`): the PiKVM's capture dongle on HDMI1, preferred 1920x1080 at 60 Hz | `m27-hw-75`, `-88`, `-91`, `-110`, `-112` |
+| GPU, V3D 7.1 | Metal through Mesa's `v3d` for WindowServer and every application, none being named (`dtvmetal_auto=31`); it executes at 1,150 MHz while it works, from a queue in the kernel (`dtvgpu_queue=1`); compute behind `dtvgpu_csd=1`; WebGL draws in Safari, Core Image runs and OpenGL draws in a window, Grapher's 3D included (`dtvgl=1`) | `m27-hw-49`, `-76`, `-80` to `-94`, `-112`, `-120`, `-122` |
+| Display (HVS, HDMI) | macOS draws 1920x1080 in the firmware's framebuffer (one display, 32 bits, pitch 7680); each frame copied by the TFU; smaller resolutions, from 1024x768 to 1600x900, scaled by the HVS on the same signal (`dtvfbmodes=1`); frames are not flipped yet; the monitor's EDID is read (`dtvedid=1`): the PiKVM's capture dongle on HDMI1, preferred 1920x1080 at 60 Hz | `m27-hw-75`, `-88`, `-91`, `-110`, `-112` |
 | USB on RP1 | the kernel's own stack: a keyboard and a mouse (HID) and the SuperSpeed SSD the system runs from; no other class, and Apple's USB stack is not used | `m27-hw-12b` |
 | Ethernet (RP1's GEM) | DHCP, 220 pings of 220 (`dtveth=1`), kept on the local network by the guard | `m27-hw-12b` |
 | Wi-Fi (CYW43455) | hears the networks of both bands with its firmware; joining one is tested only over a fake card; a root tool, no Wi-Fi menu | `m27-hw-15`, `-16` |
 | NVMe (PCIe 1) | 68 MiB written and read back under QEMU; on the board the connector is empty, no disk tried | `m27-nvme-01` (QEMU), `m27-hw-12` |
 | Fan, power button, sensors | the fan driven, the button heard by macOS, temperature and fan speed where a Mac's tools read them (`dtvsmc=1`) | `m27-hw-12b`, `-58` |
 | Real-time clock (PMIC) | read (`dtvrtc=1`); its rate-limited write was never tried on the board | `m27-hw-1` |
-| Sound | applications play on HDMI1 through Core Audio, 48 kHz stereo, by DMA, and the volume acts (`DtvHdmiAudio`, `dtvhdmiaudio=3`, and the plug-in `tools/audio/hdmi`), off in the reference, heard only by the PiKVM's capture dongle; the reference has a null output device (`DtvNullAudio`) | `m27-hw-67`, `-101`, `-109` |
+| Sound | applications play on HDMI1 through Core Audio, 48 kHz stereo, by DMA, and the volume acts (`DtvHdmiAudio`, `dtvhdmiaudio=3`, and the plug-in `tools/audio/hdmi`), heard only by the PiKVM's capture dongle; HDMI is the output when the screen says it has sound, a null device otherwise (`DtvNullAudio`) | `m27-hw-67`, `-101`, `-109`, `-122` |
 | Not driven | Bluetooth; the HEVC decoder (video is decoded by the processor); the 40-pin header (GPIO, I2C, SPI); the camera and display connectors; the card reader (a root on the 13.5 route, 2026-12-11, not used by this one). The system never sleeps: the recipe sets `--sleep-disabled`, as the closure has no `IOCPU` to halt | — |
 
 What does not work yet above the devices:
 
-- **The web in part:** WebGL draws in Safari with `dtvmetal_mac2=` (`m27-hw-90`); a CSS animation of 24 boxes runs at 44
-  images a second in a new Safari (`m27-hw-113`), at 6.5 when the boxes are translucent; JavaScript's integer test takes 3,357 ms with `dtvjscvt_fast=1` (`m27-hw-92`), where its floats and
-  sort take about 250 ms; the guard keeps Safari on the local network.
-- **Applications that fail in small ways:** Core Image works with `dtvmetal_ci=` and Preview shows a PNG and a HEIC
-  (`m27-hw-94`); OpenGL draws with `dtvgl=1`, but a program that touches OpenGL must be named in
-  `dtvmetal_apple5=` (Chess aborted, reopened at login, `m27-hw-94`); Grapher draws (`m27-hw-112`), the
-  heaviest document tried at about one image a second; QuickTime Player opened alone shows no window (`m27-hw-85`); Maps draws
-  without maps (`m27-hw-62`).
-- **Sound on HDMI, in part:** it is behind `dtvhdmiaudio=3`, off in the reference; 48 kHz stereo only; not tried on a
-  television, nor through an endurance.
+- **The web in part:** Safari reaches only the sites of a list, through the relay (`docs/web-access.md`); the guard keeps
+  everything else on the local network, and browsing freely is not safe. A CSS animation of 24 boxes runs at 43 to 45
+  images a second, at 21 to 23 when the boxes are translucent (`m27-hw-122`); JavaScript's integer test takes 3,357 ms
+  (`m27-hw-92`), where its floats and sort take about 250 ms.
+- **Applications that fail in small ways:** Grapher's heaviest document tried draws at 4.3 images a second
+  (`m27-hw-120`); QuickTime Player opened alone shows no window (`m27-hw-85`); Maps draws without maps (`m27-hw-62`);
+  icons composed anew come out as noise.
+- **Sound on HDMI, in part:** 48 kHz stereo only; not tried on a television.
 - **Speed:** 4 to 5 minutes to the desktop, 8 to 12 s to open an application, 19.5 s for Safari (`m27-hw-62`, `-67`);
   a cold boot spends tens of seconds compiling the shaders the disk cache does not hold yet.
 - **Installing it:** no installer; the image is still finished in part by hand, not end to end by the recipe.
-- **Time:** three hours of applications and Safari with WebGL held (`m27-hw-97`), never a whole night.
+- **Time:** three hours of applications and Safari with WebGL held (`m27-hw-97`, then 3 h 10 of the `daily` profile when
+  it was read, still running, `m27-hw-122`), never a whole night.
 
 ## Security debt
 

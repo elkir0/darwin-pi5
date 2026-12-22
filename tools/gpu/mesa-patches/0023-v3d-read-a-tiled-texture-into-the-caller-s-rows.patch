@@ -1,0 +1,138 @@
+From: DarwinTV <darwintv@local>
+Date: Mon, 21 Dec 2026 23:45:00 -0400
+Subject: [PATCH] v3d: read a tiled texture into the caller's rows, on several cores
+
+The image of each window goes from its texture to its IOSurface on the
+processor, after each command buffer that drew it. texture_map() untiles it
+into a buffer allocated for the occasion, whose pages are all new, and the
+caller copies that again: 5 ms for 4.7 MB on the Pi 5, and 30% of the time of
+Safari's GPU process on a page of translucent boxes.
+
+v3d_dtv_read_texture() untiles straight into the caller's rows, in up to four
+bands of whole tile blocks, one a core, for 256 KB or more each. It waits for
+the jobs that write the texture as texture_map() does.
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -22,6 +22,10 @@
+  * IN THE SOFTWARE.
+  */
+ 
++#include "util/detect_os.h"
++#if DETECT_OS_APPLE
++#include <dispatch/dispatch.h>
++#endif
+ #include "pipe/p_defines.h"
+ #include "util/u_memory.h"
+ #include "util/format/u_format.h"
+@@ -425,6 +429,94 @@
+ fail:
+         v3d_resource_transfer_unmap(pctx, ptrans);
+         return NULL;
++}
++
++#if DETECT_OS_APPLE
++/* One reading of a tiled image, cut in bands of rows that several cores take. */
++struct v3d_dtv_read {
++        void *dst;
++        uint32_t dst_stride;
++        void *src;
++        uint32_t src_stride;
++        enum v3d_tiling_mode tiling;
++        int cpp;
++        uint32_t padded_height;
++        struct pipe_box box;
++        uint32_t band; /* rows; the last band has what is left */
++};
++
++static void
++v3d_dtv_read_band(void *data, size_t i)
++{
++        const struct v3d_dtv_read *r = data;
++        struct pipe_box box = r->box;
++        const uint32_t top = i * r->band;
++
++        box.y += top;
++        box.height = MIN2(r->band, r->box.height - top);
++        v3d_load_tiled_image((char *)r->dst + (size_t)top * r->dst_stride,
++                             r->dst_stride, r->src, r->src_stride, r->tiling,
++                             r->cpp, r->padded_height, &box);
++}
++#endif
++
++/**
++ * Reads one layer of a tiled texture straight into the caller's rows.
++ *
++ * texture_map() untiles into a buffer it allocates, all fresh pages, and the
++ * caller copies that once more. The compositor's image goes to its IOSurface
++ * this way after each command buffer: 5 ms for 4.7 MB on the Pi 5.
++ *
++ * False when the texture is not one this can do; nothing was done then.
++ */
++bool
++v3d_dtv_read_texture(struct pipe_context *pctx, struct pipe_resource *prsc,
++                     unsigned level, const struct pipe_box *box,
++                     void *dst, size_t dst_stride)
++{
++#if DETECT_OS_APPLE
++        struct v3d_resource *rsc = v3d_resource(prsc);
++
++        if (!rsc->tiled || box->depth != 1 || prsc->nr_samples > 1 ||
++            util_format_get_blockwidth(prsc->format) != 1 ||
++            util_format_get_blockheight(prsc->format) != 1 ||
++            util_format_is_depth_or_stencil(prsc->format) ||
++            dst_stride > UINT32_MAX)
++                return false;
++
++        v3d_map_usage_prep(pctx, prsc, PIPE_MAP_READ);
++        if (!v3d_bo_map(rsc->bo))
++                return false;
++
++        const struct v3d_resource_slice *slice = &rsc->slices[level];
++        struct v3d_dtv_read r = {
++                .dst = dst,
++                .dst_stride = dst_stride,
++                .src = (char *)rsc->bo->map +
++                       v3d_layer_offset(prsc, level, box->z),
++                .src_stride = slice->stride,
++                .tiling = slice->tiling,
++                .cpp = rsc->cpp,
++                .padded_height = slice->padded_height,
++                .box = *box,
++        };
++
++        /* A band is worth a thread from about 256 KB. 16 rows are whole
++         * blocks of tiles in every layout.
++         */
++        const size_t bytes = (size_t)box->width * box->height * rsc->cpp;
++        const uint32_t bands = CLAMP(bytes / (256 * 1024), 1, 4);
++        r.band = align(DIV_ROUND_UP(box->height, bands), 16);
++        const uint32_t n = DIV_ROUND_UP(box->height, r.band);
++
++        if (n > 1)
++                dispatch_apply_f(n, DISPATCH_APPLY_AUTO, &r, v3d_dtv_read_band);
++        else
++                v3d_dtv_read_band(&r, 0);
++        return true;
++#else
++        return false;
++#endif
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -124,6 +124,9 @@
+ extern bool v3d_dtv_rename_on_clear;
+ void v3d_resource_rename_for_clear(struct v3d_context *v3d,
+                                    struct pipe_resource *prsc);
++bool v3d_dtv_read_texture(struct pipe_context *pctx, struct pipe_resource *prsc,
++                          unsigned level, const struct pipe_box *box,
++                          void *dst, size_t dst_stride);
+ void v3d_resource_context_init(struct pipe_context *pctx);
+ struct pipe_resource *v3d_resource_create(struct pipe_screen *pscreen,
+                                           const struct pipe_resource *tmpl);

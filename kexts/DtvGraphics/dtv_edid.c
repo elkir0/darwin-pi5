@@ -494,6 +494,33 @@ bool dtv_edid_parse(const uint8_t *buf, size_t len, struct dtv_edid_info *out)
 	return true;
 }
 
+/* ---- The sound the sink takes ---------------------------------------------------------------- */
+
+/*
+ * True when the sink takes 2-channel LPCM at 48 kHz, what the HDMI audio block plays: the
+ * CTA-861 basic audio bit (which is exactly 2-channel LPCM at 32/44.1/48 kHz), or a short
+ * audio descriptor of format 1 (LPCM) whose rate mask carries 48 kHz.  A DVI monitor (no
+ * extension) and an extension without audio answer false.  Pure: no call, no log.
+ */
+bool dtv_edid_takes_lpcm48(const struct dtv_edid_info *info)
+{
+	uint32_t i;
+
+	if (info == NULL) {
+		return false;
+	}
+	if (info->basic_audio) {
+		return true;
+	}
+	for (i = 0u; i < info->audio_count; ++i) {
+		if (info->audio[i].format_code == 1u &&
+		    (info->audio[i].sample_rates & DTV_EDID_SR_48) != 0u) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /* ---- The reader (M/ vc_mailbox.cpp: get_edid_block) ------------------------------------------ */
 
 /*

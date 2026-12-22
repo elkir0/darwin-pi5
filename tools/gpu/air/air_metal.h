@@ -668,6 +668,11 @@ int rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_l
 		     const unsigned src_origin[3], const unsigned size[3],
 		     struct rwa_texture *dst, unsigned dst_slice, unsigned dst_level,
 		     const unsigned dst_origin[3], char *why, size_t why_size);
+/* All of `src` copied by the GPU into `surface`, a texture of rwa_texture_from_surface of its size
+ * and texel size, bit for bit: one job of its own, after the work recorded before. -1 and why, with
+ * nothing recorded, when only the processor could do it. */
+int rwa_texture_copy_out(struct rwa_texture *src, struct rwa_texture *surface, char *why,
+			 size_t why_size);
 int rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
 		    size_t dst_offset, size_t size, char *why, size_t why_size);
 int rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t value, char *why,
@@ -716,8 +721,50 @@ int rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings 
 
 /* Wait for everything dispatched so far, with a real fence. 0, or -1 and a sentence. */
 int rwa_finish(struct rwa_device *device, char *why, size_t why_size);
-/* whether rwa_render_draw waits for each draw (default true; a driver that calls rwa_finish once a command buffer sets false) */
+/* whether rwa_render_draw waits for each draw (default true; a driver that calls rwa_finish once a command buffer sets
+ * false), and on V3D rwa_dispatch for each dispatch (dtvmetal_syncdisp=1 in the boot arguments: always). A driver that
+ * sets false and reads a buffer's bytes before rwa_finish calls rwa_buffer_wait first. */
 void rwa_draw_wait(int wait);
+
+/*
+ * The same wait in two steps, so that the thread that encodes goes on: rwa_flush_fence submits
+ * everything so far and returns a fence for it (NULL and a sentence when there is none),
+ * rwa_fence_wait waits for that work and no later one -- 0, or -1 and a sentence, a job that
+ * failed being said once, by the first wait that finds it -- and rwa_fence_destroy forgets it.
+ *
+ * rwa_flush_fence is a call on the device like the others, one thread at a time.
+ * rwa_fence_wait and rwa_fence_destroy are not: any thread, while others use the device. The
+ * device must outlive its fences.
+ */
+struct rwa_fence;
+struct rwa_fence *rwa_flush_fence(struct rwa_device *device, char *why, size_t why_size);
+int rwa_fence_wait(struct rwa_fence *fence, char *why, size_t why_size);
+void rwa_fence_destroy(struct rwa_fence *fence);
+
+/*
+ * Before the processor reads the bytes of rwa_buffer_map (write 0), or writes them (write 1),
+ * with work of this device not finished: waits for the work that writes the buffer (that uses
+ * it, for a write). Free when a buffer to be read was given to no shader to write. A call on
+ * the device like the others. This library's own calls need no such care.
+ */
+void rwa_buffer_wait(struct rwa_buffer *buffer, int write);
+
+/*
+ * A texture's image (its first level and layer) read while the device is in use for later work:
+ * rwa_reading_create, a call on the device like the others, once the work that draws the image is
+ * recorded; NULL when the texture is not one this can do (rwa_texture_read then). rwa_reading_read
+ * and rwa_reading_destroy are for any thread, the first after rwa_fence_wait said that the work
+ * has ended: it waits for nothing itself. `stride` is in bytes, and the size inside the texture.
+ */
+struct rwa_reading;
+struct rwa_reading *rwa_reading_create(struct rwa_texture *texture);
+void rwa_reading_read(struct rwa_reading *reading, unsigned width, unsigned height, void *bytes,
+		      size_t stride);
+void rwa_reading_destroy(struct rwa_reading *reading);
+
+/* 1 when the kernel runs this device's work from a queue of its own (dtvgpu_queue=1), so that
+ * a flush returns before the work has ended; 0 when the work has ended by then. */
+int rwa_queued(const struct rwa_device *device);
 
 /*
  * The GPU's totals since the process started, for a driver's per-second line

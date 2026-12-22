@@ -260,11 +260,14 @@ typedef struct rwa_texture *(*rwd_import_call)(struct rwa_device *device,
 static rwd_import_call
 rwd_import(void)
 {
+#ifndef DTV_AIR_LIBRARY /* (tests/metal_queue_host.m has its own) */
+#define DTV_AIR_LIBRARY "/usr/local/lib/libdtv-air.dylib"
+#endif
 	static rwd_import_call import;
 	static dispatch_once_t looked;
 
 	dispatch_once(&looked, ^{
-	  void *library = dlopen("/usr/local/lib/libdtv-air.dylib", RTLD_NOW | RTLD_NOLOAD);
+	  void *library = dlopen(DTV_AIR_LIBRARY, RTLD_NOW | RTLD_NOLOAD);
 
 	  if (library != NULL) {
 		  *(void **)&import = dlsym(library, "rwa_texture_from_surface");

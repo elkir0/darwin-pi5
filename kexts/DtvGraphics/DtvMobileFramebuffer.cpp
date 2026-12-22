@@ -187,6 +187,9 @@ uint64_t dtv_iomfb_default_current_absolute_time(void) __asm__(
  * behind the boot argument dtvfbgpu=1 of the kernel.  0 or a BSD errno.  May sleep. */
 int dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint32_t width,
     uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns);
+/* Wait for the GPU jobs queued by now that name src's memory (dtvgpu_queue=1; else 0 at
+ * once): 0, or a BSD errno (ETIMEDOUT) when they have not ended in timeout_ms.  May sleep. */
+int dtv_v3d_wait_surface(IOMemoryDescriptor *src, uint32_t timeout_ms);
 }
 
 class DtvMobileFramebuffer;
@@ -308,6 +311,12 @@ uint32_t gPresents;
 uint32_t gSwapsTaken; /* swaps taken off the queue by swap_begin_gated (diagnostic) */
 bool gUnknownFormatLogged;
 
+/* dtvquiet=1, read once in start_hardware, off by default: the swap and present lines keep
+ * the first 8 and then the powers of two of their count (dtvFbQuietLine).  The kernel's own
+ * lines are osfmk/kern/dtv_quiet.c's; the kext reads the argument itself and cannot include
+ * the kernel's header. */
+bool gFbQuiet;
+
 /* dtvswapexact=N, read once in start_hardware (night lot A).  0, the default: the engine as it
  * was, no line more.  1: AppleParavirtDisplay's completion — a swap that presents nothing on
  * layer 0 completes at once and the next one is taken in the same call, the retire tick
@@ -356,6 +365,9 @@ bool gPresentCopied; /* the last dtvPresent rewrote the console frame (the curso
 /* dtvfbcost=N: what a present costs, one line every N seconds while frames come (dtvCostSay).
  * Sums of mach_absolute_time() ticks since the last line; all of it on the family's work loop. */
 uint32_t gFbCost;
+/* Boot argument dtvfbpace=1: a frame's period runs from the end of the frame before (dtvArmRetire). */
+bool gFbPace;
+uint64_t gRetiredAt; /* mach_absolute_time() at which the last frame's swap completed */
 uint32_t gCostPresents;    /* presents that copied */
 uint64_t gCostSince;       /* when the last line was said */
 uint64_t gCostMap;         /* prepare() and the map of the surface */
@@ -1372,10 +1384,23 @@ DtvMobileFramebuffer::__kexthdr_slot_409(uint64_t a1, uint64_t a2, uint64_t, uin
 	}
 	/* dtvfbcost=N (1 to 60), off by default: what a present costs, every N seconds (dtvCostSay). */
 	uint32_t fbcost = 0;
+	uint32_t pace = 0;
+	if (PE_parse_boot_argn("dtvfbpace", &pace, sizeof(pace)) && pace == 1) {
+		gFbPace = true;
+		IOLog("DtvMobileFramebuffer: dtvfbpace=1: a frame's period runs from the end of the last one\n");
+	}
 	if (PE_parse_boot_argn("dtvfbcost", &fbcost, sizeof(fbcost)) && fbcost >= 1 && fbcost <= 60) {
 		gFbCost = fbcost;
 		IOLog("DtvMobileFramebuffer: dtvfbcost=%u: a line of what a present costs every %u s\n",
 		    fbcost, fbcost);
+	}
+	/* dtvquiet=1, off by default: the swap and present lines keep the first 8 and then the
+	 * powers of two of their count (dtvFbQuietLine). */
+	uint32_t fbquiet = 0;
+	if (PE_parse_boot_argn("dtvquiet", &fbquiet, sizeof(fbquiet)) && fbquiet != 0) {
+		gFbQuiet = true;
+		IOLog("DtvMobileFramebuffer: dtvquiet=1: swap and present lines keep the first 8, "
+		      "then the powers of two\n");
 	}
 	/* dtvfbgpu=1, off by default: the GPU's TFU (the kernel's V3D service) copies each BGRA
 	 * frame of the console's size into the console frame.  Nothing is started here: the
@@ -1648,6 +1673,14 @@ dtvCleanQueue(DtvMobileFramebuffer *self)
 	return true;
 }
 
+/* The cadence of the swap and present lines under dtvquiet=1 (gFbQuiet): the first 8, then
+ * the powers of two of the count — the same rule as the kernel's dtv_quiet_cadence
+ * (osfmk/kern/dtv_quiet.h), repeated here because the kext cannot include that header. */
+static bool dtvFbQuietLine(uint32_t n)
+{
+	return n <= 8u || (n & (n - 1u)) == 0u;
+}
+
 /* Take the queue's head as the current swap, as APD's swap_begin_gated: set kFB_CurrentSwap,
  * update_swap_info_state_gated(req, 2), TAILQ_REMOVE; NULL when the queue is empty. */
 uint8_t *
@@ -1677,7 +1710,7 @@ dtvTakeHead(DtvMobileFramebuffer *self)
 	*(uint8_t **)(req + kSwap_TqeNext) = nullptr;
 	*(uint8_t ***)(req + kSwap_TqePrev) = nullptr;
 	uint32_t taken = ++gSwapsTaken;
-	if (taken <= 24 || taken % 60 == 0) {
+	if (gFbQuiet ? dtvFbQuietLine(taken) : (taken <= 24 || taken % 60 == 0)) {
 		IOLog("DtvMobileFramebuffer: swap #%u intent %#x layers %#x surface0 %s\n", taken,
 		    *(uint32_t *)(req + kSwap_Intent), *(uint32_t *)(req + kSwap_LayerMask),
 		    *(void **)(req + kSwap_Surface0) != nullptr ? "yes" : "no");
@@ -1694,6 +1727,10 @@ dtvTakeHead(DtvMobileFramebuffer *self)
 void
 dtvSwapComplete(DtvMobileFramebuffer *self, const char *how)
 {
+	const uint8_t *done = *(uint8_t *const *)((const uint8_t *)self + kFB_CurrentSwap);
+	bool ofFrame = done != nullptr && (*(const uint32_t *)(done + kSwap_LayerMask) & 1) != 0
+	    && *(IOSurface *const *)(done + kSwap_Surface0) != nullptr; /* and not the cursor's alone */
+
 	/* dtvswapexact or dtvfbcursor: one line for each of the first 20 completed swaps, with
 	 * what the swap carried and how it completed (m27-mu-56 showed no swap after #2). */
 	if (gSwapExact != 0 || gFbCursor) {
@@ -1709,6 +1746,9 @@ dtvSwapComplete(DtvMobileFramebuffer *self, const char *how)
 		}
 	}
 	self->IOMobileFramebufferLegacy::__kexthdr_slot_416(0, 0, 0, 0, 0, 0, 0);
+	if (ofFrame) {
+		gRetiredAt = mach_absolute_time();
+	}
 	if (gFrameTakenAt != 0) { /* dtvfbcost: the frame in the slot is done with */
 		gFrameDoneAt = mach_absolute_time();
 		gCostHeld += gFrameDoneAt - gFrameTakenAt;
@@ -1938,11 +1978,18 @@ dtvCostSay(void)
 
 /* One frame's swap per 1/60 s, which paces WindowServer like a vsync.  The period runs from the
  * moment the swap was taken: the copy of the frame is part of it.  Armed after the copy for a
- * whole period, the timer held each swap 27 ms on the Pi 5, 10 of them the copy (m27-desk-17). */
+ * whole period, the timer held each swap 27 ms on the Pi 5, 10 of them the copy (m27-desk-17).
+ *
+ * dtvfbpace=1: from the end of the frame before, if that is sooner.  WindowServer starts its next
+ * frame at the end of the last one, so a frame that took it 15 ms to draw is due as soon as it is
+ * copied; held a whole period more, it made 23 images a second of a window that is moved. */
 void
 dtvArmRetire(uint64_t takenAt)
 {
 	const uint64_t period = 16667; /* microseconds */
+	if (gFbPace && gRetiredAt != 0 && gRetiredAt < takenAt) {
+		takenAt = gRetiredAt;
+	}
 	uint64_t spent = dtvCostMicros(mach_absolute_time() - takenAt);
 
 	if (gRetireTimer != nullptr) {
@@ -2003,6 +2050,9 @@ dtvPresent(IOSurface *surface)
 		surface->complete();
 		return;
 	}
+	/* The samples and the processor's copy read what the GPU drew: its queued jobs first
+	 * (dtvgpu_queue=1).  Not ended in 100 ms, the frame is shown as it is. */
+	(void)dtv_v3d_wait_surface(desc, 100);
 	uint64_t tMapped = mach_absolute_time();
 	const uint8_t *src = (const uint8_t *)map->getAddress() + baseOffset;
 	uint8_t *dst = (uint8_t *)gConsoleMap->getAddress();
@@ -2038,8 +2088,10 @@ dtvPresent(IOSurface *surface)
 	}
 	bool allBlack = nonblack == 0;
 	/* The usual cadence, plus every present whose content flips between all black and
-	 * not all black. */
-	if (count <= 8 || count % 60 == 0 || (gHaveBlackState && allBlack != gLastAllBlack)) {
+	 * not all black; under dtvquiet=1 the first 8 and then the powers of two. */
+	if (gFbQuiet ? dtvFbQuietLine(count)
+		     : (count <= 8 || count % 60 == 0 ||
+			(gHaveBlackState && allBlack != gLastAllBlack))) {
 		IOLog("DtvMobileFramebuffer: present #%u surface %u seed %u/%u format %#x %llux%llu "
 		    "bytesPerRow %llu offset %llu nonblack %u/1024 sample 0x%06x skipped %u\n",
 		    count, surfaceID, lockSeed, unlockSeed, format,

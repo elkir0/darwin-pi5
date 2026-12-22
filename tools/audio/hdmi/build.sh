@@ -50,18 +50,40 @@ fi
 
 # -I kexts/DtvGraphics: the shared ring header dtv_hdmiaudio_ring.h, the one definition both
 # this plug-in and the kernel's feed loop are built against.
+# -I tools/audio/common: the one rule both plug-ins share (dtv_audio_choice.h).
 CFLAGS=("${ARCH_FLAGS[@]}" -isysroot "$SDK" -std=c11 -O2 -g -Wall -Wextra -Werror -fvisibility=hidden
-	-I"$PROJECT/kexts/DtvGraphics")
+	-I"$PROJECT/kexts/DtvGraphics" -I"$PROJECT/tools/audio/common")
 
 NAME=DtvHdmiAudio
 BUNDLE="$OUT/$NAME.driver"
 rm -rf "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources" "$OUT/obj"
 
+# The board bundle also carries the IOKit reader of the choice rule
+# (tools/audio/common/dtv_audio_choice_iokit.c), which defines dtv_audio_platform_get(); the
+# host bundle leaves that symbol undefined (-undefined dynamic_lookup) so the host harness
+# provides its own fake platform at dlopen time -- the same monitor code, driven through
+# every state without touching the registry.
+COMMON="$PROJECT/tools/audio/common"
+SOURCES=("$HERE/$NAME.c" "$COMMON/dtv_audio_choice.c")
+UNDEFINED=()
+if [[ "$HOST_BUILD" -eq 0 ]]; then
+	SOURCES+=("$COMMON/dtv_audio_choice_iokit.c")
+else
+	# The host harness defines dtv_audio_platform_get() itself.
+	UNDEFINED=("-Wl,-undefined,dynamic_lookup")
+fi
+
 # Compile and link separately so clang doesn't drop a .dSYM inside the bundle.
-"$CC" "${CFLAGS[@]}" -c "$HERE/$NAME.c" -o "$OUT/obj/$NAME.o"
+OBJS=()
+for src in "${SOURCES[@]}"; do
+	obj="$OUT/obj/$(basename "${src%.c}").o"
+	"$CC" "${CFLAGS[@]}" -c "$src" -o "$obj"
+	OBJS+=("$obj")
+done
 "$CC" "${CFLAGS[@]}" -bundle -Wl,-exported_symbol,_${NAME}_Create \
-	"$OUT/obj/$NAME.o" -framework CoreFoundation -framework IOKit -o "$BUNDLE/Contents/MacOS/$NAME"
+	${UNDEFINED[@]+"${UNDEFINED[@]}"} \
+	"${OBJS[@]}" -framework CoreFoundation -framework IOKit -o "$BUNDLE/Contents/MacOS/$NAME"
 
 cp "$HERE/Info.plist" "$BUNDLE/Contents/Info.plist"
 plutil -lint -s "$BUNDLE/Contents/Info.plist"

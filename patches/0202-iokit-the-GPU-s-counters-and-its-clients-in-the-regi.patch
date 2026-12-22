@@ -1,0 +1,315 @@
+From 3e69221384b87e380cab4bc3d514c251fc3068fd Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 21 Dec 2026 23:21:11 -0400
+Subject: [PATCH] iokit: the GPU's counters and its clients in the registry
+ (DtvGpu*, macOS route)
+
+ioreg -r -c DtvV3D -d 1 -w 0 shows how many BOs and bytes the GPU service holds, its CL and
+CSD jobs, their timeouts and MMU violations, the resets, the BOs refused, and the 32 largest
+clients as name:pid:handles:bytes. The properties are made when the table is read
+(serializeProperties) and never otherwise; the BOs are copied under fBoLock, and the job
+counters read without fJobLock, which a job may hold for two seconds.
+---
+ iokit/Kernel/arm/DtvV3D.cpp      | 129 +++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_quota.h |  54 +++++++++++++
+ 2 files changed, 183 insertions(+)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 7701477..f2f9f74 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -673,6 +673,7 @@ static uint32_t dtv_v3d_bo_count;
+ static uint32_t dtv_v3d_bo_lowest = DTV_V3D_FIRST_CLIENT_HANDLE;
+ static uint32_t dtv_v3d_bo_mark = DTV_V3D_BO_FIRST_MARK;
+ static volatile SInt32 dtv_v3d_full_logged;
++static uint64_t dtv_v3d_refused; /* the BOs refused: no handle, or a limit (fBoLock) */
+ 
+ /*
+  * The lowest free handle, or 0 when the table is full. With 8,192 slots of 144 bytes a scan
+@@ -688,6 +689,7 @@ dtv_v3d_bo_find_free(void)
+ 		}
+ 	}
+ 	dtv_v3d_bo_lowest = DTV_V3D_MAX_BOS;
++	dtv_v3d_refused++;
+ 	return 0;
+ }
+ 
+@@ -759,8 +761,13 @@ dtv_v3d_log_bo_full(uint32_t held)
+ struct dtv_v3d_client {
+ 	struct dtv_v3d_quota_client quota;
+ 	bool                        refusal_logged;
++	struct dtv_v3d_client      *next; /* dtv_v3d_clients */
++	int                         pid;
++	char                        name[DTV_V3D_CLIENT_NAME]; /* at the opening */
+ };
+ 
++static struct dtv_v3d_client *dtv_v3d_clients; /* the open connections */
++
+ /* A refusal, as it was under fBoLock, for its line once the lock is released. */
+ struct dtv_v3d_refusal {
+ 	enum dtv_v3d_quota_answer why;
+@@ -796,6 +803,7 @@ dtv_v3d_admit(DtvV3DUserClient *client, uint64_t bytes, struct dtv_v3d_refusal *
+ 		refusal->handles = c->quota.handles;
+ 		refusal->bytes = c->quota.bytes;
+ 		c->refusal_logged = true;
++		dtv_v3d_refused++;
+ 	}
+ 	return refusal->why == DTV_V3D_QUOTA_OK;
+ }
+@@ -1081,6 +1089,8 @@ class DtvV3D : public IOService
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	uint64_t           fCsdJobs;            /* compute dispatches (fJobLock) */
+ 	uint64_t           fCsdFailed;          /* of them, those that did not answer 0 */
++	uint64_t           fTimeouts;           /* jobs, CL and CSD, that timed out (fJobLock) */
++	uint64_t           fViolations;         /* MMU violations of those jobs (fJobLock) */
+ 	bool               fImportMode;         /* dtvgpu_import=1: import Apple IOSurfaces */
+ 	/*
+ 	 * The TFU presents (dtvfbgpu=1: DtvMobileFramebuffer's frames copied by the GPU),
+@@ -1099,6 +1109,7 @@ class DtvV3D : public IOService
+ 	    struct dtv_v3d_import_surface *req);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	IOReturn createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args);
++	void countJob(int rc);
+ 	uint32_t findAppleImportLocked(DtvV3DUserClient *client, uint32_t surface_id);
+ 	IOReturn importAppleSurface(DtvV3DUserClient *client,
+ 	    struct dtv_v3d_import_surface *req);
+@@ -1111,6 +1122,11 @@ class DtvV3D : public IOService
+       public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void free(void) APPLE_KEXT_OVERRIDE;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	bool serializeProperties(OSSerialize *s) const APPLE_KEXT_OVERRIDE;
++	void enlist(DtvV3DUserClient *client);
++	void delist(DtvV3DUserClient *client);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	IOReturn getParam(struct drm_v3d_get_param *param);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -1372,6 +1388,8 @@ DtvV3D::start(IOService *provider)
+ 		PE_parse_boot_argn("dtvgpu_csd", &csd, sizeof(csd));
+ 		fCsdJobs = 0;
+ 		fCsdFailed = 0;
++		fTimeouts = 0;
++		fViolations = 0;
+ 		dtv_v3d_hw_set_csd(&dtv_v3d_hw_state, csd != 0);
+ 	}
+ 	{
+@@ -1611,6 +1629,109 @@ DtvV3D::createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
+ }
+ 
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* What a client opened and what it closes, in the list DtvGpuClients is made of. */
++void
++DtvV3D::enlist(DtvV3DUserClient *client)
++{
++	struct dtv_v3d_client *c = dtv_v3d_client_of(client);
++
++	IOLockLock(fBoLock);
++	c->next = dtv_v3d_clients;
++	dtv_v3d_clients = c;
++	IOLockUnlock(fBoLock);
++}
++
++void
++DtvV3D::delist(DtvV3DUserClient *client)
++{
++	struct dtv_v3d_client *c = dtv_v3d_client_of(client);
++
++	IOLockLock(fBoLock);
++	for (struct dtv_v3d_client **at = &dtv_v3d_clients; *at != NULL; at = &(*at)->next) {
++		if (*at == c) {
++			*at = c->next;
++			break;
++		}
++	}
++	IOLockUnlock(fBoLock);
++}
++
++/* A submission is over, before the reset it may want: its counters. fJobLock held. */
++void
++DtvV3D::countJob(int rc)
++{
++	if (rc == DTV_V3D_ERR_INVAL || rc == DTV_V3D_ERR_UNSUPPORTED) {
++		return; /* refused before it started: job_vios is the job's before */
++	}
++	if (rc == DTV_V3D_ERR_TIMEOUT) {
++		fTimeouts++;
++	}
++	fViolations += dtv_v3d_hw_state.job_vios;
++}
++
++/* A counter another thread may be moving on, read once and whole. */
++static uint64_t
++dtv_v3d_peek(const uint64_t *counter)
++{
++	return *(const volatile uint64_t *)counter;
++}
++
++/*
++ * What `ioreg -r -c DtvV3D -d 1 -w 0` shows: the counters are put in the property table when
++ * it is read whole, and only then (a program that asks for ONE property by its name gets the
++ * value of the last whole read).
++ *
++ * The BOs are copied under fBoLock. fJobLock is not taken: a job holds it until the GPU is
++ * done, two seconds for one that never is, and a reader must not wait for that. The job
++ * counters are aligned 64-bit words that only grow, so each is read whole and was true a
++ * moment ago; what is lost is only that two of them may be one job apart.
++ */
++bool
++DtvV3D::serializeProperties(OSSerialize *s) const
++{
++	struct report {
++		struct dtv_v3d_top_client top[DTV_V3D_TOP_CLIENTS];
++		char text[DTV_V3D_TOP_CLIENTS * 80]; /* 32 + 11 + 10 + 20 characters, 4 marks */
++	};
++	DtvV3D *self = const_cast<DtvV3D *>(this);
++	struct report *r;
++	uint32_t n = 0, handles = 0;
++	uint64_t bytes = 0, refused;
++	size_t at = 0;
++
++	r = fBoLock != NULL ? (struct report *)IOMallocData(sizeof(*r)) : NULL;
++	if (r == NULL) {
++		return IOService::serializeProperties(s);
++	}
++
++	IOLockLock(fBoLock);
++	for (const struct dtv_v3d_client *c = dtv_v3d_clients; c != NULL; c = c->next) {
++		handles += c->quota.handles;
++		bytes += c->quota.bytes;
++		n = dtv_v3d_top_add(r->top, n, c->name, c->pid, &c->quota);
++	}
++	refused = dtv_v3d_refused;
++	IOLockUnlock(fBoLock);
++
++	r->text[0] = '\0';
++	for (uint32_t i = 0; i < n && at < sizeof(r->text); i++) {
++		at += (size_t)snprintf(r->text + at, sizeof(r->text) - at, "%s%s:%d:%u:%llu",
++		    i != 0 ? "," : "", r->top[i].name, r->top[i].pid, r->top[i].handles,
++		    (unsigned long long)r->top[i].bytes);
++	}
++	self->setProperty("DtvGpuHandles", handles, 32);
++	self->setProperty("DtvGpuBytes", bytes, 64);
++	self->setProperty("DtvGpuJobs", dtv_v3d_peek(&fSubmits), 64);
++	self->setProperty("DtvGpuCsdJobs", dtv_v3d_peek(&fCsdJobs), 64);
++	self->setProperty("DtvGpuTimeouts", dtv_v3d_peek(&fTimeouts), 64);
++	self->setProperty("DtvGpuViolations", dtv_v3d_peek(&fViolations), 64);
++	self->setProperty("DtvGpuResets", dtv_v3d_peek(&dtv_v3d_hw_state.reset_count), 64);
++	self->setProperty("DtvGpuRefused", refused, 64);
++	self->setProperty("DtvGpuClients", r->text);
++	IOFreeData(r, sizeof(*r));
++	return IOService::serializeProperties(s);
++}
++
+ /*
+  * createBO() within the limits of a program: refused before any memory is allocated, and
+  * counted while it is made.
+@@ -2145,6 +2266,7 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 			    args->rcl_end - args->rcl_start : 0u;
+ 		}
+ 	}
++	countJob(rc);
+ 	/*
+ 	 * Under fBoLock: the table stays still while the violation is placed, and no
+ 	 * map or unmap flushes the MMU while the reset programs it again. A job the
+@@ -2269,6 +2391,7 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	vios = dtv_v3d_hw_state.job_vios;
+ 	took_us = dtv_v3d_hw_state.csd_last_us;
+ 	reset = dtv_v3d_hw_state.reset_wanted;
++	countJob(rc);
+ 	if (vios != 0u || reset) {
+ 		/* As submitCL: the table stays still while the violation is placed, and no
+ 		 * map or unmap flushes the MMU while the reset programs it again. */
+@@ -2987,6 +3110,8 @@ dtv_v3d_client_open(struct dtv_v3d_client *c, task_t task)
+ 	if (p == NULL) {
+ 		return;
+ 	}
++	c->pid = proc_pid(p);
++	dtv_v3d_client_name(c->name, proc_best_name(p));
+ 	cred = kauth_cred_proc_ref(p);
+ 	uid = kauth_cred_getuid(cred);
+ 	kauth_cred_unref(&cred);
+@@ -3027,6 +3152,9 @@ DtvV3DUserClient::start(IOService *provider)
+ 	if (fService == NULL) {
+ 		return false;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	fService->enlist(this);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return true;
+ }
+ 
+@@ -3047,6 +3175,7 @@ DtvV3DUserClient::free(void)
+ 		fService->releaseClientBOs(this);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		fService->checkEmptied(this);
++		fService->delist(this);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		fService = NULL;
+ 	}
+diff --git a/iokit/Kernel/arm/dtv_v3d_quota.h b/iokit/Kernel/arm/dtv_v3d_quota.h
+index f669390..c6d818b 100644
+--- a/iokit/Kernel/arm/dtv_v3d_quota.h
++++ b/iokit/Kernel/arm/dtv_v3d_quota.h
+@@ -114,4 +114,58 @@ dtv_v3d_quota_release(struct dtv_v3d_quota *q, struct dtv_v3d_quota_client *c, u
+ 	c->bytes -= bytes;
+ }
+ 
++/*
++ * The clients as the registry shows them (DtvGpuClients): "name:pid:handles:bytes" with a
++ * comma between two, the largest first.
++ */
++#define DTV_V3D_CLIENT_NAME 33u /* a process's p_name, 2 * MAXCOMLEN + 1 */
++#define DTV_V3D_TOP_CLIENTS 32u
++
++struct dtv_v3d_top_client {
++	uint64_t bytes;
++	uint32_t handles;
++	int      pid;
++	char     name[DTV_V3D_CLIENT_NAME];
++};
++
++/* The name of a program, without the two characters that part the list. */
++static inline void
++dtv_v3d_client_name(char out[DTV_V3D_CLIENT_NAME], const char *name)
++{
++	uint32_t i;
++
++	for (i = 0; i < DTV_V3D_CLIENT_NAME - 1u && name[i] != '\0'; i++) {
++		out[i] = name[i] == ':' || name[i] == ',' ? '_' : name[i];
++	}
++	out[i] = '\0';
++}
++
++/*
++ * One more client in top[], which holds n, sorted by memory then by handles; the smallest
++ * falls out of a full one. Returns how many there are now.
++ */
++static inline uint32_t
++dtv_v3d_top_add(struct dtv_v3d_top_client top[DTV_V3D_TOP_CLIENTS], uint32_t n,
++    const char name[DTV_V3D_CLIENT_NAME], int pid, const struct dtv_v3d_quota_client *c)
++{
++	uint32_t at = n;
++
++	while (at > 0u && (top[at - 1u].bytes < c->bytes ||
++	    (top[at - 1u].bytes == c->bytes && top[at - 1u].handles < c->handles))) {
++		at--;
++	}
++	if (at == DTV_V3D_TOP_CLIENTS) {
++		return n;
++	}
++	if (n < DTV_V3D_TOP_CLIENTS) {
++		n++;
++	}
++	memmove(&top[at + 1u], &top[at], (n - 1u - at) * sizeof(top[0]));
++	top[at].bytes = c->bytes;
++	top[at].handles = c->handles;
++	top[at].pid = pid;
++	memcpy(top[at].name, name, DTV_V3D_CLIENT_NAME);
++	return n;
++}
++
+ #endif /* DTV_V3D_QUOTA_H */
+-- 
+2.52.0
+

@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: MIT -->
 
-As of 2026-12-21, afternoon. Where it stands: [`README.md`](README.md) and [`STATUS.md`](STATUS.md). What this plan is built
+As of 2026-12-22, morning. Where it stands: [`README.md`](README.md) and [`STATUS.md`](STATUS.md). What this plan is built
 from (Apple's applications tried on the board, every branch of Project Malum and Pectin's recent work, the small
 faults left open): [the note of 2026-12-20](docs/research/2026-12-20-applications-malum-pectin.md). The plan of
 2026-12-15, kept as a record, is at the end.
@@ -13,14 +13,14 @@ when it is measured on the board and written in [`HIL_JOURNAL.md`](HIL_JOURNAL.m
 ## Where the desktop is
 
 On a Raspberry Pi 5 (4 GB), from a USB SSD: the macOS 27.2.1 desktop in 4 to 5 minutes (216 s in `m27-hw-67`), drawn
-by the GPU; the cores scale from 1,500 to 2,400 MHz under load (`dtvclock=3`); a moved window at 45.0 to 48.8 images
-a second (`m27-hw-69`); 85 to 95 % of the processor idle at rest; Chess in 3D at 213 to 214 images in 40 s (44 ms an
-image, `m27-hw-66`, `m27-hw-69`). Photos, Calculator, TextEdit, Freeform, System Settings and Activity Monitor open
+by the GPU; the cores scale from 1,500 to 2,400 MHz under load (`dtvclock=3`); a moved window at 49 to 55 images a
+second on a fresh desktop, 26 to 30 with several glass windows open (`m27-hw-122`); 85 to 95 % of the processor idle at
+rest; Chess in 3D at 237 to 251 images in 40 s (`m27-hw-120`, `m27-hw-122`). Photos, Calculator, TextEdit, Freeform, System Settings and Activity Monitor open
 in 8 to 12 s and draw right; Maps draws through our Metal device, without maps. Safari opens from the App cryptex in
 19.5 s (`m27-hw-67`), a web page's canvas 2D draws at 60.1 images a second (`m27-hw-68`), and CoreAudio has a null
 output device (`DtvNullAudio`). JavaScript's floats and sort take about 250 ms with patch 0197 (`dtvpacjit=1`), its
-integers 3,357 ms with patch 0200 (`dtvjscvt_fast=1`, `m27-hw-92`); WebGL draws in Safari with `dtvmetal_mac2=`
-(`m27-hw-90`), and the V3D runs at its maximum, 1,150 MHz, while it works, whatever the firmware reports. What does not work yet is below.
+integers 3,357 ms with patch 0200 (`dtvjscvt_fast=1`, `m27-hw-92`); WebGL draws in Safari, no program being named any
+more (`dtvmetal_auto=31`, 58.9 images a second in `m27-hw-122`), and the V3D runs at its maximum, 1,150 MHz, while it works, whatever the firmware reports. What does not work yet is below.
 
 ## 1. The web (first)
 
@@ -52,8 +52,8 @@ integers are slow (3,357 ms with `dtvjscvt_fast=1`, `m27-hw-92`) and WebGL draws
 | The processor's clock and its governor | **Done** (`DtvClock`, `dtvclock=1|2|3`, `m27-hw-65`, `m27-hw-66`, `m27-hw-69`). The cores ran at the firmware's minimum, 1,500 MHz; now 2,400 MHz under load with a 10-level governor and an 80 °C guard (at most 68.0 °C under 90 s on four cores, throttled word 0). Moved window 37.3–39.6 to 45.0–48.8 images a second; Chess 132 to 213–214 images in 40 s (78 to 44 ms an image) | Done |
 | The GPU's clock | **Answered** (`m27-hw-76`): two compute loops of 8 and 13 instructions an iteration, timed against the system timer, take 32 and 52 cycles an iteration at 1,150 MHz (848 and 1,370 ms for 30 million; the difference alone gives 1.150 GHz), with the firmware reporting 500 MHz. The GPU already works at its maximum: asking V3D or CORE for more changes nothing (`m27-hw-77` to `m27-hw-79`), and Chess's 32 ms on the GPU are held by something else | Done |
 | Measure where a Chess frame goes | **Done** (patch 0198, `dtvgpu_jobtime=Chess`, `m27-hw-86`): three render jobs a frame, medians bin 1.71 and render 3.68 ms, bin 0.75 and render 1.91, bin 1.17 and render **12.00** for the main pass. `fsChess`'s constant 3x3 shadow loop now unrolls (`3d75310`: the loop cap spares proved-bounded loops): 28 ms of GPU an image instead of 32 (`m27-hw-87`). Chess draws when its pieces move (about 5 images a second on average, a `sample` finds it waiting on its engine); a frame costs 43 ms on the submission thread, 28 of them on the GPU | Done |
-| The 10 ms copy out of each frame | a third of the moved window's frame cost. Drawing in place instead (`dtvgpu_import=2`, `m27-hw-88`) removes the copy and costs more: WindowServer's GPU time 27 → 37 ms an image, the moved window 42.5–47.5 → 36.8–40.0 images a second. Next: why the GPU renders slower into an imported surface (its layout, the cache maintenance of each job) | M |
-| The kernel's submission without waiting | the plug-in already commits from its own thread; the kernel waits for each job | L |
+| The copy out of each frame | **Done** (`dtvmetal_gpuout=1`, `dtvgpu_import=1`, `m27-hw-120`): the drawing stays in the plug-in's own texture and a GPU job copies it to the surface, where the processor took 9 to 17 ms. With the period counted from the end of the last frame (`dtvfbpace=1`), a moved window runs at 49 to 55 images a second on a fresh desktop (26 to 30 with several glass windows open: 24 GPU jobs a frame) and Chess makes 243 to 251 images in 40 s. Drawing in place (`dtvgpu_import=2`, `m27-hw-88`) stays slower. Left: the copy to the console (5 ms), which a flip of the HVS removes | Done |
+| The kernel's submission without waiting | **Done** (`dtvgpu_queue=1`, patches 0203 to 0205 and 0208, and `dtvmetal_fence=1`): the jobs are queued, a kernel thread runs them, and the next command buffer is encoded meanwhile. Translucent boxes in Safari 6.5 to 20–23 images a second, Grapher's Toroid about 1 to 4.3 (`m27-hw-119`, `-120`). Left: bins of one job over the render of another, off; Toroid's 4,096 compute jobs a frame, to be grouped | Done |
 | First-draw compiles | a cold boot spends tens of seconds compiling shaders the disk cache does not hold yet. In WebKit's GPU process a variant of CoreAnimation's shader is now made by partial evaluation, 1 to 16 ms instead of about 50 (`m27-hw-113`); the first second of an animation still waits. `dtvmetal_varcache=1`, off, keeps finished variants on the disk and finds part of them (`m27-hw-98`). Next: the first specialization of each pipeline | M |
 
 ## 4. Applications that fail in small ways
@@ -84,7 +84,7 @@ integers are slow (3,357 ms with `dtvjscvt_fast=1`, `m27-hw-92`) and WebGL draws
 |---|---|---|
 | Count the traps | **Done** (`m27-hw-87`): 22.9 million in the first 909 s, 116.7 million in 2 h 06; about 14,100 a second at rest and under the applications (mostly `retaa`/`retab`), 0.3 % of one core | Done |
 | corecrypto's PAC words | they trap at each execution, as its self-test must see Apple's bytes; Malum rewrites them when the self-test does not run, and reports boot traps from about 59 million to 1.7 million. A security decision first | M |
-| Hold the desktop for hours | **Two hours done** (`m27-hw-87`): 34 rounds of six applications opened and quit, all up every round, WindowServer the same process, no crash, no panic, no GPU fault. **Three hours with Safari and WebGL done** (`m27-hw-97`): 60 rounds, the scene right in every one, the same result. Next: a whole night | M |
+| Hold the desktop for hours | **Two hours done** (`m27-hw-87`): 34 rounds of six applications opened and quit, all up every round, WindowServer the same process, no crash, no panic, no GPU fault. **Three hours with Safari and WebGL done** (`m27-hw-97`): 60 rounds, the scene right in every one, the same result. With the `daily` profile and the GPU's queue, 3 h 10 when it was read, still running (`m27-hw-122`, `20261222-031942`): 49 rounds, 2.8 million GPU jobs, none failed, no crash. Next: a whole night, read to its end | M |
 
 ## 7. Installing it
 

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### A night of use: the web through a relay, a queue for the GPU, an endurance (2026-12-22, night)
+
+- **Added:** `dtvgpu_queue=1` (kernel patches 0203 to 0205 and 0208, `DtvV3DQueue.cpp`): the GPU's jobs are queued and a thread of the kernel runs them, where a program waited for each one; an unmapped page leaves the GPU's queue before the MMU forgets it.
+- **Added:** `dtvgpu_reserve=512` and `dtvgpu_mem=1536` (patches 0201 and 0202): 512 of the 8,190 GPU handles are the window server's only, and one program can no longer take all the GPU's memory.
+- **Added:** `dtvmetal_fence=1` in the Metal plug-in and `libdtv-air`: the next command buffer is encoded while the GPU draws the last one; a second thread waits for the GPU and writes the surfaces back.
+- **Added:** `dtvmetal_auto=31`: Metal's answers follow the image that asks. No boot profile names a program any more ([the note](docs/research/2026-12-22-metal-answers-by-caller.md)).
+- **Added:** the boot profiles `daily` and `minimal` (`configs/macos-27/profiles`, `tools.bootline`), one argument a line with its reason and its off switch.
+- **Added:** a relay that refuses by default (`hil relay`, `hil_tools/relay`) and `webproxy.sh`, macOS's proxy to it: ten real sites are shown in Safari, Apple's names are refused, three bad certificates are refused ([what protects it](docs/web-access.md)).
+- **Added:** an endurance run that stops and halts by itself, and its judge (`tools/bench/soak`).
+- **Added:** `dtvmetal_wrapper=1`: `MTLCopyDeviceForRegistryID` answers our device outside WindowServer, which the login window needs.
+- **Changed:** HDMI is the audio output when the screen says it has sound, the null device otherwise.
+- **Changed:** the bench's command loop lives through the death of WindowServer, with a second transport (`gtftp.pl`).
+- **Added:** `dtvmetal_gpuout=1`, with `dtvgpu_import=1`: a GPU job writes each picture back to its surface, in place of the processor; and `dtvfbpace=1`: a frame's period runs from the end of the frame before. On a fresh desktop a moved window goes from 44–48 to 49–55 images a second; with several glass windows open it stays at 26 to 30.
+- **Added:** `dtvgpu_quick=N` (patch 0210), off by default and not run on the board: 1 looks at the end of the GPU's cache clean every microsecond, 2 wakes only the threads whose wait has ended. For programs with thousands of short compute jobs a frame.
+- **Added:** `dtvmetal_dtrace_only=NAME,NAME` (the trace of the draws for the programs named) and `float-probe` (what the GPU answers for NaN, infinities and tiny numbers), to find the noise in some icons; neither run on the board.
+- **Fixed:** about one boot in 256 had a black screen: the loader took a byte of the firmware's log for the end of a line and found no framebuffer.
+- **Fixed:** the last change of a window could stay unseen until the next one: WindowServer shows its frame right after `-commitAndWaitUntilSubmitted`, which we did not order with the drawing.
+- **Fixed:** a USB disk command that gets no answer is recovered and tried again, four times in all (patch 0209). Its recovery reset a running endpoint, which the controller refuses, and left the old transfer on the ring.
+
 ### WebGL in Safari, the monitor's EDID, FJCVTZS in the vector, Core Image and OpenGL, and sound on HDMI (2026-12-21, afternoon and evening)
 
 - **Added:** `dtvmetal_mac2=name,name` in the Metal plug-in (`tools/gpu/metal/DtvMetalDevice.m`): `-supportsFamily:` answers yes to MTLGPUFamilyMac2 (2002) for the programs named, which ANGLE needs to take its Metal backend on macOS, and a draw into a view of a texture is written back through the texture it views (the canvas stayed white while `readPixels` was right). On the board (`m27-hw-90`, WebKit's GPU process in `dtvmetal_procs` and `dtvmetal_mac2`): a known scene in WebGL 1 and 2, 9 of 9 pixels read back right and drawn on screen, a rotating triangle for 60 s at 58.5 images a second with no context lost, the bench page's WebGL 57.3 to 58.0 images a second (`2a7f2b6`).

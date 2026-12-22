@@ -186,6 +186,13 @@ int dtv_edid_display_settings(const struct dtv_edid_ops *ops, void *ctx, uint32_
 bool dtv_edid_parse(const uint8_t *buf, size_t len, struct dtv_edid_info *out);
 
 /*
+ * True when the sink takes 2-channel LPCM at 48 kHz: the CTA-861 basic audio bit, or a short
+ * audio descriptor of format 1 (LPCM) whose rate mask carries 48 kHz (DTV_EDID_SR_48).  What
+ * DtvEdid publishes as DtvEDIDAudio and the audio plug-ins read to choose the output device.
+ */
+bool dtv_edid_takes_lpcm48(const struct dtv_edid_info *info);
+
+/*
  * The CTA-861 VIC table: true with the width, height and refresh (mHz) of `vic`, false for
  * a VIC the table does not cover.
  */

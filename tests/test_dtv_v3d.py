@@ -327,3 +327,6 @@ def test_v3d_driver_macos_variant_on_the_fake_gpu(tmp_path: Path) -> None:
         # The times of a job: the polling half of scenario 5j, and the waits of the
         # interrupts (scenario 11b) on top.
         assert checks >= 595, checks
+    if b"#define DTV_V3D_JOB_PROF 1" in (tmp_path / "dtv_v3d_hw.h").read_bytes():
+        # Where the time of a job goes (dtvgpu_prof=1, scenario 11c).
+        assert checks >= 633, checks

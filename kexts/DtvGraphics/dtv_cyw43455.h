@@ -571,6 +571,11 @@ struct dtv_cyw43455_core { /* one core the enumeration found */
 struct dtv_cyw43455 {
 	const struct dtv_cyw43455_ops *ops;
 	void *ctx;
+	/* Set by the caller after init, before the driver's thread runs: dtvquiet=1, read by
+	 * the shell with PE_parse_boot_argn — the core never calls the kernel.  Under it a
+	 * scan logs one line with the count and no bss line: a neighbour's network (its OUI,
+	 * its name's length) is personal data. */
+	bool quiet;
 	volatile void *host;
 	volatile void *cfg;
 	volatile void *pinctrl;

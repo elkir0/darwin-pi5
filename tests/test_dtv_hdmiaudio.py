@@ -36,6 +36,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -220,3 +221,85 @@ def test_the_plug_in_names_the_user_client_it_opens() -> None:
     client = kext["IOKitPersonalities"]["DtvHdmiAudio"]["IOUserClientClass"]
     assert plug_in["AudioServerPlugIn_IOKitUserClients"] == [client]
     assert f"OSDefineMetaClassAndStructors({client}, IOUserClient)" in SHELL_CPP.read_text()
+
+
+def test_hdmi_plug_in_host(tmp_path: Path) -> None:
+    """The plug-in bundle loaded in-process over a fake platform (tests/hdmi_audio_host.c):
+    both published states, the change between them, the trust rule when no EDID property
+    exists, a refused read, and a hide while IO runs -- the device must stay listed until the
+    host's StopIO and PerformDeviceConfigurationChange.  Headless; nothing is installed and no
+    coreaudiod is talked to."""
+    if sys.platform != "darwin" or shutil.which("xcrun") is None:
+        pytest.skip("macOS with Xcode command line tools required")
+
+    def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"{cmd} failed:\n{proc.stdout}\n{proc.stderr}"
+        return proc
+
+    build = ROOT / "tools" / "audio" / "hdmi" / "build.sh"
+    arm = run(["bash", str(build)])
+    assert "ARCHS=arm64e" in arm.stdout, arm.stdout
+    arm64e_bin = (
+        ROOT / "build" / "audio" / "DtvHdmiAudio.driver" / "Contents" / "MacOS" / "DtvHdmiAudio"
+    )
+    nm = run(["nm", "-gU", str(arm64e_bin)])
+    assert any(line.endswith(" _DtvHdmiAudio_Create") for line in nm.stdout.splitlines()), nm.stdout
+
+    run(["bash", str(build), "--host"])
+    sdk = run(["xcrun", "--sdk", "macosx", "--show-sdk-path"]).stdout.strip()
+    cc = run(["xcrun", "-f", "clang"]).stdout.strip()
+    harness = tmp_path / "hdmi_audio_host"
+    run(
+        [
+            cc,
+            "-isysroot",
+            sdk,
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{ROOT / 'tools' / 'audio' / 'common'}",
+            str(ROOT / "tests" / "hdmi_audio_host.c"),
+            "-framework",
+            "CoreFoundation",
+            "-o",
+            str(harness),
+        ]
+    )
+    host_bin = (
+        ROOT
+        / "build"
+        / "audio-host"
+        / "DtvHdmiAudio.driver"
+        / "Contents"
+        / "MacOS"
+        / "DtvHdmiAudio"
+    )
+    ran = run([str(harness), str(host_bin)])
+    lines = ran.stdout.splitlines()
+    for expected in (
+        "ok dlopen",
+        "ok factory",
+        "ok initialize",
+        "ok timers 1,2,5,10,30",
+        "ok lists hidden at start, no service",
+        "ok published when the service appears",
+        "ok lists published service appeared",
+        "ok device_name=Raspberry Pi HDMI",
+        "ok device_uid=org.darwin-pi5.audio.hdmi:output",
+        "ok nominal_rate=48000",
+        "ok hidden when the sink takes no sound",
+        "ok published on re-check",
+        "ok bounded re-checks",
+        "ok hide requested while IO runs",
+        "ok lists published while IO runs",
+        "ok still published after StopIO",
+        "ok hidden after perform",
+        "ok lists hidden after perform",
+        "ok start_io refused when hidden",
+        "ok published on trust when no EDID property",
+        "ok refusal fails safe",
+    ):
+        assert any(line.startswith(expected) for line in lines), (expected, lines)

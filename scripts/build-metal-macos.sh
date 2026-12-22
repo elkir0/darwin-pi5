@@ -32,6 +32,9 @@ Build the macOS Metal device bundle and the discovery probe, in <dir>:
   - <dir>/heap-probe                                (ARCH MH_EXECUTE, ad-hoc signed; the board's MTLHeap test)
   - <dir>/msaa-probe                                (ARCH MH_EXECUTE, ad-hoc signed; the 4x
                                                      MSAA render-and-resolve test)
+  - <dir>/float-probe                               (ARCH MH_EXECUTE, ad-hoc signed; what the
+                                                     GPU answers for NaN, infinities, zeros and
+                                                     tiny numbers)
 
 Requires Xcode with the MacOSX SDK and Metal toolchain (`xcrun --sdk macosx`).
 EOF
@@ -95,6 +98,7 @@ PLIST_SRC="$METAL_SRC_DIR/Info-macos.plist"
 PROBE_SRC="$METAL_SRC_DIR/dtv_metal_probe.m"
 HEAP_PROBE_SRC="$METAL_SRC_DIR/tests/heap_probe.m"
 MSAA_PROBE_SRC="$METAL_SRC_DIR/tests/msaa_probe.m"
+FLOAT_PROBE_SRC="$METAL_SRC_DIR/tests/float_probe.m"
 
 OUT_DIR="$ROOT/build/gpu/$OUT_NAME"
 BUNDLE_DIR="$OUT_DIR/DtvMetal.bundle"
@@ -104,6 +108,7 @@ BUNDLE_PLIST="$CONTENTS_DIR/Info.plist"
 PROBE_BIN="$OUT_DIR/dtv-metal-probe"
 HEAP_PROBE_BIN="$OUT_DIR/heap-probe"
 MSAA_PROBE_BIN="$OUT_DIR/msaa-probe"
+FLOAT_PROBE_BIN="$OUT_DIR/float-probe"
 
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 CLANG="$(xcrun --sdk macosx -f clang)"
@@ -232,8 +237,26 @@ echo "==> Building $MSAA_PROBE_BIN (macOS $ARCH MH_EXECUTE)"
 echo "==> Signing $MSAA_PROBE_BIN"
 codesign --force --sign - "$MSAA_PROBE_BIN"
 
+# 6. Build float-probe (MH_EXECUTE): what the GPU answers for NaN, infinities, zeros and tiny
+#    numbers (tools/gpu/metal/tests/float_probe.m). Same -target as the bundle, so --arch arm64e
+#    writes the arm64e slice the board's userland runs. It needs only Foundation and Metal: it
+#    talks to the device through the public protocol, exactly as an application does, and it runs
+#    against whichever device the machine answers (DtvMetalDevice on the board, Apple's own GPU
+#    on a Mac). --source prints its shader and exits before any Metal call.
+echo "==> Building $FLOAT_PROBE_BIN (macOS $ARCH MH_EXECUTE)"
+"$CLANG" "${MACOS_OBJC_FLAGS[@]}" \
+	-framework Foundation \
+	-framework Metal \
+	-lobjc \
+	"$FLOAT_PROBE_SRC" \
+	-o "$FLOAT_PROBE_BIN"
+
+echo "==> Signing $FLOAT_PROBE_BIN"
+codesign --force --sign - "$FLOAT_PROBE_BIN"
+
 echo "==> Produced:"
 echo "    $BUNDLE_DIR"
 echo "    $PROBE_BIN"
 echo "    $HEAP_PROBE_BIN"
 echo "    $MSAA_PROBE_BIN"
+echo "    $FLOAT_PROBE_BIN"

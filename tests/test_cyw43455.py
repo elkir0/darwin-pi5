@@ -54,6 +54,7 @@ EXPECTED_CASES = [
     "== identify: the host, the pins, the card and the chip",
     "== no firmware in the payload: the driver stops cleanly",
     "== the firmware up, a scan, the table and the lines",
+    "== a scan under dtvquiet: one line with the count, no bss line",
     "== the data path: twenty frames out, three in",
     "== a glommed superframe",
     "== a truncated frame",

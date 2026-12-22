@@ -136,7 +136,7 @@ def test_plug_in_counts_nanoseconds_not_ticks() -> None:
         r"\brw_stats_(?:run|hash|compile|copy_in|copy_out|draw|setup|finish|texture|away)\([^;]*;",
         source,
     )
-    assert len(calls) == 13, calls
+    assert len(calls) == 15, calls
     for call in calls:
         assert (
             "rw_stats_ns_since(" in call

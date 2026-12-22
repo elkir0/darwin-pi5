@@ -295,6 +295,9 @@ int main(void)
 	int fd = dtvdrm_open();
 	check(fd >= 0, "dtvdrm_open returns non-negative fd");
 	check(g_fake.open_calls == 1, "dtvdrm_open calls service_open once");
+	check(g_fake.last_selector == DTV_V3D_SEL_WAIT_SEQ && g_fake.last_scalar_cnt == 2u &&
+		  g_fake.last_scalars[0] == 0u && g_fake.last_scalars[1] == 0u,
+	      "dtvdrm_open probes the job queue with WAIT_SEQ(0, 0)");
 	check(strcmp(g_fake.last_service_class, DTV_V3D_SERVICE_CLASS) == 0,
 	      "dtvdrm_open matches DtvV3D class");
 	check(g_fake.last_connect_type == DTV_V3D_CONNECT_TYPE,
@@ -415,13 +418,10 @@ int main(void)
 	    .pad = 0u,
 	    .timeout_ns = 1000000000ULL,
 	};
-	struct drm_v3d_wait_bo wbo_orig = wbo;
+	int calls_before_wait = g_fake.method_calls;
 	check(drmIoctl(fd, DRM_IOCTL_V3D_WAIT_BO, &wbo) == 0, "WAIT_BO succeeds");
-	check(g_fake.last_selector == DTV_V3D_SEL_WAIT_BO, "WAIT_BO maps to DTV_V3D_SEL_WAIT_BO");
-	check(g_fake.last_in_struct_cnt == sizeof(wbo) &&
-		  memcmp(g_fake.last_in_struct, &wbo_orig, sizeof(wbo)) == 0,
-	      "WAIT_BO passes input struct unchanged");
-	check(wbo.timeout_ns == 0, "WAIT_BO copies output struct back");
+	check(g_fake.method_calls == calls_before_wait,
+	      "WAIT_BO makes no kernel call when the kernel has no job queue");
 
 	/* 7. DRM_IOCTL_V3D_MMAP_BO + dtvdrm_mmap + dtvdrm_munmap. */
 	int calls_before_mmap_bo = g_fake.method_calls;
@@ -712,7 +712,7 @@ int main(void)
 
 	g_fake.next_method_kr = FAKE_IORETURN_IO_ERROR;
 	errno = 0;
-	check(drmIoctl(fd, DRM_IOCTL_V3D_WAIT_BO, &wbo) == -1 && errno == EIO,
+	check(drmIoctl(fd, DRM_IOCTL_V3D_GET_PARAM, &gp) == -1 && errno == EIO,
 	      "other IOReturn maps to -1 / EIO");
 
 	g_fake.next_open_kr = FAKE_IORETURN_NO_DEVICE;

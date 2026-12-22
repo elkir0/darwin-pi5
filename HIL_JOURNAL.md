@@ -1204,3 +1204,25 @@ Grapher held 7,800 handles; the causes and the four corrections are in `docs/res
   of the code, and the tests of that code now run where the window server cannot be reached.
 - `locationd` crashed at the start of some boots, as earlier. No panic but the known "Halt/Restart Timed Out" of two shutdowns
   (`-105`, `-107`), no GPU fault.
+
+## 2026-12-21 23:05 to 2026-12-22 AST — the night of daily use: the web through a relay, the GPU's queue, an endurance
+
+All sets are netboot sets on the same SSD (macOS 27.2.1 from the USB SSD, four cores at 2.4 GHz, 1920x1080 on HDMI). The Pi's
+clock shows four hours less than the bench's.
+
+| Set | Log (`logs/uart_…`) | Kernel, prelink | What it was for | What it showed |
+|---|---|---|---|---|
+| `m27-hw-111` | `20261221-230530` | w55, `g1-hw59` | the figures of the start | moved window 44 to 48 images a second; translucent boxes 6.5; CSS animation 42 to 44 (earlier the same evening); Toroid 1.0 to 1.4; Chess aborted on this set |
+| `m27-hw-114` | `20261221-234631` | w56, `g1-hw60` | GPU handles and memory kept for WindowServer | five attacks refused, the same WindowServer after them; renamed textures and direct reading: boxes 14, Toroid 3.3 |
+| `m27-hw-115` | `20261222-001314` | w58, `g1-hw62` | the bench's loop, the relay | the loop lives through the death of WindowServer; the fault was a TFTP server that mixes files while a transfer is left open |
+| `m27-hw-116` | `20261222-003036` | " | the daily profile's audio, no program named | one output, HDMI by default; Safari, Grapher, Chess and Preview open with `dtvmetal_auto=31` |
+| `m27-hw-117` | `20261222-004718` | w59, `g1-hw63` | ten web sites, three bad certificates | all shown, all refused; **the root disk left one read without an answer for 5 s** (00:52) and WebKit died; SecurityAgent dies every 15 s at the login window |
+| `m27-hw-118` | `20261222-010417` | " | the last change of a window | shown 3 times of 3 (0 to 2 before); the moved window falls to 23 |
+| `m27-hw-119` | `20261222-011634` | " | the GPU's queue and the fence | boxes 17, Toroid 4.3; 34 minutes of mixed use, 277,499 GPU jobs, none failed; the login window is drawn after WindowServer's death |
+| `m27-hw-120` | `20261222-015337`, `-020132` | w60, `g1-hw65` | the GPU's write-back, the pace of the frames | moved window 27 (pace alone), then 50 to 55 with both; Chess 243 and 251 images in 40 s; boxes 20 to 23; CSS 43 to 45; Toroid 4.3 |
+| `m27-hw-120m` | `20261222-021624` | w61, `g1-hw66` | the `minimal` profile, no argument added; the USB recovery | the desktop, six applications open; no OpenGL and no HDMI sound, as the profile says |
+| `m27-hw-121` | `20261222-022255` | " | the `daily` profile, no argument added | **a black screen**: the loader found no framebuffer in the firmware's log (one boot in 256, mended) |
+| `m27-hw-122` | `20261222-023026` | " | the same candidate with the mended loader | the desktop; the volume, the HDMI output and the proxy kept over the restart; six applications; WebGL 58.9 images a second; Wikipedia through the relay in 8 s; then 23 minutes of mixed use, 6 rounds, 377,320 GPU jobs, none failed; boxes 21.5 to 23.5, Chess 248, the moved window 26 to 30 with the glass windows of the run still open |
+| " | `20261222-030648` | " | the same, a fresh desktop | the moved window 49 to 55, with moments at 30; Chess 237 |
+| " | `20261222-031503` | " | the module before the last one (`gpuout1`), a check | about nine minutes lost: the figures of Chess had been read as those of the moved window, and the last module (`gpuout2`) was wrongly suspected; it was put back |
+| " | `20261222-031942` | " | **the endurance**: the `daily` profile, no argument added, begun at 03:23 for 8 h 30 | read at 06:34, still running: 3 h 10, 49 rounds of six applications, Grapher, WebGL, CSS, two sites, the HDMI sound and a moved window; 2.8 million GPU jobs, none failed; no panic, no crash report, the same WindowServer; at most 58.7 °C; memory and GPU handles level. The judge says BAD for one count, the processes: 529 before macOS quit its idle services in the fourth round, 283 after, then 344, 351, 357 and 362, slower each hour. How it ends is in the log |

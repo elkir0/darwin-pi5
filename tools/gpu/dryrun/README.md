@@ -12,6 +12,15 @@ command lists and tile memory lie in BOs, and every BO it names exists.
 It shows what Mesa compiled and what the GPU would be told, not whether the picture is right.
 A fault of the MMU, the caches, the timing or our kernel driver is still seen only on the board.
 
+## A queue of jobs
+
+`DTV_FAKE_QUEUE` gives the fake kernel the board's queue of jobs (`dtvgpu_queue=1`): with `1` a job
+ends a little later on another thread (`DTV_FAKE_SEED` chooses the delays), with `2` only when
+somebody waits for it. Until then the memory of its BOs is out of the processor's reach, and the
+program stops with a line that names the BO touched too early (`DTV_FAKE_READS=1`: only for a
+write, since the kernel is not told which BOs a job only reads). `tests/test_v3d_queue.py` drives
+`libdtv-air` that way.
+
 ## Build and use
 
 ```sh

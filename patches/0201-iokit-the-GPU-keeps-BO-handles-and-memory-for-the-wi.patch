@@ -1,0 +1,571 @@
+From a875f61ceaee863aec2de6d68d41c9cf0f517abe Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 21 Dec 2026 23:18:43 -0400
+Subject: [PATCH] iokit: the GPU keeps BO handles and memory for the window
+ server (dtvgpu_reserve=N, dtvgpu_mem=M, macOS route)
+
+One program could take the last of the 8,192 BO handles or all of the wired memory;
+WindowServer then aborts, and the desktop with it. With dtvgpu_reserve=N a creation or an
+import by any other client is refused (kIOReturnNoMemory) when fewer than N free handles
+would remain. With dtvgpu_mem=M the BOs of the other clients hold at most M MiB together
+and 3/4 of it for one, and none is created that would leave the kernel less than 192 MiB
+available. Both are off without the argument.
+
+The window server is the connection opened by the program WindowServer whose effective
+user is _windowserver (88), decided once. The decision is dtv_v3d_quota.h, without a
+kernel header, tested on the Mac.
+---
+ iokit/Kernel/arm/DtvV3D.cpp      | 261 ++++++++++++++++++++++++++++++-
+ iokit/Kernel/arm/dtv_v3d_quota.h | 117 ++++++++++++++
+ 2 files changed, 377 insertions(+), 1 deletion(-)
+ create mode 100644 iokit/Kernel/arm/dtv_v3d_quota.h
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 0bd162e..7701477 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -45,6 +45,7 @@
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #include <sys/errno.h>
+ #include <kern/locks.h> /* LCK_MTX_DECLARE: the surface ops registry's lock */
++#include <sys/kauth.h>
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #include <pexpert/arm/gicv2.h>
+ #include <pexpert/arm/protos.h>
+@@ -57,6 +58,9 @@
+ #include "DtvSurface.h"
+ #include "dtv_v3d_hw.h"
+ #include "dtv_v3d_kernel.h"
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include "dtv_v3d_quota.h"
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #if !defined(DARWIN_TV_KEXT_ABI_MACOSX) /* the macOS route's is in dtv_v3d_hw.h */
+ #define DTV_V3D_MAX_BOS             1024u
+@@ -321,6 +325,14 @@ extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
+  * ppnum_t is uint32_t (osfmk/mach/vm_types.h:77).
+  */
+ extern "C" boolean_t pmap_valid_page(uint32_t pn);
++
++/*
++ * bsd/kern/kern_memorystatus.c (sys/kern_memorystatus_xnu.h, not on this component's
++ * include paths): the pages the VM could give now, those free and those of files it can
++ * drop, as jetsam counts them. vm_page_free_count alone is always low once the file cache
++ * is warm. UINT32_MAX before the first count.
++ */
++extern "C" uint32_t memorystatus_get_available_page_count(void);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ static const struct dtv_v3d_ops dtv_v3d_kern_ops = {
+@@ -729,6 +741,111 @@ dtv_v3d_log_bo_full(uint32_t held)
+ 	    DTV_V3D_MAX_BOS - DTV_V3D_FIRST_CLIENT_HANDLE, last ? " (then quiet)" : "");
+ }
+ 
++/*
++ * The limits of a program (dtvgpu_reserve=N handles kept for the window server, dtvgpu_mem=M
++ * MiB for the others together; both off without the argument), and what each connection holds.
++ * The decision is dtv_v3d_quota.h's; all of it under fBoLock.
++ *
++ * A BO is accounted at its slot of the table: from its admission until FREE_BO, or the close
++ * of the connection, which the death of the process brings about (clientDied). The memory may
++ * outlive the slot: clientMemoryForType() hands the descriptor to a mapping, and IOUserClient
++ * keeps every mapping made through IOConnectMapMemory64() in a set of its own until
++ * IOConnectUnmapMemory64() or its free(). So a program that frees its BOs and keeps them
++ * mapped pins wired memory counted nowhere here (only the floor of dtvgpu_mem sees it), and a
++ * dead one pins its mappings from the close of its connection to the last reference on it, a
++ * moment later.  A connection whose port another program holds does not close: its BOs stay
++ * in the table, and counted.
++ */
++struct dtv_v3d_client {
++	struct dtv_v3d_quota_client quota;
++	bool                        refusal_logged;
++};
++
++/* A refusal, as it was under fBoLock, for its line once the lock is released. */
++struct dtv_v3d_refusal {
++	enum dtv_v3d_quota_answer why;
++	bool                      log;     /* the first one of this connection */
++	uint32_t                  handles; /* what the connection holds */
++	uint64_t                  bytes;
++};
++
++static struct dtv_v3d_quota dtv_v3d_quota_state;
++static volatile SInt32 dtv_v3d_quota_logged;
++static volatile SInt32 dtv_v3d_window_server_logged;
++
++static struct dtv_v3d_client *dtv_v3d_client_of(DtvV3DUserClient *client);
++
++/* The memory behind a BO of size bytes: whole pages of the kernel, 16 KiB each. */
++static uint64_t
++dtv_v3d_wired_bytes(uint64_t size)
++{
++	return (size + page_size - 1) & ~(uint64_t)(page_size - 1);
++}
++
++/* One more BO for client, bytes 0 for an import: counted, or refused. fBoLock held. */
++static bool
++dtv_v3d_admit(DtvV3DUserClient *client, uint64_t bytes, struct dtv_v3d_refusal *refusal)
++{
++	struct dtv_v3d_client *c = dtv_v3d_client_of(client);
++
++	refusal->why = dtv_v3d_quota_admit(&dtv_v3d_quota_state, &c->quota, bytes,
++	    (uint64_t)memorystatus_get_available_page_count() * page_size);
++	refusal->log = false;
++	if (refusal->why != DTV_V3D_QUOTA_OK) {
++		refusal->log = !c->refusal_logged;
++		refusal->handles = c->quota.handles;
++		refusal->bytes = c->quota.bytes;
++		c->refusal_logged = true;
++	}
++	return refusal->why == DTV_V3D_QUOTA_OK;
++}
++
++/* An admission that made no BO is given back. fBoLock held. */
++static void
++dtv_v3d_unadmit(DtvV3DUserClient *client, uint64_t bytes)
++{
++	dtv_v3d_quota_release(&dtv_v3d_quota_state, &dtv_v3d_client_of(client)->quota, bytes);
++}
++
++/* The BO of a slot leaves the table: its owner's count. fBoLock held, the slot still whole. */
++static void
++dtv_v3d_uncount(const struct dtv_v3d_bo *slot)
++{
++	dtv_v3d_unadmit(slot->owner, slot->is_import ? 0 : dtv_v3d_wired_bytes(slot->size));
++}
++
++static void
++dtv_v3d_log_quota(const struct dtv_v3d_refusal *refusal)
++{
++	char name[24];
++	bool last = false;
++	const char *why;
++
++	if (!refusal->log || !dtv_v3d_may_log(&dtv_v3d_quota_logged, &last)) {
++		return;
++	}
++	switch (refusal->why) {
++	case DTV_V3D_QUOTA_HANDLES:
++		why = "the handles left are the window server's (dtvgpu_reserve)";
++		break;
++	case DTV_V3D_QUOTA_MEM_CLIENT:
++		why = "it would hold more than 3/4 of dtvgpu_mem";
++		break;
++	case DTV_V3D_QUOTA_MEM_ALL:
++		why = "the programs would hold more than dtvgpu_mem";
++		break;
++	case DTV_V3D_QUOTA_FLOOR:
++	case DTV_V3D_QUOTA_OK:
++	default:
++		why = "the kernel is short of memory (dtvgpu_mem)";
++		break;
++	}
++	proc_selfname(name, (int)sizeof(name));
++	IOLog("dtv gpu: a BO refused to %s (pid %d), which holds %u BOs and %llu KiB: %s%s\n",
++	    name, proc_selfpid(), refusal->handles, (unsigned long long)(refusal->bytes >> 10),
++	    why, last ? " (then quiet)" : "");
++}
++
+ /*
+  * The first MMU violation of a submission by client, placed: in a BO of the table
+  * (which, whose, named by the job or not), else in a BO freed lately (how long
+@@ -981,6 +1098,7 @@ class DtvV3D : public IOService
+ 	bool findImportLocked(DtvV3DUserClient *client, DtvSurface *surface,
+ 	    struct dtv_v3d_import_surface *req);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	IOReturn createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args);
+ 	uint32_t findAppleImportLocked(DtvV3DUserClient *client, uint32_t surface_id);
+ 	IOReturn importAppleSurface(DtvV3DUserClient *client,
+ 	    struct dtv_v3d_import_surface *req);
+@@ -995,7 +1113,12 @@ class DtvV3D : public IOService
+ 	void free(void) APPLE_KEXT_OVERRIDE;
+ 
+ 	IOReturn getParam(struct drm_v3d_get_param *param);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	IOReturn createCountedBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args);
++	void checkEmptied(DtvV3DUserClient *client);
++#else
+ 	IOReturn createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOReturn importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *req);
+ 	IOReturn freeBO(DtvV3DUserClient *client, uint32_t handle);
+ 	IOReturn getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args);
+@@ -1191,6 +1314,20 @@ DtvV3D::start(IOService *provider)
+ 	dtv_v3d_bo_count = 0;
+ 	dtv_v3d_bo_lowest = DTV_V3D_FIRST_CLIENT_HANDLE;
+ 	dtv_v3d_bo_mark = DTV_V3D_BO_FIRST_MARK;
++	{
++		uint32_t reserve = 0;
++		uint32_t mem_mib = 0;
++		PE_parse_boot_argn("dtvgpu_reserve", &reserve, sizeof(reserve));
++		PE_parse_boot_argn("dtvgpu_mem", &mem_mib, sizeof(mem_mib));
++		dtv_v3d_quota_init(&dtv_v3d_quota_state,
++		    DTV_V3D_MAX_BOS - DTV_V3D_FIRST_CLIENT_HANDLE, reserve, mem_mib);
++		if (reserve != 0 || mem_mib != 0) {
++			IOLog("dtv gpu: %u of %u BO handles kept for the window server "
++			    "(dtvgpu_reserve), %u MiB of BOs for the other programs "
++			    "(dtvgpu_mem, 0: no limit)\n", dtv_v3d_quota_state.reserve,
++			    dtv_v3d_quota_state.capacity, mem_mib);
++		}
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	fHasFb = false;
+ 	bzero(&fFbInfo, sizeof(fFbInfo));
+@@ -1473,6 +1610,49 @@ DtvV3D::createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
+ 	return kIOReturnSuccess;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * createBO() within the limits of a program: refused before any memory is allocated, and
++ * counted while it is made.
++ */
++IOReturn
++DtvV3D::createCountedBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
++{
++	const uint64_t bytes = dtv_v3d_wired_bytes(args->size);
++	struct dtv_v3d_refusal refusal;
++	bool admitted;
++	IOReturn ret;
++
++	IOLockLock(fBoLock);
++	admitted = dtv_v3d_admit(client, bytes, &refusal);
++	IOLockUnlock(fBoLock);
++	if (!admitted) {
++		dtv_v3d_log_quota(&refusal);
++		return kIOReturnNoMemory;
++	}
++	ret = createBO(client, args);
++	if (ret != kIOReturnSuccess) {
++		IOLockLock(fBoLock);
++		dtv_v3d_unadmit(client, bytes);
++		IOLockUnlock(fBoLock);
++	}
++	return ret;
++}
++
++/* A connection that is gone holds nothing: a line if the account says otherwise. */
++void
++DtvV3D::checkEmptied(DtvV3DUserClient *client)
++{
++	const struct dtv_v3d_quota_client *q = &dtv_v3d_client_of(client)->quota;
++	bool last = false;
++
++	if ((q->handles != 0 || q->bytes != 0) && dtv_v3d_may_log(&dtv_v3d_quota_logged, &last)) {
++		IOLog("dtv gpu: BUG: a closed connection still counts %u BOs and %llu bytes%s\n",
++		    q->handles, (unsigned long long)q->bytes, last ? " (then quiet)" : "");
++	}
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ /* The import of surface by client, if it holds one: its handle, offset and size in req. */
+ bool
+ DtvV3D::findImportLocked(DtvV3DUserClient *client, DtvSurface *surface,
+@@ -1509,6 +1689,9 @@ DtvV3D::importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *r
+ 	uint32_t gpu_offset = 0;
+ 	bool existing;
+ 	int rc = DTV_V3D_OK;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	struct dtv_v3d_refusal refusal = {};
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	if (req->pad != 0) {
+ 		dtv_v3d_log_refusal(req->surface_id, "pad is not zero");
+@@ -1596,8 +1779,18 @@ DtvV3D::importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *r
+ 			}
+ 		}
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (handle != 0 && !dtv_v3d_admit(client, 0, &refusal)) {
++		handle = 0;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (handle != 0) {
+ 		rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, pfns, npages, &gpu_offset);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (rc != DTV_V3D_OK) {
++			dtv_v3d_unadmit(client, 0);
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		if (rc == DTV_V3D_OK) {
+ 			struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[handle];
+ 			md->retain();
+@@ -1636,6 +1829,9 @@ DtvV3D::importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *r
+ 	}
+ 	if (handle == 0) {
+ 		surface->release();
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		dtv_v3d_log_quota(&refusal);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		dtv_v3d_log_refusal(req->surface_id, "no free BO handle");
+ 		return kIOReturnNoMemory;
+ 	}
+@@ -1700,6 +1896,7 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ 		(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state, slot->gpu_offset, slot->npages);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		dtv_v3d_note_freed(slot, handle, true);
++		dtv_v3d_uncount(slot);
+ 		if (slot->apple_ops != NULL) {
+ 			/* An Apple IOSurface: drop() gives it back and releases its
+ 			 * descriptor, so the kernel does not release slot->memory. */
+@@ -2658,6 +2855,7 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 				    slot->gpu_offset, slot->npages);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 				dtv_v3d_note_freed(slot, h, false);
++				dtv_v3d_uncount(slot);
+ 				if (slot->apple_ops != NULL) {
+ 					apple_ops = slot->apple_ops;
+ 					apple = slot->apple;
+@@ -2748,6 +2946,9 @@ class DtvV3DUserClient : public IOUserClient
+ 	DtvV3D *fService;
+ 
+       public:
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	struct dtv_v3d_client fClient; /* under the service's fBoLock */
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	bool initWithTask(task_t owningTask, void *securityID,
+ 	    UInt32 type) APPLE_KEXT_OVERRIDE;
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -2762,6 +2963,44 @@ class DtvV3DUserClient : public IOUserClient
+ 
+ OSDefineMetaClassAndStructors(DtvV3DUserClient, IOUserClient);
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++static struct dtv_v3d_client *
++dtv_v3d_client_of(DtvV3DUserClient *client)
++{
++	return &client->fClient;
++}
++
++/*
++ * Who opens the connection, decided once: the window server is the program of that name
++ * whose EFFECTIVE user is _windowserver, which a program cannot take by renaming itself.
++ * IOServiceOpen() refuses an owning task that is not the caller's.
++ */
++static void
++dtv_v3d_client_open(struct dtv_v3d_client *c, task_t task)
++{
++	proc_t p = (proc_t)get_bsdtask_info(task);
++	kauth_cred_t cred;
++	uid_t uid;
++	bool last = false;
++
++	bzero(c, sizeof(*c));
++	if (p == NULL) {
++		return;
++	}
++	cred = kauth_cred_proc_ref(p);
++	uid = kauth_cred_getuid(cred);
++	kauth_cred_unref(&cred);
++	c->quota.window_server = dtv_v3d_quota_is_window_server(proc_best_name(p), uid);
++	if ((dtv_v3d_quota_state.reserve != 0 || dtv_v3d_quota_state.mem_limit != 0) &&
++	    strcmp(proc_best_name(p), DTV_V3D_WINDOW_SERVER_NAME) == 0 &&
++	    dtv_v3d_may_log(&dtv_v3d_window_server_logged, &last)) {
++		IOLog("dtv gpu: %s (pid %d, effective uid %u) is %sthe window server%s\n",
++		    proc_best_name(p), proc_pid(p), uid, c->quota.window_server ? "" : "NOT ",
++		    last ? " (then quiet)" : "");
++	}
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ bool
+ DtvV3DUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+@@ -2772,6 +3011,9 @@ DtvV3DUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ 		return false;
+ 	}
+ 	fService = NULL;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_v3d_client_open(&fClient, owningTask);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return true;
+ }
+ 
+@@ -2803,6 +3045,9 @@ DtvV3DUserClient::free(void)
+ {
+ 	if (fService != NULL) {
+ 		fService->releaseClientBOs(this);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		fService->checkEmptied(this);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		fService = NULL;
+ 	}
+ 	IOUserClient::free();
+@@ -2860,7 +3105,11 @@ DtvV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 		if (ret != kIOReturnSuccess) {
+ 			return ret;
+ 		}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		ret = fService->createCountedBO(this, &req);
++#else
+ 		ret = fService->createBO(this, &req);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		if (ret != kIOReturnSuccess) {
+ 			return ret;
+ 		}
+@@ -3014,6 +3263,7 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 	uint32_t gpu_offset = 0;
+ 	uint32_t existing = 0;
+ 	uint32_t mark = 0;
++	struct dtv_v3d_refusal refusal = {};
+ 	bool held = false;
+ 	bool cached = true;
+ 	int rc = DTV_V3D_OK;
+@@ -3100,7 +3350,9 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 		req->offset = slot->gpu_offset;
+ 		req->size = slot->size;
+ 	} else {
+-		handle = dtv_v3d_bo_find_free();
++		if (dtv_v3d_admit(client, 0, &refusal)) {
++			handle = dtv_v3d_bo_find_free();
++		}
+ 		if (handle != 0u) {
+ 			rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, pfns, npages, &gpu_offset);
+ 			if (rc == DTV_V3D_OK) {
+@@ -3125,6 +3377,9 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 				mark = dtv_v3d_bo_taken(handle);
+ 			}
+ 		}
++		if (held && refusal.why == DTV_V3D_QUOTA_OK) {
++			dtv_v3d_unadmit(client, 0); /* admitted, and in no slot */
++		}
+ 	}
+ 	IOLockUnlock(fBoLock);
+ 	dtv_v3d_log_bo_mark(mark);
+@@ -3144,6 +3399,10 @@ out:
+ 	if (existing != 0u) {
+ 		return kIOReturnSuccess;
+ 	}
++	if (refusal.why != DTV_V3D_QUOTA_OK) {
++		dtv_v3d_log_quota(&refusal);
++		return kIOReturnNoMemory;
++	}
+ 	if (handle == 0u) {
+ 		dtv_v3d_log_refusal(req->surface_id, "no free BO handle");
+ 		return kIOReturnNoMemory;
+diff --git a/iokit/Kernel/arm/dtv_v3d_quota.h b/iokit/Kernel/arm/dtv_v3d_quota.h
+new file mode 100644
+index 0000000..f669390
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_v3d_quota.h
+@@ -0,0 +1,117 @@
++/*
++ * What a program may take of the GPU's BO handles and memory, so that the window server can
++ * always take its own (boot arguments dtvgpu_reserve and dtvgpu_mem of DtvV3D.cpp, the macOS
++ * route only). When WindowServer is refused a BO it aborts, and the session with it.
++ *
++ * The decision alone: no kernel header, no lock and no log, so that
++ * tests/dtv_v3d_quota_host.c runs it on the Mac. The caller serializes every call.
++ *
++ * A BO is counted when it is admitted, BEFORE its memory is allocated: threads that create
++ * at once cannot pass a limit together. Each admission is given back once, with the same
++ * bytes, by dtv_v3d_quota_release(): when the creation fails, or when the BO leaves the table.
++ *
++ * What the reserve promises: the clients that are not the window server never hold more than
++ * capacity - reserve handles, so the window server can always hold `reserve` of them.
++ */
++
++#ifndef DTV_V3D_QUOTA_H
++#define DTV_V3D_QUOTA_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++
++#define DTV_V3D_WINDOW_SERVER_NAME "WindowServer"
++#define DTV_V3D_WINDOW_SERVER_UID  88u /* _windowserver, its effective user (docs/facts.md) */
++
++/*
++ * Under dtvgpu_mem, what a creation must leave available in the kernel. On this 4 GB board
++ * jetsam kills programs above the idle band from 4 % of the memory (164 MB) down, and cannot
++ * see which program a BO's wired memory belongs to: the refusal comes before.
++ */
++#define DTV_V3D_QUOTA_FLOOR_BYTES  (192ULL << 20)
++
++enum dtv_v3d_quota_answer {
++	DTV_V3D_QUOTA_OK = 0,
++	DTV_V3D_QUOTA_HANDLES,    /* the handles left are the window server's */
++	DTV_V3D_QUOTA_MEM_CLIENT, /* this client alone would hold more than 3/4 of the memory */
++	DTV_V3D_QUOTA_MEM_ALL,    /* the clients together would hold more than the memory */
++	DTV_V3D_QUOTA_FLOOR,      /* the kernel would be left with too little */
++};
++
++struct dtv_v3d_quota {
++	uint32_t capacity;  /* the handles there are for clients */
++	uint32_t reserve;   /* those only the window server may take; 0: no limit */
++	uint64_t mem_limit; /* the bytes the other clients may hold together; 0: no limit */
++	uint32_t used;      /* the handles admitted, of every client */
++	uint64_t others;    /* the bytes admitted, of every client but the window server */
++};
++
++struct dtv_v3d_quota_client {
++	bool     window_server;
++	uint32_t handles;   /* its BOs, imports included */
++	uint64_t bytes;     /* the memory of those this service allocated; an import counts 0 */
++};
++
++/* Both: a program may give itself the name (proc_info), only root takes the user. */
++static inline bool
++dtv_v3d_quota_is_window_server(const char *name, uint32_t euid)
++{
++	return euid == DTV_V3D_WINDOW_SERVER_UID && strcmp(name, DTV_V3D_WINDOW_SERVER_NAME) == 0;
++}
++
++/* A reserve of every handle there is or more would leave none to the programs: it is off. */
++static inline void
++dtv_v3d_quota_init(struct dtv_v3d_quota *q, uint32_t capacity, uint32_t reserve,
++    uint32_t mem_mib)
++{
++	memset(q, 0, sizeof(*q));
++	q->capacity = capacity;
++	q->reserve = reserve < capacity ? reserve : 0u;
++	q->mem_limit = (uint64_t)mem_mib << 20;
++}
++
++/*
++ * One more BO of `bytes` for client c (0 for an import): counted and OK, or refused and
++ * nothing counted. `available` is the memory the kernel could still give, in bytes.
++ */
++static inline enum dtv_v3d_quota_answer
++dtv_v3d_quota_admit(struct dtv_v3d_quota *q, struct dtv_v3d_quota_client *c, uint64_t bytes,
++    uint64_t available)
++{
++	if (!c->window_server) {
++		if (q->reserve != 0u && q->used + q->reserve >= q->capacity) {
++			return DTV_V3D_QUOTA_HANDLES;
++		}
++		if (q->mem_limit != 0u && bytes != 0u) {
++			if (c->bytes + bytes > q->mem_limit / 4u * 3u) {
++				return DTV_V3D_QUOTA_MEM_CLIENT;
++			}
++			if (q->others + bytes > q->mem_limit) {
++				return DTV_V3D_QUOTA_MEM_ALL;
++			}
++			if (available < bytes + DTV_V3D_QUOTA_FLOOR_BYTES) {
++				return DTV_V3D_QUOTA_FLOOR;
++			}
++		}
++		q->others += bytes;
++	}
++	q->used++;
++	c->handles++;
++	c->bytes += bytes;
++	return DTV_V3D_QUOTA_OK;
++}
++
++/* A BO admitted with `bytes` is gone, or was never made. */
++static inline void
++dtv_v3d_quota_release(struct dtv_v3d_quota *q, struct dtv_v3d_quota_client *c, uint64_t bytes)
++{
++	if (!c->window_server) {
++		q->others -= bytes;
++	}
++	q->used--;
++	c->handles--;
++	c->bytes -= bytes;
++}
++
++#endif /* DTV_V3D_QUOTA_H */
+-- 
+2.52.0
+

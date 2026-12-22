@@ -1,0 +1,315 @@
+From 4c690d233ffbd19aea1b59cdf081fd3632ca0f5c Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 00:03:37 -0400
+Subject: [PATCH 206/206] iokit: what a second review of the GPU's queue,
+ limits and profile found (macOS route)
+
+- flushAppleImports() maintained the caches of a surface once for each time bo_handles[] names
+  it: now once a pass, by the mark flushImports() uses.
+- Programs that create BOs at once were each admitted down to the 192 MiB floor of dtvgpu_mem,
+  the pages of the others not being taken yet: the bytes of the BOs being made are subtracted
+  from the available memory.
+- CREATE_BO with flags, no size or more than 256 MiB is kIOReturnBadArgument before the
+  admission, so that it takes neither the one log line of a refusal nor, with the queue, the
+  second of wait for freed BOs. (More than 256 MiB answered kIOReturnNoMemory.)
+- A submission the core refuses no longer reports the MMU violation of the job before.
+- dtvgpu_prof=1: the last return does not go back when two threads end out of order; the time
+  of a report begins at the first job even if that one failed (it began at the boot); an
+  interrupt stamped after the thread saw the end is not taken for it, which made binwake and
+  renderwake wrap; no_irq is written with the profile on and by the core's jobs only (a
+  present's thread added 0 to it beside them, which could lose one).
+---
+ iokit/Kernel/arm/DtvV3D.cpp      | 45 +++++++++++++++++++++++---------
+ iokit/Kernel/arm/dtv_v3d_hw.c    | 42 +++++++++++++++--------------
+ iokit/Kernel/arm/dtv_v3d_hw.h    |  4 +--
+ iokit/Kernel/arm/dtv_v3d_quota.h | 12 ++++++++-
+ 4 files changed, 68 insertions(+), 35 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 1752bda..2657b93 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -864,7 +864,8 @@ dtv_v3d_admit(DtvV3DUserClient *client, uint64_t bytes, struct dtv_v3d_refusal *
+ 	struct dtv_v3d_client *c = dtv_v3d_client_of(client);
+ 
+ 	refusal->why = dtv_v3d_quota_admit(&dtv_v3d_quota_state, &c->quota, bytes,
+-	    (uint64_t)memorystatus_get_available_page_count() * page_size);
++	    dtv_v3d_quota_left(&dtv_v3d_quota_state,
++	    (uint64_t)memorystatus_get_available_page_count() * page_size));
+ 	refusal->log = false;
+ 	if (refusal->why != DTV_V3D_QUOTA_OK) {
+ 		refusal->log = !c->refusal_logged;
+@@ -1227,6 +1228,7 @@ class DtvV3D : public IOService
+ 	uint64_t flushAppleImports(DtvV3DUserClient *client, const uint32_t *handles,
+ 	    uint32_t count, uint32_t *importsOut, bool after_job);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	void flushPass(void);
+ 	uint64_t flushImports(DtvV3DUserClient *client, const uint32_t *handles,
+ 	    uint32_t count, uint32_t *importsOut);
+ 	int runCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args,
+@@ -1837,7 +1839,7 @@ void
+ DtvV3D::countJob(int rc)
+ {
+ 	if (rc == DTV_V3D_ERR_INVAL || rc == DTV_V3D_ERR_UNSUPPORTED) {
+-		return; /* refused before it started: job_vios is the job's before */
++		return; /* refused before it started */
+ 	}
+ 	if (rc == DTV_V3D_ERR_TIMEOUT) {
+ 		fTimeouts++;
+@@ -1910,7 +1912,7 @@ DtvV3D::serializeProperties(OSSerialize *s) const
+ 
+ /*
+  * createBO() within the limits of a program: refused before any memory is allocated, and
+- * counted while it is made.
++ * counted while it is made. What no limit would let pass is a bad argument, not a refusal.
+  */
+ IOReturn
+ DtvV3D::createCountedBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args)
+@@ -1920,19 +1922,26 @@ DtvV3D::createCountedBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args
+ 	bool admitted;
+ 	IOReturn ret;
+ 
++	if (args->flags != 0 || args->size == 0 || args->size > DTV_V3D_MAX_BO_BYTES) {
++		return kIOReturnBadArgument;
++	}
+ 	IOLockLock(fBoLock);
+ 	admitted = dtv_v3d_admit(client, bytes, &refusal);
++	if (admitted) {
++		dtv_v3d_quota_state.making += bytes;
++	}
+ 	IOLockUnlock(fBoLock);
+ 	if (!admitted) {
+ 		dtv_v3d_log_quota(&refusal);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	ret = createBO(client, args);
++	IOLockLock(fBoLock);
++	dtv_v3d_quota_state.making -= bytes;
+ 	if (ret != kIOReturnSuccess) {
+-		IOLockLock(fBoLock);
+ 		dtv_v3d_unadmit(client, bytes);
+-		IOLockUnlock(fBoLock);
+ 	}
++	IOLockUnlock(fBoLock);
+ 	return ret;
+ }
+ 
+@@ -2301,6 +2310,20 @@ dtv_v3d_maintain(IOLock *bo_lock, const struct dtv_v3d_bo *slot, bool clean_only
+ }
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
++/* A cache maintenance pass begins: fFlushSeq is its number, which no slot carries yet.
++ * fJobLock and fBoLock held: no other begins before its end. */
++void
++DtvV3D::flushPass(void)
++{
++	if (++fFlushSeq == 0) {
++		/* The stamp wrapped: no slot may keep one that looks current. */
++		for (uint32_t h = 0; h < DTV_V3D_MAX_BOS; h++) {
++			dtv_v3d_bo_table[h].flush_seq = 0;
++		}
++		fFlushSeq = 1;
++	}
++}
++
+ /*
+  * One cache maintenance pass: clean and invalidate the data cache over every
+  * imported surface of client among handles[count], each once. Other handles
+@@ -2314,13 +2337,7 @@ DtvV3D::flushImports(DtvV3DUserClient *client, const uint32_t *handles, uint32_t
+ 	uint32_t imports = 0;
+ 
+ 	IOLockLock(fBoLock);
+-	if (++fFlushSeq == 0) {
+-		/* The stamp wrapped: no slot may keep one that looks current. */
+-		for (uint32_t h = 0; h < DTV_V3D_MAX_BOS; h++) {
+-			dtv_v3d_bo_table[h].flush_seq = 0;
+-		}
+-		fFlushSeq = 1;
+-	}
++	flushPass();
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		uint32_t h = handles[i];
+ 		if (h == 0 || h >= DTV_V3D_MAX_BOS) {
+@@ -2376,6 +2393,7 @@ DtvV3D::flushAppleImports(DtvV3DUserClient *client, const uint32_t *handles, uin
+ 	uint32_t imports = 0;
+ 
+ 	IOLockLock(fBoLock);
++	flushPass();
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		uint32_t h = handles[i];
+ 		if (h == 0 || h >= DTV_V3D_MAX_BOS) {
+@@ -2383,9 +2401,10 @@ DtvV3D::flushAppleImports(DtvV3DUserClient *client, const uint32_t *handles, uin
+ 		}
+ 		struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
+ 		if (!slot->in_use || !slot->is_import || slot->apple_ops == NULL ||
+-		    slot->owner != client) {
++		    slot->owner != client || slot->flush_seq == fFlushSeq) {
+ 			continue;
+ 		}
++		slot->flush_seq = fFlushSeq;
+ 		imports++;
+ 		if (after_job) {
+ 			/* The GPU wrote last: no line it may have fetched while the job
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 3607c9b..8d01483 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -844,10 +844,11 @@ static inline void
+ dtv_v3d_stage_done(struct dtv_v3d_hw *hw, struct dtv_v3d_stage *stage)
+ {
+ 	if (hw->prof_on) {
+-		const uint64_t irq = hw->irq_ticks; /* read first: never later than done */
++		const uint64_t irq = hw->irq_ticks;
+ 
+-		stage->irq = irq >= stage->start ? irq : 0u;
++		/* The handler stamps on another CPU: outside the run, it is no end of it. */
+ 		stage->done = dtv_v3d_stamp(hw);
++		stage->irq = irq >= stage->start && irq <= stage->done ? irq : 0u;
+ 	}
+ }
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+@@ -934,7 +935,9 @@ dtv_v3d_wait_irq(struct dtv_v3d_hw *hw, bool is_hub, uint32_t bits)
+ 	} else {
+ 		hw->wait_timeout++;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-		hw->prof.no_irq += is_hub ? 0u : 1u;
++		if (hw->prof_on && !is_hub) {
++			hw->prof.no_irq++;
++		}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
+ 
+@@ -1426,6 +1429,10 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* Before any refusal: a job refused is not told the violation of the one before. */
++	hw->job_vios = 0u;
++	hw->job_vio_id = 0u;
++	hw->job_vio_addr = 0u;
+ 	if (hw->prof_on) {
+ 		memset(&hw->prof, 0, sizeof(hw->prof));
+ 	}
+@@ -1445,11 +1452,6 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 
+ 	memset(&q57, 0, sizeof(q57));
+ 	hw->overflow_used = 0u;
+-#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	hw->job_vios = 0u;
+-	hw->job_vio_id = 0u;
+-	hw->job_vio_addr = 0u;
+-#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	start_us = hw->ops->now_us(hw->ctx);
+ 	deadline_us = start_us + (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL;
+ 	hw->last_bin_us = 0u;
+@@ -1811,6 +1813,10 @@ dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *ar
+ 	if (hw == NULL || !hw->started || args == NULL) {
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
++	hw->job_vios = 0u; /* as in dtv_v3d_hw_submit_cl() */
++	hw->job_vio_id = 0u;
++	hw->job_vio_addr = 0u;
++	hw->csd_last_us = 0u;
+ 	if (hw->prof_on) {
+ 		memset(&hw->prof, 0, sizeof(hw->prof));
+ 		hw->prof.csd = true;
+@@ -1828,11 +1834,6 @@ dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *ar
+ 		return DTV_V3D_ERR_UNSUPPORTED;
+ 	}
+ 
+-	hw->job_vios = 0u;
+-	hw->job_vio_id = 0u;
+-	hw->job_vio_addr = 0u;
+-	hw->csd_last_us = 0u;
+-
+ 	/* A 0 in a workgroup count is 65536 to the CSD, but no workgroup to Mesa: such
+ 	 * a dispatch is not started. L/drivers/gpu/drm/v3d/v3d_sched.c:396-404 */
+ 	if ((args->cfg[0] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT) == 0u ||
+@@ -1923,13 +1924,15 @@ dtv_v3d_prof_add(struct dtv_v3d_prof *p, const struct dtv_v3d_prof_job *j, uint6
+ 	uint64_t gap_from = p->last_exit;
+ 	uint32_t class = 0u;
+ 
+-	p->last_exit = j->exit;
+-	if (render->done == 0u) {
+-		return false;
++	if (j->exit > p->last_exit) { /* two threads may come here out of order */
++		p->last_exit = j->exit;
+ 	}
+-	if (gap_from == 0u) {
++	if (gap_from == 0u) { /* the first job: one that did not finish only ends */
+ 		gap_from = j->entry;
+-		p->since = j->entry;
++		p->since = render->done != 0u ? j->entry : j->exit;
++	}
++	if (render->done == 0u) {
++		return false;
+ 	}
+ 	if (j->entry > gap_from) { /* else another thread of the program was in a submission */
+ 		p->ticks[DTV_V3D_PROF_GAP] += j->entry - gap_from;
+@@ -1963,7 +1966,8 @@ dtv_v3d_prof_add(struct dtv_v3d_prof *p, const struct dtv_v3d_prof_job *j, uint6
+ 		class++;
+ 	}
+ 	p->hist[class]++;
+-	return p->cl + p->csd >= DTV_V3D_PROF_JOBS && j->exit - p->since >= ticks_50us * 100000u;
++	return p->cl + p->csd >= DTV_V3D_PROF_JOBS &&
++	    p->last_exit - p->since >= ticks_50us * 100000u;
+ }
+ 
+ void
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 06f04db..3bf618f 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -498,7 +498,7 @@ enum dtv_v3d_prof_step {
+ /* The jobs of one connection since its last report. */
+ struct dtv_v3d_prof {
+ 	uint64_t since;     /* where the first gap begins */
+-	uint64_t last_exit; /* the return of the last submission; 0 before the first */
++	uint64_t last_exit; /* the latest return of a submission; 0 before the first */
+ 	uint64_t ticks[DTV_V3D_PROF_STEPS];
+ 	uint64_t before_bytes;
+ 	uint64_t after_bytes;
+@@ -552,7 +552,7 @@ struct dtv_v3d_hw {
+ 	 * The MMU violations of the current submission, as dtv_v3d_check_hub_errors()
+ 	 * logs them: how many, and the first one's address and AXI client, for the
+ 	 * caller to say what the address was (DtvV3D::submitCL). Zeroed at the start
+-	 * of each dtv_v3d_hw_submit_cl().
++	 * of each submission, one that is refused included.
+ 	 */
+ 	uint32_t                  job_vios;
+ 	uint32_t                  job_vio_id;
+diff --git a/iokit/Kernel/arm/dtv_v3d_quota.h b/iokit/Kernel/arm/dtv_v3d_quota.h
+index c6d818b..64c2be5 100644
+--- a/iokit/Kernel/arm/dtv_v3d_quota.h
++++ b/iokit/Kernel/arm/dtv_v3d_quota.h
+@@ -45,6 +45,7 @@ struct dtv_v3d_quota {
+ 	uint64_t mem_limit; /* the bytes the other clients may hold together; 0: no limit */
+ 	uint32_t used;      /* the handles admitted, of every client */
+ 	uint64_t others;    /* the bytes admitted, of every client but the window server */
++	uint64_t making;    /* the bytes of the BOs being made, their pages not allocated yet */
+ };
+ 
+ struct dtv_v3d_quota_client {
+@@ -71,9 +72,18 @@ dtv_v3d_quota_init(struct dtv_v3d_quota *q, uint32_t capacity, uint32_t reserve,
+ 	q->mem_limit = (uint64_t)mem_mib << 20;
+ }
+ 
++/* What the kernel could still give once the BOs being made have their pages: threads that
++ * create at once would each be admitted down to the floor. */
++static inline uint64_t
++dtv_v3d_quota_left(const struct dtv_v3d_quota *q, uint64_t available)
++{
++	return available > q->making ? available - q->making : 0u;
++}
++
+ /*
+  * One more BO of `bytes` for client c (0 for an import): counted and OK, or refused and
+- * nothing counted. `available` is the memory the kernel could still give, in bytes.
++ * nothing counted. `available` is the memory the kernel could still give, in bytes
++ * (dtv_v3d_quota_left()).
+  */
+ static inline enum dtv_v3d_quota_answer
+ dtv_v3d_quota_admit(struct dtv_v3d_quota *q, struct dtv_v3d_quota_client *c, uint64_t bytes,
+-- 
+2.52.0
+

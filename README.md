@@ -28,7 +28,7 @@ If you know of an earlier one, open an issue and this sentence will change.
 Apple has not published macOS 27's kernel source. The newest tag is `xnu-12377.121.6`, the macOS 26 generation.
 This repository makes that kernel run macOS 27's userland on a board Apple never supported:
 
-- **185 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
+- **195 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
   explained in [`docs/patches.md`](docs/patches.md).
 - **A board configuration for the BCM2712**: GIC-400, the architectural timer, PL011, PCIe and the RP1, USB (xHCI), SD card,
   four cores by PSCI.
@@ -39,30 +39,30 @@ This repository makes that kernel run macOS 27's userland on a board Apple never
 
 Because it is source, you can read it, change it, add a `printf` and rebuild it in a couple of minutes on a Mac.
 
-## Where it stands (21 December 2026, night)
+## Where it stands (22 December 2026, morning)
 
 | | On a real Pi 5 (4 GB) |
 |---|---|
-| Boot to the desktop from a USB SSD | works, 4 to 5 minutes |
+| Boot to the desktop from a USB SSD | works, about 4 minutes, with one boot profile for daily use ([`docs/boot-profiles.md`](docs/boot-profiles.md)) |
 | Wallpaper, windows, text, shadows, Dock, glass | works, drawn by the GPU |
 | Clock and Control Center in the menu bar, icons of folders and disks | works |
 | Four cores | works |
 | USB keyboard and mouse | works |
-| Speed | the cores run at 1,500 to 2,400 MHz following the load (the firmware's minimum before 20 December); a moved window changes 45 to 48 times a second, in one test scene; at rest the processor is 85 to 95 % idle |
+| Speed | the cores run at 1,500 to 2,400 MHz following the load (the firmware's minimum before 20 December); a moved window changes 49 to 55 times a second on a fresh desktop, 26 to 30 with several glass windows open; at rest the processor is 85 to 95 % idle |
 | Ethernet | works, kept to the local network by a guard of ours |
 | Fan, power button, real-time clock | works; the clock is read, and written at a limited rate (the write was never tried on the board) |
 | Wi-Fi | hears the networks of both bands; **joining one is tested only against a fake card** |
 | NVMe | used under QEMU; **no disk tried on the board yet** |
-| Chess | works, drawn in 3D by the GPU, about 5 images a second during a game (it draws when its pieces move); a frame costs 28 ms of GPU time (32 before its shadow filter's loop was unrolled) |
+| Chess | works, drawn in 3D by the GPU, about 6 images a second during a game (it draws when its pieces move) |
 | Sensors, `diskutil`, speech voices | temperature and fan speed where macOS looks for them; disks are listed and mounted |
-| Apple's applications | Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor open and draw; Maps draws, without maps; QuickTime Player shows a movie it is given; Preview shows a PNG and a HEIC; OpenGL draws in a window on the GPU, for programs named at boot: Grapher shows its 3D and 2D documents, the heaviest tried at about one image a second |
-| The web | **works in part**: Safari opens and draws pages, a canvas animates at 60 images a second, JavaScript's floats and sorting take about 250 ms on our test page; whole-number arithmetic is slow, twice as fast as it was (one instruction the Pi's processor lacks, computed by the kernel); WebGL 1 and 2 draw, a simple animation at 58 images a second; a CSS animation of 24 boxes runs at 42 to 44 from a new Safari (about 1 before), translucent boxes at about 6; the first second is slow, while shaders compile ([`ROADMAP.md`](ROADMAP.md)) |
-| Resolutions | 1920x1080; behind a boot argument, five smaller sizes down to 1024x768, scaled by the display hardware (changed by a program; System Settings not tried) |
+| Apple's applications | Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor open and draw; Maps draws, without maps; QuickTime Player shows a movie it is given; Preview shows a PNG and a HEIC; OpenGL draws in a window on the GPU: Grapher shows its 3D and 2D documents, the heaviest tried at 4.3 images a second; no program has to be named at boot any more. Icons that macOS composes anew come out as noise |
+| The web | **works in part, and browsing freely is not safe**: Safari reaches only the sites of a list, through a relay ([`docs/web-access.md`](docs/web-access.md)); a canvas animates at 60 images a second, JavaScript's floats and sorting take about 250 ms on our test page; whole-number arithmetic is slow, twice as fast as it was (one instruction the Pi's processor lacks, computed by the kernel); WebGL 1 and 2 draw, a simple animation at 58 images a second; a CSS animation of 24 boxes runs at 43 to 45 from a new Safari, translucent boxes at 21 to 23 (about 6 before); the first second is slow, while shaders compile ([`ROADMAP.md`](ROADMAP.md)) |
+| Resolutions | 1920x1080, and five smaller sizes down to 1024x768, scaled by the display hardware (changed by a program; System Settings not tried) |
 | Metal features | heaps, texture views with a swizzle, and 4x MSAA (offered only to programs named at boot) |
-| Sound, Bluetooth, App Store, Apple ID | apps play on HDMI, 48 kHz stereo, behind a boot argument, and the volume acts (recorded by a capture dongle, not tried on a television yet); without it a silent output device; the rest not there |
+| Sound, Bluetooth, App Store, Apple ID | apps play on HDMI, 48 kHz stereo, when the screen says it has sound, and the volume acts (recorded by a capture dongle, not tried on a television yet); the rest not there |
 
 The drivers for the board's devices are recent, each behind a boot argument that is off by default
-([`kexts/README.md`](kexts/README.md)), and they have run on one board only. Boots last hours (three hours with six applications and Safari opened and quit in rounds), not days.
+([`kexts/README.md`](kexts/README.md)), and they have run on one board only. Boots last hours, not days: on 22 December, rounds of six applications, Safari, WebGL and sound had run for 3 h 10 without a crash or a GPU fault when they were read, and were still running.
 The journal of every run is [`HIL_JOURNAL.md`](HIL_JOURNAL.md), failures included.
 
 The captures are of 20 December (Safari, Chess) and 19 December (Spotlight, before the clock and the icons were there), with
@@ -94,7 +94,7 @@ Raspberry Pi 5 firmware
 | [`tools/`](tools/) | device tree, prelinker, PAC rewriter, root image, trust cache |
 | [`docs/`](docs/) | facts with their sources, open questions, decisions, research notes |
 | [`hil_tools/`](hil_tools/) | the bench: power, serial console, HDMI captures |
-| [`tests/`](tests/) | about 2,350 tests that run without a board |
+| [`tests/`](tests/) | about 2,900 tests that run without a board |
 
 ## Try it
 

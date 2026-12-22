@@ -450,6 +450,7 @@ bool
 DtvWiFi::start(IOService *provider)
 {
 	int enabled = 0;
+	int quiet = 0;
 
 	if (!PE_parse_boot_argn("dtvwifi", &enabled, sizeof(enabled)) || enabled != 1) {
 		return false; /* off by default: nothing is logged */
@@ -470,6 +471,12 @@ DtvWiFi::start(IOService *provider)
 			    "country is kept\n",
 			    country);
 		}
+	}
+	/* dtvquiet=1, off by default: read here in the shell and given to the core as config
+	 * (the core never calls the kernel); the kernel's own lines are osfmk/kern/dtv_quiet.c's.
+	 * A scan then logs one line with the count and no bss line. */
+	if (PE_parse_boot_argn("dtvquiet", &quiet, sizeof(quiet)) && quiet != 0) {
+		IOLog("dtv cyw43455: dtvquiet=1: one line per scan with the count, no bss line\n");
 	}
 
 	/* The core's state and buffers: plain kernel memory, no bus master reaches them (the
@@ -497,6 +504,7 @@ DtvWiFi::start(IOService *provider)
 		IOLog("dtv cyw43455: the core's buffers were refused\n");
 		return false;
 	}
+	fCore->quiet = quiet != 0; /* the config the shell read above, before the thread runs */
 	/* In the power plane, so that systemWillShutdown comes at a power off. */
 	joinPMtree(this);
 	setName("DtvWiFi");

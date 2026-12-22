@@ -1,0 +1,37 @@
+<!doctype html><meta charset=utf-8><title>bench: starting</title>
+<style>body{font:15px -apple-system;margin:16px;background:#fff;color:#111}#r{white-space:pre;font:14px Menlo;background:#f2f2f2;padding:10px;border-radius:8px}
+.b{width:60px;height:60px;position:absolute;border-radius:14px;background:linear-gradient(45deg,#f60,#06f);box-shadow:0 6px 18px #0006}
+#css{position:relative;height:220px;overflow:hidden}#long p{margin:6px 0}</style>
+<h2>darwin-pi5: what Safari does on a Raspberry Pi 5</h2><div id=r>running…</div>
+<canvas id=c width=800 height=300></canvas><canvas id=g width=800 height=450></canvas><div id=css></div><div id=long></div>
+<script>
+const pause=t=>new Promise(d=>setTimeout(d,t));
+const R={},show=()=>{document.title='bench: '+Object.entries(R).map(([k,v])=>k+'='+v).join(' ');(new Image()).src='/r?'+encodeURIComponent(document.title);document.getElementById('r').textContent=Object.entries(R).map(([k,v])=>k.padEnd(14)+v).join('\n')};
+const ms=f=>{const a=performance.now();f();return +(performance.now()-a).toFixed(0)};
+const fps=(sec,draw)=>Promise.race([pause(sec*1000+12000).then(()=>'stuck'),new Promise(done=>{let n=0,a=0,last=0,worst=0;const f=t=>{if(!a)a=last=t;else{n++;worst=Math.max(worst,t-last);last=t}draw(t);(t-a<sec*1000)?requestAnimationFrame(f):done((n*1000/(t-a)).toFixed(1)+'/s,worst'+worst.toFixed(0)+'ms')};requestAnimationFrame(f)})]);
+(async()=>{
+await pause(3000);
+R.js_int=ms(()=>{let x=1;for(let i=0;i<3e7;i++)x=(x*1103515245+12345)&0x7fffffff;window.x=x});show();await pause(50);
+R.js_float=ms(()=>{let x=0;for(let i=1;i<1e7;i++)x+=Math.sin(i)*Math.sqrt(i);window.y=x});show();await pause(50);
+R.js_sort=ms(()=>{let a=[];let s=7;for(let i=0;i<3e5;i++){s=(s*16807)%2147483647;a.push(s)}a.sort((p,q)=>p-q);window.z=a[5]});show();await pause(50);
+R.js_json=ms(()=>{let o=[];for(let i=0;i<5e4;i++)o.push({i,n:'name'+i,v:[i,i*2]});window.w=JSON.parse(JSON.stringify(o)).length});show();await pause(50);
+R.dom=ms(()=>{const l=document.getElementById('long');let h='';for(let i=0;i<3000;i++)h+='<p>Line '+i+': the quick brown fox jumps over the lazy dog, again and again.</p>';l.innerHTML=h;l.offsetHeight});show();await pause(500);
+R.idle=await fps(4,()=>{});show();
+const c=document.getElementById('c').getContext('2d');
+R.canvas2d=await fps(6,t=>{c.clearRect(0,0,800,300);for(let i=0;i<300;i++){c.fillStyle=`hsl(${i*7%360} 80% 55%)`;c.beginPath();c.arc(400+350*Math.sin(t/900+i),150+120*Math.cos(t/700+i*1.7),9,0,7);c.fill()}});show();
+const G=document.getElementById('g'),g=G.getContext('webgl');
+if(!g)R.webgl='none';else{
+const e=g.getExtension('WEBGL_debug_renderer_info');R.gl_name=(e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):g.getParameter(g.RENDERER)).replace(/\s+/g,'_');
+const sh=(k,s)=>{const o=g.createShader(k);g.shaderSource(o,s);g.compileShader(o);if(!g.getShaderParameter(o,g.COMPILE_STATUS))R.gl_error=(g.getShaderInfoLog(o)||'?').slice(0,90);return o};
+const p=g.createProgram();g.attachShader(p,sh(g.VERTEX_SHADER,'attribute vec3 p;attribute vec3 n;uniform float t;uniform vec2 o;varying vec3 v;void main(){float a=t+o.x*3.,b=t*.7+o.y;mat3 A=mat3(cos(a),0,sin(a),0,1,0,-sin(a),0,cos(a)),B=mat3(1,0,0,0,cos(b),sin(b),0,-sin(b),cos(b));vec3 q=B*A*p*.12;v=B*A*n;gl_Position=vec4(q.xy*vec2(.56,1.)+o,q.z*.1,1.);}'));
+g.attachShader(p,sh(g.FRAGMENT_SHADER,'precision mediump float;varying vec3 v;void main(){vec3 n=normalize(v);float d=max(dot(n,normalize(vec3(.4,.7,-.6))),0.);gl_FragColor=vec4(vec3(.1,.15,.3)+vec3(.9,.5,.2)*d+pow(d,20.),1.);}'));g.linkProgram(p);
+const V=[];for(const s of[-1,1])for(let a=0;a<3;a++){const n=[0,0,0];n[a]=s;const q=(u,w)=>{const r=[0,0,0];r[a]=s;r[(a+1)%3]=u;r[(a+2)%3]=w;return r};for(const[u,w]of[[-1,-1],[1,-1],[1,1],[-1,-1],[1,1],[-1,1]])V.push(...q(u,w),...n)}
+g.bindBuffer(g.ARRAY_BUFFER,g.createBuffer());g.bufferData(g.ARRAY_BUFFER,new Float32Array(V),g.STATIC_DRAW);g.useProgram(p);
+for(const[k,o]of[['p',0],['n',12]]){const l=g.getAttribLocation(p,k);g.enableVertexAttribArray(l);g.vertexAttribPointer(l,3,g.FLOAT,false,24,o)}
+const T=g.getUniformLocation(p,'t'),O=g.getUniformLocation(p,'o');g.enable(g.DEPTH_TEST);g.viewport(0,0,800,450);
+R.webgl=await fps(8,t=>{g.clearColor(.05,.05,.1,1);g.clear(g.COLOR_BUFFER_BIT|g.DEPTH_BUFFER_BIT);g.uniform1f(T,t/900);for(let i=0;i<60;i++){g.uniform2f(O,-.9+(i%10)*.2,-.8+Math.floor(i/10)*.32);g.drawArrays(g.TRIANGLES,0,36)}});
+const px=new Uint8Array(4);g.readPixels(80,50,1,1,g.RGBA,g.UNSIGNED_BYTE,px);R.gl_err=g.getError();R.gl_lost=g.isContextLost();R.gl_px=px.join(',');}show();
+const d=document.getElementById('css');d.scrollIntoView();const B=[];for(let i=0;i<24;i++){const b=document.createElement('div');b.className='b';d.append(b);B.push(b)}
+R.css=await fps(6,t=>B.forEach((b,i)=>b.style.transform=`translate(${380+340*Math.sin(t/800+i)}px,${80+70*Math.cos(t/600+i*2)}px) rotate(${t/10+i*15}deg)`));show();
+R.scroll=await fps(6,()=>scrollBy(0,24));show();scrollTo(0,0);R.done='yes';show()})();
+</script>

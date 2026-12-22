@@ -10,8 +10,13 @@
  * "DtvEdid: ": the monitor's identity and the checksum results, the firmware's display count
  * and settings, one line per mode, each DTD's timings, the audio descriptors and the HDMI
  * sink flag, and the raw bytes as hex, 32 a line.  It publishes DtvEDID (OSData, the raw
- * bytes) and DtvEDIDPreferred (a string "WxH@R.RRR") on the service.  Nothing else: no mode
- * is set, nothing is written to the firmware, and DtvMobileFramebuffer is not touched.
+ * bytes), DtvEDIDPreferred (a string "WxH@R.RRR") and DtvEDIDAudio (OSBoolean, true when the
+ * sink takes 2-channel LPCM at 48 kHz -- dtv_edid_takes_lpcm48(); published only when the
+ * EDID parsed, so an unread EDID means no property) on the service.  start() calls
+ * registerService(): without it the service is invisible to user-space matching (IOKitLib.h:
+ * matching sees registered services only), and the audio plug-ins read DtvEDIDAudio through
+ * IOServiceGetMatchingService (tools/audio/common/dtv_audio_choice_iokit.c).  Nothing else:
+ * no mode is set, nothing is written to the firmware, and DtvMobileFramebuffer is not touched.
  *
  * The firmware calls block (half a second at most each, DtvPlatform.h), so the work runs on a
  * thread call, not in start(): start() runs in the matching thread that also brings the root
@@ -27,6 +32,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <kern/thread_call.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
@@ -48,7 +54,7 @@ class DtvEdid : public IOService
 	static void logCore(void *ctx, const char *fmt, ...);
 	void tick();
 	void logParsed();
-	void publish();
+	void publish(bool parsed);
 
       public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -61,10 +67,11 @@ OSDefineMetaClassAndStructors(DtvEdid, IOService);
 /* --- The ops the core sees ------------------------------------------------------------------ */
 
 /*
- * GET_EDID_BLOCK takes a 4-byte request (the block number) and answers 136 bytes: announced whole, the
- * request is refused (firmware status 0x80000001, m27-hw-91). When it is refused even so, the per-display
- * tag GET_EDID_BLOCK_DISPLAY (0x00030023: block, display id, 128 bytes; HDMI0 and HDMI1 are displays 2
- * and 7) is asked, as Project Malum's vc_mailbox.cpp does, and its answer given in the first tag's layout.
+ * GET_EDID_BLOCK takes a 4-byte request (the block number) and answers 136 bytes: announced whole,
+ * the request is refused (firmware status 0x80000001, m27-hw-91). When it is refused even so, the
+ * per-display tag GET_EDID_BLOCK_DISPLAY (0x00030023: block, display id, 128 bytes; HDMI0 and HDMI1
+ * are displays 2 and 7) is asked, as Project Malum's vc_mailbox.cpp does, and its answer given in
+ * the first tag's layout.
  */
 int DtvEdid::fwProperty(void *ctx, uint32_t tag, void *value, uint32_t bytes)
 {
@@ -79,11 +86,12 @@ int DtvEdid::fwProperty(void *ctx, uint32_t tag, void *value, uint32_t bytes)
 	if (rc == 0 && w[1] == 0u) {
 		return 0;
 	}
-	/* the display that gave block 0 gives the others: the one without a monitor answers zeros (m27-hw-92) */
+	/* the display that gave block 0 gives the others: the one without a monitor answers zeros
+	 * (m27-hw-92) */
 	static uint32_t found;
-	static const uint32_t displays[] = { 2u, 7u };
+	static const uint32_t displays[] = {2u, 7u};
 	for (unsigned i = 0; i < sizeof(displays) / sizeof(displays[0]); i++) {
-		uint32_t r[34] = { block, displays[i] };
+		uint32_t r[34] = {block, displays[i]};
 
 		if (block != 0u && found != 0u && displays[i] != found) {
 			continue;
@@ -94,7 +102,8 @@ int DtvEdid::fwProperty(void *ctx, uint32_t tag, void *value, uint32_t bytes)
 			if (block == 0u) {
 				found = displays[i];
 			}
-			IOLog("DtvEdid: block %u read with GET_EDID_BLOCK_DISPLAY, display %u\n", block, displays[i]);
+			IOLog("DtvEdid: block %u read with GET_EDID_BLOCK_DISPLAY, display %u\n",
+			      block, displays[i]);
 			w[0] = block;
 			w[1] = 0u;
 			memcpy(&w[2], &r[2], 128u);
@@ -202,11 +211,11 @@ void DtvEdid::tick()
 		/* fRawLen is at least one block here, so checksum_ok[0] exists. */
 		IOLog("DtvEdid: EDID refused: header %s, block 0 checksum %s\n",
 		      fEdid.header_ok ? "ok" : "BAD", fEdid.checksum_ok[0] ? "ok" : "BAD");
-		publish();
+		publish(false);
 		return;
 	}
 	logParsed();
-	publish();
+	publish(true);
 }
 
 void DtvEdid::logParsed()
@@ -284,7 +293,7 @@ void DtvEdid::logParsed()
 
 /* --- The properties --------------------------------------------------------------------------- */
 
-void DtvEdid::publish()
+void DtvEdid::publish(bool parsed)
 {
 	uint32_t i;
 
@@ -295,6 +304,13 @@ void DtvEdid::publish()
 			setProperty("DtvEDID", d);
 			d->release();
 		}
+	}
+	if (parsed) {
+		/* The sound the sink takes, for the audio plug-ins.  Only when the EDID parsed:
+		 * an unread EDID publishes no property, and the plug-ins then trust the boot
+		 * argument (tools/audio/common/dtv_audio_choice.c). */
+		setProperty("DtvEDIDAudio",
+			    dtv_edid_takes_lpcm48(&fEdid) ? kOSBooleanTrue : kOSBooleanFalse);
 	}
 	for (i = 0u; i < fEdid.mode_count; ++i) {
 		const struct dtv_edid_mode *m = &fEdid.modes[i];
@@ -347,6 +363,10 @@ bool DtvEdid::start(IOService *provider)
 	/* The firmware calls block (DtvPlatform.h), so the read runs on the thread call, not in
 	 * this matching thread. */
 	thread_call_enter(fTick);
+	/* Register so user-space matching sees the service (IOKitLib.h: matching sees registered
+	 * services only) -- the audio plug-ins look it up to read DtvEDIDAudio, which the thread
+	 * call publishes when the read finishes. */
+	registerService();
 	return true;
 }
 

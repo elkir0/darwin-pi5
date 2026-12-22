@@ -1,0 +1,1611 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 01:26:00 -0400
+Subject: [PATCH] iokit: a USB disk command that gets no answer is recovered
+ and tried again (macOS route)
+
+On the Pi 5 (m27-hw-117, 2026-12-22 00:52) the root disk left one read without its status for
+5 s. The driver gave the error to APFS at once, and its recovery was wrong: Reset Endpoint only
+works on a halted endpoint, a running one kept the old 13-byte transfer on its ring, and the next
+command ran into it (babble). WebKit died of both.
+
+- dtv_xhci_msd_bot_reset(): each bulk endpoint is stopped or reset by its state in the output
+  context, then the class reset, CLEAR_FEATURE(ENDPOINT_HALT) on both, and one Configure Endpoint
+  with Drop and Add, which restarts the host's sequence numbers as the device's.
+- A command that fails in transport, in any stage, is reset and tried again, four times in all,
+  for reads, writes and the cache flush; a device that is gone is not. Unit attention is tried
+  again too. A write keeps its bytes across the sense request.
+- Nothing is reused while the controller may still use it: a reset that fails is owed, and no command
+  goes out before one succeeds; the disk's EP0 is stopped and rewound after a request that failed;
+  an xHCI command without an answer is aborted and the command ring restarted; the slot of a disk
+  that left during a command is disabled at the next attach.
+- An error event counts for the transfer it names, the three Stopped codes for none. Fewer bytes
+  written than asked are a failure, as for a read. A request has 30 s in all.
+- One line a retry ("dtv msd: read LBA N+M: no answer in the status stage (rc -60), reset, try 2
+  of 4"), 32 a boot, then at powers of two.
+
+Without DARWIN_TV_KEXT_ABI_MACOSX the objects are what they were. Tests: tests/test_xhci_msd.py
+(a fake controller and disk, 5,977 checks). Not seen at work on the board: the disk has not failed since.
+---
+
+ iokit/Kernel/arm/DtvXHCI.cpp   |   3 +
+ iokit/Kernel/arm/dtv_usb_msd.c | 680 ++++++++++++++++++++++++++++++++++++++---
+ iokit/Kernel/arm/dtv_usb_msd.h |  14 +
+ iokit/Kernel/arm/dtv_xhci.c    | 541 +++++++++++++++++++++++++++++++-
+ iokit/Kernel/arm/dtv_xhci.h    |  17 ++
+ 5 files changed, 1204 insertions(+), 51 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index bf33a67..da781f5 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -374,6 +374,9 @@ static const struct dtv_usb_msd_ops dtv_msd_kern_ops = {
+     dtv_msd_bulk_xfer,	    dtv_msd_clear_halt,		 dtv_msd_bot_reset,
+     dtv_msd_get_max_lun,    dtv_xhci_kern_dma_to_device, dtv_xhci_kern_dma_from_device,
+     dtv_xhci_kern_delay_us, dtv_xhci_kern_log,
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++    dtv_xhci_kern_now_us,
++#endif
+ };
+ 
+ /* Caller holds dtv_xhci_lock_for(idx). */
+diff --git a/iokit/Kernel/arm/dtv_usb_msd.c b/iokit/Kernel/arm/dtv_usb_msd.c
+index be1605b..7bcf7db 100644
+--- a/iokit/Kernel/arm/dtv_usb_msd.c
++++ b/iokit/Kernel/arm/dtv_usb_msd.c
+@@ -15,6 +15,36 @@
+ #define DTV_MSD_READ_RETRIES 2u    /* retry transient UNIT ATTENTION */
+ #define DTV_MSD_ECHECK (-1001)     /* internal: CSW status = Command Failed (CHECK CONDITION) */
+ /* clang-format on */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* The recovery of the macOS route: a command that got no answer is reset and tried again. */
++#define DTV_MSD_TRIES 4u	/* one try and at most three retries */
++#define DTV_MSD_LOG_LINES 32u	/* retry-family lines logged, then powers of two only */
++#define DTV_MSD_PHASE_COMMAND 1u /* the CBW */
++#define DTV_MSD_PHASE_DATA 2u	/* the data stage */
++#define DTV_MSD_PHASE_STATUS 3u	/* the CSW */
++#define DTV_MSD_PHASE_RESET 4u	/* the BOT reset owed before the command */
++/* One read, write or flush of the upper layer, its chunks and tries together: the caller
++ * holds the controller's lock all along.  A stage begun near the end keeps the minimum. */
++#define DTV_MSD_BUDGET_US 30000000u
++#define DTV_MSD_XFER_MIN_US 1000000u
++/* The worst case of one recovery of the disk (a BOT reset or a clear_halt), worked out from
++ * dtv_xhci.c, where every wait of the recovery is bounded by DTV_XHCI_RECOVER_US (1 s) while
++ * it runs and a command that times out is aborted, one more such bound.  A BOT reset is six
++ * steps — two endpoint quiesces, the class request, two CLEAR_FEATURE and a Configure
++ * Endpoint — plus the abort of the one command that times out, plus the two commands of the
++ * EP0 rewind a failed class request runs (its quiesce and its Set TR Dequeue): nine bounds of
++ * one second.  A clear_halt is shorter (a quiesce, one CLEAR_FEATURE, one command) and fits
++ * in the same bound. */
++#define DTV_MSD_RESET_US 9000000u
++/* How far past its deadline a request may end.  A recovery is begun only when
++ * DTV_MSD_RESET_US still fits, so it ends by the deadline; what can run past it are the
++ * transfers of the last try, and of the REQUEST SENSE a CHECK CONDITION leads to, that
++ * begin with less than DTV_MSD_XFER_MIN_US left and are each held to that floor by
++ * msd_xfer_us: at most two in the try (the data stage and the CSW — the CBW always begins
++ * with at least the floor left) and three in the sense.  Five times the floor. */
++#define DTV_MSD_OVERRUN_US (5u * DTV_MSD_XFER_MIN_US)
++#endif
+ 
+ static inline void put_le32(uint8_t *p, uint32_t v)
+ {
+@@ -77,6 +107,226 @@ static void copy_trimmed_ascii(char *dst, size_t dst_size, const uint8_t *src, s
+ 	dst[n] = '\0';
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* Whether a recovery of the disk (a BOT reset or a clear_halt) may be begun: enough of the
++ * request's budget must be left for its worst case, or it would hold the caller's lock past
++ * the deadline.  With no deadline (the attach path) it may always be begun. */
++static bool msd_recovery_fits(struct dtv_usb_msd *m)
++{
++	if (m->deadline_us == 0u) {
++		return true;
++	}
++	return m->ops->now_us(m->ctx) + DTV_MSD_RESET_US <= m->deadline_us;
++}
++
++/*
++ * Reset the device (B/§3.1).  A reset that fails is owed: the endpoints may still run old
++ * transfers, or the sequence numbers disagree, so needs_reset holds back every command, of
++ * this request and of the next ones, until a reset succeeds.  A reset the budget left cannot
++ * hold is not begun either: it stays owed, and the request ends with its error.
++ */
++static int do_bot_reset(struct dtv_usb_msd *m)
++{
++	int rc;
++
++	if (!msd_recovery_fits(m)) {
++		m->needs_reset = true;
++		return DTV_MSD_ETIMEDOUT;
++	}
++	m->bot_resets++;
++	m->needs_reset = true;
++	rc = m->ops->bot_reset(m->ctx);
++	if (rc == DTV_MSD_OK) {
++		m->needs_reset = false;
++	}
++	return rc == DTV_MSD_ESTALL ? DTV_MSD_EIO : rc;
++}
++
++/*
++ * The reset still owed, before a command.  It comes before any write to the DMA buffers too:
++ * until it succeeds, an old transfer may still land in them.
++ */
++static int bot_settle(struct dtv_usb_msd *m)
++{
++	if (!m->needs_reset) {
++		return DTV_MSD_OK;
++	}
++	m->last_phase = DTV_MSD_PHASE_RESET;
++	return do_bot_reset(m);
++}
++
++/*
++ * A transport failure: reset the device unless it is gone, and return the error.  ENODEVICE
++ * is returned at once, without a reset.  The phase is kept in m->last_phase for the retry
++ * log.
++ */
++static int bot_transport_fail(struct dtv_usb_msd *m, int rc)
++{
++	if (rc != DTV_MSD_ENODEVICE && do_bot_reset(m) == DTV_MSD_ENODEVICE) {
++		return DTV_MSD_ENODEVICE;
++	}
++	return rc;
++}
++
++/* The bound of one bulk transfer: what is left to the request, within the usual bound. */
++static uint32_t msd_xfer_us(struct dtv_usb_msd *m)
++{
++	uint64_t now;
++
++	if (m->deadline_us == 0u) {
++		return DTV_MSD_XFER_US;
++	}
++	now = m->ops->now_us(m->ctx);
++	if (now + DTV_MSD_XFER_US <= m->deadline_us) {
++		return DTV_MSD_XFER_US;
++	}
++	if (now + DTV_MSD_XFER_MIN_US >= m->deadline_us) {
++		return DTV_MSD_XFER_MIN_US;
++	}
++	return (uint32_t)(m->deadline_us - now);
++}
++
++/*
++ * Execute one Bulk-Only Transport command (B/§5, §6.7): CBW OUT, optional Data IN into
++ * m->data_va, CSW IN with STALL recovery per B/§6.7.2.  Every transport failure, in every
++ * phase (the CBW included), is followed by a BOT reset.  Returns DTV_MSD_OK, DTV_MSD_ECHECK
++ * (CSW status 1), or a negative transport error.
++ */
++static int bot_command_dir(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_len,
++			   uint32_t data_len, bool data_in, uint32_t *transferred_out)
++{
++	uint8_t *cbw = (uint8_t *)m->cbw_va;
++	const uint8_t *csw = (const uint8_t *)m->cbw_va;
++	uint32_t tag;
++	uint32_t got = 0;
++	uint32_t data_got = 0;
++	uint32_t csw_got = 0;
++	uint32_t sig;
++	uint32_t csw_tag;
++	uint32_t residue;
++	uint8_t status;
++	int rc;
++
++	if (cdb_len == 0u || cdb_len > 16u || data_len > m->data_len) {
++		return DTV_MSD_EINVAL;
++	}
++	rc = bot_settle(m);
++	if (rc != DTV_MSD_OK) {
++		return rc;
++	}
++	m->tag++;
++	if (m->tag == 0u) {
++		m->tag = 1u;
++	}
++	tag = m->tag;
++
++	/* 1. Command Block Wrapper (B/§5.1). */
++	m->last_phase = DTV_MSD_PHASE_COMMAND;
++	memset(cbw, 0, DTV_MSD_CBW_LEN);
++	put_le32(cbw + 0, DTV_MSD_CBW_SIG);
++	put_le32(cbw + 4, tag);
++	put_le32(cbw + 8, data_len);
++	cbw[12] = data_len > 0u ? (data_in ? DTV_MSD_CBW_FLAG_IN : DTV_MSD_CBW_FLAG_OUT)
++				: DTV_MSD_CBW_FLAG_OUT;
++	cbw[13] = m->lun & 0x0fu;
++	cbw[14] = cdb_len;
++	memcpy(cbw + 15, cdb, cdb_len);
++	m->ops->dma_to_device(m->ctx, cbw, DTV_MSD_CBW_LEN);
++
++	rc = m->ops->bulk_xfer(m->ctx, false, m->cbw_bus, DTV_MSD_CBW_LEN, &got, msd_xfer_us(m));
++	if (rc == DTV_MSD_ESTALL) {
++		m->stall_recoveries++;
++		return bot_transport_fail(m, DTV_MSD_EIO);
++	}
++	if (rc != DTV_MSD_OK) {
++		return bot_transport_fail(m, rc);
++	}
++	if (got != DTV_MSD_CBW_LEN) {
++		return bot_transport_fail(m, DTV_MSD_EIO);
++	}
++
++	/* 2. Optional Data stage (B/§6.7.2): In for reads, Out for writes. */
++	if (data_len > 0u) {
++		m->last_phase = DTV_MSD_PHASE_DATA;
++		/* The kernel's DMA memory is write-combined: no dirty line to clean before a read. */
++		if (!data_in) {
++			/* The caller has put the data in data_va: send it to the device. */
++			m->ops->dma_to_device(m->ctx, m->data_va, data_len);
++		}
++		rc = m->ops->bulk_xfer(m->ctx, data_in, m->data_bus, data_len, &data_got,
++				       msd_xfer_us(m));
++		if (rc == DTV_MSD_ESTALL) {
++			/* B/§6.7.2: host clears the STALL on the data endpoint, then attempts the CSW. */
++			m->stall_recoveries++;
++			if (!msd_recovery_fits(m)) {
++				return bot_transport_fail(m, DTV_MSD_ETIMEDOUT);
++			}
++			rc = m->ops->clear_halt(m->ctx, data_in);
++			if (rc != DTV_MSD_OK) {
++				return bot_transport_fail(m, rc);
++			}
++			data_got = 0;
++		} else if (rc != DTV_MSD_OK) {
++			return bot_transport_fail(m, rc);
++		} else if (data_got > 0u && data_in) {
++			m->ops->dma_from_device(m->ctx, m->data_va, data_got);
++		}
++	}
++
++	/* 3. Command Status Wrapper (B/§5.2, §6.7.2). */
++	m->last_phase = DTV_MSD_PHASE_STATUS;
++	rc = m->ops->bulk_xfer(m->ctx, true, m->cbw_bus, DTV_MSD_CSW_LEN, &csw_got,
++			       msd_xfer_us(m));
++	if (rc == DTV_MSD_ESTALL) {
++		m->stall_recoveries++;
++		if (!msd_recovery_fits(m)) {
++			return bot_transport_fail(m, DTV_MSD_ETIMEDOUT);
++		}
++		rc = m->ops->clear_halt(m->ctx, true);
++		if (rc != DTV_MSD_OK) {
++			return bot_transport_fail(m, rc);
++		}
++		csw_got = 0;
++		rc = m->ops->bulk_xfer(m->ctx, true, m->cbw_bus, DTV_MSD_CSW_LEN, &csw_got,
++				       msd_xfer_us(m));
++	}
++	if (rc != DTV_MSD_OK) {
++		return bot_transport_fail(m, rc);
++	}
++	m->ops->dma_from_device(m->ctx, csw, DTV_MSD_CSW_LEN);
++
++	if (csw_got != DTV_MSD_CSW_LEN) {
++		return bot_transport_fail(m, DTV_MSD_EIO);
++	}
++	sig = get_le32(csw + 0);
++	csw_tag = get_le32(csw + 4);
++	residue = get_le32(csw + 8);
++	status = csw[12];
++	if (sig != DTV_MSD_CSW_SIG || csw_tag != tag || status > DTV_MSD_CSW_PHASE_ERR) {
++		m->ops->log(m->ctx, "dtv msd: invalid CSW (sig 0x%08x tag 0x%x!=0x%x status %u)\n",
++			    sig, csw_tag, tag, (unsigned int)status);
++		return bot_transport_fail(m, DTV_MSD_EIO);
++	}
++	if (status == DTV_MSD_CSW_PHASE_ERR) {
++		m->ops->log(m->ctx, "dtv msd: phase error on opcode 0x%02x, BOT reset\n",
++			    (unsigned int)cdb[0]);
++		return bot_transport_fail(m, DTV_MSD_EIO);
++	}
++	if (status == DTV_MSD_CSW_FAILED) {
++		return DTV_MSD_ECHECK;
++	}
++
++	m->cmds_ok++;
++	/* What both the endpoint moved and the device says it processed (B/§5.2: the residue).
++	 * A caller that expects data, in or out, compares it with what it asked for. */
++	if (transferred_out != NULL) {
++		uint32_t expected = residue <= data_len ? data_len - residue : 0u;
++
++		*transferred_out = expected < data_got ? expected : data_got;
++	}
++	return DTV_MSD_OK;
++}
++#else
+ static void do_bot_reset(struct dtv_usb_msd *m)
+ {
+ 	m->bot_resets++;
+@@ -215,6 +465,7 @@ static int bot_command_dir(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cd
+ 	}
+ 	return DTV_MSD_OK;
+ }
++#endif
+ 
+ static int bot_command(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_len, uint32_t in_len,
+ 		       uint32_t *transferred_out)
+@@ -222,6 +473,47 @@ static int bot_command(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cdb_le
+ 	return bot_command_dir(m, cdb, cdb_len, in_len, true, transferred_out);
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * DTV_MSD_OK when the device answered, with a sense key of 0 when it gave no usable sense
++ * data; else the transport error, after which the device was reset and its sense is lost.
++ */
++static int scsi_request_sense(struct dtv_usb_msd *m, uint8_t *key, uint8_t *asc, uint8_t *ascq)
++{
++	uint8_t cdb[6] = {DTV_SCSI_REQUEST_SENSE, 0, 0, 0, 18u, 0};
++	uint8_t save[18];
++	uint32_t got = 0;
++	const uint8_t *buf = (const uint8_t *)m->data_va;
++	uint8_t k = 0;
++	uint8_t a = 0;
++	uint8_t q = 0;
++	int rc;
++
++	/* The sense data lands in m->data_va: keep its first 18 bytes and put them back once
++	 * the sense is read. */
++	memcpy(save, m->data_va, sizeof(save));
++	rc = bot_command(m, cdb, sizeof(cdb), 18u, &got);
++	if (rc == DTV_MSD_OK && got >= 14u) {
++		k = buf[2] & 0x0fu;
++		a = buf[12];
++		q = buf[13];
++	}
++	memcpy(m->data_va, save, sizeof(save));
++	if (rc != DTV_MSD_OK && rc != DTV_MSD_ECHECK) {
++		return rc;
++	}
++	if (key != NULL) {
++		*key = k;
++	}
++	if (asc != NULL) {
++		*asc = a;
++	}
++	if (ascq != NULL) {
++		*ascq = q;
++	}
++	return DTV_MSD_OK;
++}
++#else
+ static int scsi_request_sense(struct dtv_usb_msd *m, uint8_t *key, uint8_t *asc, uint8_t *ascq)
+ {
+ 	uint8_t cdb[6] = {DTV_SCSI_REQUEST_SENSE, 0, 0, 0, 18u, 0};
+@@ -247,6 +539,7 @@ static int scsi_request_sense(struct dtv_usb_msd *m, uint8_t *key, uint8_t *asc,
+ 	}
+ 	return DTV_MSD_OK;
+ }
++#endif
+ 
+ static int scsi_inquiry(struct dtv_usb_msd *m)
+ {
+@@ -391,6 +684,11 @@ int dtv_usb_msd_init(struct dtv_usb_msd *m, const struct dtv_usb_msd_ops *ops, v
+ 	m->data_bus = data_bus;
+ 	m->data_len = data_len;
+ 	m->lun = 0;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (ops->now_us == NULL) {
++		return DTV_MSD_EINVAL;
++	}
++#endif
+ 
+ 	rc = m->ops->get_max_lun(m->ctx, &m->max_lun);
+ 	if (rc != DTV_MSD_OK) {
+@@ -426,6 +724,316 @@ int dtv_usb_msd_init(struct dtv_usb_msd *m, const struct dtv_usb_msd_ops *ops, v
+ 	return DTV_MSD_OK;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* The stage names of the retry log. */
++static const char *msd_phase_name(uint32_t phase)
++{
++	if (phase == DTV_MSD_PHASE_COMMAND) {
++		return "command";
++	}
++	if (phase == DTV_MSD_PHASE_DATA) {
++		return "data";
++	}
++	if (phase == DTV_MSD_PHASE_RESET) {
++		return "reset";
++	}
++	return "status";
++}
++
++/*
++ * Whether one more retry-family line may be logged: the first DTV_MSD_LOG_LINES of a boot,
++ * then only at powers of two, so a sick device cannot flood the log.
++ */
++static bool msd_log_ok(struct dtv_usb_msd *m)
++{
++	uint32_t n = ++m->retry_logs;
++
++	return n <= DTV_MSD_LOG_LINES || (n & (n - 1u)) == 0u;
++}
++
++static void msd_log_retry(struct dtv_usb_msd *m, const char *op, uint64_t lba, uint32_t count,
++			  int rc, uint32_t try)
++{
++	if (!msd_log_ok(m)) {
++		return;
++	}
++	if (count != 0u) {
++		m->ops->log(m->ctx,
++			    "dtv msd: %s LBA %llu+%u: no answer in the %s stage "
++			    "(rc %d), reset, try %u of %u\n",
++			    op, (unsigned long long)lba, count,
++			    msd_phase_name(m->last_phase), rc, try, DTV_MSD_TRIES);
++	} else {
++		m->ops->log(m->ctx,
++			    "dtv msd: %s: no answer in the %s stage (rc %d), "
++			    "reset, try %u of %u\n",
++			    op, msd_phase_name(m->last_phase), rc, try, DTV_MSD_TRIES);
++	}
++}
++
++static void msd_log_ok_try(struct dtv_usb_msd *m, const char *op, uint64_t lba, uint32_t count,
++			   uint32_t try)
++{
++	if (!msd_log_ok(m)) {
++		return;
++	}
++	if (count != 0u) {
++		m->ops->log(m->ctx, "dtv msd: %s LBA %llu+%u: ok on try %u\n", op,
++			    (unsigned long long)lba, count, try);
++	} else {
++		m->ops->log(m->ctx, "dtv msd: %s: ok on try %u\n", op, try);
++	}
++}
++
++static void msd_log_gave_up(struct dtv_usb_msd *m, const char *op, uint64_t lba, uint32_t count,
++			    int rc)
++{
++	if (!msd_log_ok(m)) {
++		return;
++	}
++	if (count != 0u) {
++		m->ops->log(m->ctx,
++			    "dtv msd: %s LBA %llu+%u: no answer in the %s stage "
++			    "(rc %d), gave up after %u tries\n",
++			    op, (unsigned long long)lba, count,
++			    msd_phase_name(m->last_phase), rc, DTV_MSD_TRIES);
++	} else {
++		m->ops->log(m->ctx,
++			    "dtv msd: %s: no answer in the %s stage (rc %d), "
++			    "gave up after %u tries\n",
++			    op, msd_phase_name(m->last_phase), rc, DTV_MSD_TRIES);
++	}
++}
++
++static void msd_log_budget(struct dtv_usb_msd *m, const char *op, uint64_t lba, uint32_t count,
++			   int rc)
++{
++	if (!msd_log_ok(m)) {
++		return;
++	}
++	if (count != 0u) {
++		m->ops->log(m->ctx,
++			    "dtv msd: %s LBA %llu+%u: %u s spent on this request (rc %d), gave up\n",
++			    op, (unsigned long long)lba, count, DTV_MSD_BUDGET_US / 1000000u, rc);
++	} else {
++		m->ops->log(m->ctx, "dtv msd: %s: %u s spent on this request (rc %d), gave up\n",
++			    op, DTV_MSD_BUDGET_US / 1000000u, rc);
++	}
++}
++
++static void msd_log_unit_attention(struct dtv_usb_msd *m, const char *op, uint64_t lba,
++				   uint32_t count, uint32_t try)
++{
++	if (!msd_log_ok(m)) {
++		return;
++	}
++	if (count != 0u) {
++		m->ops->log(m->ctx, "dtv msd: %s LBA %llu+%u: unit attention, try %u of %u\n", op,
++			    (unsigned long long)lba, count, try, DTV_MSD_TRIES);
++	} else {
++		m->ops->log(m->ctx, "dtv msd: %s: unit attention, try %u of %u\n", op, try,
++			    DTV_MSD_TRIES);
++	}
++}
++
++/* One attempt of a command: issues it once and returns DTV_MSD_OK (with *got_out the bytes
++ * moved), DTV_MSD_ECHECK, or a transport error. */
++typedef int (*msd_attempt_fn)(struct dtv_usb_msd *m, void *arg, uint32_t *got_out);
++
++struct msd_rw_arg {
++	uint64_t lba;
++	uint32_t count;
++	uint32_t bytes;
++	const uint8_t *src; /* a write's data */
++};
++
++/* The time of a request starts: its chunks and their tries share it. */
++static void msd_budget_start(struct dtv_usb_msd *m)
++{
++	m->deadline_us = m->ops->now_us(m->ctx) + DTV_MSD_BUDGET_US;
++}
++
++/* Whether one more try may be begun: what is left must allow the reset the try begins with,
++ * when one is owed, and at least the minimum bound of its first transfer — a try begun with
++ * less would only run past the deadline.  With no deadline (the attach path) a try may
++ * always be begun. */
++static bool msd_try_fits(struct dtv_usb_msd *m)
++{
++	uint64_t need = DTV_MSD_XFER_MIN_US;
++
++	if (m->deadline_us == 0u) {
++		return true;
++	}
++	if (m->needs_reset) {
++		need += DTV_MSD_RESET_US;
++	}
++	return m->ops->now_us(m->ctx) + need <= m->deadline_us;
++}
++
++static int msd_attempt_read(struct dtv_usb_msd *m, void *arg, uint32_t *got_out)
++{
++	const struct msd_rw_arg *a = (const struct msd_rw_arg *)arg;
++	uint32_t got = 0;
++	int rc;
++
++	if (m->use_read16 || a->lba > 0xffffffffULL || a->count > 0xffffu ||
++	    a->lba + a->count > 0x100000000ULL) {
++		uint8_t cdb16[16];
++
++		memset(cdb16, 0, sizeof(cdb16));
++		cdb16[0] = DTV_SCSI_READ_16;
++		put_be64(cdb16 + 2, a->lba);
++		put_be32(cdb16 + 10, a->count);
++		rc = bot_command(m, cdb16, sizeof(cdb16), a->bytes, &got);
++	} else {
++		uint8_t cdb10[10];
++
++		memset(cdb10, 0, sizeof(cdb10));
++		cdb10[0] = DTV_SCSI_READ_10;
++		put_be32(cdb10 + 2, (uint32_t)a->lba);
++		put_be16(cdb10 + 7, (uint16_t)a->count);
++		rc = bot_command(m, cdb10, sizeof(cdb10), a->bytes, &got);
++	}
++	*got_out = got;
++	return rc;
++}
++
++static int msd_attempt_write(struct dtv_usb_msd *m, void *arg, uint32_t *got_out)
++{
++	const struct msd_rw_arg *a = (const struct msd_rw_arg *)arg;
++	uint32_t got = 0;
++	int rc;
++
++	/* Each try copies the data again, after the reset still owed: until that one succeeds
++	 * an old read, or the sense data of the try before, may still land in m->data_va. */
++	rc = bot_settle(m);
++	if (rc != DTV_MSD_OK) {
++		return rc;
++	}
++	memcpy(m->data_va, a->src, a->bytes);
++	if (m->use_read16 || a->lba > 0xffffffffULL || a->count > 0xffffu ||
++	    a->lba + a->count > 0x100000000ULL) {
++		uint8_t cdb16[16];
++
++		memset(cdb16, 0, sizeof(cdb16));
++		cdb16[0] = DTV_SCSI_WRITE_16;
++		put_be64(cdb16 + 2, a->lba);
++		put_be32(cdb16 + 10, a->count);
++		rc = bot_command_dir(m, cdb16, sizeof(cdb16), a->bytes, false, &got);
++	} else {
++		uint8_t cdb10[10];
++
++		memset(cdb10, 0, sizeof(cdb10));
++		cdb10[0] = DTV_SCSI_WRITE_10;
++		put_be32(cdb10 + 2, (uint32_t)a->lba);
++		put_be16(cdb10 + 7, (uint16_t)a->count);
++		rc = bot_command_dir(m, cdb10, sizeof(cdb10), a->bytes, false, &got);
++	}
++	*got_out = got;
++	return rc;
++}
++
++static int msd_attempt_flush(struct dtv_usb_msd *m, void *arg, uint32_t *got_out)
++{
++	uint8_t cdb[10];
++
++	(void)arg;
++	memset(cdb, 0, sizeof(cdb));
++	cdb[0] = DTV_SCSI_SYNCHRONIZE_CACHE_10;
++	*got_out = 0u;
++	return bot_command(m, cdb, sizeof(cdb), 0u, NULL);
++}
++
++/*
++ * Run one command with the recovery of the macOS route: a transport failure in any phase
++ * (the CBW included; bot_command_dir has already reset the device) is tried again, at most
++ * DTV_MSD_TRIES times in all, within the time of the request.  A try is not begun, and a
++ * reset or a clear_halt is not begun either, when the budget left cannot hold it — the
++ * reset then stays owed and the request ends with its error, at most DTV_MSD_OVERRUN_US
++ * past its deadline.  A try whose owed reset fails is a failed try.  ENODEVICE returns at
++ * once.  A CHECK CONDITION is not retried, except UNIT ATTENTION (sense key 6), which a
++ * device answers after a reset, and one whose sense was lost to a transport failure.  Fewer
++ * bytes than `expect`, read or written, are a transport failure of the data stage, whatever
++ * the CSW says: `expect` is 0 when there is nothing to check.
++ */
++static int msd_with_retries(struct dtv_usb_msd *m, const char *op, uint64_t lba, uint32_t count,
++			    uint32_t expect, msd_attempt_fn attempt, void *arg)
++{
++	uint32_t try;
++	int rc = DTV_MSD_ETIMEDOUT;
++
++	for (try = 1u; try <= DTV_MSD_TRIES && msd_try_fits(m); try++) {
++		uint32_t got = 0;
++
++		rc = attempt(m, arg, &got);
++		if (rc == DTV_MSD_OK && (expect == 0u || got == expect)) {
++			if (try > 1u) {
++				msd_log_ok_try(m, op, lba, count, try);
++			}
++			return DTV_MSD_OK;
++		}
++		if (rc == DTV_MSD_ECHECK) {
++			uint8_t key = 0;
++			uint8_t asc = 0;
++			uint8_t ascq = 0;
++
++			rc = scsi_request_sense(m, &key, &asc, &ascq);
++			if (rc == DTV_MSD_OK && key == 0x06u && try < DTV_MSD_TRIES) {
++				rc = DTV_MSD_EIO; /* should no time be left for another try */
++				m->retries++;
++				msd_log_unit_attention(m, op, lba, count, try + 1u);
++				continue;
++			}
++			if (rc == DTV_MSD_OK) {
++				if (count != 0u) {
++					m->ops->log(m->ctx,
++						    "dtv msd: %s LBA %llu+%u failed: sense 0x%x "
++						    "%02x/%02x\n",
++						    op, (unsigned long long)lba, count,
++						    (unsigned int)key, (unsigned int)asc,
++						    (unsigned int)ascq);
++				} else {
++					m->ops->log(m->ctx,
++						    "dtv msd: %s failed: sense 0x%x %02x/%02x\n",
++						    op, (unsigned int)key, (unsigned int)asc,
++						    (unsigned int)ascq);
++				}
++				return DTV_MSD_EIO;
++			}
++		} else if (rc == DTV_MSD_OK) {
++			/* The data stage did not move every byte. */
++			m->last_phase = DTV_MSD_PHASE_DATA;
++			rc = bot_transport_fail(m, DTV_MSD_EIO);
++		}
++		if (rc == DTV_MSD_ENODEVICE) {
++			return rc;
++		}
++		if (try < DTV_MSD_TRIES && msd_try_fits(m)) {
++			m->retries++;
++			msd_log_retry(m, op, lba, count, rc, try + 1u);
++		}
++	}
++	m->gave_up++;
++	if (try <= DTV_MSD_TRIES) {
++		msd_log_budget(m, op, lba, count, rc);
++	} else {
++		msd_log_gave_up(m, op, lba, count, rc);
++	}
++	return rc;
++}
++
++/* Read `dev_count` native blocks (fitting in m->data_len) into m->data_va. */
++static int scsi_read_native(struct dtv_usb_msd *m, uint64_t dev_lba, uint32_t dev_count)
++{
++	struct msd_rw_arg arg;
++
++	arg.lba = dev_lba;
++	arg.count = dev_count;
++	arg.bytes = dev_count * m->block_size;
++	arg.src = NULL;
++	return msd_with_retries(m, "read", dev_lba, dev_count, arg.bytes, msd_attempt_read, &arg);
++}
++#else
+ /* Read `dev_count` native blocks (fitting in m->data_len) into m->data_va. */
+ static int scsi_read_native(struct dtv_usb_msd *m, uint64_t dev_lba, uint32_t dev_count)
+ {
+@@ -479,6 +1087,7 @@ static int scsi_read_native(struct dtv_usb_msd *m, uint64_t dev_lba, uint32_t de
+ 	}
+ 	return DTV_MSD_EIO;
+ }
++#endif
+ 
+ int dtv_usb_msd_read512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, void *dst)
+ {
+@@ -506,6 +1115,9 @@ int dtv_usb_msd_read512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, voi
+ 		max_dev_blks = 0xffffu;
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	msd_budget_start(m);
++#endif
+ 	while (done < count) {
+ 		uint64_t cur512 = lba + done;
+ 		uint64_t dev_lba = cur512 / ratio;
+@@ -536,44 +1148,17 @@ int dtv_usb_msd_read512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, voi
+  * disk there through the dtv_usb_disk_* API, and the tvOS route stays read-only.
+  */
+ 
+-static int scsi_write_native(struct dtv_usb_msd *m, uint64_t dev_lba, uint32_t dev_count)
++static int scsi_write_native(struct dtv_usb_msd *m, uint64_t dev_lba, uint32_t dev_count,
++			     const uint8_t *src)
+ {
+-	uint32_t bytes = dev_count * m->block_size;
+-	int rc;
+-
+-	/* The data is already in m->data_va (dtv_usb_msd_write512 copied it there). */
+-	if (m->use_read16 || dev_lba > 0xffffffffULL || dev_count > 0xffffu ||
+-	    dev_lba + dev_count > 0x100000000ULL) {
+-		uint8_t cdb16[16];
+-
+-		memset(cdb16, 0, sizeof(cdb16));
+-		cdb16[0] = DTV_SCSI_WRITE_16;
+-		put_be64(cdb16 + 2, dev_lba);
+-		put_be32(cdb16 + 10, dev_count);
+-		rc = bot_command_dir(m, cdb16, sizeof(cdb16), bytes, false, NULL);
+-	} else {
+-		uint8_t cdb10[10];
+-
+-		memset(cdb10, 0, sizeof(cdb10));
+-		cdb10[0] = DTV_SCSI_WRITE_10;
+-		put_be32(cdb10 + 2, (uint32_t)dev_lba);
+-		put_be16(cdb10 + 7, (uint16_t)dev_count);
+-		rc = bot_command_dir(m, cdb10, sizeof(cdb10), bytes, false, NULL);
+-	}
+-	if (rc == DTV_MSD_ECHECK) {
+-		uint8_t key = 0;
+-		uint8_t asc = 0;
+-		uint8_t ascq = 0;
+-
+-		if (scsi_request_sense(m, &key, &asc, &ascq) == DTV_MSD_OK) {
+-			m->ops->log(m->ctx,
+-				    "dtv msd: write LBA %llu+%u failed: sense 0x%x %02x/%02x\n",
+-				    (unsigned long long)dev_lba, dev_count, (unsigned int)key,
+-				    (unsigned int)asc, (unsigned int)ascq);
+-		}
+-		return DTV_MSD_EIO;
+-	}
+-	return rc;
++	struct msd_rw_arg arg;
++
++	arg.lba = dev_lba;
++	arg.count = dev_count;
++	arg.bytes = dev_count * m->block_size;
++	arg.src = src;
++	return msd_with_retries(m, "write", dev_lba, dev_count, arg.bytes, msd_attempt_write,
++				&arg);
+ }
+ 
+ int dtv_usb_msd_write512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, const void *src)
+@@ -594,6 +1179,9 @@ int dtv_usb_msd_write512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, co
+ 	}
+ 
+ 	ratio = m->block_size / DTV_MSD_SECTOR_512;
++	if (lba % ratio != 0u || count % ratio != 0u) {
++		return DTV_MSD_EINVAL; /* part of a block: the rest of it would be lost */
++	}
+ 	max_dev_blks = m->data_len / m->block_size;
+ 	if (max_dev_blks == 0u) {
+ 		return DTV_MSD_EIO;
+@@ -602,6 +1190,7 @@ int dtv_usb_msd_write512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, co
+ 		max_dev_blks = 0xffffu;
+ 	}
+ 
++	msd_budget_start(m);
+ 	while (done < count) {
+ 		uint64_t cur512 = lba + done;
+ 		uint64_t dev_lba = cur512 / ratio;
+@@ -613,9 +1202,8 @@ int dtv_usb_msd_write512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, co
+ 		uint32_t copy512 = rem512 < avail512 ? rem512 : avail512;
+ 		int rc;
+ 
+-		memcpy(m->data_va, in + (size_t)done * DTV_MSD_SECTOR_512,
+-		       (size_t)copy512 * DTV_MSD_SECTOR_512);
+-		rc = scsi_write_native(m, dev_lba, take_dev);
++		rc = scsi_write_native(m, dev_lba, take_dev,
++				       in + (size_t)done * DTV_MSD_SECTOR_512);
+ 		if (rc != DTV_MSD_OK) {
+ 			return rc;
+ 		}
+@@ -626,18 +1214,10 @@ int dtv_usb_msd_write512(struct dtv_usb_msd *m, uint64_t lba, uint32_t count, co
+ 
+ int dtv_usb_msd_flush(struct dtv_usb_msd *m)
+ {
+-	uint8_t cdb[10];
+-	int rc;
+-
+ 	if (m == NULL || !m->ready) {
+ 		return DTV_MSD_ENODEVICE;
+ 	}
+-	memset(cdb, 0, sizeof(cdb));
+-	cdb[0] = DTV_SCSI_SYNCHRONIZE_CACHE_10;
+-	rc = bot_command(m, cdb, sizeof(cdb), 0u, NULL);
+-	if (rc == DTV_MSD_ECHECK) {
+-		return DTV_MSD_EIO;
+-	}
+-	return rc;
++	msd_budget_start(m);
++	return msd_with_retries(m, "flush", 0u, 0u, 0u, msd_attempt_flush, NULL);
+ }
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/dtv_usb_msd.h b/iokit/Kernel/arm/dtv_usb_msd.h
+index 56e2e34..265b18a 100644
+--- a/iokit/Kernel/arm/dtv_usb_msd.h
++++ b/iokit/Kernel/arm/dtv_usb_msd.h
+@@ -72,6 +72,9 @@ struct dtv_usb_msd_ops {
+ 	void (*dma_from_device)(void *ctx, const void *va, size_t len);
+ 	void (*delay_us)(void *ctx, uint32_t us);
+ 	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint64_t (*now_us)(void *ctx);
++#endif
+ };
+ 
+ struct dtv_usb_msd {
+@@ -107,6 +110,17 @@ struct dtv_usb_msd {
+ 	uint64_t sectors_read;
+ 	uint32_t stall_recoveries;
+ 	uint32_t bot_resets;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++	/* Recovery diagnostics (the macOS route resets and retries a command that got no
++	 * answer). */
++	uint32_t retries;    /* times a command was tried again */
++	uint32_t gave_up;    /* commands that failed every try */
++	uint32_t retry_logs; /* retry-family lines logged, to bound them */
++	uint32_t last_phase; /* the BOT phase of the last transport failure */
++	bool needs_reset;    /* the last BOT reset failed: no command before one succeeds */
++	uint64_t deadline_us; /* when the request under way has spent its time, 0 = no bound */
++#endif
+ };
+ 
+ /*
+diff --git a/iokit/Kernel/arm/dtv_xhci.c b/iokit/Kernel/arm/dtv_xhci.c
+index 4458dcd..8b01ff8 100644
+--- a/iokit/Kernel/arm/dtv_xhci.c
++++ b/iokit/Kernel/arm/dtv_xhci.c
+@@ -29,6 +29,18 @@
+ #define DTV_XHCI_TRB_BYTES 16u
+ #define DTV_XHCI_ALL_ONES 0xffffffffu
+ /* clang-format on */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/* The bulk endpoint recovery of the macOS route (X/§4.6.8, X/§4.6.9, X/§4.8.3). */
++#define DTV_XHCI_TRB_STOP_EP 15u /* X/§6.4.3.8, Table 6-91: Stop Endpoint */
++/* Endpoint State, word 0 bits 2:0 of an endpoint context (X/§6.2.3, Table 6-8). */
++#define DTV_XHCI_EP_STATE_RUNNING 1u
++#define DTV_XHCI_EP_STATE_HALTED 2u
++#define DTV_XHCI_EP_STATE_STOPPED 3u
++#define DTV_XHCI_EP_STATE_ERROR 4u
++/* A bound of ours for each command and control request of the disk's recovery. */
++#define DTV_XHCI_RECOVER_US 1000000u
++#endif
+ 
+ /* ---- Registers ------------------------------------------------------------------------- */
+ 
+@@ -465,10 +477,21 @@ static void dcbaa_set(struct dtv_xhci *x, uint32_t slot, uint64_t bus)
+ 
+ static void on_command(struct dtv_xhci *x, uint64_t trb, uint32_t cc, uint32_t slot)
+ {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (cc == DTV_XHCI_CC_COMMAND_STOPPED) {
++		x->cmd_stopped = true; /* X/§4.6.1.2: it names the dequeue pointer, no command */
++		return;
++	}
++#endif
+ 	if (!x->cmd_pending || trb != x->cmd_trb) {
+ 		return;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* While the ring is being aborted nothing may be queued on it: command_abort ends this. */
++	x->cmd_pending = x->cmd_aborting;
++#else
+ 	x->cmd_pending = false;
++#endif
+ 	x->cmd_done = true;
+ 	x->cmd_cc = cc;
+ 	x->cmd_slot = slot;
+@@ -478,11 +501,35 @@ static void on_command(struct dtv_xhci *x, uint64_t trb, uint32_t cc, uint32_t s
+ 	}
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* The codes of a TD that a Stop Endpoint command took off its ring (X/§4.6.9, Table 6-90). */
++static bool stopped_cc(uint32_t cc)
++{
++	return cc == DTV_XHCI_CC_STOPPED || cc == DTV_XHCI_CC_STOPPED_LENGTH ||
++	       cc == DTV_XHCI_CC_STOPPED_SHORT;
++}
++
++#endif
+ static void on_control(struct dtv_xhci *x, uint64_t trb, uint32_t cc, uint32_t residual)
+ {
+ 	if (!x->ctl_pending) {
+ 		return;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* X/§4.6.9: a TD comes back with one of the three Stopped codes when a Stop Endpoint
++	 * took it off its ring.  That late event belongs to a request given up earlier and must
++	 * not end this one: after a rewind the ring reuses the same TRB addresses. */
++	if (stopped_cc(cc)) {
++		return;
++	}
++	/* An error names the TRB it happened on (X/§6.4.2.1): one naming a TRB that is none of
++	 * this request's three is not ours.  An error that names none (pointer 0) still ends
++	 * the request: at worst it is tried again for nothing. */
++	if (cc != DTV_XHCI_CC_SUCCESS && cc != DTV_XHCI_CC_SHORT_PACKET && trb != 0u &&
++	    trb != x->ctl_setup_trb && trb != x->ctl_data_trb && trb != x->ctl_status_trb) {
++		return;
++	}
++#endif
+ 	if (cc == DTV_XHCI_CC_SHORT_PACKET && trb == x->ctl_data_trb) {
+ 		/* A short data stage; the controller goes on to the status stage (X/§4.10.1.1). */
+ 		x->ctl_residual = residual;
+@@ -511,6 +558,24 @@ static void on_bulk(struct dtv_xhci *x, uint64_t trb, uint32_t cc, uint32_t resi
+ 	if (!x->bulk_pending || x->bulk_trb_count == 0u) {
+ 		return;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* X/§4.6.9: a TD comes back with one of the three Stopped codes when its endpoint was
++	 * stopped.  That late event belongs to a transfer given up earlier and must not complete
++	 * this one: a ring reset reuses the same TRB addresses. */
++	if (stopped_cc(cc)) {
++		return;
++	}
++	/* An error names the TRB it happened on (X/§6.4.2.1): one of another transfer is not
++	 * ours.  An error that names none (pointer 0) ends this transfer: at worst the command
++	 * is tried again for nothing. */
++	if (cc != DTV_XHCI_CC_SUCCESS && cc != DTV_XHCI_CC_SHORT_PACKET && trb != 0u) {
++		for (i = 0; i < x->bulk_trb_count && trb != x->bulk_trbs[i]; i++) {
++		}
++		if (i == x->bulk_trb_count) {
++			return;
++		}
++	}
++#endif
+ 	last = x->bulk_trb_count - 1u;
+ 	if (cc != DTV_XHCI_CC_SUCCESS && cc != DTV_XHCI_CC_SHORT_PACKET) {
+ 		x->bulk_cc = cc;
+@@ -556,9 +621,19 @@ static void msd_gone(struct dtv_xhci *x)
+ 		x->bulk_done = true;
+ 		x->bulk_pending = false;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (x->ctl_pending && x->ctl_slot == slot) {
++		x->ctl_cc = DTV_XHCI_CC_TRANSACTION;
++		x->ctl_done = true;
++		x->ctl_pending = false;
++	}
++#endif
+ 	x->ops->log(x->ctx, "dtv xhci: port %u: mass storage gone, slot %u disabled\n", x->msd_port,
+ 		    slot);
+ 	if (x->cmd_pending) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		x->msd_stale_slot = slot; /* dtv_xhci_attach_msd disables it */
++#endif
+ 		return;
+ 	}
+ 	x->cmd_done = false;
+@@ -642,7 +717,7 @@ static void on_hid_report(struct dtv_xhci *x, uint32_t unit, uint64_t trb, uint3
+ 		return;
+ 	}
+ 	index = (uint32_t)(off / DTV_XHCI_TRB_BYTES);
+-	if (cc == DTV_XHCI_CC_STOPPED) {
++	if (stopped_cc(cc)) {
+ 		return; /* X/§4.6.9: a stopped ring; its TRBs come back with the endpoint */
+ 	}
+ 	if (cc != DTV_XHCI_CC_SUCCESS && cc != DTV_XHCI_CC_SHORT_PACKET) {
+@@ -874,6 +949,132 @@ static int wait_flag(struct dtv_xhci *x, const bool *flag, uint32_t timeout_us)
+ 
+ /* ---- Commands and control transfers ---------------------------------------------------- */
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* The bound of one command: shorter while the disk's recovery holds its caller. */
++static uint32_t cmd_timeout_us(const struct dtv_xhci *x)
++{
++	return x->msd_recovering ? DTV_XHCI_RECOVER_US : DTV_XHCI_CMD_US;
++}
++
++/*
++ * Take back a command that got no completion (X/§4.6.1.2): Command Abort, then wait until the
++ * Command Ring no longer runs (CRR 0) and has said so (a Command Ring Stopped event).  The
++ * ring restarts empty: CRCR takes a new pointer only while CRR is 0 (X/§5.4.5), and only a
++ * multiple of 64 bytes, so not the address of any TRB.  cmd_pending stays set until then, so
++ * that no Disable Slot of a device that leaves is queued on a ring about to be emptied.
++ * DTV_XHCI_OK when no command is in flight any more, its code in x->cmd_cc (Command Aborted,
++ * or its own when it completed after all).  A ring that does not stop keeps its command
++ * pending, and the next command tries this again.
++ */
++static int command_abort(struct dtv_xhci *x)
++{
++	uint32_t timeout_us = cmd_timeout_us(x);
++	uint32_t polls = timeout_us / DTV_XHCI_STEP_US + 1u;
++	uint64_t start = now_us(x);
++	uint32_t i;
++
++	x->cmd_aborting = true;
++	op_wr(x, DTV_XHCI_CRCR_LO, lo32(x->cmd.mem.bus) | DTV_XHCI_CRCR_CA);
++	op_wr(x, DTV_XHCI_CRCR_HI, hi32(x->cmd.mem.bus));
++	for (i = 0;; i++) {
++		uint32_t v = op_rd(x, DTV_XHCI_CRCR_LO);
++
++		(void)drain(x);
++		if (v == DTV_XHCI_ALL_ONES) {
++			x->cmd_aborting = false;
++			return DTV_XHCI_ENODEV;
++		}
++		if ((v & DTV_XHCI_CRCR_CRR) == 0u && x->cmd_stopped) {
++			break;
++		}
++		if (i >= polls || now_us(x) - start >= timeout_us) {
++			if ((v & DTV_XHCI_CRCR_CRR) == 0u) {
++				break; /* stopped, and its event is lost */
++			}
++			x->cmd_aborting = false;
++			x->cmd_pending = !x->cmd_done;
++			x->ops->log(x->ctx, "dtv xhci: the command ring does not stop\n");
++			return DTV_XHCI_ETIMEDOUT;
++		}
++		x->ops->delay_us(x->ctx, DTV_XHCI_STEP_US);
++	}
++	if (!x->cmd_done) {
++		on_command(x, x->cmd_trb, DTV_XHCI_CC_COMMAND_ABORTED, 0);
++	}
++	ring_reset(x, &x->cmd);
++	op_wr(x, DTV_XHCI_CRCR_LO, lo32(x->cmd.mem.bus) | DTV_XHCI_CRCR_RCS);
++	op_wr(x, DTV_XHCI_CRCR_HI, hi32(x->cmd.mem.bus));
++	x->cmd_stopped = false;
++	x->cmd_aborting = false;
++	x->cmd_pending = false;
++	x->ops->log(x->ctx, "dtv xhci: command ring aborted and restarted\n");
++	return DTV_XHCI_OK;
++}
++
++/* Wait until no command is in flight; one that does not complete is aborted. */
++static int command_settle(struct dtv_xhci *x)
++{
++	int rc = DTV_XHCI_OK;
++
++	if (x->cmd_pending) {
++		rc = wait_flag(x, &x->cmd_done, cmd_timeout_us(x));
++		if (rc == DTV_XHCI_ETIMEDOUT) {
++			rc = command_abort(x);
++		}
++	}
++	return rc;
++}
++
++/*
++ * Issue one command and wait for its completion (X/§4.6).  When quiet is set, a completion
++ * code other than Success is not logged: the endpoint recovery expects some answers (a
++ * Context State Error on a Stop Endpoint) and they are not errors.  A timeout is always
++ * logged, and the command is then aborted: left there, it would hold back every other one.
++ */
++static int command_q(struct dtv_xhci *x, uint64_t param, uint32_t control, uint32_t *slot,
++		     const char *what, bool quiet)
++{
++	int rc;
++
++	rc = command_settle(x);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	x->cmd_done = false;
++	x->cmd_stopped = false; /* the event of an abort that ended late */
++	x->cmd_async_slot = 0;
++	x->cmd_trb = ring_push(x, &x->cmd, lo32(param), hi32(param), 0, control);
++	x->cmd_pending = true;
++	doorbell(x, 0, 0);
++	rc = wait_flag(x, &x->cmd_done, cmd_timeout_us(x));
++	if (rc == DTV_XHCI_ETIMEDOUT) {
++		x->ops->log(x->ctx, "dtv xhci: %s: no completion\n", what);
++		rc = command_abort(x);
++		if (rc == DTV_XHCI_OK && x->cmd_cc == DTV_XHCI_CC_COMMAND_ABORTED) {
++			return DTV_XHCI_ETIMEDOUT;
++		}
++	}
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	if (slot != NULL) {
++		*slot = x->cmd_slot;
++	}
++	if (x->cmd_cc != DTV_XHCI_CC_SUCCESS) {
++		if (!quiet) {
++			x->ops->log(x->ctx, "dtv xhci: %s: completion code %u\n", what, x->cmd_cc);
++		}
++		return DTV_XHCI_EIO;
++	}
++	return DTV_XHCI_OK;
++}
++
++static int command(struct dtv_xhci *x, uint64_t param, uint32_t control, uint32_t *slot,
++		   const char *what)
++{
++	return command_q(x, param, control, slot, what, false);
++}
++#else
+ /* Issue one command and wait for its completion (X/§4.6). */
+ static int command(struct dtv_xhci *x, uint64_t param, uint32_t control, uint32_t *slot,
+ 		   const char *what)
+@@ -907,6 +1108,7 @@ static int command(struct dtv_xhci *x, uint64_t param, uint32_t control, uint32_
+ 	}
+ 	return DTV_XHCI_OK;
+ }
++#endif
+ 
+ /*
+  * Reset one halted endpoint and rewind its TR dequeue pointer to the start of its freshly reset
+@@ -930,6 +1132,10 @@ static int reset_ep_ring(struct dtv_xhci *x, uint32_t slot, uint32_t dci, struct
+ 		       NULL, "set tr dequeue pointer");
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++static int msd_ep0_rewind(struct dtv_xhci *x);
++
++#endif
+ /*
+  * One control transfer on the given slot's default control endpoint (X/§4.11.2.2): a Setup Stage
+  * TRB with the request as immediate data, a Data Stage TRB into the control buffer when wLength
+@@ -944,19 +1150,42 @@ static int control_on(struct dtv_xhci *x, uint32_t slot, struct dtv_xhci_ring *e
+ 	    length == 0u ? DTV_XHCI_TRT_NO_DATA : (in ? DTV_XHCI_TRT_IN : DTV_XHCI_TRT_OUT);
+ 	uint32_t got;
+ 	int rc;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint32_t timeout_us = x->msd_recovering ? DTV_XHCI_RECOVER_US : DTV_XHCI_CTRL_US;
++	bool disk = ep0 == &x->msd_ep0;
++#endif
+ 
+ 	if (length > DTV_XHCI_CTRL_BUF) {
+ 		return DTV_XHCI_EIO;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (disk && x->msd_ep0_stuck) {
++		rc = msd_ep0_rewind(x);
++		if (rc != DTV_XHCI_OK) {
++			return rc;
++		}
++	}
++	if (slot == 0u || (disk && slot != x->msd_slot)) {
++		return DTV_XHCI_ENODEVICE; /* the disk left: its slot is no longer ours */
++	}
++#endif
+ 	x->ctl_done = false;
+ 	x->ctl_slot = slot;
+ 	x->ctl_cc = DTV_XHCI_CC_SUCCESS;
+ 	x->ctl_residual = 0;
+ 	x->ctl_data_trb = 0;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	x->ctl_setup_trb = ring_push(x, ep0, (uint32_t)type | ((uint32_t)request << 8) |
++					     ((uint32_t)value << 16),
++				     (uint32_t)index | ((uint32_t)length << 16), 8u,
++				     DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_SETUP) | DTV_XHCI_TRB_IDT |
++					 DTV_XHCI_TRB_TRT(trt));
++#else
+ 	(void)ring_push(x, ep0, (uint32_t)type | ((uint32_t)request << 8) | ((uint32_t)value << 16),
+ 			(uint32_t)index | ((uint32_t)length << 16), 8u,
+ 			DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_SETUP) | DTV_XHCI_TRB_IDT |
+ 			    DTV_XHCI_TRB_TRT(trt));
++#endif
+ 	if (length != 0u) {
+ 		x->ctl_data_trb = ring_push(x, ep0, lo32(x->ctrl.bus), hi32(x->ctrl.bus), length,
+ 					    DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_DATA) |
+@@ -967,14 +1196,38 @@ static int control_on(struct dtv_xhci *x, uint32_t slot, struct dtv_xhci_ring *e
+ 					  ((length != 0u && in) ? 0u : DTV_XHCI_TRB_DIR_IN));
+ 	x->ctl_pending = true;
+ 	doorbell(x, slot, 1u);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	rc = wait_flag(x, &x->ctl_done, timeout_us);
++	x->ctl_pending = false;
++	if (disk && slot != x->msd_slot) {
++		return DTV_XHCI_ENODEVICE;
++	}
++#else
+ 	rc = wait_flag(x, &x->ctl_done, DTV_XHCI_CTRL_US);
+ 	x->ctl_pending = false;
++#endif
+ 	if (rc == DTV_XHCI_ETIMEDOUT) {
+ 		x->ops->log(x->ctx, "dtv xhci: request %02x/%02x: no completion\n", type, request);
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (disk && (rc == DTV_XHCI_ETIMEDOUT ||
++		     (rc == DTV_XHCI_OK && x->ctl_cc != DTV_XHCI_CC_SUCCESS &&
++		      x->ctl_cc != DTV_XHCI_CC_SHORT_PACKET))) {
++		/* The TDs of this request may still run, or EP0 is Halted (X/§4.10.2: a STALL, a
++		 * transaction error, a babble).  When the rewind fails too, the next request
++		 * begins with it. */
++		x->msd_ep0_stuck = true;
++		(void)msd_ep0_rewind(x);
++	}
++#endif
+ 	if (rc != DTV_XHCI_OK) {
+ 		return rc;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (disk && x->ctl_cc == DTV_XHCI_CC_STALL) {
++		return DTV_XHCI_ESTALL;
++	}
++#endif
+ 	if (x->ctl_cc == DTV_XHCI_CC_STALL) {
+ 		/* X/§4.10.2.1: a STALL on EP0 halts it; reset EP0 so further requests succeed. */
+ 		(void)reset_ep_ring(x, slot, 1u, ep0);
+@@ -1503,6 +1756,184 @@ static int read_config_raw(struct dtv_xhci *x, uint32_t slot, struct dtv_xhci_ri
+ 	return DTV_XHCI_OK;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * One command on the disk's slot (dci 0 when the command names no endpoint).  msd_gone sets
++ * the slot to 0: a disk that left gets no command, and one that leaves while the command runs
++ * is DTV_XHCI_ENODEVICE whatever the command answered.
++ */
++static int msd_command(struct dtv_xhci *x, uint64_t param, uint32_t type, uint32_t dci,
++		       const char *what, bool quiet)
++{
++	uint32_t slot;
++	int rc;
++
++	rc = command_settle(x);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	slot = x->msd_slot;
++	if (slot == 0u) {
++		return DTV_XHCI_ENODEVICE;
++	}
++	rc = command_q(x, param,
++		       DTV_XHCI_TRB_TYPE(type) | DTV_XHCI_TRB_SLOT(slot) | DTV_XHCI_TRB_EP(dci),
++		       NULL, what, quiet);
++	return x->msd_slot == slot ? rc : DTV_XHCI_ENODEVICE;
++}
++
++/*
++ * Configure the bulk endpoints from the input context (X/§4.6.6): the rings of the endpoints
++ * being added start empty, then ONE Configure Endpoint command with the given Drop and Add
++ * flags.  The first configuration adds the slot context and both endpoints; the recovery
++ * after a BOT reset drops and adds both endpoints (the slot context added too), so the
++ * host's sequence numbers restart at 0 like the device's after CLEAR_FEATURE — Stop Endpoint
++ * and Set TR Dequeue alone would keep the host's.  The caller has made sure that no endpoint
++ * added here still runs: its ring is emptied under it.
++ */
++static int configure_msd_eps(struct dtv_xhci *x, uint32_t drop, uint32_t add)
++{
++	uint32_t *icc = ctx_at(x, &x->in_ctx, 0);
++	uint32_t in_dci = 2u * (x->msd.ep_in_addr & 0x0fu) + 1u;
++	uint32_t out_dci = 2u * (x->msd.ep_out_addr & 0x0fu);
++	uint32_t max_dci = in_dci > out_dci ? in_dci : out_dci;
++	uint32_t in_burst = x->msd_speed >= DTV_XHCI_SPEED_SUPER ? x->msd.ep_in_burst : 0u;
++	uint32_t out_burst = x->msd_speed >= DTV_XHCI_SPEED_SUPER ? x->msd.ep_out_burst : 0u;
++	uint32_t *e;
++	int rc;
++
++	/* in_ctx and the rings are free once no command is in flight, and only with a disk. */
++	rc = command_settle(x);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	if (x->msd_slot == 0u) {
++		return DTV_XHCI_ENODEVICE;
++	}
++	if ((add & (1u << in_dci)) != 0u) {
++		ring_reset(x, &x->bulk_in);
++	}
++	if ((add & (1u << out_dci)) != 0u) {
++		ring_reset(x, &x->bulk_out);
++	}
++	memset(x->in_ctx.va, 0, x->in_ctx.size);
++	icc[DTV_XHCI_ICC_DROP] = drop;
++	icc[DTV_XHCI_ICC_ADD] = add;
++	fill_slot_for(in_slot(x), x->msd_speed, x->msd_port, max_dci);
++
++	e = in_ep(x, in_dci);
++	e[0] = 0;
++	e[1] = DTV_XHCI_EP_CERR(3u) | DTV_XHCI_EP_TYPE(DTV_XHCI_EP_TYPE_BULK_IN) |
++	       DTV_XHCI_EP_MAX_BURST(in_burst) | DTV_XHCI_EP_MPS(x->msd.ep_in_mps);
++	e[2] = lo32(x->bulk_in.mem.bus) | DTV_XHCI_EP_DCS;
++	e[3] = hi32(x->bulk_in.mem.bus);
++	e[4] = DTV_XHCI_EP_AVG_TRB(3072u);
++
++	e = in_ep(x, out_dci);
++	e[0] = 0;
++	e[1] = DTV_XHCI_EP_CERR(3u) | DTV_XHCI_EP_TYPE(DTV_XHCI_EP_TYPE_BULK_OUT) |
++	       DTV_XHCI_EP_MAX_BURST(out_burst) | DTV_XHCI_EP_MPS(x->msd.ep_out_mps);
++	e[2] = lo32(x->bulk_out.mem.bus) | DTV_XHCI_EP_DCS;
++	e[3] = hi32(x->bulk_out.mem.bus);
++	e[4] = DTV_XHCI_EP_AVG_TRB(3072u);
++
++	to_device(x, x->in_ctx.va, x->in_ctx.size);
++	x->msd_in_dci = in_dci;
++	x->msd_out_dci = out_dci;
++	return msd_command(x, x->in_ctx.bus, DTV_XHCI_TRB_CONFIGURE_EP, 0,
++			   "configure msd endpoints", false);
++}
++
++static int configure_msd_endpoints(struct dtv_xhci *x)
++{
++	uint32_t in_dci = 2u * (x->msd.ep_in_addr & 0x0fu) + 1u;
++	uint32_t out_dci = 2u * (x->msd.ep_out_addr & 0x0fu);
++
++	return configure_msd_eps(x, 0u, (1u << 0) | (1u << in_dci) | (1u << out_dci));
++}
++
++/*
++ * The state of one endpoint of the disk, from the output device context (X/§6.2.3: Endpoint
++ * State, word 0 bits 2:0).  The controller writes that memory: invalidate it first, the way
++ * this file does for everything the device writes.
++ */
++static uint32_t msd_ep_state(struct dtv_xhci *x, uint32_t dci)
++{
++	uint32_t *e = ctx_at(x, &x->msd_out_ctx, dci);
++
++	from_device(x, e, x->ctx_size);
++	return e[0] & 0x7u;
++}
++
++/*
++ * Bring one endpoint of the disk to a state where no TD of ours can run any more (X/§4.8.3):
++ * Running -> Stop Endpoint (X/§4.6.9), Halted -> Reset Endpoint with TSP 0 (X/§4.6.8),
++ * Error -> nothing.  Stopped is stopped again: X/§4.8.3 lets the controller be late in
++ * writing Running after a doorbell.  A Stop that answers Context State Error means the
++ * endpoint was stopped already or moved meanwhile (it may have halted): read the state again
++ * and act on it once; that answer is expected and is not logged as an error.
++ */
++static int msd_ep_quiesce(struct dtv_xhci *x, uint32_t dci)
++{
++	uint32_t state = msd_ep_state(x, dci);
++	int rc = DTV_XHCI_OK;
++
++	if (state == DTV_XHCI_EP_STATE_RUNNING || state == DTV_XHCI_EP_STATE_STOPPED) {
++		rc = msd_command(x, 0, DTV_XHCI_TRB_STOP_EP, dci, "stop endpoint", true);
++		if (rc != DTV_XHCI_OK) {
++			if (rc != DTV_XHCI_EIO || x->cmd_cc != DTV_XHCI_CC_CONTEXT_STATE) {
++				return rc;
++			}
++			state = msd_ep_state(x, dci);
++			if (state == DTV_XHCI_EP_STATE_RUNNING) {
++				return rc;
++			}
++			rc = DTV_XHCI_OK;
++		}
++	}
++	if (state == DTV_XHCI_EP_STATE_HALTED) {
++		rc = msd_command(x, 0, DTV_XHCI_TRB_RESET_EP, dci, "reset endpoint", false);
++	}
++	return rc;
++}
++
++/*
++ * The disk's EP0 after a request that failed: no TD of it may run any more, then its ring
++ * restarts empty (X/§4.6.10: Set TR Dequeue Pointer wants the endpoint Stopped or in Error).
++ */
++static int msd_ep0_rewind(struct dtv_xhci *x)
++{
++	int rc;
++
++	rc = msd_ep_quiesce(x, 1u);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	(void)drain(x); /* posted events, before the ring's addresses are reused */
++	ring_reset(x, &x->msd_ep0);
++	rc = msd_command(x, x->msd_ep0.mem.bus | DTV_XHCI_EP_DCS, DTV_XHCI_TRB_SET_TR_DEQ, 1u,
++			 "set tr dequeue pointer", false);
++	if (rc == DTV_XHCI_OK) {
++		x->msd_ep0_stuck = false;
++	}
++	return rc;
++}
++
++/*
++ * Put both bulk endpoints back to a clean start: drain the events already posted (they
++ * belong to the transfers given up, and a ring reset reuses the same TRB addresses), reset
++ * both rings and re-configure both endpoints with Drop and Add (the slot context added
++ * too), so the host's sequence numbers restart at 0 like the device's.  Only once both
++ * endpoints are quiesced and the device took both CLEAR_FEATURE.
++ */
++static int msd_restart_both(struct dtv_xhci *x)
++{
++	(void)drain(x);
++	return configure_msd_eps(x, (1u << x->msd_in_dci) | (1u << x->msd_out_dci),
++				 (1u << 0) | (1u << x->msd_in_dci) |
++					 (1u << x->msd_out_dci));
++}
++#else
+ static int configure_msd_endpoints(struct dtv_xhci *x)
+ {
+ 	uint32_t *icc = ctx_at(x, &x->in_ctx, 0);
+@@ -1543,6 +1974,7 @@ static int configure_msd_endpoints(struct dtv_xhci *x)
+ 			   DTV_XHCI_TRB_SLOT(x->msd_slot),
+ 		       NULL, "configure msd endpoints");
+ }
++#endif
+ 
+ static void release_slot(struct dtv_xhci *x, uint32_t slot, int rc)
+ {
+@@ -1738,6 +2170,15 @@ int dtv_xhci_attach_msd(struct dtv_xhci *x)
+ 			return rc;
+ 		}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (x->msd_stale_slot != 0u) {
++			/* The slot of a disk that left during a command still names the memory
++			 * this attach is about to use. */
++			release_slot(x, x->msd_stale_slot, DTV_XHCI_OK);
++			x->msd_stale_slot = 0;
++		}
++		x->msd_ep0_stuck = false;
++#endif
+ 		x->msd_port = port;
+ 		x->msd_speed = speed;
+ 		x->attach_port = port;
+@@ -1927,6 +2368,51 @@ int dtv_xhci_bulk_xfer(struct dtv_xhci *x, bool is_in, uint64_t bus_addr, uint32
+ 	return DTV_XHCI_OK;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++static int msd_clear_halt(struct dtv_xhci *x, bool is_in)
++{
++	uint32_t dci = is_in ? x->msd_in_dci : x->msd_out_dci;
++	uint8_t ep_addr = is_in ? x->msd.ep_in_addr : x->msd.ep_out_addr;
++	struct dtv_xhci_ring *ring = is_in ? &x->bulk_in : &x->bulk_out;
++	bool halted = msd_ep_state(x, dci) == DTV_XHCI_EP_STATE_HALTED;
++	int rc;
++
++	rc = msd_ep_quiesce(x, dci);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	rc = control_on(x, x->msd_slot, &x->msd_ep0, 0x02u, DTV_USB_REQ_CLEAR_FEATURE, 0, ep_addr,
++			0, NULL);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	(void)drain(x); /* posted events, before the ring's addresses are reused */
++	if (halted) {
++		/* Halted: the usual reset (X/§4.6.8) and rewind suffice; the reset restarted
++		 * the host's sequence number at 0 like CLEAR_FEATURE does the device's. */
++		ring_reset(x, ring);
++		return msd_command(x, ring->mem.bus | DTV_XHCI_EP_DCS, DTV_XHCI_TRB_SET_TR_DEQ,
++				   dci, "set bulk tr dequeue", false);
++	}
++	/* Not Halted: the endpoint may still have run our TDs, and was stopped.  Re-configure it
++	 * alone (Drop and Add) so both sequence numbers restart at 0; the other endpoint keeps
++	 * its ring and its state. */
++	return configure_msd_eps(x, 1u << dci, (1u << 0) | (1u << dci));
++}
++
++int dtv_xhci_msd_clear_halt(struct dtv_xhci *x, bool is_in)
++{
++	int rc;
++
++	if (x == NULL || !x->started || !x->msd_present) {
++		return DTV_XHCI_ENODEVICE;
++	}
++	x->msd_recovering = true;
++	rc = msd_clear_halt(x, is_in);
++	x->msd_recovering = false;
++	return x->msd_present ? rc : DTV_XHCI_ENODEVICE;
++}
++#else
+ int dtv_xhci_msd_clear_halt(struct dtv_xhci *x, bool is_in)
+ {
+ 	uint32_t dci;
+@@ -1959,7 +2445,59 @@ int dtv_xhci_msd_clear_halt(struct dtv_xhci *x, bool is_in)
+ 			   DTV_XHCI_TRB_EP(dci),
+ 		       NULL, "set bulk tr dequeue");
+ }
++#endif
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++static int msd_bot_reset(struct dtv_xhci *x)
++{
++	int rc_in;
++	int rc_out;
++	int rc;
++
++	/* 1. No TD of ours may run any more: stop or reset both endpoints first (X/§4.6.9,
++	 * X/§4.6.8), each on its own, while their rings still hold the TDs.  An endpoint that
++	 * still runs keeps its ring, and nothing goes further. */
++	rc_in = msd_ep_quiesce(x, x->msd_in_dci);
++	rc_out = msd_ep_quiesce(x, x->msd_out_dci);
++	if (rc_in != DTV_XHCI_OK || rc_out != DTV_XHCI_OK) {
++		return rc_in != DTV_XHCI_OK ? rc_in : rc_out;
++	}
++	/* 2. The class request (B/§3.1). */
++	rc = control_on(x, x->msd_slot, &x->msd_ep0, 0x21u, DTV_USB_BOT_REQ_RESET, 0,
++			x->msd.interface, 0, NULL);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	/* 3. CLEAR_FEATURE(ENDPOINT_HALT) on both device endpoints. */
++	rc = control_on(x, x->msd_slot, &x->msd_ep0, 0x02u, DTV_USB_REQ_CLEAR_FEATURE, 0,
++			x->msd.ep_in_addr, 0, NULL);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	rc = control_on(x, x->msd_slot, &x->msd_ep0, 0x02u, DTV_USB_REQ_CLEAR_FEATURE, 0,
++			x->msd.ep_out_addr, 0, NULL);
++	if (rc != DTV_XHCI_OK) {
++		return rc;
++	}
++	/* 4. Clean start for both host endpoints.  A failure above leaves them stopped, with
++	 * their old TDs and sequence numbers: they run again only on a doorbell, and the BOT
++	 * layer sends no command before a reset has succeeded. */
++	return msd_restart_both(x);
++}
+ 
++int dtv_xhci_msd_bot_reset(struct dtv_xhci *x)
++{
++	int rc;
++
++	if (x == NULL || !x->started || !x->msd_present) {
++		return DTV_XHCI_ENODEVICE;
++	}
++	x->msd_recovering = true;
++	rc = msd_bot_reset(x);
++	x->msd_recovering = false;
++	return x->msd_present ? rc : DTV_XHCI_ENODEVICE;
++}
++#else
+ int dtv_xhci_msd_bot_reset(struct dtv_xhci *x)
+ {
+ 	int rc;
+@@ -1976,6 +2514,7 @@ int dtv_xhci_msd_bot_reset(struct dtv_xhci *x)
+ 	(void)dtv_xhci_msd_clear_halt(x, false);
+ 	return DTV_XHCI_OK;
+ }
++#endif
+ 
+ int dtv_xhci_msd_get_max_lun(struct dtv_xhci *x, uint8_t *max_lun)
+ {
+diff --git a/iokit/Kernel/arm/dtv_xhci.h b/iokit/Kernel/arm/dtv_xhci.h
+index e2c8027..3ec4034 100644
+--- a/iokit/Kernel/arm/dtv_xhci.h
++++ b/iokit/Kernel/arm/dtv_xhci.h
+@@ -264,6 +264,12 @@ extern "C" {
+ #define DTV_XHCI_HID_REPORT_MAX 64u		/* the largest report (wMaxPacketSize) taken */
+ #define DTV_XHCI_HID_DESC_MAX DTV_XHCI_CTRL_BUF /* the largest report descriptor kept */
+ #define DTV_XHCI_CC_STOPPED 26u			/* X/Table 6-90: Stopped */
++#define DTV_XHCI_CC_STOPPED_LENGTH 27u		/* X/Table 6-90: Stopped - Length Invalid */
++#define DTV_XHCI_CC_STOPPED_SHORT 28u		/* X/Table 6-90: Stopped - Short Packet */
++#define DTV_XHCI_CC_COMMAND_STOPPED 24u		/* X/Table 6-90: Command Ring Stopped */
++#define DTV_XHCI_CC_COMMAND_ABORTED 25u		/* X/Table 6-90: Command Aborted */
++#define DTV_XHCI_CRCR_CA (1u << 2)		/* X/§5.4.5: Command Abort */
++#define DTV_XHCI_CRCR_CRR (1u << 3)		/* X/§5.4.5: Command Ring Running, RO */
+ #endif
+ /* clang-format on */
+ 
+@@ -424,6 +430,10 @@ struct dtv_xhci {
+ 	uint64_t ctl_status_trb;
+ 	uint32_t ctl_cc;
+ 	uint32_t ctl_residual;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint64_t ctl_setup_trb; /* the request's Setup TRB: with the two above, the three TRBs
++				 * a late event on EP0 is filtered against */
++#endif
+ 
+ 	/* The port an attach call is currently probing, and whether it lost its device. */
+ 	uint32_t attach_port;
+@@ -483,6 +493,13 @@ struct dtv_xhci {
+ 	bool hid_scanning; /* a HID scan is running: take_port_from skips rejected ports */
+ 	dtv_xhci_hid_report_fn hid_report;
+ 	void *hid_report_ctx;
++
++	/* The recovery of the disk and of the Command Ring (the macOS route). */
++	bool cmd_aborting;	 /* a Command Abort is under way: no command may be queued */
++	bool cmd_stopped;	 /* the Command Ring Stopped event came */
++	bool msd_recovering;	 /* the disk's recovery runs: its waits are the short ones */
++	bool msd_ep0_stuck;	 /* the disk's EP0 failed and is not rewound yet */
++	uint32_t msd_stale_slot; /* a slot its disk left while a command was in flight */
+ #endif
+ };
+ 
+-- 
+2.50.1
+

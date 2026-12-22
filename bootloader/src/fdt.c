@@ -1256,6 +1256,18 @@ static int scan_record(struct fdt_scan *s, const uint8_t *statement, const uint8
 			break;
 		}
 	}
+	/*
+	 * The next record's time comes first, its low byte in front: a 0x0A there, or
+	 * a 0x0D before a 0, looks like the end of the line, which then stops just
+	 * before the record (one boot in 256: a black screen on 2026-12-22,
+	 * logs/uart_20261222-022255.log).
+	 */
+	if (p == limit && limit == s->end && log_record_header(p, log_end) &&
+	    read_le32(p) >= time) {
+		s->end = p;
+		*next = p;
+		return scan_statement(s, fb);
+	}
 	if (p == limit) {
 		/*
 		 * No record follows. When the line ends at a byte 0 that the log

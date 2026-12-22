@@ -4,6 +4,18 @@
  * Loads the host-arch DtvNullAudio bundle Mach-O directly with dlopen() (without installing
  * anything into /Library/Audio), exercises the AudioServerPlugIn factory, Initialize(),
  * HasProperty/GetPropertyDataSize/GetPropertyData, and StartIO/GetZeroTimeStamp/StopIO.
+ *
+ * The plug-in's choice monitor (tools/audio/common/dtv_audio_choice.c) reads the registry
+ * through a struct dtv_audio_platform; the host bundle leaves dtv_audio_platform_get()
+ * undefined and this harness defines it over a fake (dlopen resolves the symbol from the
+ * main executable).  The fake drives every state of the one rule -- both published states,
+ * the change between them, a refusal of the read, and a hide while IO runs -- without
+ * touching the registry, headless, with no coreaudiod and no sound.
+ *
+ * The fake host records PropertiesChanged and RequestDeviceConfigurationChange but does not
+ * answer them: the test emulates the host's side of the configuration change itself
+ * (StopIO, then PerformDeviceConfigurationChange), which is what lets it prove that the
+ * device is not removed from the list while IO runs on it.
  */
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -15,14 +27,112 @@
 #include <string.h>
 #include <time.h>
 
+#include "dtv_audio_choice.h"
+
 #define DEFAULT_BUNDLE_BIN "build/audio-host/DtvNullAudio.driver/Contents/MacOS/DtvNullAudio"
 #define EXPECTED_NAME "Raspberry Pi Null Audio"
 #define EXPECTED_UID "org.darwin-pi5.audio.null:output"
 
+/* ---- The fake platform (the seam the host bundle leaves undefined) ------------------------- */
+
+static struct dtv_audio_choice_input fake_input;
+static bool fake_read_ok = true;
+static void (*fake_watch_cb)(void *);
+static void *fake_watch_ctx;
+static struct {
+	unsigned seconds;
+	void (*cb)(void *);
+	void *ctx;
+} fake_timers[8];
+static unsigned fake_timer_count;
+static char fake_log[16][160];
+static unsigned fake_log_count;
+
+static bool fake_read(void *ctx, struct dtv_audio_choice_input *out)
+{
+	(void)ctx;
+	*out = fake_input;
+	return fake_read_ok;
+}
+
+static void fake_watch(void *ctx, void (*cb)(void *), void *cb_ctx)
+{
+	(void)ctx;
+	fake_watch_cb = cb;
+	fake_watch_ctx = cb_ctx;
+}
+
+static void fake_after(void *ctx, unsigned seconds, void (*cb)(void *), void *cb_ctx)
+{
+	(void)ctx;
+	if (fake_timer_count >= sizeof fake_timers / sizeof fake_timers[0]) {
+		fprintf(stderr, "FAIL: more timers than the fake holds\n");
+		exit(1);
+	}
+	fake_timers[fake_timer_count].seconds = seconds;
+	fake_timers[fake_timer_count].cb = cb;
+	fake_timers[fake_timer_count].ctx = cb_ctx;
+	fake_timer_count++;
+}
+
+static void fake_log_line(void *ctx, const char *line)
+{
+	(void)ctx;
+	if (fake_log_count >= sizeof fake_log / sizeof fake_log[0]) {
+		fprintf(stderr, "FAIL: more log lines than the fake holds\n");
+		exit(1);
+	}
+	snprintf(fake_log[fake_log_count], sizeof fake_log[0], "%s", line);
+	fake_log_count++;
+}
+
+static const struct dtv_audio_platform fake_platform = {
+    NULL, fake_read, fake_watch, fake_after, fake_log_line,
+};
+
+const struct dtv_audio_platform *dtv_audio_platform_get(void)
+{
+	return &fake_platform;
+}
+
+static void fire_watch(void)
+{
+	if (!fake_watch_cb) {
+		fprintf(stderr, "FAIL: no watch callback registered\n");
+		exit(1);
+	}
+	fake_watch_cb(fake_watch_ctx);
+}
+
+static void fire_timer(unsigned i)
+{
+	if (i >= fake_timer_count) {
+		fprintf(stderr, "FAIL: no timer %u\n", i);
+		exit(1);
+	}
+	fake_timers[i].cb(fake_timers[i].ctx);
+}
+
+/* ---- The fake host ------------------------------------------------------------------------- */
+
+static unsigned notify_count;
+static AudioObjectID notify_obj;
+static UInt32 notify_addr_count;
+static AudioObjectPropertySelector notify_sels[4];
+static unsigned request_count;
+static UInt64 request_action;
+
 static OSStatus fake_properties_changed(AudioServerPlugInHostRef host, AudioObjectID obj,
 					UInt32 count, const AudioObjectPropertyAddress *addrs)
 {
-	(void)host, (void)obj, (void)count, (void)addrs;
+	UInt32 i;
+
+	(void)host;
+	notify_count++;
+	notify_obj = obj;
+	notify_addr_count = count;
+	for (i = 0; i < count && i < 4; i++)
+		notify_sels[i] = addrs[i].mSelector;
 	return noErr;
 }
 
@@ -48,10 +158,13 @@ static OSStatus fake_delete_from_storage(AudioServerPlugInHostRef host, CFString
 	return noErr;
 }
 
+/* Records the request and does NOT perform it: the test emulates the host's side. */
 static OSStatus fake_request_config_change(AudioServerPlugInHostRef host, AudioObjectID device,
 					   UInt64 action, void *info)
 {
-	(void)host, (void)device, (void)action, (void)info;
+	(void)host, (void)device, (void)info;
+	request_count++;
+	request_action = action;
 	return noErr;
 }
 
@@ -66,6 +179,12 @@ static const AudioServerPlugInHostInterface fake_host = {
 static void fail(const char *msg)
 {
 	fprintf(stderr, "FAIL: %s\n", msg);
+	exit(1);
+}
+
+static void failf(const char *msg, unsigned a, unsigned b)
+{
+	fprintf(stderr, "FAIL: %s (%u, %u)\n", msg, a, b);
 	exit(1);
 }
 
@@ -93,6 +212,92 @@ static UInt32 get_prop(AudioServerPlugInDriverRef drv, AudioObjectID obj,
 	return out_size;
 }
 
+/* A list property, empty allowed. */
+static UInt32 get_list(AudioServerPlugInDriverRef drv, AudioObjectID obj,
+		       AudioObjectPropertySelector sel, AudioObjectID *out, UInt32 cap)
+{
+	const AudioObjectPropertyAddress addr = {
+	    .mSelector = sel,
+	    .mScope = kAudioObjectPropertyScopeGlobal,
+	    .mElement = kAudioObjectPropertyElementMain,
+	};
+	UInt32 size = 0;
+	UInt32 out_size = 0;
+
+	if ((*drv)->GetPropertyDataSize(drv, obj, 0, &addr, 0, NULL, &size) != noErr)
+		fail("GetPropertyDataSize failed");
+	if (size > cap)
+		fail("list larger than the buffer");
+	if ((*drv)->GetPropertyData(drv, obj, 0, &addr, 0, NULL, cap, &out_size, out) != noErr)
+		fail("GetPropertyData failed");
+	if (out_size != size)
+		failf("list size changed between the size query and the read", size, out_size);
+	return size;
+}
+
+static AudioObjectID translate_uid(AudioServerPlugInDriverRef drv, CFStringRef uid)
+{
+	const AudioObjectPropertyAddress addr = {
+	    .mSelector = kAudioPlugInPropertyTranslateUIDToDevice,
+	    .mScope = kAudioObjectPropertyScopeGlobal,
+	    .mElement = kAudioObjectPropertyElementMain,
+	};
+	AudioObjectID found = kAudioObjectUnknown;
+	UInt32 out_size = 0;
+
+	if ((*drv)->GetPropertyData(drv, kAudioObjectPlugInObject, 0, &addr, sizeof uid, &uid,
+				    sizeof found, &out_size, &found) != noErr)
+		fail("TranslateUIDToDevice failed");
+	if (out_size != sizeof found)
+		fail("TranslateUIDToDevice returned an unexpected size");
+	return found;
+}
+
+/*
+ * The device list, the owned objects, the box list and the translate-UID property must
+ * agree in both states.
+ */
+static void check_lists(AudioServerPlugInDriverRef drv, AudioObjectID dev, bool expect_published,
+			const char *label)
+{
+	AudioObjectID ids[4] = {0, 0, 0, 0};
+	UInt32 n;
+
+	n = get_list(drv, kAudioObjectPlugInObject, kAudioPlugInPropertyDeviceList, ids,
+		     sizeof ids);
+	if (expect_published) {
+		if (n != sizeof(AudioObjectID) || ids[0] != dev)
+			failf("device list is not the one device", n, ids[0]);
+	} else if (n != 0) {
+		failf("device list is not empty", n, ids[0]);
+	}
+	ids[0] = 0;
+	n = get_list(drv, kAudioObjectPlugInObject, kAudioObjectPropertyOwnedObjects, ids,
+		     sizeof ids);
+	if (expect_published) {
+		if (n != sizeof(AudioObjectID) || ids[0] != dev)
+			failf("owned objects is not the one device", n, ids[0]);
+	} else if (n != 0) {
+		failf("owned objects is not empty", n, ids[0]);
+	}
+	n = get_list(drv, kAudioObjectPlugInObject, kAudioPlugInPropertyBoxList, ids, sizeof ids);
+	if (n != 0)
+		failf("box list is not empty", n, 0);
+	if (translate_uid(drv, CFSTR(EXPECTED_UID)) !=
+	    (expect_published ? dev : kAudioObjectUnknown))
+		fail("translate-UID does not agree with the device list");
+	{
+		const AudioObjectPropertyAddress addr = {
+		    .mSelector = kAudioObjectPropertyName,
+		    .mScope = kAudioObjectPropertyScopeGlobal,
+		    .mElement = kAudioObjectPropertyElementMain,
+		};
+		if ((*drv)->HasProperty(drv, dev, 0, &addr) != (expect_published ? true : false))
+			fail("the device object does not agree with the device list");
+	}
+	printf("ok lists %s %s\n", expect_published ? "published" : "hidden", label);
+}
+
 static void check_cfstring(AudioServerPlugInDriverRef drv, AudioObjectID obj,
 			   AudioObjectPropertySelector sel, const char *expected, const char *label)
 {
@@ -108,9 +313,36 @@ static void check_cfstring(AudioServerPlugInDriverRef drv, AudioObjectID obj,
 	printf("ok %s=%s\n", label, buf);
 }
 
+static void check_notify(unsigned expect_count, const char *label)
+{
+	if (notify_count != expect_count)
+		failf("unexpected notification count", notify_count, expect_count);
+	if (expect_count > 0) {
+		if (notify_obj != kAudioObjectPlugInObject)
+			fail("the notification is not on the plug-in object");
+		if (notify_addr_count != 2 || notify_sels[0] != kAudioPlugInPropertyDeviceList ||
+		    notify_sels[1] != kAudioObjectPropertyOwnedObjects)
+			fail("the notification does not carry DeviceList and OwnedObjects");
+	}
+	printf("ok notify %u %s\n", notify_count, label);
+}
+
+static void check_log(unsigned expect_count, const char *label)
+{
+	if (fake_log_count != expect_count)
+		failf("unexpected log line count", fake_log_count, expect_count);
+	printf("ok log %u %s\n", fake_log_count, label);
+	if (expect_count > 0)
+		printf("ok log line: %s\n", fake_log[fake_log_count - 1]);
+}
+
 int main(int argc, char **argv)
 {
 	const char *path = argc > 1 ? argv[1] : DEFAULT_BUNDLE_BIN;
+	AudioObjectID dev = 2;
+
+	/* The HDMI answer is false (no service): the null side publishes. */
+	memset(&fake_input, 0, sizeof fake_input);
 
 	void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
 	if (!handle) {
@@ -145,15 +377,33 @@ int main(int argc, char **argv)
 		fail("Initialize failed");
 	printf("ok initialize\n");
 
-	/* Plug-in device list: exactly one device. */
-	AudioObjectID devices[4] = {0};
-	const UInt32 dev_bytes =
-	    get_prop(drv, kAudioObjectPlugInObject, kAudioPlugInPropertyDeviceList,
-		     kAudioObjectPropertyScopeGlobal, devices, sizeof devices);
-	if (dev_bytes != sizeof(AudioObjectID) || devices[0] == kAudioObjectUnknown)
-		fail("expected exactly one device");
-	const AudioObjectID dev = devices[0];
-	printf("ok device_list count=1 id=%u\n", (unsigned)dev);
+	/* The monitor armed the watch and exactly the five bounded re-checks. */
+	if (!fake_watch_cb)
+		fail("no watch callback registered");
+	{
+		static const unsigned want[5] = {1, 2, 5, 10, 30};
+		unsigned i;
+
+		if (fake_timer_count != 5)
+			failf("unexpected timer count", fake_timer_count, 5);
+		for (i = 0; i < 5; i++)
+			if (fake_timers[i].seconds != want[i])
+				failf("unexpected re-check delay", fake_timers[i].seconds, want[i]);
+	}
+	printf("ok timers 1,2,5,10,30\n");
+	check_notify(0, "at start");
+	check_log(0, "at start");
+
+	/* Initial state: published (the HDMI answer is false). */
+	{
+		AudioObjectID ids[4] = {0};
+		const UInt32 n = get_list(drv, kAudioObjectPlugInObject,
+					  kAudioPlugInPropertyDeviceList, ids, sizeof ids);
+		if (n != sizeof(AudioObjectID) || ids[0] == kAudioObjectUnknown)
+			fail("expected exactly one device at start");
+		dev = ids[0];
+	}
+	check_lists(drv, dev, true, "at start");
 
 	/* Device name and UID. */
 	check_cfstring(drv, dev, kAudioObjectPropertyName, EXPECTED_NAME, "device_name");
@@ -221,6 +471,89 @@ int main(int argc, char **argv)
 	if ((*drv)->StopIO(drv, dev, 1) != noErr)
 		fail("StopIO failed");
 	printf("ok io_stop\n");
+
+	/* ---- A hide while IO runs: the device must not be removed before the StopIO ----- */
+
+	if ((*drv)->StartIO(drv, dev, 1) != noErr)
+		fail("StartIO failed");
+	/* The HDMI answer becomes true (service up, EDID says sound): the null side hides. */
+	fake_input.service_present = true;
+	fake_input.edid_present = true;
+	fake_input.edid_audio = true;
+	fire_watch();
+	if (request_count != 1 || request_action != DTV_AUDIO_CHOICE_HIDE_ACTION)
+		fail("the hide did not ask the host to stop IO");
+	check_lists(drv, dev, true, "while IO runs");
+	check_notify(0, "while IO runs");
+	check_log(0, "while IO runs");
+	printf("ok hide requested while IO runs\n");
+
+	/* The host stops IO (its side of the configuration change). */
+	if ((*drv)->StopIO(drv, dev, 1) != noErr)
+		fail("StopIO failed");
+	/* The change is in flight: the device is still listed until the host performs it. */
+	check_lists(drv, dev, true, "after StopIO, before perform");
+	check_notify(0, "after StopIO");
+	printf("ok still published after StopIO\n");
+
+	/* The host performs the change: only now may the device leave the list. */
+	if ((*drv)->PerformDeviceConfigurationChange(drv, dev, DTV_AUDIO_CHOICE_HIDE_ACTION,
+						     NULL) != noErr)
+		fail("PerformDeviceConfigurationChange failed");
+	check_lists(drv, dev, false, "after perform");
+	check_notify(1, "after perform");
+	check_log(1, "after perform");
+	printf("ok hidden after perform\n");
+
+	/* A hidden device refuses IO. */
+	if ((*drv)->StartIO(drv, dev, 1) == noErr)
+		fail("StartIO succeeded on a hidden device");
+	printf("ok start_io refused when hidden\n");
+
+	/* ---- The change back, through a re-check timer ----------------------------------- */
+
+	memset(&fake_input, 0, sizeof fake_input);
+	fire_timer(0);
+	check_lists(drv, dev, true, "after re-check");
+	check_notify(2, "after re-check");
+	check_log(2, "after re-check");
+	printf("ok published on re-check\n");
+
+	/* The remaining re-checks change nothing and schedule nothing more. */
+	{
+		unsigned i;
+
+		for (i = 1; i < fake_timer_count; i++)
+			fire_timer(i);
+	}
+	if (fake_timer_count != 5)
+		failf("the re-checks scheduled more timers", fake_timer_count, 5);
+	check_notify(2, "after all re-checks");
+	check_log(2, "after all re-checks");
+	printf("ok bounded re-checks\n");
+
+	/* ---- A hide with no IO running: immediate ---------------------------------------- */
+
+	fake_input.service_present = true;
+	fake_input.edid_present = true;
+	fake_input.edid_audio = true;
+	fire_watch();
+	if (request_count != 1)
+		failf("an idle hide asked the host to stop IO", request_count, 1);
+	check_lists(drv, dev, false, "idle hide");
+	check_notify(3, "idle hide");
+	check_log(3, "idle hide");
+	printf("ok hidden at once when idle\n");
+
+	/* ---- A refused read fails safe: no HDMI, so the null side publishes --------------- */
+
+	fake_read_ok = false;
+	fire_watch();
+	fake_read_ok = true;
+	check_lists(drv, dev, true, "after refusal");
+	check_notify(4, "after refusal");
+	check_log(4, "after refusal");
+	printf("ok refusal fails safe\n");
 
 	(*drv)->Release(drv);
 	(*raw_drv)->Release(raw);

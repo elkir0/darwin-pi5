@@ -2902,6 +2902,35 @@ static void scenario_firmware(void)
 	CHECK(!g.wl_on);
 }
 
+/* A scan under dtvquiet=1 (w->quiet, set by the shell after init, as DtvWiFi::start does):
+ * one line per scan with the count, and no bss line at all — the OUI and the name's length
+ * of a neighbour's network are personal data.  The table is kept all the same. */
+static void scenario_scan_quiet(void)
+{
+	fake_reset();
+	core_init();
+	g_w.quiet = true; /* dtvquiet=1 */
+	CHECK(dtv_cyw43455_identify(&g_w) == DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_download(&g_w, NULL) == DTV_CYW43455_OK);
+	g.in_startup = false;
+	CHECK(run_until(scan_done, 2000u));
+	CHECK(g_w.bss_count == 3u);
+	/* one line per scan with the count, which scan_log_table already prints */
+	CHECK(log_count("scan 1: 3 networks (1 in 5 GHz, 1 open)") == 1u);
+	/* no bss line, no "escan complete" line, and no network's name anywhere */
+	CHECK(log_count("bss ") == 0u);
+	CHECK(log_count("escan complete") == 0u);
+	CHECK(!log_has("NNNN"));
+	/* the table is kept all the same: the station matches a join against it */
+	{
+		struct dtv_cyw43455_bss table[DTV_CYW_BSS_MAX];
+
+		CHECK(dtv_cyw43455_scan_table(&g_w, table, DTV_CYW_BSS_MAX) == 3u);
+	}
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	CHECK(!g.wl_on);
+}
+
 static void scenario_data_path(void)
 {
 	uint8_t frame[DTV_CYW_DATA_MAX];
@@ -3723,6 +3752,8 @@ int main(void)
 	scenario_no_firmware();
 	printf("== the firmware up, a scan, the table and the lines\n");
 	scenario_firmware();
+	printf("== a scan under dtvquiet: one line with the count, no bss line\n");
+	scenario_scan_quiet();
 	printf("== the data path: twenty frames out, three in\n");
 	scenario_data_path();
 	printf("== a glommed superframe\n");

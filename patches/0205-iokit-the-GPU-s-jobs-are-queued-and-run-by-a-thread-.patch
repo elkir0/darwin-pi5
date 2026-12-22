@@ -1,0 +1,2084 @@
+From 699f235ffab349d5cfaff33a1cf20c318021fb8a Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 00:03:37 -0400
+Subject: [PATCH 205/206] iokit: the GPU's jobs are queued and run by a thread
+ of the kernel (dtvgpu_queue=1, macOS route)
+
+A submission returned when its render was done: the GPU slept while the program prepared
+the next job, and the program while the GPU worked. With dtvgpu_queue=1 (off by default)
+DTV_V3D_SEL_SUBMIT_CL_QUEUED and _SUBMIT_CSD_QUEUED return a sequence number once the job
+is queued, a worker thread runs the jobs one at a time by the synchronous code, and
+DTV_V3D_SEL_WAIT_SEQ and WAIT_BO wait. The synchronous selectors go through the queue and
+wait for their own job. A job that fails is reported once, by WAIT_SEQ or a synchronous
+submission; WAIT_BO only says whether the BO is still used.
+
+FREE_BO returns at once; the BO stays mapped, and counted, until every job its connection
+had queued has ended and none runs. The MMU is flushed once, before the next job, for all
+the maps and unmaps since the last. A present waits for the jobs that name its surface,
+then passes between two jobs; dtv_v3d_wait_surface() lets our kext wait for them before the
+processor reads the surface. The jobs of a client that dies are dropped, its running one
+waited for. After a reset that failed no BO is given back and no job runs until one
+succeeds, tried again once a second at most.
+
+Without the argument the path is the one of before.
+---
+ config/Private.arm64.darwintv.exports |   1 +
+ iokit/Kernel/arm/DtvV3D.cpp           | 769 +++++++++++++++++++++++---
+ iokit/Kernel/arm/DtvV3DQueue.cpp      | 460 +++++++++++++++
+ iokit/Kernel/arm/DtvV3DQueue.h        | 103 ++++
+ iokit/Kernel/arm/dtv_v3d_abi.h        |  34 +-
+ iokit/Kernel/arm/dtv_v3d_hw.c         |  28 +-
+ iokit/Kernel/arm/dtv_v3d_hw.h         |  12 +
+ iokit/Kernel/arm/dtv_v3d_kernel.h     |   9 +
+ iokit/conf/files.arm64                |   1 +
+ 9 files changed, 1337 insertions(+), 80 deletions(-)
+ create mode 100644 iokit/Kernel/arm/DtvV3DQueue.cpp
+ create mode 100644 iokit/Kernel/arm/DtvV3DQueue.h
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 60ab0fb..556b0a5 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -533,6 +533,7 @@ _dtv_platform_blob
+ # present, behind the boot argument dtvfbgpu=1, which answers 0 or an errno and leaves the
+ # processor's copy to the caller on an errno.  (No colon in these comment lines.)
+ _dtv_v3d_present
++_dtv_v3d_wait_surface
+ 
+ # The kernel C API that finds the first NVMe controller for our kext (iokit/Kernel/arm/DtvNVMePCI.cpp
+ # over dtv_nvme_pci.c, compiled under DARWIN_TV_KEXT_ABI_MACOSX), the contract of
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index d3b2689..1752bda 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -60,6 +60,7 @@
+ #include "dtv_v3d_kernel.h"
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #include "dtv_v3d_quota.h"
++#include "DtvV3DQueue.h"
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #if !defined(DARWIN_TV_KEXT_ABI_MACOSX) /* the macOS route's is in dtv_v3d_hw.h */
+@@ -100,6 +101,14 @@ struct dtv_v3d_bo {
+ 	struct dtv_v3d_surface            apple;
+ 	const struct dtv_v3d_surface_ops *apple_ops;
+ 	struct dtv_v3d_import             import_state;
++	/*
++	 * dtvgpu_queue=1: the last job queued that names the BO, and whether its owner has
++	 * freed it: the slot is then in use for the GPU alone, named by nobody and counted
++	 * still, until the queue gives `freed` back (dtv_v3d_queue_free_bo()).
++	 */
++	uint64_t                          queue_seq;
++	struct dtv_v3d_queue_bo           freed;
++	bool                              zombie;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -114,6 +123,42 @@ static struct dtv_v3d_bo dtv_v3d_bo_table[DTV_V3D_MAX_BOS];
+ static DtvV3D * volatile dtv_v3d_service;
+ static int dtv_v3d_wait_event;
+ 
++/* Whether a slot holds a BO its owner may still name. fBoLock held. */
++static inline bool
++dtv_v3d_bo_usable(const struct dtv_v3d_bo *slot)
++{
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	return slot->in_use && !slot->zombie;
++#else
++	return slot->in_use;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/*
++ * The job queue (DtvV3DQueue.cpp), off unless dtvgpu_queue=1.  A BO whose memory several
++ * connections may name, each by a handle of its own -- an imported surface, or the
++ * framebuffer -- has a key, the first page of that memory, which is wired as long as the slot
++ * is in use; 0 for every other BO, and everywhere without the queue.  Apart from the
++ * table, as a present looks through all of them (fBoLock).
++ */
++static bool     dtv_v3d_queue_on;
++static uint32_t dtv_v3d_bo_key[DTV_V3D_MAX_BOS];
++static volatile SInt32 dtv_v3d_queue_failed_logged;
++
++/*
++ * With the queue, a GPU whose reset failed is blocked: it may still write to any BO, so none
++ * is given back, and it is given no job, until a reset succeeds, tried once a second at most
++ * by the job that comes then.  fJobLock; a submission only looks.
++ */
++#define DTV_V3D_RESET_AGAIN_US      1000000u
++static volatile bool     dtv_v3d_blocked;
++static volatile uint64_t dtv_v3d_blocked_until;
++static bool              dtv_v3d_orphans; /* BOs of closed connections, kept meanwhile */
++
++static struct dtv_v3d_kq_conn *dtv_v3d_client_queue(DtvV3DUserClient *client);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ /* --------------------------------------------------------------------------
+  * Hardware core ops callbacks for XNU arm64
+  * -------------------------------------------------------------------------- */
+@@ -684,8 +729,8 @@ static volatile SInt32 dtv_v3d_full_logged;
+ static uint64_t dtv_v3d_refused; /* the BOs refused: no handle, or a limit (fBoLock) */
+ 
+ /*
+- * The lowest free handle, or 0 when the table is full. With 8,192 slots of 144 bytes a scan
+- * from the first one at every creation would read up to 1.1 MB. fBoLock held.
++ * The lowest free handle, or 0 when the table is full. With 8,192 slots of 176 bytes a scan
++ * from the first one at every creation would read up to 1.4 MB. fBoLock held.
+  */
+ static uint32_t
+ dtv_v3d_bo_find_free(void)
+@@ -718,6 +763,7 @@ static void
+ dtv_v3d_bo_gone(uint32_t handle)
+ {
+ 	dtv_v3d_bo_count--;
++	dtv_v3d_bo_key[handle] = 0;
+ 	if (handle < dtv_v3d_bo_lowest) {
+ 		dtv_v3d_bo_lowest = handle;
+ 	}
+@@ -756,7 +802,8 @@ dtv_v3d_log_bo_full(uint32_t held)
+  * MiB for the others together; both off without the argument), and what each connection holds.
+  * The decision is dtv_v3d_quota.h's; all of it under fBoLock.
+  *
+- * A BO is accounted at its slot of the table: from its admission until FREE_BO, or the close
++ * A BO is accounted at its slot of the table: from its admission until FREE_BO (with the job
++ * queue, until the slot is given back, after the jobs queued before), or the close
+  * of the connection, which the death of the process brings about (clientDied). The memory may
+  * outlive the slot: clientMemoryForType() hands the descriptor to a mapping, and IOUserClient
+  * keeps every mapping made through IOConnectMapMemory64() in a set of its own until
+@@ -791,6 +838,18 @@ static volatile SInt32 dtv_v3d_window_server_logged;
+ 
+ static struct dtv_v3d_client *dtv_v3d_client_of(DtvV3DUserClient *client);
+ 
++/* The program of the job being run by its client, for its lines: with the queue, the thread
++ * is the worker's, whose name says nothing. */
++static void
++dtv_v3d_job_name(DtvV3DUserClient *client, char *name, int size)
++{
++	if (dtv_v3d_queue_on) {
++		strlcpy(name, dtv_v3d_client_of(client)->name, (size_t)size);
++	} else {
++		proc_selfname(name, size);
++	}
++}
++
+ /* The memory behind a BO of size bytes: whole pages of the kernel, 16 KiB each. */
+ static uint64_t
+ dtv_v3d_wired_bytes(uint64_t size)
+@@ -905,7 +964,7 @@ dtv_v3d_log_prof(const struct dtv_v3d_client *c, const struct dtv_v3d_prof *p)
+  * mappings reach). fBoLock held. At most DTV_V3D_LOG_IMPORTS lines a boot.
+  */
+ static void
+-dtv_v3d_attribute_violation(void *client, uint64_t addr, uint32_t axi_id, uint32_t vios,
++dtv_v3d_attribute_violation(DtvV3DUserClient *client, uint64_t addr, uint32_t axi_id, uint32_t vios,
+     const uint32_t *handles, uint32_t count, int rc)
+ {
+ 	char name[24];
+@@ -917,7 +976,7 @@ dtv_v3d_attribute_violation(void *client, uint64_t addr, uint32_t axi_id, uint32
+ 	if (!dtv_v3d_may_log(&dtv_v3d_violation_logged, &last)) {
+ 		return;
+ 	}
+-	proc_selfname(name, (int)sizeof(name));
++	dtv_v3d_job_name(client, name, (int)sizeof(name));
+ 
+ 	for (uint32_t h = 1; h < DTV_V3D_MAX_BOS; h++) {
+ 		const struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
+@@ -1155,6 +1214,13 @@ class DtvV3D : public IOService
+ 	IOReturn createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args);
+ 	void countJob(int rc);
+ 	void profJob(DtvV3DUserClient *client, struct dtv_v3d_prof_job *job);
++	uint64_t           fProfEnd;            /* the end of the last job (the queue's worker) */
++	int runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
++	    const uint32_t *handles, uint32_t count, uint64_t entry);
++	void resetGpu(void);
++	static int queueRun(void *ctx, struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job);
++	static void queueReap(void *ctx);
++	static const struct dtv_v3d_kq_ops kQueueOps;
+ 	uint32_t findAppleImportLocked(DtvV3DUserClient *client, uint32_t surface_id);
+ 	IOReturn importAppleSurface(DtvV3DUserClient *client,
+ 	    struct dtv_v3d_import_surface *req);
+@@ -1163,6 +1229,8 @@ class DtvV3D : public IOService
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	uint64_t flushImports(DtvV3DUserClient *client, const uint32_t *handles,
+ 	    uint32_t count, uint32_t *importsOut);
++	int runCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args,
++	    const uint32_t *handles, uint32_t count, uint64_t entry);
+ 
+       public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -1181,11 +1249,15 @@ class DtvV3D : public IOService
+ 	IOReturn createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOReturn importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *req);
+-	IOReturn freeBO(DtvV3DUserClient *client, uint32_t handle);
++	IOReturn freeBO(DtvV3DUserClient *client, uint32_t handle, bool reap = false);
+ 	IOReturn getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args);
+ 	IOReturn submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	IOReturn submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args);
++	IOReturn submitQueued(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *cl,
++	    const struct drm_v3d_submit_csd *csd, uint64_t *seqOut);
++	IOReturn waitSeq(DtvV3DUserClient *client, uint64_t seq, uint64_t timeout_ns);
++	IOReturn queueWaitSurface(uint32_t key, bool unknown_all, uint64_t timeout_ns);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	int copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64_t *tfu_ns);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -1272,6 +1344,9 @@ DtvV3D::setupFramebuffer(void)
+ 		slot->map_cache = kIOMapWriteCombineCache;
+ 		slot->is_fb = true;
+ 		slot->in_use = true;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		dtv_v3d_bo_key[DTV_V3D_FB_HANDLE] = dtv_v3d_queue_on ? pfns[0] : 0u;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 		fFbInfo.handle = DTV_V3D_FB_HANDLE;
+ 		fFbInfo.offset = gpu_offset;
+@@ -1486,6 +1561,21 @@ DtvV3D::start(IOService *provider)
+ 	} else {
+ 		dtv_v3d_jobtime_name[0] = '\0'; /* a bad value is off */
+ 	}
++	{
++		/* Submissions that return once queued (DTV_V3D_SEL_SUBMIT_CL_QUEUED), only when
++		 * asked: without dtvgpu_queue=1 each runs in its caller's thread, as ever. */
++		uint32_t queue = 0;
++		PE_parse_boot_argn("dtvgpu_queue", &queue, sizeof(queue));
++		bzero(dtv_v3d_bo_key, sizeof(dtv_v3d_bo_key));
++		dtv_v3d_blocked = false;
++		dtv_v3d_orphans = false;
++		fProfEnd = 0;
++		dtv_v3d_queue_on = queue == 1u && dtv_v3d_kq_start(&kQueueOps, this);
++		dtv_v3d_hw_state.defer_flush = dtv_v3d_queue_on;
++		if (queue == 1u && !dtv_v3d_queue_on) {
++			IOLog("dtv gpu: no job queue: its lock or its thread could not be made\n");
++		}
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	setupFramebuffer();
+@@ -1516,6 +1606,12 @@ DtvV3D::free(void)
+ 		dtv_v3d_service = NULL;
+ 		__asm__ volatile("dmb ish" ::: "memory");
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (dtv_v3d_queue_on) {
++		dtv_v3d_kq_stop();
++		dtv_v3d_queue_on = false;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	for (uint32_t i = 0; i < DTV_V3D_MAX_BOS; i++) {
+ 		if (dtv_v3d_bo_table[i].in_use) {
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -1719,6 +1815,13 @@ DtvV3D::profJob(DtvV3DUserClient *client, struct dtv_v3d_prof_job *job)
+ 
+ 	job->exit = mach_absolute_time();
+ 	IOLockLock(fBoLock); /* two threads of a program may submit at once */
++	if (dtv_v3d_queue_on) {
++		/* In the worker: the gap is the GPU's, from the last job of anybody. */
++		if (c->prof.last_exit != 0) {
++			c->prof.last_exit = fProfEnd;
++		}
++		fProfEnd = job->exit;
++	}
+ 	due = dtv_v3d_prof_add(&c->prof, job, dtv_v3d_prof_50us);
+ 	if (due) {
+ 		dtv_v3d_prof_take(&c->prof, &report);
+@@ -1854,7 +1957,7 @@ DtvV3D::findImportLocked(DtvV3DUserClient *client, DtvSurface *surface,
+ {
+ 	for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
+ 		struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
+-		if (slot->in_use && slot->is_import && slot->owner == client &&
++		if (dtv_v3d_bo_usable(slot) && slot->is_import && slot->owner == client &&
+ 		    slot->surface == surface) {
+ 			req->handle = h;
+ 			req->offset = slot->gpu_offset;
+@@ -2010,6 +2113,7 @@ DtvV3D::importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *r
+ 			slot->in_use = true;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 			(void)dtv_v3d_bo_taken(handle);
++			dtv_v3d_bo_key[handle] = dtv_v3d_queue_on ? pfns[0] : 0u;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		}
+ 	}
+@@ -2050,8 +2154,14 @@ DtvV3D::importSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surface *r
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * With the queue (dtvgpu_queue=1), a BO its connection frees stays, mapped in the GPU, its
++ * handle taken and its memory counted, until the jobs the connection had queued have ended
++ * and the worker is between two jobs; reap is then the worker's call (client and handle are
++ * not looked at): it gives back the next such BO, kIOReturnNotFound when there is none.
++ */
+ IOReturn
+-DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
++DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle, bool reap)
+ {
+ 	IOMemoryDescriptor *to_release = NULL;
+ 	DtvSurface *surface = NULL;
+@@ -2062,7 +2172,7 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOReturn ret = kIOReturnSuccess;
+ 
+-	if (handle == 0 || handle >= DTV_V3D_MAX_BOS) {
++	if (!reap && (handle == 0 || handle >= DTV_V3D_MAX_BOS)) {
+ 		return kIOReturnNotFound;
+ 	}
+ 
+@@ -2072,20 +2182,39 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ 	 * back: wait for any job in flight (submissions are synchronous and
+ 	 * bounded), then take the table. Lock order fJobLock -> fBoLock, as
+ 	 * submitCL's. With dtvgpu_import=1 alone: no BO is a surface without it.
++	 * With the queue only the worker gives back, and never waits here for a job.
+ 	 */
+-	if (fImportMode) {
++	const bool job_lock = dtv_v3d_queue_on ? reap : fImportMode;
++	if (job_lock) {
+ 		IOLockLock(fJobLock);
+ 	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockLock(fBoLock);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (reap) {
++		struct dtv_v3d_queue_bo *freed = dtv_v3d_kq_freed_bo();
++		if (freed == NULL) {
++			IOLockUnlock(fBoLock);
++			IOLockUnlock(fJobLock);
++			return kIOReturnNotFound;
++		}
++		handle = (uint32_t)(__container_of(freed, struct dtv_v3d_bo, freed) -
++		    dtv_v3d_bo_table);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[handle];
+-	if (!slot->in_use) {
++	if (!reap && !dtv_v3d_bo_usable(slot)) {
+ 		ret = kIOReturnNotFound;
+ 	} else if (slot->is_fb) {
+ 		/* Framebuffer BO is permanent and shared; FREE_BO is a no-op. */
+ 		ret = kIOReturnSuccess;
+-	} else if (slot->owner != client) {
++	} else if (!reap && slot->owner != client) {
+ 		ret = kIOReturnNotPermitted;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	} else if (dtv_v3d_queue_on && !reap) {
++		/* A closed connection gives all its BOs back by itself. */
++		slot->zombie = dtv_v3d_kq_free_bo(dtv_v3d_client_queue(client), &slot->freed);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	} else {
+ 		(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state, slot->gpu_offset, slot->npages);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -2113,7 +2242,7 @@ DtvV3D::freeBO(DtvV3DUserClient *client, uint32_t handle)
+ 	IOLockUnlock(fBoLock);
+ 
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	if (fImportMode) {
++	if (job_lock) {
+ 		IOLockUnlock(fJobLock);
+ 	}
+ 	if (have_apple) {
+@@ -2138,7 +2267,7 @@ DtvV3D::getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args
+ 
+ 	IOLockLock(fBoLock);
+ 	struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[args->handle];
+-	if (!slot->in_use || (!slot->is_fb && slot->owner != client)) {
++	if (!dtv_v3d_bo_usable(slot) || (!slot->is_fb && slot->owner != client)) {
+ 		ret = kIOReturnNotFound;
+ 	} else {
+ 		args->offset = slot->gpu_offset;
+@@ -2146,6 +2275,31 @@ DtvV3D::getBOOffset(DtvV3DUserClient *client, struct drm_v3d_get_bo_offset *args
+ 	IOLockUnlock(fBoLock);
+ 	return ret;
+ }
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++/*
++ * The caches of a BO the job names: cleaned, or cleaned and invalidated. fBoLock held; with
++ * the queue it is dropped meanwhile (8 MB take milliseconds, and every submission needs
++ * it): the slot stays as it is, as the worker, which calls this, runs a job of its owner.
++ */
++static uint64_t
++dtv_v3d_maintain(IOLock *bo_lock, const struct dtv_v3d_bo *slot, bool clean_only)
++{
++	IOMemoryDescriptor *memory = slot->memory;
++	const uint64_t size = slot->size;
++	uint64_t done;
++
++	if (dtv_v3d_queue_on) {
++		IOLockUnlock(bo_lock);
++	}
++	done = clean_only ? dtv_v3d_clean_memory(memory, 0, size) :
++	    dtv_v3d_flush_memory(memory, size);
++	if (dtv_v3d_queue_on) {
++		IOLockLock(bo_lock);
++	}
++	return done;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+  * One cache maintenance pass: clean and invalidate the data cache over every
+@@ -2187,7 +2341,11 @@ DtvV3D::flushImports(DtvV3DUserClient *client, const uint32_t *handles, uint32_t
+ 		}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		if (slot->cpu_cached) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++			done += dtv_v3d_maintain(fBoLock, slot, false);
++#else
+ 			done += dtv_v3d_flush_memory(slot->memory, slot->size);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		}
+ 	}
+ 	IOLockUnlock(fBoLock);
+@@ -2237,7 +2395,7 @@ DtvV3D::flushAppleImports(DtvV3DUserClient *client, const uint32_t *handles, uin
+ 			 * which would write stale lines over the GPU's pixels had the
+ 			 * invalidate not been done. */
+ 			if (slot->cpu_cached) {
+-				done += dtv_v3d_flush_memory(slot->memory, slot->size);
++				done += dtv_v3d_maintain(fBoLock, slot, false);
+ 			}
+ 			dtv_v3d_import_job_ran(&slot->import_state);
+ 		} else if (slot->cpu_cached &&
+@@ -2246,9 +2404,10 @@ DtvV3D::flushAppleImports(DtvV3DUserClient *client, const uint32_t *handles, uin
+ 			 * us, or the first use): its dirty lines are cleaned to memory
+ 			 * before the GPU reads the surface. A job of ours ran since the
+ 			 * seed was last read and the post-job invalidate already made the
+-			 * memory coherent: no clean. */
+-			done += dtv_v3d_clean_memory(slot->memory, 0, slot->size);
++			 * memory coherent: no clean. Said before it is done: with the queue
++			 * an import may say meanwhile that the processor wrote again. */
+ 			dtv_v3d_import_cleaned(&slot->import_state);
++			done += dtv_v3d_maintain(fBoLock, slot, true);
+ 		}
+ 	}
+ 	IOLockUnlock(fBoLock);
+@@ -2271,6 +2430,47 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	uint32_t count = args->bo_handle_count;
+ 	uint32_t *handles = NULL;
+ 	vm_size_t handles_size = 0;
++	uint64_t entry = 0;
++	int rc;
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (dtv_v3d_queue_on) {
++		return submitQueued(client, args, NULL, NULL);
++	}
++	if (dtv_v3d_hw_state.prof_on) {
++		entry = mach_absolute_time();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	if (count > DTV_V3D_MAX_BOS) {
++		return kIOReturnBadArgument;
++	}
++	if (count > 0) {
++		handles_size = (vm_size_t)count * sizeof(uint32_t);
++		handles = (uint32_t *)IOMallocData(handles_size);
++		if (handles == NULL) {
++			return kIOReturnNoMemory;
++		}
++		if (args->bo_handles == 0 ||
++		    copyin((user_addr_t)args->bo_handles, handles, handles_size) != 0) {
++			IOFreeData(handles, handles_size);
++			return kIOReturnBadArgument;
++		}
++	}
++	rc = runCL(client, args, handles, count, entry);
++	if (handles != NULL) {
++		IOFreeData(handles, handles_size);
++	}
++	return dtv_v3d_status_to_ioreturn(rc);
++}
++
++/*
++ * The job of a submission, its handles copied in, in the caller's thread or, with the queue,
++ * in the worker's; entry is when that thread took it on. 0 or an errno of enum dtv_v3d_status.
++ */
++int
++DtvV3D::runCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args,
++    const uint32_t *handles, uint32_t count, uint64_t entry __unused)
++{
+ 	uint32_t imports = 0;
+ 	uint32_t imports_after = 0;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -2297,27 +2497,7 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if (prof) {
+-		job.entry = mach_absolute_time();
+-	}
+-#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-	if (count > DTV_V3D_MAX_BOS) {
+-		return kIOReturnBadArgument;
+-	}
+-	if (count > 0) {
+-		handles_size = (vm_size_t)count * sizeof(uint32_t);
+-		handles = (uint32_t *)IOMallocData(handles_size);
+-		if (handles == NULL) {
+-			return kIOReturnNoMemory;
+-		}
+-		if (args->bo_handles == 0 ||
+-		    copyin((user_addr_t)args->bo_handles, handles, handles_size) != 0) {
+-			IOFreeData(handles, handles_size);
+-			return kIOReturnBadArgument;
+-		}
+-	}
+-
+-#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	if (prof) {
++		job.entry = entry;
+ 		job.copied = mach_absolute_time();
+ 	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+@@ -2351,7 +2531,7 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	 */
+ 	if (dtv_v3d_jobtime_name[0] != '\0' && rc != DTV_V3D_ERR_INVAL &&
+ 	    rc != DTV_V3D_ERR_UNSUPPORTED) {
+-		proc_selfname(jobtime_name, (int)sizeof(jobtime_name));
++		dtv_v3d_job_name(client, jobtime_name, (int)sizeof(jobtime_name));
+ 		jobtime = strcmp(jobtime_name, dtv_v3d_jobtime_name) == 0 &&
+ 		    dtv_v3d_jobtime_logged < dtv_v3d_jobtime_max;
+ 		if (jobtime) {
+@@ -2376,7 +2556,7 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 			    dtv_v3d_hw_state.job_vio_id, dtv_v3d_hw_state.job_vios, handles, count, rc);
+ 		}
+ 		if (dtv_v3d_hw_state.reset_wanted) {
+-			(void)dtv_v3d_hw_reset(&dtv_v3d_hw_state);
++			resetGpu();
+ 		}
+ 		IOLockUnlock(fBoLock);
+ 	}
+@@ -2408,10 +2588,6 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	timed_out = dtv_v3d_hw_state.wait_timeout;
+ 	IOLockUnlock(fJobLock);
+ 
+-	if (handles != NULL) {
+-		IOFreeData(handles, handles_size);
+-	}
+-
+ 	if (jobtime) {
+ 		IOLog("dtv gpu: job %llu by %s: bin %llu us, render %llu us, bcl %llu bytes, "
+ 		    "rcl %llu bytes, %u BOs, overflow %u, rc %d\n",
+@@ -2438,7 +2614,7 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 		profJob(client, &job);
+ 	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-	return dtv_v3d_status_to_ioreturn(rc);
++	return rc;
+ }
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
+@@ -2460,22 +2636,14 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	uint32_t count = args->bo_handle_count;
+ 	uint32_t *handles = NULL;
+ 	vm_size_t handles_size = 0;
+-	uint32_t imports = 0;
+-	uint32_t imports_after = 0;
+-	uint32_t apple_imports = 0;
+-	uint32_t apple_after = 0;
+-	uint32_t vios;
+-	uint64_t took_us, jobs, failed;
+-	bool reset;
+-	bool last = false;
+-	char name[24];
+-	const bool prof = dtv_v3d_hw_state.prof_on;
+-	struct dtv_v3d_prof_job job;
+-	uint64_t flushed = 0;
++	uint64_t entry = 0;
+ 	int rc;
+ 
+-	if (prof) {
+-		job.entry = mach_absolute_time();
++	if (dtv_v3d_queue_on) {
++		return submitQueued(client, NULL, args, NULL);
++	}
++	if (dtv_v3d_hw_state.prof_on) {
++		entry = mach_absolute_time();
+ 	}
+ 	if (!dtv_v3d_hw_state.csd_enabled) {
+ 		return kIOReturnUnsupported;
+@@ -2495,8 +2663,34 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 			return kIOReturnBadArgument;
+ 		}
+ 	}
++	rc = runCSD(client, args, handles, count, entry);
++	if (handles != NULL) {
++		IOFreeData(handles, handles_size);
++	}
++	return dtv_v3d_status_to_ioreturn(rc);
++}
++
++/* As runCL, a compute dispatch. */
++int
++DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
++    const uint32_t *handles, uint32_t count, uint64_t entry)
++{
++	uint32_t imports = 0;
++	uint32_t imports_after = 0;
++	uint32_t apple_imports = 0;
++	uint32_t apple_after = 0;
++	uint32_t vios;
++	uint64_t took_us, jobs, failed;
++	bool reset;
++	bool last = false;
++	char name[24];
++	const bool prof = dtv_v3d_hw_state.prof_on;
++	struct dtv_v3d_prof_job job;
++	uint64_t flushed = 0;
++	int rc;
+ 
+ 	if (prof) {
++		job.entry = entry;
+ 		job.copied = mach_absolute_time();
+ 	}
+ 	IOLockLock(fJobLock);
+@@ -2525,7 +2719,7 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 			    dtv_v3d_hw_state.job_vio_id, vios, handles, count, rc);
+ 		}
+ 		if (reset) {
+-			(void)dtv_v3d_hw_reset(&dtv_v3d_hw_state);
++			resetGpu();
+ 		}
+ 		IOLockUnlock(fBoLock);
+ 	}
+@@ -2545,10 +2739,6 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	failed = fCsdFailed;
+ 	IOLockUnlock(fJobLock);
+ 
+-	if (handles != NULL) {
+-		IOFreeData(handles, handles_size);
+-	}
+-
+ 	if (dtv_v3d_may_log(rc == DTV_V3D_OK ? &dtv_v3d_csd_logged : &dtv_v3d_csd_failed_logged,
+ 	    &last)) {
+ 		uint32_t wg_x = args->cfg[0] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT;
+@@ -2566,7 +2756,7 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 		} else {
+ 			what = reset ? "failed, GPU reset" : "failed";
+ 		}
+-		proc_selfname(name, (int)sizeof(name));
++		dtv_v3d_job_name(client, name, (int)sizeof(name));
+ 		IOLog("dtv gpu: csd job #%llu by %s: %ux%ux%u workgroups, cfg3 0x%08x, %u batches "
+ 		    "(cfg4 %u, iprev %u), shader 0x%08x uniforms 0x%08x, %u BOs: %s in %llu us, "
+ 		    "%u mmu violations (%d)%s\n", (unsigned long long)jobs, name, wg_x, wg_y, wg_z,
+@@ -2581,7 +2771,229 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	if (prof) {
+ 		profJob(client, &job);
+ 	}
+-	return dtv_v3d_status_to_ioreturn(rc);
++	return rc;
++}
++
++/* The reset after a job the GPU did not finish. fJobLock and fBoLock held. */
++void
++DtvV3D::resetGpu(void)
++{
++	const bool failed = dtv_v3d_hw_reset(&dtv_v3d_hw_state) != DTV_V3D_OK;
++
++	if (dtv_v3d_queue_on && (failed || dtv_v3d_blocked)) {
++		dtv_v3d_blocked_until = dtv_v3d_now_us() + DTV_V3D_RESET_AGAIN_US;
++		dtv_v3d_blocked = failed;
++		dtv_v3d_kq_keep_bos(failed);
++	}
++}
++
++/* --------------------------------------------------------------------------
++ * The job queue (dtvgpu_queue=1): what DtvV3DQueue.cpp has the service do, and what
++ * the selectors have it do.  Lock order: DtvV3DQueue.h.
++ * -------------------------------------------------------------------------- */
++
++/* In the worker: the job of conn, by the code of a synchronous submission. */
++int
++DtvV3D::queueRun(void *ctx, struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job)
++{
++	DtvV3D *me = (DtvV3D *)ctx;
++	const struct dtv_v3d_client *c = dtv_v3d_client_of(conn->client);
++	const uint64_t entry = mach_absolute_time();
++	bool last = false;
++	int rc = DTV_V3D_ERR_IO;
++
++	/* What the maps and unmaps since the last job left to the MMU: those of the BOs of
++	 * this job were done before it was queued.  Or the reset a blocked GPU waits for. */
++	if (dtv_v3d_blocked || dtv_v3d_hw_state.flush_wanted) {
++		IOLockLock(me->fJobLock);
++		IOLockLock(me->fBoLock);
++		if (dtv_v3d_blocked ? dtv_v3d_now_us() >= dtv_v3d_blocked_until :
++		    dtv_v3d_hw_flush_pending(&dtv_v3d_hw_state) != DTV_V3D_OK) {
++			me->resetGpu();
++		}
++		IOLockUnlock(me->fBoLock);
++		IOLockUnlock(me->fJobLock);
++	}
++	if (!dtv_v3d_blocked) {
++		if (dtv_v3d_orphans) {
++			me->releaseClientBOs(NULL);
++		}
++		rc = job->csd ?
++		    me->runCSD(conn->client, &job->args.csd, job->handles, job->count, entry) :
++		    me->runCL(conn->client, &job->args.cl, job->handles, job->count, entry);
++	}
++	/* Its program learns of it later, and only that a job of its failed. */
++	if (rc != DTV_V3D_OK && dtv_v3d_may_log(&dtv_v3d_queue_failed_logged, &last)) {
++		IOLog("dtv gpu: queue: job %llu of %s (pid %d) failed (%d)%s%s\n",
++		    (unsigned long long)job->q.seq, c->name, c->pid, rc,
++		    dtv_v3d_blocked ? ": the GPU is stuck, its reset failed" : "",
++		    last ? " (then quiet)" : "");
++	}
++	return rc;
++}
++
++/* In the worker, between two jobs: the freed BOs that no job queued can reach. */
++void
++DtvV3D::queueReap(void *ctx)
++{
++	while (((DtvV3D *)ctx)->freeBO(NULL, 0, true) == kIOReturnSuccess) {
++	}
++}
++
++/* Under fBoLock and the queue's lock: the job is in the queue, as number seq. */
++static void
++dtv_v3d_queue_stamp(const struct dtv_v3d_kq_job *job, uint64_t seq)
++{
++	for (uint32_t i = 0; i < job->count; i++) {
++		if (job->handles[i] != 0u) {
++			dtv_v3d_bo_table[job->handles[i]].queue_seq = seq;
++		}
++	}
++}
++
++const struct dtv_v3d_kq_ops DtvV3D::kQueueOps = {
++	DtvV3D::queueRun,
++	DtvV3D::queueReap,
++	dtv_v3d_queue_stamp,
++};
++
++/* A failed job of conn is told once, as kIOReturnIOError whatever it was: the waits have
++ * kIOReturnTimeout for "not yet", and its line in the log says what it was. */
++static IOReturn
++dtv_v3d_queue_error(struct dtv_v3d_kq_conn *conn)
++{
++	return dtv_v3d_kq_take_error(conn) != 0 ? kIOReturnIOError : kIOReturnSuccess;
++}
++
++/*
++ * A submission through the queue, of cl or of csd: with seqOut, back once the job is queued;
++ * without, once it has ended, with its own error, or that of an earlier one not told yet.
++ */
++IOReturn
++DtvV3D::submitQueued(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *cl,
++    const struct drm_v3d_submit_csd *csd, uint64_t *seqOut)
++{
++	struct dtv_v3d_kq_conn *conn = dtv_v3d_client_queue(client);
++	const uint64_t from = cl != NULL ? cl->bo_handles : csd->bo_handles;
++	const uint32_t count = cl != NULL ? cl->bo_handle_count : csd->bo_handle_count;
++	struct dtv_v3d_kq_job *job;
++	uint64_t seq = 0;
++	bool waiting = false;
++	int status = 0;
++	IOReturn ret;
++
++	if (csd != NULL && !dtv_v3d_hw_state.csd_enabled) {
++		return kIOReturnUnsupported;
++	}
++	if (count > DTV_V3D_MAX_BOS) {
++		return kIOReturnBadArgument;
++	}
++	if (dtv_v3d_blocked && dtv_v3d_now_us() < dtv_v3d_blocked_until) {
++		return kIOReturnIOError;
++	}
++	job = dtv_v3d_kq_job_alloc();
++	if (cl != NULL) {
++		job->args.cl = *cl;
++	} else {
++		job->csd = true;
++		job->args.csd = *csd;
++	}
++	if (count > 0) {
++		const vm_size_t size = (vm_size_t)count * sizeof(uint32_t);
++		job->handles = (uint32_t *)IOMallocData(size);
++		if (job->handles == NULL) {
++			dtv_v3d_kq_job_free(job);
++			return kIOReturnNoMemory;
++		}
++		job->count = count;
++		if (from == 0 || copyin((user_addr_t)from, job->handles, size) != 0) {
++			dtv_v3d_kq_job_free(job);
++			return kIOReturnBadArgument;
++		}
++	}
++
++	do {
++		/*
++		 * Under fBoLock from the look at the handles to the queue: a BO named here
++		 * cannot be freed between, and none is given back once the job is queued.
++		 * A handle that is not the client's is forgotten: it may be, later.
++		 */
++		IOLockLock(fBoLock);
++		dtv_v3d_queue_job_init(&job->q, seqOut == NULL);
++		for (uint32_t i = 0; i < count; i++) {
++			const uint32_t h = job->handles[i];
++			if (h == 0 || h >= DTV_V3D_MAX_BOS ||
++			    !dtv_v3d_bo_usable(&dtv_v3d_bo_table[h]) ||
++			    (!dtv_v3d_bo_table[h].is_fb && dtv_v3d_bo_table[h].owner != client)) {
++				job->handles[i] = 0;
++				continue;
++			}
++			dtv_v3d_queue_job_key(&job->q, dtv_v3d_bo_key[h]);
++		}
++		ret = dtv_v3d_kq_submit(conn, job, &waiting, &seq);
++		IOLockUnlock(fBoLock);
++		if (ret == kIOReturnSuccess) {
++			break;
++		}
++		if (ret == kIOReturnBusy) {
++			ret = dtv_v3d_kq_place(conn, &waiting);
++		}
++	} while (ret == kIOReturnSuccess);
++	if (ret != kIOReturnSuccess) {
++		dtv_v3d_kq_job_free(job);
++		return ret;
++	}
++	/* From here on the job is the worker's, but for one that is waited for. */
++	if (seqOut != NULL) {
++		*seqOut = seq;
++		return kIOReturnSuccess;
++	}
++	ret = dtv_v3d_kq_finish(job, &status);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	if (status == DTV_V3D_QUEUE_CANCELLED) {
++		return kIOReturnAborted;
++	}
++	return status != DTV_V3D_OK ? dtv_v3d_status_to_ioreturn(status) :
++	       dtv_v3d_queue_error(conn);
++}
++
++IOReturn
++DtvV3D::waitSeq(DtvV3DUserClient *client, uint64_t seq, uint64_t timeout_ns)
++{
++	struct dtv_v3d_kq_conn *conn = dtv_v3d_client_queue(client);
++	IOReturn ret;
++
++	if (seq == 0) {
++		return kIOReturnSuccess; /* the probe: it takes no error */
++	}
++	ret = dtv_v3d_kq_wait(conn, DTV_V3D_KQ_CONN, seq, timeout_ns);
++	return ret == kIOReturnSuccess ? dtv_v3d_queue_error(conn) : ret;
++}
++
++/*
++ * Before the memory whose first page is key is read past the queue: the jobs queued by now
++ * that name it are waited for. When no BO is known to be that memory, all of them if
++ * unknown_all, else none.
++ */
++IOReturn
++DtvV3D::queueWaitSurface(uint32_t key, bool unknown_all, uint64_t timeout_ns)
++{
++	bool known = false;
++
++	IOLockLock(fBoLock);
++	for (uint32_t h = 0; h < DTV_V3D_MAX_BOS && key != 0; h++) {
++		if (dtv_v3d_bo_key[h] == key) {
++			known = true;
++			break;
++		}
++	}
++	IOLockUnlock(fBoLock);
++	if (!known && !unknown_all) {
++		return kIOReturnSuccess;
++	}
++	return dtv_v3d_kq_wait(NULL, known ? DTV_V3D_KQ_KEY : DTV_V3D_KQ_ALL, key, timeout_ns);
+ }
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+@@ -2673,6 +3085,13 @@ DtvV3D::copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64
+ 	src_cached = OSDynamicCast(IOBufferMemoryDescriptor, src_md) != NULL;
+ 	dst_cached = OSDynamicCast(IOBufferMemoryDescriptor, dst_md) != NULL;
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (dtv_v3d_queue_on) {
++		(void)queueWaitSurface(src_pfns[0], true, UINT64_MAX);
++		(void)queueWaitSurface(dst_pfns[0], true, UINT64_MAX);
++		dtv_v3d_kq_hold();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockLock(fJobLock);
+ 
+ 	IOLockLock(fBoLock);
+@@ -2684,6 +3103,12 @@ DtvV3D::copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64
+ 			dst_mapped = true;
+ 		}
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (rc == DTV_V3D_OK) {
++		rc = dtv_v3d_blocked ? DTV_V3D_ERR_IO :
++		    dtv_v3d_hw_flush_pending(&dtv_v3d_hw_state);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockUnlock(fBoLock);
+ 
+ 	if (rc == DTV_V3D_OK) {
+@@ -2732,6 +3157,11 @@ DtvV3D::copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64
+ 	}
+ 
+ 	IOLockUnlock(fJobLock);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (dtv_v3d_queue_on) {
++		dtv_v3d_kq_let_go();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	IOFreeData(src_pfns, (vm_size_t)src_npages * sizeof(uint32_t));
+ 	IOFreeData(dst_pfns, (vm_size_t)dst_npages * sizeof(uint32_t));
+@@ -2756,6 +3186,16 @@ dtv_v3d_copy_surface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint6
+ }
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
++/* The first page of a wired descriptor, in 4 KiB: the key of its memory in dtv_v3d_bo_key. */
++static uint32_t
++dtv_v3d_first_page(IOMemoryDescriptor *md)
++{
++	IOByteCount seg_len = 0;
++
++	return (uint32_t)(md->getPhysicalSegment(0, &seg_len, kIOMemoryMapperNone) >>
++	       DTV_V3D_PAGE_SHIFT);
++}
++
+ /* --------------------------------------------------------------------------
+  * The present by the TFU (dtvfbgpu=1: DtvMobileFramebuffer's frames)
+  *
+@@ -2788,7 +3228,9 @@ static volatile SInt32 dtv_v3d_present_fail_logged;
+  * presents with each other and with the table, fBoLock the maps and unmaps with every
+  * other one, and the MMU registers are read back before the job, as a reset rewrites
+  * them.
+- * *wait_ns is the time taken by the lock(s) of the GPU, *clean_ns the cache maintenance
++ * dtvgpu_queue=1: the jobs queued by now that name the source are waited for first; then,
++ * where fJobLock is taken, the worker is held so that it lets go of it after its running job.
++ * *wait_ns is the time taken by them and by the lock(s) of the GPU, *clean_ns the cache maintenance
+  * and *copy_ns the TFU's job; each may be NULL.
+  *
+  * The source is cached RAM and the GPU is not coherent: its lines are cleaned to the
+@@ -2852,17 +3294,27 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	/* *wait_ns is the whole wait for the GPU: fJobLock (=1, which a render job may
+ 	 * hold for milliseconds) then fPresentLock (both modes, behind another present). */
+ 	t0 = mach_absolute_time();
++	if (dtv_v3d_queue_on) {
++		(void)queueWaitSurface(dtv_v3d_first_page(src), true, UINT64_MAX);
++		if (fPresentMode == 1u) {
++			dtv_v3d_kq_hold();
++		}
++	}
+ 	if (fPresentMode == 1u) {
+ 		IOLockLock(fJobLock);
+ 	}
+ 	IOLockLock(fPresentLock);
+ 	t1 = mach_absolute_time();
+ 
+-	if (fPresentMode == 2u && !dtv_v3d_hw_tfu_may_run_beside_core(&dtv_v3d_hw_state)) {
++	if (dtv_v3d_blocked ||
++	    (fPresentMode == 2u && !dtv_v3d_hw_tfu_may_run_beside_core(&dtv_v3d_hw_state))) {
+ 		/* A reset is under way, or the MMU is not as this driver left it: not now. */
+ 		IOLockUnlock(fPresentLock);
+ 		if (fPresentMode == 1u) {
+ 			IOLockUnlock(fJobLock);
++			if (dtv_v3d_queue_on) {
++				dtv_v3d_kq_let_go();
++			}
+ 		}
+ 		(void)src->complete(kIODirectionNone);
+ 		src->release();
+@@ -2877,6 +3329,11 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	IOLockLock(fBoLock);
+ 	rc = dtv_v3d_hw_present_source(&dtv_v3d_hw_state, &dtv_v3d_source_ops, NULL, src, src_len,
+ 	    &src_gpu, &npages, &hit);
++	if (rc == DTV_V3D_OK && (!hit || fPresentMode == 1u)) {
++		/* What the queue left to do; =2 may run beside a job, whose MMU is left alone
++		 * unless this source is new to it. */
++		rc = dtv_v3d_hw_flush_pending(&dtv_v3d_hw_state);
++	}
+ 	IOLockUnlock(fBoLock);
+ 	if (rc == DTV_V3D_OK) {
+ 		rc = dtv_v3d_hw_present_blit(&dtv_v3d_hw_state, &dtv_v3d_source_ops, NULL, src,
+@@ -2897,20 +3354,29 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 		 * fBoLock (fPresentLock again, as the table is read under it).  With =1 this
+ 		 * thread holds fJobLock since the beginning, and an IOLock is not recursive. */
+ 		if (fPresentMode != 1u) {
++			if (dtv_v3d_queue_on) {
++				dtv_v3d_kq_hold();
++			}
+ 			IOLockLock(fJobLock);
+ 		}
+ 		IOLockLock(fPresentLock);
+ 		IOLockLock(fBoLock);
+-		(void)dtv_v3d_hw_reset(&dtv_v3d_hw_state);
++		resetGpu();
+ 		IOLockUnlock(fBoLock);
+ 		IOLockUnlock(fPresentLock);
+ 		if (fPresentMode != 1u) {
+ 			IOLockUnlock(fJobLock);
++			if (dtv_v3d_queue_on) {
++				dtv_v3d_kq_let_go();
++			}
+ 		}
+ 	}
+ 
+ 	if (fPresentMode == 1u) {
+ 		IOLockUnlock(fJobLock);
++		if (dtv_v3d_queue_on) {
++			dtv_v3d_kq_let_go();
++		}
+ 	}
+ 	(void)src->complete(kIODirectionNone);
+ 	src->release();
+@@ -3005,12 +3471,43 @@ dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	return rc;
+ }
+ 
++/* What dtv_v3d_kernel.h says. The descriptor is wired to be asked for its address, as in
++ * present(); no lock is held while it waits. */
++extern "C" int
++dtv_v3d_wait_surface(IOMemoryDescriptor *src, uint32_t timeout_ms)
++{
++	DtvV3D *svc = dtv_v3d_service;
++	uint32_t key;
++
++	__asm__ volatile("dmb ishld" ::: "memory");
++	if (svc == NULL || !dtv_v3d_hw_state.started || !dtv_v3d_queue_on) {
++		return 0;
++	}
++	if (src == NULL) {
++		return EINVAL;
++	}
++	src->retain();
++	if (src->prepare(kIODirectionNone) != kIOReturnSuccess) {
++		src->release();
++		return ENOMEM;
++	}
++	key = dtv_v3d_first_page(src);
++	(void)src->complete(kIODirectionNone);
++	src->release();
++	return svc->queueWaitSurface(key, false, (uint64_t)timeout_ms * NSEC_PER_MSEC) ==
++	       kIOReturnSuccess ? 0 : ETIMEDOUT;
++}
++
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ IOReturn
+ DtvV3D::waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args)
+ {
+ 	IOReturn ret = kIOReturnSuccess;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint64_t seq;
++	uint32_t key;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	if (args->pad != 0) {
+ 		return kIOReturnBadArgument;
+@@ -3021,11 +3518,24 @@ DtvV3D::waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args)
+ 
+ 	IOLockLock(fBoLock);
+ 	struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[args->handle];
+-	if (!slot->in_use || (!slot->is_fb && slot->owner != client)) {
++	if (!dtv_v3d_bo_usable(slot) || (!slot->is_fb && slot->owner != client)) {
+ 		ret = kIOReturnNotFound;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	seq = slot->queue_seq;
++	key = dtv_v3d_bo_key[args->handle];
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockUnlock(fBoLock);
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (dtv_v3d_queue_on && ret == kIOReturnSuccess) {
++		struct dtv_v3d_kq_conn *conn = dtv_v3d_client_queue(client);
++		/* A BO that others name too: their jobs as well, by the memory it is. */
++		return key != 0 ?
++		       dtv_v3d_kq_wait(conn, DTV_V3D_KQ_KEY, key, args->timeout_ns) :
++		       dtv_v3d_kq_wait(conn, DTV_V3D_KQ_JOB, seq, args->timeout_ns);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	/* Submissions are synchronous, so any valid BO is already idle. */
+ 	return ret;
+ }
+@@ -3057,7 +3567,7 @@ DtvV3D::retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
+ 
+ 	IOLockLock(fBoLock);
+ 	struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[handle];
+-	if (slot->in_use && slot->memory != NULL &&
++	if (dtv_v3d_bo_usable(slot) && slot->memory != NULL &&
+ 	    (slot->is_fb || slot->owner == client)) {
+ 		slot->memory->retain();
+ 		*memOut = slot->memory;
+@@ -3068,19 +3578,38 @@ DtvV3D::retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
+ 	return ret;
+ }
+ 
++/*
++ * The BOs of a connection that closes. client NULL is the worker's call: those that closed
++ * connections left while the GPU was blocked (dtv_v3d_blocked), now that it is not.
++ */
+ void
+ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if ((client == NULL && !dtv_v3d_queue_on) || fBoLock == NULL) {
++#else
+ 	if (client == NULL || fBoLock == NULL) {
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		return;
+ 	}
+ 
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	/* As freeBO: the GPU must have left the memory before a surface is given
+-	 * back, so wait for any job in flight first (fJobLock -> fBoLock). */
+-	if (fImportMode) {
++	 * back, so wait for any job in flight first (fJobLock -> fBoLock). With the queue,
++	 * the client's queued jobs are dropped, its running one waited for, and none comes. */
++	const bool job_lock = fImportMode || dtv_v3d_queue_on;
++	if (dtv_v3d_queue_on) {
++		if (client != NULL) {
++			dtv_v3d_kq_close(dtv_v3d_client_queue(client));
++		}
++		dtv_v3d_kq_hold();
++	}
++	if (job_lock) {
+ 		IOLockLock(fJobLock);
+ 	}
++	if (client == NULL) {
++		dtv_v3d_orphans = false;
++	}
+ 	/*
+ 	 * Each turn goes on from the slot of the one before: from the first one, a client
+ 	 * of n BOs would read the table n times. A BO that another thread of the client
+@@ -3106,11 +3635,25 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 			struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
+ 			if (slot->in_use && !slot->is_fb && slot->owner == client) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				if (dtv_v3d_blocked) {
++					/* The GPU may still write to it: kept, for nobody. */
++					if (client != NULL) {
++						dtv_v3d_uncount(slot);
++					}
++					slot->owner = NULL;
++					slot->zombie = true;
++					dtv_v3d_orphans = true;
++					continue;
++				}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 				(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state,
+ 				    slot->gpu_offset, slot->npages);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 				dtv_v3d_note_freed(slot, h, false);
+-				dtv_v3d_uncount(slot);
++				if (client != NULL) {
++					dtv_v3d_uncount(slot);
++				}
+ 				if (slot->apple_ops != NULL) {
+ 					apple_ops = slot->apple_ops;
+ 					apple = slot->apple;
+@@ -3146,9 +3689,12 @@ DtvV3D::releaseClientBOs(DtvV3DUserClient *client)
+ 		OSSafeReleaseNULL(surface);
+ 	}
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	if (fImportMode) {
++	if (job_lock) {
+ 		IOLockUnlock(fJobLock);
+ 	}
++	if (dtv_v3d_queue_on) {
++		dtv_v3d_kq_let_go();
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ }
+ 
+@@ -3203,6 +3749,7 @@ class DtvV3DUserClient : public IOUserClient
+       public:
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	struct dtv_v3d_client fClient; /* under the service's fBoLock */
++	struct dtv_v3d_kq_conn fQueue; /* dtvgpu_queue=1 */
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	bool initWithTask(task_t owningTask, void *securityID,
+ 	    UInt32 type) APPLE_KEXT_OVERRIDE;
+@@ -3225,6 +3772,12 @@ dtv_v3d_client_of(DtvV3DUserClient *client)
+ 	return &client->fClient;
+ }
+ 
++static struct dtv_v3d_kq_conn *
++dtv_v3d_client_queue(DtvV3DUserClient *client)
++{
++	return &client->fQueue;
++}
++
+ /*
+  * Who opens the connection, decided once: the window server is the program of that name
+  * whose EFFECTIVE user is _windowserver, which a program cannot take by renaming itself.
+@@ -3286,6 +3839,9 @@ DtvV3DUserClient::start(IOService *provider)
+ 	}
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	fService->enlist(this);
++	if (dtv_v3d_queue_on) {
++		dtv_v3d_kq_open(&fQueue, this);
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return true;
+ }
+@@ -3306,6 +3862,9 @@ DtvV3DUserClient::free(void)
+ 	if (fService != NULL) {
+ 		fService->releaseClientBOs(this);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (dtv_v3d_queue_on) {
++			dtv_v3d_kq_leave(&fQueue);
++		}
+ 		fService->checkEmptied(this);
+ 		fService->delist(this);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+@@ -3368,6 +3927,13 @@ DtvV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 		}
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		ret = fService->createCountedBO(this, &req);
++		if (ret == kIOReturnNoMemory && dtv_v3d_queue_on &&
++		    dtv_v3d_kq_wait(&fQueue, DTV_V3D_KQ_FREED, 0, NSEC_PER_SEC) ==
++		    kIOReturnSuccess) {
++			/* Mesa frees the BOs it kept, then asks again once: by then what it
++			 * freed is given back, as it is at once without the queue. */
++			ret = fService->createCountedBO(this, &req);
++		}
+ #else
+ 		ret = fService->createBO(this, &req);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+@@ -3465,6 +4031,49 @@ DtvV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 		args->scalarOutputCount = 0;
+ 		return fService->submitCSD(this, &req);
+ 	}
++
++	case DTV_V3D_SEL_SUBMIT_CL_QUEUED: {
++		struct drm_v3d_submit_cl req;
++		if (!dtv_v3d_queue_on) {
++			return kIOReturnUnsupported;
++		}
++		if (args->scalarOutput == NULL || args->scalarOutputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		IOReturn ret = dtv_v3d_copy_in(args, &req, sizeof(req));
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 1;
++		return fService->submitQueued(this, &req, NULL, &args->scalarOutput[0]);
++	}
++
++	case DTV_V3D_SEL_SUBMIT_CSD_QUEUED: {
++		struct drm_v3d_submit_csd req;
++		if (!dtv_v3d_queue_on) {
++			return kIOReturnUnsupported;
++		}
++		if (args->scalarOutput == NULL || args->scalarOutputCount < 1) {
++			return kIOReturnBadArgument;
++		}
++		IOReturn ret = dtv_v3d_copy_in(args, &req, sizeof(req));
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		args->scalarOutputCount = 1;
++		return fService->submitQueued(this, NULL, &req, &args->scalarOutput[0]);
++	}
++
++	case DTV_V3D_SEL_WAIT_SEQ: {
++		if (!dtv_v3d_queue_on) {
++			return kIOReturnUnsupported;
++		}
++		if (args->scalarInputCount != 2) {
++			return kIOReturnBadArgument;
++		}
++		args->scalarOutputCount = 0;
++		return fService->waitSeq(this, args->scalarInput[0], args->scalarInput[1]);
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	default:
+@@ -3483,7 +4092,7 @@ DtvV3D::findAppleImportLocked(DtvV3DUserClient *client, uint32_t surface_id)
+ {
+ 	for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
+ 		const struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
+-		if (slot->in_use && slot->is_import && slot->apple_ops != NULL &&
++		if (dtv_v3d_bo_usable(slot) && slot->is_import && slot->apple_ops != NULL &&
+ 		    slot->owner == client && slot->surface_id == surface_id) {
+ 			return h;
+ 		}
+@@ -3606,7 +4215,14 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 		 * clean-before machine; the fresh hold is given back below.
+ 		 */
+ 		struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[existing];
++		const bool moved = apple.seed != slot->import_state.seed;
+ 		dtv_v3d_import_again(&slot->import_state, apple.seed);
++		if (moved && dtv_v3d_queue_on && dtv_v3d_kq_wait(dtv_v3d_client_queue(client),
++		    DTV_V3D_KQ_JOB, slot->queue_seq, 0) != kIOReturnSuccess) {
++			/* A job of ours is queued on it: whether the seed moved by our draw or by
++			 * the processor, the machine cannot tell, as it takes the job for done. */
++			slot->import_state.cpu_dirty = true;
++		}
+ 		req->handle = existing;
+ 		req->offset = slot->gpu_offset;
+ 		req->size = slot->size;
+@@ -3636,6 +4252,7 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 				slot->in_use = true;
+ 				held = false;           /* the slot owns the hold now */
+ 				mark = dtv_v3d_bo_taken(handle);
++				dtv_v3d_bo_key[handle] = dtv_v3d_queue_on ? pfns[0] : 0u;
+ 			}
+ 		}
+ 		if (held && refusal.why == DTV_V3D_QUOTA_OK) {
+diff --git a/iokit/Kernel/arm/DtvV3DQueue.cpp b/iokit/Kernel/arm/DtvV3DQueue.cpp
+new file mode 100644
+index 0000000..bce4e0e
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvV3DQueue.cpp
+@@ -0,0 +1,460 @@
++/*
++ * The job queue of DtvV3D in the kernel: see DtvV3DQueue.h.  The tests build this file on
++ * the host over pthreads (tests/dtv_v3d_queue_threads.cpp).
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712) && defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++
++#include "DtvV3DQueue.h"
++
++#define DTV_V3D_KQ_LOG_EVERY        5000u   /* a line of statistics every so many jobs */
++
++static struct dtv_v3d_queue         dtv_v3d_kq;
++static IOLock                      *fQueueLock;
++static const struct dtv_v3d_kq_ops *dtv_v3d_kq_ops;
++static void                        *dtv_v3d_kq_ctx;
++static bool                         dtv_v3d_kq_stopping;
++static bool                         dtv_v3d_kq_running;
++
++/*
++ * Two events.  Work: the worker sleeps on it, woken by a submission, by a BO freed, by a hold
++ * let go and by the stop.  Change: everybody else sleeps on it, all woken by the end of a job,
++ * by BOs given back, by a close, by a thread that stops waiting for a place, and each looks
++ * again at what it waits for.  Each is also the count of its wake-ups, for who spins.
++ */
++static uint32_t dtv_v3d_kq_work;
++static uint32_t dtv_v3d_kq_change;
++
++/*
++ * A compute job lasts 26 us, ioctl included, and a sleep with its wake-up costs as much: who
++ * is about to sleep looks for this long first, without the lock and preemptible.
++ */
++#define DTV_V3D_KQ_SPIN_NS          50000u
++static uint64_t dtv_v3d_kq_spin_ticks;
++
++/* fQueueLock held. */
++static void
++dtv_v3d_kq_wake(uint32_t *event)
++{
++	__atomic_fetch_add(event, 1u, __ATOMIC_RELAXED);
++	IOLockWakeup(fQueueLock, event, false);
++}
++
++/* fQueueLock held, and dropped meanwhile.  False: `until` was past, sleep now; true: look
++ * again at what is waited for, as the event may have come. */
++static bool
++dtv_v3d_kq_spin(const uint32_t *event, uint64_t until)
++{
++	const uint32_t before = __atomic_load_n(event, __ATOMIC_RELAXED);
++
++	if (mach_absolute_time() >= until) {
++		return false;
++	}
++	IOLockUnlock(fQueueLock);
++	while (__atomic_load_n(event, __ATOMIC_RELAXED) == before &&
++	    mach_absolute_time() < until) {
++		IODelay(1);
++	}
++	IOLockLock(fQueueLock);
++	return true;
++}
++
++static uint64_t
++dtv_v3d_kq_now_ns(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns;
++}
++
++static void
++dtv_v3d_kq_log_stats(const struct dtv_v3d_queue_stats *s)
++{
++	uint64_t depth10 = s->submitted != 0u ? s->depth_sum * 10u / s->submitted : 0u;
++
++	IOLog("dtv gpu: queue: %llu jobs, depth %llu.%llu on average, %u at most; the GPU idle "
++	    "%llu us with a job ready; %llu waits for a place\n",
++	    (unsigned long long)s->ended, (unsigned long long)(depth10 / 10u),
++	    (unsigned long long)(depth10 % 10u), s->depth_max,
++	    (unsigned long long)(s->idle / 1000u), (unsigned long long)s->full_waits);
++}
++
++static void
++dtv_v3d_kq_worker(void *arg __unused, wait_result_t wait __unused)
++{
++	uint64_t spin_until = 0;
++
++	IOLockLock(fQueueLock);
++	for (;;) {
++		struct dtv_v3d_queue_job *picked;
++
++		if (dtv_v3d_queue_has_freed(&dtv_v3d_kq)) {
++			IOLockUnlock(fQueueLock);
++			dtv_v3d_kq_ops->reap(dtv_v3d_kq_ctx);
++			IOLockLock(fQueueLock);
++			dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++		}
++		picked = dtv_v3d_queue_pick(&dtv_v3d_kq, dtv_v3d_kq_now_ns());
++		if (picked == NULL) {
++			if (dtv_v3d_kq_stopping) {
++				break;
++			}
++			if (!dtv_v3d_kq_spin(&dtv_v3d_kq_work, spin_until)) {
++				(void)IOLockSleep(fQueueLock, &dtv_v3d_kq_work, THREAD_UNINT);
++			}
++			continue;
++		}
++
++		struct dtv_v3d_kq_job *job = (struct dtv_v3d_kq_job *)picked;
++		struct dtv_v3d_queue_stats stats;
++		bool log = false;
++		int status;
++
++		IOLockUnlock(fQueueLock);
++		status = dtv_v3d_kq_ops->run(dtv_v3d_kq_ctx, (struct dtv_v3d_kq_conn *)picked->conn,
++		    job);
++		IOLockLock(fQueueLock);
++
++		/* Its connection may go from here on.  The job is not touched any more when its
++		 * submitter waits for it: it frees it. */
++		job = (struct dtv_v3d_kq_job *)dtv_v3d_queue_complete(&dtv_v3d_kq, status,
++		    dtv_v3d_kq_now_ns());
++		if (dtv_v3d_kq.stats.ended >= DTV_V3D_KQ_LOG_EVERY) {
++			stats = dtv_v3d_queue_take_stats(&dtv_v3d_kq);
++			log = true;
++		}
++		dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++		if (job != NULL || log) {
++			IOLockUnlock(fQueueLock);
++			if (job != NULL) {
++				dtv_v3d_kq_job_free(job);
++			}
++			if (log) {
++				dtv_v3d_kq_log_stats(&stats);
++			}
++			IOLockLock(fQueueLock);
++		}
++		spin_until = mach_absolute_time() + dtv_v3d_kq_spin_ticks;
++	}
++	dtv_v3d_kq_running = false;
++	dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++	IOLockUnlock(fQueueLock);
++	(void)thread_terminate(current_thread());
++}
++
++bool
++dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx)
++{
++	thread_t thread = THREAD_NULL;
++
++	fQueueLock = IOLockAlloc();
++	if (fQueueLock == NULL) {
++		return false;
++	}
++	dtv_v3d_queue_init(&dtv_v3d_kq);
++	dtv_v3d_kq_ops = ops;
++	dtv_v3d_kq_ctx = ctx;
++	nanoseconds_to_absolutetime(DTV_V3D_KQ_SPIN_NS, &dtv_v3d_kq_spin_ticks);
++	dtv_v3d_kq_stopping = false;
++	dtv_v3d_kq_running = true;
++	if (kernel_thread_start(dtv_v3d_kq_worker, NULL, &thread) != KERN_SUCCESS) {
++		IOLockFree(fQueueLock);
++		fQueueLock = NULL;
++		return false;
++	}
++	thread_set_thread_name(thread, "dtv_v3d_queue");
++	thread_deallocate(thread);
++	IOLog("dtv gpu: job queue on (dtvgpu_queue=1): %u jobs, %u a connection\n",
++	    DTV_V3D_QUEUE_JOBS, DTV_V3D_QUEUE_CONN_JOBS);
++	return true;
++}
++
++/* Every connection has left (each holds the service): the worker has nothing left to run. */
++void
++dtv_v3d_kq_stop(void)
++{
++	IOLockLock(fQueueLock);
++	dtv_v3d_kq_stopping = true;
++	dtv_v3d_kq_wake(&dtv_v3d_kq_work);
++	while (dtv_v3d_kq_running) {
++		(void)IOLockSleep(fQueueLock, &dtv_v3d_kq_change, THREAD_UNINT);
++	}
++	IOLockUnlock(fQueueLock);
++	IOLockFree(fQueueLock);
++	fQueueLock = NULL;
++}
++
++void
++dtv_v3d_kq_open(struct dtv_v3d_kq_conn *conn, class DtvV3DUserClient *client)
++{
++	conn->client = client;
++	IOLockLock(fQueueLock);
++	dtv_v3d_queue_open(&dtv_v3d_kq, &conn->q);
++	IOLockUnlock(fQueueLock);
++}
++
++void
++dtv_v3d_kq_close(struct dtv_v3d_kq_conn *conn)
++{
++	struct dtv_v3d_queue_job *job, *next;
++
++	IOLockLock(fQueueLock);
++	job = dtv_v3d_queue_cancel(&dtv_v3d_kq, &conn->q);
++	dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++	/* The running job, bounded by its own timeout (DTV_V3D_SUBMIT_TIMEOUT_MS). */
++	while (conn->q.head != NULL) {
++		(void)IOLockSleep(fQueueLock, &dtv_v3d_kq_change, THREAD_UNINT);
++	}
++	IOLockUnlock(fQueueLock);
++	for (; job != NULL; job = next) {
++		next = job->next;
++		dtv_v3d_kq_job_free((struct dtv_v3d_kq_job *)job);
++	}
++}
++
++void
++dtv_v3d_kq_leave(struct dtv_v3d_kq_conn *conn)
++{
++	IOLockLock(fQueueLock);
++	dtv_v3d_queue_leave(&dtv_v3d_kq, &conn->q);
++	IOLockUnlock(fQueueLock);
++}
++
++struct dtv_v3d_kq_job *
++dtv_v3d_kq_job_alloc(void)
++{
++	return IOMallocType(struct dtv_v3d_kq_job);
++}
++
++void
++dtv_v3d_kq_job_free(struct dtv_v3d_kq_job *job)
++{
++	if (job->handles != NULL) {
++		IOFreeData(job->handles, (vm_size_t)job->count * sizeof(uint32_t));
++	}
++	IOFreeType(job, struct dtv_v3d_kq_job);
++}
++
++/* fQueueLock held.  A place this thread stood before may be another's now. */
++static void
++dtv_v3d_kq_done_waiting(struct dtv_v3d_kq_conn *conn, bool *waiting)
++{
++	if (*waiting) {
++		*waiting = false;
++		dtv_v3d_queue_done_waiting(&dtv_v3d_kq, &conn->q);
++		dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++	}
++}
++
++IOReturn
++dtv_v3d_kq_submit(struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job, bool *waiting,
++    uint64_t *seq)
++{
++	IOReturn ret = kIOReturnSuccess;
++
++	IOLockLock(fQueueLock);
++	*seq = dtv_v3d_queue_submit(&dtv_v3d_kq, &conn->q, &job->q, dtv_v3d_kq_now_ns());
++	if (*seq != 0u) {
++		dtv_v3d_kq_ops->stamp(job, *seq);
++		dtv_v3d_kq_wake(&dtv_v3d_kq_work);
++		dtv_v3d_kq_done_waiting(conn, waiting);
++	} else if (conn->q.closed) {
++		ret = kIOReturnNotOpen;
++		dtv_v3d_kq_done_waiting(conn, waiting);
++	} else {
++		ret = kIOReturnBusy;
++		if (!*waiting) {
++			*waiting = true;
++			dtv_v3d_queue_wait_place(&dtv_v3d_kq, &conn->q);
++		}
++	}
++	IOLockUnlock(fQueueLock);
++	return ret;
++}
++
++/*
++ * The sleeps of a program's thread are THREAD_INTERRUPTIBLE: thread_abort(), which a fatal
++ * signal and the end of the task use, ends them; the thread_abort_safely() of a signal the
++ * program handles does not (thread_mark_wait_locked()), and a submission needs no restart.
++ */
++IOReturn
++dtv_v3d_kq_place(struct dtv_v3d_kq_conn *conn, bool *waiting)
++{
++	IOReturn ret = kIOReturnSuccess;
++
++	IOLockLock(fQueueLock);
++	while (!conn->q.closed && !dtv_v3d_queue_has_place(&dtv_v3d_kq, &conn->q)) {
++		if (IOLockSleep(fQueueLock, &dtv_v3d_kq_change, THREAD_INTERRUPTIBLE) ==
++		    THREAD_INTERRUPTED) {
++			ret = kIOReturnAborted;
++			dtv_v3d_kq_done_waiting(conn, waiting);
++			break;
++		}
++	}
++	IOLockUnlock(fQueueLock);
++	return ret;
++}
++
++IOReturn
++dtv_v3d_kq_finish(struct dtv_v3d_kq_job *job, int *status)
++{
++	const uint64_t spin_until = mach_absolute_time() + dtv_v3d_kq_spin_ticks;
++	IOReturn ret = kIOReturnSuccess;
++	bool mine = true;
++
++	IOLockLock(fQueueLock);
++	while (job->q.state != DTV_V3D_QUEUE_ENDED) {
++		if (dtv_v3d_kq_spin(&dtv_v3d_kq_change, spin_until)) {
++			continue;
++		}
++		if (IOLockSleep(fQueueLock, &dtv_v3d_kq_change, THREAD_INTERRUPTIBLE) ==
++		    THREAD_INTERRUPTED) {
++			ret = kIOReturnAborted;
++			mine = dtv_v3d_queue_abandon(&job->q);
++			break;
++		}
++	}
++	if (ret == kIOReturnSuccess) {
++		*status = job->q.status;
++	}
++	IOLockUnlock(fQueueLock);
++	if (mine) {
++		dtv_v3d_kq_job_free(job);
++	}
++	return ret;
++}
++
++/* fQueueLock held.  seq is the last job submitted when the wait began. */
++static bool
++dtv_v3d_kq_ended(const struct dtv_v3d_kq_conn *conn, enum dtv_v3d_kq_what what, uint64_t which,
++    uint64_t seq)
++{
++	switch (what) {
++	case DTV_V3D_KQ_CONN:
++		/* What it had submitted by then, not what its other threads go on submitting. */
++		return dtv_v3d_queue_conn_ended(&conn->q, which < seq ? which : seq);
++	case DTV_V3D_KQ_JOB:
++		return dtv_v3d_queue_job_ended(&dtv_v3d_kq, which);
++	case DTV_V3D_KQ_KEY:
++		return dtv_v3d_queue_key_ended(&dtv_v3d_kq, (uint32_t)which, seq);
++	case DTV_V3D_KQ_FREED:
++		return conn->q.bo_head == NULL;
++	case DTV_V3D_KQ_ALL:
++		break;
++	}
++	return dtv_v3d_queue_all_ended(&dtv_v3d_kq, seq);
++}
++
++IOReturn
++dtv_v3d_kq_wait(struct dtv_v3d_kq_conn *conn, enum dtv_v3d_kq_what what, uint64_t which,
++    uint64_t timeout_ns)
++{
++	/* A present has no connection, and no program's death to follow. */
++	const wait_interrupt_t how = conn != NULL ? THREAD_INTERRUPTIBLE : THREAD_UNINT;
++	const uint64_t spin_until = mach_absolute_time() + dtv_v3d_kq_spin_ticks;
++	uint64_t deadline = 0;
++	uint64_t seq;
++	IOReturn ret = kIOReturnSuccess;
++
++	if (timeout_ns != 0u && timeout_ns != UINT64_MAX) {
++		nanoseconds_to_deadline(timeout_ns, &deadline);
++	}
++	IOLockLock(fQueueLock);
++	seq = dtv_v3d_kq.last_seq;
++	while (!dtv_v3d_kq_ended(conn, what, which, seq)) {
++		wait_result_t woken;
++
++		if (conn != NULL && conn->q.closed) {
++			ret = kIOReturnAborted;
++			break;
++		}
++		if (timeout_ns == 0u || (deadline != 0u && mach_absolute_time() >= deadline)) {
++			ret = kIOReturnTimeout;
++			break;
++		}
++		if (dtv_v3d_kq_spin(&dtv_v3d_kq_change, spin_until)) {
++			continue;
++		}
++		if (deadline != 0u) {
++			woken = IOLockSleepDeadline(fQueueLock, &dtv_v3d_kq_change, deadline, how);
++		} else {
++			woken = IOLockSleep(fQueueLock, &dtv_v3d_kq_change, how);
++		}
++		if (woken == THREAD_INTERRUPTED) {
++			ret = kIOReturnAborted;
++			break;
++		}
++	}
++	IOLockUnlock(fQueueLock);
++	return ret;
++}
++
++int
++dtv_v3d_kq_take_error(struct dtv_v3d_kq_conn *conn)
++{
++	int status;
++
++	IOLockLock(fQueueLock);
++	status = dtv_v3d_queue_take_error(&conn->q);
++	IOLockUnlock(fQueueLock);
++	return status;
++}
++
++bool
++dtv_v3d_kq_free_bo(struct dtv_v3d_kq_conn *conn, struct dtv_v3d_queue_bo *bo)
++{
++	bool taken;
++
++	IOLockLock(fQueueLock);
++	taken = dtv_v3d_queue_free_bo(&conn->q, bo);
++	if (dtv_v3d_queue_has_freed(&dtv_v3d_kq)) {
++		dtv_v3d_kq_wake(&dtv_v3d_kq_work);
++	}
++	IOLockUnlock(fQueueLock);
++	return taken;
++}
++
++struct dtv_v3d_queue_bo *
++dtv_v3d_kq_freed_bo(void)
++{
++	struct dtv_v3d_queue_bo *bo;
++
++	IOLockLock(fQueueLock);
++	bo = dtv_v3d_queue_freed_bo(&dtv_v3d_kq);
++	IOLockUnlock(fQueueLock);
++	return bo;
++}
++
++void
++dtv_v3d_kq_keep_bos(bool keep)
++{
++	IOLockLock(fQueueLock);
++	dtv_v3d_kq.keep_bos = keep;
++	dtv_v3d_kq_wake(&dtv_v3d_kq_work);
++	IOLockUnlock(fQueueLock);
++}
++
++void
++dtv_v3d_kq_hold(void)
++{
++	IOLockLock(fQueueLock);
++	dtv_v3d_queue_hold(&dtv_v3d_kq);
++	IOLockUnlock(fQueueLock);
++}
++
++void
++dtv_v3d_kq_let_go(void)
++{
++	IOLockLock(fQueueLock);
++	dtv_v3d_queue_let_go(&dtv_v3d_kq);
++	dtv_v3d_kq_wake(&dtv_v3d_kq_work);
++	IOLockUnlock(fQueueLock);
++}
++#endif /* BCM2712 && DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/DtvV3DQueue.h b/iokit/Kernel/arm/DtvV3DQueue.h
+new file mode 100644
+index 0000000..6f4ff72
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvV3DQueue.h
+@@ -0,0 +1,103 @@
++/*
++ * The job queue of DtvV3D in the kernel (dtvgpu_queue=1, off by default): the lock, the
++ * sleeps and the worker thread around the decisions of dtv_v3d_queue.c.  DtvV3D.cpp gives
++ * the three things only it can do (struct dtv_v3d_kq_ops) and calls the rest.
++ *
++ * Lock order, whole: fJobLock -> fPresentLock -> fBoLock -> fQueueLock.  fQueueLock, the
++ * queue's own, is the innermost: it is taken with fBoLock held at a submission and at a
++ * free (the BO table and the queue change together), and nothing is taken or allocated
++ * under it.  No sleep of this file happens with any of the other three held, and none of
++ * them is held while a present, a close or a submission waits here.
++ */
++#ifndef _DTV_V3D_QUEUE_KERNEL_H
++#define _DTV_V3D_QUEUE_KERNEL_H
++
++#include <IOKit/IOReturn.h>
++
++#include "dtv_v3d_drm.h"
++#include "dtv_v3d_queue.h"
++
++/* A connection in the queue: a part of its DtvV3DUserClient. */
++struct dtv_v3d_kq_conn {
++	struct dtv_v3d_queue_conn q;            /* first: the core gives this one back */
++	class DtvV3DUserClient   *client;
++};
++
++/* One job: allocated at the submission, freed at its end. */
++struct dtv_v3d_kq_job {
++	struct dtv_v3d_queue_job  q;            /* first, as above */
++	uint32_t                 *handles;      /* copied in; those not the connection's are 0 */
++	uint32_t                  count;
++	bool                      csd;
++	union {
++		struct drm_v3d_submit_cl  cl;
++		struct drm_v3d_submit_csd csd;
++	} args;
++};
++
++/* The first two are the worker's, called without a lock and never two at once. */
++struct dtv_v3d_kq_ops {
++	/* Run the job on the GPU and wait for it: 0 or an errno of enum dtv_v3d_status. */
++	int  (*run)(void *ctx, struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job);
++	/* No job runs, and none will meanwhile: give back the BOs dtv_v3d_kq_freed_bo()
++	 * answers, each under one hold of fBoLock from the answer to its empty slot. */
++	void (*reap)(void *ctx);
++	/* The job is queued as number seq: note it on the BOs it names.  Under fBoLock and
++	 * fQueueLock, before the worker or a close can end the job and free it. */
++	void (*stamp)(const struct dtv_v3d_kq_job *job, uint64_t seq);
++};
++
++/* What dtv_v3d_kq_wait() waits for the end of. */
++enum dtv_v3d_kq_what {
++	DTV_V3D_KQ_CONN,        /* the jobs of conn up to the number which */
++	DTV_V3D_KQ_JOB,         /* the job of the number which */
++	DTV_V3D_KQ_KEY,         /* the jobs queued by now that name the surface which */
++	DTV_V3D_KQ_ALL,         /* the jobs queued by now */
++	DTV_V3D_KQ_FREED,       /* the BOs conn has freed: until all are given back */
++};
++
++bool dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx);
++void dtv_v3d_kq_stop(void);
++
++void dtv_v3d_kq_open(struct dtv_v3d_kq_conn *conn, class DtvV3DUserClient *client);
++/* The queued jobs of conn are dropped and its running one waited for.  May be called again. */
++void dtv_v3d_kq_close(struct dtv_v3d_kq_conn *conn);
++void dtv_v3d_kq_leave(struct dtv_v3d_kq_conn *conn);
++
++/* Zeroed: the caller fills it, dtv_v3d_queue_job_init() included. */
++struct dtv_v3d_kq_job *dtv_v3d_kq_job_alloc(void);
++void dtv_v3d_kq_job_free(struct dtv_v3d_kq_job *job);
++
++/*
++ * Queue a job, with fBoLock held: kIOReturnBusy when there is no place, after which the
++ * caller drops fBoLock, sleeps in place() and, on its success, tries again; *waiting, false
++ * at first, is theirs.  Any other answer of either ends the submission.
++ */
++IOReturn dtv_v3d_kq_submit(struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job,
++    bool *waiting, uint64_t *seq);
++IOReturn dtv_v3d_kq_place(struct dtv_v3d_kq_conn *conn, bool *waiting);
++
++/* Wait for a job submitted as waited: its status in *status, and the job freed. */
++IOReturn dtv_v3d_kq_finish(struct dtv_v3d_kq_job *job, int *status);
++/*
++ * Success; kIOReturnTimeout after timeout_ns (0: at once; UINT64_MAX: never);
++ * kIOReturnAborted when conn is closed or its thread killed.  With timeout_ns 0 it never
++ * sleeps, and fBoLock may be held.
++ */
++IOReturn dtv_v3d_kq_wait(struct dtv_v3d_kq_conn *conn, enum dtv_v3d_kq_what what,
++    uint64_t which, uint64_t timeout_ns);
++int dtv_v3d_kq_take_error(struct dtv_v3d_kq_conn *conn);
++
++/* With fBoLock held, both: conn frees the BO, which the worker gives back in time (false:
++ * conn is closed, and its close gives it back); the next BO, of anybody, to give back. */
++bool dtv_v3d_kq_free_bo(struct dtv_v3d_kq_conn *conn, struct dtv_v3d_queue_bo *bo);
++struct dtv_v3d_queue_bo *dtv_v3d_kq_freed_bo(void);
++/* The GPU is stuck and may write still: until it is reset, no freed BO is given back. */
++void dtv_v3d_kq_keep_bos(bool keep);
++
++/* The worker takes fJobLock again and again: whoever else needs it holds the worker first,
++ * so that it passes after the running job. */
++void dtv_v3d_kq_hold(void);
++void dtv_v3d_kq_let_go(void);
++
++#endif /* _DTV_V3D_QUEUE_KERNEL_H */
+diff --git a/iokit/Kernel/arm/dtv_v3d_abi.h b/iokit/Kernel/arm/dtv_v3d_abi.h
+index 3dffbd2..6a18fbf 100644
+--- a/iokit/Kernel/arm/dtv_v3d_abi.h
++++ b/iokit/Kernel/arm/dtv_v3d_abi.h
+@@ -19,7 +19,8 @@
+  *     in that space is returned at creation, as Linux does;
+  *   - a submission is synchronous: the call returns when the render of the
+  *     job is done (or failed, or timed out), so a sync object of the library
+- *     is always signalled and the wait for a BO returns at once;
++ *     is always signalled and the wait for a BO returns at once (the macOS
++ *     route may also queue it: see DTV_V3D_SEL_SUBMIT_CL_QUEUED);
+  *   - the memory of a BO is mapped into the caller with
+  *     IOConnectMapMemory64(connection, handle, mach_task_self(), ...): the
+  *     memory type of the mapping is the handle of the BO;
+@@ -75,7 +76,10 @@ enum dtv_v3d_selector {
+ 	 * handles are ignored; a pointer that cannot be read is kIOReturnBadArgument. */
+ 	DTV_V3D_SEL_SUBMIT_CL = 5,
+ 	/* in and out: struct drm_v3d_wait_bo. Returns at once (submissions are
+-	 * synchronous). */
++	 * synchronous). With the job queue (below) it waits for the last job
++	 * queued that names the BO, or by anybody the surface it is: at most
++	 * timeout_ns (0: a poll), then kIOReturnTimeout, "still busy". It never
++	 * reports a job that failed: DTV_V3D_SEL_WAIT_SEQ does. */
+ 	DTV_V3D_SEL_WAIT_BO = 6,
+ 	/* out: struct dtv_v3d_fb. The framebuffer of the loader as a BO; the
+ 	 * same handle is returned to every caller, and it is never freed. */
+@@ -97,6 +101,32 @@ enum dtv_v3d_selector {
+ 	 * answers kIOReturnUnsupported, which is also what a kernel without this
+ 	 * selector answers. */
+ 	DTV_V3D_SEL_SUBMIT_CSD = 9,
++	/*
++	 * The job queue, on a kernel of the macOS route under the boot argument
++	 * dtvgpu_queue=1; every other one answers these three kIOReturnUnsupported
++	 * (or kIOReturnBadArgument), and the library then uses 5 and 9.
++	 *
++	 * in: struct drm_v3d_submit_cl; out: one scalar, the number of the job,
++	 * above 0 and rising over the whole service. Returns once the job is
++	 * queued: bo_handles is read before. Sleeps while the queue is full.
++	 * The jobs of a connection run in the order of their submission; jobs of
++	 * several connections that name the same surface, in that order too. A BO
++	 * may be freed at once: it goes when the jobs queued before have ended.
++	 */
++	DTV_V3D_SEL_SUBMIT_CL_QUEUED = 10,
++	/* The same with struct drm_v3d_submit_csd. */
++	DTV_V3D_SEL_SUBMIT_CSD_QUEUED = 11,
++	/*
++	 * two scalars in: the number of a job, and a time in nanoseconds (0: a
++	 * poll). kIOReturnSuccess when every job this connection had queued up to
++	 * that number has ended; kIOReturnTimeout when not in that time. A job of
++	 * the connection that failed is reported once, by the first of this call
++	 * and the synchronous submissions that finds what it waits for ended:
++	 * kIOReturnIOError, whatever the failure was (the kernel's log has it).
++	 * Several failed since the last report are one. The number 0 is the
++	 * probe: kIOReturnSuccess when the queue is on, and no report.
++	 */
++	DTV_V3D_SEL_WAIT_SEQ = 12,
+ 	DTV_V3D_SEL_COUNT
+ };
+ 
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 06e6497..3607c9b 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -671,9 +671,33 @@ dtv_v3d_hw_mmu_flush(struct dtv_v3d_hw *hw)
+ 		return DTV_V3D_ERR_TIMEOUT;
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	hw->flush_wanted = false;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return DTV_V3D_OK;
+ }
+ 
++/* The flush after a map or an unmap: now, or before the next job (defer_flush). */
++static int
++dtv_v3d_flush_after_map(struct dtv_v3d_hw *hw)
++{
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (hw->defer_flush) {
++		hw->flush_wanted = true;
++		return DTV_V3D_OK;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	return dtv_v3d_hw_mmu_flush(hw);
++}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++int
++dtv_v3d_hw_flush_pending(struct dtv_v3d_hw *hw)
++{
++	return hw->flush_wanted ? dtv_v3d_hw_mmu_flush(hw) : DTV_V3D_OK;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ static int
+ dtv_v3d_mmu_init(struct dtv_v3d_hw *hw)
+ {
+@@ -1059,7 +1083,7 @@ dtv_v3d_hw_map_bo(struct dtv_v3d_hw *hw, const uint32_t *pfns, uint32_t npages,
+ 		pt[start_page + i] = pfns[i] | DTV_V3D_PTE_VALID | DTV_V3D_PTE_WRITEABLE;
+ 	}
+ 
+-	rc = dtv_v3d_hw_mmu_flush(hw);
++	rc = dtv_v3d_flush_after_map(hw);
+ 	if (rc != DTV_V3D_OK) {
+ 		for (uint32_t i = 0u; i < npages; i++) {
+ 			pt[start_page + i] = 0u;
+@@ -1095,7 +1119,7 @@ dtv_v3d_hw_unmap_bo(struct dtv_v3d_hw *hw, uint32_t gpu_offset, uint32_t npages)
+ 		pt[start_page + i] = 0u;
+ 	}
+ 
+-	rc = dtv_v3d_hw_mmu_flush(hw);
++	rc = dtv_v3d_flush_after_map(hw);
+ 	dtv_v3d_va_free(hw, start_page, npages);
+ 	return rc;
+ }
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index c9916e3..06f04db 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -616,6 +616,13 @@ struct dtv_v3d_hw {
+ 	uint64_t                  present_evictions; /* thrown out for a newer source */
+ 	uint64_t                  present_changed;   /* a source whose pages moved: mapped again */
+ 	uint64_t                  present_refused;   /* neither found nor mapped */
++	/*
++	 * With defer_flush (the job queue, dtvgpu_queue=1) a map or an unmap leaves the MMU's
++	 * flush to dtv_v3d_hw_flush_pending(), before the next job: the MMU is not flushed
++	 * under a running one, and many BOs cost one flush.
++	 */
++	bool                      defer_flush;
++	bool                      flush_wanted;
+ 	/*
+ 	 * The job profile, off unless dtv_v3d_hw_set_prof() turned it on: the stamps of the
+ 	 * last job, and the time of the last interrupt (0 from the start of each wait).
+@@ -658,6 +665,11 @@ void dtv_v3d_hw_set_irq_mode(struct dtv_v3d_hw *hw, bool enable);
+ 
+ /* Flush MMUC and clear the GPU MMU TLB. */
+ int dtv_v3d_hw_mmu_flush(struct dtv_v3d_hw *hw);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* The flush the maps and unmaps since the last one left (defer_flush), if any.  Under the
++ * lock that serializes them, with no job of the core running. */
++int dtv_v3d_hw_flush_pending(struct dtv_v3d_hw *hw);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+  * Allocate a contiguous GPU VA range of `npages` 4 KiB pages (never page 0),
+diff --git a/iokit/Kernel/arm/dtv_v3d_kernel.h b/iokit/Kernel/arm/dtv_v3d_kernel.h
+index c97c1f4..f009f2f 100644
+--- a/iokit/Kernel/arm/dtv_v3d_kernel.h
++++ b/iokit/Kernel/arm/dtv_v3d_kernel.h
+@@ -47,6 +47,15 @@ int dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride,
+     uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
+     uint64_t *copy_ns);
+ 
++/*
++ * Before the processor reads the frame src holds (as for dtv_v3d_present): wait for the
++ * GPU jobs queued by now that name it (dtvgpu_queue=1), timeout_ms at most.  Returns 0 when
++ * they have ended, and at once when the queue is off or no BO is that memory; ETIMEDOUT
++ * when one still runs or waits, or another BSD errno when src cannot be wired.  May sleep:
++ * the caller holds no lock a GPU job could need.
++ */
++int dtv_v3d_wait_surface(IOMemoryDescriptor *src, uint32_t timeout_ms);
++
+ /*
+  * The door from the kernel to a kext for Apple's IOSurfaces (dtvgpu_import=1, off by
+  * default). The kernel proper cannot call IOSurfaceRoot::lookupSurface -- it is a
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 72f75f3..34647c4 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -14,6 +14,7 @@ iokit/Kernel/arm/DtvSurface.cpp                               optional iokitcpp
+ iokit/Kernel/arm/dtv_v3d_hw.c                                  optional iokitcpp
+ iokit/Kernel/arm/DtvV3D.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/dtv_v3d_queue.c                               optional iokitcpp
++iokit/Kernel/arm/DtvV3DQueue.cpp                               optional iokitcpp
+ iokit/Kernel/arm/DtvAccelerator.cpp                            optional iokitcpp
+ iokit/Kernel/arm/DtvPCIe.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/dtv_pcie_brcm.c                               optional iokitcpp
+-- 
+2.52.0
+

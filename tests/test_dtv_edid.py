@@ -22,8 +22,11 @@ fake firmware that answers ``GET_EDID_BLOCK`` with a nonzero status for block 1.
 scenarios check the parsed values exactly -- the DTD timings, the refresh to the millihertz,
 the VIC translation, the audio rates, the HDMI flag, the mode list without duplicates with the
 preferred mode first -- the established and standard timings bit by bit, the VIC table's
-coverage, the mode list's cap, the reader (the blocks asked, the caps, the errors said), and
-the display count and settings.
+coverage, the mode list's cap, the reader (the blocks asked, the caps, the errors said), the
+display count and settings, and ``dtv_edid_takes_lpcm48`` -- the sound rule the kernel
+publishes as ``DtvEDIDAudio``: true on the basic audio bit or an LPCM descriptor with 48 kHz,
+false on a DVI monitor, an extension without audio, descriptors without 48 kHz and a non-LPCM
+descriptor.
 
 The core must also compile alone, strictly, as C11.
 """
@@ -61,6 +64,7 @@ BUILD_FLAGS = [
 EXPECTED_SCENARIOS = [
     "test_parse_hdmi_monitor",
     "test_parse_dvi_monitor",
+    "test_takes_lpcm48",
     "test_parse_refuses_a_bad_checksum",
     "test_parse_refuses_a_bad_header",
     "test_established_timings_bits",
@@ -74,7 +78,7 @@ EXPECTED_SCENARIOS = [
 ]
 
 # Checks the suite runs today: it may only grow.
-MIN_CHECKS = 428
+MIN_CHECKS = 451
 
 
 def compiler() -> str:

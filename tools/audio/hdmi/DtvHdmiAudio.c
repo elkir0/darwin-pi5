@@ -19,6 +19,17 @@
  * host's sandbox refusing the connection), one line is logged and the device behaves exactly
  * like the null device: silent, and StartIO never fails.
  *
+ * The device is published ONLY when the DtvHdmiAudio service is registered AND the sink is
+ * known to take sound (tools/audio/common/dtv_audio_choice.c: DtvEDIDAudio true, or no EDID
+ * property at all -- the EDID not read, dtvedid=0 -- in which case the boot argument that
+ * asked for sound is trusted).  When DtvEDIDAudio is false there is no device.  The null
+ * plug-in publishes on the opposite answer, so exactly one of the two exists at any time.
+ * The answer is re-read when a watched service appears and at 1, 2, 5, 10 and 30 s after
+ * start; a change is told to the host with PropertiesChanged on
+ * kAudioPlugInPropertyDeviceList / kAudioObjectPropertyOwnedObjects, and a hide waits for
+ * the StopIO of any running IO (the host's configuration change, see dtv_audio_choice.c).
+ * One line goes to the system log per change of the published state.
+ *
  * Objects: the plug-in (1) owns one device (2), which owns one output stream (3), a volume control
  * (4) and a mute control (5). Nothing here allocates after Initialize() except the CFUUID in
  * QueryInterface.
@@ -27,14 +38,15 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
-#include <os/log.h>
 #include <math.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
 
+#include "dtv_audio_choice.h"
 #include "dtv_hdmiaudio_ring.h"
 
 #define NA_DEVICE_NAME "Raspberry Pi HDMI"
@@ -71,6 +83,7 @@ static struct {
 	double ticks_per_second;
 	pthread_mutex_t io_lock; /* serialises StartIO/StopIO */
 	UInt32 io_clients;	 /* under io_lock */
+	_Atomic(bool) published; /* the device exists for the host; flipped under io_lock */
 	_Atomic(bool) running;
 	_Atomic(double) rate;
 	_Atomic(UInt64) anchor; /* host time of sample 0 of the current timeline */
@@ -87,11 +100,54 @@ static struct {
 	_Atomic(bool) feeding;
 	_Atomic(UInt32) dropped; /* frames that did not fit in the ring */
 	bool warned;		 /* the one line about a failed open is logged once */
+	bool choice_started;	 /* the monitor was started in Initialize */
 } g = {
     .io_lock = PTHREAD_MUTEX_INITIALIZER,
     .rate = 48000.0,
     .seed = 1,
     .volume = 1.0f,
+};
+
+/* ---- The choice monitor (tools/audio/common/dtv_audio_choice.c) ---------------------------- */
+
+static struct dtv_audio_choice_monitor g_choice;
+
+static bool ha_choice_is_published(void *ctx)
+{
+	(void)ctx;
+	return atomic_load(&g.published);
+}
+
+static void ha_choice_set_published(void *ctx, bool published)
+{
+	(void)ctx;
+	pthread_mutex_lock(&g.io_lock);
+	atomic_store(&g.published, published);
+	pthread_mutex_unlock(&g.io_lock);
+}
+
+/* Hide only when no IO runs: under io_lock, so a racing StartIO either wins (the count is
+ * not zero and the hide waits for its StopIO) or sees the device already hidden and
+ * refuses. */
+static bool ha_choice_try_hide(void *ctx)
+{
+	bool hidden = false;
+
+	(void)ctx;
+	pthread_mutex_lock(&g.io_lock);
+	if (g.io_clients == 0) {
+		atomic_store(&g.published, false);
+		hidden = true;
+	}
+	pthread_mutex_unlock(&g.io_lock);
+	return hidden;
+}
+
+static const struct dtv_audio_choice_plug_in ha_choice_plug_in = {
+    NULL,
+    ha_choice_is_published,
+    ha_choice_set_published,
+    ha_choice_try_hide,
 };
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -134,8 +190,8 @@ static Float32 clamp01(Float32 v)
 	return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
-/* The slider's position to the volume: its cube, as PulseAudio's sliders, so that half way is -18 dB.
- * In a straight line over 64 dB half way was -32 dB, next to nothing (m27-hw-108). */
+/* The slider's position to the volume: its cube, as PulseAudio's sliders, so that half way is -18
+ * dB. In a straight line over 64 dB half way was -32 dB, next to nothing (m27-hw-108). */
 static Float32 scalar_to_db(Float32 s)
 {
 	Float32 c = clamp01(s);
@@ -251,6 +307,8 @@ static OSStatus describe_plugin(const AudioObjectPropertyAddress *a, UInt32 qsiz
 				const void *qdata, Reply *r)
 {
 	static const AudioObjectID devices[] = {kObjDevice};
+	const bool published = atomic_load(&g.published);
+
 	switch (a->mSelector) {
 	case kAudioObjectPropertyBaseClass:
 		return reply_u32(r, kAudioObjectClassID);
@@ -262,13 +320,13 @@ static OSStatus describe_plugin(const AudioObjectPropertyAddress *a, UInt32 qsiz
 		return reply_cf(r, CFSTR(NA_MAKER));
 	case kAudioObjectPropertyOwnedObjects:
 	case kAudioPlugInPropertyDeviceList:
-		return reply_items(r, devices, 1, sizeof devices[0]);
+		return reply_items(r, devices, published ? 1u : 0u, sizeof devices[0]);
 	case kAudioPlugInPropertyBoxList:
 	case kAudioPlugInPropertyClockDeviceList:
 		return reply_items(r, NULL, 0, sizeof(AudioObjectID));
 	case kAudioPlugInPropertyTranslateUIDToDevice: {
 		AudioObjectID found = kAudioObjectUnknown;
-		if (r->out) {
+		if (r->out && published) {
 			if (!qdata || qsize < sizeof(CFStringRef))
 				return kAudioHardwareBadPropertySizeError;
 			CFStringRef uid;
@@ -470,6 +528,10 @@ static OSStatus describe(AudioObjectID obj, const AudioObjectPropertyAddress *a,
 {
 	if (!a)
 		return kAudioHardwareIllegalOperationError;
+	/* A hidden device answers as no object at all; the host re-reads the plug-in's
+	 * lists on the notification and never asks. */
+	if (obj != kObjPlugIn && !atomic_load(&g.published))
+		return kAudioHardwareBadObjectError;
 	switch (obj) {
 	case kObjPlugIn:
 		return describe_plugin(a, qsize, qdata, r);
@@ -650,6 +712,13 @@ static OSStatus na_initialize(AudioServerPlugInDriverRef driver, AudioServerPlug
 		return kAudioHardwareUnspecifiedError;
 	g.ticks_per_second = 1.0e9 * (double)tb.denom / (double)tb.numer;
 	g.host = host;
+	if (!g.choice_started) {
+		g.choice_started = true;
+		/* The HDMI side of the one rule: publish when the service is up and the sink
+		 * takes sound. */
+		dtv_audio_choice_start(&g_choice, &ha_choice_plug_in, host, kObjDevice, true,
+				       "DtvHdmiAudio");
+	}
 	return noErr;
 }
 
@@ -681,6 +750,8 @@ static OSStatus na_perform_change(AudioServerPlugInDriverRef driver, AudioObject
 	(void)info;
 	if (driver != NA_DRIVER)
 		return kAudioHardwareBadObjectError;
+	if (dtv_audio_choice_perform_change(&g_choice, action))
+		return noErr;
 	if (device != kObjDevice)
 		return kAudioHardwareBadDeviceError;
 	const Float64 rate = (Float64)action;
@@ -693,9 +764,11 @@ static OSStatus na_perform_change(AudioServerPlugInDriverRef driver, AudioObject
 static OSStatus na_abort_change(AudioServerPlugInDriverRef driver, AudioObjectID device,
 				UInt64 action, void *info)
 {
-	(void)action, (void)info;
+	(void)info;
 	if (driver != NA_DRIVER)
 		return kAudioHardwareBadObjectError;
+	if (dtv_audio_choice_abort_change(&g_choice, action))
+		return noErr;
 	return device == kObjDevice ? noErr : kAudioHardwareBadDeviceError;
 }
 
@@ -895,6 +968,12 @@ static OSStatus na_start_io(AudioServerPlugInDriverRef driver, AudioObjectID dev
 	if (device != kObjDevice)
 		return kAudioHardwareBadDeviceError;
 	pthread_mutex_lock(&g.io_lock);
+	if (!atomic_load(&g.published)) {
+		/* Hidden since the host last looked: refuse rather than run IO on a device
+		 * that no longer exists. */
+		pthread_mutex_unlock(&g.io_lock);
+		return kAudioHardwareBadDeviceError;
+	}
 	if (g.io_clients++ == 0) {
 		/* First client: start a new timeline now, and open the HDMI feed. */
 		atomic_store(&g.anchor, mach_absolute_time());
@@ -908,6 +987,8 @@ static OSStatus na_start_io(AudioServerPlugInDriverRef driver, AudioObjectID dev
 
 static OSStatus na_stop_io(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client)
 {
+	bool last = false;
+
 	(void)client;
 	if (driver != NA_DRIVER)
 		return kAudioHardwareBadObjectError;
@@ -917,8 +998,13 @@ static OSStatus na_stop_io(AudioServerPlugInDriverRef driver, AudioObjectID devi
 	if (g.io_clients > 0 && --g.io_clients == 0) {
 		atomic_store(&g.running, false);
 		ha_close();
+		last = true;
 	}
 	pthread_mutex_unlock(&g.io_lock);
+	if (last) {
+		/* No IO runs now: a hide the monitor is waiting for can complete. */
+		dtv_audio_choice_io_stopped(&g_choice);
+	}
 	return noErr;
 }
 

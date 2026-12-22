@@ -311,15 +311,15 @@ def test_the_identity_path_tells_the_gpu_one_sample(
     v3d_harness: Path,
     tmp_path: Path,
 ) -> None:
-    """host-v3d, the identity control: one job storing sample 0, no load of all samples,
-    no 4x-decimate store -- the copy of a one-sample attachment into a one-sample texture
-    submits no job at all."""
+    """host-v3d, the identity control: the draw, then the copy of a one-sample attachment
+    into a one-sample texture, a job of its own (rwa_texture_copy). Sample 0 stored, no load
+    of all samples, no 4x-decimate store."""
     out = tmp_path / "grid-1x.bin"
     done = _run(v3d_harness, modules, vertices, 1, out, _v3d_env())
     assert done.returncode == 0, done.stderr[-4000:]
     assert done.stdout.splitlines()[0].startswith("V3D")
     log = done.stderr
-    assert log.count("START_TILE_BINNING") == 1, "one job: the draw; the copy submits none"
+    assert log.count("START_TILE_BINNING") == 2, "the draw and the copy are two jobs"
     stores = _blocks(log, r"STORE")
     loads = _blocks(log, r"LOAD")
     assert any(b.get("Decimate mode") == "0" for b in stores)

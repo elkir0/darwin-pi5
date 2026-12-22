@@ -47,17 +47,41 @@ else
 	ARCH_FLAGS=(-arch arm64e -mcpu=cortex-a76+pauth -mmacosx-version-min=13.0)
 fi
 
-CFLAGS=("${ARCH_FLAGS[@]}" -isysroot "$SDK" -std=c11 -O2 -g -Wall -Wextra -Werror -fvisibility=hidden)
+CFLAGS=("${ARCH_FLAGS[@]}" -isysroot "$SDK" -std=c11 -O2 -g -Wall -Wextra -Werror -fvisibility=hidden
+	-I"$PROJECT/tools/audio/common")
 
 NAME=DtvNullAudio
 BUNDLE="$OUT/$NAME.driver"
 rm -rf "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources" "$OUT/obj"
 
+# The one rule both plug-ins share (tools/audio/common/dtv_audio_choice.c).  The board bundle
+# also carries the IOKit reader (dtv_audio_choice_iokit.c), which defines
+# dtv_audio_platform_get(); the host bundle leaves that symbol undefined
+# (-undefined dynamic_lookup) so the host harness provides its own fake platform at dlopen
+# time -- the same monitor code, driven through every state without touching the registry.
+COMMON="$PROJECT/tools/audio/common"
+SOURCES=("$HERE/$NAME.c" "$COMMON/dtv_audio_choice.c")
+FRAMEWORKS=(-framework CoreFoundation)
+UNDEFINED=()
+if [[ "$HOST_BUILD" -eq 0 ]]; then
+	SOURCES+=("$COMMON/dtv_audio_choice_iokit.c")
+	FRAMEWORKS+=(-framework IOKit)
+else
+	# The host harness defines dtv_audio_platform_get() itself.
+	UNDEFINED=("-Wl,-undefined,dynamic_lookup")
+fi
+
 # Compile and link separately so clang doesn't drop a .dSYM inside the bundle.
-"$CC" "${CFLAGS[@]}" -c "$HERE/$NAME.c" -o "$OUT/obj/$NAME.o"
+OBJS=()
+for src in "${SOURCES[@]}"; do
+	obj="$OUT/obj/$(basename "${src%.c}").o"
+	"$CC" "${CFLAGS[@]}" -c "$src" -o "$obj"
+	OBJS+=("$obj")
+done
 "$CC" "${CFLAGS[@]}" -bundle -Wl,-exported_symbol,_${NAME}_Create \
-	"$OUT/obj/$NAME.o" -framework CoreFoundation -o "$BUNDLE/Contents/MacOS/$NAME"
+	${UNDEFINED[@]+"${UNDEFINED[@]}"} \
+	"${OBJS[@]}" "${FRAMEWORKS[@]}" -o "$BUNDLE/Contents/MacOS/$NAME"
 
 cp "$HERE/Info.plist" "$BUNDLE/Contents/Info.plist"
 plutil -lint -s "$BUNDLE/Contents/Info.plist"

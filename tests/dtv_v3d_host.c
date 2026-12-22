@@ -98,6 +98,9 @@ struct fake_mbox_rec {
 struct fake_gpu {
 	/* Simulated monotonic clock in microseconds. */
 	uint64_t now_us;
+	uint32_t wake_us;    /* from the interrupt handler to the thread it wakes */
+	uint32_t lose_irqs;  /* interrupts that never come: the safety timeout ends the wait */
+	uint32_t tick_reads; /* reads of the profile's clock */
 
 	/* Log capture buffer. */
 	char   log_buf[32768];
@@ -170,6 +173,7 @@ struct fake_gpu {
 	uint32_t mmuc_flush_polls;
 	uint32_t mmu_tlb_polls;
 	uint32_t mmuc_flush_count;
+	bool     mmuc_stuck; /* a flush never ends */
 	uint32_t mmu_tlb_clear_count;
 	uint32_t mmu_vio_id;
 	uint32_t mmu_vio_addr;
@@ -187,6 +191,10 @@ struct fake_gpu {
 	uint32_t slca_inval_count;
 	uint32_t tmuwcf_count;
 	uint32_t l2t_clean_count;
+	uint32_t tmuwcf_delay;      /* polls the TMUWCF clean needs (1 as ever) */
+	uint32_t l2t_clean_delay;   /* polls the L2T clean needs (1 as ever) */
+	uint32_t delay_log[64];     /* the delays asked for, in order */
+	uint32_t delay_count;       /* how many delay_us calls, also past the log */
 
 	/* --- Interrupts & GIC --- */
 	uint32_t core_int_sts;
@@ -521,6 +529,8 @@ fake_gpu_init(struct fake_gpu *fg)
 	fg->render_delay_polls = 3u;
 	fg->tfu_delay_polls = 2u;
 	fg->csd_delay_polls = 3u;
+	fg->tmuwcf_delay = 1u;
+	fg->l2t_clean_delay = 1u;
 }
 
 static struct fake_alloc *
@@ -722,6 +732,9 @@ fake_read32(void *ctx, uintptr_t base, uint32_t off)
 		case DTV_V3D_MMU_DEBUG_INFO:  return fg->mmu_debug_info;
 		case DTV_V3D_MMUC_CTL:
 			if ((fg->mmuc_ctl & DTV_V3D_MMUC_FLUSHING) != 0u) {
+				if (fg->mmuc_stuck) {
+					return fg->mmuc_ctl;
+				}
 				if (fg->mmuc_flush_polls > 0u) {
 					fg->mmuc_flush_polls--;
 				} else {
@@ -1064,12 +1077,12 @@ fake_write32(void *ctx, uintptr_t base, uint32_t off, uint32_t val)
 		case DTV_V3D_CORE_L2TCACTL:
 			fg->l2tcactl = val;
 			if ((val & DTV_V3D_L2TCACTL_TMUWCF) != 0u) {
-				fg->tmuwcf_polls = 1u;
+				fg->tmuwcf_polls = fg->tmuwcf_delay;
 				fg->tmuwcf_count++;
 			} else if ((val & DTV_V3D_L2TCACTL_FLS) != 0u) {
 				uint32_t flm = val & (3u << 1);
 				if (flm == DTV_V3D_L2TCACTL_FLM_CLEAN) {
-					fg->l2t_clean_polls = 1u;
+					fg->l2t_clean_polls = fg->l2t_clean_delay;
 					fg->l2t_clean_count++;
 				} else if (flm == DTV_V3D_L2TCACTL_FLM_FLUSH) {
 					fg->l2tcactl &= ~DTV_V3D_L2TCACTL_FLS;
@@ -1159,6 +1172,10 @@ static void
 fake_delay_us(void *ctx, uint32_t us)
 {
 	struct fake_gpu *fg = (struct fake_gpu *)ctx;
+	if (fg->delay_count < 64u) {
+		fg->delay_log[fg->delay_count] = us;
+	}
+	fg->delay_count++;
 	fg->now_us += (uint64_t)us;
 }
 
@@ -1375,11 +1392,14 @@ fake_wait_block(void *ctx)
 #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 
 	/* Deliver the interrupt if an unmasked status bit is now pending. */
-	if ((((fg->core_int_sts & ~fg->core_int_msk) != 0u) ||
+	if (fg->lose_irqs > 0u) {
+		fg->lose_irqs--;
+	} else if ((((fg->core_int_sts & ~fg->core_int_msk) != 0u) ||
 	     ((fg->hub_int_sts & ~fg->hub_int_msk) != 0u)) &&
 	    fg->hw != NULL) {
 		fg->now_us += 50ULL;
 		if (dtv_v3d_hw_irq(fg->hw) != 0u) {
+			fg->now_us += (uint64_t)fg->wake_us;
 			return true;
 		}
 	}
@@ -1474,7 +1494,7 @@ test_abi_layouts(void)
 	    offsetof(struct drm_v3d_submit_csd, flags) == 80u &&
 	    offsetof(struct drm_v3d_submit_csd, pad) == 84u,
 	    "drm_v3d_submit_csd: 88 bytes, Mesa's offsets (macOS)");
-	check(DTV_V3D_SEL_SUBMIT_CSD == 9 && DTV_V3D_SEL_COUNT == 10,
+	check(DTV_V3D_SEL_SUBMIT_CSD == 9 && DTV_V3D_SEL_COUNT == 13,
 	    "DTV_V3D_SEL_SUBMIT_CSD is selector 9 (macOS)");
 #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 }
@@ -1720,6 +1740,25 @@ test_bo_mmu(void)
 	rc = dtv_v3d_hw_map_bo(&hw, pfns_d, 8u, &off_d);
 	check(rc == DTV_V3D_OK && off_d == off_a, "BO D reuses coalesced 8-page span at off_a");
 	check(dtv_v3d_hw_unmap_bo(&hw, off_d, 8u) == DTV_V3D_OK, "BO D unmap succeeds");
+
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+	/* With the job queue the flush waits for the next job: one for them all. */
+	flushes_before = fg.mmuc_flush_count;
+	check(dtv_v3d_hw_flush_pending(&hw) == DTV_V3D_OK &&
+	    fg.mmuc_flush_count == flushes_before, "nothing to flush after a map that flushed");
+	hw.defer_flush = true;
+	check(dtv_v3d_hw_map_bo(&hw, pfns_a, 3u, &off_a) == DTV_V3D_OK &&
+	    dtv_v3d_hw_map_bo(&hw, pfns_b, 5u, &off_b) == DTV_V3D_OK &&
+	    dtv_v3d_hw_unmap_bo(&hw, off_a, 3u) == DTV_V3D_OK &&
+	    fg.mmuc_flush_count == flushes_before && hw.flush_wanted,
+	    "deferred: two maps and an unmap flush nothing");
+	check(dtv_v3d_hw_flush_pending(&hw) == DTV_V3D_OK && !hw.flush_wanted &&
+	    fg.mmuc_flush_count == flushes_before + 1u, "deferred: one flush before the job");
+	check(dtv_v3d_hw_unmap_bo(&hw, off_b, 5u) == DTV_V3D_OK && hw.flush_wanted &&
+	    dtv_v3d_hw_reset(&hw) == DTV_V3D_OK && !hw.flush_wanted,
+	    "deferred: a reset flushes too");
+	hw.defer_flush = false;
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 
 	/* Invalid PFN rejected. */
 	uint32_t bad_pfn[1] = { DTV_V3D_PTE_PFN_LIMIT };
@@ -2622,6 +2661,11 @@ test_fault_wait_and_reset(const struct dtv_v3d_ops *ops, const char *mode)
 	    "fault/reset (%s): ... without waiting for the timeout", mode);
 	check(strstr(fg.log_buf, "mmu violation") != NULL && strstr(fg.log_buf, "L2T") != NULL,
 	    "fault/reset (%s): ... and the violation is logged", mode);
+	sub.pad = 1u;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	sub.pad = 0u;
+	check(rc == DTV_V3D_ERR_INVAL && hw.job_vios == 0u && hw.job_vio_addr == 0u,
+	    "fault/reset (%s): ... and a job refused next is not told of it", mode);
 
 	/* A bin that faults once and still finishes: the render runs too. */
 	uint32_t bfc0 = fg.bfc;
@@ -2899,6 +2943,11 @@ test_csd(const struct dtv_v3d_ops *ops, const char *mode)
 	    "csd (%s): ... the violation kept for the caller (1, CSD), no timeout waited", mode);
 	check(fg.l2t_clean_count == clean0 + 1u && strstr(fg.log_buf, "client=CSD (0x3a)") != NULL,
 	    "csd (%s): ... the caches cleaned all the same, the violation logged as CSD's", mode);
+	a.pad = 1u;
+	rc = dtv_v3d_hw_submit_csd(&hw, &a);
+	a.pad = 0u;
+	check(rc == DTV_V3D_ERR_INVAL && hw.job_vios == 0u && hw.job_vio_addr == 0u &&
+	    hw.csd_last_us == 0u, "csd (%s): ... and a dispatch refused next is not told of it", mode);
 	fg.fault_continues = false;
 
 	/* A dispatch that faults and never finishes: the grace, then a reset asked. */
@@ -2963,6 +3012,140 @@ test_csd(const struct dtv_v3d_ops *ops, const char *mode)
 	    "csd (%s): no dispatch on a stopped GPU", mode);
 	check(fg.live_allocs == 0u, "csd (%s): stop frees all allocations", mode);
 }
+
+/* --------------------------------------------------------------------------
+ * Scenario 12b (macOS variant): the fine poll of the cache clean (dtvgpu_quick=1,
+ * bit 1, dtv_v3d_hw_set_quick_poll()).  A CSD job whose clean needs 3 polls asks
+ * 10 us a poll as ever without it, 1 us with it; the 21st poll waits 10 us again;
+ * the second wait of the clean starts its fine polls again; a stuck clean still
+ * ends with the same timeout (the same time of the fake's clock, on and off) and
+ * the same log line; and the setting survives a reset.
+ * -------------------------------------------------------------------------- */
+
+/* Whether the delays [from, to) of the log are all `us` (to capped at the log). */
+static bool
+delays_are(const struct fake_gpu *fg, uint32_t from, uint32_t to, uint32_t us)
+{
+	if (fg->delay_count < to) {
+		return false;
+	}
+	for (uint32_t i = from; i < to && i < 64u; i++) {
+		if (fg->delay_log[i] != us) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void
+test_csd_quick_poll(const struct dtv_v3d_ops *ops, const char *mode)
+{
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	struct drm_v3d_submit_csd a;
+	uint64_t t_on, t_off;
+	int rc;
+
+	fake_gpu_init(&fg);
+	fg.hw = &hw;
+	fg.hub_ident3 = FAKE_HUB_IDENT3_PI5;
+	rc = dtv_v3d_hw_start(&hw, ops, &fg, &g_fake_bases);
+	check(rc == DTV_V3D_OK, "quick poll (%s): start succeeds", mode);
+	dtv_v3d_hw_set_csd(&hw, true);
+	csd_args(&a);
+	fg.csd_delay_polls = 0u; /* the dispatch ends at its first read: only the clean delays */
+
+	/* Without the setting: a clean of 3 polls asks 10 us each, as ever. */
+	fg.tmuwcf_delay = 3u;
+	fg.l2t_clean_delay = 3u;
+	fg.delay_count = 0u;
+	rc = dtv_v3d_hw_submit_csd(&hw, &a);
+	check(rc == DTV_V3D_OK && fg.delay_count == 6u && delays_are(&fg, 0u, 6u, 10u),
+	    "quick poll (%s): off: a clean of 3 polls asks 6 delays of 10 us, as ever", mode);
+
+	/* With it: 1 us a poll, in both of the clean's waits. */
+	dtv_v3d_hw_set_quick_poll(&hw, true);
+	fg.delay_count = 0u;
+	rc = dtv_v3d_hw_submit_csd(&hw, &a);
+	check(rc == DTV_V3D_OK && fg.delay_count == 6u && delays_are(&fg, 0u, 6u, 1u),
+	    "quick poll (%s): on: the same clean asks 6 delays of 1 us", mode);
+
+	/* The 21st poll waits 10 us again. */
+	fg.tmuwcf_delay = 25u;
+	fg.l2t_clean_delay = 0u;
+	fg.delay_count = 0u;
+	rc = dtv_v3d_hw_submit_csd(&hw, &a);
+	check(rc == DTV_V3D_OK && fg.delay_count == 25u && delays_are(&fg, 0u, 20u, 1u) &&
+	    delays_are(&fg, 20u, 25u, 10u),
+	    "quick poll (%s): on: 20 polls of 1 us, the 21st waits 10 us again", mode);
+
+	/* The count of fine polls starts again for the second wait of the clean: a first
+	 * wait of 25 polls (20 of 1 us, then 10 us) and a second of 3 polls, all of 1 us. */
+	fg.tmuwcf_delay = 25u;
+	fg.l2t_clean_delay = 3u;
+	fg.delay_count = 0u;
+	rc = dtv_v3d_hw_submit_csd(&hw, &a);
+	check(rc == DTV_V3D_OK && fg.delay_count == 28u && delays_are(&fg, 0u, 20u, 1u) &&
+	    delays_are(&fg, 20u, 25u, 10u) && delays_are(&fg, 25u, 28u, 1u),
+	    "quick poll (%s): on: the second wait starts its fine polls again (25 then 3)", mode);
+
+	/* A stuck clean still ends with the same timeout and the same line; t_on is the time
+	 * it takes on the fake's clock, for the comparison with the setting off below. */
+	fg.cache_clean_stuck = true;
+	fg.log_len = 0u;
+	fg.log_buf[0] = '\0';
+	fg.delay_count = 0u;
+	t_on = fg.now_us;
+	rc = dtv_v3d_hw_submit_csd(&hw, &a);
+	t_on = fg.now_us - t_on;
+	check(rc == DTV_V3D_ERR_TIMEOUT && hw.reset_wanted &&
+	    strstr(fg.log_buf, "dtv gpu: cache clean TMUWCF timeout (l2tcactl=0x") != NULL,
+	    "quick poll (%s): on: a stuck clean still ends in TIMEOUT with the same line", mode);
+	check(fg.delay_count > 21u && delays_are(&fg, 0u, 20u, 1u) && fg.delay_log[20] == 10u,
+	    "quick poll (%s): on: ... 20 fine polls, then 10 us a poll until the timeout", mode);
+	fg.cache_clean_stuck = false;
+	fg.l2tcactl = 0u;
+	check(dtv_v3d_hw_reset(&hw) == DTV_V3D_OK,
+	    "quick poll (%s): ... the reset succeeds", mode);
+
+	/* The setting survives the reset, and the fine poll still applies after it. */
+	check(hw.quick_poll, "quick poll (%s): on: the setting survives the reset", mode);
+	fg.tmuwcf_delay = 3u;
+	fg.l2t_clean_delay = 3u;
+	fg.delay_count = 0u;
+	rc = dtv_v3d_hw_submit_csd(&hw, &a);
+	check(rc == DTV_V3D_OK && fg.delay_count == 6u && delays_are(&fg, 0u, 6u, 1u),
+	    "quick poll (%s): on: the fine poll still applies after the reset", mode);
+
+	/* Off, the same stuck clean ends at the same time of the fake's clock: the timeout
+	 * is the same with the setting on and off, only the polls are coarser. */
+	dtv_v3d_hw_set_quick_poll(&hw, false);
+	fg.cache_clean_stuck = true;
+	fg.delay_count = 0u;
+	t_off = fg.now_us;
+	rc = dtv_v3d_hw_submit_csd(&hw, &a);
+	t_off = fg.now_us - t_off;
+	check(rc == DTV_V3D_ERR_TIMEOUT && hw.reset_wanted && delays_are(&fg, 0u, 64u, 10u),
+	    "quick poll (%s): off: a stuck clean still ends in TIMEOUT, 10 us a poll", mode);
+	check(t_off == t_on,
+	    "quick poll (%s): the timeout is the same on and off (%llu us of the fake's clock)",
+	    mode, (unsigned long long)t_on);
+	fg.cache_clean_stuck = false;
+	fg.l2tcactl = 0u;
+	check(dtv_v3d_hw_reset(&hw) == DTV_V3D_OK,
+	    "quick poll (%s): off: ... the reset succeeds", mode);
+
+	/* And off again is as ever. */
+	fg.tmuwcf_delay = 3u;
+	fg.l2t_clean_delay = 3u;
+	fg.delay_count = 0u;
+	rc = dtv_v3d_hw_submit_csd(&hw, &a);
+	check(rc == DTV_V3D_OK && fg.delay_count == 6u && delays_are(&fg, 0u, 6u, 10u),
+	    "quick poll (%s): off again: 10 us a poll, as ever", mode);
+
+	dtv_v3d_hw_stop(&hw);
+	check(fg.live_allocs == 0u, "quick poll (%s): stop frees all allocations", mode);
+}
 #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 
 #if defined(DARWIN_TV_KEXT_ABI_MACOSX) && defined(DTV_V3D_JOB_TIME)
@@ -3014,6 +3197,257 @@ test_job_time_irq(void)
 	check(fg.live_allocs == 0u, "job time (irq): stop frees all allocations");
 }
 #endif /* DARWIN_TV_KEXT_ABI_MACOSX && DTV_V3D_JOB_TIME */
+
+#if defined(DTV_V3D_JOB_PROF)
+
+/* --------------------------------------------------------------------------
+ * Scenario 11c: Where the time of a job goes (dtvgpu_prof=1)
+ *
+ * The clock of the profile is the fake's, ten ticks a microsecond.  Behind the interrupt
+ * waits a stage takes 50 us to its interrupt, and the thread runs 7 us later.
+ * -------------------------------------------------------------------------- */
+#define PROF_50US 500u
+
+static uint64_t
+fake_now_ticks(void *ctx)
+{
+	struct fake_gpu *fg = (struct fake_gpu *)ctx;
+
+	fg->tick_reads++;
+	return fg->now_us * 10u;
+}
+
+/* A stage of the last job, in microseconds: to its interrupt, and from there to the thread. */
+static bool
+prof_stage(const struct dtv_v3d_stage *s, uint64_t gpu_us, uint64_t wake_us)
+{
+	uint64_t end = s->irq != 0u ? s->irq : s->done;
+
+	return s->start != 0u && s->done != 0u && end - s->start == gpu_us * 10u &&
+	    s->done - end == wake_us * 10u;
+}
+
+static void
+test_job_prof_core(void)
+{
+	struct dtv_v3d_ops ops = g_fake_irq_ops;
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	struct drm_v3d_submit_cl sub;
+	struct drm_v3d_submit_csd csd;
+	int rc;
+
+	ops.now_ticks = fake_now_ticks;
+	fake_gpu_init(&fg);
+	fg.hw = &hw;
+	fg.wake_us = 7u;
+	rc = dtv_v3d_hw_start(&hw, &ops, &fg, &g_fake_bases);
+	check(rc == DTV_V3D_OK, "job prof: start succeeds");
+	memset(&sub, 0, sizeof(sub));
+	sub.bcl_start = 0x00200000u;
+	sub.bcl_end   = 0x00200100u;
+	sub.rcl_start = 0x00201000u;
+	sub.rcl_end   = 0x00201100u;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && fg.tick_reads == 0u && hw.prof.render.done == 0u,
+	    "job prof: off, its clock is never read");
+
+	dtv_v3d_hw_set_prof(&hw, true);
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && prof_stage(&hw.prof.bin, 50u, 7u) &&
+	    prof_stage(&hw.prof.render, 50u, 7u) && !hw.prof.csd && hw.prof.no_irq == 0u,
+	    "job prof: bin and render 50 us each to their interrupt, the thread 7 us later");
+
+	/* The binner's overflow: its own interrupt does not end the bin. */
+	fg.bin_oom_remaining = 1u;
+	fg.bin_oom_delay_polls = 2u;
+	fg.bin_delay_polls = 2u;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && hw.overflow_used == 1u && prof_stage(&hw.prof.bin, 107u, 7u),
+	    "job prof: a bin with an overflow lasts to the interrupt of its end");
+
+	/* An interrupt that never comes: the safety timeout ends the wait, no stamp. */
+	fg.lose_irqs = 1u;
+	sub.bcl_end = sub.bcl_start;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && hw.prof.no_irq == 1u && hw.prof.bin.start == 0u &&
+	    hw.prof.render.irq == 0u && prof_stage(&hw.prof.render, 2000u, 0u),
+	    "job prof: a lost interrupt is counted, and the render lasts to the timeout");
+
+	/* The profile off: nothing is counted. */
+	hw.prof_on = false;
+	hw.prof.no_irq = 0u;
+	fg.lose_irqs = 1u;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && fg.lose_irqs == 0u && hw.prof.no_irq == 0u,
+	    "job prof: off, a lost interrupt is not counted");
+	hw.prof_on = true;
+
+	/* An interrupt stamped after the thread saw the end: it ends no run. */
+	hw.irq_mode = false;
+	hw.irq_ticks = UINT64_MAX;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_OK && hw.prof.render.done != 0u && hw.prof.render.irq == 0u,
+	    "job prof: an interrupt later than the end is not the end's");
+	hw.irq_mode = true;
+
+	/* The interrupt of a TFU job beside the core's (dtvfbgpu=2) is not the core's. */
+	hw.irq_ticks = 1u;
+	fg.hub_int_sts |= DTV_V3D_HUB_IRQ_TFUC;
+	fg.hub_int_msk &= ~DTV_V3D_HUB_IRQ_TFUC;
+	check(dtv_v3d_hw_irq(&hw) == DTV_V3D_HUB_IRQ_TFUC && hw.irq_ticks == 1u,
+	    "job prof: the TFU's interrupt does not stamp the core's job");
+	fg.hub_int_sts &= ~DTV_V3D_HUB_IRQ_TFUC;
+
+	/* A refused submission has no times, not those of the job before. */
+	sub.rcl_end = sub.rcl_start;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub);
+	check(rc == DTV_V3D_ERR_INVAL && hw.prof.render.done == 0u,
+	    "job prof: a submission refused has no times");
+
+	dtv_v3d_hw_set_csd(&hw, true);
+	csd_args(&csd);
+	rc = dtv_v3d_hw_submit_csd(&hw, &csd);
+	check(rc == DTV_V3D_OK && hw.prof.csd && hw.prof.bin.start == 0u &&
+	    prof_stage(&hw.prof.render, 50u, 7u), "job prof: a dispatch is timed as a render");
+
+	ops.now_ticks = NULL;
+	dtv_v3d_hw_set_prof(&hw, true);
+	check(!hw.prof_on, "job prof: stays off without a clock");
+	dtv_v3d_hw_stop(&hw);
+	check(fg.live_allocs == 0u, "job prof: stop frees all allocations");
+}
+
+/* A submission entered at `entry` (us), each step one more microsecond than the one before:
+ * copyin 1, lock 2, before 3, kick 4 + 7, bin gpu_us, binwake 6, render 8, renderwake 9,
+ * after 10, ret 11. */
+static struct dtv_v3d_prof_job
+prof_job(uint64_t entry, uint64_t gpu_us)
+{
+	struct dtv_v3d_prof_job j;
+
+	memset(&j, 0, sizeof(j));
+	j.entry = entry * 10u;
+	j.copied = j.entry + 10u;
+	j.locked = j.copied + 20u;
+	j.cleaned = j.locked + 30u;
+	j.hw.bin.start = j.cleaned + 40u;
+	j.hw.bin.irq = j.hw.bin.start + gpu_us * 10u;
+	j.hw.bin.done = j.hw.bin.irq + 60u;
+	j.hw.render.start = j.hw.bin.done + 70u;
+	j.hw.render.irq = j.hw.render.start + 80u;
+	j.hw.render.done = j.hw.render.irq + 90u;
+	j.after = j.hw.render.done + 100u;
+	j.exit = j.after + 110u;
+	j.before_bytes = 4096u;
+	j.after_bytes = 8192u;
+	return j;
+}
+
+static void
+test_job_prof_add(void)
+{
+	static const uint64_t want[DTV_V3D_PROF_STEPS] = {0, 1, 2, 3, 11, 20, 6, 8, 9, 10, 11};
+	static const uint32_t gpu_us[] = {41, 42, 91, 92, 3191, 3192, 9000};
+	static const uint32_t class[] = {0, 1, 1, 2, 6, 7, 7};
+	struct dtv_v3d_prof p, out;
+	struct dtv_v3d_prof_job j;
+	uint64_t sum = 0;
+	bool ok = true;
+
+	memset(&p, 0, sizeof(p));
+	j = prof_job(1000u, 20u);
+	check(!dtv_v3d_prof_add(&p, &j, PROF_50US) && p.cl == 1u && p.no_bin == 0u,
+	    "job prof: one job is no report");
+	for (uint32_t i = 0; i < DTV_V3D_PROF_STEPS; i++) {
+		ok = ok && p.ticks[i] == want[i] * 10u;
+		sum += p.ticks[i];
+	}
+	check(ok, "job prof: each step has its time, both kicks in one");
+	check(sum == j.exit - j.entry, "job prof: the steps add up to the submission");
+
+	/* The next: 40 us in the program, no bin list; then one from a second thread. */
+	j = prof_job(j.exit / 10u + 40u, 20u);
+	memset(&j.hw.bin, 0, sizeof(j.hw.bin));
+	(void)dtv_v3d_prof_add(&p, &j, PROF_50US);
+	check(p.ticks[DTV_V3D_PROF_GAP] == 400u && p.no_bin == 1u && p.cl == 2u,
+	    "job prof: the gap is the program's own time");
+	check(p.before_bytes == 8192u && p.after_bytes == 16384u, "job prof: the bytes cleaned");
+	sum = 0;
+	for (uint32_t i = 0; i < DTV_V3D_PROF_STEPS; i++) {
+		sum += p.ticks[i];
+	}
+	check(sum == p.last_exit - p.since, "job prof: the steps add up to the time since the first");
+	j = prof_job(j.entry / 10u, 20u);
+	(void)dtv_v3d_prof_add(&p, &j, PROF_50US);
+	check(p.ticks[DTV_V3D_PROF_GAP] == 400u, "job prof: two threads at once: no gap");
+
+	/* A job that did not finish only moves the start of the next gap. */
+	uint32_t cl = p.cl;
+	j = prof_job(5000u, 20u);
+	j.hw.render.done = 0u;
+	(void)dtv_v3d_prof_add(&p, &j, PROF_50US);
+	check(p.cl == cl && p.last_exit == j.exit && p.ticks[DTV_V3D_PROF_GAP] == 400u,
+	    "job prof: a job that did not finish is not counted");
+
+	/* The same from two threads, the later return added first: the last stays the last. */
+	uint64_t last_exit = p.last_exit;
+	j = prof_job(4900u, 20u);
+	(void)dtv_v3d_prof_add(&p, &j, PROF_50US);
+	check(j.exit < last_exit && p.last_exit == last_exit,
+	    "job prof: a return added late does not take the last one back");
+	dtv_v3d_prof_take(&p, &out);
+	for (uint32_t i = 0; i < DTV_V3D_PROF_JOBS; i++) {
+		ok = dtv_v3d_prof_add(&p, &j, PROF_50US);
+	}
+	check(!ok && p.cl == DTV_V3D_PROF_JOBS && p.last_exit == p.since,
+	    "job prof: ... nor makes a report due");
+
+	/* The first job of all did not finish: the time begins at its end, not at the boot. */
+	memset(&p, 0, sizeof(p));
+	j = prof_job(100000000u, 20u);
+	j.hw.render.done = 0u;
+	check(!dtv_v3d_prof_add(&p, &j, PROF_50US) && p.since == j.exit && p.last_exit == j.exit,
+	    "job prof: a first job that did not finish begins the time");
+	for (uint32_t i = 0; i < DTV_V3D_PROF_JOBS; i++) {
+		j = prof_job(j.exit / 10u + 5u, 20u);
+		ok = dtv_v3d_prof_add(&p, &j, PROF_50US);
+	}
+	sum = 0;
+	for (uint32_t i = 0; i < DTV_V3D_PROF_STEPS; i++) {
+		sum += p.ticks[i];
+	}
+	check(!ok && sum == p.last_exit - p.since, "job prof: ... and 1,000 jobs still wait for the 5 s");
+
+	/* bin + render (8 us) at the edges of the classes. */
+	for (uint32_t i = 0; i < sizeof(gpu_us) / sizeof(gpu_us[0]); i++) {
+		memset(&p, 0, sizeof(p));
+		j = prof_job(1000u, gpu_us[i]);
+		(void)dtv_v3d_prof_add(&p, &j, PROF_50US);
+		check(p.hist[class[i]] == 1u, "job prof: %u us are in class %u", gpu_us[i] + 8u,
+		    class[i]);
+	}
+
+	/* Due with 1,000 jobs and 5 s: whichever comes last. */
+	memset(&p, 0, sizeof(p));
+	uint32_t n = 0;
+	do {
+		j = prof_job(1000u + 1000u * n, 20u);
+		j.hw.csd = (n & 1u) != 0u;
+		n++;
+	} while (!dtv_v3d_prof_add(&p, &j, PROF_50US) && n < 10000u);
+	check(n == 5001u, "job prof: 1,000 jobs a second wait for the 5 s: %u", n);
+	dtv_v3d_prof_take(&p, &out);
+	check(out.cl == 2501u && out.csd == 2500u && p.cl == 0u && p.csd == 0u &&
+	    p.ticks[DTV_V3D_PROF_BIN] == 0u && p.last_exit == j.exit && p.since == j.exit,
+	    "job prof: a report empties the profile, and the next begins where it ended");
+	for (n = 1u, ok = false; !ok && n < 10000u; n++) {
+		j = prof_job(j.exit / 10u + 10000u, 20u);
+		ok = dtv_v3d_prof_add(&p, &j, PROF_50US);
+	}
+	check(ok && p.cl == 1000u, "job prof: 100 jobs a second wait for the 1,000: %u", p.cl);
+}
+#endif /* DTV_V3D_JOB_PROF */
 
 #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
 
@@ -3077,11 +3511,22 @@ fake_surface_retain(void *ctx, void *source)
 	((struct fake_surface *)source)->refs++;
 }
 
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+/* The sources released while the MMU of this one may still know their pages. */
+static const struct dtv_v3d_hw *g_fake_source_hw;
+static uint32_t g_fake_released_early;
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+
 static void
 fake_surface_release(void *ctx, void *source)
 {
 	(void)ctx;
 	((struct fake_surface *)source)->refs--;
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+	if (g_fake_source_hw != NULL && g_fake_source_hw->flush_wanted) {
+		g_fake_released_early++;
+	}
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 }
 
 static uint32_t *g_fake_pages;     /* the page list the table is filling */
@@ -3631,7 +4076,66 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 		    &gpu, &npages, &hit);
 		check(rc == DTV_V3D_OK && hit, "table (%s): the frame is still found after it", mode);
 	}
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+	/* --- 12k: With the job queue an unmap leaves the flush to later; a source is released
+	 * after it all the same: thrown out, with another length, or its pages moved. --- */
+	{
+		struct fake_surface *all[] = {&fb, &s[0], &s[1], &s[2], &s[3]};
+		uint32_t held = 0u;
+
+		check(dtv_v3d_hw_flush_pending(&hw) == DTV_V3D_OK, "table (%s): nothing pending", mode);
+		hw.defer_flush = true;
+		g_fake_source_hw = &hw;
+		g_fake_released_early = 0u;
+		s[0].npages = 64u;
+		for (uint32_t i = 0u; i < 10u; i++) {
+			struct fake_surface *f = all[i % 5u];
+
+			rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, f,
+			    SURFACE_BYTES(f->npages), &gpu, &npages, &hit);
+			check(rc == DTV_V3D_OK, "table (%s): deferred: source %u mapped", mode, i);
+		}
+		check(hw.present_evictions >= 7u, "table (%s): deferred: one goes for each", mode);
+		s[3].npages = 32u;
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[3], SURFACE_BYTES(32u),
+		    &gpu, &npages, &hit);
+		check(rc == DTV_V3D_OK && !hit, "table (%s): deferred: another length", mode);
+		s[3].base_pfn += 8u;
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[3], SURFACE_BYTES(32u),
+		    &gpu, &npages, &hit);
+		check(rc == DTV_V3D_OK && !hit, "table (%s): deferred: its pages moved", mode);
+		check(g_fake_released_early == 0u,
+		    "table (%s): deferred: no source released before the flush (%u were)", mode,
+		    g_fake_released_early);
+
+		/* The MMU does not answer: the source thrown out stays held, and goes once it
+		 * does. */
+		fg.mmuc_stuck = true;
+		for (uint32_t i = 0u; i < 5u; i++) {
+			held += all[i]->refs;
+		}
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &fb,
+		    SURFACE_BYTES(16u), &gpu, &npages, &hit);
+		for (uint32_t i = 0u; i < 5u; i++) {
+			held -= all[i]->refs;
+		}
+		check(rc == DTV_V3D_ERR_TIMEOUT && held == 0u,
+		    "table (%s): deferred: no flush, no release", mode);
+		fg.mmuc_stuck = false;
+		for (uint32_t i = 0u; i < 5u; i++) {
+			rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, all[i],
+			    SURFACE_BYTES(all[i]->npages), &gpu, &npages, &hit);
+			check(rc == DTV_V3D_OK, "table (%s): ... source %u, once it answers", mode, i);
+		}
+		check(g_fake_released_early == 0u,
+		    "table (%s): ... each released after the flush", mode);
+	}
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 	dtv_v3d_hw_sources_release(&hw, &g_fake_surface_ops, NULL);
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+	check(g_fake_released_early == 0u, "table (%s): release: after the flush", mode);
+	g_fake_source_hw = NULL;
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 	check(fb.refs == 0u && s[0].refs == 0u && s[1].refs == 0u && s[2].refs == 0u &&
 	    s[3].refs == 0u,
 	    "table (%s): release: every reference the table holds is given back", mode);
@@ -4015,8 +4519,14 @@ main(void)
 	test_fault_wait_and_reset(&g_fake_irq_ops, "irq");
 	test_csd(&g_fake_ops, "polling");
 	test_csd(&g_fake_irq_ops, "irq");
+	test_csd_quick_poll(&g_fake_ops, "polling");
+	test_csd_quick_poll(&g_fake_irq_ops, "irq");
 #if defined(DTV_V3D_JOB_TIME)
 	test_job_time_irq();
+#if defined(DTV_V3D_JOB_PROF)
+	test_job_prof_core();
+	test_job_prof_add();
+#endif /* DTV_V3D_JOB_PROF */
 #endif
 	test_present_blit(&g_fake_ops, "polling");
 	test_present_blit(&g_fake_irq_ops, "irq");

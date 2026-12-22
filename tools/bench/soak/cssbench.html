@@ -1,0 +1,12 @@
+<!doctype html><meta charset=utf-8><title>css of bench.html alone</title>
+<style>body{font:15px -apple-system;margin:16px;background:#fff;color:#111}
+.b{width:60px;height:60px;position:absolute;border-radius:14px;background:linear-gradient(45deg,#f60,#06f);box-shadow:0 6px 18px #0006}
+#css{position:relative;height:220px;overflow:hidden}#long p{margin:6px 0}</style>
+<h2>darwin-pi5: what Safari does on a Raspberry Pi 5</h2><div id=css></div><div id=long></div><script>
+let h='';for(let i=0;i<3000;i++)h+='<p>Line '+i+': the quick brown fox jumps over the lazy dog, again and again.</p>';document.getElementById('long').innerHTML=h;
+const d=document.getElementById('css'),B=[];for(let i=0;i<24;i++){const b=document.createElement('div');b.className='b';d.append(b);B.push(b)}
+const say=m=>{(new Image()).src='/r?'+encodeURIComponent(m)};let t0=0,n=0,w=0,R=[],mx=0,last=0;
+function f(t){if(!t0){t0=t;last=t}mx=Math.max(mx,t-last);last=t;n++;B.forEach((b,i)=>b.style.transform=`translate(${380+340*Math.sin(t/800+i)}px,${80+70*Math.cos(t/600+i*2)}px) rotate(${t/10+i*15}deg)`);
+const k=Math.floor((t-t0)/2000);if(k>w){R.push((n/2/(k-w)).toFixed(1)+'('+mx.toFixed(0)+')');w=k;n=0;mx=0}
+if(t-t0<26000)requestAnimationFrame(f);else say('css img/s by 2 s (longest gap ms): '+R.join(' ')+' done=yes')}
+setTimeout(()=>requestAnimationFrame(f),1500)</script>

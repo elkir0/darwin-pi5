@@ -1,0 +1,623 @@
+From 0000000000000000000000000000000000000210 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 04:25:00 -0400
+Subject: [PATCH] iokit: the GPU's queue wakes only who is served, when asked
+ (macOS route)
+
+A compute job of a few microseconds costs 52 us with the job queue (dtvgpu_queue=1), measured with
+dtvgpu_prof: 15 us in the clean of the caches that ends it, whose wait looks every 10 us, and 29 us
+before the next one, while the worker wakes every sleeper at each end of a job, for each to look and
+sleep again. The boot argument dtvgpu_quick, 0 by default, asks for less:
+
+- 1: each of the two waits of dtv_v3d_clean_caches() looks every microsecond for its first 20 looks,
+  then every 10 us as before. The timeout is the same.
+- 2: each sleeper of the queue has a node of its own stack on one list, under fQueueLock, and sleeps
+  on it. The end of a job, the return of BOs and a thread that stops waiting for a place wake the
+  nodes whose wait has ended and no other. A submitter that waits for a place is woken for 16 of them
+  at once (dtv_v3d_queue_place_due()), for one when it has fewer than 8 jobs left, and for every place
+  once 16 looks have gone by since the first it was not woken for: another thread of its connection
+  may take each place as it comes. A close and the stop wake everybody, as before.
+
+With 0 the same threads wake at the same moments, and the registers and the delays are the same.
+On the host 5,000 short jobs wake about 350 sleepers with 2, and about 8,000 without. Not run on the
+board.
+---
+ iokit/Kernel/arm/DtvV3D.cpp      |  15 ++++-
+ iokit/Kernel/arm/DtvV3DQueue.cpp | 201 ++++++++++++++++++++++++++++++++++++++++++++++++-----------
+ iokit/Kernel/arm/DtvV3DQueue.h   |  11 +++-
+ iokit/Kernel/arm/dtv_v3d_hw.c    |  36 ++++++++++-
+ iokit/Kernel/arm/dtv_v3d_hw.h    |   9 +++
+ iokit/Kernel/arm/dtv_v3d_queue.c |  33 ++++++++++
+ iokit/Kernel/arm/dtv_v3d_queue.h |  15 +++++
+ 7 files changed, 279 insertions(+), 41 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index df5c3f7..703b1a5 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -1574,7 +1574,20 @@ DtvV3D::start(IOService *provider)
+ 		/* Submissions that return once queued (DTV_V3D_SEL_SUBMIT_CL_QUEUED), only when
+ 		 * asked: without dtvgpu_queue=1 each runs in its caller's thread, as ever. */
+ 		uint32_t queue = 0;
++		uint32_t quick = 0;
+ 		PE_parse_boot_argn("dtvgpu_queue", &queue, sizeof(queue));
++		/* Fewer wake-ups and a finer poll around each job, only when asked: 1 polls
++		 * the cache clean finely (dtv_v3d_hw_set_quick_poll), 2 wakes only the
++		 * waiters whose wait has ended, and a submitter for a batch of places.  3 is
++		 * both; absent or 0, everything is as ever. */
++		PE_parse_boot_argn("dtvgpu_quick", &quick, sizeof(quick));
++		if (quick != 0u) {
++			IOLog("dtv gpu: quick (dtvgpu_quick=%u): 1 %s, 2 %s\n", quick,
++			    (quick & 1u) != 0u ? "on (the cache clean polled finely)" : "off",
++			    (quick & DTV_V3D_KQ_QUICK_WAKE) != 0u ?
++			    "on (only the waiters whose wait has ended woken)" : "off");
++		}
++		dtv_v3d_hw_set_quick_poll(&dtv_v3d_hw_state, (quick & 1u) != 0u);
+ 		bzero(dtv_v3d_bo_key, sizeof(dtv_v3d_bo_key));
+ 		dtv_v3d_blocked = false;
+ 		dtv_v3d_orphans = false;
+@@ -1584,7 +1597,7 @@ DtvV3D::start(IOService *provider)
+ 			IOLog("dtv gpu: no job queue: dtvgpu_queue=1 needs dtvfbgpu=1 or 0, not 2\n");
+ 			queue = 0;
+ 		}
+-		dtv_v3d_queue_on = queue == 1u && dtv_v3d_kq_start(&kQueueOps, this);
++		dtv_v3d_queue_on = queue == 1u && dtv_v3d_kq_start(&kQueueOps, this, quick);
+ 		dtv_v3d_hw_state.defer_flush = dtv_v3d_queue_on;
+ 		if (queue == 1u && !dtv_v3d_queue_on) {
+ 			IOLog("dtv gpu: no job queue: its lock or its thread could not be made\n");
+diff --git a/iokit/Kernel/arm/DtvV3DQueue.cpp b/iokit/Kernel/arm/DtvV3DQueue.cpp
+index e737432..0a129a5 100644
+--- a/iokit/Kernel/arm/DtvV3DQueue.cpp
++++ b/iokit/Kernel/arm/DtvV3DQueue.cpp
+@@ -21,16 +21,43 @@ static const struct dtv_v3d_kq_ops *dtv_v3d_kq_ops;
+ static void                        *dtv_v3d_kq_ctx;
+ static bool                         dtv_v3d_kq_stopping;
+ static bool                         dtv_v3d_kq_running;
++static uint32_t                     dtv_v3d_kq_quick;
+ 
+ /*
+  * Two events.  Work: the worker sleeps on it, woken by a submission, by a BO freed, by a hold
+- * let go and by the stop.  Change: everybody else sleeps on it, all woken by the end of a job,
+- * by BOs given back, by a close, by a thread that stops waiting for a place, and each looks
+- * again at what it waits for.  Each is also the count of its wake-ups, for who spins.
++ * let go and by the stop.  Change: the count of the wake-ups, for who spins
++ * (dtv_v3d_kq_spin), and the event dtv_v3d_kq_stop() sleeps on.  Every other sleeper
++ * registers a node of its own stack on one list (below) and sleeps on the node's address,
++ * its own event: at the end of a job, after a reap and when a thread stops waiting for a
++ * place, the nodes whose wait has ended are woken and no other (dtvgpu_quick=2); a close and
++ * the stop wake every node, as the one event woke everybody.
+  */
+ static uint32_t dtv_v3d_kq_work;
+ static uint32_t dtv_v3d_kq_change;
+ 
++/*
++ * A thread asleep on the change: a node of its own stack, on one list under fQueueLock,
++ * taken off under the lock before its function returns, on every path (success, timeout,
++ * kill, close), and never read after.  What it waits for is read by the worker under the
++ * same lock; the node's address is its own event.
++ */
++enum dtv_v3d_kq_wait_kind {
++	DTV_V3D_KQ_WAIT_ENDED,   /* dtv_v3d_kq_wait(), dtv_v3d_kq_finish(), dtv_v3d_kq_close() */
++	DTV_V3D_KQ_WAIT_PLACE,   /* dtv_v3d_kq_place(): a place, and a batch of them */
++};
++
++struct dtv_v3d_kq_waiter {
++	struct dtv_v3d_kq_waiter *next;
++	struct dtv_v3d_kq_conn   *conn;   /* NULL: a present, for anybody's jobs */
++	enum dtv_v3d_kq_wait_kind  kind;
++	enum dtv_v3d_kq_what       what;   /* the kind of DTV_V3D_KQ_WAIT_ENDED */
++	uint64_t                  which;   /* the job, the key, or the seq up to which */
++	uint64_t                  seq;     /* the last job submitted when the wait began */
++	uint32_t                  passed;  /* looks since it was left asleep with a place */
++};
++
++static struct dtv_v3d_kq_waiter *dtv_v3d_kq_waiters;
++
+ /*
+  * A compute job lasts 26 us, ioctl included, and a sleep with its wake-up costs as much: who
+  * is about to sleep looks for this long first, without the lock and preemptible.
+@@ -86,6 +113,90 @@ dtv_v3d_kq_log_stats(const struct dtv_v3d_queue_stats *s)
+ 	    (unsigned long long)(s->idle / 1000u), (unsigned long long)s->full_waits);
+ }
+ 
++/* fQueueLock held.  seq is the last job submitted when the wait began. */
++static bool
++dtv_v3d_kq_ended(const struct dtv_v3d_kq_conn *conn, enum dtv_v3d_kq_what what, uint64_t which,
++    uint64_t seq)
++{
++	switch (what) {
++	case DTV_V3D_KQ_CONN:
++		/* What it had submitted by then, not what its other threads go on submitting. */
++		return dtv_v3d_queue_conn_ended(&conn->q, which < seq ? which : seq);
++	case DTV_V3D_KQ_JOB:
++		return dtv_v3d_queue_job_ended(&dtv_v3d_kq, which);
++	case DTV_V3D_KQ_KEY:
++		return dtv_v3d_queue_key_ended(&dtv_v3d_kq, (uint32_t)which, seq);
++	case DTV_V3D_KQ_FREED:
++		return conn->q.bo_head == NULL;
++	case DTV_V3D_KQ_ALL:
++		break;
++	}
++	return dtv_v3d_queue_all_ended(&dtv_v3d_kq, seq);
++}
++
++/* fQueueLock held. */
++static void
++dtv_v3d_kq_waiter_add(struct dtv_v3d_kq_waiter *w)
++{
++	w->next = dtv_v3d_kq_waiters;
++	dtv_v3d_kq_waiters = w;
++}
++
++/* fQueueLock held. */
++static void
++dtv_v3d_kq_waiter_remove(struct dtv_v3d_kq_waiter *w)
++{
++	for (struct dtv_v3d_kq_waiter **link = &dtv_v3d_kq_waiters; *link != NULL;
++	    link = &(*link)->next) {
++		if (*link == w) {
++			*link = w->next;
++			w->next = NULL;
++			return;
++		}
++	}
++}
++
++/*
++ * fQueueLock held.  Whether this node is to be woken now: its wait has ended.  A submitter is
++ * left asleep while it has a place but no batch of them: another thread of its connection, or
++ * other connections, may take each place as it comes and the batch never be there.  So from
++ * the first place it was not woken for, DTV_V3D_QUEUE_BATCH looks, with a place or without,
++ * and then every place wakes it.
++ */
++static bool
++dtv_v3d_kq_due(struct dtv_v3d_kq_waiter *w)
++{
++	if (w->kind == DTV_V3D_KQ_WAIT_PLACE) {
++		const bool place = dtv_v3d_queue_has_place(&dtv_v3d_kq, &w->conn->q);
++
++		if (place && dtv_v3d_queue_place_due(&dtv_v3d_kq, &w->conn->q)) {
++			return true;
++		}
++		if ((place || w->passed != 0u) && w->passed < DTV_V3D_QUEUE_BATCH) {
++			w->passed++;
++		}
++		return place && w->passed >= DTV_V3D_QUEUE_BATCH;
++	}
++	return dtv_v3d_kq_ended(w->conn, w->what, w->which, w->seq);
++}
++
++/*
++ * fQueueLock held.  The counter moves, for who spins.  Every node is woken when `all` (a
++ * close, the stop), as the one event woke everybody; at the end of a job, after a reap and
++ * when a thread stops waiting for a place, only the nodes whose wait has ended now -- and
++ * without dtvgpu_quick=2 every node, as ever.
++ */
++static void
++dtv_v3d_kq_wake_nodes(bool all)
++{
++	__atomic_fetch_add(&dtv_v3d_kq_change, 1u, __ATOMIC_RELAXED);
++	for (struct dtv_v3d_kq_waiter *w = dtv_v3d_kq_waiters; w != NULL; w = w->next) {
++		if (all || (dtv_v3d_kq_quick & DTV_V3D_KQ_QUICK_WAKE) == 0u || dtv_v3d_kq_due(w)) {
++			IOLockWakeup(fQueueLock, w, false);
++		}
++	}
++}
++
+ static void
+ dtv_v3d_kq_worker(void *arg __unused, wait_result_t wait __unused)
+ {
+@@ -99,7 +210,7 @@ dtv_v3d_kq_worker(void *arg __unused, wait_result_t wait __unused)
+ 			IOLockUnlock(fQueueLock);
+ 			dtv_v3d_kq_ops->reap(dtv_v3d_kq_ctx);
+ 			IOLockLock(fQueueLock);
+-			dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++			dtv_v3d_kq_wake_nodes(false);
+ 		}
+ 		picked = dtv_v3d_queue_pick(&dtv_v3d_kq, dtv_v3d_kq_now_ns());
+ 		if (picked == NULL) {
+@@ -134,7 +245,7 @@ dtv_v3d_kq_worker(void *arg __unused, wait_result_t wait __unused)
+ 			stats = dtv_v3d_queue_take_stats(&dtv_v3d_kq);
+ 			log = true;
+ 		}
+-		dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++		dtv_v3d_kq_wake_nodes(false);
+ 		if (job != NULL || log) {
+ 			IOLockUnlock(fQueueLock);
+ 			if (job != NULL) {
+@@ -148,13 +259,14 @@ dtv_v3d_kq_worker(void *arg __unused, wait_result_t wait __unused)
+ 		spin_until = mach_absolute_time() + dtv_v3d_kq_spin_ticks;
+ 	}
+ 	dtv_v3d_kq_running = false;
+-	dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++	dtv_v3d_kq_wake(&dtv_v3d_kq_change); /* dtv_v3d_kq_stop()'s sleep, on the event */
++	dtv_v3d_kq_wake_nodes(true);
+ 	IOLockUnlock(fQueueLock);
+ 	(void)thread_terminate(current_thread());
+ }
+ 
+ bool
+-dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx)
++dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx, uint32_t quick)
+ {
+ 	thread_t thread = THREAD_NULL;
+ 
+@@ -165,6 +277,8 @@ dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx)
+ 	dtv_v3d_queue_init(&dtv_v3d_kq);
+ 	dtv_v3d_kq_ops = ops;
+ 	dtv_v3d_kq_ctx = ctx;
++	dtv_v3d_kq_quick = quick;
++	dtv_v3d_kq_waiters = NULL;
+ 	nanoseconds_to_absolutetime(DTV_V3D_KQ_SPIN_NS, &dtv_v3d_kq_spin_ticks);
+ 	dtv_v3d_kq_stopping = false;
+ 	dtv_v3d_kq_running = true;
+@@ -208,14 +322,23 @@ void
+ dtv_v3d_kq_close(struct dtv_v3d_kq_conn *conn)
+ {
+ 	struct dtv_v3d_queue_job *job, *next;
++	struct dtv_v3d_kq_waiter w;
+ 
+ 	IOLockLock(fQueueLock);
+ 	job = dtv_v3d_queue_cancel(&dtv_v3d_kq, &conn->q);
+-	dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++	dtv_v3d_kq_wake_nodes(true);
+ 	/* The running job, bounded by its own timeout (DTV_V3D_SUBMIT_TIMEOUT_MS). */
++	w.conn = conn;
++	w.kind = DTV_V3D_KQ_WAIT_ENDED;
++	w.what = DTV_V3D_KQ_CONN; /* up to UINT64_MAX: its head is gone */
++	w.which = UINT64_MAX;
++	w.seq = UINT64_MAX;
++	w.passed = 0u;
++	dtv_v3d_kq_waiter_add(&w);
+ 	while (conn->q.head != NULL) {
+-		(void)IOLockSleep(fQueueLock, &dtv_v3d_kq_change, THREAD_UNINT);
++		(void)IOLockSleep(fQueueLock, &w, THREAD_UNINT);
+ 	}
++	dtv_v3d_kq_waiter_remove(&w);
+ 	IOLockUnlock(fQueueLock);
+ 	for (; job != NULL; job = next) {
+ 		next = job->next;
+@@ -253,7 +376,7 @@ dtv_v3d_kq_done_waiting(struct dtv_v3d_kq_conn *conn, bool *waiting)
+ 	if (*waiting) {
+ 		*waiting = false;
+ 		dtv_v3d_queue_done_waiting(&dtv_v3d_kq, &conn->q);
+-		dtv_v3d_kq_wake(&dtv_v3d_kq_change);
++		dtv_v3d_kq_wake_nodes(false);
+ 	}
+ }
+ 
+@@ -292,16 +415,24 @@ IOReturn
+ dtv_v3d_kq_place(struct dtv_v3d_kq_conn *conn, bool *waiting)
+ {
+ 	IOReturn ret = kIOReturnSuccess;
++	struct dtv_v3d_kq_waiter w;
+ 
+ 	IOLockLock(fQueueLock);
++	w.conn = conn;
++	w.kind = DTV_V3D_KQ_WAIT_PLACE;
++	w.what = DTV_V3D_KQ_CONN; /* unused by a place node */
++	w.which = 0u;
++	w.seq = 0u;
++	w.passed = 0u;
++	dtv_v3d_kq_waiter_add(&w);
+ 	while (!conn->q.closed && !dtv_v3d_queue_has_place(&dtv_v3d_kq, &conn->q)) {
+-		if (IOLockSleep(fQueueLock, &dtv_v3d_kq_change, THREAD_INTERRUPTIBLE) ==
+-		    THREAD_INTERRUPTED) {
++		if (IOLockSleep(fQueueLock, &w, THREAD_INTERRUPTIBLE) == THREAD_INTERRUPTED) {
+ 			ret = kIOReturnAborted;
+ 			dtv_v3d_kq_done_waiting(conn, waiting);
+ 			break;
+ 		}
+ 	}
++	dtv_v3d_kq_waiter_remove(&w);
+ 	IOLockUnlock(fQueueLock);
+ 	return ret;
+ }
+@@ -312,19 +443,27 @@ dtv_v3d_kq_finish(struct dtv_v3d_kq_job *job, int *status)
+ 	const uint64_t spin_until = mach_absolute_time() + dtv_v3d_kq_spin_ticks;
+ 	IOReturn ret = kIOReturnSuccess;
+ 	bool mine = true;
++	struct dtv_v3d_kq_waiter w;
+ 
+ 	IOLockLock(fQueueLock);
++	w.conn = (struct dtv_v3d_kq_conn *)job->q.conn;
++	w.kind = DTV_V3D_KQ_WAIT_ENDED;
++	w.what = DTV_V3D_KQ_JOB;
++	w.which = job->q.seq;
++	w.seq = job->q.seq;
++	w.passed = 0u;
++	dtv_v3d_kq_waiter_add(&w);
+ 	while (job->q.state != DTV_V3D_QUEUE_ENDED) {
+ 		if (dtv_v3d_kq_spin(&dtv_v3d_kq_change, spin_until)) {
+ 			continue;
+ 		}
+-		if (IOLockSleep(fQueueLock, &dtv_v3d_kq_change, THREAD_INTERRUPTIBLE) ==
+-		    THREAD_INTERRUPTED) {
++		if (IOLockSleep(fQueueLock, &w, THREAD_INTERRUPTIBLE) == THREAD_INTERRUPTED) {
+ 			ret = kIOReturnAborted;
+ 			mine = dtv_v3d_queue_abandon(&job->q);
+ 			break;
+ 		}
+ 	}
++	dtv_v3d_kq_waiter_remove(&w);
+ 	if (ret == kIOReturnSuccess) {
+ 		*status = job->q.status;
+ 	}
+@@ -335,27 +474,6 @@ dtv_v3d_kq_finish(struct dtv_v3d_kq_job *job, int *status)
+ 	return ret;
+ }
+ 
+-/* fQueueLock held.  seq is the last job submitted when the wait began. */
+-static bool
+-dtv_v3d_kq_ended(const struct dtv_v3d_kq_conn *conn, enum dtv_v3d_kq_what what, uint64_t which,
+-    uint64_t seq)
+-{
+-	switch (what) {
+-	case DTV_V3D_KQ_CONN:
+-		/* What it had submitted by then, not what its other threads go on submitting. */
+-		return dtv_v3d_queue_conn_ended(&conn->q, which < seq ? which : seq);
+-	case DTV_V3D_KQ_JOB:
+-		return dtv_v3d_queue_job_ended(&dtv_v3d_kq, which);
+-	case DTV_V3D_KQ_KEY:
+-		return dtv_v3d_queue_key_ended(&dtv_v3d_kq, (uint32_t)which, seq);
+-	case DTV_V3D_KQ_FREED:
+-		return conn->q.bo_head == NULL;
+-	case DTV_V3D_KQ_ALL:
+-		break;
+-	}
+-	return dtv_v3d_queue_all_ended(&dtv_v3d_kq, seq);
+-}
+-
+ IOReturn
+ dtv_v3d_kq_wait(struct dtv_v3d_kq_conn *conn, enum dtv_v3d_kq_what what, uint64_t which,
+     uint64_t timeout_ns)
+@@ -366,6 +484,7 @@ dtv_v3d_kq_wait(struct dtv_v3d_kq_conn *conn, enum dtv_v3d_kq_what what, uint64_
+ 	uint64_t deadline = 0;
+ 	uint64_t seq;
+ 	IOReturn ret = kIOReturnSuccess;
++	struct dtv_v3d_kq_waiter w;
+ 
+ 	if (timeout_ns != 0u && timeout_ns != UINT64_MAX) {
+ 		nanoseconds_to_deadline(timeout_ns, &deadline);
+@@ -375,6 +494,13 @@ dtv_v3d_kq_wait(struct dtv_v3d_kq_conn *conn, enum dtv_v3d_kq_what what, uint64_
+ 	}
+ 	IOLockLock(fQueueLock);
+ 	seq = dtv_v3d_kq.last_seq;
++	w.conn = conn;
++	w.kind = DTV_V3D_KQ_WAIT_ENDED;
++	w.what = what;
++	w.which = which;
++	w.seq = seq;
++	w.passed = 0u;
++	dtv_v3d_kq_waiter_add(&w);
+ 	for (;;) {
+ 		wait_result_t woken;
+ 
+@@ -394,15 +520,16 @@ dtv_v3d_kq_wait(struct dtv_v3d_kq_conn *conn, enum dtv_v3d_kq_what what, uint64_
+ 			continue;
+ 		}
+ 		if (deadline != 0u) {
+-			woken = IOLockSleepDeadline(fQueueLock, &dtv_v3d_kq_change, deadline, how);
++			woken = IOLockSleepDeadline(fQueueLock, &w, deadline, how);
+ 		} else {
+-			woken = IOLockSleep(fQueueLock, &dtv_v3d_kq_change, how);
++			woken = IOLockSleep(fQueueLock, &w, how);
+ 		}
+ 		if (woken == THREAD_INTERRUPTED) {
+ 			ret = kIOReturnAborted;
+ 			break;
+ 		}
+ 	}
++	dtv_v3d_kq_waiter_remove(&w);
+ 	IOLockUnlock(fQueueLock);
+ 	return ret;
+ }
+diff --git a/iokit/Kernel/arm/DtvV3DQueue.h b/iokit/Kernel/arm/DtvV3DQueue.h
+index 234bdc8..5dae8f3 100644
+--- a/iokit/Kernel/arm/DtvV3DQueue.h
++++ b/iokit/Kernel/arm/DtvV3DQueue.h
+@@ -56,7 +56,16 @@ enum dtv_v3d_kq_what {
+ 	DTV_V3D_KQ_FREED,       /* the BOs conn has freed: until all are given back */
+ };
+ 
+-bool dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx);
++/* The bits of the boot argument dtvgpu_quick this file knows. */
++#define DTV_V3D_KQ_QUICK_WAKE       2u    /* wake only the waiters whose wait has ended */
++
++/*
++ * Start the worker.  `quick` is dtvgpu_quick, read once by DtvV3D::start: 0 (absent) is
++ * today's behaviour exactly, same wake-ups; DTV_V3D_KQ_QUICK_WAKE wakes, at the end of a
++ * job and after a reap, only the sleepers whose wait has ended, and a submitter only for
++ * a batch of places (dtv_v3d_queue_place_due).
++ */
++bool dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx, uint32_t quick);
+ void dtv_v3d_kq_stop(void);
+ 
+ void dtv_v3d_kq_open(struct dtv_v3d_kq_conn *conn, class DtvV3DUserClient *client);
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index f48ab25..c75ced1 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -1206,11 +1206,34 @@ dtv_v3d_invalidate_caches(struct dtv_v3d_hw *hw)
+ 	core_wr(hw, DTV_V3D_CORE_SLCACTL, DTV_V3D_CORE_SLCACTL_ALL);
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The wait after a poll of the cache clean that still found its bit set: 1 us for the
++ * first DTV_V3D_CLEAN_FINE_POLLS polls when the fine poll is on (dtvgpu_quick=1;
++ * hw->quick_poll), 10 us as ever after them.  A clean of 2 us cost 10 or 20.
++ */
++#define DTV_V3D_CLEAN_FINE_POLLS    20u
++static uint32_t
++dtv_v3d_clean_poll_delay(const struct dtv_v3d_hw *hw, uint32_t poll)
++{
++	return hw->quick_poll && poll <= DTV_V3D_CLEAN_FINE_POLLS ? 1u : 10u;
++}
++#else
++static uint32_t
++dtv_v3d_clean_poll_delay(const struct dtv_v3d_hw *hw, uint32_t poll)
++{
++	(void)hw;
++	(void)poll;
++	return 10u;
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ static int
+ dtv_v3d_clean_caches(struct dtv_v3d_hw *hw)
+ {
+ 	uint64_t t0;
+ 	uint32_t val = 0u;
++	uint32_t polls = 0u;
+ 	bool ok = false;
+ 
+ 	/* Flush TMU write combiner first (V3D 7.1 skips GFXH-1897 pre-wait).
+@@ -1226,7 +1249,8 @@ dtv_v3d_clean_caches(struct dtv_v3d_hw *hw)
+ 		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_CACHE_CLEAN_TIMEOUT_US) {
+ 			break;
+ 		}
+-		hw->ops->delay_us(hw->ctx, 10u);
++		polls++;
++		hw->ops->delay_us(hw->ctx, dtv_v3d_clean_poll_delay(hw, polls));
+ 	}
+ 	if (!ok) {
+ 		hw->ops->log(hw->ctx,
+@@ -1237,6 +1261,7 @@ dtv_v3d_clean_caches(struct dtv_v3d_hw *hw)
+ 	core_wr(hw, DTV_V3D_CORE_L2TCACTL,
+ 	    DTV_V3D_L2TCACTL_FLS | DTV_V3D_L2TCACTL_FLM_CLEAN);
+ 	ok = false;
++	polls = 0u;
+ 	t0 = hw->ops->now_us(hw->ctx);
+ 	for (;;) {
+ 		val = core_rd(hw, DTV_V3D_CORE_L2TCACTL);
+@@ -1247,7 +1272,8 @@ dtv_v3d_clean_caches(struct dtv_v3d_hw *hw)
+ 		if (hw->ops->now_us(hw->ctx) - t0 >= DTV_CACHE_CLEAN_TIMEOUT_US) {
+ 			break;
+ 		}
+-		hw->ops->delay_us(hw->ctx, 10u);
++		polls++;
++		hw->ops->delay_us(hw->ctx, dtv_v3d_clean_poll_delay(hw, polls));
+ 	}
+ 	if (!ok) {
+ 		hw->ops->log(hw->ctx,
+@@ -1914,6 +1940,12 @@ dtv_v3d_hw_set_prof(struct dtv_v3d_hw *hw, bool enable)
+ 	hw->prof_on = enable && hw->ops->now_ticks != NULL;
+ }
+ 
++void
++dtv_v3d_hw_set_quick_poll(struct dtv_v3d_hw *hw, bool enable)
++{
++	hw->quick_poll = enable;
++}
++
+ bool
+ dtv_v3d_prof_add(struct dtv_v3d_prof *p, const struct dtv_v3d_prof_job *j, uint64_t ticks_50us)
+ {
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index daec84a..5981eef 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -630,6 +630,12 @@ struct dtv_v3d_hw {
+ 	bool                      prof_on;
+ 	uint64_t                  irq_ticks;
+ 	struct dtv_v3d_job_prof   prof;
++	/*
++	 * The fine poll of the cache clean (the boot argument dtvgpu_quick=1), off
++	 * unless dtv_v3d_hw_set_quick_poll() turned it on: the first polls of each of the
++	 * clean's two waits wait 1 us instead of 10.
++	 */
++	bool                      quick_poll;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -731,6 +737,9 @@ int dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd
+ /* Turn the job profile on (the boot argument dtvgpu_prof), if the ops have now_ticks. */
+ void dtv_v3d_hw_set_prof(struct dtv_v3d_hw *hw, bool enable);
+ 
++/* Turn the fine poll of the cache clean on (the boot argument dtvgpu_quick=1). */
++void dtv_v3d_hw_set_quick_poll(struct dtv_v3d_hw *hw, bool enable);
++
+ /*
+  * Add a submission to the profile of its connection; ticks_50us is 50 us in ticks. A job
+  * that did not finish, or was refused, counts for nothing but the end of the next gap. The
+diff --git a/iokit/Kernel/arm/dtv_v3d_queue.c b/iokit/Kernel/arm/dtv_v3d_queue.c
+index f67fe8b..5cc10cc 100644
+--- a/iokit/Kernel/arm/dtv_v3d_queue.c
++++ b/iokit/Kernel/arm/dtv_v3d_queue.c
+@@ -112,6 +112,39 @@ dtv_v3d_queue_has_place(const struct dtv_v3d_queue *q, const struct dtv_v3d_queu
+ 	return dtv_v3d_queue_under_bounds(conn, q->jobs + before);
+ }
+ 
++bool
++dtv_v3d_queue_place_due(const struct dtv_v3d_queue *q, const struct dtv_v3d_queue_conn *conn)
++{
++	struct dtv_v3d_queue_conn ahead;
++	uint32_t before = 0;
++	uint32_t taken;
++
++	if (!dtv_v3d_queue_has_place(q, conn)) {
++		return false;
++	}
++	if (conn->jobs < DTV_V3D_QUEUE_FEW) {
++		return true;
++	}
++	/* The same bounds, recomputed as if conn had submitted DTV_V3D_QUEUE_BATCH jobs one
++	 * after another, the other waiters where they are: each of them must find a place. */
++	for (const struct dtv_v3d_queue_conn *c = q->conns; c != NULL; c = c->next) {
++		if (c != conn && c->waiters != 0u && dtv_v3d_queue_under_bounds(c, q->jobs) &&
++		    (conn->waiters == 0u || c->ticket < conn->ticket)) {
++			before++;
++		}
++	}
++	taken = q->jobs + before;
++	ahead = *conn;
++	for (uint32_t i = 0u; i < DTV_V3D_QUEUE_BATCH; i++) {
++		if (!dtv_v3d_queue_under_bounds(&ahead, taken)) {
++			return false;
++		}
++		ahead.jobs++;
++		taken++;
++	}
++	return true;
++}
++
+ void
+ dtv_v3d_queue_wait_place(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn)
+ {
+diff --git a/iokit/Kernel/arm/dtv_v3d_queue.h b/iokit/Kernel/arm/dtv_v3d_queue.h
+index 6dd8e02..31ac55a 100644
+--- a/iokit/Kernel/arm/dtv_v3d_queue.h
++++ b/iokit/Kernel/arm/dtv_v3d_queue.h
+@@ -35,6 +35,11 @@ extern "C" {
+  */
+ #define DTV_V3D_QUEUE_KEPT          32u
+ #define DTV_V3D_QUEUE_FEW           8u
++/*
++ * How many places a submitter that waits for one is woken for at once (dtvgpu_quick=2,
++ * dtv_v3d_queue_place_due()): one wake-up then fills a batch, not one place.
++ */
++#define DTV_V3D_QUEUE_BATCH         16u
+ /*
+  * The surfaces one job names by itself.  A job that names more is taken to name them all:
+  * it waits for every job before it that names one, and those after it wait for it.
+@@ -127,6 +132,16 @@ void dtv_v3d_queue_job_key(struct dtv_v3d_queue_job *job, uint32_t key);
+  * with wait_place() until it has submitted or given up (done_waiting()).
+  */
+ bool dtv_v3d_queue_has_place(const struct dtv_v3d_queue *q, const struct dtv_v3d_queue_conn *conn);
++/*
++ * Whether a thread that waits for a place may be woken (dtvgpu_quick=2): it has one
++ * (dtv_v3d_queue_has_place), and either its own jobs are fewer than DTV_V3D_QUEUE_FEW, or at
++ * least DTV_V3D_QUEUE_BATCH more of its would fit under the same bounds, recomputed as if it
++ * had submitted them one after another, the other waiters where they are.  Not enough alone
++ * for a waiter not to sleep for ever: its own jobs drain until a place alone makes it due, but
++ * not if another thread of its connection takes each place as it comes.  Who asks also counts
++ * the times it had a place and was not due, and wakes it in the end (dtv_v3d_kq_due()).
++ */
++bool dtv_v3d_queue_place_due(const struct dtv_v3d_queue *q, const struct dtv_v3d_queue_conn *conn);
+ void dtv_v3d_queue_wait_place(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn);
+ void dtv_v3d_queue_done_waiting(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn);
+ 
+-- 
+2.50.1
+

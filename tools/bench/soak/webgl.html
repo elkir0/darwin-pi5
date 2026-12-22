@@ -1,0 +1,54 @@
+<!doctype html><meta charset=utf-8><title>webgl: starting</title>
+<style>body{margin:12px;font:14px Menlo;background:#fff}#r{white-space:pre}canvas{border:1px solid #888}#tall{height:2400px;background:linear-gradient(#fff,#9cf)}</style>
+<canvas id=c width=256 height=256></canvas><div id=r>running…</div><div id=tall>tall</div>
+<script>
+// webgl.html?v=1|2[&anim=SECONDS]: a known scene (clear, colored triangle, 2x2 texture, depth test), read back with readPixels;
+// then an animation; every result goes to the title and to the local server (/r?...).
+const Q=new URLSearchParams(location.search),V=+(Q.get('v')||1),AN=+(Q.get('anim')||60),R={v:V};
+const show=()=>{document.title='webgl'+V+': '+Object.entries(R).map(([k,x])=>k+'='+x).join(' ');(new Image()).src='/r?'+encodeURIComponent(document.title);document.getElementById('r').textContent=document.title};
+const C=document.getElementById('c');let lost=0;C.addEventListener('webglcontextlost',e=>{lost++;R.lostev=lost;show()});
+const g=C.getContext(V==2?'webgl2':'webgl',{preserveDrawingBuffer:true,antialias:false});
+if(!g){R.ctx='null';show()}else{
+R.lost0=g.isContextLost();const e=g.getExtension('WEBGL_debug_renderer_info');
+R.vendor=(e?g.getParameter(e.UNMASKED_VENDOR_WEBGL):g.getParameter(g.VENDOR)||'').replace(/\s+/g,'_');
+R.renderer=(e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):g.getParameter(g.RENDERER)||'').replace(/\s+/g,'_');
+R.version=(g.getParameter(g.VERSION)||'').replace(/\s+/g,'_');R.err0=g.getError();show();
+const H=V==2?'#version 300 es\n':'',IN=V==2?'in':'attribute',VO=V==2?'out':'varying',FI=V==2?'in':'varying';
+const vs=H+IN+' vec3 p;'+IN+' vec3 c;'+IN+' vec2 u;'+VO+' vec3 vc;'+VO+' vec2 vu;uniform vec2 off;uniform float ang;void main(){float s=sin(ang),k=cos(ang);vec2 q=vec2(k*p.x-s*p.y,s*p.x+k*p.y);vc=c;vu=u;gl_Position=vec4(q+off,p.z,1.);}';
+const fs=H+'precision mediump float;'+FI+' vec3 vc;'+FI+' vec2 vu;uniform sampler2D t;uniform float tex;'+(V==2?'out vec4 o;':'')+'void main(){vec4 x=mix(vec4(vc,1.),'+(V==2?'texture':'texture2D')+'(t,vu),tex);'+(V==2?'o':'gl_FragColor')+'=x;}';
+const sh=(k,s)=>{const o=g.createShader(k);g.shaderSource(o,s);g.compileShader(o);if(!g.getShaderParameter(o,g.COMPILE_STATUS))R.shlog=(g.getShaderInfoLog(o)||'?').slice(0,80).replace(/\s+/g,'_');return o};
+const P=g.createProgram();g.attachShader(P,sh(g.VERTEX_SHADER,vs));g.attachShader(P,sh(g.FRAGMENT_SHADER,fs));g.linkProgram(P);
+R.link=g.getProgramParameter(P,g.LINK_STATUS);g.useProgram(P);
+if(V==2){g.bindVertexArray(g.createVertexArray())}
+const L=n=>g.getAttribLocation(P,n),U=n=>g.getUniformLocation(P,n);
+const buf=g.createBuffer();g.bindBuffer(g.ARRAY_BUFFER,buf);
+for(const[n,sz,o]of[['p',3,0],['c',3,12],['u',2,24]]){const l=L(n);g.enableVertexAttribArray(l);g.vertexAttribPointer(l,sz,g.FLOAT,false,32,o)}
+const T=g.createTexture();g.bindTexture(g.TEXTURE_2D,T);g.texImage2D(g.TEXTURE_2D,0,g.RGBA,2,2,0,g.RGBA,g.UNSIGNED_BYTE,new Uint8Array([255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255]));
+for(const[k,x]of[[g.TEXTURE_MIN_FILTER,g.NEAREST],[g.TEXTURE_MAG_FILTER,g.NEAREST],[g.TEXTURE_WRAP_S,g.CLAMP_TO_EDGE],[g.TEXTURE_WRAP_T,g.CLAMP_TO_EDGE]])g.texParameteri(g.TEXTURE_2D,k,x);
+g.uniform1i(U('t'),0);
+const v=(x,y,z,r,G,b,s,t)=>[x,y,z,r,G,b,s,t];
+const draw=(arr,mode,tex,off,ang)=>{g.bufferData(g.ARRAY_BUFFER,new Float32Array(arr.flat()),g.DYNAMIC_DRAW);g.uniform1f(U('tex'),tex);g.uniform2f(U('off'),off[0],off[1]);g.uniform1f(U('ang'),ang||0);g.drawArrays(mode,0,arr.length)};
+const quad=(x0,y0,x1,y1,z,r,G,b)=>[v(x0,y0,z,r,G,b,0,1),v(x1,y0,z,r,G,b,1,1),v(x1,y1,z,r,G,b,1,0),v(x0,y0,z,r,G,b,0,1),v(x1,y1,z,r,G,b,1,0),v(x0,y1,z,r,G,b,0,0)];
+const scene=()=>{g.viewport(0,0,256,256);g.clearColor(.1,.2,.3,1);g.clearDepth(1);g.enable(g.DEPTH_TEST);g.depthFunc(g.LESS);g.clear(g.COLOR_BUFFER_BIT|g.DEPTH_BUFFER_BIT);
+ draw([v(-.9,.1,0,1,0,0,0,0),v(-.1,.1,0,0,1,0,0,0),v(-.5,.9,0,0,0,1,0,0)],g.TRIANGLES,0,[0,0]);   // top-left: RGB triangle
+ draw(quad(.1,.1,.9,.9,0,0,0,0),g.TRIANGLES,1,[0,0]);                                               // top-right: the 2x2 texture
+ draw(quad(.1,-.9,.7,-.3,.2,1,1,0),g.TRIANGLES,0,[0,0]);                                           // bottom-right: yellow, near
+ draw(quad(.3,-.7,.9,-.1,.6,1,0,1),g.TRIANGLES,0,[0,0]);                                           // magenta, far, drawn after
+ draw(quad(-.9,-.9,-.1,-.1,.5,1,1,1),g.TRIANGLES,0,[0,0]);};                                      // bottom-left: white
+const px=(x,y)=>{const a=new Uint8Array(4);g.readPixels(x,y,1,1,g.RGBA,g.UNSIGNED_BYTE,a);return[...a]};
+const near=(a,b,tol)=>a.every((x,i)=>Math.abs(x-b[i])<=(tol||3));
+scene();
+// readPixels: origin bottom-left; canvas 256 → NDC x=(px/128)-1
+const checks=[['clear',[8,128],[26,51,77,255]],['tri_red',[22,146],[224,17,14,255],16],['tex_r',[128+40,128+80],[255,0,0,255]],['tex_g',[128+90,128+80],[0,255,0,255]],
+ ['tex_b',[128+40,128+40],[0,0,255,255]],['tex_w',[128+90,128+40],[255,255,255,255]],['depth_yellow',[128+70,128-60],[255,255,0,255]],['depth_magenta',[128+110,128-20],[255,0,255,255]],['white',[64,64],[255,255,255,255]]];
+let ok=0;const bad=[];for(const[n,[x,y],want,tol]of checks){const got=px(x,y);if(near(got,want,tol))ok++;else bad.push(n+':'+got.join('.'))}
+R.err1=g.getError();R.ok=ok+'/'+checks.length;if(bad.length)R.bad=bad.join(',');R.lost1=g.isContextLost();show();
+// animation
+let n=0,a0=0,last=0,worst=0,mark=0;const step=t=>{if(!a0)a0=last=mark=t;else{n++;worst=Math.max(worst,t-last);last=t}
+ g.clear(g.COLOR_BUFFER_BIT|g.DEPTH_BUFFER_BIT);draw([v(-.6,-.5,0,1,0,0,0,0),v(.6,-.5,0,0,1,0,0,0),v(0,.6,0,0,0,1,0,0)],g.TRIANGLES,0,[0,0],t/700);
+ if(t-mark>=10000){mark=t;R.fps=(n*1000/(t-a0)).toFixed(1);R.worst=worst.toFixed(0);R.secs=((t-a0)/1000).toFixed(0);R.lost=g.isContextLost();if(Q.get('scroll')!=='0'){if(window.scrollY<1500)scrollBy(0,200);else scrollTo(0,0);}show()}
+ if(t-a0<AN*1000)requestAnimationFrame(step);else{R.fps=(n*1000/(t-a0)).toFixed(1);R.frames=n;R.lost=g.isContextLost();R.done='yes';show()}};
+setTimeout(()=>requestAnimationFrame(step),+(Q.get('hold')||1500));
+setTimeout(()=>{if(!R.done){R.stuck='rAF';R.frames=n;R.done='yes';show()}},AN*1000+20000+(+(Q.get('hold')||0)));
+}
+</script>

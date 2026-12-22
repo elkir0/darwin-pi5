@@ -118,6 +118,12 @@ def dryrun(library: Path, *args: str, debug: str = "cl") -> subprocess.Completed
     )
 
 
+@pytest.fixture(autouse=True, params=["0", "2"], ids=["no-queue", "queue"])
+def kernel_queue(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Everything here is the same with the kernel's queue of jobs (tests/test_v3d_queue.py)."""
+    monkeypatch.setenv("DTV_FAKE_QUEUE", request.param)
+
+
 @pytest.fixture(scope="module")
 def library(tmp_path_factory: pytest.TempPathFactory) -> Path:
     if shutil.which("xcrun") is None:

@@ -1,0 +1,658 @@
+From d641942215c5e83ab2504c6f11c09f9e5ffcf46c Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 21 Dec 2026 23:25:34 -0400
+Subject: [PATCH] iokit: where the time of a GPU job goes (dtvgpu_prof=1, macOS
+ route)
+
+A diagnostic, off without the boot-arg: for each connection, the time of a submission cut
+into the program's own (gap), copyin, the wait for the GPU, the CPU caches before, the
+registers, the bin and the render up to their interrupt, the wake of the thread after each,
+the caches after, and the return; with the bytes of CPU cache maintenance, the bins
+skipped, the waits no interrupt ended, and the bin+render times in eight classes. One line
+a connection every 1,000 jobs and 5 s at least, printed with no lock held. The interrupt
+is stamped in dtv_v3d_hw_irq(), through a clock of the core's ops.
+---
+ iokit/Kernel/arm/DtvV3D.cpp   | 140 +++++++++++++++++++++++++++++++++-
+ iokit/Kernel/arm/dtv_v3d_hw.c | 131 +++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.h |  97 +++++++++++++++++++++++
+ 3 files changed, 364 insertions(+), 4 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index f2f9f74..d3b2689 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -307,6 +307,12 @@ dtv_v3d_kern_mbox_unlock(void *ctx __unused)
+ {
+ 	dtv_fw_mbox_unlock_shared();
+ }
++
++static uint64_t
++dtv_v3d_kern_now_ticks(void *ctx __unused)
++{
++	return mach_absolute_time();
++}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ /*
+@@ -350,6 +356,7 @@ static const struct dtv_v3d_ops dtv_v3d_kern_ops = {
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	dtv_v3d_kern_mbox_lock,
+ 	dtv_v3d_kern_mbox_unlock,
++	dtv_v3d_kern_now_ticks,
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -368,6 +375,7 @@ static const struct dtv_v3d_ops dtv_v3d_kern_ops_poll = {
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	dtv_v3d_kern_mbox_lock,
+ 	dtv_v3d_kern_mbox_unlock,
++	dtv_v3d_kern_now_ticks,
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -764,6 +772,7 @@ struct dtv_v3d_client {
+ 	struct dtv_v3d_client      *next; /* dtv_v3d_clients */
+ 	int                         pid;
+ 	char                        name[DTV_V3D_CLIENT_NAME]; /* at the opening */
++	struct dtv_v3d_prof         prof; /* dtvgpu_prof=1 */
+ };
+ 
+ static struct dtv_v3d_client *dtv_v3d_clients; /* the open connections */
+@@ -854,6 +863,41 @@ dtv_v3d_log_quota(const struct dtv_v3d_refusal *refusal)
+ 	    why, last ? " (then quiet)" : "");
+ }
+ 
++static uint64_t dtv_v3d_prof_50us; /* 50 us in ticks of mach_absolute_time() */
++
++/* A quantity a job in tenths, for "%llu.%llu". */
++#define DTV_V3D_TENTHS(total, jobs) \
++	(unsigned long long)((total) * 10u / (jobs) / 10u), \
++	(unsigned long long)((total) * 10u / (jobs) % 10u)
++
++/* The report of a connection (dtvgpu_prof=1): one line, the steps in microseconds a job. */
++static void
++dtv_v3d_log_prof(const struct dtv_v3d_client *c, const struct dtv_v3d_prof *p)
++{
++	static const char *const steps[DTV_V3D_PROF_STEPS] = {
++		"gap", "copyin", "lock", "before", "kick", "bin", "binwake", "render",
++		"renderwake", "after", "ret",
++	};
++	const uint64_t jobs = (uint64_t)p->cl + p->csd;
++	char text[DTV_V3D_PROF_STEPS * 32];
++	uint64_t ns = 0;
++	size_t at = 0;
++
++	for (uint32_t i = 0; i < DTV_V3D_PROF_STEPS && at < sizeof(text); i++) {
++		absolutetime_to_nanoseconds(p->ticks[i], &ns);
++		at += (size_t)snprintf(text + at, sizeof(text) - at, "%s %llu.%llu ", steps[i],
++		    DTV_V3D_TENTHS(ns / 1000u, jobs));
++	}
++	absolutetime_to_nanoseconds(p->last_exit - p->since, &ns);
++	IOLog("dtv gpu: prof %s %d: %u cl %u csd in %llu ms | %sus a job | "
++	    "before_kb %llu.%llu after_kb %llu.%llu nobin %u noirq %u | "
++	    "hist %u/%u/%u/%u/%u/%u/%u/%u\n", c->name, c->pid, p->cl, p->csd,
++	    (unsigned long long)(ns / 1000000u), text,
++	    DTV_V3D_TENTHS(p->before_bytes >> 10, jobs), DTV_V3D_TENTHS(p->after_bytes >> 10, jobs),
++	    p->no_bin, p->no_irq, p->hist[0], p->hist[1], p->hist[2], p->hist[3], p->hist[4],
++	    p->hist[5], p->hist[6], p->hist[7]);
++}
++
+ /*
+  * The first MMU violation of a submission by client, placed: in a BO of the table
+  * (which, whose, named by the job or not), else in a BO freed lately (how long
+@@ -1110,6 +1154,7 @@ class DtvV3D : public IOService
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	IOReturn createBO(DtvV3DUserClient *client, struct drm_v3d_create_bo *args);
+ 	void countJob(int rc);
++	void profJob(DtvV3DUserClient *client, struct dtv_v3d_prof_job *job);
+ 	uint32_t findAppleImportLocked(DtvV3DUserClient *client, uint32_t surface_id);
+ 	IOReturn importAppleSurface(DtvV3DUserClient *client,
+ 	    struct dtv_v3d_import_surface *req);
+@@ -1404,6 +1449,14 @@ DtvV3D::start(IOService *provider)
+ 			    "surface ops door\n");
+ 		}
+ 	}
++	{
++		/* Where the time of a job goes, a line a program every 1,000 jobs and 5 s
++		 * (DtvV3D::profJob), only when asked. */
++		uint32_t prof = 0;
++		PE_parse_boot_argn("dtvgpu_prof", &prof, sizeof(prof));
++		nanoseconds_to_absolutetime(50000, &dtv_v3d_prof_50us);
++		dtv_v3d_hw_set_prof(&dtv_v3d_hw_state, prof == 1u);
++	}
+ 	/*
+ 	 * dtvfbgpu=1: DtvMobileFramebuffer's frames are copied to the console by the GPU's
+ 	 * TFU (DtvV3D::present), under fJobLock like every other job.  =2: the same, and the
+@@ -1656,6 +1709,26 @@ DtvV3D::delist(DtvV3DUserClient *client)
+ 	IOLockUnlock(fBoLock);
+ }
+ 
++/* A submission returns, no lock held: its times (dtvgpu_prof=1). */
++void
++DtvV3D::profJob(DtvV3DUserClient *client, struct dtv_v3d_prof_job *job)
++{
++	struct dtv_v3d_client *c = dtv_v3d_client_of(client);
++	struct dtv_v3d_prof report;
++	bool due;
++
++	job->exit = mach_absolute_time();
++	IOLockLock(fBoLock); /* two threads of a program may submit at once */
++	due = dtv_v3d_prof_add(&c->prof, job, dtv_v3d_prof_50us);
++	if (due) {
++		dtv_v3d_prof_take(&c->prof, &report);
++	}
++	IOLockUnlock(fBoLock);
++	if (due) {
++		dtv_v3d_log_prof(c, &report);
++	}
++}
++
+ /* A submission is over, before the reset it may want: its counters. fJobLock held. */
+ void
+ DtvV3D::countJob(int rc)
+@@ -2216,10 +2289,17 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	uint32_t overflow;
+ 	bool jobtime = false;
+ 	char jobtime_name[DTV_V3D_JOBTIME_NAME];
++	const bool prof = dtv_v3d_hw_state.prof_on;
++	struct dtv_v3d_prof_job job;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	bool first_import = false;
+ 	int rc;
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (prof) {
++		job.entry = mach_absolute_time();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (count > DTV_V3D_MAX_BOS) {
+ 		return kIOReturnBadArgument;
+ 	}
+@@ -2236,7 +2316,17 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 		}
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (prof) {
++		job.copied = mach_absolute_time();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockLock(fJobLock);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (prof) {
++		job.locked = mach_absolute_time();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (count > 0) {
+ 		flushed = flushImports(client, handles, count, &imports);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -2244,6 +2334,12 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 		flushed += flushAppleImports(client, handles, count, &apple_imports, false);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (prof) {
++		job.cleaned = mach_absolute_time();
++		job.before_bytes = flushed;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	rc = dtv_v3d_hw_submit_cl(&dtv_v3d_hw_state, args);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	bin_us = dtv_v3d_hw_state.last_bin_us;
+@@ -2291,6 +2387,13 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 		flushed += flushAppleImports(client, handles, count, &apple_after, true);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (prof) {
++		job.after = mach_absolute_time();
++		job.after_bytes = flushed - job.before_bytes;
++		job.hw = dtv_v3d_hw_state.prof;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	fSubmits++;
+ 	if (imports > 0) {
+ 		fImportSubmits++;
+@@ -2330,6 +2433,11 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 		    (unsigned long long)irqs, (unsigned long long)woken,
+ 		    (unsigned long long)timed_out);
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (prof) {
++		profJob(client, &job);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return dtv_v3d_status_to_ioreturn(rc);
+ }
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -2361,8 +2469,14 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	bool reset;
+ 	bool last = false;
+ 	char name[24];
++	const bool prof = dtv_v3d_hw_state.prof_on;
++	struct dtv_v3d_prof_job job;
++	uint64_t flushed = 0;
+ 	int rc;
+ 
++	if (prof) {
++		job.entry = mach_absolute_time();
++	}
+ 	if (!dtv_v3d_hw_state.csd_enabled) {
+ 		return kIOReturnUnsupported;
+ 	}
+@@ -2382,10 +2496,20 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 		}
+ 	}
+ 
++	if (prof) {
++		job.copied = mach_absolute_time();
++	}
+ 	IOLockLock(fJobLock);
++	if (prof) {
++		job.locked = mach_absolute_time();
++	}
+ 	if (count > 0) {
+-		(void)flushImports(client, handles, count, &imports);
+-		(void)flushAppleImports(client, handles, count, &apple_imports, false);
++		flushed = flushImports(client, handles, count, &imports);
++		flushed += flushAppleImports(client, handles, count, &apple_imports, false);
++	}
++	if (prof) {
++		job.cleaned = mach_absolute_time();
++		job.before_bytes = flushed;
+ 	}
+ 	rc = dtv_v3d_hw_submit_csd(&dtv_v3d_hw_state, args);
+ 	vios = dtv_v3d_hw_state.job_vios;
+@@ -2406,8 +2530,13 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 		IOLockUnlock(fBoLock);
+ 	}
+ 	if (imports > 0) {
+-		(void)flushImports(client, handles, count, &imports_after);
+-		(void)flushAppleImports(client, handles, count, &apple_after, true);
++		flushed += flushImports(client, handles, count, &imports_after);
++		flushed += flushAppleImports(client, handles, count, &apple_after, true);
++	}
++	if (prof) {
++		job.after = mach_absolute_time();
++		job.after_bytes = flushed - job.before_bytes;
++		job.hw = dtv_v3d_hw_state.prof;
+ 	}
+ 	jobs = ++fCsdJobs;
+ 	if (rc != DTV_V3D_OK) {
+@@ -2449,6 +2578,9 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 		IOLog("dtv gpu: %llu csd jobs, %llu of them failed\n", (unsigned long long)jobs,
+ 		    (unsigned long long)failed);
+ 	}
++	if (prof) {
++		profJob(client, &job);
++	}
+ 	return dtv_v3d_status_to_ioreturn(rc);
+ }
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index c0295f7..06e6497 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -807,15 +807,42 @@ dtv_v3d_irq_masks_disable(struct dtv_v3d_hw *hw)
+ 	hub_wr(hw, DTV_V3D_HUB_INT_MSK_SET, ~0u);
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* The time, for a stamp of the job profile: 0 while it is off. */
++static inline uint64_t
++dtv_v3d_stamp(const struct dtv_v3d_hw *hw)
++{
++	return hw->prof_on ? hw->ops->now_ticks(hw->ctx) : 0u;
++}
++
++/* The thread saw a run of the GPU done; irq_ticks is of its last wait, if it waited. */
++static inline void
++dtv_v3d_stage_done(struct dtv_v3d_hw *hw, struct dtv_v3d_stage *stage)
++{
++	if (hw->prof_on) {
++		const uint64_t irq = hw->irq_ticks; /* read first: never later than done */
++
++		stage->irq = irq >= stage->start ? irq : 0u;
++		stage->done = dtv_v3d_stamp(hw);
++	}
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ uint32_t
+ dtv_v3d_hw_irq(struct dtv_v3d_hw *hw)
+ {
+ 	uint32_t core_pending;
+ 	uint32_t hub_pending;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint64_t now;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	if (hw == NULL || !hw->started) {
+ 		return 0u;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	now = dtv_v3d_stamp(hw);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	core_pending = core_rd(hw, DTV_V3D_CORE_INT_STS) &
+ 	    ~core_rd(hw, DTV_V3D_CORE_INT_MSK_STS);
+@@ -830,6 +857,11 @@ dtv_v3d_hw_irq(struct dtv_v3d_hw *hw)
+ 	}
+ 
+ 	if ((core_pending | hub_pending) != 0u) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (hw->prof_on && core_pending != 0u) { /* the hub's is a TFU job's */
++			hw->irq_ticks = now;
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		hw->ops->barrier(hw->ctx);
+ 		hw->irq_count++;
+ 	}
+@@ -856,6 +888,11 @@ dtv_v3d_wait_irq(struct dtv_v3d_hw *hw, bool is_hub, uint32_t bits)
+ {
+ 	uint32_t sts;
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (hw->prof_on && !is_hub) { /* a present's TFU job may wait beside a core job */
++		hw->irq_ticks = 0u;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	hw->ops->wait_prepare(hw->ctx, DTV_IRQ_WAIT_TIMEOUT_US);
+ 
+ 	if (is_hub) {
+@@ -872,6 +909,9 @@ dtv_v3d_wait_irq(struct dtv_v3d_hw *hw, bool is_hub, uint32_t bits)
+ 		hw->wait_woken++;
+ 	} else {
+ 		hw->wait_timeout++;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		hw->prof.no_irq += is_hub ? 0u : 1u;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	}
+ 
+ 	if (is_hub) {
+@@ -1361,6 +1401,11 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 	if (hw == NULL || !hw->started || args == NULL) {
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (hw->prof_on) {
++		memset(&hw->prof, 0, sizeof(hw->prof));
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (args->pad != 0u) {
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
+@@ -1407,6 +1452,9 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 		}
+ 		core_wr(hw, DTV_V3D_CLE_CT0QBA, args->bcl_start);
+ 		hw->ops->barrier(hw->ctx);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		hw->prof.bin.start = dtv_v3d_stamp(hw);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		core_wr(hw, DTV_V3D_CLE_CT0QEA, args->bcl_end);
+ 
+ 		for (;;) {
+@@ -1452,6 +1500,9 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 				if ((bin_bits & DTV_V3D_CORE_IRQ_FLDONE) != 0u) {
+ 					bin_done_us = hw->ops->now_us(hw->ctx);
+ 					hw->last_bin_us = bin_done_us - start_us;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++					dtv_v3d_stage_done(hw, &hw->prof.bin);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 					break;
+ 				}
+ 			}
+@@ -1483,6 +1534,9 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 	dtv_v3d_invalidate_caches(hw);
+ 	core_wr(hw, DTV_V3D_CLE_CT1QBA, args->rcl_start);
+ 	hw->ops->barrier(hw->ctx);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	hw->prof.render.start = dtv_v3d_stamp(hw);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	core_wr(hw, DTV_V3D_CLE_CT1QEA, args->rcl_end);
+ 
+ 	{
+@@ -1511,6 +1565,9 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 				}
+ 				core_wr(hw, DTV_V3D_CORE_INT_CLR, DTV_V3D_CORE_IRQ_FRDONE);
+ 				hw->last_render_us = hw->ops->now_us(hw->ctx) - bin_done_us;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				dtv_v3d_stage_done(hw, &hw->prof.render);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 				break;
+ 			}
+ 
+@@ -1730,6 +1787,10 @@ dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *ar
+ 	if (hw == NULL || !hw->started || args == NULL) {
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
++	if (hw->prof_on) {
++		memset(&hw->prof, 0, sizeof(hw->prof));
++		hw->prof.csd = true;
++	}
+ 	if (!hw->csd_enabled) {
+ 		return DTV_V3D_ERR_UNSUPPORTED;
+ 	}
+@@ -1774,6 +1835,7 @@ dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *ar
+ 	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG6, args->cfg[6]);
+ 	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG7, 0u);
+ 	hw->ops->barrier(hw->ctx);
++	hw->prof.render.start = dtv_v3d_stamp(hw);
+ 	core_wr(hw, DTV_V3D_CSD_QUEUED_CFG0, args->cfg[0]);
+ 
+ 	for (;;) {
+@@ -1803,6 +1865,7 @@ dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *ar
+ 			hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
+ 		}
+ 	}
++	dtv_v3d_stage_done(hw, &hw->prof.render);
+ 	hw->csd_last_us = hw->ops->now_us(hw->ctx) - t0;
+ 
+ 	/* The shader's TMU writes reach memory before anything reads them: Linux's
+@@ -1820,6 +1883,74 @@ dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *ar
+ 	return DTV_V3D_OK;
+ }
+ 
++void
++dtv_v3d_hw_set_prof(struct dtv_v3d_hw *hw, bool enable)
++{
++	hw->prof_on = enable && hw->ops->now_ticks != NULL;
++}
++
++bool
++dtv_v3d_prof_add(struct dtv_v3d_prof *p, const struct dtv_v3d_prof_job *j, uint64_t ticks_50us)
++{
++	const struct dtv_v3d_stage *bin = &j->hw.bin;
++	const struct dtv_v3d_stage *render = &j->hw.render;
++	uint64_t bin_end = bin->irq != 0u ? bin->irq : bin->done;
++	uint64_t render_end = render->irq != 0u ? render->irq : render->done;
++	uint64_t gap_from = p->last_exit;
++	uint32_t class = 0u;
++
++	p->last_exit = j->exit;
++	if (render->done == 0u) {
++		return false;
++	}
++	if (gap_from == 0u) {
++		gap_from = j->entry;
++		p->since = j->entry;
++	}
++	if (j->entry > gap_from) { /* else another thread of the program was in a submission */
++		p->ticks[DTV_V3D_PROF_GAP] += j->entry - gap_from;
++	}
++	p->ticks[DTV_V3D_PROF_COPYIN] += j->copied - j->entry;
++	p->ticks[DTV_V3D_PROF_LOCK] += j->locked - j->copied;
++	p->ticks[DTV_V3D_PROF_BEFORE] += j->cleaned - j->locked;
++	if (bin->start != 0u) {
++		p->ticks[DTV_V3D_PROF_KICK] += bin->start - j->cleaned;
++		p->ticks[DTV_V3D_PROF_BIN] += bin_end - bin->start;
++		p->ticks[DTV_V3D_PROF_BINWAKE] += bin->done - bin_end;
++		p->ticks[DTV_V3D_PROF_KICK] += render->start - bin->done;
++	} else {
++		p->ticks[DTV_V3D_PROF_KICK] += render->start - j->cleaned;
++	}
++	p->ticks[DTV_V3D_PROF_RENDER] += render_end - render->start;
++	p->ticks[DTV_V3D_PROF_RENDERWAKE] += render->done - render_end;
++	p->ticks[DTV_V3D_PROF_AFTER] += j->after - render->done;
++	p->ticks[DTV_V3D_PROF_RET] += j->exit - j->after;
++	p->before_bytes += j->before_bytes;
++	p->after_bytes += j->after_bytes;
++	p->no_irq += j->hw.no_irq;
++	if (j->hw.csd) {
++		p->csd++;
++	} else {
++		p->cl++;
++		p->no_bin += bin->start == 0u ? 1u : 0u;
++	}
++	while (class < DTV_V3D_PROF_CLASSES - 1u &&
++	    (bin_end - bin->start) + (render_end - render->start) >= ticks_50us << class) {
++		class++;
++	}
++	p->hist[class]++;
++	return p->cl + p->csd >= DTV_V3D_PROF_JOBS && j->exit - p->since >= ticks_50us * 100000u;
++}
++
++void
++dtv_v3d_prof_take(struct dtv_v3d_prof *p, struct dtv_v3d_prof *out)
++{
++	*out = *p;
++	memset(p, 0, sizeof(*p));
++	p->last_exit = out->last_exit;
++	p->since = out->last_exit;
++}
++
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /* --------------------------------------------------------------------------
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 5599a8b..c9916e3 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -417,6 +417,9 @@ struct dtv_v3d_ops {
+ 	 */
+ 	void     (*mbox_lock)(void *ctx);
+ 	void     (*mbox_unlock)(void *ctx);
++	/* The finest clock there is, in ticks of its own, for the job profile
++	 * (dtv_v3d_hw_set_prof); NULL without one. */
++	uint64_t (*now_ticks)(void *ctx);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -437,6 +440,77 @@ struct dtv_v3d_overflow_bo {
+  */
+ #define DTV_V3D_JOB_TIME 1
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The profile of the jobs (the boot argument dtvgpu_prof=1): where the time of a
++ * submission goes. The core stamps the job on the GPU, in ticks of ops->now_ticks; the
++ * caller stamps what is around it, and dtv_v3d_prof_add() makes the steps of both.
++ */
++#define DTV_V3D_JOB_PROF 1
++
++/* One run of the GPU: its start, the interrupt that ended the last wait for it (0 when no
++ * interrupt did: it was seen done before the wait, or by polling, or by the safety
++ * timeout), and when the thread saw it done (0: it did not finish). */
++struct dtv_v3d_stage {
++	uint64_t start;
++	uint64_t irq;
++	uint64_t done;
++};
++
++struct dtv_v3d_job_prof {
++	struct dtv_v3d_stage bin;    /* all 0 when the job had no bin list */
++	struct dtv_v3d_stage render; /* the render, or the dispatch of a CSD job */
++	uint32_t             no_irq; /* waits ended by the safety timeout */
++	bool                 csd;
++};
++
++/* A whole submission: each stamp ends the step named, from the one before. */
++struct dtv_v3d_prof_job {
++	uint64_t                entry;
++	uint64_t                copied;  /* copyin: the handles, from the program */
++	uint64_t                locked;  /* lock: the wait for the GPU */
++	uint64_t                cleaned; /* before: the CPU caches of the imports */
++	struct dtv_v3d_job_prof hw;      /* kick, bin, binwake, render, renderwake */
++	uint64_t                after;   /* after: the GPU's caches, then the CPU's */
++	uint64_t                exit;    /* ret */
++	uint64_t                before_bytes;
++	uint64_t                after_bytes;
++};
++
++enum dtv_v3d_prof_step {
++	DTV_V3D_PROF_GAP = 0,     /* from the return of the submission before: the program */
++	DTV_V3D_PROF_COPYIN,
++	DTV_V3D_PROF_LOCK,
++	DTV_V3D_PROF_BEFORE,
++	DTV_V3D_PROF_KICK,        /* what precedes the start of the bin, and of the render */
++	DTV_V3D_PROF_BIN,
++	DTV_V3D_PROF_BINWAKE,
++	DTV_V3D_PROF_RENDER,
++	DTV_V3D_PROF_RENDERWAKE,
++	DTV_V3D_PROF_AFTER,
++	DTV_V3D_PROF_RET,
++	DTV_V3D_PROF_STEPS,
++};
++
++#define DTV_V3D_PROF_CLASSES 8u    /* bin + render under 50 us, 100, 200 ... 3200, and over */
++#define DTV_V3D_PROF_JOBS    1000u /* a report every so many jobs, and 5 s at least */
++
++/* The jobs of one connection since its last report. */
++struct dtv_v3d_prof {
++	uint64_t since;     /* where the first gap begins */
++	uint64_t last_exit; /* the return of the last submission; 0 before the first */
++	uint64_t ticks[DTV_V3D_PROF_STEPS];
++	uint64_t before_bytes;
++	uint64_t after_bytes;
++	uint32_t cl;
++	uint32_t csd;
++	uint32_t no_bin;
++	uint32_t no_irq;
++	uint32_t hist[DTV_V3D_PROF_CLASSES];
++};
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ struct dtv_v3d_hw {
+ 	const struct dtv_v3d_ops *ops;
+ 	void                     *ctx;
+@@ -542,6 +616,13 @@ struct dtv_v3d_hw {
+ 	uint64_t                  present_evictions; /* thrown out for a newer source */
+ 	uint64_t                  present_changed;   /* a source whose pages moved: mapped again */
+ 	uint64_t                  present_refused;   /* neither found nor mapped */
++	/*
++	 * The job profile, off unless dtv_v3d_hw_set_prof() turned it on: the stamps of the
++	 * last job, and the time of the last interrupt (0 from the start of each wait).
++	 */
++	bool                      prof_on;
++	uint64_t                  irq_ticks;
++	struct dtv_v3d_job_prof   prof;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -634,6 +715,22 @@ uint32_t dtv_v3d_hw_csd_batches(const struct dtv_v3d_hw *hw, uint32_t cfg4);
+  * serialize it with every other submission.
+  */
+ int dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *args);
++
++/* Turn the job profile on (the boot argument dtvgpu_prof), if the ops have now_ticks. */
++void dtv_v3d_hw_set_prof(struct dtv_v3d_hw *hw, bool enable);
++
++/*
++ * Add a submission to the profile of its connection; ticks_50us is 50 us in ticks. A job
++ * that did not finish, or was refused, counts for nothing but the end of the next gap. The
++ * steps of a job add up to its time, gap included, so those of a connection that submits
++ * from one thread add up to the time since `since`. True when a report is due: at least
++ * DTV_V3D_PROF_JOBS jobs AND 5 s since the last one.
++ */
++bool dtv_v3d_prof_add(struct dtv_v3d_prof *p, const struct dtv_v3d_prof_job *j,
++    uint64_t ticks_50us);
++
++/* The report: what p holds goes to *out, and p begins again where it stopped. */
++void dtv_v3d_prof_take(struct dtv_v3d_prof *p, struct dtv_v3d_prof *out);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+-- 
+2.52.0
+

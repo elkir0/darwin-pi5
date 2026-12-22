@@ -1,0 +1,138 @@
+From: DarwinTV <darwintv@local>
+Date: Mon, 21 Dec 2026 23:35:00 -0400
+Subject: [PATCH] v3d: a texture that is cleared whole gets a new BO
+
+A page of translucent boxes in Safari draws each box in one small texture,
+samples it in the page's own target, clears it and draws the next box. The
+clear starts a job that renders to a texture the page's job still samples, so
+v3d_get_job() submitted the page's job, and the next box loaded and stored all
+of the page's target again: 134 jobs an image on the Pi 5, 60% of the time.
+
+When the clear covers all of a private one-level texture, nothing needs its
+old contents but the job that samples it, which holds a reference to the BO.
+So the texture gets a new BO (as PIPE_MAP_DISCARD_WHOLE_RESOURCE does) and the
+page's job stays open.
+
+Off unless the frontend asks for it (v3d_dtv_rename_on_clear): libdtv-air
+does, and dtvmetal_norename=1 in the boot arguments, or RWA_NO_RENAME=1,
+goes back.
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -173,7 +173,8 @@
+                 for (unsigned i = 0; i < tex->num_textures; i++) {
+                         struct pipe_sampler_view *psview = tex->textures[i];
+ 
+-                        if (psview->texture != &rsc->base)
++                        /* a slot between two textures may be empty */
++                        if (!psview || psview->texture != &rsc->base)
+                                 continue;
+ 
+                         struct v3d_sampler_view *sview =
+@@ -188,8 +189,61 @@
+                         v3d_X(devinfo, create_texture_shader_state_bo)(v3d, sview);
+ 
+                         v3d_flag_dirty_sampler_state(v3d, st);
++                }
++        }
++}
++
++bool v3d_dtv_rename_on_clear = false;
++
++/**
++ * Gives a texture that is about to be cleared whole a new BO, when a job that
++ * has not been submitted yet still samples the old one.
++ *
++ * A compositor draws a layer into a texture, samples it in its big target,
++ * clears the same texture for the next layer, and so on. Rendering to the
++ * texture again would submit the big target's job, and the next draw there
++ * would load the whole target again and store it once more: one load and one
++ * store of the screen for each layer. With a new BO for the texture, the job
++ * of the big target stays open and keeps its reference to the old one.
++ *
++ * Nothing of the old contents may be needed: the caller clears every pixel.
++ */
++void
++v3d_resource_rename_for_clear(struct v3d_context *v3d,
++                              struct pipe_resource *prsc)
++{
++        struct v3d_resource *rsc = v3d_resource(prsc);
++
++        /* One plain level that this process alone knows. A linear texture may
++         * be somebody's memory, and a BO that is not private is known outside
++         * by its handle.
++         */
++        if (!rsc->bo || !rsc->bo->private || !rsc->tiled || rsc->scanout ||
++            rsc->separate_stencil || prsc->last_level != 0 ||
++            prsc->array_size != 1 || prsc->depth0 != 1 ||
++            prsc->nr_samples > 1 ||
++            (prsc->target != PIPE_TEXTURE_2D &&
++             prsc->target != PIPE_TEXTURE_RECT))
++                return;
++
++        /* A job that renders to it finds the BO through the resource when it
++         * is submitted, so it would store into the new one.
++         */
++        if (_mesa_hash_table_search(v3d->write_jobs, prsc))
++                return;
++
++        bool read = false;
++        hash_table_foreach(v3d->jobs, entry) {
++                struct v3d_job *job = entry->data;
++                if (_mesa_set_search(job->bos, rsc->bo)) {
++                        read = true;
++                        break;
+                 }
+         }
++        if (!read || !v3d_resource_bo_alloc(rsc))
++                return;
++
++        rebind_sampler_views(v3d, rsc);
+ }
+ 
+ static void
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -121,6 +121,9 @@
+ }
+ 
+ void v3d_resource_screen_init(struct pipe_screen *pscreen);
++extern bool v3d_dtv_rename_on_clear;
++void v3d_resource_rename_for_clear(struct v3d_context *v3d,
++                                   struct pipe_resource *prsc);
+ void v3d_resource_context_init(struct pipe_context *pctx);
+ struct pipe_resource *v3d_resource_create(struct pipe_screen *pscreen,
+                                           const struct pipe_resource *tmpl);
+diff --git a/src/gallium/drivers/v3d/v3dx_draw.c b/src/gallium/drivers/v3d/v3dx_draw.c
+--- a/src/gallium/drivers/v3d/v3dx_draw.c
++++ b/src/gallium/drivers/v3d/v3dx_draw.c
+@@ -1862,6 +1862,25 @@
+           const union pipe_color_union *color, double depth, unsigned stencil)
+ {
+         struct v3d_context *v3d = v3d_context(pctx);
++
++        /* A clear of all of an attachment that an open job samples: see
++         * v3d_resource_rename_for_clear(). Only before the first job of this
++         * framebuffer, where the clear is the TLB's and leaves no pixel.
++         */
++        if (v3d_dtv_rename_on_clear && !v3d->job && !scissor_state &&
++            !v3d->cond_query) {
++                for (int i = 0; i < v3d->framebuffer.nr_cbufs; i++) {
++                        struct pipe_surface *surf = &v3d->framebuffer.cbufs[i];
++
++                        if ((buffers & (PIPE_CLEAR_COLOR0 << i)) &&
++                            surf->texture &&
++                            v3d->framebuffer.width >= surf->texture->width0 &&
++                            v3d->framebuffer.height >= surf->texture->height0)
++                                v3d_resource_rename_for_clear(v3d,
++                                                              surf->texture);
++                }
++        }
++
+         struct v3d_job *job = v3d_get_job_for_fbo(v3d);
+ 
+         /* If the clear call reaches the drives implies that rasterizer

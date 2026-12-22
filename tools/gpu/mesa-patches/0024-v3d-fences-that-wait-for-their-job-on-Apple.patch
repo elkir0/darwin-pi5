@@ -1,0 +1,299 @@
+From: DarwinTV <darwintv@local>
+Date: Tue, 22 Dec 2026 02:00:00 -0400
+Subject: [PATCH] v3d: fences that wait for their job on Apple
+
+The fence of a flush waited for nothing: a DtvV3D that runs each job before
+SUBMIT_CL and SUBMIT_CSD return leaves nothing to wait for. A kernel may have
+a queue of jobs now (dtvgpu_queue=1), and dtvdrm sync objects that stand for
+one of them. The fence takes its own, a copy of the context's last at the
+time of the flush, waits for that one, and tells a wait that is not over
+(ETIME) from a job that failed (EIO).
+
+A failed job is for that wait to report: v3d_bo_wait() no longer aborts the
+program for EIO. When a BO cannot be allocated, dtvdrm
+itself waits for the jobs in flight and tries once more, so the retry after
+the BO cache is emptied needs nothing here.
+
+dtvdrm remembers the duplicate of its fd the screen uses, for waits without a
+system call: the screen says when it closes it.
+
+v3d_dtv_reading_*(): the image of a texture whose jobs have ended, read
+without the context, so that it goes to its IOSurface while the next command
+buffer is encoded.
+
+A blit no longer tries a TFU job the kernel said it does not have, with a
+line on stderr each time (libdtv-air copies textures with blits now).
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3d_bufmgr.c b/src/gallium/drivers/v3d/v3d_bufmgr.c
+--- a/src/gallium/drivers/v3d/v3d_bufmgr.c
++++ b/src/gallium/drivers/v3d/v3d_bufmgr.c
+@@ -512,6 +512,15 @@
+ 
+         int ret = v3d_wait_bo_ioctl(screen->fd, bo->handle, timeout_ns);
+         if (ret) {
++#ifdef __APPLE__
++                /* A job that failed is for the wait of its fence to say, and
++                 * is no reason to stop the program here.
++                 */
++                if (ret == -EIO) {
++                        mesa_loge_once("wait failed: %d", ret);
++                        return true;
++                }
++#endif
+                 if (ret != -ETIME) {
+                         mesa_loge("wait failed: %d", ret);
+                         abort();
+diff --git a/src/gallium/drivers/v3d/v3d_fence.c b/src/gallium/drivers/v3d/v3d_fence.c
+--- a/src/gallium/drivers/v3d/v3d_fence.c
++++ b/src/gallium/drivers/v3d/v3d_fence.c
+@@ -48,6 +48,13 @@
+ struct v3d_fence {
+         struct pipe_reference reference;
+         int fd;
++#ifdef __APPLE__
++        /* A sync object for the context's last job when the fence was made
++         * (there are no sync files), and the DRM fd it belongs to.
++         */
++        int drm_fd;
++        uint32_t syncobj;
++#endif
+ };
+ 
+ static void
+@@ -63,6 +70,9 @@
+                            f ? &f->reference : NULL)) {
+                 if (old->fd >= 0)
+                         close(old->fd);
++#ifdef __APPLE__
++                drmSyncobjDestroy(old->drm_fd, old->syncobj);
++#endif
+                 free(old);
+         }
+         *p = f;
+@@ -85,23 +95,20 @@
+                uint64_t timeout_ns)
+ {
+         int ret;
+-        unsigned syncobj;
+ 
+         MESA_TRACE_FUNC();
+ 
+ #ifdef __APPLE__
+-        ret = drmSyncobjCreate(screen->fd, DRM_SYNCOBJ_CREATE_SIGNALED, &syncobj);
+-        if (ret) {
+-                mesa_loge("Failed to create syncobj to wait on: %d", ret);
+-                return false;
+-        }
++        /* False with errno ETIME when not in time, EIO when a job failed: the
++         * caller may tell them apart.
++         */
+         uint64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
+         if (abs_timeout == OS_TIMEOUT_INFINITE)
+                 abs_timeout = INT64_MAX;
+-        ret = drmSyncobjWait(screen->fd, &syncobj, 1, abs_timeout, 0, NULL);
+-        drmSyncobjDestroy(screen->fd, syncobj);
++        ret = drmSyncobjWait(screen->fd, &fence->syncobj, 1, abs_timeout, 0, NULL);
+         return ret >= 0;
+ #else
++        unsigned syncobj;
+ 
+         ret = drmSyncobjCreate(screen->fd, 0, &syncobj);
+         if (ret) {
+@@ -147,6 +154,18 @@
+                 return NULL;
+ 
+         f->fd = fd;
++#ifdef __APPLE__
++        f->drm_fd = v3d->fd;
++        if (drmSyncobjCreate(v3d->fd, 0, &f->syncobj)) {
++                free(f);
++                return NULL;
++        }
++        if (drmSyncobjTransfer(v3d->fd, f->syncobj, 0, v3d->out_sync, 0, 0)) {
++                drmSyncobjDestroy(v3d->fd, f->syncobj);
++                free(f);
++                return NULL;
++        }
++#endif
+         pipe_reference_init(&f->reference, 1);
+ 
+         return f;
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -40,6 +40,9 @@
+ #include "util/xmlconfig.h"
+ 
+ #include <xf86drm.h>
++#ifdef __APPLE__
++#include <dtvdrm.h>
++#endif
+ #include "v3d_screen.h"
+ #include "v3d_context.h"
+ #include "v3d_resource.h"
+@@ -96,6 +99,9 @@
+ 
+         u_transfer_helper_destroy(pscreen->transfer_helper);
+ 
++#ifdef __APPLE__
++        dtvdrm_forget_fd(screen->fd);
++#endif
+         close(screen->fd);
+         ralloc_free(pscreen);
+ }
+diff --git a/src/gallium/drivers/v3d/v3d_resource.c b/src/gallium/drivers/v3d/v3d_resource.c
+--- a/src/gallium/drivers/v3d/v3d_resource.c
++++ b/src/gallium/drivers/v3d/v3d_resource.c
+@@ -457,7 +457,89 @@
+         v3d_load_tiled_image((char *)r->dst + (size_t)top * r->dst_stride,
+                              r->dst_stride, r->src, r->src_stride, r->tiling,
+                              r->cpp, r->padded_height, &box);
++}
++
++/* A band is worth a thread from about 256 KB. 16 rows are whole blocks of
++ * tiles in every layout.
++ */
++static void
++v3d_dtv_read_bands(struct v3d_dtv_read *r)
++{
++        const size_t bytes = (size_t)r->box.width * r->box.height * r->cpp;
++        const uint32_t bands = CLAMP(bytes / (256 * 1024), 1, 4);
++        r->band = align(DIV_ROUND_UP(r->box.height, bands), 16);
++        const uint32_t n = DIV_ROUND_UP(r->box.height, r->band);
++
++        if (n > 1)
++                dispatch_apply_f(n, DISPATCH_APPLY_AUTO, r, v3d_dtv_read_band);
++        else
++                v3d_dtv_read_band(r, 0);
++}
++
++static bool
++v3d_dtv_can_read(const struct pipe_resource *prsc)
++{
++        return v3d_resource((struct pipe_resource *)prsc)->tiled &&
++               prsc->nr_samples <= 1 &&
++               util_format_get_blockwidth(prsc->format) == 1 &&
++               util_format_get_blockheight(prsc->format) == 1 &&
++               !util_format_is_depth_or_stencil(prsc->format);
++}
++
++/**
++ * The first image of a tiled texture, to be read when the caller knows that
++ * the jobs that draw it have ended, and on any thread: it holds the memory
++ * the texture has now, and asks nothing of the context. So the image goes out
++ * while the next command buffer is encoded, and does not wait for the jobs of
++ * that one that sample it.
++ */
++struct v3d_dtv_reading {
++        struct v3d_bo *bo;
++        struct v3d_dtv_read r;
++};
++
++struct v3d_dtv_reading *
++v3d_dtv_reading_create(struct pipe_resource *prsc)
++{
++        struct v3d_resource *rsc = v3d_resource(prsc);
++
++        if (!v3d_dtv_can_read(prsc) || !v3d_bo_map_unsynchronized(rsc->bo))
++                return NULL;
++
++        struct v3d_dtv_reading *reading = CALLOC_STRUCT(v3d_dtv_reading);
++        if (!reading)
++                return NULL;
++        reading->bo = v3d_bo_reference(rsc->bo);
++        reading->r = (struct v3d_dtv_read){
++                .src = (char *)rsc->bo->map + v3d_layer_offset(prsc, 0, 0),
++                .src_stride = rsc->slices[0].stride,
++                .tiling = rsc->slices[0].tiling,
++                .cpp = rsc->cpp,
++                .padded_height = rsc->slices[0].padded_height,
++        };
++        return reading;
+ }
++
++void
++v3d_dtv_reading_read(struct v3d_dtv_reading *reading, uint32_t width,
++                     uint32_t height, void *dst, uint32_t dst_stride)
++{
++        struct v3d_dtv_read r = reading->r;
++
++        r.dst = dst;
++        r.dst_stride = dst_stride;
++        r.box = (struct pipe_box){
++                .width = width, .height = height, .depth = 1,
++        };
++        v3d_dtv_read_bands(&r);
++}
++
++void
++v3d_dtv_reading_destroy(struct v3d_dtv_reading *reading)
++{
++        v3d_bo_unreference(&reading->bo);
++        FREE(reading);
++}
+ #endif
+ 
+ /**
+@@ -477,10 +559,7 @@
+ #if DETECT_OS_APPLE
+         struct v3d_resource *rsc = v3d_resource(prsc);
+ 
+-        if (!rsc->tiled || box->depth != 1 || prsc->nr_samples > 1 ||
+-            util_format_get_blockwidth(prsc->format) != 1 ||
+-            util_format_get_blockheight(prsc->format) != 1 ||
+-            util_format_is_depth_or_stencil(prsc->format) ||
++        if (!v3d_dtv_can_read(prsc) || box->depth != 1 ||
+             dst_stride > UINT32_MAX)
+                 return false;
+ 
+@@ -501,18 +580,7 @@
+                 .box = *box,
+         };
+ 
+-        /* A band is worth a thread from about 256 KB. 16 rows are whole
+-         * blocks of tiles in every layout.
+-         */
+-        const size_t bytes = (size_t)box->width * box->height * rsc->cpp;
+-        const uint32_t bands = CLAMP(bytes / (256 * 1024), 1, 4);
+-        r.band = align(DIV_ROUND_UP(box->height, bands), 16);
+-        const uint32_t n = DIV_ROUND_UP(box->height, r.band);
+-
+-        if (n > 1)
+-                dispatch_apply_f(n, DISPATCH_APPLY_AUTO, &r, v3d_dtv_read_band);
+-        else
+-                v3d_dtv_read_band(&r, 0);
++        v3d_dtv_read_bands(&r);
+         return true;
+ #else
+         return false;
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -127,6 +127,11 @@
+ bool v3d_dtv_read_texture(struct pipe_context *pctx, struct pipe_resource *prsc,
+                           unsigned level, const struct pipe_box *box,
+                           void *dst, size_t dst_stride);
++struct v3d_dtv_reading;
++struct v3d_dtv_reading *v3d_dtv_reading_create(struct pipe_resource *prsc);
++void v3d_dtv_reading_read(struct v3d_dtv_reading *reading, uint32_t width,
++                          uint32_t height, void *dst, uint32_t dst_stride);
++void v3d_dtv_reading_destroy(struct v3d_dtv_reading *reading);
+ void v3d_resource_context_init(struct pipe_context *pctx);
+ struct pipe_resource *v3d_resource_create(struct pipe_screen *pscreen,
+                                           const struct pipe_resource *tmpl);
+diff --git a/src/gallium/drivers/v3d/v3dx_tfu.c b/src/gallium/drivers/v3d/v3dx_tfu.c
+--- a/src/gallium/drivers/v3d/v3dx_tfu.c
++++ b/src/gallium/drivers/v3d/v3dx_tfu.c
+@@ -51,6 +51,10 @@
+         if (psrc->format != pdst->format)
+                 return false;
+         if (psrc->nr_samples != pdst->nr_samples)
++                return false;
++
++        /* A kernel without TFU jobs: the caller has another way. */
++        if (!screen->base.caps.generate_mipmap)
+                 return false;
+ 
+         assert(!for_mipmap || pdst->target != PIPE_TEXTURE_3D);

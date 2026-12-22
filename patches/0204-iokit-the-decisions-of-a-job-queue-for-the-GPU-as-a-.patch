@@ -1,0 +1,680 @@
+From b64b9c3e8c4490b0b9824d7077a9c371aea5e894 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 00:03:37 -0400
+Subject: [PATCH 204/206] iokit: the decisions of a job queue for the GPU, as a
+ pure C core (macOS route)
+
+dtv_v3d_queue.c says which GPU job runs next, what each waits for, whose failure it was
+and when a freed BO may be given back: in order within a connection, one job each in turn
+between connections, in order between the jobs that name the same surface; 128 jobs, 64 a
+connection, the last 32 places for the connections that have fewer than 8. No kernel
+header, no allocation, no lock, no clock: the caller has them. Nothing calls it yet.
+
+Compared with a naive model over 1,000,000 random steps on the host
+(tests/test_dtv_v3d_queue.py).
+---
+ iokit/Kernel/arm/dtv_v3d_queue.c | 439 +++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_queue.h | 192 ++++++++++++++
+ iokit/conf/files.arm64           |   1 +
+ 3 files changed, 632 insertions(+)
+ create mode 100644 iokit/Kernel/arm/dtv_v3d_queue.c
+ create mode 100644 iokit/Kernel/arm/dtv_v3d_queue.h
+
+diff --git a/iokit/Kernel/arm/dtv_v3d_queue.c b/iokit/Kernel/arm/dtv_v3d_queue.c
+new file mode 100644
+index 0000000..8a3e55f
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_v3d_queue.c
+@@ -0,0 +1,439 @@
++/*
++ * The job queue of the BCM2712 V3D 7.1 GPU service: see dtv_v3d_queue.h.
++ */
++
++#include "dtv_v3d_queue.h"
++
++#include <stddef.h>
++#include <string.h>
++
++void
++dtv_v3d_queue_init(struct dtv_v3d_queue *q)
++{
++	memset(q, 0, sizeof(*q));
++}
++
++void
++dtv_v3d_queue_open(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn)
++{
++	memset(conn, 0, sizeof(*conn));
++	conn->next = q->conns;
++	q->conns = conn;
++}
++
++void
++dtv_v3d_queue_leave(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn)
++{
++	for (struct dtv_v3d_queue_conn **link = &q->conns; *link != NULL; link = &(*link)->next) {
++		if (*link == conn) {
++			*link = conn->next;
++			conn->next = NULL;
++			return;
++		}
++	}
++}
++
++void
++dtv_v3d_queue_job_init(struct dtv_v3d_queue_job *job, bool waited)
++{
++	memset(job, 0, sizeof(*job));
++	job->waited = waited;
++}
++
++void
++dtv_v3d_queue_job_key(struct dtv_v3d_queue_job *job, uint32_t key)
++{
++	if (key == 0u) {
++		return;
++	}
++	for (uint32_t i = 0; i < job->nkeys; i++) {
++		if (job->key[i] == key) {
++			return;
++		}
++	}
++	if (job->nkeys == DTV_V3D_QUEUE_KEYS) {
++		job->every_key = true;
++		return;
++	}
++	job->key[job->nkeys++] = key;
++}
++
++static bool
++dtv_v3d_queue_names(const struct dtv_v3d_queue_job *job, uint32_t key)
++{
++	if (job->every_key) {
++		return true;
++	}
++	for (uint32_t i = 0; i < job->nkeys; i++) {
++		if (job->key[i] == key) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Whether two jobs name a surface in common. */
++static bool
++dtv_v3d_queue_share(const struct dtv_v3d_queue_job *a, const struct dtv_v3d_queue_job *b)
++{
++	if (a->every_key) {
++		return b->nkeys != 0u;
++	}
++	for (uint32_t i = 0; i < a->nkeys; i++) {
++		if (dtv_v3d_queue_names(b, a->key[i])) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Whether conn may have a place more when `taken` are. */
++static bool
++dtv_v3d_queue_under_bounds(const struct dtv_v3d_queue_conn *conn, uint32_t taken)
++{
++	if (conn->jobs < DTV_V3D_QUEUE_FEW) {
++		return taken < DTV_V3D_QUEUE_JOBS;
++	}
++	return conn->jobs < DTV_V3D_QUEUE_CONN_JOBS &&
++	       taken < DTV_V3D_QUEUE_JOBS - DTV_V3D_QUEUE_KEPT;
++}
++
++bool
++dtv_v3d_queue_has_place(const struct dtv_v3d_queue *q, const struct dtv_v3d_queue_conn *conn)
++{
++	uint32_t before = 0;
++
++	for (const struct dtv_v3d_queue_conn *c = q->conns; c != NULL; c = c->next) {
++		if (c != conn && c->waiters != 0u && dtv_v3d_queue_under_bounds(c, q->jobs) &&
++		    (conn->waiters == 0u || c->ticket < conn->ticket)) {
++			before++;
++		}
++	}
++	return dtv_v3d_queue_under_bounds(conn, q->jobs + before);
++}
++
++void
++dtv_v3d_queue_wait_place(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn)
++{
++	if (conn->waiters++ == 0u) {
++		conn->ticket = ++q->tickets;
++	}
++	q->stats.full_waits++;
++}
++
++void
++dtv_v3d_queue_done_waiting(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn)
++{
++	/* Another thread of the connection waits on: behind those that wait already. */
++	conn->waiters--;
++	conn->ticket = ++q->tickets;
++}
++
++uint64_t
++dtv_v3d_queue_submit(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn,
++    struct dtv_v3d_queue_job *job, uint64_t now)
++{
++	uint32_t slot = DTV_V3D_QUEUE_JOBS;
++
++	if (conn->closed || !dtv_v3d_queue_has_place(q, conn)) {
++		return 0;
++	}
++	memset(job->waits, 0, sizeof(job->waits));
++	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS; i++) {
++		if (q->job[i] == NULL) {
++			slot = i;
++		} else if (dtv_v3d_queue_share(job, q->job[i])) {
++			job->waits[i / 64u] |= 1ULL << (i % 64u);
++		}
++	}
++	job->conn = conn;
++	job->next = NULL;
++	job->seq = ++q->last_seq;
++	job->submitted = now;
++	job->slot = slot;
++	job->state = DTV_V3D_QUEUE_QUEUED;
++	q->job[slot] = job;
++	q->jobs++;
++
++	if (conn->tail != NULL) {
++		conn->tail->next = job;
++	} else {
++		conn->head = job;
++	}
++	conn->tail = job;
++	conn->jobs++;
++	conn->last_seq = job->seq;
++
++	q->stats.submitted++;
++	q->stats.depth_sum += q->jobs;
++	if (q->jobs > q->stats.depth_max) {
++		q->stats.depth_max = q->jobs;
++	}
++	return job->seq;
++}
++
++struct dtv_v3d_queue_job *
++dtv_v3d_queue_pick(struct dtv_v3d_queue *q, uint64_t now)
++{
++	struct dtv_v3d_queue_job *best = NULL;
++	const struct dtv_v3d_queue_job *oldest = NULL;
++	uint64_t ready;
++
++	if (q->running != NULL || q->holds != 0u) {
++		return NULL;
++	}
++	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS; i++) {
++		struct dtv_v3d_queue_job *job = q->job[i];
++
++		if (job == NULL) {
++			continue;
++		}
++		if (oldest == NULL || job->seq < oldest->seq) {
++			oldest = job;
++		}
++		if (job->conn->head != job || (job->waits[0] | job->waits[1]) != 0u) {
++			continue;
++		}
++		/* The connection served the longest ago; two never served, the first come. */
++		if (best == NULL || job->conn->turn < best->conn->turn ||
++		    (job->conn->turn == best->conn->turn && job->seq < best->seq)) {
++			best = job;
++		}
++	}
++	if (best == NULL) {
++		return NULL;
++	}
++	/* The oldest waits for nothing (dtv_v3d_queue.h): a job was ready since it came, or
++	 * since the last one ended.  The time a present held the queue counts too. */
++	ready = oldest->submitted > q->last_end ? oldest->submitted : q->last_end;
++	if (now > ready) {
++		q->stats.idle += now - ready;
++	}
++	best->state = DTV_V3D_QUEUE_RUNNING;
++	best->conn->turn = ++q->turns;
++	q->running = best;
++	return best;
++}
++
++/* The job leaves its slot, and nothing waits for it any more. */
++static void
++dtv_v3d_queue_vacate(struct dtv_v3d_queue *q, const struct dtv_v3d_queue_job *job)
++{
++	q->job[job->slot] = NULL;
++	q->jobs--;
++	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS; i++) {
++		if (q->job[i] != NULL) {
++			q->job[i]->waits[job->slot / 64u] &= ~(1ULL << (job->slot % 64u));
++		}
++	}
++	job->conn->jobs--;
++}
++
++static void
++dtv_v3d_queue_note_error(struct dtv_v3d_queue_conn *conn, int status)
++{
++	if (conn->error == 0) {
++		conn->error = status;
++	}
++}
++
++struct dtv_v3d_queue_job *
++dtv_v3d_queue_complete(struct dtv_v3d_queue *q, int status, uint64_t now)
++{
++	struct dtv_v3d_queue_job *job = q->running;
++	struct dtv_v3d_queue_conn *conn = job->conn;
++
++	/* The running job is its connection's oldest: pick() takes no other. */
++	conn->head = job->next;
++	if (conn->head == NULL) {
++		conn->tail = NULL;
++	}
++	job->next = NULL;
++	dtv_v3d_queue_vacate(q, job);
++	q->running = NULL;
++	q->last_end = now;
++	q->stats.ended++;
++
++	if (job->waited) {
++		job->status = status;
++		job->state = DTV_V3D_QUEUE_ENDED;
++		return NULL;
++	}
++	if (status != 0) {
++		dtv_v3d_queue_note_error(conn, status);
++	}
++	return job;
++}
++
++bool
++dtv_v3d_queue_abandon(struct dtv_v3d_queue_job *job)
++{
++	if (job->state != DTV_V3D_QUEUE_ENDED) {
++		job->waited = false;
++		return false;
++	}
++	if (job->status != 0) {
++		dtv_v3d_queue_note_error(job->conn, job->status);
++	}
++	return true;
++}
++
++struct dtv_v3d_queue_job *
++dtv_v3d_queue_cancel(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn)
++{
++	struct dtv_v3d_queue_job *job = conn->head;
++	struct dtv_v3d_queue_job *next;
++	struct dtv_v3d_queue_job *dropped = NULL;
++
++	conn->closed = true;
++	conn->bo_head = NULL;
++	conn->bo_tail = NULL;
++	conn->head = NULL;
++	conn->tail = NULL;
++	if (job != NULL && job == q->running) {
++		conn->head = job;
++		conn->tail = job;
++		next = job->next;
++		job->next = NULL;
++		job = next;
++	}
++	for (; job != NULL; job = next) {
++		next = job->next;
++		job->next = NULL;
++		dtv_v3d_queue_vacate(q, job);
++		if (job->waited) {
++			job->status = DTV_V3D_QUEUE_CANCELLED;
++			job->state = DTV_V3D_QUEUE_ENDED;
++		} else {
++			job->next = dropped;
++			dropped = job;
++		}
++	}
++	return dropped;
++}
++
++bool
++dtv_v3d_queue_free_bo(struct dtv_v3d_queue_conn *conn, struct dtv_v3d_queue_bo *bo)
++{
++	if (conn->closed) {
++		return false;
++	}
++	bo->next = NULL;
++	bo->after = conn->last_seq;
++	if (conn->bo_tail != NULL) {
++		conn->bo_tail->next = bo;
++	} else {
++		conn->bo_head = bo;
++	}
++	conn->bo_tail = bo;
++	return true;
++}
++
++/* A connection whose first freed BO may be given back now, or NULL. */
++static struct dtv_v3d_queue_conn *
++dtv_v3d_queue_freer(const struct dtv_v3d_queue *q)
++{
++	if (q->running != NULL || q->holds != 0u || q->keep_bos) {
++		return NULL;
++	}
++	for (struct dtv_v3d_queue_conn *c = q->conns; c != NULL; c = c->next) {
++		if (c->bo_head != NULL && dtv_v3d_queue_conn_ended(c, c->bo_head->after)) {
++			return c;
++		}
++	}
++	return NULL;
++}
++
++bool
++dtv_v3d_queue_has_freed(const struct dtv_v3d_queue *q)
++{
++	return dtv_v3d_queue_freer(q) != NULL;
++}
++
++struct dtv_v3d_queue_bo *
++dtv_v3d_queue_freed_bo(struct dtv_v3d_queue *q)
++{
++	struct dtv_v3d_queue_conn *conn = dtv_v3d_queue_freer(q);
++	struct dtv_v3d_queue_bo *bo;
++
++	if (conn == NULL) {
++		return NULL;
++	}
++	bo = conn->bo_head;
++	conn->bo_head = bo->next;
++	if (conn->bo_head == NULL) {
++		conn->bo_tail = NULL;
++	}
++	bo->next = NULL;
++	return bo;
++}
++
++bool
++dtv_v3d_queue_conn_ended(const struct dtv_v3d_queue_conn *conn, uint64_t seq)
++{
++	return conn->head == NULL || conn->head->seq > seq;
++}
++
++bool
++dtv_v3d_queue_job_ended(const struct dtv_v3d_queue *q, uint64_t seq)
++{
++	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS; i++) {
++		if (q->job[i] != NULL && q->job[i]->seq == seq) {
++			return false;
++		}
++	}
++	return true;
++}
++
++bool
++dtv_v3d_queue_all_ended(const struct dtv_v3d_queue *q, uint64_t seq)
++{
++	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS; i++) {
++		if (q->job[i] != NULL && q->job[i]->seq <= seq) {
++			return false;
++		}
++	}
++	return true;
++}
++
++bool
++dtv_v3d_queue_key_ended(const struct dtv_v3d_queue *q, uint32_t key, uint64_t seq)
++{
++	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS; i++) {
++		if (q->job[i] != NULL && q->job[i]->seq <= seq &&
++		    dtv_v3d_queue_names(q->job[i], key)) {
++			return false;
++		}
++	}
++	return true;
++}
++
++int
++dtv_v3d_queue_take_error(struct dtv_v3d_queue_conn *conn)
++{
++	int error = conn->error;
++
++	conn->error = 0;
++	return error;
++}
++
++void
++dtv_v3d_queue_hold(struct dtv_v3d_queue *q)
++{
++	q->holds++;
++}
++
++void
++dtv_v3d_queue_let_go(struct dtv_v3d_queue *q)
++{
++	q->holds--;
++}
++
++struct dtv_v3d_queue_stats
++dtv_v3d_queue_take_stats(struct dtv_v3d_queue *q)
++{
++	struct dtv_v3d_queue_stats stats = q->stats;
++
++	memset(&q->stats, 0, sizeof(q->stats));
++	return stats;
++}
+diff --git a/iokit/Kernel/arm/dtv_v3d_queue.h b/iokit/Kernel/arm/dtv_v3d_queue.h
+new file mode 100644
+index 0000000..6dd8e02
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_v3d_queue.h
+@@ -0,0 +1,192 @@
++/*
++ * The job queue of the BCM2712 V3D 7.1 GPU service (DtvV3D, boot argument dtvgpu_queue=1):
++ * which job runs next, what each waits for, whose failure it was, and when a freed BO may
++ * be given back.  Decisions only: no kernel header, no allocation (the caller gives the
++ * memory of the jobs, the connections and the BOs' nodes), no lock (the caller holds its
++ * own around every call), no clock (the caller gives the time).  The locks, the sleeps and
++ * the worker thread are DtvV3DQueue.cpp's; the tests run both on the host
++ * (tests/dtv_v3d_queue_host.c, tests/dtv_v3d_queue_threads.cpp).
++ *
++ * The order.  A connection's jobs run in the order of their submission.  Between
++ * connections, one job each in turn.  A job that names a shared surface (a key) waits for
++ * every job submitted before it, by anybody, that names the same one.
++ *
++ * No cycle: a job waits only for jobs of a smaller sequence number -- the one before it in
++ * its connection, and those its mask of slots names, all of them submitted before it.  So
++ * the job of the smallest number in the queue waits for nothing, and as long as one job is
++ * queued and none runs, dtv_v3d_queue_pick() finds one.
++ */
++
++#ifndef DTV_V3D_QUEUE_H
++#define DTV_V3D_QUEUE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++#define DTV_V3D_QUEUE_JOBS          128u    /* queued and running, of every connection */
++#define DTV_V3D_QUEUE_CONN_JOBS     64u     /* of one connection */
++/*
++ * The last places are for the connections that have few jobs in the queue: two programs of
++ * 64 jobs each would leave none, and the window server would wait to submit at all.
++ */
++#define DTV_V3D_QUEUE_KEPT          32u
++#define DTV_V3D_QUEUE_FEW           8u
++/*
++ * The surfaces one job names by itself.  A job that names more is taken to name them all:
++ * it waits for every job before it that names one, and those after it wait for it.
++ */
++#define DTV_V3D_QUEUE_KEYS          32u
++
++/* The status of a job dropped with its connection; the hardware core's are 0 and below. */
++#define DTV_V3D_QUEUE_CANCELLED     1
++
++enum dtv_v3d_queue_state {
++	DTV_V3D_QUEUE_QUEUED = 0,
++	DTV_V3D_QUEUE_RUNNING,
++	DTV_V3D_QUEUE_ENDED,            /* only a job its submitter waits for */
++};
++
++struct dtv_v3d_queue_job {
++	struct dtv_v3d_queue_conn *conn;
++	struct dtv_v3d_queue_job  *next;        /* the next of its connection, or of a cancelled list */
++	uint64_t                   seq;
++	uint64_t                   submitted;   /* when, on the caller's clock */
++	uint64_t                   waits[DTV_V3D_QUEUE_JOBS / 64u]; /* the slots of earlier jobs */
++	uint32_t                   slot;
++	uint32_t                   nkeys;
++	uint32_t                   key[DTV_V3D_QUEUE_KEYS];
++	bool                       every_key;   /* more surfaces than key[] holds */
++	bool                       waited;      /* its submitter waits, takes its status and its memory */
++	enum dtv_v3d_queue_state   state;
++	int                        status;      /* once ENDED */
++};
++
++/* A BO its connection freed: in the BO's own slot of the caller's table. */
++struct dtv_v3d_queue_bo {
++	struct dtv_v3d_queue_bo   *next;
++	uint64_t                   after;       /* its last job queued before the free */
++};
++
++struct dtv_v3d_queue_conn {
++	struct dtv_v3d_queue_conn *next;
++	struct dtv_v3d_queue_job  *head;        /* its oldest job, running or the next to run */
++	struct dtv_v3d_queue_job  *tail;
++	struct dtv_v3d_queue_bo   *bo_head;     /* freed, by rising `after` */
++	struct dtv_v3d_queue_bo   *bo_tail;
++	uint64_t                   last_seq;    /* its last submission */
++	uint64_t                   turn;        /* when it was served last, in jobs */
++	uint64_t                   ticket;      /* since when it waits for a place, in tickets */
++	uint32_t                   jobs;
++	uint32_t                   waiters;     /* threads that wait for a place */
++	int                        error;       /* of its first failed job not reported yet, or 0 */
++	bool                       closed;
++};
++
++/* What happened since the last dtv_v3d_queue_take_stats(). */
++struct dtv_v3d_queue_stats {
++	uint64_t ended;
++	uint64_t submitted;
++	uint64_t depth_sum;     /* of the depths each submission left */
++	uint64_t full_waits;    /* submissions that waited for a place */
++	uint64_t idle;          /* time without a job while one was ready, on the caller's clock */
++	uint32_t depth_max;
++};
++
++struct dtv_v3d_queue {
++	struct dtv_v3d_queue_job  *job[DTV_V3D_QUEUE_JOBS];
++	struct dtv_v3d_queue_conn *conns;
++	struct dtv_v3d_queue_job  *running;
++	uint64_t                   last_seq;
++	uint64_t                   turns;
++	uint64_t                   tickets;
++	uint64_t                   last_end;    /* when a job ended last */
++	uint32_t                   jobs;
++	uint32_t                   holds;       /* presents that wait between two jobs */
++	bool                       keep_bos;    /* the GPU is stuck: no freed BO is given back */
++	struct dtv_v3d_queue_stats stats;
++};
++
++void dtv_v3d_queue_init(struct dtv_v3d_queue *q);
++
++/* A connection joins the queue, and leaves it once it has no job and no waiter. */
++void dtv_v3d_queue_open(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn);
++void dtv_v3d_queue_leave(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn);
++
++/* A job before its submission: empty, then the surfaces it names (0 is none), in any order
++ * and as often as the caller likes. */
++void dtv_v3d_queue_job_init(struct dtv_v3d_queue_job *job, bool waited);
++void dtv_v3d_queue_job_key(struct dtv_v3d_queue_job *job, uint32_t key);
++
++/*
++ * Whether conn may submit now: under the bounds, and with a place left over for each
++ * connection that has waited longer for one.  A thread that finds none counts itself in
++ * with wait_place() until it has submitted or given up (done_waiting()).
++ */
++bool dtv_v3d_queue_has_place(const struct dtv_v3d_queue *q, const struct dtv_v3d_queue_conn *conn);
++void dtv_v3d_queue_wait_place(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn);
++void dtv_v3d_queue_done_waiting(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn);
++
++/* The job's sequence number, or 0: the connection is closed or has no place. */
++uint64_t dtv_v3d_queue_submit(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn,
++    struct dtv_v3d_queue_job *job, uint64_t now);
++
++/* The next job, RUNNING from then on; NULL when none is queued, one runs or a present holds. */
++struct dtv_v3d_queue_job *dtv_v3d_queue_pick(struct dtv_v3d_queue *q, uint64_t now);
++
++/*
++ * The running job has ended with status (0: well).  Returns it when its memory is the
++ * caller's again, NULL when its submitter waits for it (it is ENDED, and the submitter's).
++ */
++struct dtv_v3d_queue_job *dtv_v3d_queue_complete(struct dtv_v3d_queue *q, int status,
++    uint64_t now);
++
++/* The submitter of a waited job leaves before its end: true when the job had ended after
++ * all and its memory is the submitter's, false when complete() or cancel() gives it back. */
++bool dtv_v3d_queue_abandon(struct dtv_v3d_queue_job *job);
++
++/*
++ * A connection closes: nothing more is submitted, its queued jobs are dropped and nothing
++ * waits for them any more, its freed BOs are forgotten (the caller gives back all it has
++ * once its running job, if any, has ended).  Returns the dropped jobs whose memory is the
++ * caller's, linked by next; those waited for are ENDED, CANCELLED, and their submitters'.
++ */
++struct dtv_v3d_queue_job *dtv_v3d_queue_cancel(struct dtv_v3d_queue *q,
++    struct dtv_v3d_queue_conn *conn);
++
++/*
++ * conn frees a BO: false when it is closed, and gives all back by itself.  The BO is kept
++ * until every job the connection has queued so far has ended, whether they name it or not
++ * (a wrong list of names must not become a use after free), and until no job at all is on
++ * the GPU, whose MMU is left alone while one runs; freed_bo() then answers it.
++ */
++bool dtv_v3d_queue_free_bo(struct dtv_v3d_queue_conn *conn, struct dtv_v3d_queue_bo *bo);
++/* Whether a freed BO, of anybody, may be given back now; and it, taken off its list, or NULL. */
++bool dtv_v3d_queue_has_freed(const struct dtv_v3d_queue *q);
++struct dtv_v3d_queue_bo *dtv_v3d_queue_freed_bo(struct dtv_v3d_queue *q);
++
++/* What a waiter waits for. */
++bool dtv_v3d_queue_conn_ended(const struct dtv_v3d_queue_conn *conn, uint64_t seq); /* conn's up to seq */
++bool dtv_v3d_queue_job_ended(const struct dtv_v3d_queue *q, uint64_t seq);          /* that one */
++bool dtv_v3d_queue_all_ended(const struct dtv_v3d_queue *q, uint64_t seq);          /* anybody's up to seq */
++/* Anybody's up to seq that name key.  Not the last of them alone: it may be dropped with its
++ * connection while an earlier one, of another connection, has not run yet. */
++bool dtv_v3d_queue_key_ended(const struct dtv_v3d_queue *q, uint32_t key, uint64_t seq);
++
++/* The status of the first job of conn that failed since the last call, or 0. */
++int dtv_v3d_queue_take_error(struct dtv_v3d_queue_conn *conn);
++
++/* A present wants the GPU between two jobs: no job is picked until it lets go. */
++void dtv_v3d_queue_hold(struct dtv_v3d_queue *q);
++void dtv_v3d_queue_let_go(struct dtv_v3d_queue *q);
++
++struct dtv_v3d_queue_stats dtv_v3d_queue_take_stats(struct dtv_v3d_queue *q);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_V3D_QUEUE_H */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index a979b81..72f75f3 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -13,6 +13,7 @@ iokit/Kernel/arm/DtvWatchdog.cpp                               optional iokitcpp
+ iokit/Kernel/arm/DtvSurface.cpp                               optional iokitcpp
+ iokit/Kernel/arm/dtv_v3d_hw.c                                  optional iokitcpp
+ iokit/Kernel/arm/DtvV3D.cpp                                    optional iokitcpp
++iokit/Kernel/arm/dtv_v3d_queue.c                               optional iokitcpp
+ iokit/Kernel/arm/DtvAccelerator.cpp                            optional iokitcpp
+ iokit/Kernel/arm/DtvPCIe.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/dtv_pcie_brcm.c                               optional iokitcpp
+-- 
+2.52.0
+

@@ -19,7 +19,8 @@
  *     in that space is returned at creation, as Linux does;
  *   - a submission is synchronous: the call returns when the render of the
  *     job is done (or failed, or timed out), so a sync object of the library
- *     is always signalled and the wait for a BO returns at once;
+ *     is always signalled and the wait for a BO returns at once (the macOS
+ *     route may also queue it: see DTV_V3D_SEL_SUBMIT_CL_QUEUED);
  *   - the memory of a BO is mapped into the caller with
  *     IOConnectMapMemory64(connection, handle, mach_task_self(), ...): the
  *     memory type of the mapping is the handle of the BO;
@@ -75,7 +76,10 @@ enum dtv_v3d_selector {
 	 * handles are ignored; a pointer that cannot be read is kIOReturnBadArgument. */
 	DTV_V3D_SEL_SUBMIT_CL = 5,
 	/* in and out: struct drm_v3d_wait_bo. Returns at once (submissions are
-	 * synchronous). */
+	 * synchronous). With the job queue (below) it waits for the last job
+	 * queued that names the BO, or by anybody the surface it is: at most
+	 * timeout_ns (0: a poll), then kIOReturnTimeout, "still busy". It never
+	 * reports a job that failed: DTV_V3D_SEL_WAIT_SEQ does. */
 	DTV_V3D_SEL_WAIT_BO = 6,
 	/* out: struct dtv_v3d_fb. The framebuffer of the loader as a BO; the
 	 * same handle is returned to every caller, and it is never freed. */
@@ -97,6 +101,32 @@ enum dtv_v3d_selector {
 	 * answers kIOReturnUnsupported, which is also what a kernel without this
 	 * selector answers. */
 	DTV_V3D_SEL_SUBMIT_CSD = 9,
+	/*
+	 * The job queue, on a kernel of the macOS route under the boot argument
+	 * dtvgpu_queue=1; every other one answers these three kIOReturnUnsupported
+	 * (or kIOReturnBadArgument), and the library then uses 5 and 9.
+	 *
+	 * in: struct drm_v3d_submit_cl; out: one scalar, the number of the job,
+	 * above 0 and rising over the whole service. Returns once the job is
+	 * queued: bo_handles is read before. Sleeps while the queue is full.
+	 * The jobs of a connection run in the order of their submission; jobs of
+	 * several connections that name the same surface, in that order too. A BO
+	 * may be freed at once: it goes when the jobs queued before have ended.
+	 */
+	DTV_V3D_SEL_SUBMIT_CL_QUEUED = 10,
+	/* The same with struct drm_v3d_submit_csd. */
+	DTV_V3D_SEL_SUBMIT_CSD_QUEUED = 11,
+	/*
+	 * two scalars in: the number of a job, and a time in nanoseconds (0: a
+	 * poll). kIOReturnSuccess when every job this connection had queued up to
+	 * that number has ended; kIOReturnTimeout when not in that time. A job of
+	 * the connection that failed is reported once, by the first of this call
+	 * and the synchronous submissions that finds what it waits for ended:
+	 * kIOReturnIOError, whatever the failure was (the kernel's log has it).
+	 * Several failed since the last report are one. The number 0 is the
+	 * probe: kIOReturnSuccess when the queue is on, and no report.
+	 */
+	DTV_V3D_SEL_WAIT_SEQ = 12,
 	DTV_V3D_SEL_COUNT
 };
 

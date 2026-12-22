@@ -1,0 +1,27 @@
+# webrelay allow list -- the night of 2026-12-21/22 (task n3-relay).
+# One name per line; '#' starts a comment; blank lines are ignored.
+# "example.com" is that name only; ".wikipedia.org" is that domain and every
+# name under it.  Apple's own names are refused by the relay itself, even if
+# they were listed here, before this list is even read.
+example.com
+.wikipedia.org
+.wikimedia.org
+.mediawiki.org
+.python.org
+.kernel.org
+.debian.org
+.raspberrypi.com
+.mozilla.org
+.w3.org
+.gnu.org
+news.ycombinator.com
+.openstreetmap.org
+.github.com
+.githubassets.com
+.githubusercontent.com
+.badssl.com
+.iana.org
+# scripts and fonts that python.org and raspberrypi.com ask for (refused in the relay's log, 2026-12-21)
+ajax.googleapis.com
+fonts.googleapis.com
+fonts.gstatic.com

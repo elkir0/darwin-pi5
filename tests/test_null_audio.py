@@ -1,4 +1,11 @@
-"""Host build and runtime verification for tools/audio/null (DtvNullAudio.driver)."""
+"""Host build and runtime verification for tools/audio/null (DtvNullAudio.driver).
+
+The harness (tests/null_audio_host.c) loads the host-arch bundle in-process with dlopen and
+drives the choice monitor of tools/audio/common/dtv_audio_choice.c over a fake platform: both
+published states, the change between them, a hide while IO runs (the device must stay listed
+until the host's StopIO and PerformDeviceConfigurationChange), the bounded re-checks, and a
+refused read.  Nothing is installed and no coreaudiod is talked to.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +19,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 BUILD_SCRIPT = ROOT / "tools" / "audio" / "null" / "build.sh"
 HARNESS_SRC = ROOT / "tests" / "null_audio_host.c"
+COMMON_DIR = ROOT / "tools" / "audio" / "common"
 ARM64E_BUNDLE = ROOT / "build" / "audio" / "DtvNullAudio.driver"
 HOST_BUNDLE = ROOT / "build" / "audio-host" / "DtvNullAudio.driver"
 
@@ -54,6 +62,7 @@ def test_null_audio_build_and_host_harness(tmp_path: Path) -> None:
         "-Wall",
         "-Wextra",
         "-Werror",
+        f"-I{COMMON_DIR}",
         str(HARNESS_SRC),
         "-framework",
         "CoreFoundation",
@@ -69,12 +78,23 @@ def test_null_audio_build_and_host_harness(tmp_path: Path) -> None:
         "ok dlopen",
         "ok factory",
         "ok initialize",
-        "ok device_list count=1",
+        "ok timers 1,2,5,10,30",
+        "ok lists published at start",
         "ok device_name=Raspberry Pi Null Audio",
         "ok device_uid=org.darwin-pi5.audio.null:output",
         "ok nominal_rate=48000",
         "ok stream_format channels=2 bits=32 rate=48000",
         "ok clock ",
         "ok io_stop",
+        "ok hide requested while IO runs",
+        "ok lists published while IO runs",
+        "ok still published after StopIO",
+        "ok hidden after perform",
+        "ok lists hidden after perform",
+        "ok start_io refused when hidden",
+        "ok published on re-check",
+        "ok bounded re-checks",
+        "ok hidden at once when idle",
+        "ok refusal fails safe",
     ):
         assert any(line.startswith(expected) for line in lines), (expected, lines)

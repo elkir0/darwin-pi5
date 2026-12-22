@@ -1,0 +1,12 @@
+# sites.txt — the URLs the soak opens in Safari, two per round, rotating (soak.sh SITES).
+# One URL per line; empty lines and lines starting with '#' are skipped.
+# Edit this list for the night. A site that does not show is logged site-fail and is NOT a
+# fault of macOS (the bench's network may be gone); the run must survive that.
+https://en.wikipedia.org/wiki/Raspberry_Pi
+https://www.openstreetmap.org/#map=12/52.20/0.12
+https://developer.mozilla.org/en-US/docs/Web/JavaScript
+https://www.debian.org/
+https://news.ycombinator.com/
+https://www.w3.org/
+https://www.raspberrypi.com/products/raspberry-pi-5/
+https://www.python.org/

@@ -2858,12 +2858,19 @@ static void scan_log_table(struct dtv_cyw43455 *w)
 }
 
 /* Logs the results of a scan that just ended: each BSS on one line, its OUI's three bytes, its
- * channel, its RSSI and its security; the network's name by its length only. */
+ * channel, its RSSI and its security; the network's name by its length only.  Under dtvquiet=1
+ * (w->quiet, set by the shell) none of that is printed: one line per scan with the count
+ * remains, which scan_log_table already prints — the OUI and the name's length of a
+ * neighbour's network are personal data. */
 static void scan_log_results(struct dtv_cyw43455 *w)
 {
 	static const char *const security_names[] = {
 	    "open", "WEP", "WPA", "WEP+WPA", "WPA2/WPA3", "WEP+RSN", "WPA+RSN", "WEP+WPA+RSN"};
 
+	if (w->quiet) {
+		scan_log_table(w);
+		return;
+	}
 	logv(w, "escan complete (status=%u, reports=%u, refused=%u)", w->scan_status,
 	     w->scan_reports, w->stats.scan_invalid);
 	scan_log_table(w);

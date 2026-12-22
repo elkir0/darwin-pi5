@@ -196,6 +196,32 @@ static void build_fixture_b(uint8_t out[128])
 }
 
 /*
+ * A minimal base block announcing one extension, for the audio variants of
+ * test_takes_lpcm48: the caller fills out+128 (a CTA-861 extension) and fixes its checksum.
+ */
+static void build_audio_base(uint8_t out[256])
+{
+	uint8_t *b = out;
+
+	memset(out, 0, 256u);
+	put_header(b);
+	put_mfg(b, "TST");
+	b[18] = 1u;
+	b[19] = 4u;
+	put_dtd(b + 54, 14850u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, 0x1eu);
+	b[126] = 1u;
+	fix_checksum(b);
+}
+
+/* One short audio descriptor, 3 bytes (CTA-861): format, channels, rate mask, depths. */
+static void put_sad(uint8_t *x, uint8_t format, uint8_t channels, uint8_t rates, uint8_t depths)
+{
+	x[0] = (uint8_t)((format << 3) | (channels - 1u));
+	x[1] = rates;
+	x[2] = depths;
+}
+
+/*
  * A fixture that overflows the mode list: four base DTDs, every established bit, eight
  * standard timings, and an extension whose video data blocks carry every VIC the table
  * covers (1..64, 93..107, 117, 118).
@@ -602,6 +628,94 @@ static void test_parse_dvi_monitor(void)
 	}
 }
 
+static void test_takes_lpcm48(void)
+{
+	uint8_t edid[256];
+	struct dtv_edid_info info;
+
+	/* The PiKVM-like HDMI monitor of fixture (a): basic audio and an LPCM 48 kHz
+	 * descriptor. */
+	build_fixture_a(edid);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(dtv_edid_takes_lpcm48(&info));
+
+	/* A DVI monitor without extension: no audio at all. */
+	build_fixture_b(edid);
+	CHECK(dtv_edid_parse(edid, 128u, &info));
+	CHECK(!dtv_edid_takes_lpcm48(&info));
+
+	/* An extension without audio: a video data block only, no basic audio bit. */
+	build_audio_base(edid);
+	edid[128] = 0x02u;
+	edid[129] = 0x03u;
+	edid[130] = 0u;	   /* no DTDs: the collection runs to byte 127 */
+	edid[131] = 0u;	   /* no basic audio */
+	edid[132] = 0x41u; /* video data block, 1 byte */
+	edid[133] = 0x04u; /* VIC 4 */
+	fix_checksum(edid + 128);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(info.blocks == 2u);
+	CHECK(!info.basic_audio && info.audio_count == 0u);
+	CHECK(!dtv_edid_takes_lpcm48(&info));
+
+	/* Descriptors without 48 kHz: LPCM 2 channels at 32 and 44.1 kHz only. */
+	build_audio_base(edid);
+	edid[128] = 0x02u;
+	edid[129] = 0x03u;
+	edid[130] = 0u;
+	edid[131] = 0u;
+	edid[132] = 0x23u; /* audio data block, 3 bytes */
+	put_sad(edid + 133, 1u, 2u, DTV_EDID_SR_32 | DTV_EDID_SR_44_1, 0x07u);
+	fix_checksum(edid + 128);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(info.audio_count == 1u);
+	CHECK(!dtv_edid_takes_lpcm48(&info));
+
+	/* The basic audio bit alone, no descriptor: 2-channel LPCM at 48 kHz by definition. */
+	build_audio_base(edid);
+	edid[128] = 0x02u;
+	edid[129] = 0x03u;
+	edid[130] = 0u;
+	edid[131] = 0x40u; /* basic audio */
+	fix_checksum(edid + 128);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(info.basic_audio && info.audio_count == 0u);
+	CHECK(dtv_edid_takes_lpcm48(&info));
+
+	/* A non-LPCM descriptor carrying 48 kHz (format 2, AC-3) is not LPCM. */
+	build_audio_base(edid);
+	edid[128] = 0x02u;
+	edid[129] = 0x03u;
+	edid[130] = 0u;
+	edid[131] = 0u;
+	edid[132] = 0x23u;
+	put_sad(edid + 133, 2u, 2u, DTV_EDID_SR_48, 0x00u);
+	fix_checksum(edid + 128);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(info.audio_count == 1u && info.audio[0].format_code == 2u);
+	CHECK(!dtv_edid_takes_lpcm48(&info));
+
+	/* An LPCM descriptor with 48 kHz and no basic audio bit: true all the same. */
+	build_audio_base(edid);
+	edid[128] = 0x02u;
+	edid[129] = 0x03u;
+	edid[130] = 0u;
+	edid[131] = 0u;
+	edid[132] = 0x23u;
+	put_sad(edid + 133, 1u, 2u, DTV_EDID_SR_48, 0x07u);
+	fix_checksum(edid + 128);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(!info.basic_audio && info.audio_count == 1u);
+	CHECK(dtv_edid_takes_lpcm48(&info));
+
+	/* A refused EDID carries no audio, and NULL is refused. */
+	build_fixture_b(edid);
+	edid[20] ^= 0xffu;
+	CHECK(!dtv_edid_parse(edid, 128u, &info));
+	CHECK(!dtv_edid_takes_lpcm48(&info));
+	CHECK(!dtv_edid_takes_lpcm48(NULL));
+}
+
 static void test_parse_refuses_a_bad_checksum(void)
 {
 	uint8_t edid[128];
@@ -980,6 +1094,7 @@ int main(void)
 {
 	test_parse_hdmi_monitor();
 	test_parse_dvi_monitor();
+	test_takes_lpcm48();
 	test_parse_refuses_a_bad_checksum();
 	test_parse_refuses_a_bad_header();
 	test_established_timings_bits();

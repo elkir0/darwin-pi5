@@ -26,6 +26,17 @@ int dtvdrm_open(void);
 /* Close the DtvV3D user client associated with fd. Returns 0 or -1 on error. */
 int dtvdrm_close(int fd);
 
+/*
+ * A duplicate of the fd is about to be closed by its owner (Mesa's screen): its number may
+ * then name another file, and dtvdrm no longer takes it for the connection's without
+ * looking. Never needed for the fd of dtvdrm_open(), which dtvdrm_close() closes.
+ */
+void dtvdrm_forget_fd(int fd);
+
+/* 1 when the kernel queues this connection's jobs (dtvgpu_queue=1) and a submission returns
+ * before its job has ended; 0 when it returns after. */
+int dtvdrm_queued(int fd);
+
 /* Query DTV_V3D_SEL_VERSION from the kernel driver. Returns 0 or -1 on error. */
 int dtvdrm_get_version(int fd, uint32_t *version_out);
 
@@ -45,8 +56,11 @@ int dtvdrm_surface_import_unsupported(void);
  * The GPU's totals since the process started, for a caller's per-second line
  * (dtvmetal_stats in the Metal plug-in, rwa_gpu_stats in libdtv-air): how many
  * SUBMIT_CL and SUBMIT_CSD calls reached the kernel, how many of them failed, and
- * the nanoseconds spent inside each kind's kernel call. The kernel driver is
- * synchronous, so that time is the GPU's, waiting included.
+ * the nanoseconds spent inside each kind's kernel call. On a kernel without the job
+ * queue a submission returns when its job has ended, so that time is the GPU's, waiting
+ * included. With it (dtvgpu_queue=1) it is the time to queue the jobs, the waits for them
+ * are among the other calls, and a job that failed counts in cl_failed when a wait is
+ * told, whatever its kind.
  *
  * The appended fields are every OTHER kernel call, timed the same way so that the
  * line can name all of the processor's time in the kernel: the BOs created (count,

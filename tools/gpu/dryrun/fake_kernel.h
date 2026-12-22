@@ -17,4 +17,34 @@ unsigned rwa_dryrun_draw_jobs(void);
 /* The submissions refused so far, each with a line on stderr. */
 unsigned rwa_dryrun_faults(void);
 
+/* With a queue (DTV_FAKE_QUEUE): the jobs queued so far, */
+unsigned rwa_dryrun_jobs(void);
+
+/* the waits for one that reached the kernel (not the polls), */
+unsigned rwa_dryrun_waits(void);
+
+/* and the n-th job from now on fails: its first waiter is told. */
+void rwa_dryrun_fail(unsigned n);
+
+/* Whether the jobs queued from now on only read the BO mapped at `map`, so that the processor
+ * may read it meanwhile. Until this says so, a job is taken to write all its BOs. */
+void rwa_dryrun_only_read(const void *map, int only_read);
+
+/*
+ * An IOSurface the kernel imports from now on: its ID, its memory and how to read its seed. A job
+ * that names it fills it with `fill`, as a GPU that copies an image into it. The caches are kept
+ * account of as DtvV3D does (dtv_v3d_import_*, dtv_v3d_hw.c): after rwa_dryrun_surface_wrote(),
+ * the processor's lines are dirty until a job that the kernel cleans them for, and a job it does
+ * not clean them for is a fault, since they could land on what the GPU wrote. With no memory the
+ * surface is imported no more (IDs are used again), and with the same memory only `fill` changes.
+ */
+void rwa_dryrun_surface(unsigned id, void *memory, unsigned long long size,
+			unsigned (*seed)(unsigned id), unsigned char fill);
+void rwa_dryrun_surface_wrote(unsigned id);
+
+/* The surfaces imported and not freed, the calls that imported one, and the jobs that named one. */
+unsigned rwa_dryrun_surfaces_held(void);
+unsigned rwa_dryrun_imports(void);
+unsigned rwa_dryrun_surface_jobs(void);
+
 #endif /* DTV_FAKE_KERNEL_H */

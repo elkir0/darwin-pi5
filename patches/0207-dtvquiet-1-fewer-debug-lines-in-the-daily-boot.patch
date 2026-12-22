@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 21 Dec 2026 23:43:41 -0400
+Subject: [PATCH 207/207] osfmk: dtvquiet=1, fewer debug lines in the daily boot
+
+One boot argument, off by default: without it every line stays exactly as
+today.  With it the frequent debug lines of the desktop boot are counted
+instead of all printed (7,800 serial lines in one 12-minute boot):
+
+- dtv aks (iokit/Kernel/arm/DtvKeyStore.cpp): the first 8 calls keep their
+  line, then one totals line at each power of two of the calls (16, 32, ...,
+  1024, 2048, ...) with the total and the last caller; a call that returns an
+  error whose (selector, result) pair was never seen always keeps its line
+  (a fixed table of 16 pairs, no allocation); kIOReturnSuccess and a repeated
+  pair stay quiet.
+- dtv quarantine (security/mac_dtv_quarantine.c): the report every 256
+  answers keeps its first 8 lines, then prints at the powers of two.
+- "triggered unnest" and "shared_region: ... owned by uid"
+  (bsd/vm/vm_unix.c): the first 8 lines, then silent.
+- The kext reads the argument itself (PE_parse_boot_argn in DtvWiFi.cpp and
+  DtvMobileFramebuffer.cpp, given to the pure cores as config, never a kernel
+  call in a core): a Wi-Fi scan logs one line with the count and no bss line,
+  and the swap/present lines keep the first 8 then the powers of two.  (The
+  kext half of this change lives in the darwin-pi5 worktree, not in this
+  patch.)
+
+Never quieted: panics, "dtv crash:" lines, GPU faults, launchd lines, jetsam,
+I/O errors, thermal and clock lines, driver start lines.
+
+The decision functions are pure C in osfmk/kern/dtv_quiet.h (no kernel
+header), included as <kern/dtv_quiet.h> by bsd, security and iokit, and
+compiled on the host by tests/test_dtv_quiet.py over tests/dtv_quiet_host.c
+(the first-8 bound, the powers of two, the new-pair rule, the table full,
+four threads under ThreadSanitizer).  dtv_quiet() itself reads the argument
+once, in osfmk/kern/dtv_quiet.c, compiled in every variant: the call sites
+sit in shared files (bsd/vm/vm_unix.c) and in BCM2712-only code
+(DtvKeyStore.cpp), and the argument is simply never passed on the other
+routes.
+
+Safe on four cores: every word several cores touch is __atomic only; the
+counters are fetch-adds, so the totals are exact; the pair table is 16 fixed
+64-bit words, 0 meaning free, otherwise (selector << 32) | result, claimed by
+a compare-exchange on the first free word — a call prints only when its own
+compare-exchange won and the loser re-scans and finds the word, so a pair is
+printed once even when two cores see it new at the same time; when no word is
+free the pair is treated as new and printed, so an error is never lost for
+want of a slot.  No allocation, no lock, bounded work per call.
+
+Hand-written header over `git diff` (the change is not committed here);
+re-export with `git format-patch -1 --stdout` when committing.
+---
+ bsd/vm/vm_unix.c                 |  19 +++-
+ iokit/Kernel/arm/DtvKeyStore.cpp |  28 +++++-
+ osfmk/conf/files                 |   1 +
+ osfmk/kern/dtv_quiet.c           |  42 +++++++++
+ osfmk/kern/dtv_quiet.h           | 185 +++++++++++++++++++++++++++++++++++++++
+ security/mac_dtv_quarantine.c    |   6 +-
+ 6 files changed, 274 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index ff4aa5f..b3d272b 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -44,6 +44,7 @@
+ #include <kern/debug.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <kern/extmod_statistics.h>
++#include "../../osfmk/kern/dtv_quiet.h" /* dtvquiet=1: the unnest and shared_region lines of this file */
+ #include <mach/mach_traps.h>
+ #include <mach/port.h>
+ #include <mach/sdt.h>
+@@ -811,6 +812,11 @@ SYSCTL_PROC(_vm, OID_AUTO, enforce_shared_cache_dir, CTLTYPE_INT | CTLFLAG_RW |
+ static int64_t last_unnest_log_time = 0;
+ static int shared_region_unnest_log_count = 0;
+ 
++/* dtvquiet=1 (osfmk/kern/dtv_quiet.c): the "triggered unnest" lines and the "owned by uid"
++ * lines of this file — the first 8 of each still print, then silent. */
++static struct dtv_quiet_count dtv_unnest_quiet_count;
++static struct dtv_quiet_count dtv_shared_region_uid_quiet_count;
++
+ void
+ log_unnest_badness(
+ 	vm_map_t        m,
+@@ -853,11 +859,13 @@ log_unnest_badness(
+ 	    vm_map_offset_t, s,
+ 	    vm_map_offset_t, e,
+ 	    vm_map_offset_t, lowest_unnestable_addr);
++	if (!dtv_quiet() || dtv_quiet_first_event(&dtv_unnest_quiet_count)) {
+ #if defined(__x86_64__)
+-	printf("%s[%d] triggered unnest of range 0x%qx->0x%qx of DYLD shared region in VM map %p. While not abnormal for debuggers, this increases system memory footprint until the target exits.\n", current_proc()->p_comm, proc_getpid(current_proc()), (uint64_t)s, (uint64_t)e, (void *) VM_KERNEL_ADDRPERM(m));
++		printf("%s[%d] triggered unnest of range 0x%qx->0x%qx of DYLD shared region in VM map %p. While not abnormal for debuggers, this increases system memory footprint until the target exits.\n", current_proc()->p_comm, proc_getpid(current_proc()), (uint64_t)s, (uint64_t)e, (void *) VM_KERNEL_ADDRPERM(m));
+ #else
+-	printf("%s[%d] triggered unnest of range 0x%qx->0x%qx of DYLD shared region in VM map %p. While not abnormal for debuggers, this increases system memory footprint almost permanently (until the shared region is re-slid).\n", current_proc()->p_comm, proc_getpid(current_proc()), (uint64_t)s, (uint64_t)e, (void *) VM_KERNEL_ADDRPERM(m));
++		printf("%s[%d] triggered unnest of range 0x%qx->0x%qx of DYLD shared region in VM map %p. While not abnormal for debuggers, this increases system memory footprint almost permanently (until the shared region is re-slid).\n", current_proc()->p_comm, proc_getpid(current_proc()), (uint64_t)s, (uint64_t)e, (void *) VM_KERNEL_ADDRPERM(m));
+ #endif
++	}
+ }
+ 
+ uint64_t
+@@ -1666,8 +1674,11 @@ root_check:
+ 			 * account of root's is at hand to make the cache root's.  Nothing
+ 			 * is left to protect: no root device is authenticated here.
+ 			 */
+-			printf("shared_region: '%s' is owned by uid %d, not by root: taken anyway on this board\n",
+-			    srfmp->vp->v_name ? srfmp->vp->v_name : "?", va.va_uid);
++			if (!dtv_quiet() ||
++			    dtv_quiet_first_event(&dtv_shared_region_uid_quiet_count)) {
++				printf("shared_region: '%s' is owned by uid %d, not by root: taken anyway on this board\n",
++				    srfmp->vp->v_name ? srfmp->vp->v_name : "?", va.va_uid);
++			}
+ #else
+ 			SHARED_REGION_TRACE_ERROR(
+ 				("shared_region: %p [%d(%s)] map(%p:'%s'): "
+diff --git a/iokit/Kernel/arm/DtvKeyStore.cpp b/iokit/Kernel/arm/DtvKeyStore.cpp
+index e552a6c..9863242 100644
+--- a/iokit/Kernel/arm/DtvKeyStore.cpp
++++ b/iokit/Kernel/arm/DtvKeyStore.cpp
+@@ -39,6 +39,8 @@
+ #include <string.h>
+ #include <sys/proc.h>
+ 
++#include "../../../osfmk/kern/dtv_quiet.h" /* dtvquiet=1: the log at the end of externalMethod */
++
+ /* libaks selectors (AppleKeyStore.framework and keybagd, tvOS 16.6). */
+ enum {
+ 	kDtvAksOpen = 0,
+@@ -67,6 +69,11 @@ enum {
+ /* The system (device) bag handle. */
+ #define DTV_AKS_SYSTEM_HANDLE 0
+ 
++/* dtvquiet=1 (osfmk/kern/dtv_quiet.c): the calls seen, and the (selector, result) pairs of
++ * the errors already printed, for the log at the end of externalMethod. */
++static struct dtv_quiet_count dtv_aks_quiet_count;
++static struct dtv_quiet_pairs dtv_aks_quiet_pairs;
++
+ /*
+  * aks lock state bits (aks_get_lock_state): bit 2 is "unlocked since boot"
+  * (MobileKeyBag MKBDeviceUnlockedSinceBoot); clear lock bits = unlocked.
+@@ -268,8 +275,25 @@ IOReturn DtvKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMeth
+ 
+ 	char caller[32];
+ 	proc_selfname(caller, sizeof(caller));
+-	IOLog("dtv aks: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", caller, selector, arg0,
+-	      in_scalars, in_struct, out_scalars, out_struct, ret);
++	if (dtv_quiet()) {
++		/* dtvquiet=1: the first 8 calls keep their line, then a totals line at each power
++		 * of two of the calls, and an error whose (selector, result) pair is new keeps its
++		 * line whatever the count. */
++		uint32_t decision =
++		    dtv_quiet_call(&dtv_aks_quiet_count, &dtv_aks_quiet_pairs, selector, ret);
++		if ((decision & DTV_QUIET_LINE) != 0u) {
++			IOLog("dtv aks: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", caller, selector,
++			    arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++		}
++		if ((decision & DTV_QUIET_TOTAL) != 0u) {
++			IOLog("dtv aks: %llu calls, last %s sel %u -> 0x%x (dtvquiet)\n",
++			    __atomic_load_n(&dtv_aks_quiet_count.total, __ATOMIC_RELAXED), caller, selector,
++			    ret);
++		}
++	} else {
++		IOLog("dtv aks: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n", caller, selector, arg0,
++		      in_scalars, in_struct, out_scalars, out_struct, ret);
++	}
+ 	return ret;
+ }
+ #endif /* BCM2712 */
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index b7274d8..bda9235 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -193,6 +193,7 @@ osfmk/kern/syscall_sw.c		standard
+ osfmk/kern/sysdiagnose.c	optional config_sysdiagnose
+ osfmk/kern/task.c			standard
+ osfmk/kern/dtv_permissive.c	standard
++osfmk/kern/dtv_quiet.c	standard
+ osfmk/kern/dtv_kpi_stand_ins.c	standard
+ osfmk/kern/task_policy.c	standard
+ osfmk/kern/task_ref.c		standard
+diff --git a/osfmk/kern/dtv_quiet.c b/osfmk/kern/dtv_quiet.c
+new file mode 100644
+index 0000000..57f56af
+--- /dev/null
++++ b/osfmk/kern/dtv_quiet.c
+@@ -0,0 +1,42 @@
++/*
++ * dtvquiet=1: fewer debug lines in the daily boot, without losing what matters.
++ *
++ * One boot argument, off by default: without it every line stays exactly as today.  With it
++ * the frequent debug lines are counted instead of all printed — the first 8 of each kind
++ * still print, then totals at the powers of two of the count, and an error whose
++ * (selector, result) pair was never seen always prints; panics, "dtv crash:" lines, GPU
++ * faults, launchd lines, jetsam, I/O errors, thermal and clock lines and driver start lines
++ * are never quieted.  The decision functions are pure and live in dtv_quiet.h, which bsd,
++ * security and iokit include and the host tests compile (tests/test_dtv_quiet.py); this file
++ * only reads the argument, once, and says so on the serial.
++ *
++ * Compiled in every variant of the tree, not only the macOS one: the call sites sit in
++ * shared files (bsd/vm/vm_unix.c) and in code guarded by BCM2712 alone (DtvKeyStore.cpp),
++ * and the argument is simply never passed on the other routes.
++ */
++
++#include <mach/boolean.h>
++#include <pexpert/pexpert.h>
++#include <kern/misc_protos.h>
++#include <stdbool.h>
++
++#include <kern/dtv_quiet.h>
++
++static int dtv_quiet_state; /* 0: unread, 1: off, 2: on */
++
++/* Whether the boot asked for dtvquiet=1.  Read once; the line says so on the serial. */
++int
++dtv_quiet(void)
++{
++	if (dtv_quiet_state == 0) {
++		int value = 0;
++
++		dtv_quiet_state =
++		    PE_parse_boot_argn("dtvquiet", &value, sizeof(value)) && value != 0 ? 2 : 1;
++		if (dtv_quiet_state == 2) {
++			printf("dtv: quiet boot (dtvquiet=1): the frequent debug lines are counted, the "
++			       "first 8 of each kind and the errors still print\n");
++		}
++	}
++	return dtv_quiet_state == 2;
++}
+diff --git a/osfmk/kern/dtv_quiet.h b/osfmk/kern/dtv_quiet.h
+new file mode 100644
+index 0000000..6e3dcc5
+--- /dev/null
++++ b/osfmk/kern/dtv_quiet.h
+@@ -0,0 +1,185 @@
++/*
++ * dtvquiet=1: fewer debug lines in the daily boot, without losing what matters.
++ *
++ * The boot argument is read once by dtv_quiet() (dtv_quiet.c); this header carries the pure
++ * decision functions the call sites use, so that the same file is compiled in the kernel
++ * (bsd, security, iokit) and on the host (tests/dtv_quiet_host.c, run by
++ * tests/test_dtv_quiet.py).  No kernel header is included here: only <stdbool.h> and
++ * <stdint.h>, and the compiler's __atomic builtins for the words several cores touch.
++ *
++ * Without the argument nothing changes: every call site keeps today's line exactly.  With
++ * it, per kind of line:
++ *   - the first DTV_QUIET_FIRST lines are still printed;
++ *   - then a counted kind prints at the powers of two of its count (dtv_quiet_cadence),
++ *     or goes silent (dtv_quiet_first_event);
++ *   - a call that logs every call (the aks of DtvKeyStore) prints its line for the first
++ *     DTV_QUIET_FIRST calls, a totals line at each power of two beyond them, and its line
++ *     again for an error whose (selector, result) pair was never seen (dtv_quiet_call).
++ *
++ * Never quieted, whatever the argument: panics, "dtv crash:" lines, GPU faults, launchd
++ * lines, jetsam, I/O errors, thermal and clock lines, driver start lines.
++ *
++ * Safe on four cores: every word several cores touch is read and written with the __atomic
++ * builtins only.  The counters are exact (one fetch-add per event).  The pair table is a
++ * fixed array of 64-bit words, 0 meaning free, otherwise (selector << 32) | result; a call
++ * records its pair with a compare-exchange on the first free word and prints only when its
++ * own compare-exchange won, so a pair is printed once even when two cores see it new at the
++ * same time (the loser re-scans and finds the word; words are never freed, so a scan that
++ * saw a word free and loses the race always finds the winner's word on the re-scan).  When
++ * no word is free the pair is treated as new and printed: an error is never lost for want
++ * of a slot.  No allocation, no lock, bounded work per call.
++ */
++
++#ifndef DTV_QUIET_H
++#define DTV_QUIET_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The first lines of each kind that dtvquiet=1 still prints. */
++#define DTV_QUIET_FIRST 8u
++
++/* The bits dtv_quiet_call() answers. */
++#define DTV_QUIET_LINE  0x1u /* the per-call line */
++#define DTV_QUIET_TOTAL 0x2u /* the totals line, at a power of two of the calls */
++
++/* Whether n (1-based) is one of the first DTV_QUIET_FIRST events of a kind. */
++static inline bool
++dtv_quiet_first(uint64_t n)
++{
++	return n >= 1u && n <= DTV_QUIET_FIRST;
++}
++
++/* Whether n is a power of two (1, 2, 4, 8, ...; 0 is not). */
++static inline bool
++dtv_quiet_power_of_two(uint64_t n)
++{
++	return n != 0u && (n & (n - 1u)) == 0u;
++}
++
++/* The cadence of a counted kind under dtvquiet: the first DTV_QUIET_FIRST events, then the
++ * powers of two of the count. */
++static inline bool
++dtv_quiet_cadence(uint64_t n)
++{
++	return dtv_quiet_first(n) || dtv_quiet_power_of_two(n);
++}
++
++/* A counter of one kind of event. */
++struct dtv_quiet_count {
++	uint64_t total; /* events seen, __atomic only */
++};
++
++/* Counts one event and answers whether its line is printed under dtvquiet (the cadence). */
++static inline bool
++dtv_quiet_count_event(struct dtv_quiet_count *c)
++{
++	uint64_t n = __atomic_add_fetch(&c->total, 1u, __ATOMIC_RELAXED);
++
++	return dtv_quiet_cadence(n);
++}
++
++/* Counts one event and answers whether it is one of the first DTV_QUIET_FIRST (then silent). */
++static inline bool
++dtv_quiet_first_event(struct dtv_quiet_count *c)
++{
++	uint64_t n = __atomic_add_fetch(&c->total, 1u, __ATOMIC_RELAXED);
++
++	return dtv_quiet_first(n);
++}
++
++/*
++ * The (selector, result) pairs of the errors already printed: a small fixed table, no
++ * allocation.  Each word is 0 (free) or (selector << 32) | (uint32_t)result; result is
++ * never 0 (kIOReturnSuccess is not an error and is never recorded), so a nonzero word
++ * always names a pair.
++ */
++#define DTV_QUIET_PAIRS_MAX 16u
++
++struct dtv_quiet_pairs {
++	uint64_t word[DTV_QUIET_PAIRS_MAX]; /* __atomic only */
++};
++
++/*
++ * Records the pair and answers true when this call recorded it (the caller prints the
++ * line), false when the table already held it.  result 0 is never recorded (false).
++ * When no word is free the pair is treated as new (true): an error is never lost for
++ * want of a slot.  Safe on several cores: loads are acquire, the compare-exchange that
++ * claims a free word is acq_rel, and a call that lost the race re-scans before it
++ * answers, so a pair is recorded once.
++ */
++static inline bool
++dtv_quiet_pair_new(struct dtv_quiet_pairs *t, uint32_t selector, int32_t result)
++{
++	uint64_t word;
++	uint64_t expected;
++	unsigned attempt;
++
++	if (result == 0) {
++		return false;
++	}
++	word = ((uint64_t)selector << 32) | (uint64_t)(uint32_t)result;
++	for (attempt = 0; attempt < 2u * DTV_QUIET_PAIRS_MAX; attempt++) {
++		bool full = true;
++
++		for (unsigned i = 0; i < DTV_QUIET_PAIRS_MAX; i++) {
++			uint64_t seen = __atomic_load_n(&t->word[i], __ATOMIC_ACQUIRE);
++
++			if (seen == word) {
++				return false; /* already recorded: quiet */
++			}
++			if (seen != 0u) {
++				continue;
++			}
++			full = false;
++			expected = 0u;
++			if (__atomic_compare_exchange_n(&t->word[i], &expected, word, false,
++			    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++				return true; /* recorded by this call: print */
++			}
++			break; /* another core took the word: scan again from the top */
++		}
++		if (full) {
++			return true; /* the table is full: print, an error is never lost */
++		}
++	}
++	return true; /* contended past the bound: print */
++}
++
++/*
++ * The decision for one call of a kind that logs every call: the per-call line for the
++ * first DTV_QUIET_FIRST calls, the totals line at each power of two beyond them, and the
++ * per-call line for an error (result != 0) whose (selector, result) pair the table has
++ * never seen — the errors of the first calls record their pair too, so a pair repeated
++ * after them stays quiet.
++ */
++static inline uint32_t
++dtv_quiet_call(struct dtv_quiet_count *count, struct dtv_quiet_pairs *pairs, uint32_t selector,
++    int32_t result)
++{
++	uint64_t n = __atomic_add_fetch(&count->total, 1u, __ATOMIC_RELAXED);
++	uint32_t decision = 0u;
++
++	if (dtv_quiet_first(n)) {
++		decision |= DTV_QUIET_LINE;
++	} else if (dtv_quiet_power_of_two(n)) {
++		decision |= DTV_QUIET_TOTAL;
++	}
++	if (result != 0 && dtv_quiet_pair_new(pairs, selector, result)) {
++		decision |= DTV_QUIET_LINE;
++	}
++	return decision;
++}
++
++/* Kernel only, dtv_quiet.c: whether dtvquiet=1 is on the boot command line, read once. */
++int dtv_quiet(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* DTV_QUIET_H */
+diff --git a/security/mac_dtv_quarantine.c b/security/mac_dtv_quarantine.c
+index e5bf815..b5c23e6 100644
+--- a/security/mac_dtv_quarantine.c
++++ b/security/mac_dtv_quarantine.c
+@@ -45,6 +45,7 @@
+ #include <sys/errno.h>
+ #include <kern/startup.h>
+ #include <kern/task.h>
++#include "../osfmk/kern/dtv_quiet.h" /* dtvquiet=1: the report lines of dtv_quarantine_self_answered */
+ #include <mach/message.h>
+ #include <os/atomic_private.h>
+ #include <security/mac_internal.h>
+@@ -92,6 +93,8 @@ static uint64_t dtv_quarantine_seen[4];      /* the calls 0-255 already printed
+ 
+ static int dtv_quarantine_self_announced;
+ static uint64_t dtv_quarantine_self_count[2];   /* [0] call 180, [1] call 182 */
++/* dtvquiet=1: the report lines considered, so the first 8 print and then the powers of two. */
++static struct dtv_quiet_count dtv_quarantine_self_reports;
+ 
+ static void
+ dtv_quarantine_self_answered(int which)
+@@ -106,7 +109,8 @@ dtv_quarantine_self_answered(int which)
+ 	n180 = os_atomic_load(&dtv_quarantine_self_count[0], relaxed);
+ 	n182 = os_atomic_load(&dtv_quarantine_self_count[1], relaxed);
+ 	answered = n180 + n182;
+-	if (answered % DTV_QTN_SELF_REPORT_EVERY == 0) {
++	if (answered % DTV_QTN_SELF_REPORT_EVERY == 0 &&
++	    (!dtv_quiet() || dtv_quiet_count_event(&dtv_quarantine_self_reports))) {
+ 		printf("dtv quarantine: responsibility answered self %llu times (op 180 %llu, op 182 %llu)\n",
+ 		    answered, n180, n182);
+ 	}

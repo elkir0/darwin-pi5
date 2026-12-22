@@ -14,6 +14,10 @@ error mapping, and the submission statistics of ``dtvdrm_get_stats()`` (SUBMIT_C
 and SUBMIT_CSD calls, failures, and the nanoseconds inside the kernel call), plus
 the kernel-call totals beside them: the BOs created (with their bytes), mapped and
 closed, and every other kernel call together, succeeding and failing.
+
+``tests/dtvdrm_queue_host.c`` does the same over a fake kernel that has the job queue
+(``dtvgpu_queue=1``): which waits ask the kernel and which do not, the sync objects, the
+failure of a job told once, the wait for memory; then four threads under ThreadSanitizer.
 """
 
 from __future__ import annotations
@@ -33,6 +37,7 @@ DTVDRM_SRC = DTVDRM_DIR / "dtvdrm.c"
 ABI_HEADER = DTVDRM_DIR / "dtv_v3d_abi.h"
 MESA_UAPI = ROOT / "third_party" / "mesa" / "include" / "drm-uapi"
 HOST_SOURCE = ROOT / "tests" / "dtvdrm_host.c"
+QUEUE_SOURCE = ROOT / "tests" / "dtvdrm_queue_host.c"
 
 
 def compiler() -> str:
@@ -79,7 +84,10 @@ def test_dtv_v3d_abi_import_surface_layout(tmp_path: Path) -> None:
         '_Static_assert(DTV_V3D_SEL_OPEN_FB == 7, "open fb");\n'
         '_Static_assert(DTV_V3D_SEL_IMPORT_SURFACE == 8, "import");\n'
         '_Static_assert(DTV_V3D_SEL_SUBMIT_CSD == 9, "submit csd");\n'
-        '_Static_assert(DTV_V3D_SEL_COUNT == 10, "count");\n'
+        '_Static_assert(DTV_V3D_SEL_SUBMIT_CL_QUEUED == 10, "submit cl queued");\n'
+        '_Static_assert(DTV_V3D_SEL_SUBMIT_CSD_QUEUED == 11, "submit csd queued");\n'
+        '_Static_assert(DTV_V3D_SEL_WAIT_SEQ == 12, "wait seq");\n'
+        '_Static_assert(DTV_V3D_SEL_COUNT == 13, "count");\n'
         '_Static_assert(sizeof(struct dtv_v3d_import_surface) == 24, "size");\n'
         '_Static_assert(offsetof(struct dtv_v3d_import_surface, surface_id) == 0, "id");\n'
         '_Static_assert(offsetof(struct dtv_v3d_import_surface, handle) == 4, "handle");\n'
@@ -186,6 +194,8 @@ def test_dtvdrm_translation_layer(tmp_path: Path) -> None:
     # The import of a surface and the size of its BO were checked, not skipped.
     passed = {ln.removeprefix("PASS: ") for ln in lines if ln.startswith("PASS: ")}
     for check in (
+        "dtvdrm_open probes the job queue with WAIT_SEQ(0, 0)",
+        "WAIT_BO makes no kernel call when the kernel has no job queue",
         "drmPrimeFDToHandle calls DTV_V3D_SEL_IMPORT_SURFACE",
         "drmPrimeFDToHandle returns the kernel's handle",
         "dtvdrm_bo_size returns the size of the imported surface",
@@ -210,3 +220,37 @@ def test_dtvdrm_translation_layer(tmp_path: Path) -> None:
     # Unsupported ioctl request was called twice; must be logged to stderr once.
     unsupported_lines = [ln for ln in stderr.splitlines() if "unsupported ioctl request" in ln]
     assert len(unsupported_lines) == 1, stderr
+
+
+@pytest.mark.parametrize("sanitizer", ["address,undefined", "thread"])
+def test_dtvdrm_with_the_kernels_job_queue(tmp_path: Path, sanitizer: str) -> None:
+    if platform.system() != "Darwin":
+        pytest.skip("dtvdrm host test requires macOS (CoreFoundation/IOKit headers)")
+    if not (MESA_UAPI / "v3d_drm.h").is_file():
+        pytest.skip("third_party/mesa not fetched: run scripts/fetch-mesa.sh")
+
+    binary = tmp_path / "dtvdrm_queue_host"
+    flags = ["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-DDTVDRM_TEST"]
+    includes = [f"-I{DTVDRM_DIR}", f"-I{MESA_UAPI}"]
+    frameworks = ["-framework", "IOKit", "-framework", "CoreFoundation"]
+    built = subprocess.run(
+        [
+            *(compiler(), *flags, f"-fsanitize={sanitizer}", "-fno-sanitize-recover=all"),
+            *(*includes, str(DTVDRM_SRC), str(QUEUE_SOURCE), *frameworks, "-o", str(binary)),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+
+    args = ["threads"] if sanitizer == "thread" else []
+    ran = subprocess.run(
+        [str(binary), *args], capture_output=True, text=True, check=False, timeout=120
+    )
+    assert ran.returncode == 0, ran.stdout + ran.stderr
+    if args:
+        assert ran.stdout.splitlines()[-1] == "threads: 0 wrong"
+        return
+    match = re.fullmatch(r"(\d+) checks, 0 failed", ran.stdout.splitlines()[-1])
+    assert match is not None and int(match.group(1)) >= 44, ran.stdout

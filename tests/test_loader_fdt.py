@@ -2104,6 +2104,32 @@ def test_the_framebuffer_of_the_bench_as_the_log_holds_it(driver: Driver) -> Non
     assert framebuffer_of_log(driver, spaced) == (1, NETWORK_FB_LINE)
 
 
+@pytest.mark.parametrize(
+    "time",
+    [
+        0x0122410A,
+        0x01220A0A,
+        0x0122410D,
+        0x0122000D,
+        0x01220A0D,
+        0x01224100,
+        0x01220A41,
+        0x01220041,
+    ],
+    ids=hex,
+)
+def test_the_time_of_the_next_record_may_look_like_the_end_of_a_line(
+    driver: Driver, time: int
+) -> None:
+    """The next record begins with the low byte of its time: 0x0A is a newline too
+    (the black screen of 2026-12-22, one boot in 256), 0x0D a carriage return."""
+    log = bootloader_log(
+        log_record(0x0121FF00, b"FB0 " + NETWORK_STATEMENT.encode()),
+        log_record(time, b"after it", 0x00480000),
+    )
+    assert framebuffer_of_log(driver, log) == (1, NETWORK_FB_LINE)
+
+
 UNREADABLE = "a line FB0 the loader cannot read"
 STATEMENTS = [
     pytest.param(CARD_STATEMENT, 1, "0x000000003f800000 1920x1080x16, stride 3840", id="card"),

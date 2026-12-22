@@ -305,6 +305,10 @@ and the linked `build/kexts/DtvGraphics`.
   file that holds a firmware-like list built from Pectin's own words (`tests/dtv_hvs_host.c`),
   and by thirty mutations of the core, twenty-eight of them caught by a check and the two
   others shown to change nothing. **Not run on the Pi 5 yet.**
+- `dtvfbpace=1`: a frame's 1/60 s runs from the end of the frame before, when that is sooner than the start of its own copy.
+  WindowServer begins a frame at the end of the last one; held a whole period more, a frame that took 20 ms to draw was shown
+  every 37 ms. A window moved on the Pi 5: 27 images a second instead of 23, and 50 to 55 with `dtvmetal_gpuout=1`
+  (`m27-hw-120`). A frame that is ready early still waits for the 1/60 s.
 - `dtvfbmodes=1` (with `dtvfbmode=1`, which it needs; off without it): several modes in System Settings > Displays, on an HDMI
   signal that never changes. The table is `dtv_modes.c`'s: the console's own mode (timing ID 0), then 1600x900 (1), 1280x720 (2),
   1440x900 (3), 1280x800 (4) and 1024x768 (5), those larger than the console left out. What is scaled is the picture of each
@@ -321,6 +325,14 @@ and the linked `build/kexts/DtvGraphics`.
   no request of WindowServer's. After Pectin's (MIT, commit `3c57ff2`, `drivers/display/hvs_plane.hpp`); the words are tested on
   the host against those Pectin's own header gives (`tests/dtv_hvs_host.c`, `tests/dtv_modes_host.c`). On the Pi 5: the six sizes
   shown and photographed, each list taken within two or three frames (`m27-hw-109`, `-110`, `-112`).
+- `DtvEdid` (`DtvEdid.cpp` over the core `dtv_edid.c`; `dtvedid=1`, off without it): the
+  monitor's EDID, read once through the firmware and logged. It publishes `DtvEDID` (the raw
+  bytes), `DtvEDIDPreferred` and `DtvEDIDAudio` (OSBoolean, true when the sink takes 2-channel
+  LPCM at 48 kHz -- the core's `dtv_edid_takes_lpcm48()`, published only when the EDID parsed)
+  on the service, and calls `registerService()` in `start()`: without it the service is
+  invisible to user-space matching, and the audio plug-ins read `DtvEDIDAudio` through
+  `IOServiceGetMatchingService` to choose the output device (tools/audio/common). Tested on the
+  host over a fake firmware (`tests/dtv_edid_host.c`).
 - `DtvHdmiAudio` (`DtvHdmiAudio.cpp` over the core `dtv_hdmiaudio.c`; `dtvhdmiaudio=1|2|3`, off without it): the BCM2712's HDMI
   audio -- the MAI block, the audio InfoFrame in packet-RAM slot 4, N/CTS, and DMA40 channel 10 in a self-looping ring. The DMA's
   request line depends on the chip's stepping, which the HVS's revision names: 10 and 17 on C0/C1, 12 and 13 on D0, the bench's
