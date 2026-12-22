@@ -113,6 +113,7 @@
 
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import "glcoreir.h"   /* GLCoreIR -> AIR, for OpenGL-over-Metal's functions (dtvgl=1) */
 #include <mach/mach_time.h>
 #include <pthread.h>              /* rw_thread_say: which thread held the context, which waited (Q183) */
 #include <stdio.h>
@@ -316,6 +317,7 @@ extern kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry
 #include "pages.h"                  /* whether a program's pages changed: their check sum, pure C */
 #include "stats.h"                  /* the per-second counters of dtvmetal_stats=N, pure C */
 #include "heap_account.h"     /* a heap's accounting of its size: the free ranges, pure C */
+#include "stitchable.h"    /* the [[stitchable]] reflection of dtvmetal_ci= (end of file) */
 
 /*
  * ctrace.h decodes a texel by MTLPixelFormat's NUMBER, because it has no Metal headers to read
@@ -487,6 +489,8 @@ static void rw_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)))
 /* and the one method this driver installs into Metal's own function class, whose reason
  * is a measurement and is written where it is done (the end of this file) */
 static void ensure_function_encoder(void);
+static void ensure_stitchable(void);   /* dtvmetal_ci=: the [[stitchable]] reflection */
+static BOOL rw_stitchable_enabled(void);
 
 static void
 rw_print(const char *fmt, ...)
@@ -1327,6 +1331,7 @@ ensure_spi(Class cls)
 	 * installed here for the same reason the protocol is declared here, and the whole of
 	 * why it is installed at all is at the end of this file. */
 	ensure_function_encoder();
+	ensure_stitchable();
 }
 
 #define RW_MAX_BUFFERS 32
@@ -1748,10 +1753,14 @@ rw_surface_plane(IOSurfaceRef surface, size_t plane, struct rw_plane *out)
 	 * its bytes sit in the heap's accounting, and what they account. nil for an ordinary one */
 	DtvMetalHeap *_heap;
 	NSUInteger _heapOffset, _heapSize;
+	/* a view (-newTextureViewWithPixelFormat:...): the texture it views, retained; nil otherwise */
+	DtvMetalTexture *_viewRoot;
 }
 - (instancetype)initWithDtvDevice:(DtvMetalDevice *)device
 			  texture:(struct rwa_texture *)texture
 			    shape:(const struct rwa_texture_shape *)shape;
+/* the texture a draw into this one is written back through: itself, or the copied texture a view views */
+- (DtvMetalTexture *)dtvWriteBackTexture;
 - (void)copyFromSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
 - (void)writeBackToSurface;
@@ -2308,6 +2317,22 @@ rw_apple5_said_here(void)
 }
 
 /*
+ * Boot-arg dtvmetal_mac2=name,name: the programs told yes for MTLGPUFamilyMac2 (2002). ANGLE, which draws WebGL in
+ * WebKit's GPU process, takes the Metal backend on macOS only from a device that answers yes to Mac2
+ * (IsMetalRendererAvailable); with no there the context is lost at creation and our device is asked nothing more
+ * (m27-hw-83, m27-hw-84: 2001 yes, 2002 no). Said by name, to the programs that need it. Unset: nobody.
+ */
+static BOOL
+rw_mac2_said_here(void)
+{
+	static dispatch_once_t once;
+	static BOOL said;
+
+	dispatch_once(&once, ^{ said = rw_named_here("dtvmetal_mac2=") == 1; });
+	return said;
+}
+
+/*
  * QuartzCore of tvOS 16.6 asks -supportsFamily: MTLGPUFamilyApple2 (1002) four times when it makes
  * its Metal context (QuartzCore+0x14d05c to +0x14d0d4) and keeps the answers as bits 1, 4, 9 and 10
  * of the flags at 0xa2c. Bit 9 is its reading of the extended-range formats: its table from an
@@ -2338,6 +2363,8 @@ rw_apple5_said_here(void)
 		answer = YES;
 	} else if (family >= 1002 && family <= 1009) {
 		answer = NO;
+	} else if (family == 2002 && rw_mac2_said_here()) {
+		answer = YES;
 	} else {
 		answer = [super supportsFamily:gpuFamily];
 	}
@@ -2415,6 +2442,70 @@ rw_apple5_said_here(void)
 
 static NSData *rw_function_air(id function);
 
+/* GLCoreIR (glcoreir.m): macOS's OpenGL over Metal -- AppleMetalOpenGLRenderer, used when
+ * dtvgl=1 names this accelerator -- makes its functions with
+ * -newFunctionWithGLCoreIR:inputsDescription:functionType:, and their bitcodeData is a
+ * GLCoreIR blob rather than LLVM bitcode (the 76-byte record beginning 02 00 00 00
+ * 10 00 00 00 is the fixed-function fragment state, tag 2), so the translator refused the
+ * pipeline and GL cleared but drew nothing. The blob is converted with Apple's own
+ * converter here and the pipeline carries on with the AIR exactly as for any other
+ * function. Only a GLCoreIR blob reaches the converter -- a blob that is already bitcode
+ * is returned unchanged -- so no non-GL program's behaviour changes. The converter's
+ * plugin return data is kept on the pipeline (rw_key_glcoreir) for the reflection object
+ * AppleMetalOpenGLRenderer reads it back out of. */
+static char rw_key_glcoreir;
+
+static NSData *
+rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData **pluginReturn,
+		char *why, size_t whylen)
+{
+	static SEL bitcode_type;
+	uint32_t tag;
+	BOOL glcoreir, stripped = NO;
+	NSData *payload, *converted;
+	uint64_t t0, ms;
+	mach_timebase_info_data_t tb;
+
+	if (why != NULL && whylen > 0)
+		why[0] = '\0';
+	if (air == nil)
+		return air;
+	if (bitcode_type == NULL)
+		bitcode_type = sel_getUid("bitcodeType");
+	tag = dtv_glcoreir_tag(air);
+	glcoreir = tag >= 1u && tag <= 4u;
+	if (!glcoreir && tag != 0u && tag != 0x0B17C0DEu && function != nil &&
+	    [function respondsToSelector:bitcode_type] &&
+	    ((NSUInteger (*)(id, SEL))objc_msgSend)(function, bitcode_type) == 1)
+		glcoreir = YES;   /* not bitcode, and the function says it came from GLCoreIR */
+	if (!glcoreir)
+		return air;
+	payload = dtv_glcoreir_payload(air, &stripped);
+	t0 = mach_absolute_time();
+	converted = dtv_glcoreir_to_air(payload, fragment,
+	    fragment ? dtv_glcoreir_fragment_plugin_data(descriptor) : nil, pluginReturn,
+	    why, whylen);
+	mach_timebase_info(&tb);
+	ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
+	{
+		static unsigned said;
+
+		if (++said <= 8 || said % 32 == 0) {
+			if (converted != nil)
+				rw_print("glcoreir: %s stage, tag %u, %lu bytes%s -> %lu bytes of AIR in %llu ms\n",
+					 fragment ? "fragment" : "vertex", tag,
+					 (unsigned long)[air length],
+					 stripped ? " (Apple's u32 length stripped)" : "",
+					 (unsigned long)[converted length], ms);
+			else
+				rw_print("glcoreir: %s stage, tag %u, %lu bytes NOT converted: %s\n",
+					 fragment ? "fragment" : "vertex", tag,
+					 (unsigned long)[air length], why);
+		}
+	}
+	return converted;
+}
+
 /*
  * The render pipeline, by the same rule as the compute one: both of _MTLDevice's entry points
  * go through its nil -compiler, so a driver that leaves them alone gets nil and no reason.
@@ -2483,6 +2574,30 @@ static NSData *rw_function_air(id function);
 		fragment_entry = "rw_null_fragment";
 	}
 	NSData *vertex_air = vertex != nil ? rw_function_air(vertex) : nil;
+
+	/* GLCoreIR: convert a GL blob to AIR before the translator sees it
+	 * (rw_glcoreir_air above); the converter's plugin return data rides along for the
+	 * reflection answer. A blob that is already bitcode comes back unchanged. */
+	NSData *gl_vertex_return = nil, *gl_fragment_return = nil;
+	{
+		char glwhy[256];
+		NSData *converted;
+
+		glwhy[0] = '\0';
+		converted = rw_glcoreir_air(fragment, fragment_air, YES, descriptor,
+		    &gl_fragment_return, glwhy, sizeof(glwhy));
+		if (converted != nil)
+			fragment_air = converted;
+		else if (glwhy[0] != '\0')
+			return [self fail:error with:[NSString stringWithUTF8String:glwhy]];
+		glwhy[0] = '\0';
+		converted = rw_glcoreir_air(vertex, vertex_air, NO, descriptor,
+		    &gl_vertex_return, glwhy, sizeof(glwhy));
+		if (converted != nil)
+			vertex_air = converted;
+		else if (glwhy[0] != '\0')
+			return [self fail:error with:[NSString stringWithUTF8String:glwhy]];
+	}
 
 	if (fragment_air == nil || [fragment_air length] == 0) {
 		return [self fail:error with:@"the fragment function has no bitcode"];
@@ -2782,6 +2897,12 @@ static NSData *rw_function_air(id function);
 											info:&info
 										  descriptor:descriptor];
 	[made dtvSetLinked:fragmentLinked];
+	if (gl_vertex_return != nil || gl_fragment_return != nil)
+		objc_setAssociatedObject(made, &rw_key_glcoreir,
+		    [[[DtvGLCoreIRReflection alloc]
+			initWithVertexPluginReturnData:gl_vertex_return
+			     fragmentPluginReturnData:gl_fragment_return] autorelease],
+		    OBJC_ASSOCIATION_RETAIN);
 	return made;
 }
 
@@ -2791,10 +2912,16 @@ static NSData *rw_function_air(id function);
 				     error:(NSError **)error
 {
 	(void)options;
+	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 	if (reflection != NULL) {
-		*reflection = nil;   /* reflection is Metal's compiler's, and ours is nil */
+		/* Metal's compiler's reflection is nil here, except for a pipeline built
+		 * from GLCoreIR: that one answers the converter's plugin return data
+		 * (glcoreir.m), which AppleMetalOpenGLRenderer reads back out of the
+		 * reflection object (gldDictionaryFromPluginReturnData). */
+		id gl = state != nil ? objc_getAssociatedObject(state, &rw_key_glcoreir) : nil;
+		*reflection = gl != nil ? [[gl retain] autorelease] : nil;
 	}
-	return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+	return state;
 }
 
 /*
@@ -3340,6 +3467,38 @@ static NSData *rw_function_air(id function);
 	return [[DtvMetalCommandQueue alloc] initWithDtvDevice:self descriptor:use];
 }
 
+/* dtvmetal_ci: Core Image's step after reading a stitchable function's reflection is
+ * function stitching (-newLibraryWithStitchedDescriptor:error:). _MTLDevice's own
+ * answer routes through -compiler, which is nil here, so the result is nil; the
+ * override only logs that the step arrived, with the result, the error and the number
+ * of function graphs, and changes nothing. The method is SPI, absent from the SDK
+ * headers, so the super call goes through objc_msgSendSuper. */
+- (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error
+{
+	static SEL sel;
+	id result;
+	NSUInteger graphs = 0;
+	struct objc_super super_info = { self, class_getSuperclass([DtvMetalDevice class]) };
+
+	if (sel == NULL) {
+		sel = sel_getUid("newLibraryWithStitchedDescriptor:error:");
+	}
+	result = ((id (*)(struct objc_super *, SEL, id, NSError **))objc_msgSendSuper)(
+	    &super_info, sel, descriptor, error);
+	if (rw_stitchable_enabled() &&
+	    [descriptor respondsToSelector:@selector(functionGraphs)]) {
+		graphs = [(NSArray *)[descriptor functionGraphs] count];
+	}
+	if (rw_stitchable_enabled()) {
+		rw_print("newLibraryWithStitchedDescriptor: result %s, error %s, %lu function "
+			 "graphs\n", result != nil ? "made" : "nil",
+			 error != NULL && *error != nil ?
+				 [[*error description] UTF8String] : "(none)",
+			 (unsigned long)graphs);
+	}
+	return result;
+}
+
 /*
  * Where subsystem (1) is finally asked to do its work.
  *
@@ -3427,9 +3586,18 @@ static NSData *rw_function_air(id function);
 - (id)pipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
 	static SEL bitcode;
+	static unsigned said_stitch;
 
 	if (bitcode == NULL) {
 		bitcode = sel_getUid("bitcodeData");
+	}
+	/* dtvmetal_ci: Core Image's next step after reading a stitchable function's
+	 * reflection is function stitching, then a compute pipeline from the stitched
+	 * result. Log the function's name so the arrival of that step is visible; no
+	 * behaviour change. */
+	if (rw_stitchable_enabled() && said_stitch++ < 8) {
+		rw_print("compute pipeline from descriptor: function %s\n",
+			 [[[function name] description] UTF8String] ?: "(nil)");
 	}
 	if (function == nil) {
 		return [self fail:error with:@"the descriptor has no compute function"];
@@ -4713,7 +4881,25 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
 	if (_importedSurface != NULL) {
 		CFRelease(_importedSurface);
 	}
+	[_viewRoot release];
 	[super dealloc];
+}
+
+/*
+ * A view draws into the memory of the texture it views. When that texture is a copy of a surface
+ * (or of a buffer), the copy is what must be written back after the draw, and the view holds no
+ * surface of its own: ANGLE draws WebGL into a view of the texture it made from its IOSurface, and
+ * without this the surface stayed as it was taken in, empty, while readPixels read the right
+ * pixels from the GPU (m27-hw-90: 256x256 surfaces taken in, none written back).
+ */
+- (DtvMetalTexture *)dtvWriteBackTexture
+{
+	if (_copiedFrom == NULL && _copiedFromBuffer == nil && _viewRoot != nil &&
+	    (_viewRoot->_copiedFrom != NULL || _viewRoot->_copiedFromBuffer != nil)) {
+		RW_ONCE("a view of a copied surface was drawn into: written back through the texture it views\n");
+		return _viewRoot;
+	}
+	return self;
 }
 
 /*
@@ -5420,6 +5606,7 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 		/* A view draws into the same memory: if the root is an imported surface,
 		 * the view is too, and the run's end moves its seed as well. */
 		[made dtvSetImportedSurface:_importedSurface];
+		made->_viewRoot = [(_viewRoot != nil ? _viewRoot : self) retain];
 		return made;
 	}
 }
@@ -6852,7 +7039,7 @@ rw_take_caller_bytes(id object, unsigned commit)
 			IOSurfaceRef surface;
 
 			if (![targets[i] isKindOfClass:[DtvMetalTexture class]] ||
-			    (surface = [(DtvMetalTexture *)targets[i] dtvWrittenSurface]) == NULL ||
+			    (surface = [[(DtvMetalTexture *)targets[i] dtvWriteBackTexture] dtvWrittenSurface]) == NULL ||
 			    (_inUse != nil && [_inUse indexOfObjectIdenticalTo:(id)surface] != NSNotFound)) {
 				continue;
 			}
@@ -8791,8 +8978,10 @@ rw_dtrace_dump(void)
 
 			for (unsigned i = 0; i < count; i++) {
 				if ([targets[i] isKindOfClass:[DtvMetalTexture class]]) {
-					[written removeObjectIdenticalTo:targets[i]];
-					[written addObject:targets[i]];
+					DtvMetalTexture *t = [(DtvMetalTexture *)targets[i] dtvWriteBackTexture];
+
+					[written removeObjectIdenticalTo:t];
+					[written addObject:t];
 				}
 			}
 		}
@@ -12687,4 +12876,172 @@ rw_function_air(id function)
 	free(list);
 	objc_setAssociatedObject(function, &rw_key_air, own, OBJC_ASSOCIATION_RETAIN);
 	return own;
+}
+
+/*
+ * -------------------------------------------------------------------------------------
+ * CORE IMAGE'S [[stitchable]] FUNCTIONS (boot-arg dtvmetal_ci=name,name,...)
+ *
+ * Core Image compiles a CIKL kernel to Metal source with a [[stitchable]] function,
+ * compiles that with -newLibraryWithSource:options:error: (which this device answers),
+ * and then reads the function's reflection: -returnType, -functionType (5, visible),
+ * -arguments, and per argument -type, -name, -dataTypeDescription.dataType, and for
+ * struct arguments -typeName and -members[i].dataType. It compares all of that with its
+ * own parse of the CIKL parameters in CIKernelReflection::consolidate, and writes
+ * through what it finds.
+ *
+ * On Apple's device those answers come from -[_MTLFunctionInternal
+ * initializeStitchableFunctionMetadata], which sends [[device compiler]
+ * reflectionWithFunction:self options:0x20000000 sync:YES completionHandler:]. This
+ * device's -compiler is nil (see the comment at newComputePipelineStateWithDescriptor:),
+ * so both -arguments and -returnType stay nil, Core Image takes nil for zero arguments,
+ * and the first kernelWithString: writes through a null pointer.
+ *
+ * The answers are in the function's own bitcodeData: the AIR of a [[stitchable]]
+ * function carries an air.visible metadata node whose air.stitching_info lists the
+ * return type and each argument with its name and type descriptor. stitchable.m reads
+ * them out of the bitcode with Apple's libLLVM.dylib; this block replaces -arguments
+ * and -returnType on _MTLFunctionInternal so that a function whose device is ours and
+ * whose functionType is 5 answers with what stitchable.m built, cached per function,
+ * and calls the original implementation for every other function. The reference for
+ * the values is tests/stitchable_ref.m, run on a Mac whose own device answers all of
+ * this; tests/test_stitchable.py compares the two field by field.
+ *
+ * Only in the programs named by dtvmetal_ci= (read like the other dtvmetal_*=
+ * program lists, rw_named_here): unset, nothing changes for anybody.
+ * -------------------------------------------------------------------------------------
+ */
+
+static char rw_key_stitch_args, rw_key_stitch_ret;
+
+static BOOL
+rw_stitchable_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0) {
+		enabled = rw_named_here("dtvmetal_ci=") == 1 ? 1 : 0;
+	}
+	return enabled != 0;
+}
+
+/* The originals of the two replaced methods, kept so that every function that is not
+ * ours (or not stitchable) is answered exactly as Metal would answer it. */
+static IMP rw_metal_arguments, rw_metal_return_type;
+
+/* Whether the function is one this block answers: our device, functionType 5. */
+static BOOL
+rw_is_our_stitchable(id function)
+{
+	static SEL device_sel, type_sel;
+	id device;
+	NSUInteger ftype;
+
+	if (device_sel == NULL) {
+		device_sel = sel_getUid("device");
+		type_sel = sel_getUid("functionType");
+	}
+	device = ((id (*)(id, SEL))objc_msgSend)(function, device_sel);
+	if (![device isKindOfClass:[DtvMetalDevice class]]) {
+		return NO;
+	}
+	ftype = ((NSUInteger (*)(id, SEL))objc_msgSend)(function, type_sel);
+	return ftype == 5;
+}
+
+static NSArray *
+rw_stitch_arguments(id self, SEL cmd)
+{
+	NSArray *cached;
+	NSData *air;
+	NSString *name;
+
+	if (!rw_stitchable_enabled() || !rw_is_our_stitchable(self)) {
+		return ((NSArray * (*)(id, SEL))rw_metal_arguments)(self, cmd);
+	}
+	cached = objc_getAssociatedObject(self, &rw_key_stitch_args);
+	if (cached != nil) {
+		return cached;
+	}
+	air = ((NSData * (*)(id, SEL))objc_msgSend)(self, sel_getUid("bitcodeData"));
+	name = ((NSString * (*)(id, SEL))objc_msgSend)(self, sel_getUid("name"));
+	cached = dtv_stitchable_arguments(air, name);
+	if (cached == nil) {
+		/* No air.visible entry: answer the original, which is nil here. */
+		return ((NSArray * (*)(id, SEL))rw_metal_arguments)(self, cmd);
+	}
+	objc_setAssociatedObject(self, &rw_key_stitch_args, cached,
+				 OBJC_ASSOCIATION_RETAIN);
+	{
+		static unsigned said;
+		id ret = objc_getAssociatedObject(self, &rw_key_stitch_ret);
+		NSUInteger dt;
+
+		if (ret == nil) {
+			/* returnType may not have been asked yet; build it for the
+			 * log line. */
+			ret = dtv_stitchable_return_type(air, name);
+		}
+		dt = ret != nil ?
+		    ((NSUInteger (*)(id, SEL))objc_msgSend)(ret, sel_getUid("dataType")) : 0;
+		if (said++ == 0) {
+			rw_print("stitchable: first function answered: %s, %lu arguments, "
+				 "return dataType %lu\n", [name UTF8String],
+				 (unsigned long)[cached count], (unsigned long)dt);
+		}
+	}
+	return cached;
+}
+
+static id
+rw_stitch_return_type(id self, SEL cmd)
+{
+	id cached;
+	NSData *air;
+	NSString *name;
+
+	if (!rw_stitchable_enabled() || !rw_is_our_stitchable(self)) {
+		return ((id (*)(id, SEL))rw_metal_return_type)(self, cmd);
+	}
+	cached = objc_getAssociatedObject(self, &rw_key_stitch_ret);
+	if (cached != nil) {
+		return cached;
+	}
+	air = ((NSData * (*)(id, SEL))objc_msgSend)(self, sel_getUid("bitcodeData"));
+	name = ((NSString * (*)(id, SEL))objc_msgSend)(self, sel_getUid("name"));
+	cached = dtv_stitchable_return_type(air, name);
+	if (cached == nil) {
+		return ((id (*)(id, SEL))rw_metal_return_type)(self, cmd);
+	}
+	objc_setAssociatedObject(self, &rw_key_stitch_ret, cached,
+				 OBJC_ASSOCIATION_RETAIN);
+	return cached;
+}
+
+/* Installed once per process, from ensure_spi like ensure_function_encoder. The
+ * replacement is on _MTLFunctionInternal, the class whose -arguments and -returnType
+ * stay nil without a compiler; _MTLFunction itself is left alone. */
+static void
+ensure_stitchable(void)
+{
+	static BOOL installed;
+	Class fn = objc_lookUpClass("_MTLFunctionInternal");
+	Method m;
+
+	if (installed || fn == Nil || !rw_stitchable_enabled()) {
+		return;   /* installed only in the programs dtvmetal_ci= names */
+	}
+	installed = YES;
+	m = class_getInstanceMethod(fn, sel_getUid("arguments"));
+	if (m != NULL) {
+		rw_metal_arguments = method_getImplementation(m);
+		class_replaceMethod(fn, sel_getUid("arguments"),
+				    (IMP)rw_stitch_arguments, "@@:");
+	}
+	m = class_getInstanceMethod(fn, sel_getUid("returnType"));
+	if (m != NULL) {
+		rw_metal_return_type = method_getImplementation(m);
+		class_replaceMethod(fn, sel_getUid("returnType"),
+				    (IMP)rw_stitch_return_type, "@@:");
+	}
 }

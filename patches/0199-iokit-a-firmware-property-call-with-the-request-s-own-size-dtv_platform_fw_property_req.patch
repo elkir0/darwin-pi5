@@ -1,0 +1,116 @@
+From 48c7383a0f5c99a0e8758173c13f6a1e91748d78 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 21 Dec 2026 14:46:27 -0400
+Subject: [PATCH 199/200] iokit: a firmware property call with the request's
+ own size (dtv_platform_fw_property_req)
+
+GET_EDID_BLOCK (0x00030020) takes a 4-byte request and answers 136 bytes; announced whole, the request is refused by the firmware with status 0x80000001 (m27-hw-91). dtv_platform_fw_property_req() says the request's size; dtv_platform_fw_property() is it with the whole value, as before.
+---
+ config/Private.arm64.darwintv.exports |  1 +
+ iokit/Kernel/arm/DtvPlatform.cpp      |  9 ++++++++-
+ iokit/Kernel/arm/dtv_fw_mbox.c        | 11 +++++++++--
+ iokit/Kernel/arm/dtv_fw_mbox.h        |  7 +++++++
+ 4 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index d6ad558..60ab0fb 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -525,6 +525,7 @@ _dtv_platform_rp1_irq_rearm
+ _dtv_platform_spi_irq
+ _dtv_platform_spi_unmask
+ _dtv_platform_fw_property
++_dtv_platform_fw_property_req
+ _dtv_platform_blob
+ 
+ # The kernel C API that lets our kext have the GPU copy a frame into the console's frame
+diff --git a/iokit/Kernel/arm/DtvPlatform.cpp b/iokit/Kernel/arm/DtvPlatform.cpp
+index 060e7fc..295de35 100644
+--- a/iokit/Kernel/arm/DtvPlatform.cpp
++++ b/iokit/Kernel/arm/DtvPlatform.cpp
+@@ -74,6 +74,7 @@ int dtv_platform_spi_irq(uint32_t spi, bool level, void (*fn)(void *ctx, uint32_
+     void *ctx);
+ void dtv_platform_spi_unmask(uint32_t spi);
+ int dtv_platform_fw_property(uint32_t tag, void *value, uint32_t bytes);
++int dtv_platform_fw_property_req(uint32_t tag, void *value, uint32_t bytes, uint32_t req_bytes);
+ int dtv_platform_blob(const char *name, const void **bytes, uint32_t *size);
+ /* The firmware mailbox lock shared with DtvV3D.cpp (patch 0178). */
+ void dtv_fw_mbox_lock_shared(void);
+@@ -518,13 +519,19 @@ dtv_platform_mbox_init(void)
+ 
+ extern "C" int
+ dtv_platform_fw_property(uint32_t tag, void *value, uint32_t bytes)
++{
++	return dtv_platform_fw_property_req(tag, value, bytes, bytes);
++}
++
++extern "C" int
++dtv_platform_fw_property_req(uint32_t tag, void *value, uint32_t bytes, uint32_t req_bytes)
+ {
+ 	int rc = dtv_platform_mbox_init();
+ 
+ 	if (rc != 0) {
+ 		return rc;
+ 	}
+-	rc = dtv_fw_mbox_property(&dtv_platform_mbox, tag, value, bytes);
++	rc = dtv_fw_mbox_property_req(&dtv_platform_mbox, tag, value, bytes, req_bytes);
+ 	switch (rc) {
+ 	case DTV_FW_MBOX_OK:
+ 		return 0;
+diff --git a/iokit/Kernel/arm/dtv_fw_mbox.c b/iokit/Kernel/arm/dtv_fw_mbox.c
+index 1d6d05a..4ac4e27 100644
+--- a/iokit/Kernel/arm/dtv_fw_mbox.c
++++ b/iokit/Kernel/arm/dtv_fw_mbox.c
+@@ -97,6 +97,13 @@ dtv_fw_mbox_check_buf(const struct dtv_fw_mbox *mb)
+ 
+ int
+ dtv_fw_mbox_property(struct dtv_fw_mbox *mb, uint32_t tag, void *value, uint32_t bytes)
++{
++	return dtv_fw_mbox_property_req(mb, tag, value, bytes, bytes);
++}
++
++int
++dtv_fw_mbox_property_req(struct dtv_fw_mbox *mb, uint32_t tag, void *value, uint32_t bytes,
++    uint32_t req_bytes)
+ {
+ 	const struct dtv_fw_mbox_ops *ops;
+ 	volatile uint32_t *words;
+@@ -113,7 +120,7 @@ dtv_fw_mbox_property(struct dtv_fw_mbox *mb, uint32_t tag, void *value, uint32_t
+ 	if (mb == NULL || mb->ops == NULL || value == NULL) {
+ 		return DTV_FW_MBOX_EINVAL;
+ 	}
+-	if (bytes == 0u || bytes > 1024u || (bytes & 3u) != 0u) {
++	if (bytes == 0u || bytes > 1024u || (bytes & 3u) != 0u || req_bytes > bytes) {
+ 		return DTV_FW_MBOX_EINVAL;
+ 	}
+ 	rc = dtv_fw_mbox_check_buf(mb);
+@@ -155,7 +162,7 @@ dtv_fw_mbox_property(struct dtv_fw_mbox *mb, uint32_t tag, void *value, uint32_t
+ 	words[1] = DTV_FW_STATUS_REQ;
+ 	words[2] = tag;
+ 	words[3] = bytes; /* the value buffer's size */
+-	words[4] = bytes; /* the request's size: the whole value is a request */
++	words[4] = req_bytes; /* the request's size: the whole value, unless the caller says less */
+ 	for (i = 0u; i < value_words; i++) {
+ 		words[DTV_FW_VALUE_OFF + i] = ((volatile uint32_t *)value)[i];
+ 	}
+diff --git a/iokit/Kernel/arm/dtv_fw_mbox.h b/iokit/Kernel/arm/dtv_fw_mbox.h
+index 6c0372d..757066e 100644
+--- a/iokit/Kernel/arm/dtv_fw_mbox.h
++++ b/iokit/Kernel/arm/dtv_fw_mbox.h
+@@ -130,6 +130,13 @@ int dtv_fw_mbox_check_buf(const struct dtv_fw_mbox *mb);
+  * firmware refused the tag) or DTV_FW_MBOX_ETIMEDOUT.
+  */
+ int dtv_fw_mbox_property(struct dtv_fw_mbox *mb, uint32_t tag, void *value, uint32_t bytes);
++/*
++ * The same with the request's own size, `req_bytes` (at most `bytes`): a tag whose answer is longer
++ * than its question, such as GET_EDID_BLOCK (0x00030020: a 4-byte request, a 136-byte answer), is
++ * refused by the firmware (status 0x80000001) when the whole buffer is announced as the request.
++ */
++int dtv_fw_mbox_property_req(struct dtv_fw_mbox *mb, uint32_t tag, void *value, uint32_t bytes,
++    uint32_t req_bytes);
+ 
+ #if defined(__cplusplus)
+ }
+-- 
+2.52.0
+

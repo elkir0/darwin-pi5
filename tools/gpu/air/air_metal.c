@@ -8777,6 +8777,14 @@ struct rwa_render {
     */
    nir_shader *config_nir;
    void *config_ctx;
+#ifdef GALLIUM_V3D
+   /* The kept stage's identity for the disk cache's key (config_variant_disk_key): the
+    * blake3 of its NIR as nir_serialize writes it, which is what a later process's
+    * translation of the same module makes again. Set by config_stage_keep, and only
+    * when the screen has a disk cache -- with none, a variant is made exactly as
+    * without it. */
+   blake3_hash config_base_hash;
+#endif
    unsigned config_size;         /* the size of config_buffer, 1..RWA_CONFIG_MAX_SIZE */
    unsigned config_index;        /* the Metal buffer index config_buffer is bound at */
    struct rwa_config_variant {
@@ -9109,6 +9117,12 @@ release_stage_cso(struct rwa_device *device, mesa_shader_stage stage, void *cso)
  * used is released. When the buffer is not mapped, or a variant cannot be made, the
  * whole generic shader is compiled and used, as today, and said once in Mesa's log.
  * Never fail a draw that works today.
+ *
+ * A variant made once is found again by a later process, when the screen has a disk
+ * cache (dtvmetal_cache=1, RWA_SHADER_CACHE=1): the finished variant's NIR is stored in
+ * it under a key of the kept stage's identity and the configuration's bytes, and a hit
+ * deserializes it instead of re-running the fold and the passes -- see the comment at
+ * config_disk_cache. With no cache, nothing here changes.
  */
 
 static unsigned
@@ -9178,6 +9192,13 @@ config_loads_are_constant(nir_shader *nir, unsigned config_index, unsigned confi
    return true;
 }
 
+#ifdef GALLIUM_V3D
+/* The screen's disk cache, when it has one -- defined below with the rest of the
+ * variant disk cache, which config_stage_keep already asks for the kept stage's
+ * identity. */
+static struct disk_cache *config_disk_cache(struct rwa_device *device);
+#endif
+
 /* Whether the fragment stage has a run-time configuration, and if so keep a copy of
  * its NIR for making variants at the draw. Called from rwa_render_create where the
  * fragment stage would be compiled; returns true when the stage was KEPT (and nothing
@@ -9210,6 +9231,28 @@ config_stage_keep(struct rwa_render *render, nir_shader *fs)
       render->config_ctx = NULL;
       return false;
    }
+#ifdef GALLIUM_V3D
+   /* The kept stage's identity for the disk cache's key, when the screen has a cache
+    * to put variants in (config_variant_disk_key): the blake3 of its NIR as
+    * nir_serialize writes it, which is what a later process's translation of the same
+    * module makes again. Not stripped -- stripping zeroes a uniform's location, and
+    * two stages differing only there must not share a key. With no cache there is
+    * nothing to key, and nothing here changes. */
+   if (config_disk_cache(render->device)) {
+      struct blob b;
+      blob_init(&b);
+      nir_serialize(&b, render->config_nir, false);
+      if (b.out_of_memory) {
+         blob_finish(&b);
+         ralloc_free(render->config_ctx);
+         render->config_ctx = NULL;
+         render->config_nir = NULL;
+         return false;
+      }
+      _mesa_blake3_compute(b.data, b.size, render->config_base_hash);
+      blob_finish(&b);
+   }
+#endif
    render->config_size = config_size;
    render->config_index = config_index;
    return true;
@@ -9284,6 +9327,127 @@ config_optimize(nir_shader *nir)
    return config_count_instrs(nir);
 }
 
+#ifdef GALLIUM_V3D
+/* -- The disk cache of a variant ----------------------------------------------------
+ *
+ * A variant made once is found again by a later process. What a draw spends on a variant
+ * is mostly the fold and the optimisation passes over the kept NIR (config_make_variant),
+ * and those run again in every process that draws the same configuration -- on the board
+ * a Safari launch made 61 variants in 3.2 s while the disk cache, which the v3d backend
+ * already hits for the compiled result, sat at 6 hits. So the finished variant's NIR is
+ * kept in the screen's own disk cache (the one v3d_disk_cache.c uses), under a key of the
+ * kept stage's identity and the configuration's bytes, and a hit deserializes it instead
+ * of re-running the passes; make_stage_cso then compiles it as usual, and the backend
+ * hits its own disk cache for the result, as it does for a variant made fresh.
+ *
+ * Nothing here runs when the screen has no disk cache -- a software screen, or
+ * dtvmetal_cache=1 / RWA_SHADER_CACHE=1 off -- and a variant is made exactly as without
+ * it. The entries live beside the backend's own in the same directory and size cap.
+ */
+
+/* The version of what a variant is made of -- the fold and the passes above. Bumped
+ * when either changes, so an older process's entry is not read as a new one. */
+#define RWA_CONFIG_CACHE_VERSION "rwa-config-variant-1"
+
+/* The screen's disk cache, when it has one: v3d's, which v3d_disk_cache_init makes when
+ * the cache is on (shader_cache_configure). NULL on a screen with no cache and while it
+ * is off. */
+/* dtvmetal_varcache=1 (or RWA_VARIANT_CACHE=1 on the Mac): off by default. On the board the
+ * second Safari launch found about half its variants (m27-hw-98: 37 to 52 hits for 57 to 65
+ * misses an interval, 31 ms a variant instead of about 53): not yet enough to change what a
+ * user sees, and not yet run through an endurance. Read once. */
+static bool
+config_variant_cache_on(void)
+{
+   static int on = -1;
+   if (on < 0) {
+      bool want = debug_get_bool_option("RWA_VARIANT_CACHE", false);
+#ifdef __APPLE__
+      char args[1024] = "";
+      size_t size = sizeof(args) - 1;
+      if (!want && sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0)
+         want = strstr(args, "dtvmetal_varcache=1") != NULL;
+#endif
+      on = want ? 1 : 0;
+   }
+   return on == 1;
+}
+
+static struct disk_cache *
+config_disk_cache(struct rwa_device *device)
+{
+   if (!config_variant_cache_on() || !device->screen->get_disk_shader_cache)
+      return NULL;
+   return device->screen->get_disk_shader_cache(device->screen);
+}
+
+/* The key of one configuration's variant: the version, the kept stage's identity
+ * (config_base_hash), and the configuration's bytes. disk_cache_compute_key mixes the
+ * driver's build id in, so a rebuilt Mesa reads none of what an older one wrote. */
+static void
+config_variant_disk_key(struct rwa_render *render, const uint8_t *bytes,
+                        struct disk_cache *cache, cache_key key)
+{
+   struct blob b;
+   blob_init(&b);
+   blob_write_bytes(&b, RWA_CONFIG_CACHE_VERSION, sizeof(RWA_CONFIG_CACHE_VERSION));
+   blob_write_bytes(&b, render->config_base_hash, sizeof(render->config_base_hash));
+   blob_write_uint32(&b, render->config_size);
+   blob_write_uint32(&b, render->config_index);
+   blob_write_bytes(&b, bytes, render->config_size);
+   disk_cache_compute_key(cache, b.data, b.size, key);
+   blob_finish(&b);
+}
+
+/* Read an entry back: the payload is the blake3 of the serialized NIR followed by the
+ * NIR itself. The hash is checked first, so a cache file whose bytes changed is a clean
+ * miss rather than a shader made of garbage -- nir_deserialize validates what it reads,
+ * and in a build with assertions on that is an abort, not a miss (the reason patch 0018
+ * gives its own checks). NOT stripped on the way in: stripping zeroes a uniform's
+ * location, and the NIR must come back whole for the backend to hash it as it hashed
+ * the fresh one. */
+static nir_shader *
+config_variant_disk_read(const void *data, size_t size, void *mem, struct rwa_device *device)
+{
+   if (size < sizeof(blake3_hash))
+      return NULL;
+   const uint8_t *bytes = data;
+   blake3_hash sum;
+   _mesa_blake3_compute(bytes + sizeof(sum), size - sizeof(sum), sum);
+   if (memcmp(bytes, sum, sizeof(sum)) != 0)
+      return NULL;
+   struct blob_reader reader;
+   blob_reader_init(&reader, bytes + sizeof(sum), size - sizeof(sum));
+   nir_shader *nir = nir_deserialize(mem, device->nir_options, &reader);
+   if (reader.overrun)
+      return NULL;
+   return nir;
+}
+
+/* Store the finished variant's NIR under `key`. */
+static void
+config_variant_disk_store(struct disk_cache *cache, const cache_key key, const nir_shader *nir)
+{
+   struct blob b;
+   blob_init(&b);
+   nir_serialize(&b, nir, false);
+   if (b.out_of_memory) {
+      blob_finish(&b);
+      return;
+   }
+   blake3_hash sum;
+   _mesa_blake3_compute(b.data, b.size, sum);
+   struct blob payload;
+   blob_init(&payload);
+   blob_write_bytes(&payload, sum, sizeof(sum));
+   blob_write_bytes(&payload, b.data, b.size);
+   if (!payload.out_of_memory)
+      disk_cache_put(cache, key, payload.data, payload.size, NULL);
+   blob_finish(&payload);
+   blob_finish(&b);
+}
+#endif
+
 /* Make a variant of the pipeline's fragment stage for one configuration: clone the kept
  * NIR, replace the config loads with immediates, optimise until nothing changes, and
  * compile. Returns the variant's slot, or NULL when the variant could not be made --
@@ -9300,6 +9464,8 @@ config_make_variant(struct rwa_render *render, const uint8_t *bytes, char *why,
     * (rwa_gpu_stats) -- two clock reads a compile are nothing beside it. A variant
     * that could not be made counts nothing, as a refused pipeline does. */
    uint64_t t_variant = cost_now_ns();
+   /* One line in Mesa's log for each variant made or restored, at most 64 a process. */
+   static unsigned said;
 
    /* Evict the least recently used when the table is full. */
    if (render->config_variant_count == RWA_CONFIG_MAX_VARIANTS) {
@@ -9314,6 +9480,48 @@ config_make_variant(struct rwa_render *render, const uint8_t *bytes, char *why,
    void *mem = ralloc_context(NULL);
    if (!mem)
       return NULL;
+
+#ifdef GALLIUM_V3D
+   /* Look for the variant in the screen's disk cache before making it (the comment at
+    * config_disk_cache says why). A hit deserializes the finished NIR and compiles it
+    * through make_stage_cso like a fresh one, so the slot, the LRU and the counters are
+    * filled the same way; the backend then hits its own disk cache for the result. */
+   struct disk_cache *disk = config_disk_cache(device);
+   cache_key disk_key = { 0 };
+   if (disk) {
+      config_variant_disk_key(render, bytes, disk, disk_key);
+      size_t size = 0;
+      void *data = disk_cache_get(disk, disk_key, &size);
+      if (data) {
+         nir_shader *kept = config_variant_disk_read(data, size, mem, device);
+         free(data);
+         if (kept) {
+            v = &render->config_variants[render->config_variant_count];
+            memset(v, 0, sizeof(*v));
+            memcpy(v->bytes, bytes, render->config_size);
+            v->fs_cso = make_stage_cso(device, kept, v->sw_pair, why, why_size);
+            if (v->fs_cso) {
+               v->last_used = ++render->config_clock;
+               render->config_variant_count++;
+               if (said < RWA_CONFIG_MAX_VARIANTS) {
+                  said++;
+                  mesa_log(MESA_LOG_WARN, "libdtv-air",
+                           "%s: config variant %u: restored from the disk cache in %.1f ms",
+                           render->finfo.entry_point ? render->finfo.entry_point
+                                                     : "the fragment function",
+                           render->config_variant_count,
+                           (double)(cost_now_ns() - t_variant) / 1000000.0);
+               }
+               goto out;
+            }
+            /* The restored NIR would not compile: make the variant fresh below, as if
+             * the lookup had missed, and what compiles is stored over the bad entry. */
+            v = NULL;
+         }
+      }
+   }
+#endif
+
    nir_shader *nir = nir_shader_clone(mem, render->config_nir);
    if (!nir)
       goto out;
@@ -9334,11 +9542,15 @@ config_make_variant(struct rwa_render *render, const uint8_t *bytes, char *why,
    }
    /* (the screen's part too, where it compiles here and not at the draw) */
    double ms = cost_now_ms() - t0;
+#ifdef GALLIUM_V3D
+   /* Keep the finished NIR for a later process, under the key looked up above. */
+   if (disk)
+      config_variant_disk_store(disk, disk_key, nir);
+#endif
    v->last_used = ++render->config_clock;
    render->config_variant_count++;
-   /* One line in Mesa's log for each variant made, at most 64 a process: the function,
-    * the variant's number, the milliseconds, the NIR instructions before and after. */
-   static unsigned said;
+   /* The made variant's own line: the function, the variant's number, the
+    * milliseconds, the NIR instructions before and after. */
    if (said < RWA_CONFIG_MAX_VARIANTS) {
       said++;
       mesa_log(MESA_LOG_WARN, "libdtv-air",

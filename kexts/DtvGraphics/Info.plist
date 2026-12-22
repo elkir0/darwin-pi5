@@ -182,6 +182,19 @@
 			<key>IOMatchCategory</key>
 			<string>DtvSysInfo</string>
 		</dict>
+		<key>DtvEdid</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvEdid</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+			<key>IOMatchCategory</key>
+			<string>DtvEdid</string>
+		</dict>
 		<key>AppleSMC</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -222,6 +235,21 @@
 			<string>IOKit</string>
 			<key>IOMatchCategory</key>
 			<string>DtvHvs</string>
+		</dict>
+		<key>DtvHdmiAudio</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvHdmiAudio</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+			<key>IOMatchCategory</key>
+			<string>DtvHdmiAudio</string>
+			<key>IOUserClientClass</key>
+			<string>DtvHdmiAudioUserClient</string>
 		</dict>
 		<key>DtvUSBHIDHub</key>
 		<dict>

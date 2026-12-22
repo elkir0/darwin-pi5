@@ -70,6 +70,12 @@ void dtv_platform_spi_unmask(uint32_t spi); /* hard interrupt allowed */
  * when the firmware refuses the tag, ETIMEDOUT when it does not answer.
  */
 int dtv_platform_fw_property(uint32_t tag, void *value, uint32_t bytes);
+/*
+ * The same with the request's own size, `req_bytes` (at most `bytes`), for a tag whose answer is longer
+ * than its question: GET_EDID_BLOCK (0x00030020) is refused (status 0x80000001) when the whole 136-byte
+ * buffer is announced as the request, and takes a 4-byte one.
+ */
+int dtv_platform_fw_property_req(uint32_t tag, void *value, uint32_t bytes, uint32_t req_bytes);
 
 /* --- What the payload carries -------------------------------------------------------------------- */
 

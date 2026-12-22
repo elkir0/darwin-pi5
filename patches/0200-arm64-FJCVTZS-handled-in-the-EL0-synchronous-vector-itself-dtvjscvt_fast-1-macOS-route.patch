@@ -1,0 +1,361 @@
+From 91e34f5c933c1cf7318fce8c6aed995a461946c1 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 21 Dec 2026 15:00:06 -0400
+Subject: [PATCH 200/200] arm64: FJCVTZS handled in the EL0 synchronous vector
+ itself (dtvjscvt_fast=1, macOS route)
+
+JavaScriptCore emits FJCVTZS for every checked double-to-int32 conversion and the Cortex-A76 traps each one; the generic path costs about 230 ns (all registers saved and restored). With dtvjscvt_fast=1 the vector reads the word, computes FJCVTZS with general registers only (dtv_jscvt_fast.h, checked against Apple hardware over 10.2 million cases), writes Wd, FPSR and NZCV and returns with ERET. After Project Malum f4919d3 (MIT), which does the same in its kernel's vector.
+---
+ osfmk/arm64/dtv_jscvt_fast.h | 127 ++++++++++++++++++++++++++++++++++
+ osfmk/arm64/locore.s         | 128 +++++++++++++++++++++++++++++++++++
+ osfmk/arm64/sleh.c           |  33 ++++++++-
+ 3 files changed, 287 insertions(+), 1 deletion(-)
+ create mode 100644 osfmk/arm64/dtv_jscvt_fast.h
+
+diff --git a/osfmk/arm64/dtv_jscvt_fast.h b/osfmk/arm64/dtv_jscvt_fast.h
+new file mode 100644
+index 0000000..395c6d4
+--- /dev/null
++++ b/osfmk/arm64/dtv_jscvt_fast.h
+@@ -0,0 +1,127 @@
++/*
++ * DarwinTV (M27): FJCVTZS (FEAT_JSCVT, Armv8.3) as an assembler macro, for the fast path of the
++ * EL0 synchronous vector (osfmk/arm64/locore.s, dtvjscvt_fast=1) and for the host test
++ * (tests/jscvt_fast_host.S).  The Cortex-A76 takes the instruction as undefined and JavaScriptCore
++ * emits it for every checked double-to-int32 conversion, so the kernel emulates it; this macro is
++ * the same computation in registers, with no stack and no memory, for the vector to run before any
++ * state is saved.
++ *
++ * The algorithm is dtv_fjcvtzs() of osfmk/arm64/dtv_jscvt.h, and like it matches the hardware --
++ * tests/test_jscvt.py compares both against the FJCVTZS of the Mac the test runs on:  the double,
++ * rounded toward zero, modulo 2^32; Z set only when the result is the operand exactly (+0.0 is
++ * exact, -0.0 is not); IOC for a NaN, an infinity or a value outside int32, IXC when a fraction is
++ * lost, IDC for a subnormal flushed to zero by FPCR.FZ.  A flushed subnormal is NOT exact: Z stays
++ * 0 for either sign (measured on Apple silicon; the ARM ARM's FPToFixedJS keeps the classification
++ * of the operand the zero was flushed from), where Malum's fjcvtzs_core sets Z for a positive one.
++ */
++#ifndef _ARM64_DTV_JSCVT_FAST_H_
++#define _ARM64_DTV_JSCVT_FAST_H_
++
++#if DARWIN_TV_KEXT_ABI_MACOSX
++
++#ifndef DTV_FPSR_IOC
++#define DTV_FPSR_IOC	0x01		/* cumulative: invalid operation */
++#define DTV_FPSR_IXC	0x10		/* cumulative: inexact */
++#define DTV_FPSR_IDC	0x80		/* cumulative: a denormal was taken as zero */
++#endif
++#define DTV_FPCR_FZ_BIT	24		/* FPCR.FZ: denormal operands are zeros */
++
++/*
++ * DTV_JSCVT_FAST b, f, t0, t1, t2 -- five distinct register NUMBERS (0-30), so the macro can name
++ * both the x and the w form: x\b, w\b, and so on.
++ *   in:  x\b the 64 bits of the double;  w\f FPCR (only FZ, bit 24, is read)
++ *   out: w\b the 32-bit result, the upper half of x\b zeroed;
++ *        w\f the Z flag, 0 or 1;  w\t0 the cumulative FPSR bits to add
++ *   clobbers x\t1 and x\t2, and x\b, x\f, x\t0 as above.  No stack, no memory, no FP register.
++ */
++.macro DTV_JSCVT_FAST b, f, t0, t1, t2
++	lsr	x\t0, x\b, #52			// the biased exponent (the sign at bit 11)
++	and	w\t0, w\t0, #0x7ff
++	cmp	w\t0, #0x7ff
++	b.eq	.Ljscvt_naninf\@
++	cbnz	w\t0, .Ljscvt_norm\@
++	// biased == 0: a zero or a subnormal
++	lsl	x\t1, x\b, #11			// the fraction; sign and exponent are shifted out
++	cbz	x\t1, .Ljscvt_zero\@
++	tbz	w\f, #DTV_FPCR_FZ_BIT, .Ljscvt_small\@	// a subnormal, not flushed
++	// a subnormal flushed to zero by FZ: IDC, and not exact -- Z = 0 for either sign
++	mov	w\t0, #DTV_FPSR_IDC
++	mov	w\f, #0
++	mov	w\b, #0
++	b	.Ljscvt_done\@
++.Ljscvt_zero\@:					// +-0.0: +0.0 is exact, -0.0 is not, neither raises
++	lsr	x\t1, x\b, #63
++	eor	w\f, w\t1, #1
++	mov	w\t0, #0
++	mov	w\b, #0
++	b	.Ljscvt_done\@
++.Ljscvt_naninf\@:					// a NaN or an infinity: IOC, result 0
++	mov	w\t0, #DTV_FPSR_IOC
++	mov	w\f, #0
++	mov	w\b, #0
++	b	.Ljscvt_done\@
++.Ljscvt_small\@:					// 0 < |x| < 1: IXC, result 0
++	mov	w\t0, #DTV_FPSR_IXC
++	mov	w\f, #0
++	mov	w\b, #0
++	b	.Ljscvt_done\@
++.Ljscvt_norm\@:
++	cmp	w\t0, #1023
++	b.lo	.Ljscvt_small\@
++	sub	w\t0, w\t0, #1023			// e
++	and	x\t1, x\b, #0x000fffffffffffff
++	orr	x\t1, x\t1, #0x0010000000000000	// the mantissa, with its implicit bit
++	cmp	w\t0, #52
++	b.hi	.Ljscvt_big\@
++	// e <= 52: whole = mantissa >> (52 - e), lost = the bits shifted out
++	mov	w\f, #52
++	sub	w\f, w\f, w\t0
++	mov	x\t2, #1
++	lsl	x\t2, x\t2, x\f
++	sub	x\t2, x\t2, #1
++	and	x\t2, x\t1, x\t2			// lost
++	lsr	x\t1, x\t1, x\f			// whole
++	b	.Ljscvt_fits\@
++.Ljscvt_big\@:					// e > 52: whole = mantissa << (e - 52), nothing lost
++	sub	w\f, w\t0, #52
++	cmp	w\f, #64
++	b.hs	.Ljscvt_huge\@
++	lsl	x\t1, x\t1, x\f			// whole
++	b	.Ljscvt_nofits\@			// e > 31: outside int32
++.Ljscvt_huge\@:					// e - 52 >= 64: whole = 0
++	mov	x\t1, #0
++	b	.Ljscvt_nofits\@
++.Ljscvt_fits\@:
++	cmp	w\t0, #31
++	b.lo	.Ljscvt_ok\@
++	b.hi	.Ljscvt_nofits\@
++	// e == 31: in range only for -2^31 exactly
++	lsr	x\f, x\b, #63
++	cbz	x\f, .Ljscvt_nofits\@
++	mov	x\f, #0x80000000
++	cmp	x\t1, x\f
++	b.ne	.Ljscvt_nofits\@
++.Ljscvt_ok\@:
++	cbz	x\t2, .Ljscvt_exact\@
++	mov	w\t0, #DTV_FPSR_IXC
++	mov	w\f, #0
++	b	.Ljscvt_result\@
++.Ljscvt_exact\@:
++	mov	w\t0, #0
++	mov	w\f, #1
++	b	.Ljscvt_result\@
++.Ljscvt_nofits\@:					// outside int32: IOC, still the low 32 bits
++	mov	w\t0, #DTV_FPSR_IOC
++	mov	w\f, #0
++.Ljscvt_result\@:
++	lsr	x\t2, x\b, #63			// the sign
++	cbz	x\t2, .Ljscvt_pos\@
++	neg	w\t1, w\t1
++.Ljscvt_pos\@:
++	mov	w\b, w\t1			// the result
++.Ljscvt_done\@:
++.endm
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
++#endif /* _ARM64_DTV_JSCVT_FAST_H_ */
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index 3f42af8..00dfbb0 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -40,6 +40,10 @@
+ #include <arm64/exception_asm.h>
+ #include "dwarf_unwind.h"
+ 
++#if DARWIN_TV_KEXT_ABI_MACOSX
++#include <arm64/dtv_jscvt_fast.h>
++#endif
++
+ #if __ARM_KERNEL_PROTECT__
+ #include <arm/pmap.h>
+ #endif
+@@ -980,6 +984,130 @@ el1_sp1_serror_vector_long:
+ .endmacro
+ 
+ el0_synchronous_vector_64_long:
++#if DARWIN_TV_KEXT_ABI_MACOSX
++/*
++ * DarwinTV (M27), dtvjscvt_fast=1: FJCVTZS (FEAT_JSCVT) handled here, in the EL0 synchronous
++ * vector itself, before EL0_64_VECTOR saves anything -- Project Malum's flagm_fast.S does the
++ * same for its kernel.  JavaScriptCore emits FJCVTZS for every checked double-to-int32
++ * conversion and the Cortex-A76 traps each one; the generic path costs about 230 ns, most of it
++ * the save and restore of all 31 registers and the 32 NEON registers.  Here: an exception entry,
++ * a translation of ELR_EL1, the macro of arm64/dtv_jscvt_fast.h and an ERET.
++ *
++ * Taken only when all of these hold; otherwise x0-x5 and sp are restored and the existing code
++ * runs unchanged:
++ *   - dtv_jscvt_fast (sleh.c) is non-zero.  It is set lazily by the first FJCVTZS the C path
++ *     handles, and only when the boot argument dtvjscvt_fast=1 was given: without it nothing
++ *     changes but these few instructions on every EL0 synchronous exception;
++ *   - ESR_EL1.EC == 0 (an unknown instruction) and SPSR_EL1.SS == 0 (not single-stepping: those
++ *     stay with the C path and the debugger);
++ *   - ELR_EL1 translates for an EL1 read (at s1e1r, PAR_EL1.F == 0) -- EL1 may read every page
++ *     EL0 can execute here, the JIT's included -- and the word there is FJCVTZS.
++ *
++ * The word is read with PAN clear and PAN set back to 1, its value on entry from EL0.  A
++ * concurrent unmap between the at and the ldr is NOT handled: the load would take a data abort
++ * at EL1 and panic the kernel, where the C path's copyin faults the process instead.  The window
++ * is a few cycles wide and opens only if another thread unmaps the very page this thread is
++ * executing in -- a process already about to die on its own instruction fetch.  Reading through
++ * the physical address PAR_EL1 gives instead would need a physmap this kernel does not have.
++ * Accepted, and noted here.
++ *
++ * The FP registers are EL0's: nothing has touched them since the exception and this path ERETs
++ * without reloading any, so D<n> is read in place (CPACR_EL1.FPEN is 0b11, set in start.s).
++ * x0-x5 are spilled on the exception stack (sp is SP_EL1 here, as EL0_64_VECTOR itself uses it)
++ * and restored on every way out.  The result goes to W<Rd>: for Rd 0..5 into the spill slot, so
++ * the restore delivers it; for Rd 6..30 into the live register (a 32-bit mov zero-extends, as
++ * the architecture does); Rd 31 is WZR, nothing.  SPSR_EL1.NZCV becomes 0Z00, FPSR keeps its
++ * cumulative bits, ELR_EL1 advances past the word, and dtv_jscvt_fast_count (sleh.c) is
++ * incremented with stadd -- dtv_trap_table() adds it to the jscvt column, so dtvtrap=1 still
++ * counts every FJCVTZS.
++ */
++	stp	x0, x1, [sp, #-48]!
++	mrs	x0, esr_el1
++	lsr	w0, w0, #26			// ESR_EL1.EC
++	cbnz	w0, Ldtv_jscvt_out		// not an unknown instruction
++	adrp	x0, EXT(dtv_jscvt_fast)@page
++	ldr	w0, [x0, EXT(dtv_jscvt_fast)@pageoff]
++	cbz	w0, Ldtv_jscvt_out		// the fast path is off
++	stp	x2, x3, [sp, #16]
++	stp	x4, x5, [sp, #32]
++	mrs	x0, spsr_el1
++	tbnz	x0, #21, Ldtv_jscvt_out_all	// SS: single-stepping stays with the C path
++	mrs	x1, elr_el1
++	at	s1e1r, x1
++	isb
++	mrs	x0, par_el1
++	tbnz	x0, #0, Ldtv_jscvt_out_all	// PAR_EL1.F: not readable at EL1
++	msr	PAN, #0
++	ldr	w2, [x1]			// the trapped word
++	msr	PAN, #1
++	and	w0, w2, #0xfffffc00
++	movz	w3, #0x1e7e, lsl #16
++	cmp	w0, w3
++	b.ne	Ldtv_jscvt_out_all		// not FJCVTZS
++	ubfx	w5, w2, #0, #5			// Rd
++	ubfx	w0, w2, #5, #5			// Rn
++	adr	x2, Ldtv_jscvt_dread
++	add	x2, x2, w0, uxtw #3
++	br	x2
++	.balign 8
++Ldtv_jscvt_dread:				// x0 = the 64 bits of D<Rn>
++	.irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
++	fmov	x0, d\n
++	b	Ldtv_jscvt_have_d
++	.endr
++Ldtv_jscvt_have_d:
++	mrs	x1, fpcr
++	DTV_JSCVT_FAST 0, 1, 2, 3, 4		// w0 = result, w1 = Z, w2 = FPSR bits; w5 = Rd
++	adr	x3, Ldtv_jscvt_wwrite
++	add	x3, x3, w5, uxtw #3
++	br	x3
++	.balign 8
++Ldtv_jscvt_wwrite:				// W<Rd> = w0, zero-extended
++	str	x0, [sp, #0]
++	b	Ldtv_jscvt_written
++	str	x0, [sp, #8]
++	b	Ldtv_jscvt_written
++	str	x0, [sp, #16]
++	b	Ldtv_jscvt_written
++	str	x0, [sp, #24]
++	b	Ldtv_jscvt_written
++	str	x0, [sp, #32]
++	b	Ldtv_jscvt_written
++	str	x0, [sp, #40]
++	b	Ldtv_jscvt_written
++	.irp n, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30
++	mov	w\n, w0
++	b	Ldtv_jscvt_written
++	.endr
++	nop					// Rd 31 is WZR: nothing
++	b	Ldtv_jscvt_written
++Ldtv_jscvt_written:
++	cbz	w2, 1f				// FPSR |= the cumulative bits
++	mrs	x3, fpsr
++	orr	x3, x3, x2
++	msr	fpsr, x3
++1:
++	mrs	x3, spsr_el1			// NZCV = 0Z00
++	bic	x3, x3, #0xf0000000
++	orr	x3, x3, x1, lsl #30
++	msr	spsr_el1, x3
++	mrs	x3, elr_el1			// past the word
++	add	x3, x3, #4
++	msr	elr_el1, x3
++	adrp	x3, EXT(dtv_jscvt_fast_count)@page
++	add	x3, x3, EXT(dtv_jscvt_fast_count)@pageoff
++	mov	x4, #1
++	stadd	x4, [x3]
++	ldp	x4, x5, [sp, #32]
++	ldp	x2, x3, [sp, #16]
++	ldp	x0, x1, [sp], #48
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++Ldtv_jscvt_out_all:
++	ldp	x4, x5, [sp, #32]
++	ldp	x2, x3, [sp, #16]
++Ldtv_jscvt_out:
++	ldp	x0, x1, [sp], #48
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	EL0_64_VECTOR	sync
+ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 4856cd2..2ce8145 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -41,6 +41,17 @@
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ #include <arm64/dtv_jscvt.h>
+ #include <arm64/dtv_frintts.h>
++
++/*
++ * DarwinTV (M27), dtvjscvt_fast=1: FJCVTZS handled in the EL0 synchronous vector itself
++ * (osfmk/arm64/locore.s, the macro of osfmk/arm64/dtv_jscvt_fast.h), before any state is saved.
++ * dtv_jscvt_fast is read by the vector on every EL0 synchronous exception; it stays 0 until the
++ * first FJCVTZS the C path below handles has read the boot argument, so without dtvjscvt_fast=1
++ * nothing changes.  dtv_jscvt_fast_count is incremented by the vector with stadd and added to
++ * the jscvt column of dtv_trap_table(), so dtvtrap=1 still counts every FJCVTZS.
++ */
++uint32_t dtv_jscvt_fast;
++uint64_t dtv_jscvt_fast_count;
+ #endif
+ 
+ #include <kern/clock.h>
+@@ -1278,7 +1289,14 @@ dtv_trap_table(void)
+ 
+ 	printf("dtv trap:");
+ 	for (cls = 0; cls < DTV_TRAP_COUNT; cls++) {
+-		printf(" %s=%llu", dtv_trap_names[cls], dtv_trap_counts[cls]);
++		uint64_t count = dtv_trap_counts[cls];
++
++#if DARWIN_TV_KEXT_ABI_MACOSX
++		if (cls == DTV_TRAP_JSCVT) {
++			count += dtv_jscvt_fast_count; /* the vector's fast path counts here */
++		}
++#endif
++		printf(" %s=%llu", dtv_trap_names[cls], count);
+ 	}
+ 	printf("\n");
+ }
+@@ -1446,6 +1464,8 @@ dtv_emulate_sha3_at_el0(arm_saved_state_t *state, uint32_t instr)
+ }
+ 
+ #if DARWIN_TV_KEXT_ABI_MACOSX
++static int dtv_jscvt_fast_state;	/* 0: the boot argument is not read yet, 1: off, 2: on */
++
+ /*
+  * FJCVTZS, which JavaScriptCore runs with no feature check (Armv8.3; the Cortex-A76 takes it as
+  * undefined): osascript -l JavaScript died of SIGILL on 0x1e7e000a in m27-hw-14.  Computed on the
+@@ -1462,6 +1482,17 @@ dtv_emulate_jscvt_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 	if ((instr & DTV_JSCVT_MASK) != DTV_JSCVT_WORD || ns == NULL || !is_saved_state64(state)) {
+ 		return FALSE;
+ 	}
++	if (__improbable(dtv_jscvt_fast_state == 0)) {
++		int value = 0;
++
++		/* The first FJCVTZS the C path handles reads the boot argument once; from the next
++		 * one on the vector itself (locore.s) does the work. */
++		dtv_jscvt_fast_state = PE_parse_boot_argn("dtvjscvt_fast", &value, sizeof(value)) && value ? 2 : 1;
++		if (dtv_jscvt_fast_state == 2) {
++			dtv_jscvt_fast = 1;
++			printf("dtv: FJCVTZS handled in the EL0 synchronous vector itself (dtvjscvt_fast=1)\n");
++		}
++	}
+ 	dtv_q_read(ns, (instr >> 5) & 0x1F, &n);
+ 	result = dtv_fjcvtzs(n.d[0], ns->ns_64.fpcr, &z, &fpsr);
+ 	ns->ns_64.fpsr |= fpsr;
+-- 
+2.52.0
+

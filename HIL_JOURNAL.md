@@ -960,3 +960,187 @@ The bench's measure (a window moved for 20 s, then Chess for 40 s):
 - The copy goes, and the GPU's time grows by more than it saved: drawing into the imported surfaces costs WindowServer 10 ms an image more
   on the GPU. The picture is right (the capture shows the desktop, Chess and Safari's start page drawn as in the reference). The copy stays.
 - No panic, no GPU fault, no failed job.
+
+## 2026-12-21 13:52-14:30 AST (17:52-18:30Z) — the reference again, and WebGL drawing in Safari (gpu25, `m27-hw-89`, `m27-hw-90`)
+
+Prelink `g1-hw43` (kernel w54, patches 0001-0198), update u50, the reference line. `m27-hw-89` (`uart_20261221-135217`) is the
+reference as it is; `m27-hw-90` (`uart_20261221-141046`) adds `com.apple.WebKit.GPU` to `dtvmetal_procs` and
+`dtvmetal_mac2=com.apple.WebKit.GPU`, with the plug-in of this change installed while the board ran (the old one kept in
+`/private/var/tmp/plugsave`). The pages are served inside the board by a small local server (`srv.pl`, 127.0.0.1) and report
+to it, so Safari's own results are read; the network guard is unchanged.
+
+| Measure | `m27-hw-89` (reference) | `m27-hw-90` |
+|---|---|---|
+| Moved window, images a second | 42.0 to 50.2 | not measured (WindowServer kept the old plug-in) |
+| Chess, 40 s | 234 images, 25 ms of GPU an image | — |
+| Safari's window (warm) | 8.6 s | 1.1 to 11.2 s |
+| JavaScript, ms: integers, floats, sort, JSON, DOM | 6,806 · 249 · 232 · 55 · 122 | 6,737 · 259 · 232 · 56 · 118 |
+| A page at rest, canvas 2D | 60.1 and 59.3 images a second | 60.1 and 38.9 (first run), 59.9 and 45.9 (second) |
+| WebGL in the bench page | the page's script stops at WebGL (nothing in 140 s) | 57.3 images a second (first run), 58.0 (second); `gl_px` 13,13,26 as cleared; no context lost |
+| CSS animation, scrolling | never reached | 0.5 and 45.4 (first run: pipelines compiled on first use, 3 to 4 s each), 49.4 and 58.1 (second) |
+
+- **The cause of the lost context**: WebKit's GPU process asks our device `supportsFamily` 2002 (MTLGPUFamilyMac2) and heard no
+  (`m27-hw-83`, `-84`); ANGLE takes its Metal backend on macOS only from a device that answers yes there. With
+  `dtvmetal_mac2=` naming the GPU process, ANGLE makes its context, compiles its shaders at run time (pipelines `main0`) and
+  submits from its `RemoteGraphicsContextGL` queue.
+- **The scene known in advance** (`webgl.html`, outside the repository): a cleared canvas, an RGB triangle, a 2x2 texture
+  (red, green, blue, white), a white quad and a depth test (yellow drawn first and nearer, magenta after and farther).
+  WebGL 1 and WebGL 2 each: 9 of 9 pixels read back with `readPixels` as expected; `WEBGL_debug_renderer_info` names
+  "Apple Inc." and "Apple GPU" (Safari's own masked strings); a rotating triangle for 60 s: 3,509 images at 58.5 a second
+  (WebGL 1) and 3,513 at 58.5 (WebGL 2), no context lost.
+- **What reached the screen**: at first the canvas stayed white while `readPixels` was right: the 256x256 surfaces were taken
+  in and never written back, because ANGLE draws into a view of the texture it made from its IOSurface, and a view held no
+  surface of its own. A view now writes back through the texture it views (`logs/screen_20261221-142414.jpg`: the scene
+  whole, in Safari; about 60 write-backs a second of 256 KB).
+- The page repaints while it scrolls (two captures 6 s apart differ, the text drawn in both).
+- No panic, no GPU fault, no failed job in either boot.
+
+## 2026-12-21 14:41-15:20 AST (18:41-19:20Z) — the monitor's EDID read, FJCVTZS in the vector, and the desktop with WebGL on (gpu25, `m27-hw-91`, `m27-hw-92`)
+
+`m27-hw-91` (`uart_20261221-144106`): prelink `g1-hw44` (kernel w54 + `DtvEdid`), `m27-hw-90`'s WebGL arguments and `dtvedid=1`.
+`m27-hw-92` (`uart_20261221-150441`): prelink `g1-hw45` (kernel w55, patches 0001-0200: 0199 the request's own size in a
+firmware call, 0200 FJCVTZS in the EL0 vector), the same plus `dtvjscvt_fast=1`. WindowServer now runs the plug-in of `2a7f2b6`
+(Mac2 for the programs named, a view written back through the texture it views).
+
+| Measure | Reference (`m27-hw-89`) | `m27-hw-91` | `m27-hw-92` |
+|---|---|---|---|
+| Moved window, images a second | 42.0 to 50.2 | 42.5 to 47.3 | 45.3 to 50.5 |
+| Chess, 40 s (it draws when its pieces move) | 234 images, 25 ms of GPU | 201, 25 ms | 180, 26 ms |
+| JavaScript's integer test (bench page, Safari) | 6,806 ms | — | **3,357 ms** |
+| A trapped FJCVTZS (`tools/bench/jscvt-probe`) | about 230 ns | — | **117 ns**, 2,000,058 of 2,000,058 right (FZ off and on) |
+
+- **The EDID**: GET_EDID_BLOCK (0x00030020) is refused by the firmware whether the request is announced as 136 bytes or as 4
+  (status 0x80000001); the per-display tag GET_EDID_BLOCK_DISPLAY (0x00030023) answers on display 7, HDMI1, where the PiKVM's
+  capture is plugged. The monitor is the capture dongle: "HDMI TO USB", maker HJW, product 0x2130, EDID 1.3, one extension;
+  preferred 1920x1080 at 60 Hz (148.5 MHz, +H +V), then 1280x720 at 60, the established 640x480, 800x600, 1024x768 and the
+  standard 1280x800, 1280x960, 1280x1024, 1440x900, 1600x900 (and two odd ones, 1128x634 and 256x160). The firmware reports one
+  display, 1920x1080, 32 bits, pitch 7680, the framebuffer macOS draws in (its windows span 1920 pixels). The extension block
+  was read from display 2, where no monitor is, and came back empty: the driver now keeps the display block 0 came from.
+- **FJCVTZS**: with `dtvjscvt_fast=1` the vector computes it before any register is saved (`dtv: FJCVTZS handled in the EL0
+  synchronous vector itself`); `dtvtrap=1` counted 32.7 million over the bench page. The other tests of the page do not move.
+- No panic, no GPU fault, no failed job in either boot.
+
+## 2026-12-21 15:19-15:42 AST (19:19-19:42Z) — Core Image and OpenGL on the GPU, and HDMI audio that does not start (gpu25, `m27-hw-93`, `m27-hw-94`)
+
+`m27-hw-93` (`uart_20261221-151943`): prelink `g1-hw46` (kernel w55 + `DtvHdmiAudio`), `m27-hw-92`'s line plus `dtvhdmiaudio=2`.
+`m27-hw-94` (`uart_20261221-152949`): prelink `g1-hw47` (the same, with a register dump when the audio DMA does not move), plus
+`dtvgl=1 dtvmetal_apple5=mtlsrc,Grapher dtvmetal_ci=com.apple.WebKit.GPU,Preview,mtlsrc` and `Preview`, `Grapher`, `mtlsrc` in
+`dtvmetal_procs`; the plug-in with the Core Image and OpenGL changes installed while the board ran.
+
+- **Core Image** (probe `ci`, a `CIColorKernel` from a string applied to a colour and read back): with the stitchable
+  functions' arguments and return type answered from their AIR (`dtvmetal_ci=`), `kernelWithString:` makes its kernel,
+  Metal stitches Core Image's program (`newLibraryWithStitchedDescriptor:` made, one graph) and the compute pipeline runs on
+  the V3D: pixel **8 34 81 255**, the same as an M4 running the same probe (0.2, 0.4, 0.6 in sRGB, taken to linear).
+  Without the change the probe stopped in `CIKernelReflection::consolidate` (`m27-hw-86`, `-90`).
+- **Preview** shows a PNG (`logs/screen_20261221-153521.jpg`) and a HEIC (`logs/screen_20261221-154019.jpg`) whole, drawn
+  through Core Image on our device; the HEIC fills tile by tile in about 75 s.
+- **OpenGL** (`dtvgl=1`, probe `gl`, a CGL context, a clear and a triangle read back): renderer "V3D 7.1.10.2", the triangle's
+  centre **0 255 0 255** and the corner 255 0 0 255, as asked. Apple's renderer gives GLCoreIR records, converted on the board
+  by Apple's own converter: the fixed-function fragment record (tag 2, 76 bytes) into 2,800 bytes of AIR in 37 ms, the vertex
+  one (tag 1, 228 bytes) into 2,752 in 1 ms. Grapher opens and stops at its template chooser (no input could be sent to it).
+  With `dtvgl=1`, Chess, reopened at login, aborted ("Unknown GPU", as in `m27-hw-81`: a program that touches OpenGL must
+  be named in `dtvmetal_apple5=`), so `dtvgl` stays out of the reference.
+- **HDMI audio** (`dtvhdmiaudio=2`): the driver finds the picture on HDMI1 (hot-plug 1, TMDS 148.5 MHz from the PHY and rate
+  manager), programs MAI, InfoFrame, N 6144 and CTS 148500, and starts DMA40 channel 10 on DREQ 17 (the firmware's device
+  tree). The DMA reads 64 frames ahead and stops, paused on its DREQ (`cs` 0x01fa0061: active, write and DREQ paused); the
+  MAI reads enabled, its FIFO empty and not busy (`ctl` 0x3428), format 0x20900, divider 0x8ca00 (108 MHz / 2250), the HDMI
+  audio registers as Linux and Pectin write them, the DVP gates open. Opening the DVP gate again and the MAI thresholds of the
+  steppings before D0 change nothing: the MAI asks for no sample. No sound reaches the PiKVM's capture (its USB audio input,
+  48 kHz stereo, read by a script of ours: silence at -42 dBFS). The EDID's extension, now read from the right display,
+  says the sink is HDMI and takes basic audio.
+- No panic, no GPU fault, no failed job.
+
+## 2026-12-21 15:47-16:04 AST (19:47-20:04Z) — the first sound on HDMI, fed by the processor (gpu25, `m27-hw-95`, `m27-hw-96`)
+
+`m27-hw-95` (`uart_20261221-154707`): prelink `g1-hw48` (`DtvHdmiAudio` with a third experiment, `DtvMobileFramebuffer` with
+`dtvfbmode=1`), the reference plus WebGL, `dtvjscvt_fast=1`, `dtvedid=1`, `dtvmetal_ci=Preview`, `dtvhdmiaudio=2`,
+`dtvfbmode=1`. `m27-hw-96` (`uart_20261221-155810`): prelink `g1-hw49` (a fourth experiment), the same without `dtvfbmode`.
+
+- **The MAI takes samples; only its DREQ is missing.** With the DMA paused, 48 words written into the MAI's FIFO by the processor
+  are gone within 2 ms, and the MAI then flags data late (`ctl` 0x3028, then 0xb428): it consumes at the audio rate, and the DMA
+  waits on a DREQ 17 that never comes.
+- **The tone on HDMI** (experiment 4): the processor feeds the ring's 1 kHz tone to the FIFO whenever it is not full, for 30 s:
+  2,879,986 words, **47,999 frames a second**. The PiKVM's capture dongle, read through its USB audio input by a script of the bench
+  (`kvmcap.py`, `libasound` through `ctypes`, nothing installed), recorded for those 30 s both channels at **-23.0 dBFS RMS** (the
+  tone is -20 dBFS peak) with **1,634 to 1,638 at 1 kHz** (a Goertzel filter, expected 1,638.5 for that amplitude) and nothing
+  at 500 Hz or 2 kHz; silence (-42 dBFS) before and after. The first sound out of the board's HDMI under macOS. One core is busy
+  feeding it: this is a proof of the path, not a driver; the DMA's pacing (the DREQ) and Core Audio are next.
+- `dtvfbmode=1`: `DtvMobileFramebuffer: announced mode 1920x1080@60, 60x34 cm` (instead of 1280x800, 29x18 cm); macOS draws
+  1920x1080 either way, System Settings shows "Built-in Display" with no mode list, the moved window 35.8 to 44.8 images a second
+  (42.0 to 50.2 in the reference): not taken into the reference.
+- No panic, no GPU fault, no failed job.
+
+## 2026-12-21 16:04-19:16 AST (20:04-23:16Z) — three hours of applications and Safari with WebGL on (gpu25, `m27-hw-97`)
+
+Prelink `g1-hw49` (kernel w55, patches 0001-0200), update u50, the reference line plus WebGL (`com.apple.WebKit.GPU` in
+`dtvmetal_procs`, `dtvmetal_mac2=com.apple.WebKit.GPU`), `dtvjscvt_fast=1`, `dtvedid=1` and `dtvmetal_ci=Preview`, and the
+plug-in with the Core Image and OpenGL changes (`15894dc`) in WindowServer and every program; log `uart_20261221-160429`.
+
+The soak script (outside the repository) ran by the guest's loop for 10,800 s: each round opens Calculator, TextEdit, System
+Settings, Activity Monitor, Photos and Chess (playing itself), then Safari on `webgl.html?v=2` (the known scene, then a rotating
+triangle for 30 s) and on the bench page, then quits them all.
+
+| | Result |
+|---|---|
+| Rounds | **60 in 10,900 s** (3 h 02), about 162 s each |
+| Applications | all six up in every round |
+| WindowServer | the same process from the first round to the last (pid 179) |
+| Crash reports | **none new** (the reports' count unchanged); no `dtv crash:` line on the console |
+| Panics, GPU faults | **0, 0** (the console has only the known "Halt/Restart Timed Out" of the shutdown at the end) |
+| WebGL 2, each round | the scene 9 of 9 right in **60 of 60** rounds, no context lost, 56.9 to 57.9 images a second |
+| JavaScript's integer test | 3,324 to 4,027 ms |
+| Free memory after each round | 555 to 1,001 MB |
+| The bench page | finished within its 150 s in 5 rounds of 60: the CSS animation runs at about 1 image a second at the start of every Safari launch (CoreAnimation's config variants made again by each new GPU process: "variants 61 in 3,229.9 ms", 6 disk-cache hits) |
+| After the soak (`measure-desktop.sh`) | moved window 38.3 to 44.0 images a second (42.0 to 50.2 after a fresh boot), Chess 214 images in 40 s, 26 ms of GPU an image |
+
+- WebGL in Safari, FJCVTZS in the vector, the EDID read and Core Image's stitchable reflection held three hours of use: no
+  panic, no GPU fault, no crash.
+
+## 2026-12-21 19:16-20:01 AST (23:16-00:01Z) — `afplay` heard on HDMI, whole (gpu25, `m27-hw-98` to `m27-hw-101`)
+
+The reference line of `m27-hw-97` plus `dtvhdmiaudio=`, kernel w55, update u50; the tone is a 20 s, 1 kHz stereo file at -20 dBFS
+peak played by `afplay` through the Core Audio plug-in `tools/audio/hdmi` ("Raspberry Pi HDMI", made the default output), recorded
+by the PiKVM's capture dongle (expected: -23.0 dBFS RMS, 1,638.5 at 1 kHz).
+
+| Boot | What changed | Result |
+|---|---|---|
+| `m27-hw-98` (`uart_20261221-191650`, `g1-hw50`) | `dtvhdmiaudio=3`: the ring shared with the plug-in, fed by a thread call | Core Audio runs the device, **no sound**: the driver never called `registerService()`, so the plug-in found no service |
+| `m27-hw-99` (`uart_20261221-194136`, `g1-hw51`) | the service registered; the plug-in's `Info.plist` names the user client (`AudioServerPlugIn_IOKitUserClients`) | **sound, with holes**: 40,528 to 47,818 frames a second, the 1 kHz component 0 to 1,638 from one second to the next |
+| `m27-hw-100` (`uart_20261221-194838`, `g1-hw51`) | `dtvhdmiaudio=2`, a burst length of 3 in the DMA's control block, as Linux writes | no change: the DMA reads 64 frames and stops, waiting for its DREQ; the processor alone feeds 48,001 frames a second |
+| `m27-hw-101` (`uart_20261221-195401`, `g1-hw52`) | the feed on a time-constraint thread, every 150 us, which logs nothing itself | **the tone whole**, below |
+
+`m27-hw-101`, three plays, the last two with Chess open:
+
+| | Alone | With Chess, 1 | With Chess, 2 |
+|---|---|---|---|
+| Level recorded, each full second | -23.0 dBFS, both channels | -23.0 dBFS | -23.0 dBFS |
+| 1 kHz component | 1,628 to 1,638 | 1,635 to 1,638 | 1,633 to 1,638 |
+| 500 Hz, 2 kHz | at most 3.7, 1.1 | at most 0.2, 0.1 | at most 1.3, 0.6 |
+| Wakes that found the FIFO empty | 0 | 0 | 0 |
+| Longest time between two bursts | 349 us | 418 us | 316 us |
+
+- The MAI's FIFO holds about 0.5 ms. A thread call re-armed every 100 us came later than that several times a second, and the
+  driver's own line on the serial console, once a second, takes longer than the FIFO lasts. The thread sleeps between bursts; its
+  cost is **not measured**: `top` reports 0.0 % of system time on this kernel, whatever runs.
+- With Chess open the ring ran empty for one to four frames four times in 40 s (Core Audio's side late): not visible in
+  the recorded level.
+- The DMA stays without its DREQ: burst length, thresholds and clock gate are ruled out (`m27-hw-94`, `-100`).
+- The variants cache of CoreAnimation (`dtvmetal_varcache=1`, tried in `m27-hw-98` before it had an argument): 37 to 52 hits for
+  57 to 65 misses an interval at Safari's second launch, 31 ms a variant instead of about 53, the CSS animation unchanged at 1.3
+  images a second. Off by default.
+- No panic (the known "Halt/Restart Timed Out" at the shutdowns apart), no GPU fault.
+
+## 2026-12-21 20:03-20:11 AST (00:03-00:11Z) — the updated reference, measured (gpu25, `m27-hw-102`)
+
+Prelink `g1-hw52` (kernel w55 and the drivers of `843c713`), update u50, the line of `m27-hw-97` without `dtvhdmiaudio`; log
+`uart_20261221-200319`, capture `screen_20261221-201036`. Ready for scripts at +218 s.
+
+| | `m27-hw-102` | `m27-hw-89` (the afternoon's first boot) |
+|---|---|---|
+| Moved window, images a second | 41.5 to 46.3 | 42.0 to 50.2 |
+| Chess, 40 s | 220 images, 26 ms of GPU an image | 234 images, 25 ms |
+| Panics, GPU faults, crashes | 0, 0, 0 | 0, 0, 0 |
+
+- Without its argument `DtvHdmiAudio` writes no line and the null device stays the default output.
+- The only panic on the console is the known "Halt/Restart Timed Out" of the shutdown.
+- Preview, left open by an earlier boot, came back at login and stayed on the desktop during the measure.

@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SPDX-License-Identifier: MIT
+  Copyright (c) 2026 Project Malum contributors
+  Ported to darwin-pi5 from Project Malum malum-audio/null/ at b576465, and derived from
+  tools/audio/null/Info.plist.
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>DtvHdmiAudio</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.darwin-pi5.audio.hdmi</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>DtvHdmiAudio</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>MacOSX</string>
+    </array>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright (c) 2026 Project Malum contributors; ported to darwin-pi5. MIT License.</string>
+    <!-- The host's sandbox lets a plug-in open only the IOKit user clients named here
+         (CoreAudio/AudioServerPlugIn.h). -->
+    <key>AudioServerPlugIn_IOKitUserClients</key>
+    <array>
+        <string>DtvHdmiAudioUserClient</string>
+    </array>
+    <key>CFPlugInDynamicRegistration</key>
+    <string>NO</string>
+    <key>CFPlugInFactories</key>
+    <dict>
+        <key>7B297B7E-BAB6-41F0-8C91-3941F6586653</key>
+        <string>DtvHdmiAudio_Create</string>
+    </dict>
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+        <array>
+            <string>7B297B7E-BAB6-41F0-8C91-3941F6586653</string>
+        </array>
+    </dict>
+</dict>
+</plist>

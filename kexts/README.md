@@ -305,6 +305,24 @@ and the linked `build/kexts/DtvGraphics`.
   file that holds a firmware-like list built from Pectin's own words (`tests/dtv_hvs_host.c`),
   and by thirty mutations of the core, twenty-eight of them caught by a check and the two
   others shown to change nothing. **Not run on the Pi 5 yet.**
+- `DtvHdmiAudio` (`DtvHdmiAudio.cpp` over the core `dtv_hdmiaudio.c`; `dtvhdmiaudio=1|2|3`, off without it): a test tone out of the
+  BCM2712's HDMI audio -- the MAI block, the audio InfoFrame in packet-RAM slot 4, N/CTS, and DMA40 channel 10 in a self-looping
+  ring. `dtvhdmiaudio=1` probes only: both ports' link checks are logged (the port whose hot-plug and scheduler bits pass carries
+  the picture), with the PHY/RM words, the TMDS clock derived from them, the N/CTS a 48 kHz stream would use, and the MAI/DMA
+  registers as they are; nothing is written. `dtvhdmiaudio=2` also plays a 1 kHz sine (stereo, 48 kHz, 16-bit, amplitude 3277 =
+  -20 dBFS) for `dtvhdmiaudio_secs=` seconds (default 60) and then stops, restoring the firmware's InfoFrame words, its slot-4
+  enable and the DVP clock gate; while it plays, one line a second logs the DMA source address, the frames advanced (about
+  48,000) and the MAI control register. `dtvhdmiaudio=3` ("feed") brings the audio block up with the same start sequence but never
+  arms the DMA (its DREQ does not come): it publishes the user client `DtvHdmiAudioUserClient`, whose type-0 memory is the ring of
+  `dtv_hdmiaudio_ring.h` shared with the Core Audio plug-in `tools/audio/hdmi`; the plug-in's method 0 starts a time-constraint
+  thread that every 150 us writes the ring's frames to the MAI FIFO as IEC 60958 subframes until it is full (silence when the ring
+  is empty), method 1 or the close stops it. The thread logs nothing itself: the FIFO holds 0.5 ms, less than a line on the serial
+  console. The ring and its control block are one physically contiguous buffer below 4 GiB, cached
+  and cleaned with `prepare()` before the DMA reads it; every wait is bounded and every failed start step is undone. After
+  Pectin's (MIT, commit `3c57ff2`, `drivers/audio/`), rewritten as plain C -- none of its hooks of Apple's kernel binary is
+  ported; tested on the host over a fake of both ports' blocks (`tests/dtv_hdmiaudio_host.c`). On the Pi 5: a 1 kHz
+  tone `afplay` plays comes out of HDMI1 whole (`dtvhdmiaudio=3`, `m27-hw-101`); the DMA of mode 2 stops after 64 frames, its
+  DREQ never coming (`m27-hw-93`, `-100`).
 
 They are written against `DtvPlatform.h`, what kernel patch 0178 gives our kext of the board, as every driver of a device of
 the Pi 5 is. A core has no kernel header and is tested on the host over a strict fake (`tests/dtv_fan_host.c`).

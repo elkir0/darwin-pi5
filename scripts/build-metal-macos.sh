@@ -88,6 +88,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 METAL_SRC_DIR="$ROOT/tools/gpu/metal"
 DEVICE_SRC="$METAL_SRC_DIR/DtvMetalDevice.m"
 DRAWABLE_SRC="$METAL_SRC_DIR/drawable.m"
+STITCHABLE_SRC="$METAL_SRC_DIR/stitchable.m"
+GLCOREIR_SRC="$METAL_SRC_DIR/glcoreir.m"
 PLIST_SRC="$METAL_SRC_DIR/Info-macos.plist"
 PROBE_SRC="$METAL_SRC_DIR/dtv_metal_probe.m"
 HEAP_PROBE_SRC="$METAL_SRC_DIR/tests/heap_probe.m"
@@ -172,6 +174,8 @@ echo "==> Building $BUNDLE_BIN (macOS $ARCH MH_BUNDLE)"
 	-lobjc \
 	"$DEVICE_SRC" \
 	"$DRAWABLE_SRC" \
+	"$STITCHABLE_SRC" \
+	"$GLCOREIR_SRC" \
 	-o "$BUNDLE_BIN"
 
 cp "$PLIST_SRC" "$BUNDLE_PLIST"

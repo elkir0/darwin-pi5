@@ -1017,6 +1017,19 @@ DtvMobileFramebuffer::__kexthdr_slot_365(uint64_t a1, uint64_t a2, uint64_t, uin
 void
 dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 {
+	/* dtvfbmode=1: the mode of the signal the firmware drives, the console's geometry (1920x1080
+	 * on the bench, the EDID's preferred mode, m27-hw-92), and the size the EDID gives, 60x34 cm,
+	 * instead of the 1280x800 panel of 29x18 cm announced since the first desktop. */
+	uint32_t modeW = 1280, modeH = 800, sizeW = 29, sizeH = 18;
+	int fbmode = 0;
+
+	if (PE_parse_boot_argn("dtvfbmode", &fbmode, sizeof(fbmode)) && fbmode == 1 && gHaveConsole &&
+	    gConsoleVideo.v_width != 0 && gConsoleVideo.v_height != 0) {
+		modeW = (uint32_t)gConsoleVideo.v_width;
+		modeH = (uint32_t)gConsoleVideo.v_height;
+		sizeW = 60;
+		sizeH = 34;
+	}
 	/* DisplayAttributes, APD's keys with our values (L9b): product, sRGB chromaticity in
 	 * 16.16 fixed point, size in cm (29x18, a 13.3-inch 16:10 panel), native format and
 	 * precise aspect ratio 1280*65536/800 = 104857. */
@@ -1082,11 +1095,11 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 		dtvDictSetBool(attrs, "SupportsStandby", true);
 		dtvDictSetBool(attrs, "DefaultColorSpaceIsSRGB", true);
 		dtvDictSetNumber(attrs, "ContinuousFrequencySupport", 3, 32);
-		dtvDictSetNumber(attrs, "MaxHorizontalImageSize", 29, 32);
-		dtvDictSetNumber(attrs, "MaxVerticalImageSize", 18, 32);
-		dtvDictSetNumber(attrs, "NativeFormatHorizontalPixels", 1280, 32);
-		dtvDictSetNumber(attrs, "NativeFormatVerticalPixels", 800, 32);
-		dtvDictSetNumber(attrs, "PreciseAspectRatio", 104857, 32);
+		dtvDictSetNumber(attrs, "MaxHorizontalImageSize", sizeW, 32);
+		dtvDictSetNumber(attrs, "MaxVerticalImageSize", sizeH, 32);
+		dtvDictSetNumber(attrs, "NativeFormatHorizontalPixels", modeW, 32);
+		dtvDictSetNumber(attrs, "NativeFormatVerticalPixels", modeH, 32);
+		dtvDictSetNumber(attrs, "PreciseAspectRatio", (uint32_t)(((uint64_t)modeW << 16) / modeH), 32);
 		self->setProperty("DisplayAttributes", attrs);
 		attrs->release();
 	}
@@ -1137,9 +1150,9 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 	 * new in APD 27 (APD 13.5 left it 0), height x refresh at +0x18 (the line rate, in the
 	 * refresh's 16.16 unit: 800 x 60 << 16 fits in 32 bits). */
 	uint8_t data[0x60] = {};
-	*(uint32_t *)(data + 0x08) = 1280;
-	*(uint32_t *)(data + 0x18) = 800u * (60u << 16);
-	*(uint32_t *)(data + 0x28) = 800;
+	*(uint32_t *)(data + 0x08) = modeW;
+	*(uint32_t *)(data + 0x18) = modeH * (60u << 16);
+	*(uint32_t *)(data + 0x28) = modeH;
 	*(uint32_t *)(data + 0x38) = 60u << 16;
 	IOAVVideoTimingElement *t = IOAVVideoTimingElement::withData(
 	    (const IOAVVideoTimingData *)data, (IOAVStandardType)2, (IOAVVideoTimingStandard)4);
@@ -1164,11 +1177,11 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 		tprops->release();
 	}
 	/* The mode properties: DisplayWidth / DisplayHeight 32-bit, DPTimingModeId 64-bit. */
-	dtvSetNumberProp(self, "DisplayWidth", 1280, 32);
-	dtvSetNumberProp(self, "DisplayHeight", 800, 32);
+	dtvSetNumberProp(self, "DisplayWidth", modeW, 32);
+	dtvSetNumberProp(self, "DisplayHeight", modeH, 32);
 	dtvSetNumberProp(self, "DPTimingModeId", 0, 64);
-	IOLog("DtvMobileFramebuffer: announced mode 1280x800@60 (ColorElements, TimingElements, "
-	    "DisplayAttributes, Transport set)\n");
+	IOLog("DtvMobileFramebuffer: announced mode %ux%u@60, %ux%u cm (ColorElements, TimingElements, "
+	    "DisplayAttributes, Transport set)\n", modeW, modeH, sizeW, sizeH);
 	/* The display's identity, with dtvfbuuid=1 (desk lot D, m27-mu-40).  WindowServer asks the
 	 * framebuffer for IOMFBUUID when it opens it and, when the property is absent, CoreAnimation
 	 * gives the display a uuid of its own (8859EB0C-36F6-F4E0-AFA3-E966A6EEC245 in every boot from

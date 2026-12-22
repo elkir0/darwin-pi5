@@ -199,6 +199,9 @@ for pair in \
     DtvFan:IOService \
     DtvClock:IOService \
     DtvSysInfo:IOService \
+    DtvEdid:IOService \
+    DtvHdmiAudio:IOService \
+    DtvHdmiAudioUserClient:IOUserClient \
     AppleSMC:IOService \
     DtvWiFi:IOService \
     DtvHvs:IOService; do

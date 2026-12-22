@@ -4,7 +4,7 @@
  * the fake kernel (fake_kernel.c); V3D_DEBUG prints them.
  *
  * Usage: v3d-dryrun FILE.metallib VERTEX FRAGMENT [--constants-vertex "0=1 3=0"]
- *                   [--constants-fragment "..."] [--format N]
+ *                   [--constants-fragment "..."] [--format N] [--draws N] [--vary-config]
  *
  * Exits 0 when the draw reached the kernel and passed its checks; otherwise 1, with a
  * sentence on stderr. Writes no file of its own (the disk cache, off unless
@@ -74,6 +74,10 @@ static const char g_usage[] =
     "  --format N                      the target's MTLPixelFormat (default: 80, BGRA8Unorm)\n"
     "  --draws N                       draw N times into the target, waited for once; the number\n"
     "                                  of jobs the GPU gets for it is printed (default: 1)\n"
+    "  --vary-config                   before draw i, write a per-draw pattern into the fragment\n"
+    "                                  stage's buffer 0 (byte k = i*31 + k*7 + 13, 64 bytes), so a\n"
+    "                                  shader with a run-time configuration makes a different\n"
+    "                                  variant at each draw\n"
     "\n"
     "V3D_DEBUG=cl prints the command lists, V3D_DEBUG=shaderdb the cost of each shader.\n";
 
@@ -343,11 +347,13 @@ static bool register_constants(const struct stage *stage)
 
 /* 0 to go on, or the program's exit code plus one. */
 static int parse_command_line(int argc, char **argv, const char **path, struct stage *vertex,
-			      struct stage *fragment, unsigned *format, unsigned *draws)
+			      struct stage *fragment, unsigned *format, unsigned *draws,
+			      bool *vary_config)
 {
 	const char *names[3];
 	unsigned count = 0;
 
+	*vary_config = false;
 	for (int i = 1; i < argc; i++) {
 		const char *arg = argv[i];
 
@@ -361,6 +367,11 @@ static int parse_command_line(int argc, char **argv, const char **path, struct s
 				return 2;
 			}
 			names[count++] = arg;
+			continue;
+		}
+		/* A flag, not an option with a value: it takes no next argument. */
+		if (!strcmp(arg, "--vary-config")) {
+			*vary_config = true;
 			continue;
 		}
 		const char *value = i + 1 < argc ? argv[i + 1] : NULL;
@@ -467,10 +478,13 @@ static bool make_buffers(struct rwa_device *device, unsigned count,
 
 /* Make the pipeline and draw a strip of 4 vertices with it, `draws` times into the same target,
  * waited for once as the Metal plug-in does (rwa_draw_wait). The process ends right after, so
- * nothing is given back. */
+ * nothing is given back. With vary_config, each draw first writes its own pattern into the
+ * fragment stage's buffer 0 -- the run-time configuration a CoreAnimation-like shader reads --
+ * so that every draw makes a different variant; the fake kernel runs nothing, so no job is
+ * reading the buffer while the processor writes it. */
 static bool draw(struct rwa_device *device, const struct stage *vertex,
-		 const struct stage *fragment, unsigned format, unsigned draws, char *why,
-		 size_t why_size)
+		 const struct stage *fragment, unsigned format, unsigned draws, bool vary_config,
+		 char *why, size_t why_size)
 {
 	struct rwa_buffer *vertex_buffers[MAX_BUFFERS] = {0}, *fragment_buffers[MAX_BUFFERS] = {0};
 	struct rwa_texture *vertex_textures[MAX_TEXTURES] = {0};
@@ -540,6 +554,11 @@ static bool draw(struct rwa_device *device, const struct stage *vertex,
 	};
 	rwa_draw_wait(false);
 	for (unsigned i = 0; i < draws; i++) {
+		if (vary_config && fragment_buffers[0]) {
+			uint8_t *map = rwa_buffer_map(fragment_buffers[0]);
+			for (unsigned k = 0; k < 64; k++)
+				map[k] = (uint8_t)(i * 31 + k * 7 + 13);
+		}
 		if (rwa_render_draw(pipeline, &call, why, why_size) != 0)
 			return false;
 	}
@@ -550,10 +569,12 @@ int main(int argc, char **argv)
 {
 	struct stage vertex = {0}, fragment = {0};
 	unsigned format = PIXEL_FORMAT_BGRA8_UNORM, draws = 1;
+	bool vary_config = false;
 	const char *path = NULL;
 	char why[512] = "";
 
-	int done = parse_command_line(argc, argv, &path, &vertex, &fragment, &format, &draws);
+	int done = parse_command_line(argc, argv, &path, &vertex, &fragment, &format, &draws,
+				      &vary_config);
 	if (done)
 		return done - 1;
 	if (!load_stages(path, &vertex, &fragment) || !register_constants(&vertex) ||
@@ -572,7 +593,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	bool drawn = draw(device, &vertex, &fragment, format, draws, why, sizeof(why));
+	bool drawn = draw(device, &vertex, &fragment, format, draws, vary_config, why, sizeof(why));
 	if (!drawn)
 		complain("%s", why);
 

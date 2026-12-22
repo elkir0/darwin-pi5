@@ -375,6 +375,29 @@ test_ok_answer(void)
 	CHECK(f->req[7] == DTV_FW_TAG_END);
 }
 
+/* GET_EDID_BLOCK's case: a 4-byte request in a 136-byte buffer; the request-size word says 4. */
+static void
+test_request_size(void)
+{
+	struct dtv_fw_mbox mb;
+	struct fake *f = &g_fake;
+	uint32_t value[34] = {1u};
+	int rc;
+
+	fake_reset(f);
+	fake_setup_mbox(&mb, f);
+	f->answer = FAKE_ANSWER_OK;
+
+	rc = dtv_fw_mbox_property_req(&mb, 0x00030020u, value, 136u, 4u);
+	CHECK(rc == DTV_FW_MBOX_OK);
+	CHECK(f->req[2] == 0x00030020u);
+	CHECK(f->req[3] == 136u);
+	CHECK(f->req[4] == 4u);
+	CHECK(f->req[5] == 1u);
+	rc = dtv_fw_mbox_property_req(&mb, 0x00030020u, value, 136u, 140u); /* more than the buffer */
+	CHECK(rc == DTV_FW_MBOX_EINVAL);
+}
+
 static void
 test_tx_full(void)
 {
@@ -603,6 +626,7 @@ int
 main(void)
 {
 	test_ok_answer();
+	test_request_size();
 	test_tx_full();
 	test_rx_empty();
 	test_other_channel();
