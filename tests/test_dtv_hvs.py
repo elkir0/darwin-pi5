@@ -19,7 +19,10 @@ refused, a list that moved), the free region (walked past every list of every ch
 of two planes, a list that never ends, no room for a copy), the flip itself (only the copy's
 words and LPTRS written, the firmware's list untouched, the original pointer restored, the
 hold between the arms), every doubt writing nothing, the wait (nothing taken, a counter that
-never moves, the cap at 100 ms, the six-bit wrap), the two failures after a write, and the log.
+never moves, the cap at 100 ms, the six-bit wrap), the two failures after a write, and the log;
+then the scaled picture of dtvfbmodes=1 (the words against literals printed by Pectin's own
+hvs_plane.hpp, the arm, the way back, the roll-back of a list that is not taken, the bars, every
+refusal).
 
 The core must also compile alone, strictly, as C11, and reach the board through its ops only.
 """
@@ -88,10 +91,22 @@ EXPECTED_SCENARIOS = [
     "test_snapshot_decodes_pectins_words",
     "test_snapshot_pectins_d0_word_and_a_wide_address",
     "test_snapshot_refuses_what_it_must",
+    "test_scaled_words_are_pectins",
+    "test_scaled_words_of_an_unscaled_picture",
+    "test_scaled_place",
+    "test_scale_to_a_mode_and_back",
+    "test_scale_the_output_s_size_is_the_firmware_s_list",
+    "test_scale_between_two_modes",
+    "test_scale_bars_set_the_background_and_clear_it",
+    "test_scale_not_taken_rolls_back",
+    "test_scale_not_taken_from_a_scaled_mode",
+    "test_scale_refuses_and_writes_nothing",
+    "test_scale_the_firmware_moved_on",
+    "test_flip_refuses_while_a_scaled_mode_is_on",
 ]
 
 # Checks the suite runs today: it may only grow.
-MIN_CHECKS = 1700
+MIN_CHECKS = 2500
 
 
 def compiler() -> str:
@@ -191,11 +206,20 @@ def test_hvs_core_reaches_the_board_through_the_ops_only() -> None:
 def test_hvs_core_writes_through_one_function() -> None:
     """
     The brief's constraint, held by the source: nothing in the core calls the ops' wr32 but
-    the one place that arms a list and the one loop that writes the copy.
+    the one place that arms a list, the one loop that writes the flip's copy, and, for the
+    scaled picture, the one that writes its words and the one that turns the background bit.
     """
     code = strip_comments(CORE_C.read_text())
     writes = [m.start() for m in re.finditer(r"\bwr\(ops, ctx,", code)]
-    assert len(writes) == 2, f"{len(writes)} write sites in the core"
+    assert len(writes) == 4, f"{len(writes)} write sites in the core"
+    for writer in (
+        "static void arm_and_wait(",
+        "enum dtv_hvs_flip_result dtv_hvs_flip_test(",
+        "static void put_words(",
+        "static void set_bars(",
+    ):
+        start = code.index(writer)
+        assert code[start : code.index("\n}\n", start)].count("wr(ops, ctx,") == 1, writer
     # Neither is in a function that reads only: identify, snapshot, free_word and format.
     for reader in (
         "uint32_t dtv_hvs_identify(",

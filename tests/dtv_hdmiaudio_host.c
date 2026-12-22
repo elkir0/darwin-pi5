@@ -421,6 +421,14 @@ static void test_rate_table_and_dreq(void)
 	CHECK(dtv_hdmiaudio_dreq(0x41fa000au) == 10u);
 	CHECK(dtv_hdmiaudio_dreq(0x41fa0011u) == 17u);
 	CHECK(dtv_hdmiaudio_dreq(0u) == 0u);
+	/* The stepping moves the DREQs: C0/C1 (HVS 0x53) 10 and 17, D0 (0x54) 12 and 13. */
+	CHECK(dtv_hdmiaudio_dmas(0u, 0x53u) == 0x41fa000au);
+	CHECK(dtv_hdmiaudio_dmas(1u, 0x53u) == 0x41fa0011u);
+	CHECK(dtv_hdmiaudio_dmas(0u, 0x54u) == 0x41fa000cu);
+	CHECK(dtv_hdmiaudio_dmas(1u, 0x54u) == 0x41fa000du);
+	CHECK(dtv_hdmiaudio_dreq(dtv_hdmiaudio_dmas(1u, 0x54u)) == 13u);
+	CHECK(dtv_hdmiaudio_dmas(2u, 0x54u) == 0u);
+	CHECK(dtv_hdmiaudio_dmas(0u, 0x55u) == 0u);
 }
 
 static void test_cts(void)
@@ -534,9 +542,9 @@ static void test_dma_cb(void)
 	CHECK(dtv_hdmiaudio_dma_cb(&cb, samples, block, 0x107c72001cull, 10u));
 	CHECK(cb.transfer_info == 0x9404u);
 	CHECK(cb.source == 0x10000000u);
-	CHECK(cb.source_info == 0x5300u);
+	CHECK(cb.source_info == 0x5000u);
 	CHECK(cb.dest == 0x7c72001cu);
-	CHECK(cb.dest_info == 0x310u);
+	CHECK(cb.dest_info == 0x10u);
 	CHECK(cb.length == DTV_HDMIAUDIO_DMA_BYTES);
 	CHECK(cb.next == 0x800c00u); /* the block itself, >> 5 */
 	CHECK(cb.reserved == 0u);
@@ -545,7 +553,7 @@ static void test_dma_cb(void)
 				   0x107c72003cull, 17u));
 	CHECK(cb.transfer_info == 0xa204u);
 	CHECK(cb.source == 0u);
-	CHECK(cb.source_info == (1u | 0x5300u));
+	CHECK(cb.source_info == (1u | 0x5000u));
 	CHECK(cb.dest == 0x7c72003cu);
 	CHECK(cb.next == ((0x100000000ull + DTV_HDMIAUDIO_DMA_BYTES) >> 5));
 	/* Every refusal of Pectin's. */
@@ -1106,10 +1114,135 @@ static void test_ring(void)
 	CHECK(dtv_hdmiaudio_ring_clip(-0.25f) == -8192);
 	CHECK(dtv_hdmiaudio_ring_clip(0.99999f) == 32767);
 	CHECK(dtv_hdmiaudio_ring_clip(NAN) == -32768); /* NaN */
+
+	/* The volume: a steady gain, a ramp that ends on its target, silence, and a gain of 1 that
+	 * changes nothing. */
+	{
+		const float in[8] = {0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f, 0.5f, -0.5f};
+		int16_t out[8];
+		uint32_t i;
+
+		dtv_hdmiaudio_ring_mix(out, in, 4u, 1.0f, 1.0f);
+		for (i = 0u; i < 8u; i++) {
+			CHECK(out[i] == dtv_hdmiaudio_ring_clip(in[i]));
+		}
+		dtv_hdmiaudio_ring_mix(out, in, 4u, 0.5f, 0.5f);
+		for (i = 0u; i < 8u; i++) {
+			CHECK(out[i] == ((i & 1u) != 0u ? -8192 : 8192));
+		}
+		dtv_hdmiaudio_ring_mix(out, in, 4u, 0.0f, 1.0f);
+		CHECK(out[0] == 4096 && out[2] == 8192 && out[4] == 12288 && out[6] == 16384);
+		CHECK(out[1] == -4096 && out[7] == -16384);
+		dtv_hdmiaudio_ring_mix(out, in, 4u, 1.0f, 0.0f);
+		CHECK(out[0] == 12288 && out[6] == 0 && out[7] == 0);
+		dtv_hdmiaudio_ring_mix(out, in, 4u, 0.0f, 0.0f);
+		for (i = 0u; i < 8u; i++) {
+			CHECK(out[i] == 0);
+		}
+	}
+}
+
+/* A DMA that loops over the ring, a plug-in that writes 512 frames at a time: what the DMA reads
+ * is what the plug-in wrote, once and in order, with silence only where nothing was queued. */
+static int16_t feed_sample(uint32_t subframe) /* the 16-bit sample back out of a subframe */
+{
+	return (int16_t)(subframe >> 12);
+}
+
+static void test_dma_feed(void)
+{
+	static uint32_t ring[DTV_HDMIAUDIO_RING_FRAMES * 2u];
+	static uint32_t share_words[DTV_HDMIAUDIO_RING_BYTES(DTV_HDMIAUDIO_FEED_FRAMES) / 4u];
+	struct dtv_hdmiaudio_ring_header *share = (struct dtv_hdmiaudio_ring_header *)share_words;
+	struct dtv_hdmiaudio_feed f;
+	struct dtv_hdmiaudio_feed_step st;
+	uint32_t pos = 5000u, i, t, wrong = 0u, status = 0u, heard = 0u, underruns = 0u, gaps = 0u;
+	uint32_t next = 1u;    /* the next value the plug-in writes, 1..30000 */
+	uint32_t expect = 1u;  /* the next value the DMA should read */
+	bool sounding = false; /* the DMA is inside a sound */
+
+	CHECK(feed_sample(dtv_hdmiaudio_subframe(-1234, 7u, 1u, 2u)) == -1234);
+	dtv_hdmiaudio_ring_init(share, DTV_HDMIAUDIO_FEED_FRAMES);
+	dtv_hdmiaudio_feed_silence(ring, 2u);
+	for (i = 0u; i < DTV_HDMIAUDIO_RING_FRAMES; i++) {
+		wrong += ring[2u * i] != dtv_hdmiaudio_subframe(0, i, 0u, 2u) ||
+			 ring[2u * i + 1u] != dtv_hdmiaudio_subframe(0, i, 1u, 2u);
+	}
+	CHECK(wrong == 0u);
+	dtv_hdmiaudio_feed_begin(&f, pos);
+	/* 4 ms steps of 192 frames, uneven: 60 s of them.  The plug-in writes 512 frames when
+	 * 512 were played, stops for 0.1 s twice, and one step comes 6000 frames late. */
+	uint64_t clock = 0u, asked = 0u;
+	for (t = 0u; t < 15000u; t++) {
+		uint32_t n = t == 9000u ? 6000u : 96u + (t * 37u) % 193u;
+
+		for (i = 0u; i < n; i++) {
+			int16_t l = feed_sample(ring[2u * pos]), r = feed_sample(ring[2u * pos + 1u]);
+
+			status += ring[2u * pos] != dtv_hdmiaudio_subframe(l, pos, 0u, 2u);
+			if (l != 0) {
+				wrong += (uint32_t)l != expect || r != -l;
+				expect = expect % 30000u + 1u;
+				heard++;
+				sounding = true;
+			} else if (sounding) {
+				sounding = false;
+				gaps++;
+			}
+			pos = (pos + 1u) % DTV_HDMIAUDIO_RING_FRAMES;
+		}
+		clock += n;
+		dtv_hdmiaudio_feed_step(&f, &st, ring, share, DTV_HDMIAUDIO_FEED_FRAMES, pos, 2u);
+		CHECK(st.advance == n && !st.back);
+		if (t % 500u == 250u) { /* a position a little behind: held, nothing moves */
+			uint64_t played = f.played, written = f.written;
+
+			dtv_hdmiaudio_feed_step(
+			    &f, &st, ring, share, DTV_HDMIAUDIO_FEED_FRAMES,
+			    (pos + DTV_HDMIAUDIO_RING_FRAMES - 16u) % DTV_HDMIAUDIO_RING_FRAMES, 2u);
+			CHECK(st.back && st.advance == 0u && f.played == played && f.written == written);
+		}
+		CHECK(f.written >= f.played + DTV_HDMIAUDIO_FEED_MIN);
+		CHECK(f.written <= f.played + DTV_HDMIAUDIO_FEED_LEAD);
+		underruns += st.underrun;
+		for (; asked + 512u <= clock; asked += 512u) {
+			int16_t pcm[1024];
+
+			if ((t >= 3000u && t < 3025u) || (t >= 6000u && t < 6025u)) {
+				continue; /* the plug-in's client stops */
+			}
+			for (i = 0u; i < 512u; i++) {
+				pcm[2u * i] = (int16_t)(next + i > 30000u ? next + i - 30000u : next + i);
+				pcm[2u * i + 1u] = (int16_t)-pcm[2u * i];
+			}
+			next = (next + 511u) % 30000u + 1u;
+			CHECK(dtv_hdmiaudio_ring_put(share, pcm, 512u) == 512u);
+		}
+	}
+	CHECK(wrong == 0u);
+	CHECK(status == 0u);
+	CHECK(heard > 2700000u);
+	CHECK(underruns == 3u); /* the two stops and the late step, each heard once */
+	CHECK(gaps == 3u);
+	/* Two full turns with nothing written: nothing but silence is left to read. */
+	for (t = 0u; t < 128u; t++) {
+		pos = (pos + 192u) % DTV_HDMIAUDIO_RING_FRAMES;
+		dtv_hdmiaudio_feed_step(&f, &st, ring, share, DTV_HDMIAUDIO_FEED_FRAMES, pos, 2u);
+	}
+	for (i = 0u, wrong = 0u; i < DTV_HDMIAUDIO_RING_FRAMES; i++) {
+		wrong += feed_sample(ring[2u * i]) != 0;
+	}
+	CHECK(wrong <= DTV_HDMIAUDIO_FEED_KEEP);
+	CHECK(st.silence == 192u && !st.underrun && st.fed == 0u);
+	/* Corrupt indices of the plug-in's: silence, and no read outside. */
+	share->write_index = share->read_index + DTV_HDMIAUDIO_FEED_FRAMES + 1u;
+	dtv_hdmiaudio_feed_step(&f, &st, ring, share, DTV_HDMIAUDIO_FEED_FRAMES, pos, 2u);
+	CHECK(st.fed == 0u && st.advance == 0u);
 }
 
 int main(void)
 {
+	test_dma_feed();
 	test_tmds_hz();
 	test_rate_table_and_dreq();
 	test_cts();

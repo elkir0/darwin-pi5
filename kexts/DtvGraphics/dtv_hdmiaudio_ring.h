@@ -34,6 +34,9 @@ extern "C" {
 
 #define DTV_HDMIAUDIO_RING_MAGIC 0x48444d49u /* "HDMI" */
 #define DTV_HDMIAUDIO_FEED_FRAMES 8192u	     /* stereo frames, ~170 ms at 48 kHz; a power of two */
+/* How far ahead of the DMA a stream starts, in frames: 20 ms, what a late plug-in may use up, and
+ * so the latency the plug-in tells Core Audio. */
+#define DTV_HDMIAUDIO_FEED_START 960u
 
 struct dtv_hdmiaudio_ring_header {
 	uint32_t magic;
@@ -158,6 +161,24 @@ static inline int16_t dtv_hdmiaudio_ring_clip(float sample)
 		return (int16_t)(sample * 32768.0f);
 	}
 	return -32768;
+}
+
+/* User space only: `frames` interleaved stereo frames to int16 with the gain going from `from`
+ * to `to` in a straight line over them, so a moved volume makes no click.  The last frame has
+ * the whole of `to`.  A gain of 1 on both ends leaves every sample as ring_clip gives it. */
+static inline void dtv_hdmiaudio_ring_mix(int16_t *pcm, const float *mix, uint32_t frames,
+					  float from, float to)
+{
+	uint32_t i;
+
+	for (i = 0u; i < frames; i++) {
+		float gain = i + 1u == frames
+				 ? to
+				 : from + (to - from) * ((float)(i + 1u) / (float)frames);
+
+		pcm[2u * i] = dtv_hdmiaudio_ring_clip(mix[2u * i] * gain);
+		pcm[2u * i + 1u] = dtv_hdmiaudio_ring_clip(mix[2u * i + 1u] * gain);
+	}
 }
 #endif /* !KERNEL */
 

@@ -1144,3 +1144,63 @@ Prelink `g1-hw52` (kernel w55 and the drivers of `843c713`), update u50, the lin
 - Without its argument `DtvHdmiAudio` writes no line and the null device stays the default output.
 - The only panic on the console is the known "Halt/Restart Timed Out" of the shutdown.
 - Preview, left open by an earlier boot, came back at login and stayed on the desktop during the measure.
+
+## 2026-12-21 20:24-22:12 AST (00:24-02:12Z) — sound by DMA, a volume that acts, six resolutions, Grapher, and Safari's CSS (gpu25, `m27-hw-103` to `m27-hw-113`)
+
+Kernel w55, update u50, the reference line plus, from `m27-hw-109` on, `dtvhdmiaudio=3 dtvfbmodes=1 dtvgl=1
+dtvmetal_apple5=Grapher,glwin`; drivers up to `g1-hw59`. `m27-hw-113` is the boot set of `-111`, with the final plug-in.
+
+| Boot | Log | What it showed |
+|---|---|---|
+| `m27-hw-103` | `uart_20261221-202400` | the HVS's revision is 0x54, a D0; with its DREQ, 13, **the DMA plays** the tone |
+| `m27-hw-105`, `-107` | `-203158`, `-204901` | the counted ramp through the DMA |
+| `m27-hw-108` | `-205845`, `-210125` | Core Audio through the DMA (the first of the two was cut short when the bench's Mac lost its session, below) |
+| `m27-hw-109` | `-211043` | sound measured, 1280x720 and 1024x768 shown, an OpenGL window; Grapher's 3D took the window server down |
+| `m27-hw-110` | `-212738` | all sizes shown; Grapher's torus drawn for the first time, then the window server down |
+| `m27-hw-111` | `-214319` | the new shader library's first boot; the window server down once more by Grapher |
+| `m27-hw-112` | `-215219` | the old way of the variants, the reference; **Grapher stable** |
+| `m27-hw-113` | `-220130` | the new way, measured against it; sound with Grapher drawing |
+
+**Sound.** A triangle wave played by `afplay` through Core Audio, recorded by the PiKVM's capture dongle:
+
+| | Alone, a mode change in the middle (`-109`) | With `Toroid.gcx` drawing (`-113`) |
+|---|---|---|
+| Frames a second recorded | 47,975.5 | 47,974.4 |
+| Largest step | 2 (the wave's is 1) | 2, but for one jump 96 frames after the recording began |
+| Frames silent, underruns (driver) | 0, 0 | 0, 0 |
+| Longest gap between two steps of the feed | 4.5 ms | 5.0 ms |
+| Processor, a second | about 5 ms | about 5.4 ms |
+
+Volume, the 1 kHz tone: -23.0 dBFS at 100 %, -30.5 at 75, -41.1 at 50, -59.2 at 25, digital silence muted, -23.0 at 100 again.
+
+**Resolutions.** Changed by a program through CoreGraphics; every list taken by the HVS within two or three frames, photographed
+at 1920x1080 on the wire: 1280x720 (`screen_20261221-211613`), 1024x768 (`-211651`, `-213219`), 1440x900 (`-213202`), 1280x800
+(`-213207`), 1600x900 (`-220036`), back to 1920x1080 (`-213225`). System Settings was not opened.
+
+**Safari's CSS animation**, old way (`m27-hw-112`, `dtvmetal_varslow=1`) against new (`m27-hw-113`):
+
+| | Old | New |
+|---|---|---|
+| The browser benchmark, 24 boxes, images a second over 6 s, longest gap | 0.9 to 1.7, 1,810 to 3,204 ms (the day's earlier boots) | **44.3**, 205 ms; again 42.1, 184 ms |
+| The same boxes alone on a page: first 2 s, longest gap | 4.5, 1,535 ms | 6.0, 781 ms; again 4.5, 676 ms |
+| ... then | 18.5 to 22.5 | 17.0 to 22.0 |
+| Translucent boxes of 90 px: first 2 s, then | 1.0, then 3.5 to 7.0 | 1.0, then 4.0 to 7.0 |
+| A variant in WebKit's GPU process | 50 ms (20 in 1,000.6 ms) | 1.0 ms (828 in 856.7 ms) to 16 ms (28 in 447.1 ms) |
+
+- The benchmark's old figures are not from `m27-hw-112`: the benchmark was run on the new way only this evening.
+- The two small pages say what is left: the first second still waits for shaders, and translucent boxes cost about 140 GPU jobs a
+  frame, each waited for.
+- WindowServer's footprint after two benchmarks: 308 MB.
+
+**Grapher.** `Toroid.gcx` turns (`screen_20261221-215848`), `Primitives`, `Torus-Knot`, `Contours` (3D) and `Bessel Functions` (2D)
+are drawn (`-215914` to `-220010`). 10,742 draws and 10,733 compute jobs in 2.07 s, about one image a second; 2,048 to 4,095 GPU
+handles in use of 8,190, no refusal. Three window server crashes before that, all at the first allocation refused to it once
+Grapher held 7,800 handles; the causes and the four corrections are in `docs/research/2026-12-21-gl-drawable.md`.
+
+- **Three power cuts without a halt** (`m27-hw-109`, `-110`, `-111`): after the window server's crash macOS asked at the login
+  window whether `curl` may use the local network, which stopped the script loop, and nothing here can click. The system was idle
+  each time; the next boots were normal.
+- **The bench's Mac lost its login session at 20:59:32**: a test of the OpenGL drawable crashed its window server. The call is out
+  of the code, and the tests of that code now run where the window server cannot be reached.
+- `locationd` crashed at the start of some boots, as earlier. No panic but the known "Halt/Restart Timed Out" of two shutdowns
+  (`-105`, `-107`), no GPU fault.

@@ -68,6 +68,7 @@ EXPECTED_SCENARIOS = [
     "test_subframe",
     "test_info_frame",
     "test_dma_cb",
+    "test_dma_feed",
     "test_position",
     "test_probe",
     "test_start_sequence",

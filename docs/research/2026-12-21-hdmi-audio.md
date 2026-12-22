@@ -260,4 +260,7 @@ Because DMA10 is DREQ-paced by MAI (`kDestDreq | (dreq<<9)`), DMA10 **only** adv
 - The MAI consumes all the same. Fed by the processor it takes 47,999 frames a second, and the PiKVM's capture dongle records the tone at the expected level (`m27-hw-95`, `-96`).
 - Shape (b) was built, with a plug-in of its own (`tools/audio/hdmi`) and `dtvhdmiaudio=3`. Core Audio's host opens the user client, whose class the plug-in's `Info.plist` names (`m27-hw-99`).
 - The FIFO holds about 0.5 ms: a thread call is too late for it, a time-constraint thread every 150 us is not. A tone played by `afplay` is recorded whole, with Chess open too (`m27-hw-101`).
-- Not done: the DREQ, a volume that acts, the thread's cost, an endurance with sound, a television.
+- The DREQ was another chip's. The driver took 10 and 17, from the device tree of the steppings C0/C1; the bench's HVS says revision 0x54, a D0, whose tree (`bcm2712d0-rpi-5-b.dts`) gives 12 and 13. With DREQ 13 the DMA plays (`m27-hw-103`).
+- `dtvhdmiaudio=3` now goes through the DMA. A triangle wave that would show any lost or doubled frame, played by `afplay` and recorded: no step larger than 2, 47,975.5 frames a second, no underrun, the longest gap between two steps 4.5 ms, about 5 ms of processor a second (`m27-hw-109`).
+- The volume acts, in the plug-in: -23.0 dBFS recorded at 100 %, -30.5 at 75, -41.1 at 50, -59.2 at 25, digital silence when muted (`m27-hw-109`).
+- Not done: an endurance with sound, a television, the DMA with Chess open, a rate other than 48 kHz.

@@ -60,6 +60,7 @@ outside it is refused from a heap by name.
 | `DtvMetalDevice.m` | Full Metal device and object graph (`DtvMetalDevice` and `DtvMetal*` classes). Ported from `oosexgang/hakios-xnu-kernel` (`components/metal/src/metal_driver.m`). | APSL-2.0 |
 | `drawable.h` | Public interface for the IOSurface-to-texture bridge. Ported from `oosexgang/hakios-xnu-kernel` (`userland/userland/src/board/drawable.h`). | APSL-2.0 |
 | `drawable.m` | IOSurface metadata validation and `rwa_texture_from_surface` bridge. Ported from `oosexgang/hakios-xnu-kernel` (`userland/userland/src/drawable.m`). | APSL-2.0 |
+| `gldrawable.h`, `gldrawable.m` | `DtvMetalGLDrawable`, what an OpenGL context attached to a window draws into (`-newGLDrawable`), behind `dtvgl=1`; without a surface client in the kernel it shows the frames of a layer-backed `NSOpenGLView` itself (`docs/research/2026-12-21-gl-drawable.md`). | MIT |
 | `rw_null.metal` | Stand-in discard fragment shader embedded as `rw_null_air.h` at build time for `dtvmetal_generic=2`. Ported from `oosexgang/hakios-xnu-kernel` (`components/metal/src/rw_null.metal`). | APSL-2.0 |
 | `rw_depth.metal` | Empty fragment shader embedded as `rw_depth_air.h` at build time, for a pipeline with no fragment function and no colour attachment (a shadow map). | MIT |
 | `air_metal.h` | C ABI contract (`rwa_*`) with `libdtv-air.dylib`. Copied from `oosexgang/hakios-xnu-kernel` (`components/metal/tools/mesa/air/air_metal.h`). | MIT |

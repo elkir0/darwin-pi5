@@ -196,6 +196,17 @@ void dtv_hdmiaudio_info_frame(uint32_t words[DTV_HDMIAUDIO_INFO_WORDS])
 	}
 }
 
+uint32_t dtv_hdmiaudio_dmas(uint32_t port, uint32_t hvs_version)
+{
+	static const uint32_t c0[2] = {0x41fa000au, 0x41fa0011u};
+	static const uint32_t d0[2] = {0x41fa000cu, 0x41fa000du};
+
+	if (port > 1u) {
+		return 0u;
+	}
+	return hvs_version == 0x54u ? d0[port] : hvs_version == 0x53u ? c0[port] : 0u;
+}
+
 uint32_t dtv_hdmiaudio_dreq(uint32_t dmas)
 {
 	return dmas & 31u;
@@ -217,12 +228,9 @@ bool dtv_hdmiaudio_dma_cb(struct dtv_hdmiaudio_dma_cb *cb, uint64_t samples, uin
 	}
 	cb->transfer_info = (1u << 2) | (dreq << 9) | (1u << 15); /* wait response, DREQ-paced */
 	cb->source = (uint32_t)samples;
-	/* A burst length of 3 on both sides, as Linux's bcm2835-dma.c writes for a cell with its
-	 * BURST bit (bit 30 of the device tree's 0x41fa0011): Pectin writes none. */
-	cb->source_info = (uint32_t)(samples >> 32) | (1u << 12) | (2u << 13) |
-			  (3u << 8); /* increment, 128-bit, burst 3 */
+	cb->source_info = (uint32_t)(samples >> 32) | (1u << 12) | (2u << 13); /* increment, 128-bit */
 	cb->dest = (uint32_t)fifo;
-	cb->dest_info = (uint32_t)(fifo >> 32) | (3u << 8); /* fixed, 32-bit writes, burst 3 */
+	cb->dest_info = (uint32_t)(fifo >> 32); /* fixed, 32-bit writes */
 	cb->length = DTV_HDMIAUDIO_DMA_BYTES;
 	cb->next = (uint32_t)(block >> 5); /* itself: the channel loops without interrupts */
 	cb->reserved = 0u;
@@ -243,6 +251,80 @@ int dtv_hdmiaudio_position(uint64_t ring_phys, uint32_t src, uint32_t src_info)
 		index = DTV_HDMIAUDIO_RING_FRAMES - 1u;
 	}
 	return (int)index;
+}
+
+/* ---- The feed through the DMA ------------------------------------------------------------------
+ */
+
+static void feed_put(uint32_t *ring, uint64_t frame, int16_t left, int16_t right,
+		     uint8_t iec_code)
+{
+	uint32_t slot = (uint32_t)(frame % DTV_HDMIAUDIO_RING_FRAMES);
+
+	ring[2u * slot] = dtv_hdmiaudio_subframe(left, slot, 0u, iec_code);
+	ring[2u * slot + 1u] = dtv_hdmiaudio_subframe(right, slot, 1u, iec_code);
+}
+
+void dtv_hdmiaudio_feed_silence(uint32_t *ring, uint8_t iec_code)
+{
+	uint32_t i;
+
+	for (i = 0u; i < DTV_HDMIAUDIO_RING_FRAMES; i++) {
+		feed_put(ring, i, 0, 0, iec_code);
+	}
+}
+
+void dtv_hdmiaudio_feed_begin(struct dtv_hdmiaudio_feed *f, uint32_t position)
+{
+	f->played = position;
+	f->written = (uint64_t)position + DTV_HDMIAUDIO_FEED_MIN;
+	f->cleared = position;
+	f->dry = true;
+}
+
+void dtv_hdmiaudio_feed_step(struct dtv_hdmiaudio_feed *f, struct dtv_hdmiaudio_feed_step *out,
+			     uint32_t *ring, struct dtv_hdmiaudio_ring_header *share,
+			     uint32_t frames, uint32_t position, uint8_t iec_code)
+{
+	uint32_t was = (uint32_t)(f->played % DTV_HDMIAUDIO_RING_FRAMES);
+	int16_t frame[2];
+	uint64_t floor;
+
+	memset(out, 0, sizeof(*out));
+	out->advance = position >= was ? position - was : DTV_HDMIAUDIO_RING_FRAMES - was + position;
+	if (out->advance > DTV_HDMIAUDIO_RING_FRAMES - DTV_HDMIAUDIO_FEED_BACK) {
+		out->advance = 0u;
+		out->back = true;
+	}
+	f->played += out->advance;
+	/* Cleared before anything is written, so that a step nearly a turn late cannot clear what
+	 * it has just queued. */
+	for (; f->cleared + DTV_HDMIAUDIO_FEED_KEEP < f->played; f->cleared++) {
+		feed_put(ring, f->cleared, 0, 0, iec_code);
+	}
+	floor = f->played + DTV_HDMIAUDIO_FEED_MIN;
+	if (f->written < floor) {
+		out->underrun = !f->dry;
+		out->silence = (uint32_t)(floor - f->written);
+		f->written = floor;
+		f->dry = true;
+	}
+	while (f->written < f->played + DTV_HDMIAUDIO_FEED_LEAD &&
+	       dtv_hdmiaudio_ring_get(share, frames, frame)) {
+		if (f->dry) {
+			/* A stream begins: further ahead, for the plug-in's next write may be late. */
+			uint64_t start = f->played + DTV_HDMIAUDIO_FEED_START;
+
+			if (f->written < start) {
+				out->silence += (uint32_t)(start - f->written);
+				f->written = start;
+			}
+			f->dry = false;
+		}
+		feed_put(ring, f->written, frame[0], frame[1], iec_code);
+		f->written++;
+		out->fed++;
+	}
 }
 
 /* ---- The probe --------------------------------------------------------------------------------
@@ -524,10 +606,9 @@ int dtv_hdmiaudio_start(struct dtv_hdmiaudio_state *s, uint32_t port, uint32_t r
 		goto fail;
 	}
 
-	/* Feed mode (dtvhdmiaudio=3): the audio block is up exactly as above -- link checks,
-	 * InfoFrame, N/CTS -- but the DMA channel is never armed: its DREQ does not come
-	 * (m27-hw-93), and the processor feeds the MAI FIFO from the shared ring instead
-	 * (experiment 4, m27-hw-95). */
+	/* DTV_HDMIAUDIO_CFG_FEED: the audio block is up exactly as above -- link checks,
+	 * InfoFrame, N/CTS -- but the DMA channel is never armed, and the processor feeds the MAI
+	 * FIFO from the shared ring instead (m27-hw-95). */
 	if ((s->cfg.flags & DTV_HDMIAUDIO_CFG_FEED) != 0u) {
 		s->running = true;
 		s->ops->log(s->ctx,

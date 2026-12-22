@@ -61,7 +61,23 @@ NSData *dtv_glcoreir_to_air(NSData *blob, BOOL fragment, NSData *pluginData,
  * fragmentPluginReturnData / pluginReturnData (and vertexPluginReturnData). Any other
  * selector is answered nil rather than raising, because the renderer's full list of
  * questions is not written down anywhere. */
-@interface DtvGLCoreIRReflection : NSObject
+/* An object that answers nil or zero to what it does not know, instead of raising. */
+@interface DtvGLAnswers : NSObject
+@end
+
+/* One argument of a function, with what AppleMetalOpenGLRenderer's processReflection asks of
+ * MTLArgument: -isActive, -type (0 is a buffer), -name and -index. -bufferDataType is answered 0,
+ * which is not a structure: the renderer then does not look for textures in the buffer. */
+@interface DtvGLArgument : DtvGLAnswers
+- (instancetype)initWithName:(const char *)name type:(NSUInteger)type index:(NSUInteger)index
+			size:(NSUInteger)size active:(BOOL)active;
+@end
+
+@interface DtvGLCoreIRReflection : DtvGLAnswers
 - (instancetype)initWithVertexPluginReturnData:(NSData *)vertexReturn
 			    fragmentPluginReturnData:(NSData *)fragmentReturn;
+/* The functions' arguments (DtvGLArgument). The renderer binds its uniforms, the matrices among
+ * them, at the index of the buffer named "uniform_buffer" and binds none when no argument has that
+ * name: every draw of Grapher's 3D view then lacked buffer 0 (m27-hw-110). */
+- (void)setVertexArguments:(NSArray *)vertex fragmentArguments:(NSArray *)fragment;
 @end

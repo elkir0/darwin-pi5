@@ -170,22 +170,48 @@ pipeline's own ralloc context and nothing is compiled yet.
 
 At the draw (`config_variant_for`, before `bind_fs_state`), the configuration's bytes are read from the buffer
 bound at the config's index (`b->map` plus the draw's offset, the way `bind_stage` finds both through
-`direct_buffer_offset`), and a variant with the same bytes is looked for; one is made when there is none: the kept
-NIR is cloned, the loads replaced by immediates (8-, 16- and 32-bit loads, vectors, any constant offset inside the
-size), Mesa's optimisation passes run until nothing changes -- the same passes the frontend runs after it folds
-function constants, plus loop unrolling, because the generic shader's loops run over `image_count` and over opcodes
-read from the configuration -- and `make_stage_cso` compiles the result, whose cache then shares equal variants
-between pipelines. Each variant keeps what depends on the compiled stage: on softpipe `make_stage_cso` fills the
-sampler pairing (`sw_pair`), which differs from one variant to the next.
+`direct_buffer_offset`), and a variant with the same bytes is looked for, through a hash of them; one is made when
+there is none, optimised by the passes the frontend runs after it folds function constants, plus loop unrolling, and
+compiled by `make_stage_cso`, whose cache then shares equal variants between pipelines. Each variant keeps what
+depends on the compiled stage: on softpipe `make_stage_cso` fills the sampler pairing (`sw_pair`), which differs from
+one variant to the next.
 
-At most 64 variants a pipeline (`RWA_CONFIG_MAX_VARIANTS`); past that the least recently used is released
-(`release_stage_cso`). When the buffer is not mapped, or a variant cannot be made, the whole generic shader is
-compiled and used, as today, and said once in Mesa's log; a draw that works today never fails. One line in Mesa's
-log for each variant made, at most 64 a process: the function, the variant's number, the milliseconds, the NIR
-instructions before and after.
+A variant is made in one of two ways.
 
-On by default, on every screen. Off with the environment variable `RWA_INLINE_CONFIG=0` and with the boot argument
-`dtvmetal_inline=0` (read once, the way `boot_asks_for_txf_clamp` reads its own). Tests:
-`tests/test_generic_config.py`.
+- **By partial evaluation** (`air_specialize.c`): the kept NIR is walked as the configuration makes it run. What the
+  configuration decides is computed, only the side of a branch that is taken is followed, a loop is copied once for
+  each iteration, and only the few hundred instructions reached are copied. The passes then have a small shader to
+  optimise. On an M4, over 400 configurations, a variant costs 0.09 ms before the backend (median; 0.96 ms at worst)
+  where the other way costs 5.9 ms (7.1).
+- **The slow way**, as every variant was made at first: the whole kept NIR (25,631 instructions) is cloned, the loads
+  replaced by immediates, and the passes find what is dead. It is what remains when the first refuses: a loop that
+  stops on something the configuration does not decide or has more iterations than the driver unrolls, an instruction
+  or a jump of a kind it does not copy, and a constant that is not a number. NIR's passes may answer a clamped NaN in
+  two ways; CoreAnimation's shader has one for the numbers it has no case for. A refusal is said once a pipeline in
+  Mesa's log and counted in the line `dtvmetal_varlog=1` gives.
+
+At most 512 variants a pipeline (`RWA_CONFIG_MAX_VARIANTS`); past that the least recently used is released
+(`release_stage_cso`). A variant takes about 125 KB of memory on the V3D, nearly all of it the NIR the driver keeps, so
+a pipeline whose 512 are all in use holds about 60 MB. When the buffer is not mapped, or a variant cannot be made, the
+whole generic shader is compiled and used, as before, and said once in Mesa's log; a draw that works today never fails.
+
+On by default, on every screen. The switches, each read once:
+
+| Boot argument | Environment (the Mac) | What it does |
+| --- | --- | --- |
+| `dtvmetal_inline=0` | `RWA_INLINE_CONFIG=0` | no variants: the whole generic shader, as CoreAnimation wrote it |
+| `dtvmetal_varslow=1` | `RWA_VARIANT_SLOW=1` | every variant made the slow way, to compare the two |
+| `dtvmetal_varcache=1` | `RWA_VARIANT_CACHE=1` | finished variants kept in the disk cache for a later process |
+| `dtvmetal_varlog=1` | `RWA_VARIANT_LOG=1` | a log line for every variant, with its configuration and times |
+| | `RWA_VARIANT_CHECK=1` | each variant made both ways, and whether the two are the same program |
+
+Without `dtvmetal_varlog=1`, Mesa's log has one line for each of the first 64 variants of a process: the function, the
+variant's number, the milliseconds, the NIR instructions before and after. With it there is no limit, and the line goes
+on with the configuration's bytes in hex, the instructions walked and copied (or why the slow way was taken), and the
+time of each part: evaluate (or clone and fold), optimise, backend. The V3D compiles at the first draw that has the
+variant, so the line is written after that draw.
+
+Tests: `tests/test_generic_config.py`, `tests/test_air_variant_specialize.py` (both ways on CoreAnimation's own shader,
+the same pixels for 400 configurations), `tests/test_air_variant_table.py`, `tests/test_air_variant_cache.py`.
 
 <!-- REUSE-IgnoreEnd -->

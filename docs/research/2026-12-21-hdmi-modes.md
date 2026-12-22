@@ -105,3 +105,13 @@ Mirror `inputs/ours/dtv_hvs.h:6-10,41-55`:
 3. **Layer 0 swap destination offset on macOS 27.2.1** (optional Rank 3 slider): `inputs/ours/DtvMobileFramebuffer.cpp:130` notes `+0x51 + 16*i` vs Malum's `+0x10c` (`inputs/malum/display_underscan.hpp:218`).
 4. **DDC I2C SCDC (`0x54`) & contiguous DMA FB >1080p** (blocks 4K60 in Rank 4): absent from `inputs/ours/DtvPlatform.h:1-93`; bench PiKVM caps at `1920x1080@60` (`inputs/ours/journal-edid.md:17`).
 5. **`dtv_v3d_present` sub-rectangle / alternate-base support** (`inputs/ours/DtvMobileFramebuffer.cpp:184-185,1999-2004`): whether TFU copy works when `modeW x modeH < gConsoleVideo` or on a non-console DMA FB.
+
+## 5. What the Board Said (2026-12-21, `m27-hw-107` to `m27-hw-112`)
+
+Ranks 1 and 2 are built (`dtvfbmodes=1`; `kexts/README.md` describes them).
+
+- Six sizes are shown full screen on the unchanged 1920x1080 signal, and photographed through the PiKVM: 1920x1080, 1600x900 and 1280x720 whole, 1440x900 and 1280x800 (shown 1728x1080) and 1024x768 (1440x1080) with black bars. Each list was taken by the HVS within two or three frames.
+- Section 1 expected slot 291 to be called for every size. It is not: for most sizes WindowServer composes a smaller surface and gives it a larger rectangle on the panel, and asks nothing. For 1440x900 and 1280x800 it calls the slot, then sends a 1920x1080 surface of which only the top-left corner is drawn, the corner layer 0's rectangle names. So the scaling follows each frame's surface and rectangle, not the mode asked for.
+- The cursor's coordinates come in the rectangle's space and are converted to the picture's.
+- The photograph 2.5 s after the switch to 1600x900 was black: macOS was still fading. After 6 s it is right.
+- Not done: the list seen and used by hand in System Settings (the sizes were changed by a program, through CoreGraphics), HiDPI modes (a surface larger than the console's frame), 800x600 (macOS offers it only as HiDPI), images a second in a scaled mode, ranks 3 and 4.

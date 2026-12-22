@@ -242,6 +242,15 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	/* what the reflection of the pipeline would list, one line each */
+	for (int fragment = 0; fragment < 2; fragment++) {
+		struct rwa_argument a;
+
+		for (unsigned i = 0; rwa_render_argument(render, fragment, i, &a); i++)
+			printf("argument %s %s type %u index %d active %u\n", fragment ? "fragment" : "vertex",
+			       a.name, a.type, (int)a.index, a.active);
+	}
+
 	const struct rwa_texture_shape target_shape = {
 	    .pixel_format = pixel_format,
 	    .type = samples > 1 ? TEXTURE_TYPE_2D_MULTISAMPLE : TEXTURE_TYPE_2D,

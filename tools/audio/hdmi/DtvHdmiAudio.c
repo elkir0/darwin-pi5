@@ -12,8 +12,8 @@
  * kexts/DtvGraphics/dtv_hdmiaudio_ring.h) and asks the kernel to feed; on the last StopIO it
  * stops the feed and closes.  Each WriteMix converts the float frames to int16 (clamped) and
  * copies them into the ring, never overrunning it -- frames that do not fit are skipped and
- * counted.  The kernel's feed loop turns the ring's frames into IEC 60958 subframes and writes
- * them to the MAI FIFO whenever it is not full.
+ * counted.  The kernel turns the ring's frames into IEC 60958 subframes ahead of the audio DMA.
+ * The volume and the mute act on the samples here, for HDMI has no volume of its own.
  *
  * If the user client cannot be opened (no dtvhdmiaudio=3, the driver not up yet, the plug-in
  * host's sandbox refusing the connection), one line is logged and the device behaves exactly
@@ -28,6 +28,7 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
 #include <os/log.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -60,7 +61,7 @@ enum {
 static const Float64 kRates[] = {48000.0};
 #define NA_RATE_COUNT ((UInt32)(sizeof kRates / sizeof kRates[0]))
 
-/* Volume is linear in dB over this range. Nothing is attenuated: samples are discarded anyway. */
+/* The volume's range; the slider's lowest point is silence (scalar_to_db). */
 static const Float32 kVolumeMinDb = -64.0f;
 static const Float32 kVolumeMaxDb = 0.0f;
 
@@ -76,6 +77,7 @@ static struct {
 	_Atomic(UInt64) seed;
 	_Atomic(float) volume; /* scalar 0..1 */
 	_Atomic(UInt32) muted;
+	Float32 gain; /* the gain the last chunk ended on: the IO thread's own */
 	/* The HDMI connection, under io_lock: opened on the first StartIO, closed on the last
 	 * StopIO.  ring is the mapped shared ring; feeding says the kernel feeds it. */
 	io_connect_t connection;
@@ -132,14 +134,18 @@ static Float32 clamp01(Float32 v)
 	return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
+/* The slider's position to the volume: its cube, as PulseAudio's sliders, so that half way is -18 dB.
+ * In a straight line over 64 dB half way was -32 dB, next to nothing (m27-hw-108). */
 static Float32 scalar_to_db(Float32 s)
 {
-	return kVolumeMinDb + clamp01(s) * (kVolumeMaxDb - kVolumeMinDb);
+	Float32 c = clamp01(s);
+
+	return c <= 0.0f ? kVolumeMinDb : fmaxf(kVolumeMinDb, 60.0f * log10f(c));
 }
 
 static Float32 db_to_scalar(Float32 db)
 {
-	return clamp01((db - kVolumeMinDb) / (kVolumeMaxDb - kVolumeMinDb));
+	return db <= kVolumeMinDb ? 0.0f : clamp01(powf(10.0f, db / 60.0f));
 }
 
 /* The current zero time stamp, computed rather than stored: the n-th period boundary at or before
@@ -321,7 +327,8 @@ static OSStatus describe_device(const AudioObjectPropertyAddress *a, Reply *r)
 		return reply_u32(r, input_scope ? 0 : 1);
 	case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
 		return reply_u32(r, input_scope ? 0 : 1);
-	case kAudioDevicePropertyLatency:
+	case kAudioDevicePropertyLatency: /* what the kernel queues ahead of the DMA */
+		return reply_u32(r, DTV_HDMIAUDIO_FEED_START);
 	case kAudioDevicePropertySafetyOffset:
 		return reply_u32(r, 0);
 	case kAudioDevicePropertyStreams:
@@ -842,6 +849,16 @@ static void ha_open(void)
 	atomic_store_explicit(&g.feeding, true, memory_order_release);
 }
 
+/* The gain the controls ask for: 0 when muted or at the bottom of the slider. */
+static Float32 wanted_gain(void)
+{
+	Float32 volume = atomic_load_explicit(&g.volume, memory_order_relaxed);
+
+	if (atomic_load_explicit(&g.muted, memory_order_relaxed) != 0 || volume <= 0.0f)
+		return 0.0f;
+	return volume >= 1.0f ? 1.0f : powf(10.0f, scalar_to_db(volume) / 20.0f);
+}
+
 /* The mixed float frames to the ring: convert to int16 (clamped) and copy in bounded chunks.
  * The ring is never overrun -- frames that do not fit are skipped and counted.  Runs on the IO
  * thread; the buffer is the host's interleaved stereo mix (the stream's format). */
@@ -850,18 +867,19 @@ static void ha_write_mix(const Float32 *mix, UInt32 frames)
 	enum { kChunkFrames = 256 };
 	int16_t pcm[2 * kChunkFrames];
 	struct dtv_hdmiaudio_ring_header *ring = g.ring;
+	Float32 target = wanted_gain();
 	UInt32 done = 0;
 
 	if (ring == NULL)
 		return;
 	while (done < frames) {
 		UInt32 n = frames - done;
-		UInt32 i, wrote;
+		UInt32 wrote;
 
 		if (n > kChunkFrames)
 			n = kChunkFrames;
-		for (i = 0; i < 2 * n; i++)
-			pcm[i] = dtv_hdmiaudio_ring_clip(mix[2 * done + i]);
+		dtv_hdmiaudio_ring_mix(pcm, mix + 2 * done, n, g.gain, target);
+		g.gain = target;
 		wrote = dtv_hdmiaudio_ring_put(ring, pcm, n);
 		if (wrote < n)
 			atomic_fetch_add_explicit(&g.dropped, n - wrote, memory_order_relaxed);

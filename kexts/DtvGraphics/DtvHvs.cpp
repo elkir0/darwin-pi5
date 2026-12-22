@@ -17,10 +17,14 @@
  * accesses at a pixel offset that is not 16-byte aligned take an alignment fault
  * (DtvMobileFramebuffer.cpp, m27-mu-56).
  *
+ * dtvHvsScale(), at the end, is another door to the same core, for DtvMobileFramebuffer's
+ * dtvfbmodes=1: it needs neither this service nor dtvhvs=.
+ *
  * Apple's IOService is the only parent: this class has no Apple parent to declare.  The log
  * strings keep at least one constant in __TEXT: ld -kext -segaddr asserts when __TEXT is empty
  * (ADR 0020).
  */
+#include "DtvHvsScale.h"
 #include "DtvPlatform.h"
 #include "dtv_hvs.h"
 
@@ -31,6 +35,7 @@
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
+#include <libkern/OSAtomic.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -49,6 +54,9 @@ enum {
 	kDtvHvsWaitMs = 100,		/* at most this long for each arm */
 	kDtvHvsMaxPlanePx = 4096,	/* a plane larger than this is not copied */
 };
+
+/* One user of the channel's list pointer at a time: the flip of dtvhvs=2 or dtvHvsScale(). */
+static volatile UInt32 gDtvHvsBusy;
 
 class DtvHvs : public IOService
 {
@@ -504,8 +512,14 @@ void DtvHvs::tick()
 	/* The flip, once, 30 s after the start, in mode 2. */
 	if (!fFlipped && fMode == DTV_HVS_MODE_FLIP && elapsed >= kDtvHvsFlipAtMs) {
 		fFlipped = true;
-		if (findPlane(layout, &s)) {
-			flip(layout, &s);
+		if (!OSCompareAndSwap(0u, 1u, &gDtvHvsBusy)) {
+			IOLog("dtvhvs: flip: dtvfbmodes is arming a list: not now, nothing is "
+			      "written\n");
+		} else {
+			if (findPlane(layout, &s)) {
+				flip(layout, &s);
+			}
+			(void)OSCompareAndSwap(1u, 0u, &gDtvHvsBusy);
 		}
 	}
 	if (fStopping) {
@@ -609,4 +623,77 @@ void DtvHvs::free()
 	}
 	releaseBuffer();
 	IOService::free();
+}
+
+/* --- The scaled picture (dtvfbmodes=1, DtvHvsScale.h) --------------------------------------- */
+
+/* The registers, mapped at the first call and for good (there is no unmap, DtvPlatform.h), and
+ * what the core keeps between two calls.  Written under gDtvHvsBusy only. */
+static volatile uint32_t *gScaleRegs;
+static struct dtv_hvs_scaler gScaler;
+
+static uint32_t dtvHvsScaleRd32(void *ctx, uint32_t off)
+{
+	(void)ctx;
+	return off < DTV_HVS_LEN ? gScaleRegs[off / 4u] : 0xffffffffu;
+}
+
+static void dtvHvsScaleWr32(void *ctx, uint32_t off, uint32_t val)
+{
+	(void)ctx;
+	if (off >= DTV_HVS_LEN) {
+		return;
+	}
+	/* Ordered as DtvHvs::wr32: the list's words before the arm, the arm before what follows. */
+	__asm__ volatile("dmb oshst" ::: "memory");
+	gScaleRegs[off / 4u] = val;
+	__asm__ volatile("dmb oshst" ::: "memory");
+}
+
+static void dtvHvsScaleDelayMs(void *ctx, uint32_t ms)
+{
+	(void)ctx;
+	IOSleep(ms);
+}
+
+static uint32_t dtvHvsScaleNowMs(void *ctx)
+{
+	uint64_t ns = 0;
+
+	(void)ctx;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return (uint32_t)(ns / 1000000ull);
+}
+
+/* dtv_hvs_scale() logs nothing itself: its caller says one line of what it returns. */
+static void dtvHvsScaleLog(void *ctx, const char *fmt, ...)
+{
+	(void)ctx;
+	(void)fmt;
+}
+
+enum dtv_hvs_scale_result dtvHvsScale(struct dtv_hvs_scale *out, uint64_t frame, uint32_t pitch,
+				      uint32_t width, uint32_t height)
+{
+	static const struct dtv_hvs_ops kOps = {
+	    dtvHvsScaleRd32, dtvHvsScaleWr32, dtvHvsScaleDelayMs, dtvHvsScaleNowMs, dtvHvsScaleLog};
+
+	memset(out, 0, sizeof(*out));
+	out->result = DTV_HVS_SCALE_REFUSED;
+	if (!OSCompareAndSwap(0u, 1u, &gDtvHvsBusy)) {
+		out->why = "the flip of dtvhvs=2 is running";
+		return out->result;
+	}
+	if (gScaleRegs == nullptr) {
+		gScaleRegs = static_cast<volatile uint32_t *>(
+		    dtv_platform_map(kDtvSocBase + DTV_HVS_BASE, DTV_HVS_LEN));
+	}
+	if (gScaleRegs == nullptr) {
+		out->why = "the HVS could not be mapped";
+	} else {
+		(void)dtv_hvs_scale(out, &gScaler, &kOps, nullptr, frame, pitch, width, height,
+				    kDtvHvsWaitMs);
+	}
+	(void)OSCompareAndSwap(1u, 0u, &gDtvHvsBusy);
+	return out->result;
 }

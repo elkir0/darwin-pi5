@@ -1552,6 +1552,21 @@ struct rwa_draw {
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
 };
 
+/* One argument of a pipeline's vertex or fragment function, as Metal's reflection lists them. */
+struct rwa_argument {
+	const char *name;    /* the module's, "" when it gives none; the pipeline's to free */
+	unsigned type;       /* MTLArgumentType: 0 buffer, 1 threadgroup memory, 2 texture, 3 sampler */
+	unsigned index;      /* [[buffer(n)]], [[texture(n)]] or [[sampler(n)]] */
+	unsigned size;       /* of a buffer, when the module says it */
+	unsigned active;     /* 0: known to be read by nothing (once specialized) */
+};
+
+/* Argument `i` of the vertex function, or of the fragment one: 1, or 0 past the last. The members
+ * of an argument buffer and the samplers a shader declares itself are not arguments: they are
+ * answered with index ~0u, for the caller to pass over. */
+int rwa_render_argument(const struct rwa_render *render, int fragment, unsigned i,
+			struct rwa_argument *argument);
+
 int rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
 		    char *why, size_t why_size);
 

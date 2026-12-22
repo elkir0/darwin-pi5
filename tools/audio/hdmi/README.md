@@ -9,8 +9,7 @@ tools/audio/null/ (same licence and provenance; see CLEANROOM.md).
 
 A CoreAudio `AudioServerPlugIn` (`DtvHdmiAudio.driver`) that publishes one stereo output device,
 **Raspberry Pi HDMI**, and plays it to the Pi 5's HDMI port through the kext's `DtvHdmiAudio`
-driver (boot argument `dtvhdmiaudio=3`, the processor-fed interim until the audio DMA's DREQ is
-solved).
+driver (boot argument `dtvhdmiaudio=3`).
 
 Derived from `tools/audio/null/DtvNullAudio.c`: the object model, the properties and the
 `mach_absolute_time` pacing are the null device's. What changes is where the mixed samples go.
@@ -24,10 +23,12 @@ Derived from `tools/audio/null/DtvNullAudio.c`: the object model, the properties
 - The ring is the one of `kexts/DtvGraphics/dtv_hdmiaudio_ring.h` -- the single definition both
   sides build against: a header (magic, frames, write/read indices, playing) and 8,192 stereo
   int16 frames (~170 ms at 48 kHz).
-- Each `WriteMix` converts the host's float frames to int16 (clamped) and copies them into the
-  ring at `write_index`, wrapping; the ring is never overrun -- frames that do not fit are
-  skipped and counted. The kernel's feed loop reads the ring, builds the IEC 60958 subframes and
-  writes them to the MAI FIFO whenever it is not full.
+- Each `WriteMix` applies the volume and the mute, converts the host's float frames to int16
+  (clamped) and copies them into the ring at `write_index`, wrapping; the ring is never overrun --
+  frames that do not fit are skipped and counted. A moved volume goes from the old gain to the new
+  one over one buffer, so it does not click.
+- Every 4 ms the kernel builds the IEC 60958 subframes of what the ring holds, ahead of the audio
+  DMA. A stream starts 960 frames (20 ms) ahead of it: the latency the device reports.
 - `Info.plist` names the user client's class in `AudioServerPlugIn_IOKitUserClients`: Core Audio's
   host refuses a custom user client that is not listed there (`CoreAudio/AudioServerPlugIn.h`).
 - If the user client cannot be opened (no `dtvhdmiaudio=3`, the driver not up yet, the plug-in
@@ -41,7 +42,7 @@ Derived from `tools/audio/null/DtvNullAudio.c`: the object model, the properties
 - Bundle ID: `org.darwin-pi5.audio.hdmi`
 - Device UID: `org.darwin-pi5.audio.hdmi:output`
 - Format: 2 channels, 32-bit float PCM, 48 kHz only
-- Controls: output volume (-64..0 dB, reporting only) and mute
+- Controls: output volume (-64..0 dB) and mute, both acting
 
 ## Building
 

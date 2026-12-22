@@ -125,6 +125,8 @@ compile_shader(GLenum type, const char *source)
 	return shader;
 }
 
+enum { NO_CONTEXT = 77 };
+
 /* One legacy-profile context with a 64x64 RGBA8 framebuffer, current. */
 static CGLContextObj
 make_context(void)
@@ -225,6 +227,15 @@ draw_glsl120(void)
 static int
 capture(const char *outdir)
 {
+	CGLContextObj probe = make_context();
+
+	/* a virtual machine with no GPU: 77 says "nothing to test here", never "failed" */
+	if (probe == NULL) {
+		fprintf(stderr, "glcoreir_host: no legacy CGL context\n");
+		return NO_CONTEXT;
+	}
+	CGLSetCurrentContext(NULL);
+	CGLDestroyContext(probe);
 	Method method;
 	NSString *dir = [NSString stringWithUTF8String:outdir];
 	struct { const char *prog; void (*draw)(void); } programs[] = {

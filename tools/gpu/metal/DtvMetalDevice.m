@@ -114,6 +114,7 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import "glcoreir.h"   /* GLCoreIR -> AIR, for OpenGL-over-Metal's functions (dtvgl=1) */
+#import "gldrawable.h" /* what an OpenGL context attached to a window draws into (dtvgl=1) */
 #include <mach/mach_time.h>
 #include <pthread.h>              /* rw_thread_say: which thread held the context, which waited (Q183) */
 #include <stdio.h>
@@ -522,6 +523,16 @@ rw_print(const char *fmt, ...)
 	}
 }
 
+/* Whether this process has attached an OpenGL context to a window (-newGLDrawable). */
+static _Atomic bool rw_gl_in_a_window;
+
+/* gldrawable.m's lines */
+static void
+rw_gl_line(const char *line)
+{
+	rw_print("%s", line);
+}
+
 /*
  * A selector this driver does not know, answered instead of thrown. Metal's own classes
  * grow private methods with every release, and CoreAnimation calls them without asking
@@ -596,7 +607,7 @@ rw_make_tolerant(void)
 		"DtvMetalSampler", "DtvMetalDepthStencilState", "DtvMetalComputePipeline",
 		"DtvMetalRenderPipeline", "DtvMetalCommandQueue", "DtvMetalCommandBuffer",
 		"DtvMetalRenderEncoder", "DtvMetalComputeEncoder", "DtvMetalBlitEncoder",
-		"DtvMetalArgumentEncoder", "DtvMetalHeap" };
+		"DtvMetalArgumentEncoder", "DtvMetalHeap", "DtvMetalGLDrawable" };
 
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		Class c = objc_getClass(names[i]);
@@ -683,6 +694,7 @@ static struct {
 							  char *, size_t);
 	void (*depth_stencil_destroy)(struct rwa_depth_stencil *);
 	int (*finish)(struct rwa_device *, char *, size_t);
+	int (*render_argument)(const struct rwa_render *, int, unsigned, struct rwa_argument *); /* (optional) */
 	/* rwa_probe_last_samples: the samples the last draw passed, with RWA_PROBE (optional) */
 	uint64_t (*probe_samples)(void);
 	uint64_t (*probe_prims)(void);
@@ -833,6 +845,7 @@ mesa_available(void)
 	*(void **)&mesa.depth_stencil_create = dlsym(mesa.handle, "rwa_depth_stencil_create");
 	*(void **)&mesa.depth_stencil_destroy = dlsym(mesa.handle, "rwa_depth_stencil_destroy");
 	*(void **)&mesa.finish = dlsym(mesa.handle, "rwa_finish");
+	*(void **)&mesa.render_argument = dlsym(mesa.handle, "rwa_render_argument");
 	*(void **)&mesa.probe_samples = dlsym(mesa.handle, "rwa_probe_last_samples");
 	*(void **)&mesa.probe_prims = dlsym(mesa.handle, "rwa_probe_last_prims");
 	*(void **)&mesa.draw_wait = dlsym(mesa.handle, "rwa_draw_wait");
@@ -1861,8 +1874,10 @@ rw_surface_plane(IOSurfaceRef surface, size_t plane, struct rw_plane *out)
 	 * ordinary buffer, which is every buffer not made from a heap */
 	DtvMetalHeap *_heap;
 	NSUInteger _heapOffset, _heapSize;
+	BOOL _askedPrivate;       /* made with MTLResourceStorageModePrivate (-storageMode) */
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
+- (void)dtvAskedFor:(NSUInteger)options;
 /* made from a heap: record the heap (retained), the offset and the accounted size */
 - (void)dtvSetHeap:(DtvMetalHeap *)heap offset:(NSUInteger)offset size:(NSUInteger)size;
 /* the bytes, for this driver: -contents is the program's */
@@ -2455,6 +2470,23 @@ static NSData *rw_function_air(id function);
  * AppleMetalOpenGLRenderer reads it back out of. */
 static char rw_key_glcoreir;
 
+/* The arguments of one of a pipeline's functions, for the reflection. */
+static NSArray *
+rw_render_arguments(const struct rwa_render *render, int fragment)
+{
+	NSMutableArray *all = [NSMutableArray array];
+	struct rwa_argument a;
+
+	for (unsigned i = 0; mesa.render_argument != NULL && mesa.render_argument(render, fragment, i, &a); i++) {
+		if (a.index != ~0u) {
+			[all addObject:[[[DtvGLArgument alloc] initWithName:a.name type:a.type index:a.index
+								       size:a.size active:a.active != 0]
+					   autorelease]];
+		}
+	}
+	return all;
+}
+
 static NSData *
 rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData **pluginReturn,
 		char *why, size_t whylen)
@@ -2491,13 +2523,20 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 		static unsigned said;
 
 		if (++said <= 8 || said % 32 == 0) {
-			if (converted != nil)
+			if (converted != nil) {
 				rw_print("glcoreir: %s stage, tag %u, %lu bytes%s -> %lu bytes of AIR in %llu ms\n",
 					 fragment ? "fragment" : "vertex", tag,
 					 (unsigned long)[air length],
 					 stripped ? " (Apple's u32 length stripped)" : "",
 					 (unsigned long)[converted length], ms);
-			else
+				/* where the renderer is to bind the uniforms, among others */
+				id told = *pluginReturn == nil ? nil : [NSPropertyListSerialization
+				    propertyListWithData:*pluginReturn options:0 format:NULL error:NULL];
+
+				rw_print("glcoreir: it returns %s\n", [[[[told description]
+				    componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+				    componentsJoinedByString:@""] UTF8String] ?: "nothing");
+			} else
 				rw_print("glcoreir: %s stage, tag %u, %lu bytes NOT converted: %s\n",
 					 fragment ? "fragment" : "vertex", tag,
 					 (unsigned long)[air length], why);
@@ -2897,12 +2936,24 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 											info:&info
 										  descriptor:descriptor];
 	[made dtvSetLinked:fragmentLinked];
-	if (gl_vertex_return != nil || gl_fragment_return != nil)
-		objc_setAssociatedObject(made, &rw_key_glcoreir,
-		    [[[DtvGLCoreIRReflection alloc]
-			initWithVertexPluginReturnData:gl_vertex_return
-			     fragmentPluginReturnData:gl_fragment_return] autorelease],
-		    OBJC_ASSOCIATION_RETAIN);
+	if (gl_vertex_return != nil || gl_fragment_return != nil) {
+		DtvGLCoreIRReflection *told = [[DtvGLCoreIRReflection alloc]
+		    initWithVertexPluginReturnData:gl_vertex_return
+			  fragmentPluginReturnData:gl_fragment_return];
+
+		[told setVertexArguments:rw_render_arguments(render, 0)
+			fragmentArguments:rw_render_arguments(render, 1)];
+		static _Atomic unsigned said;
+		if (atomic_fetch_add(&said, 1) < 4) {
+			rw_print("glcoreir: arguments, vertex %s; fragment %s\n",
+				 [[[rw_render_arguments(render, 0) valueForKey:@"description"]
+				     componentsJoinedByString:@" "] UTF8String],
+				 [[[rw_render_arguments(render, 1) valueForKey:@"description"]
+				     componentsJoinedByString:@" "] UTF8String]);
+		}
+		objc_setAssociatedObject(made, &rw_key_glcoreir, told, OBJC_ASSOCIATION_RETAIN);
+		[told release];
+	}
 	return made;
 }
 
@@ -3889,6 +3940,46 @@ rw_msaa_said_here(void)
  * API's own failure value, so a caller finds out by the rule Metal already has, rather than
  * by a selector that does not exist. */
 - (id)newFence                                      { return nil; }
+
+/*
+ * OpenGL in a window (gldrawable.m). AppleMetalOpenGLRenderer sends -newGLDrawable when a context is attached to a
+ * surface of the window server, and refuses the surface when it gets nil. Behind dtvgl=1, like the renderer itself.
+ */
+- (id)newGLDrawable
+{
+	static dispatch_once_t once;
+	static BOOL on;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "", why[256] = "";
+		size_t size = sizeof(args) - 1;
+		const char *at;
+
+		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		    (at = strstr(args, "dtvgl=")) != NULL && at[6] == '1' && (at[7] == '\0' || at[7] == ' ');
+		if (on) {
+			dtv_gl_set_log(rw_gl_line);
+			if (!dtv_gl_install_hooks(why, sizeof(why))) {
+				rw_print("OpenGL in a window needs the accelerator's surface client: %s\n", why);
+			}
+		}
+	});
+	if (on) {
+		atomic_store_explicit(&rw_gl_in_a_window, true, memory_order_relaxed);
+	}
+	return on ? dtv_gl_new_drawable((id<MTLDevice>)self) : nil;
+}
+
+- (int)getSurfaceMode:(uint64_t *)mode width:(uint32_t *)width height:(uint32_t *)height forId:(uint32_t)surface
+{
+	return dtv_gl_surface_mode(surface, mode, width, height);
+}
+
+- (id)newTextureWithSurface:(uint64_t)surface buffer:(uint64_t)buffer
+{
+	return dtv_gl_new_texture((id<MTLDevice>)self, (uint32_t)surface, buffer);
+}
+
 /*
  * The one method -[CAMetalLayer nextDrawable] asks of a device (docs/metal.md 10.46):
  * allocate_drawable_texture builds an ordinary MTLTextureDescriptor, sets its private
@@ -4221,8 +4312,11 @@ rw_msaa_said_here(void)
  * Metal would ask about storage modes is answered by the buffer itself. */
 - (id)newBufferWithLength:(NSUInteger)length options:(NSUInteger)options
 {
-	(void)options;   /* every allocation here is CPU-visible; the buffer says so honestly */
-	return [[DtvMetalBuffer alloc] initWithDevice:self length:length];
+	/* every allocation here is CPU-visible, whatever was asked for */
+	DtvMetalBuffer *buffer = [[DtvMetalBuffer alloc] initWithDevice:self length:length];
+
+	[buffer dtvAskedFor:options];
+	return buffer;
 }
 
 - (id)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(NSUInteger)options
@@ -4232,6 +4326,46 @@ rw_msaa_said_here(void)
 	if (buffer != nil && bytes != NULL && [buffer dtvContents] != NULL) {
 		memcpy([buffer dtvContents], bytes, length);
 	}
+	return buffer;
+}
+
+/*
+ * The bytes a program gives an encoder instead of a buffer (-setBytes: and its two neighbours),
+ * as a place in a buffer: *offset is where. OpenGL over Metal gives four of them to a compute
+ * kernel before each draw of quads, up to 2,048 draws a command buffer, and a buffer each took
+ * every BO handle of the process (Grapher, m27-hw-109: 7,990 of 8,190, half of them for four
+ * bytes). So a process that draws with OpenGL into a window has them side by side in blocks of
+ * 64 KB; the draws and dispatches keep a block alive, and no byte is written twice. Any other
+ * process has a buffer each, as before. Autoreleased; nil when there is no memory.
+ */
+- (id)dtvBufferForBytes:(const void *)bytes length:(NSUInteger)length offset:(NSUInteger *)offset
+{
+	enum { kBlock = 65536, kAlign = 256 };
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	static DtvMetalBuffer *block;
+	static DtvMetalDevice *owner;
+	static NSUInteger used;
+	id buffer = nil;
+
+	*offset = 0;
+	if (!atomic_load_explicit(&rw_gl_in_a_window, memory_order_relaxed) || bytes == NULL ||
+	    length == 0 || length > kBlock / 16) {
+		return [[self newBufferWithBytes:bytes length:length options:0] autorelease];
+	}
+	os_unfair_lock_lock(&lock);
+	if (block == nil || owner != self || used + length > kBlock) {
+		[block release];
+		block = [self newBufferWithLength:kBlock options:0];
+		owner = self;
+		used = 0;
+	}
+	if (block != nil && [block dtvContents] != NULL) {
+		memcpy((uint8_t *)[block dtvContents] + used, bytes, length);
+		*offset = used;
+		used += (length + kAlign - 1) & ~(NSUInteger)(kAlign - 1);
+		buffer = [[block retain] autorelease];
+	}
+	os_unfair_lock_unlock(&lock);
 	return buffer;
 }
 
@@ -4535,6 +4669,36 @@ rw_destroy(enum rw_kind kind, void *object)
 
 @end
 
+/*
+ * The buffers of this process that hold a GPU handle. The kernel has 8,190 of them for every process
+ * together, and OpenGL's renderer has a 4 KB buffer for each glBegin/glEnd of quads: Grapher's torus, 4,096
+ * draws a frame, took every handle within a second, and the window server fell at its next allocation
+ * (m27-hw-109, m27-hw-110). The renderer uses a buffer again once the GPU is done with it (-storageMode
+ * says which pool it is found in). So a process that draws with OpenGL and has RW_GL_BUFFERS already
+ * waits, before it is given a new one, for what it has committed to run and go back to the pool.
+ */
+enum { RW_GL_BUFFERS = 1536 };
+/* What one program may hold: at this many it is refused a buffer, so that the window server, whose own
+ * next allocation has nobody to refuse it to, still finds a handle. */
+enum { RW_PROGRAM_BUFFERS = 6656 };
+static _Atomic int rw_live_buffers;
+static _Atomic unsigned rw_gl_waits;
+
+static void
+rw_gl_wait_for_buffers(void)
+{
+	if (atomic_load_explicit(&rw_gl_in_a_window, memory_order_relaxed) && rw_this_run == 0 &&
+	    atomic_load(&rw_live_buffers) >= RW_GL_BUFFERS && !rw_runs_done()) {
+		int held = atomic_load(&rw_live_buffers);
+		unsigned n = atomic_fetch_add(&rw_gl_waits, 1) + 1;
+
+		rw_runs_wait();
+		if ((n & (n - 1)) == 0) {
+			rw_print("OpenGL: a new buffer besides %d waited for the GPU (time %u)\n", held, n);
+		}
+	}
+}
+
 @implementation DtvMetalBuffer
 
 + (void)load
@@ -4567,13 +4731,20 @@ rw_destroy(enum rw_kind kind, void *object)
 	if (mesa_available() && [device mesaDevice] != NULL) {
 		char why[256] = { 0 };
 
-		_mesa = MESA(buffer_create, [device mesaDevice], length, why, sizeof(why));
+		rw_gl_wait_for_buffers();
+		if (atomic_load(&rw_live_buffers) < RW_PROGRAM_BUFFERS ||
+		    strcmp(getprogname(), "WindowServer") == 0) {
+			_mesa = MESA(buffer_create, [device mesaDevice], length, why, sizeof(why));
+		} else {
+			strlcpy(why, "this program holds its share of the GPU's handles", sizeof(why));
+		}
 		if (_mesa == NULL) {
-			rw_print("Mesa would not allocate %lu bytes: %s\n",
-			         (unsigned long)length, why);
+			rw_print("Mesa would not allocate %lu bytes, with %d buffers held: %s\n",
+			         (unsigned long)length, atomic_load(&rw_live_buffers), why);
 			[self release];
 			return nil;
 		}
+		atomic_fetch_add(&rw_live_buffers, 1);
 		_owner = device;
 		_length = length;
 		_contents = MESA(buffer_map, _mesa);
@@ -4682,6 +4853,7 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
 		[_heap release];
 	}
 	if (_mesa != NULL) {
+		atomic_fetch_sub(&rw_live_buffers, 1);
 		rw_destroy(RW_A_BUFFER, _mesa);
 	}
 	[super dealloc];
@@ -4709,10 +4881,20 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
 
 /* What was asked for does not change what was given: every allocation here is one kind of
  * memory, and the honest answer is the kind it is. */
-- (NSUInteger)storageMode        { return 0; }   /* MTLStorageModeShared */
 - (NSUInteger)cpuCacheMode       { return 1; }   /* MTLCPUCacheModeWriteCombined */
 - (NSUInteger)resourceOptions    { return 0; }
 - (NSUInteger)hazardTrackingMode { return 0; }   /* MTLHazardTrackingModeDefault */
+
+/* But for OpenGL's renderer, which reads -storageMode to know which of its two pools a buffer goes
+ * back to when the GPU is done with it (releaseBufferResourceToFreePool): told "shared" of the ones
+ * it had asked for private, it filled the pool it never takes those from, and made a new buffer for
+ * every draw of quads until no GPU handle was left (Grapher, m27-hw-111). It is told what it asked. */
+- (void)dtvAskedFor:(NSUInteger)options { _askedPrivate = ((options >> 4) & 15) == 2; }
+- (NSUInteger)storageMode
+{
+	return _askedPrivate && atomic_load_explicit(&rw_gl_in_a_window, memory_order_relaxed) ?
+	    2 /* MTLStorageModePrivate */ : 0 /* MTLStorageModeShared */;
+}
 
 /* MTLPurgeableStateNonVolatile (2), whatever was asked for, and that is the answer and not
  * a refusal: this memory is never volatile -- the kernel holds it from kMsmGemNew to
@@ -6665,6 +6847,33 @@ rw_handler_queue(void)
 			    DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM), QOS_CLASS_USER_INTERACTIVE, 0));
 	});
 	return queue;
+}
+
+/* A draw that failed for want of a buffer: which stage has which, for the first few. */
+static void
+rw_say_unbound(DtvMetalWork *work, const char *why)
+{
+	static unsigned said;
+	char line[512];
+	size_t at = 0;
+
+	if (strstr(why, "reads buffer") == NULL || said >= 4) {
+		return;
+	}
+	said++;
+	line[0] = '\0';
+	for (unsigned stage = 0; stage < 2; stage++) {
+		unsigned n = stage == 0 ? work->vertexBufferCount : work->count;
+
+		for (unsigned i = 0; i < n && at < sizeof(line); i++) {
+			id b = stage == 0 ? work->vertexBuffers[i] : work->buffers[i];
+
+			at += (size_t)snprintf(line + at, sizeof(line) - at, " %c%u=%lu", stage == 0 ? 'v' : 'f',
+			    i, b != nil ? (unsigned long)[(id<MTLBuffer>)b length] : 0ul);
+		}
+	}
+	rw_print("a draw of %u (primitive %u) wants a buffer; bound, by length:%s\n", work->vertexCount,
+	         work->primitive, line);
 }
 
 @implementation DtvMetalCommandBuffer {
@@ -9418,7 +9627,7 @@ rw_bisect_skipped_group(void)
 		if (dtrace != 0) {
 			rw_dtrace_failed(k, work, why);
 		}
-		rw_print("the draw failed: %s\n", why);
+		rw_say_unbound(work, why);
 		[self failWith:why];
 		return NO;
 	}
@@ -9936,19 +10145,21 @@ rw_say_sync_inputs(DtvMetalWork *work)
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger offset = 0;
+	id buffer = [(DtvMetalDevice *)[self device] dtvBufferForBytes:bytes length:length offset:&offset];
 
 	if (buffer != nil) {
-		[self setVertexBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setVertexBuffer:buffer offset:offset atIndex:index];
 	}
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger offset = 0;
+	id buffer = [(DtvMetalDevice *)[self device] dtvBufferForBytes:bytes length:length offset:&offset];
 
 	if (buffer != nil) {
-		[self setFragmentBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setFragmentBuffer:buffer offset:offset atIndex:index];
 	}
 }
 
@@ -11593,10 +11804,11 @@ rw_blit_unknown(id self, SEL sel, ...)
  * the shader's binding is. */
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger offset = 0;
+	id buffer = [(DtvMetalDevice *)[self device] dtvBufferForBytes:bytes length:length offset:&offset];
 
 	if (buffer != nil) {
-		[self setBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setBuffer:buffer offset:offset atIndex:index];
 	}
 }
 

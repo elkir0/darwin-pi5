@@ -11,16 +11,16 @@
  * -20 dBFS) for dtvhdmiaudio_secs= seconds (default 60), then stops and restores what the
  * firmware had.  While it plays, one line is logged a second, each beginning "DtvHdmiAudio: ".
  *
- * dtvhdmiaudio=3 ("feed") brings the audio block up exactly as mode 2 does -- same start
- * sequence, link checks, InfoFrame, N/CTS -- but arms no DMA (its DREQ does not come,
- * m27-hw-93) and plays nothing by itself: it publishes a user client (DtvHdmiAudioUserClient,
- * below) whose clientMemoryForType(0) is a ring shared with the Core Audio plug-in
- * tools/audio/hdmi (dtv_hdmiaudio_ring.h).  The plug-in's external method 0 starts a feed: a
- * time-constraint thread writes the ring's frames to the MAI FIFO as IEC 60958 subframes until
- * the FIFO is full, silence when the ring is empty, and sleeps between bursts so no core is
- * pinned (unlike experiment 4's tight loop, m27-hw-96).  A plain thread call did it first and
- * came too late for the 0.5 ms FIFO: 41,000 to 47,800 frames a second (m27-hw-99).  Method 1,
- * or the client closing, stops it.
+ * dtvhdmiaudio=3 ("feed") brings the audio block up exactly as mode 2 does and plays silence:
+ * the DMA loops over its ring for as long as the block is up.  It publishes a user client
+ * (DtvHdmiAudioUserClient, below) whose clientMemoryForType(0) is a ring shared with the Core
+ * Audio plug-in tools/audio/hdmi (dtv_hdmiaudio_ring.h).  The plug-in's external method 0
+ * starts a feed: a thread that every 4 ms turns the shared ring's frames into IEC 60958
+ * subframes ahead of the DMA, and what the DMA has read into silence again
+ * (dtv_hdmiaudio_feed_step).  Method 1, or the client closing, stops it.
+ * dtvhdmiaudio_feed=1 is the feed of before the DMA worked: the DMA stays idle and the
+ * processor writes the MAI FIFO itself, every 150 us because it holds 0.5 ms; a plain thread
+ * call came too late for that (m27-hw-99).
  * Modes 1 and 2 are unchanged.
  *
  * Nothing of this file waits in start(): the work runs on a thread call.  The blocks the core
@@ -29,9 +29,9 @@
  * read.  The ring and its DMA control block are ONE physically contiguous buffer below 4 GiB
  * (IOBufferMemoryDescriptor, as DtvHvs.cpp and DtvNVMe.cpp allocate DMA memory).  The DMA40
  * masters use the CPU physical address of RAM directly (Pectin platform/dma.hpp: there is no
- * RP1-style dma_offset on the SoC) -- that is logged, not assumed further.  The buffer is
- * ordinary cached memory: once it is filled, prepare(kIODirectionOut) cleans the CPU caches
- * before the DMA reads it, and complete() follows the stop.
+ * RP1-style dma_offset on the SoC) -- that is logged, not assumed further.  The DMA40 does not
+ * snoop the CPU's caches, so the buffer is write-combined memory, as DtvNVMe.cpp's queues are:
+ * a barrier after the writes is all the feed needs.
  *
  * Apple's IOService is the only parent: this class has no Apple parent to declare.  The log
  * strings keep at least one constant in __TEXT: ld -kext -segaddr asserts when __TEXT is empty
@@ -79,10 +79,6 @@ enum {
 	kHvsLen = 0x1000,
 };
 
-/* The dmas words of the two HDMI ports in the firmware's device tree (hdmi@7c701400 and
- * hdmi@7c706400): the DREQ is the low 5 bits, 10 for HDMI0 and 17 for HDMI1. */
-static const uint32_t kDmas[2] = {0x41fa000au, 0x41fa0011u};
-
 /* The tone: one period of 1 kHz at 48 kHz, 48 samples, amplitude 3277 (-20 dBFS).  The ring
  * holds 256 periods exactly, so the loop is seamless. */
 static const int16_t kTone[48] = {
@@ -108,6 +104,11 @@ enum {
 	kFeedComputeUs = 50,	 /* the time constraint: this much work ... */
 	kFeedConstraintUs = 150, /* ... done within this much of the wake */
 	kFeedBurstFrames = 512, /* bounded by the FIFO: writing stops when it is full */
+	/* The same through the DMA: a step every 4 ms, 192 frames, against the 240 a frame is at
+	 * least written ahead and the 256 ms of a turn of the ring. */
+	kDmaFeedIntervalUs = 4000,
+	kDmaFeedComputeUs = 300,
+	kDmaFeedConstraintUs = 2000,
 };
 
 static uint32_t dtvHdmiAudioNowMs()
@@ -130,10 +131,10 @@ class DtvHdmiAudio : public IOService
 	bool fInited = false;	 /* the core accepted the config */
 	bool fBroughtUp = false; /* the first tick ran */
 	bool fPlaying = false;
-	bool fPrepared = false; /* the ring's caches were cleaned for the DMA */
 	uint32_t fMode = 0;
 	uint32_t fSecs = kDefaultSecs;
 	uint32_t fPort = 0;
+	uint32_t fDmas = 0u; /* the port's dmas word on this stepping: its DREQ */
 	IOBufferMemoryDescriptor *fBuffer = nullptr;
 	uint32_t *fRing = nullptr;
 	uint64_t fRingPhys = 0;
@@ -141,10 +142,14 @@ class DtvHdmiAudio : public IOService
 	uint32_t fLastLogMs = 0;
 	uint32_t fPrevPos = 0;
 	uint32_t fAccum = 0;
-	uint32_t fStalled = 0; /* logs in a row with no frame: 1 dump, 2 DVP gate, 3 old MAI_THR layout */
+	uint32_t fStalled = 0; /* logs in a row with no frame: the first says the registers */
 	/* Mode 3, the feed: the ring shared with the plug-in, and the feed's own state. */
 	IOBufferMemoryDescriptor *fShare = nullptr;
 	struct dtv_hdmiaudio_ring_header *fShareHeader = nullptr;
+	bool fFeedByCpu = false; /* dtvhdmiaudio_feed=1: the processor writes the FIFO, no DMA */
+	struct dtv_hdmiaudio_feed fFeed = {}; /* the feeder's, through the DMA */
+	uint32_t fFeedLostPos = 0; /* steps that found the DMA outside of the ring */
+	uint32_t fFeedBackPos = 0; /* ... or a little behind where it was */
 	volatile bool fFeeding = false;
 	volatile bool fFeederAlive = false; /* the feeder thread runs; cleared as it leaves */
 	uint32_t fFeedFrame = 0;	    /* the channel-status frame counter of the feed */
@@ -156,6 +161,8 @@ class DtvHdmiAudio : public IOService
 	uint32_t fUnderruns = 0;     /* empty rings seen, counted on the transition */
 	uint32_t fDryWakes = 0;	     /* wakes that found the MAI FIFO empty: a gap in the sound */
 	uint32_t fLongestUs = 0;     /* the longest time between two bursts */
+	uint32_t fPlayedFrames = 0;  /* frames the DMA read */
+	uint32_t fBusyUs = 0;	     /* the time spent feeding */
 
 	static void tickTrampoline(thread_call_param_t param0, thread_call_param_t param1);
 	static uint32_t rd32(void *ctx, uint32_t port, uint32_t blk, uint32_t off);
@@ -168,10 +175,13 @@ class DtvHdmiAudio : public IOService
 	bool makeRing();
 	bool makeSharedRing();
 	bool fillRing();
+	bool fillControlBlock();
 	void poll();
 	static void feederEntry(void *param, wait_result_t result);
 	void feeder();
 	void feedBurst();
+	void feedStep();
+	uint32_t dmaPosition(uint32_t last);
 	void feedLog(const char *what);
 	void finish();
 	void releaseRing();
@@ -311,17 +321,16 @@ bool DtvHdmiAudio::mapBlocks()
 bool DtvHdmiAudio::makeRing()
 {
 	IOByteCount segLen = 0;
-	mach_vm_size_t bytes = (mach_vm_size_t)DTV_HDMIAUDIO_DMA_BYTES + 32u;
+	mach_vm_size_t bytes = (mach_vm_size_t)DTV_HDMIAUDIO_DMA_BYTES + sizeof(struct dtv_hdmiaudio_dma_cb);
 	addr64_t phys;
 
 	bytes = (bytes + 4095u) & ~(mach_vm_size_t)4095u;
-	/* One physically contiguous buffer below 4 GiB for the ring and the control block, as
-	 * DtvHvs.cpp and DtvNVMe.cpp allocate DMA memory -- but cached, so that prepare() can
-	 * clean it (those drivers use write-combined memory and need no cleaning). */
+	/* One physically contiguous, write-combined buffer below 4 GiB for the ring and the control
+	 * block, as DtvHvs.cpp and DtvNVMe.cpp allocate DMA memory. */
 	fBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 	    kernel_task,
 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous |
-		kIOMemoryMapperNone,
+		kIOMemoryMapperNone | kIOMapWriteCombineCache,
 	    bytes, (mach_vm_address_t)0xffffffffull);
 	if (fBuffer == nullptr) {
 		IOLog("DtvHdmiAudio: no contiguous buffer of %llu bytes below 4 GiB: off\n",
@@ -345,29 +354,41 @@ bool DtvHdmiAudio::makeRing()
 	      "MAI FIFO at 0x%llx, DREQ %u\n",
 	      (unsigned long long)fRingPhys, (uint32_t)DTV_HDMIAUDIO_DMA_BYTES,
 	      (unsigned long long)(fRingPhys + DTV_HDMIAUDIO_DMA_BYTES),
-	      (unsigned long long)(kMaiPhys[fPort] + 0x0cu), dtv_hdmiaudio_dreq(kDmas[fPort]));
+	      (unsigned long long)(kMaiPhys[fPort] + 0x0cu), dtv_hdmiaudio_dreq(fDmas));
 	return true;
 }
 
 bool DtvHdmiAudio::fillRing()
 {
 	const struct dtv_hdmiaudio_rate *rate = dtv_hdmiaudio_rate(kRateHz);
-	struct dtv_hdmiaudio_dma_cb cb;
-	uint64_t fifo = kMaiPhys[fPort] + 0x0cu; /* MAI+0x0c: the DMA destination */
-	uint32_t dreq = dtv_hdmiaudio_dreq(kDmas[fPort]);
+	uint32_t ramp = 0u;
 	uint32_t i;
 
 	if (rate == NULL || fRing == nullptr) {
 		return false;
 	}
+	(void)PE_parse_boot_argn("dtvhdmiaudio_ramp", &ramp, sizeof(ramp));
 	/* The sine on both channels, as IEC 60958 subframes; the frame index runs over the whole
 	 * ring, so the channel-status blocks and the tone both loop seamlessly. */
 	for (i = 0u; i < DTV_HDMIAUDIO_RING_FRAMES; i++) {
 		int16_t sample = kTone[i % 48u];
+		/* dtvhdmiaudio_ramp=1: the right channel counts the ring's frames, so that a
+		 * recording shows every frame lost or read twice; a tone hides whole periods. */
+		int16_t right = ramp != 0u ? (int16_t)((int32_t)i - (int32_t)(DTV_HDMIAUDIO_RING_FRAMES / 2u))
+					   : sample;
 
 		fRing[2u * i] = dtv_hdmiaudio_subframe(sample, i, 0u, rate->iec_code);
-		fRing[2u * i + 1u] = dtv_hdmiaudio_subframe(sample, i, 1u, rate->iec_code);
+		fRing[2u * i + 1u] = dtv_hdmiaudio_subframe(right, i, 1u, rate->iec_code);
 	}
+	return fillControlBlock();
+}
+
+bool DtvHdmiAudio::fillControlBlock()
+{
+	struct dtv_hdmiaudio_dma_cb cb;
+	uint64_t fifo = kMaiPhys[fPort] + 0x0cu; /* MAI+0x0c: the DMA destination */
+	uint32_t dreq = dtv_hdmiaudio_dreq(fDmas);
+
 	/* The control block, immediately after the ring, pointing at itself. */
 	if (!dtv_hdmiaudio_dma_cb(&cb, fRingPhys, fRingPhys + DTV_HDMIAUDIO_DMA_BYTES, fifo,
 				  dreq)) {
@@ -377,17 +398,7 @@ bool DtvHdmiAudio::fillRing()
 		return false;
 	}
 	memcpy(fRing + DTV_HDMIAUDIO_DMA_BYTES / 4u, &cb, sizeof(cb));
-	/* Clean the CPU caches before the DMA reads the ring and the block: the buffer is cached
-	 * memory, not the write-combined kind DtvNVMe.cpp uses. */
-	if (fBuffer->prepare(kIODirectionOut) != kIOReturnSuccess) {
-		IOLog("DtvHdmiAudio: the ring's caches could not be cleaned: off\n");
-		return false;
-	}
-	/* prepare() pins the pages; the clean to the point of coherency is asked explicitly, as the
-	 * DMA40 does not snoop the CPU's caches (Pectin reads its ring through an uncached alias). */
-	fBuffer->performOperation(kIOMemoryIncoherentIOStore, 0, fBuffer->getLength());
-	__asm__ volatile("dsb sy" ::: "memory");
-	fPrepared = true;
+	__asm__ volatile("dsb sy" ::: "memory"); /* the DMA reads it all from now on */
 	return true;
 }
 
@@ -398,10 +409,6 @@ void DtvHdmiAudio::releaseRing()
 		 * g_dma_stuck). */
 		IOLog("DtvHdmiAudio: the DMA is stuck: the ring stays pinned\n");
 		return;
-	}
-	if (fPrepared && fBuffer != nullptr) {
-		fBuffer->complete(kIODirectionOut);
-		fPrepared = false;
 	}
 	if (fBuffer != nullptr) {
 		fBuffer->release();
@@ -490,6 +497,7 @@ void DtvHdmiAudio::bringUp()
 		return; /* the probe logged both ports; there is nothing to do */
 	}
 	fPort = (uint32_t)port;
+	fDmas = dtv_hdmiaudio_dmas(fPort, hvs);
 	if (fMode < 2u) {
 		IOLog("DtvHdmiAudio: probe only: nothing was written\n");
 		return;
@@ -501,7 +509,7 @@ void DtvHdmiAudio::bringUp()
 	if (!makeRing()) {
 		return;
 	}
-	cfg.dmas = kDmas[fPort];
+	cfg.dmas = fDmas;
 	cfg.hvs_version = hvs;
 	cfg.ring_phys = fRingPhys;
 	rc = dtv_hdmiaudio_init(&fAudio, &kOps, this, &cfg);
@@ -529,25 +537,42 @@ void DtvHdmiAudio::bringUp()
 	arm(kPollMs);
 }
 
-/* Mode 3 ("feed"): the same start sequence as mode 2 -- the core's dtv_hdmiaudio_start with
- * DTV_HDMIAUDIO_CFG_FEED, which stops before the DMA arm -- but no tone and no poll: the audio
- * block stays up until stop(), and the user client's method 0 arms the feed. */
+/* Mode 3 ("feed"): the same start sequence as mode 2, over a silent ring, and no poll: the
+ * audio block and the DMA run until stop(), and the user client's method 0 starts the feed.
+ * With dtvhdmiaudio_feed=1, DTV_HDMIAUDIO_CFG_FEED stops the sequence before the DMA's arm. */
 void DtvHdmiAudio::bringUpFeed(uint32_t hvs)
 {
 	static const struct dtv_hdmiaudio_ops kOps = {rd32, wr32, delayUs, logCore};
 	struct dtv_hdmiaudio_config cfg = {};
+	const struct dtv_hdmiaudio_rate *rate = dtv_hdmiaudio_rate(kRateHz);
+	uint32_t feed = 0u;
 	int rc;
 
-	if (!makeSharedRing()) {
+	(void)PE_parse_boot_argn("dtvhdmiaudio_feed", &feed, sizeof(feed));
+	fFeedByCpu = feed == 1u;
+	if (rate == NULL || !makeSharedRing()) {
 		return;
 	}
-	cfg.dmas = kDmas[fPort];
+	if (!fFeedByCpu) {
+		if (!makeRing()) {
+			releaseSharedRing();
+			return;
+		}
+		dtv_hdmiaudio_feed_silence(fRing, rate->iec_code);
+		if (!fillControlBlock()) {
+			releaseRing();
+			releaseSharedRing();
+			return;
+		}
+	}
+	cfg.dmas = fDmas;
 	cfg.hvs_version = hvs;
-	cfg.ring_phys = 0u; /* no DMA ring: the processor feeds the FIFO */
-	cfg.flags = DTV_HDMIAUDIO_CFG_FEED;
+	cfg.ring_phys = fRingPhys; /* 0 when the processor feeds the FIFO */
+	cfg.flags = fFeedByCpu ? DTV_HDMIAUDIO_CFG_FEED : 0u;
 	rc = dtv_hdmiaudio_init(&fAudio, &kOps, this, &cfg);
 	if (rc != 0) {
 		IOLog("DtvHdmiAudio: the config is refused (errno %d): off\n", -rc);
+		releaseRing();
 		releaseSharedRing();
 		return;
 	}
@@ -555,12 +580,14 @@ void DtvHdmiAudio::bringUpFeed(uint32_t hvs)
 	rc = dtv_hdmiaudio_start(&fAudio, fPort, kRateHz);
 	if (rc != 0) {
 		IOLog("DtvHdmiAudio: the start failed (errno %d): off\n", -rc);
+		releaseRing(); /* it keeps the ring when the DMA is stuck */
 		fInited = false; /* the start undid its own writes */
 		releaseSharedRing();
 		return;
 	}
-	IOLog("DtvHdmiAudio: feed mode: the audio block is up, the DMA idle; "
-	      "the plug-in opens the user client\n");
+	IOLog("DtvHdmiAudio: feed mode: the audio block is up, %s; "
+	      "the plug-in opens the user client\n",
+	      fFeedByCpu ? "the DMA idle, the processor feeds the FIFO" : "the DMA plays silence");
 	/* published, so that IOServiceMatching("DtvHdmiAudio") finds it (m27-hw-98: it did not) */
 	registerService();
 }
@@ -584,10 +611,7 @@ void DtvHdmiAudio::poll()
 	if (now - fLastLogMs >= (uint32_t)kLogEveryMs) {
 		IOLog("DtvHdmiAudio: src=0x%llx frames=+%u mai_ctl=0x%08x\n",
 		      (unsigned long long)(src | ((uint64_t)(srci & 0xffu) << 32)), fAccum, mai);
-		/* m27-hw-93: the DMA read ahead 64 frames and the MAI FIFO stayed empty, asking for
-		 * nothing. When no frame moves: the registers once, then two experiments, each
-		 * logged, one a second -- the DVP audio gate opened if it reads closed, then the MAI
-		 * thresholds in the layout of the steppings before D0 (Linux vc4_hdmi.c). */
+		/* No frame moved: the registers, once (m27-hw-93, the DREQ of another stepping). */
 		fStalled = (fAccum == 0u) ? fStalled + 1u : 0u;
 		if (fStalled == 1u) {
 			IOLog("DtvHdmiAudio: stalled: DMA cs=%08x cb=%08x dbg=%08x ti=%08x src=%08x srci=%08x dst=%08x dsti=%08x len=%08x next=%08x\n",
@@ -605,64 +629,6 @@ void DtvHdmiAudio::poll()
 			      rd32(this, fPort, DTV_HDMIAUDIO_BLK_HDMI, 0xd4), rd32(this, fPort, DTV_HDMIAUDIO_BLK_DVP, 0x00),
 			      rd32(this, fPort, DTV_HDMIAUDIO_BLK_DVP, 0x04), rd32(this, fPort, DTV_HDMIAUDIO_BLK_DVP, 0x08),
 			      rd32(this, fPort, DTV_HDMIAUDIO_BLK_DVP, 0x0c));
-		} else if (fStalled == 2u) {
-			uint32_t gate = rd32(this, fPort, DTV_HDMIAUDIO_BLK_DVP, 0x08);
-			uint32_t bit = 1u << (3u + fPort);
-
-			IOLog("DtvHdmiAudio: experiment 1: DVP gate 0x%08x, bit %u %s\n", gate, 3u + fPort,
-			      (gate & bit) ? "set (closed): cleared" : "clear (open): left");
-			if (gate & bit) {
-				wr32(this, fPort, DTV_HDMIAUDIO_BLK_DVP, 0x08, gate & ~bit);
-			}
-		} else if (fStalled == 3u) {
-			uint32_t thr = (0x10u << 24) | (0x10u << 16) | (0x1cu << 8) | 0x1cu;
-
-			IOLog("DtvHdmiAudio: experiment 2: MAI_THR 0x%08x -> 0x%08x (the layout before D0)\n",
-			      rd32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, 0x04), thr);
-			wr32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, 0x04, thr);
-		} else if (fStalled == 4u) {
-			/* experiment 3: the DMA paused, 48 words of the ring written to the MAI's
-			 * FIFO by the processor; the FIFO read at once, after 2 ms and after 20 ms.
-			 * Emptying at 48 kHz means the MAI consumes and only its DREQ is missing;
-			 * staying full means the MAI takes nothing (its clock, or the HDMI core). */
-			uint32_t cs = rd32(this, fPort, DTV_HDMIAUDIO_BLK_DMA, 0x00);
-			uint32_t c0, c1, c2;
-
-			wr32(this, fPort, DTV_HDMIAUDIO_BLK_DMA, 0x00, cs & ~1u);
-			for (unsigned i = 0; i < 48u; i++) {
-				wr32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, 0x0c, fRing[i]);
-			}
-			c0 = rd32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, 0x00);
-			IODelay(2000);
-			c1 = rd32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, 0x00);
-			IODelay(18000);
-			c2 = rd32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, 0x00);
-			IOLog("DtvHdmiAudio: experiment 3: DMA cs 0x%08x paused; 48 words written by the CPU: MAI ctl "
-			      "0x%08x, after 2 ms 0x%08x, after 20 ms 0x%08x (EMPTY 0x400, FULL 0x800, BUSY 0x4000)\n",
-			      cs, c0, c1, c2);
-			wr32(this, fPort, DTV_HDMIAUDIO_BLK_DMA, 0x00, cs);
-		} else if (fStalled == 5u) {
-			/* experiment 4 (m27-hw-95 showed the MAI drains a FIFO the processor fills):
-			 * the DMA paused, the processor itself feeds the ring's tone to the FIFO for
-			 * 30 s, whenever it is not full -- one core busy, the sound on HDMI. */
-			uint32_t cs = rd32(this, fPort, DTV_HDMIAUDIO_BLK_DMA, 0x00);
-			const uint32_t words = DTV_HDMIAUDIO_DMA_BYTES / 4u;
-			uint32_t t0 = dtvHdmiAudioNowMs(), i = 0, full = 0;
-			uint64_t n = 0;
-
-			wr32(this, fPort, DTV_HDMIAUDIO_BLK_DMA, 0x00, cs & ~1u);
-			IOLog("DtvHdmiAudio: experiment 4: the processor feeds the MAI for 30 s\n");
-			while (dtvHdmiAudioNowMs() - t0 < 30000u) {
-				if (rd32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, 0x00) & 0x800u) {
-					full++;
-					continue;
-				}
-				wr32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, 0x0c, fRing[i]);
-				i = (i + 1u) % words;
-				n++;
-			}
-			IOLog("DtvHdmiAudio: experiment 4: %llu words in 30 s, %llu frames a second, the FIFO full %u times; MAI ctl 0x%08x\n",
-			      n, n / 60u, full, rd32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, 0x00));
 		}
 		fAccum = 0u;
 		fLastLogMs = now;
@@ -712,8 +678,11 @@ bool DtvHdmiAudio::feedStart()
 	fUnderruns = 0u;
 	fDryWakes = 0u;
 	fLongestUs = 0u;
+	fPlayedFrames = 0u;
+	fBusyUs = 0u;
 	fShareHeader->playing = 1u;
-	IOLog("DtvHdmiAudio: feeding the MAI FIFO from the shared ring\n");
+	IOLog("DtvHdmiAudio: feeding %s from the shared ring\n",
+	      fFeedByCpu ? "the MAI FIFO" : "the DMA's ring");
 	/* Both flags before the thread exists: feedStop() must not miss one about to run. */
 	fFeeding = true;
 	fFeederAlive = true;
@@ -737,13 +706,18 @@ void DtvHdmiAudio::feedStop()
 
 	fFeeding = false;
 	while (fFeederAlive) {
-		IOSleep(1); /* it leaves within one kFeedIntervalUs */
+		IOSleep(1); /* it leaves within one interval */
 	}
 	if (!was) {
 		return;
 	}
 	if (fShareHeader != nullptr) {
 		fShareHeader->playing = 0u;
+	}
+	if (!fFeedByCpu && fRing != nullptr) {
+		/* The DMA goes on: what is left of the sound must not come round again. */
+		dtv_hdmiaudio_feed_silence(fRing, fAudio.rate->iec_code);
+		__asm__ volatile("dsb sy" ::: "memory");
 	}
 	feedLog("feeding stopped");
 }
@@ -756,9 +730,18 @@ void DtvHdmiAudio::feedLog(const char *what)
 	uint32_t dry = __atomic_exchange_n(&fDryWakes, 0u, __ATOMIC_RELAXED);
 	uint32_t longest = __atomic_exchange_n(&fLongestUs, 0u, __ATOMIC_RELAXED);
 
-	IOLog("DtvHdmiAudio: %s: %u frames from the ring, %u silence, %u underruns; "
-	      "%u wakes on an empty FIFO, longest gap %u us\n",
-	      what, fed, silence, underruns, dry, longest);
+	uint32_t played = __atomic_exchange_n(&fPlayedFrames, 0u, __ATOMIC_RELAXED);
+	uint32_t busy = __atomic_exchange_n(&fBusyUs, 0u, __ATOMIC_RELAXED);
+
+	if (fFeedByCpu) {
+		IOLog("DtvHdmiAudio: %s: %u frames from the ring, %u silence, %u underruns; "
+		      "%u wakes on an empty FIFO, longest gap %u us, busy %u us\n",
+		      what, fed, silence, underruns, dry, longest, busy);
+		return;
+	}
+	IOLog("DtvHdmiAudio: %s: DMA +%u frames, %u from the ring, %u silence, %u underruns; "
+	      "longest gap %u us, busy %u us; positions behind %u, outside %u since the start\n",
+	      what, played, fed, silence, underruns, longest, busy, fFeedBackPos, fFeedLostPos);
 }
 
 void DtvHdmiAudio::feederEntry(void *param, wait_result_t)
@@ -767,17 +750,20 @@ void DtvHdmiAudio::feederEntry(void *param, wait_result_t)
 	(void)thread_terminate(current_thread());
 }
 
-/* The feeder: fill the FIFO, sleep kFeedIntervalUs, again.  A time-constraint thread, so that
- * its wake is neither coalesced with other timers nor queued behind the desktop's threads. */
+/* The feeder: one step, a sleep, again.  A time-constraint thread, so that its wake is neither
+ * coalesced with other timers nor queued behind the desktop's threads. */
 void DtvHdmiAudio::feeder()
 {
 	thread_time_constraint_policy_data_t policy = {};
 	uint64_t period = 0, compute = 0, constraint = 0, last = 0;
 	kern_return_t kr;
 
-	clock_interval_to_absolutetime_interval(kFeedIntervalUs, kMicrosecondScale, &period);
-	clock_interval_to_absolutetime_interval(kFeedComputeUs, kMicrosecondScale, &compute);
-	clock_interval_to_absolutetime_interval(kFeedConstraintUs, kMicrosecondScale, &constraint);
+	clock_interval_to_absolutetime_interval(fFeedByCpu ? kFeedIntervalUs : kDmaFeedIntervalUs,
+						kMicrosecondScale, &period);
+	clock_interval_to_absolutetime_interval(fFeedByCpu ? kFeedComputeUs : kDmaFeedComputeUs,
+						kMicrosecondScale, &compute);
+	clock_interval_to_absolutetime_interval(
+	    fFeedByCpu ? kFeedConstraintUs : kDmaFeedConstraintUs, kMicrosecondScale, &constraint);
 	policy.period = (uint32_t)period;
 	policy.computation = (uint32_t)compute;
 	policy.constraint = (uint32_t)constraint;
@@ -786,6 +772,9 @@ void DtvHdmiAudio::feeder()
 			       (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
 	if (kr != KERN_SUCCESS) {
 		IOLog("DtvHdmiAudio: the feeder has no time constraint (%d)\n", (int)kr);
+	}
+	if (!fFeedByCpu) {
+		dtv_hdmiaudio_feed_begin(&fFeed, dmaPosition(0u));
 	}
 	while (fFeeding && !fStopping) {
 		uint64_t now = mach_absolute_time();
@@ -797,17 +786,54 @@ void DtvHdmiAudio::feeder()
 			if (gap > fLongestUs) {
 				fLongestUs = (uint32_t)gap;
 			}
-			if ((rd32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, DTV_HDMIAUDIO_MAI_CTL) &
+			if (fFeedByCpu &&
+			    (rd32(this, fPort, DTV_HDMIAUDIO_BLK_MAI, DTV_HDMIAUDIO_MAI_CTL) &
 			     DTV_HDMIAUDIO_MAI_EMPTY) != 0u) {
 				(void)__atomic_fetch_add(&fDryWakes, 1u, __ATOMIC_RELAXED);
 			}
 		}
 		last = now;
-		feedBurst();
+		if (fFeedByCpu) {
+			feedBurst();
+		} else {
+			feedStep();
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - now, &gap);
+		(void)__atomic_fetch_add(&fBusyUs, (uint32_t)(gap / 1000u), __ATOMIC_RELAXED);
 		(void)assert_wait_deadline((event_t)&fFeedFrame, THREAD_UNINT, now + period);
 		(void)thread_block(THREAD_CONTINUE_NULL);
 	}
 	__atomic_store_n(&fFeederAlive, false, __ATOMIC_RELEASE); /* the last touch of this */
+}
+
+/* The frame the DMA is at, or `last` when its address is not in the ring (never seen). */
+uint32_t DtvHdmiAudio::dmaPosition(uint32_t last)
+{
+	int pos = dtv_hdmiaudio_position(
+	    fRingPhys, rd32(this, fPort, DTV_HDMIAUDIO_BLK_DMA, DTV_HDMIAUDIO_DMA_SRC),
+	    rd32(this, fPort, DTV_HDMIAUDIO_BLK_DMA, DTV_HDMIAUDIO_DMA_SRCINFO));
+
+	if (pos < 0) {
+		fFeedLostPos++;
+		return last;
+	}
+	return (uint32_t)pos;
+}
+
+/* One step of the feed through the DMA. */
+void DtvHdmiAudio::feedStep()
+{
+	struct dtv_hdmiaudio_feed_step step;
+
+	dtv_hdmiaudio_feed_step(&fFeed, &step, fRing, fShareHeader, DTV_HDMIAUDIO_FEED_FRAMES,
+				dmaPosition((uint32_t)(fFeed.played % DTV_HDMIAUDIO_RING_FRAMES)),
+				fAudio.rate->iec_code);
+	__asm__ volatile("dsb sy" ::: "memory"); /* out of the write buffers, to the DMA */
+	fFeedBackPos += step.back ? 1u : 0u;
+	(void)__atomic_fetch_add(&fPlayedFrames, step.advance, __ATOMIC_RELAXED);
+	(void)__atomic_fetch_add(&fFedFrames, step.fed, __ATOMIC_RELAXED);
+	(void)__atomic_fetch_add(&fSilenceFrames, step.silence, __ATOMIC_RELAXED);
+	(void)__atomic_fetch_add(&fUnderruns, step.underrun ? 1u : 0u, __ATOMIC_RELAXED);
 }
 
 /* Write while the MAI FIFO takes words. */

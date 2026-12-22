@@ -20,6 +20,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "dtv_hdmiaudio_ring.h"
+
 #if defined(__cplusplus)
 extern "C" {
 #endif
@@ -82,10 +84,9 @@ struct dtv_hdmiaudio_rate {
 };
 
 /* What the shell hands the core once, for the port it picked. */
-#define DTV_HDMIAUDIO_CFG_FEED 1u /* feed mode (dtvhdmiaudio=3): start() brings the audio block
-				     up as usual but never arms the DMA channel -- its DREQ does
-				     not come (m27-hw-93) -- and the processor feeds the MAI FIFO
-				     from a ring shared with a user client */
+#define DTV_HDMIAUDIO_CFG_FEED 1u /* dtvhdmiaudio=3 with dtvhdmiaudio_feed=1: start() brings the
+				     audio block up as usual but never arms the DMA channel, and
+				     the processor feeds the MAI FIFO from the shared ring */
 struct dtv_hdmiaudio_config {
 	uint32_t dmas;	      /* the port's dmas word in the firmware's device tree */
 	uint32_t hvs_version; /* the HVS revision byte, 0x53 or 0x54: the MAI thresholds */
@@ -139,6 +140,11 @@ uint32_t dtv_hdmiaudio_subframe(int16_t sample, uint32_t frame, uint32_t channel
 /* The 9 words of the stereo audio InfoFrame (hdmi_audio_format.hpp:122-125). */
 void dtv_hdmiaudio_info_frame(uint32_t words[DTV_HDMIAUDIO_INFO_WORDS]);
 
+/* The dmas word of a port (0 or 1) on the chip an HVS revision byte names, 0 for any other.  The
+ * stepping moved the DREQs: 10 and 17 on C0/C1 (0x53), 12 and 13 on D0 (0x54), as
+ * bcm2712-rpi.dtsi and bcm2712d0-rpi-5-b.dts of the Raspberry Pi kernel state. */
+uint32_t dtv_hdmiaudio_dmas(uint32_t port, uint32_t hvs_version);
+
 /* The DREQ of a port, the low 5 bits of its dmas word. */
 uint32_t dtv_hdmiaudio_dreq(uint32_t dmas);
 
@@ -150,6 +156,53 @@ bool dtv_hdmiaudio_dma_cb(struct dtv_hdmiaudio_dma_cb *cb, uint64_t samples, uin
 /* The frame index in the ring the DMA is at, from the channel's SRC and SRC_INFO register
  * values; -1 when the address is outside the ring. */
 int dtv_hdmiaudio_position(uint64_t ring_phys, uint32_t src, uint32_t src_info);
+
+/* ---- The feed through the DMA (dtvhdmiaudio=3) ------------------------------------------------ */
+
+/*
+ * The DMA loops over its ring for as long as the audio block is up; what the ring holds is
+ * silence but for the frames between the DMA and a write cursor ahead of it.  One step, every few
+ * milliseconds, clears what the DMA has read and copies what the plug-in wrote, so a step that
+ * comes late leaves silence and never plays old sound again.  The leads are in frames: a stream
+ * starts, or starts again after a gap, DTV_HDMIAUDIO_FEED_START ahead of the DMA (the ring's
+ * header has it); MIN is the least a frame is written ahead, more than the DMA reads in advance (64
+ * frames, m27-hw-93); LEAD is the most.
+ */
+#define DTV_HDMIAUDIO_FEED_MIN 240u
+#define DTV_HDMIAUDIO_FEED_LEAD 4096u
+#define DTV_HDMIAUDIO_FEED_KEEP 64u /* frames behind the DMA not cleared yet */
+/* A position this little behind the last one is held, not taken for a whole turn of the ring: a
+ * precaution, none was seen in 40 s of sound (m27-hw-108). */
+#define DTV_HDMIAUDIO_FEED_BACK 512u
+
+/* The counters are frames since the ring's slot 0, never wrapped: slot = counter mod the ring,
+ * whose 64 blocks of 192 keep the channel status right at any slot. */
+struct dtv_hdmiaudio_feed {
+	uint64_t played;  /* where the DMA is */
+	uint64_t written; /* the next frame to write */
+	uint64_t cleared; /* the next frame to make silent again */
+	bool dry;	  /* no sound is queued: the next one starts a stream */
+};
+
+struct dtv_hdmiaudio_feed_step {
+	uint32_t advance; /* frames the DMA read since the last step */
+	uint32_t fed;	  /* frames taken from the shared ring */
+	uint32_t silence; /* frames skipped by the cursor: silence between two sounds */
+	bool underrun;	  /* the sound queued ran out in this step */
+	bool back;	  /* the position was behind the last one: held */
+};
+
+/* The whole ring silent: before the DMA starts, and when a feed stops. */
+void dtv_hdmiaudio_feed_silence(uint32_t *ring, uint8_t iec_code);
+
+/* A feed begins with the DMA at frame `position` of a silent ring. */
+void dtv_hdmiaudio_feed_begin(struct dtv_hdmiaudio_feed *f, uint32_t position);
+
+/* One step, the DMA at `position` (dtv_hdmiaudio_position); less than a turn of the
+ * ring may pass between two.  `frames` is the shared ring's own capacity (dtv_hdmiaudio_ring_get). */
+void dtv_hdmiaudio_feed_step(struct dtv_hdmiaudio_feed *f, struct dtv_hdmiaudio_feed_step *out,
+			     uint32_t *ring, struct dtv_hdmiaudio_ring_header *share,
+			     uint32_t frames, uint32_t position, uint8_t iec_code);
 
 /* ---- The sequence -----------------------------------------------------------------------------
  */

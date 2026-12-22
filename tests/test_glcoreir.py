@@ -69,6 +69,7 @@ DRYRUN_CANDIDATES = [
     Path.home() / "dev" / "darwin-pi5" / "build" / "gpu" / "host-v3d" / "v3d-dryrun",
 ]
 
+NO_CONTEXT = 77  # glcoreir_host.m: this machine makes no legacy OpenGL context
 PROGRAMS = ("ff", "glsl120")
 CONVERSIONS = [(prog, stage) for prog in PROGRAMS for stage in ("vertex", "fragment")]
 
@@ -151,6 +152,8 @@ def captured(host: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, 
     """Draw both programs on this Mac and capture the blobs and the fragment plugin data."""
     out = tmp_path_factory.mktemp("glcap")
     done = run([str(host), "capture", str(out)])
+    if done.returncode == NO_CONTEXT:
+        pytest.skip("no accelerated OpenGL context on this machine (a CI runner has no GPU)")
     assert done.returncode == 0, done.stdout + done.stderr
     files: dict[str, dict[str, Path]] = {prog: {} for prog in PROGRAMS}
     for line in done.stdout.splitlines():

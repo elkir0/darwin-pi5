@@ -49,6 +49,7 @@
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
 #include "nir_format_convert.h"
+#include "air_specialize.h"
 #include "nir_air.h"
 #include "nir_serialize.h"
 
@@ -111,9 +112,12 @@
  * is 52; 64 covers it with room and stays inside one cache line.
  *
  * RWA_CONFIG_MAX_VARIANTS: the most variants one pipeline keeps. Past it the least
- * recently used is released (release_stage_cso); 64 is what the stand-in lines allow a
- * device (RWA_STANDIN_LINES), and a pipeline that has needed 64 configurations is one
- * whose configurations do not repeat.
+ * recently used is released (release_stage_cso). A CSS animation of 24 rotating boxes that
+ * overlap makes more than 300 combinations of layers, and they come back: 64 threw each away
+ * before its turn came again. Each takes about 125 KB of a V3D process (measured over 1,000
+ * configurations on the Mac): 96 bytes here, and for the rest the NIR the driver keeps, whose
+ * allocator takes 32 KB for each size of object however few there are. RWA_CONFIG_BUCKETS, a
+ * power of two, is the size of the hash they are found through.
  *
  * RWA_CONFIG_MIN_INSTRUCTIONS: the smallest NIR instruction count a stage must have for
  * a variant to be worth making. CoreAnimation's generic shader is 45,000 instructions
@@ -124,8 +128,11 @@
  * compiled whole, as before.
  */
 #define RWA_CONFIG_MAX_SIZE 64
-#define RWA_CONFIG_MAX_VARIANTS 64
+#define RWA_CONFIG_MAX_VARIANTS 512
+#define RWA_CONFIG_BUCKETS 1024
 #define RWA_CONFIG_MIN_INSTRUCTIONS 4000
+/* (the variants said in Mesa's log, one line each, a process: dtvmetal_varlog=1 says all) */
+#define RWA_CONFIG_LOG_LINES 64
 
 /* The kinds of stand-in texture the V3D screen binds at a unit a draw leaves empty
  * (standin_view): a shape, whether it is an array, and the base type the shader reads
@@ -8728,6 +8735,23 @@ air_to_nir_kept(void *mem_ctx, const void *bitcode, size_t size, const char *ent
  * driver steals the NIR it is given, so what this library frees at destroy must be its
  * own copy and not the driver's.
  */
+/* One variant of a stage with a run-time configuration (config_make_variant). */
+struct rwa_config_variant {
+   uint8_t bytes[RWA_CONFIG_MAX_SIZE];   /* the configuration this variant was made from */
+   void *fs_cso;                         /* the compiled variant */
+   uint8_t sw_pair[RWA_MAX_TEXTURES];    /* softpipe's sampler pairing for it */
+   uint64_t last_used;                   /* the draw clock, for the LRU eviction */
+   uint32_t hash;                        /* of `bytes` */
+   int16_t next;                         /* the next one in its bucket, or -1 */
+};
+
+/* A pipeline's variants, found by the hash of their bytes. In use: the first `count`. */
+struct rwa_config_table {
+   unsigned count;
+   int16_t buckets[RWA_CONFIG_BUCKETS];  /* each one's first variant, or -1 */
+   struct rwa_config_variant variants[RWA_CONFIG_MAX_VARIANTS];
+};
+
 struct rwa_render {
    struct rwa_device *device;
    void *mem_ctx;
@@ -8785,17 +8809,18 @@ struct rwa_render {
     * without it. */
    blake3_hash config_base_hash;
 #endif
+   unsigned config_instrs;       /* the kept NIR's instructions */
    unsigned config_size;         /* the size of config_buffer, 1..RWA_CONFIG_MAX_SIZE */
    unsigned config_index;        /* the Metal buffer index config_buffer is bound at */
-   struct rwa_config_variant {
-      uint8_t bytes[RWA_CONFIG_MAX_SIZE];   /* the configuration this variant was made from */
-      void *fs_cso;                          /* the compiled variant */
-      uint8_t sw_pair[RWA_MAX_TEXTURES];     /* softpipe's sampler pairing for it */
-      uint64_t last_used;                    /* the draw clock, for the LRU eviction */
-   } config_variants[RWA_CONFIG_MAX_VARIANTS];
-   unsigned config_variant_count;
+   struct air_specializer *config_spec;   /* what makes a variant from config_nir; or NULL */
+   struct rwa_config_table *config_table; /* the variants made so far (in config_ctx) */
    uint64_t config_clock;        /* incremented at each draw that looks for a variant */
    bool config_fallback_said;    /* whether the fallback was said once in Mesa's log */
+   bool config_slow_said;        /* whether a variant made the slow way was */
+   unsigned config_slow;         /* the variants air_specialize() refused */
+   char *config_log;             /* dtvmetal_varlog: the line of the variant just made, which
+                                  * waits for its first draw (config_log_flush); or NULL */
+   double config_log_ms;         /* its backend's time so far */
 
    /* the compiled state, made once: a render pipeline has a fixed shape, so unlike a
     * compute state there is no threadgroup size to recompile for
@@ -9105,13 +9130,16 @@ release_stage_cso(struct rwa_device *device, mesa_shader_stage stage, void *cso)
  * At the draw (config_variant_for), the configuration's bytes are read from the buffer
  * bound at the config's index (b->map plus the draw's offset, the way bind_stage finds
  * both), and a variant with the same bytes is looked for; one is made when there is
- * none: the kept NIR is cloned, the loads replaced by immediates (8-, 16- and 32-bit
- * loads, vectors, any constant offset inside the size), Mesa's optimisation passes run
- * until nothing changes -- the same passes the frontend runs after it folds function
- * constants, plus loop unrolling, because the generic shader's loops run over
- * `image_count` and over opcodes read from the configuration and only fold once those
- * loads are immediates -- and make_stage_cso compiles the result, whose cache then
- * shares equal variants between pipelines.
+ * none. air_specialize.c walks the kept NIR as those bytes make it run and copies only
+ * the few hundred instructions they reach; what it does not know how to follow, and a
+ * NaN, which the passes may answer in two ways, it refuses. The variant is then made the
+ * slow way, as each was before it: the whole kept NIR is cloned and the loads replaced by
+ * immediates (8-, 16- and 32-bit loads, vectors, any constant offset inside the size).
+ * Either way Mesa's optimisation passes run until nothing changes -- the same passes the
+ * frontend runs after it folds function constants, plus loop unrolling, because the
+ * generic shader's loops run over `image_count` and over opcodes read from the
+ * configuration and only fold once those loads are immediates -- and make_stage_cso
+ * compiles the result, whose cache then shares equal variants between pipelines.
  *
  * At most RWA_CONFIG_MAX_VARIANTS variants a pipeline; past that the least recently
  * used is released. When the buffer is not mapped, or a variant cannot be made, the
@@ -9124,6 +9152,44 @@ release_stage_cso(struct rwa_device *device, mesa_shader_stage stage, void *cso)
  * deserializes it instead of re-running the fold and the passes -- see the comment at
  * config_disk_cache. With no cache, nothing here changes.
  */
+
+/* Whether a switch of this part is on: `name`=1 in the environment (the Mac), or `arg` in the
+ * boot arguments. The callers read it once. */
+static bool
+config_switch(const char *name, const char *arg)
+{
+   if (debug_get_bool_option(name, false))
+      return true;
+#ifdef __APPLE__
+   char args[1024] = "";
+   size_t size = sizeof(args) - 1;
+   if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0)
+      return strstr(args, arg) != NULL;
+#endif
+   return false;
+}
+
+/* dtvmetal_varslow=1 (RWA_VARIANT_SLOW=1): make every variant as before air_specialize.c, by
+ * cloning the whole kept NIR and optimising the clone. To compare the two on the board. */
+static bool
+config_variant_slow(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = config_switch("RWA_VARIANT_SLOW", "dtvmetal_varslow=1");
+   return on == 1;
+}
+
+/* dtvmetal_varlog=1 (RWA_VARIANT_LOG=1): the line of each variant carries its configuration
+ * and the time of each part, and there is no limit to how many are said. */
+static bool
+config_variant_log(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = config_switch("RWA_VARIANT_LOG", "dtvmetal_varlog=1");
+   return on == 1;
+}
 
 static unsigned
 config_count_instrs(nir_shader *nir)
@@ -9199,6 +9265,19 @@ config_loads_are_constant(nir_shader *nir, unsigned config_index, unsigned confi
 static struct disk_cache *config_disk_cache(struct rwa_device *device);
 #endif
 
+/* Say once a pipeline that air_specialize.c did not make a variant, and why. */
+static void
+config_say_slow(struct rwa_render *render, const char *refused)
+{
+   if (render->config_slow_said)
+      return;
+   render->config_slow_said = true;
+   mesa_log(MESA_LOG_WARN, "libdtv-air",
+            "%s: a config variant is made from the whole shader, the slow way: %s",
+            render->finfo.entry_point ? render->finfo.entry_point : "the fragment function",
+            refused ? refused : "no reason given");
+}
+
 /* Whether the fragment stage has a run-time configuration, and if so keep a copy of
  * its NIR for making variants at the draw. Called from rwa_render_create where the
  * fragment stage would be compiled; returns true when the stage was KEPT (and nothing
@@ -9215,7 +9294,8 @@ config_stage_keep(struct rwa_render *render, nir_shader *fs)
    unsigned config_index = render->finfo.resources[ri].index;
    if (!config_loads_are_constant(fs, config_index, config_size))
       return false;
-   if (config_count_instrs(fs) <= RWA_CONFIG_MIN_INSTRUCTIONS)
+   unsigned instrs = config_count_instrs(fs);
+   if (instrs <= RWA_CONFIG_MIN_INSTRUCTIONS)
       return false;
    /* All the conditions hold: keep a copy of the NIR in its own context, and compile
     * nothing yet -- the variant is made at the first draw that binds a configuration.
@@ -9226,11 +9306,16 @@ config_stage_keep(struct rwa_render *render, nir_shader *fs)
    if (!render->config_ctx)
       return false;
    render->config_nir = nir_shader_clone(render->config_ctx, fs);
-   if (!render->config_nir) {
+   render->config_table = ralloc(render->config_ctx, struct rwa_config_table);
+   if (!render->config_nir || !render->config_table) {
       ralloc_free(render->config_ctx);
       render->config_ctx = NULL;
+      render->config_nir = NULL;
+      render->config_table = NULL;
       return false;
    }
+   render->config_table->count = 0;
+   memset(render->config_table->buckets, 0xff, sizeof(render->config_table->buckets));
 #ifdef GALLIUM_V3D
    /* The kept stage's identity for the disk cache's key, when the screen has a cache
     * to put variants in (config_variant_disk_key): the blake3 of its NIR as
@@ -9247,14 +9332,25 @@ config_stage_keep(struct rwa_render *render, nir_shader *fs)
          ralloc_free(render->config_ctx);
          render->config_ctx = NULL;
          render->config_nir = NULL;
+         render->config_table = NULL;
          return false;
       }
       _mesa_blake3_compute(b.data, b.size, render->config_base_hash);
       blob_finish(&b);
    }
 #endif
+   render->config_instrs = instrs;
    render->config_size = config_size;
    render->config_index = config_index;
+   /* What makes a variant without going through the whole of the kept NIR. A stage it does not
+    * take has its variants made the slow way, said once. */
+   if (!config_variant_slow()) {
+      const char *refused = NULL;
+      render->config_spec = air_specializer_create(render->config_ctx, render->config_nir,
+                                                   config_index, config_size, &refused);
+      if (!render->config_spec)
+         config_say_slow(render, refused);
+   }
    return true;
 }
 
@@ -9347,7 +9443,7 @@ config_optimize(nir_shader *nir)
 
 /* The version of what a variant is made of -- the fold and the passes above. Bumped
  * when either changes, so an older process's entry is not read as a new one. */
-#define RWA_CONFIG_CACHE_VERSION "rwa-config-variant-1"
+#define RWA_CONFIG_CACHE_VERSION "rwa-config-variant-2"
 
 /* The screen's disk cache, when it has one: v3d's, which v3d_disk_cache_init makes when
  * the cache is on (shader_cache_configure). NULL on a screen with no cache and while it
@@ -9360,16 +9456,8 @@ static bool
 config_variant_cache_on(void)
 {
    static int on = -1;
-   if (on < 0) {
-      bool want = debug_get_bool_option("RWA_VARIANT_CACHE", false);
-#ifdef __APPLE__
-      char args[1024] = "";
-      size_t size = sizeof(args) - 1;
-      if (!want && sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0)
-         want = strstr(args, "dtvmetal_varcache=1") != NULL;
-#endif
-      on = want ? 1 : 0;
-   }
+   if (on < 0)
+      on = config_switch("RWA_VARIANT_CACHE", "dtvmetal_varcache=1");
    return on == 1;
 }
 
@@ -9448,34 +9536,181 @@ config_variant_disk_store(struct disk_cache *cache, const cache_key key, const n
 }
 #endif
 
-/* Make a variant of the pipeline's fragment stage for one configuration: clone the kept
- * NIR, replace the config loads with immediates, optimise until nothing changes, and
- * compile. Returns the variant's slot, or NULL when the variant could not be made --
- * the caller then falls back to the whole generic shader. The slot's sw_pair is filled
- * by make_stage_cso on a software screen, and kept with the variant because it differs
- * from one variant to the next. */
+/* -- The table of the variants --
+ *
+ * A variant is found by the hash of its configuration's bytes: 512 of them compared one after
+ * the other would be 49 KB read at each draw. The variants in use are the first `count` slots,
+ * so one that goes leaves its place to the last. */
+
+static uint32_t
+config_hash(const struct rwa_render *render, const uint8_t *bytes)
+{
+   return _mesa_hash_data(bytes, render->config_size);
+}
+
+static struct rwa_config_variant *
+config_table_find(struct rwa_render *render, const uint8_t *bytes)
+{
+   struct rwa_config_table *table = render->config_table;
+   uint32_t hash = config_hash(render, bytes);
+   for (int i = table->buckets[hash % RWA_CONFIG_BUCKETS]; i >= 0; i = table->variants[i].next) {
+      struct rwa_config_variant *v = &table->variants[i];
+      if (v->hash == hash && memcmp(v->bytes, bytes, render->config_size) == 0)
+         return v;
+   }
+   return NULL;
+}
+
+/* The place in the table that names slot `i`: its bucket, or the variant before it there. */
+static int16_t *
+config_table_link(struct rwa_config_table *table, int i)
+{
+   int16_t *link = &table->buckets[table->variants[i].hash % RWA_CONFIG_BUCKETS];
+   while (*link != i)
+      link = &table->variants[*link].next;
+   return link;
+}
+
+/* Release the least recently used variant. */
+static void
+config_table_evict(struct rwa_render *render)
+{
+   struct rwa_config_table *table = render->config_table;
+   int lru = 0, last = (int)table->count - 1;
+   for (int i = 1; i <= last; i++)
+      if (table->variants[i].last_used < table->variants[lru].last_used)
+         lru = i;
+   release_stage_cso(render->device, MESA_SHADER_FRAGMENT, table->variants[lru].fs_cso);
+   *config_table_link(table, lru) = table->variants[lru].next;
+   if (lru != last) {
+      *config_table_link(table, last) = (int16_t)lru;
+      table->variants[lru] = table->variants[last];
+   }
+   table->count--;
+}
+
+/* Put a compiled variant in the table, which has room (config_make_variant). */
+static struct rwa_config_variant *
+config_table_add(struct rwa_render *render, const uint8_t *bytes, void *fs_cso,
+                 const uint8_t *sw_pair)
+{
+   struct rwa_config_table *table = render->config_table;
+   int i = (int)table->count++;
+   struct rwa_config_variant *v = &table->variants[i];
+   memset(v, 0, sizeof(*v));
+   memcpy(v->bytes, bytes, render->config_size);
+   memcpy(v->sw_pair, sw_pair, sizeof(v->sw_pair));
+   v->fs_cso = fs_cso;
+   v->last_used = ++render->config_clock;
+   v->hash = config_hash(render, bytes);
+   int16_t *bucket = &table->buckets[v->hash % RWA_CONFIG_BUCKETS];
+   v->next = *bucket;
+   *bucket = (int16_t)i;
+   return v;
+}
+
+/* -- What is said of a variant -- */
+
+/* Say the line of the last variant made, if it still waits (dtvmetal_varlog). The V3D compiles
+ * a stage at the first draw that has it, so the backend's time is only known after that draw:
+ * `draw_ms`, or negative when the variant never came to one. */
+static void
+config_log_flush(struct rwa_render *render, double draw_ms)
+{
+   if (!render->config_log)
+      return;
+   mesa_log(MESA_LOG_WARN, "libdtv-air", "%s, backend %.2f ms (%.2f in its first draw)",
+            render->config_log, render->config_log_ms + MAX2(draw_ms, 0.0), MAX2(draw_ms, 0.0));
+   ralloc_free(render->config_log);
+   render->config_log = NULL;
+}
+
+/* The line of a variant made or restored: the function, the variant's number and `what`. One
+ * for each of the first RWA_CONFIG_LOG_LINES of a process; with dtvmetal_varlog=1 one for each,
+ * with `parts` and the configuration's bytes, said after the variant's first draw. */
+static void
+config_log_variant(struct rwa_render *render, const uint8_t *bytes, const char *what,
+                   const char *parts, double backend_ms)
+{
+   static unsigned said;
+   const char *entry = render->finfo.entry_point ? render->finfo.entry_point
+                                                 : "the fragment function";
+   if (config_variant_log()) {
+      char hex[2 * RWA_CONFIG_MAX_SIZE + 1];
+      for (unsigned i = 0; i < render->config_size; i++)
+         snprintf(hex + 2 * i, 3, "%02x", bytes[i]);
+      render->config_log = ralloc_asprintf(render->config_ctx, "%s: config variant %u: %s; "
+                                           "config %s; %s", entry, render->config_table->count,
+                                           what, hex, parts);
+      render->config_log_ms = backend_ms;
+   } else if (said < RWA_CONFIG_LOG_LINES) {
+      said++;
+      mesa_log(MESA_LOG_WARN, "libdtv-air", "%s: config variant %u: %s", entry,
+               render->config_table->count, what);
+   }
+}
+
+/* The variant's NIR the slow way: a clone of the whole kept NIR with the configuration's loads
+ * folded. NULL when there is no memory for it. */
+static nir_shader *
+config_clone_and_fold(struct rwa_render *render, const uint8_t *bytes, void *mem)
+{
+   nir_shader *nir = nir_shader_clone(mem, render->config_nir);
+   if (!nir)
+      return NULL;
+   struct config_fold fold = { .bytes = bytes, .size = render->config_size,
+                               .index = render->config_index };
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, config_fold_load_ubo,
+            nir_metadata_control_flow, &fold);
+   return nir;
+}
+
+/* RWA_VARIANT_CHECK=1, in the environment only: make each variant both ways, and say whether
+ * the two are the same program. For the tests, on the Mac. */
+static bool
+config_variant_check(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = debug_get_bool_option("RWA_VARIANT_CHECK", false);
+   return on == 1;
+}
+
+static void
+config_check_variant(struct rwa_render *render, const uint8_t *bytes, const nir_shader *nir,
+                     void *mem)
+{
+   nir_shader *slow = config_clone_and_fold(render, bytes, mem);
+   if (!slow)
+      return;
+   unsigned instrs = config_optimize(slow);
+   bool same = air_same_shader(nir, slow);
+   mesa_log(MESA_LOG_WARN, "libdtv-air", "config variant check: %s, %u instructions the slow way",
+            same ? "same" : "DIFFERENT", instrs);
+}
+
+/* Make a variant of the pipeline's fragment stage for one configuration: the kept NIR as that
+ * configuration leaves it (air_specialize.c, or, when it refuses, the whole of it cloned and
+ * the config loads replaced with immediates), optimised until nothing changes, and compiled.
+ * Returns the variant's slot, or NULL when the variant could not be made -- the caller then
+ * falls back to the whole generic shader. The slot's sw_pair is filled by make_stage_cso on a
+ * software screen, and kept with the variant because it differs from one variant to the next. */
 static struct rwa_config_variant *
 config_make_variant(struct rwa_render *render, const uint8_t *bytes, char *why,
                     size_t why_size)
 {
    struct rwa_device *device = render->device;
    struct rwa_config_variant *v = NULL;
+   uint8_t sw_pair[RWA_MAX_TEXTURES] = { 0 };
+   char what[160], parts[256];
    /* dtvmetal_stats: the variant's whole making, from here to a successful return
     * (rwa_gpu_stats) -- two clock reads a compile are nothing beside it. A variant
     * that could not be made counts nothing, as a refused pipeline does. */
    uint64_t t_variant = cost_now_ns();
-   /* One line in Mesa's log for each variant made or restored, at most 64 a process. */
-   static unsigned said;
+   config_log_flush(render, -1.0);
 
-   /* Evict the least recently used when the table is full. */
-   if (render->config_variant_count == RWA_CONFIG_MAX_VARIANTS) {
-      unsigned lru = 0;
-      for (unsigned i = 1; i < render->config_variant_count; i++)
-         if (render->config_variants[i].last_used < render->config_variants[lru].last_used)
-            lru = i;
-      release_stage_cso(device, MESA_SHADER_FRAGMENT, render->config_variants[lru].fs_cso);
-      render->config_variants[lru] = render->config_variants[--render->config_variant_count];
-   }
+   if (render->config_table->count == RWA_CONFIG_MAX_VARIANTS)
+      config_table_evict(render);
 
    void *mem = ralloc_context(NULL);
    if (!mem)
@@ -9496,68 +9731,69 @@ config_make_variant(struct rwa_render *render, const uint8_t *bytes, char *why,
          nir_shader *kept = config_variant_disk_read(data, size, mem, device);
          free(data);
          if (kept) {
-            v = &render->config_variants[render->config_variant_count];
-            memset(v, 0, sizeof(*v));
-            memcpy(v->bytes, bytes, render->config_size);
-            v->fs_cso = make_stage_cso(device, kept, v->sw_pair, why, why_size);
-            if (v->fs_cso) {
-               v->last_used = ++render->config_clock;
-               render->config_variant_count++;
-               if (said < RWA_CONFIG_MAX_VARIANTS) {
-                  said++;
-                  mesa_log(MESA_LOG_WARN, "libdtv-air",
-                           "%s: config variant %u: restored from the disk cache in %.1f ms",
-                           render->finfo.entry_point ? render->finfo.entry_point
-                                                     : "the fragment function",
-                           render->config_variant_count,
-                           (double)(cost_now_ns() - t_variant) / 1000000.0);
-               }
+            double t0 = cost_now_ms();
+            void *cso = make_stage_cso(device, kept, sw_pair, why, why_size);
+            if (cso) {
+               v = config_table_add(render, bytes, cso, sw_pair);
+               double now = cost_now_ms();
+               snprintf(what, sizeof(what), "restored from the disk cache in %.1f ms",
+                        (double)(cost_now_ns() - t_variant) / 1000000.0);
+               snprintf(parts, sizeof(parts), "read %.2f ms",
+                        t0 - (double)t_variant / 1000000.0);
+               config_log_variant(render, bytes, what, parts, now - t0);
                goto out;
             }
             /* The restored NIR would not compile: make the variant fresh below, as if
              * the lookup had missed, and what compiles is stored over the bad entry. */
-            v = NULL;
          }
       }
    }
 #endif
 
-   nir_shader *nir = nir_shader_clone(mem, render->config_nir);
+   double t_start = cost_now_ms();
+   nir_shader *nir = NULL;
+   struct air_specialize_stats stats = { 0 };
+   const char *refused = config_variant_slow() ? "asked for" : "the stage was refused";
+   if (render->config_spec) {
+      nir = air_specialize(render->config_spec, mem, bytes, &stats, &refused);
+      if (!nir) {
+         render->config_slow++;
+         config_say_slow(render, refused);
+      }
+   }
+   bool slow = nir == NULL;
+   if (slow)
+      nir = config_clone_and_fold(render, bytes, mem);
    if (!nir)
       goto out;
-   unsigned before = config_count_instrs(nir);
-   struct config_fold fold = { .bytes = bytes, .size = render->config_size,
-                               .index = render->config_index };
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, config_fold_load_ubo,
-            nir_metadata_control_flow, &fold);
    double t0 = cost_now_ms();
    unsigned after = config_optimize(nir);
-   v = &render->config_variants[render->config_variant_count];
-   memset(v, 0, sizeof(*v));
-   memcpy(v->bytes, bytes, render->config_size);
-   v->fs_cso = make_stage_cso(device, nir, v->sw_pair, why, why_size);
-   if (!v->fs_cso) {
-      v = NULL;
+   double t_optimised = cost_now_ms();
+   if (!slow && config_variant_check())
+      config_check_variant(render, bytes, nir, mem);
+   double t_backend = cost_now_ms();
+   void *cso = make_stage_cso(device, nir, sw_pair, why, why_size);
+   if (!cso)
       goto out;
-   }
+   v = config_table_add(render, bytes, cso, sw_pair);
    /* (the screen's part too, where it compiles here and not at the draw) */
-   double ms = cost_now_ms() - t0;
+   double now = cost_now_ms();
 #ifdef GALLIUM_V3D
    /* Keep the finished NIR for a later process, under the key looked up above. */
    if (disk)
       config_variant_disk_store(disk, disk_key, nir);
 #endif
-   v->last_used = ++render->config_clock;
-   render->config_variant_count++;
    /* The made variant's own line: the function, the variant's number, the
     * milliseconds, the NIR instructions before and after. */
-   if (said < RWA_CONFIG_MAX_VARIANTS) {
-      said++;
-      mesa_log(MESA_LOG_WARN, "libdtv-air",
-               "%s: config variant %u: %.1f ms, %u NIR instructions before, %u after",
-               render->finfo.entry_point ? render->finfo.entry_point : "the fragment function",
-               render->config_variant_count, ms, before, after);
-   }
+   snprintf(what, sizeof(what), "%.1f ms, %u NIR instructions before, %u after", t_optimised - t0 + now - t_backend,
+            render->config_instrs, after);
+   if (slow)
+      snprintf(parts, sizeof(parts), "slow (%s, %u so far): clone and fold %.2f ms, optimise "
+               "%.2f ms", refused, render->config_slow, t0 - t_start, t_optimised - t0);
+   else
+      snprintf(parts, sizeof(parts), "%u walked, %u copied: evaluate %.2f ms, optimise %.2f ms",
+               stats.visited, stats.copied, t0 - t_start, t_optimised - t0);
+   config_log_variant(render, bytes, what, parts, now - t_backend);
 out:
    ralloc_free(mem);
    if (v != NULL) {
@@ -9609,12 +9845,10 @@ config_variant_for(struct rwa_render *render, const struct rwa_draw *draw, char 
    const uint8_t *bytes = (const uint8_t *)b->map + boffset;
    /* Look for a variant with the same bytes. */
    render->config_clock++;
-   for (unsigned i = 0; i < render->config_variant_count; i++) {
-      struct rwa_config_variant *v = &render->config_variants[i];
-      if (memcmp(v->bytes, bytes, render->config_size) == 0) {
-         v->last_used = render->config_clock;
-         return v;
-      }
+   struct rwa_config_variant *v = config_table_find(render, bytes);
+   if (v) {
+      v->last_used = render->config_clock;
+      return v;
    }
    return config_make_variant(render, bytes, why, why_size);
 }
@@ -11194,6 +11428,26 @@ rwa_render_times(const struct rwa_render *render, double ms[RWA_RENDER_TIMES])
       ms[i] = render ? render->times_ms[i] : 0;
 }
 
+int
+rwa_render_argument(const struct rwa_render *render, int fragment, unsigned i,
+                    struct rwa_argument *argument)
+{
+   const struct air_shader_info *info = fragment ? &render->finfo : &render->vinfo;
+   if (i >= info->num_resources)
+      return 0;
+   const struct air_resource *r = &info->resources[i];
+   *argument = (struct rwa_argument){
+      .name = r->name ? r->name : "",
+      .type = r->kind == AIR_RESOURCE_THREADGROUP_BUFFER ? 1 :
+              r->kind == AIR_RESOURCE_TEXTURE || r->kind == AIR_RESOURCE_IMAGE ? 2 :
+              r->kind == AIR_RESOURCE_SAMPLER ? 3 : 0,
+      .index = r->argbuf_set != ~0u || r->inline_sampler ? ~0u : r->index,
+      .size = r->size,
+      .active = !r->unused,
+   };
+   return 1;
+}
+
 void
 rwa_render_destroy(struct rwa_render *render)
 {
@@ -11217,12 +11471,11 @@ rwa_render_destroy(struct rwa_render *render)
    /* The variants of a stage with a run-time configuration, and the kept NIR they were
     * made from (config_stage_keep): each variant's compiled state is given back the way
     * the pipeline's own is, and the NIR's context is freed with the pipeline. */
-   for (unsigned i = 0; i < render->config_variant_count; i++) {
-      if (render->config_variants[i].fs_cso) {
-         pipe->bind_fs_state(pipe, NULL);
-         release_stage_cso(render->device, MESA_SHADER_FRAGMENT,
-                           render->config_variants[i].fs_cso);
-      }
+   config_log_flush(render, -1.0);
+   for (unsigned i = 0; render->config_table && i < render->config_table->count; i++) {
+      pipe->bind_fs_state(pipe, NULL);
+      release_stage_cso(render->device, MESA_SHADER_FRAGMENT,
+                        render->config_table->variants[i].fs_cso);
    }
    if (render->config_ctx)
       ralloc_free(render->config_ctx);
@@ -11975,7 +12228,10 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          pipe->begin_query(pipe, probe_q);
       if (probe_p)
          pipe->begin_query(pipe, probe_p);
+      double t_first_draw = render->config_log ? cost_now_ms() : 0.0;
       pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);
+      if (render->config_log)
+         config_log_flush(render, cost_now_ms() - t_first_draw);
       if (probe_p) {
          union pipe_query_result r;
          pipe->end_query(pipe, probe_p);

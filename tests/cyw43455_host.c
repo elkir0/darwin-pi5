@@ -3697,7 +3697,13 @@ static void scenario_threads(void)
 	station_bring_up();
 	__atomic_store_n(&others_stop, false, __ATOMIC_RELAXED);
 	for (uintptr_t i = 0; i < 2u; i++) CHECK(pthread_create(&t[i], NULL, other_thread, (void *)i) == 0);
-	station_passes(3000u);
+	/* 3000 passes at least, then as many as the other threads need: on a loaded machine the
+	 * scheduler may give them little of the first ones.  Bounded, so a thread that does nothing
+	 * still fails the counts below. */
+	for (unsigned round = 0; round < 40u; round++) {
+		station_passes(3000u);
+		if (link_now().joins > 5u && link_now().scans > 5u && link_now().leaves > 5u) break;
+	}
 	__atomic_store_n(&others_stop, true, __ATOMIC_RELAXED);
 	for (unsigned i = 0; i < 2u; i++) pthread_join(t[i], NULL);
 	CHECK(!__atomic_load_n(&others_torn, __ATOMIC_RELAXED));

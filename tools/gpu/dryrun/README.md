@@ -18,13 +18,17 @@ A fault of the MMU, the caches, the timing or our kernel driver is still seen on
 bash scripts/build-mesa.sh --host-v3d     # into build/gpu/host-v3d/
 NIR_DEBUG=novalidate V3D_DEBUG=cl build/gpu/host-v3d/v3d-dryrun \
     FILE.metallib VERTEX FRAGMENT \
-    [--constants-vertex "0=1 3=0"] [--constants-fragment "..."] [--format N] [--draws N]
+    [--constants-vertex "0=1 3=0"] [--constants-fragment "..."] [--format N] [--draws N] \
+    [--vary-config | --configs FILE]
 ```
 
 It draws a strip of 4 vertices, with a buffer, a texture and a sampler bound wherever one is
 wanted, and writes no file of its own.
 `--draws N` draws N times into the same target and waits once, as the Metal plug-in does for a
 command buffer; it prints how many jobs that made, each a load and a store of the whole target.
+`--configs FILE` makes one draw for each line of FILE, up to 64 bytes in hex, which the fragment
+stage's buffer 0 holds for that draw: the configurations a line of `dtvmetal_varlog=1` gives
+(`tools/gpu/air/README.md`) can be made again here.
 It exits 0 when the draw reached the fake kernel and passed its checks; otherwise 1, with a
 sentence on stderr.
 A stage that fetches `[[attribute(n)]]`s or takes an argument buffer is refused.

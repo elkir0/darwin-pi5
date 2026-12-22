@@ -5,6 +5,7 @@
  *
  * Usage: v3d-dryrun FILE.metallib VERTEX FRAGMENT [--constants-vertex "0=1 3=0"]
  *                   [--constants-fragment "..."] [--format N] [--draws N] [--vary-config]
+ *                   [--configs FILE]
  *
  * Exits 0 when the draw reached the kernel and passed its checks; otherwise 1, with a
  * sentence on stderr. Writes no file of its own (the disk cache, off unless
@@ -55,6 +56,8 @@
 #define MAX_TEXTURES 16u
 #define MAX_SAMPLERS 16u
 #define MAX_DRAWS 200u
+#define MAX_CONFIGS 4096u
+#define CONFIG_SIZE 64u
 
 /* The sizes of a .metallib's pieces (tools/gpu/air/air_metallib.c reads the same ones). */
 #define FAT_HEADER_SIZE 8u
@@ -78,6 +81,8 @@ static const char g_usage[] =
     "                                  stage's buffer 0 (byte k = i*31 + k*7 + 13, 64 bytes), so a\n"
     "                                  shader with a run-time configuration makes a different\n"
     "                                  variant at each draw\n"
+    "  --configs FILE                  one draw for each line of FILE, which is what the fragment\n"
+    "                                  stage's buffer 0 holds for it: up to 64 bytes in hex\n"
     "\n"
     "V3D_DEBUG=cl prints the command lists, V3D_DEBUG=shaderdb the cost of each shader.\n";
 
@@ -348,7 +353,7 @@ static bool register_constants(const struct stage *stage)
 /* 0 to go on, or the program's exit code plus one. */
 static int parse_command_line(int argc, char **argv, const char **path, struct stage *vertex,
 			      struct stage *fragment, unsigned *format, unsigned *draws,
-			      bool *vary_config)
+			      bool *vary_config, const char **configs)
 {
 	const char *names[3];
 	unsigned count = 0;
@@ -379,6 +384,8 @@ static int parse_command_line(int argc, char **argv, const char **path, struct s
 			vertex->constants = value;
 		} else if (!strcmp(arg, "--constants-fragment") && value) {
 			fragment->constants = value;
+		} else if (!strcmp(arg, "--configs") && value) {
+			*configs = value;
 		} else if (!strcmp(arg, "--format") && value) {
 			uint64_t number;
 			char *end;
@@ -412,6 +419,49 @@ static int parse_command_line(int argc, char **argv, const char **path, struct s
 	vertex->name = names[1];
 	fragment->name = names[2];
 	return 0;
+}
+
+/* The configurations of --configs: one for each line, CONFIG_SIZE bytes each, the ones a line
+ * does not give being zero. NULL, said, when the file is not that. */
+static uint8_t *read_configs(const char *path, unsigned *count)
+{
+	size_t size;
+	char *text = (char *)read_file(path, &size);
+	uint8_t *configs = text ? calloc(MAX_CONFIGS, CONFIG_SIZE) : NULL;
+	unsigned line = 0, digits = 0;
+
+	if (!configs)
+		goto fail;
+	for (size_t i = 0; i < size; i++) {
+		static const char hex[] = "0123456789abcdef";
+		const char *digit = text[i] ? strchr(hex, text[i]) : NULL;
+
+		if (text[i] == '\n' && digits > 0 && digits % 2 == 0) {
+			line++;
+			digits = 0;
+			continue;
+		}
+		if (!digit || digits == 2 * CONFIG_SIZE || line == MAX_CONFIGS) {
+			complain("%s: line %u is not up to %u bytes in hex, or is one too many",
+				 path, line + 1, CONFIG_SIZE);
+			goto fail;
+		}
+		configs[line * CONFIG_SIZE + digits / 2] |=
+		    (uint8_t)((digit - hex) << (digits % 2 ? 0 : 4));
+		digits++;
+	}
+	if (line == 0 || digits > 0) {
+		complain("%s: no line, or a last one that does not end", path);
+		goto fail;
+	}
+	free(text);
+	*count = line;
+	return configs;
+
+fail:
+	free(text);
+	free(configs);
+	return NULL;
 }
 
 /* --- The draw --- */
@@ -481,10 +531,11 @@ static bool make_buffers(struct rwa_device *device, unsigned count,
  * nothing is given back. With vary_config, each draw first writes its own pattern into the
  * fragment stage's buffer 0 -- the run-time configuration a CoreAnimation-like shader reads --
  * so that every draw makes a different variant; the fake kernel runs nothing, so no job is
- * reading the buffer while the processor writes it. */
+ * reading the buffer while the processor writes it. With `configs`, `draws` of them, what is
+ * written is the draw's own. */
 static bool draw(struct rwa_device *device, const struct stage *vertex,
 		 const struct stage *fragment, unsigned format, unsigned draws, bool vary_config,
-		 char *why, size_t why_size)
+		 const uint8_t *configs, char *why, size_t why_size)
 {
 	struct rwa_buffer *vertex_buffers[MAX_BUFFERS] = {0}, *fragment_buffers[MAX_BUFFERS] = {0};
 	struct rwa_texture *vertex_textures[MAX_TEXTURES] = {0};
@@ -559,6 +610,9 @@ static bool draw(struct rwa_device *device, const struct stage *vertex,
 			for (unsigned k = 0; k < 64; k++)
 				map[k] = (uint8_t)(i * 31 + k * 7 + 13);
 		}
+		if (configs && fragment_buffers[0])
+			memcpy(rwa_buffer_map(fragment_buffers[0]), configs + i * CONFIG_SIZE,
+			       CONFIG_SIZE);
 		if (rwa_render_draw(pipeline, &call, why, why_size) != 0)
 			return false;
 	}
@@ -570,13 +624,19 @@ int main(int argc, char **argv)
 	struct stage vertex = {0}, fragment = {0};
 	unsigned format = PIXEL_FORMAT_BGRA8_UNORM, draws = 1;
 	bool vary_config = false;
-	const char *path = NULL;
+	const char *path = NULL, *configs_path = NULL;
+	uint8_t *configs = NULL;
 	char why[512] = "";
 
 	int done = parse_command_line(argc, argv, &path, &vertex, &fragment, &format, &draws,
-				      &vary_config);
+				      &vary_config, &configs_path);
 	if (done)
 		return done - 1;
+	if (configs_path) {
+		configs = read_configs(configs_path, &draws);
+		if (!configs)
+			return 1;
+	}
 	if (!load_stages(path, &vertex, &fragment) || !register_constants(&vertex) ||
 	    !register_constants(&fragment))
 		return 1;
@@ -593,7 +653,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	bool drawn = draw(device, &vertex, &fragment, format, draws, vary_config, why, sizeof(why));
+	bool drawn =
+	    draw(device, &vertex, &fragment, format, draws, vary_config, configs, why, sizeof(why));
 	if (!drawn)
 		complain("%s", why);
 

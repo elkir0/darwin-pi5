@@ -323,9 +323,95 @@ out:
 	return air;
 }
 
+@implementation DtvGLAnswers
+/* Anything else the renderer asks is answered nil (zero) rather than raising: the full
+ * list of selectors it sends a reflection object or an argument is not written down, and an
+ * unrecognized selector here would take the window server down. */
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+	NSMethodSignature *signature = [super methodSignatureForSelector:aSelector];
+
+	if (signature == nil)
+		signature = [NSMethodSignature signatureWithObjCTypes:"@@:"];
+	return signature;
+}
+
+- (void)forwardInvocation:(NSInvocation *)invocation
+{
+	NSUInteger length = [[invocation methodSignature] methodReturnLength];
+
+	if (length > 0) {
+		void *zeros = calloc(1, length);
+		[invocation setReturnValue:zeros];
+		free(zeros);
+	}
+}
+
+@end
+
+@implementation DtvGLArgument {
+	NSString *_name;
+	NSUInteger _type, _index, _size;
+	BOOL _active;
+}
+
+- (instancetype)initWithName:(const char *)name type:(NSUInteger)type index:(NSUInteger)index
+			size:(NSUInteger)size active:(BOOL)active
+{
+	self = [super init];
+	if (self != nil) {
+		_name = [([NSString stringWithUTF8String:name] ?: @"") copy];
+		_type = type;
+		_index = index;
+		_size = size;
+		_active = active;
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[_name release];
+	[super dealloc];
+}
+
+- (NSString *)name
+{
+	return _name;
+}
+
+- (NSUInteger)type
+{
+	return _type;
+}
+
+- (NSUInteger)index
+{
+	return _index;
+}
+
+- (NSUInteger)bufferDataSize
+{
+	return _size;
+}
+
+- (BOOL)isActive
+{
+	return _active;
+}
+
+- (NSString *)description
+{
+	return [NSString stringWithFormat:@"%@:type%lu@%lu%s", _name, (unsigned long)_type,
+					  (unsigned long)_index, _active ? "" : "(unused)"];
+}
+@end
+
 @implementation DtvGLCoreIRReflection {
 	NSData *_vertexReturn;
 	NSData *_fragmentReturn;
+	NSArray *_vertexArguments;
+	NSArray *_fragmentArguments;
 }
 
 - (instancetype)initWithVertexPluginReturnData:(NSData *)vertexReturn
@@ -343,7 +429,27 @@ out:
 {
 	[_vertexReturn release];
 	[_fragmentReturn release];
+	[_vertexArguments release];
+	[_fragmentArguments release];
 	[super dealloc];
+}
+
+- (void)setVertexArguments:(NSArray *)vertex fragmentArguments:(NSArray *)fragment
+{
+	[_vertexArguments autorelease];
+	_vertexArguments = [vertex copy];
+	[_fragmentArguments autorelease];
+	_fragmentArguments = [fragment copy];
+}
+
+- (NSArray *)vertexArguments
+{
+	return _vertexArguments;
+}
+
+- (NSArray *)fragmentArguments
+{
+	return _fragmentArguments;
 }
 
 /* The selectors gldDictionaryFromPluginReturnData asks for (gl-re/NOTES.md): the
@@ -370,29 +476,6 @@ out:
 	    aSelector == @selector(vertexPluginReturnData))
 		return YES;
 	return [super respondsToSelector:aSelector];
-}
-
-/* Anything else the renderer asks is answered nil (zero) rather than raising: the full
- * list of selectors it sends a reflection object is not written down, and an
- * unrecognized selector here would take the window server down. */
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
-{
-	NSMethodSignature *signature = [super methodSignatureForSelector:aSelector];
-
-	if (signature == nil)
-		signature = [NSMethodSignature signatureWithObjCTypes:"@@:"];
-	return signature;
-}
-
-- (void)forwardInvocation:(NSInvocation *)invocation
-{
-	NSUInteger length = [[invocation methodSignature] methodReturnLength];
-
-	if (length > 0) {
-		void *zeros = calloc(1, length);
-		[invocation setReturnValue:zeros];
-		free(zeros);
-	}
 }
 
 @end

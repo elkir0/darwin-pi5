@@ -41,7 +41,10 @@
 #include <string.h>
 #include <sys/proc.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 
+#include "DtvHvsScale.h"
+#include "dtv_modes.h"
 #include "DtvIOSurface.h" /* class IOSurface, declared with Apple's mangled names */
 
 /* --- Apple types we call, declared minimally -------------------------------------------
@@ -133,6 +136,7 @@ enum {
 	 * layer 1's surface; a NULL surface hides the cursor (kc-vma2-27.2.1.bin, 0xfffffe00086ab134,
 	 * the same offsets yzddMr6's port reads in 27.0.1).  Read by dtvfbcursor only. */
 	kSwap_Surface1      = 0xb88,
+	kSwap_Layer0Dest    = 0x51, /* layer 0's: x, y, width, height */
 	kSwap_Layer1X       = 0x61,
 	kSwap_Layer1Y       = 0x65,
 	/* TAILQ link on the swap queue (tqe_next, tqe_prev): AppleParavirtDisplay::
@@ -189,6 +193,8 @@ class DtvMobileFramebuffer;
 /* The retire timer's action (on the family's work loop) and the layer 0 present. */
 void dtvRetireAction(OSObject *owner, IOTimerEventSource *sender);
 void dtvPresent(IOSurface *surface);
+/* dtvfbmodes: the HVS scaled to the size of the picture about to be presented. */
+void dtvModesFollow(const uint8_t *req, IOSurface *surface);
 /* Arm the retire timer for a frame whose swap was taken at takenAt. */
 void dtvArmRetire(uint64_t takenAt);
 /* dtvfbcost: ticks of mach_absolute_time() in microseconds, and the line. */
@@ -196,6 +202,11 @@ uint64_t dtvCostMicros(uint64_t ticks);
 void dtvCostSay(void);
 /* Announce the one 1280x800 mode and the display attributes (called from start_hardware). */
 void dtvAnnounceDisplayMode(DtvMobileFramebuffer *display);
+/* dtvfbmodes: the modes read from the boot arguments, a switch, and the test of the plane. */
+void dtvModesStart(void);
+IOReturn dtvModesSwitchGated(OSObject *owner, void *mode, void *, void *, void *);
+void dtvModesTestSchedule(DtvMobileFramebuffer *display);
+void dtvModesStop(void);
 /* The swap engine's pieces shared by both forms of swap_begin_gated, and dtvswapexact's. */
 bool dtvCleanQueue(DtvMobileFramebuffer *self);
 uint8_t *dtvTakeHead(DtvMobileFramebuffer *self);
@@ -257,6 +268,32 @@ bool gHaveConsole;
 IOMemoryDescriptor *gConsoleDesc;
 IOMemoryMap *gConsoleMap;
 IOTimerEventSource *gRetireTimer;
+
+/* The mode WindowServer composes at: the console's size, always, without dtvfbmodes=1.  Frames
+ * are written to the top-left gActiveW x gActiveH of the console frame, at its own pitch. */
+uint32_t gActiveW, gActiveH;
+
+/* dtvfbmodes=1 (it needs dtvfbmode=1): several modes on one HDMI signal.  The table is
+ * dtv_modes.c's; a mode smaller than the console is scaled to the panel by the HVS
+ * (dtvHvsScale), and the console's own mode is the firmware's display list, untouched.
+ *
+ * Locking: the family's work loop.  Everything that presents (swap_begin_gated, the retire
+ * timer, so dtvPresent and the cursor) runs with its gate held, and dtvPresent holds it until the
+ * copy is done, the GPU's included.  A switch runs through IOWorkLoop::runAction, which takes the
+ * same recursive gate: no frame is being copied while the mode changes, and no frame sees half
+ * of a change.  It sleeps with the gate held, two frames as a rule and 200 ms at most. */
+bool gModesOn;
+struct dtv_modes gModes;
+uint32_t gActiveID;
+bool gModesTesting;              /* dtvfbmodes_test has the plane: WindowServer waits */
+uint32_t gModesTestID;           /* dtvfbmodes_test=ID, 0 = no test */
+thread_call_t gModesTestCall;
+volatile bool gModesTestStop;
+/* The rectangle of the panel macOS drew the last picture for (unaligned in the request), and the
+ * size the HVS refused last. */
+struct { int32_t x, y; uint32_t w, h; } gPictureRect;
+uint32_t gRefusedW, gRefusedH;
+enum { kModesTestAtMs = 60000, kModesTestHoldMs = 5000, kModesTestRestores = 3 };
 
 /* The two power states registered with registerPowerDriver(), as APD does: off, on. */
 IOPMPowerState gDtvPowerStates[2] = {
@@ -373,10 +410,10 @@ uint64_t gAccessibilityMatrix[3][3];
 uint64_t gAccessibilityFunction;
 uint32_t gAccessibilityLayer;
 
-/* The IOAV element objects of the one announced mode, kept retained for the display's
- * lifetime as APD keeps them in its fields (L9b). */
+/* The IOAV element objects of the announced mode (of each with dtvfbmodes=1), kept retained for
+ * the display's lifetime as APD keeps them in its fields (L9b). */
 IOAVVideoColorElement *gColorElement;
-IOAVVideoTimingElement *gTimingElement;
+IOAVVideoTimingElement *gTimingElement[DTV_MODES_MAX];
 OSArray *gColorObjs;
 
 /* The EDID of our panel, published as IODisplayEDID with dtvfbuuid=2 (night lot A, Q182): an
@@ -903,8 +940,23 @@ DtvMobileFramebuffer::__kexthdr_slot_291(uint64_t a1, uint64_t a2, uint64_t, uin
 	 * We announce exactly one mode in start_hardware (timing ID 0, colour ID 0), so accept
 	 * (0, 0) and refuse the rest as APD does with an unknown ID (0xe00002bc).  APD 27's
 	 * createDisplayAttributes calls this slot with the IDs it gave its own elements; the IDs
-	 * are only keys, so ours stay 0. */
+	 * are only keys, so ours stay 0.  With dtvfbmodes=1 there are several timings. */
 	logSlotCall(kSlot291, 291, "set_digital_out_mode", a1, a2);
+	if (gModesOn) {
+		/* dtvfbmodes=1: the mode of that timing ID, switched under the family's gate. */
+		const struct dtv_mode *mode = dtv_modes_asked(&gModes, a1, a2);
+		if (mode == nullptr) {
+			IOLog("dtvfbmodes: set_digital_out_mode(%#llx, %#llx): no such mode\n",
+			    (unsigned long long)a1, (unsigned long long)a2);
+			return 0xe00002bc;
+		}
+		IOWorkLoop *loop = getWorkLoop();
+		if (loop == nullptr) {
+			return (uint64_t)(uint32_t)kIOReturnNotReady;
+		}
+		return (uint64_t)(uint32_t)loop->runAction(&dtvModesSwitchGated, this,
+		    const_cast<struct dtv_mode *>(mode));
+	}
 	if (a1 == 0 && a2 == 0) {
 		return 0;
 	}
@@ -980,7 +1032,7 @@ DtvMobileFramebuffer::__kexthdr_slot_363(uint64_t a1, uint64_t a2, uint64_t, uin
 	/* slot 363, IOMobileFramebufferLegacy::display_width() const (kc-vma2-27.2.1.bin, the
 	 * inline reads kFB_DisplayWidth; 13.5's slot 349) */
 	logSlotCall(kSlot363, 363, "display_width", a1, a2);
-	return gHaveConsole ? gConsoleVideo.v_width : 0;
+	return gHaveConsole ? gActiveW : 0;
 }
 
 uint64_t
@@ -990,7 +1042,7 @@ DtvMobileFramebuffer::__kexthdr_slot_364(uint64_t a1, uint64_t a2, uint64_t, uin
 	/* slot 364, IOMobileFramebufferLegacy::display_height() const (kc-vma2-27.2.1.bin, the
 	 * inline reads kFB_DisplayHeight; 13.5's slot 350) */
 	logSlotCall(kSlot364, 364, "display_height", a1, a2);
-	return gHaveConsole ? gConsoleVideo.v_height : 0;
+	return gHaveConsole ? gActiveH : 0;
 }
 
 uint64_t
@@ -1001,10 +1053,10 @@ DtvMobileFramebuffer::__kexthdr_slot_365(uint64_t a1, uint64_t a2, uint64_t, uin
 	 * (kc-vma2-27.2.1.bin, the inline stores both fields, NULL-checked; 13.5's slot 351) */
 	logSlotCall(kSlot365, 365, "get_display_size", a1, a2);
 	if (a1) {
-		*(unsigned *)a1 = gHaveConsole ? (unsigned)gConsoleVideo.v_width : 0;
+		*(unsigned *)a1 = gHaveConsole ? (unsigned)gActiveW : 0;
 	}
 	if (a2) {
-		*(unsigned *)a2 = gHaveConsole ? (unsigned)gConsoleVideo.v_height : 0;
+		*(unsigned *)a2 = gHaveConsole ? (unsigned)gActiveH : 0;
 	}
 	return 0;
 }
@@ -1148,33 +1200,48 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 	 * APD's createTimingElementWithDimensionsAndRate (kc-vma2-27.2.1.bin).  The 0x50-byte
 	 * timing data is zeroed (0x60 here); width +0x08, height +0x28, refresh 16.16 +0x38, and,
 	 * new in APD 27 (APD 13.5 left it 0), height x refresh at +0x18 (the line rate, in the
-	 * refresh's 16.16 unit: 800 x 60 << 16 fits in 32 bits). */
-	uint8_t data[0x60] = {};
-	*(uint32_t *)(data + 0x08) = modeW;
-	*(uint32_t *)(data + 0x18) = modeH * (60u << 16);
-	*(uint32_t *)(data + 0x28) = modeH;
-	*(uint32_t *)(data + 0x38) = 60u << 16;
-	IOAVVideoTimingElement *t = IOAVVideoTimingElement::withData(
-	    (const IOAVVideoTimingData *)data, (IOAVStandardType)2, (IOAVVideoTimingStandard)4);
-	if (t == nullptr) {
-		IOLog("DtvMobileFramebuffer: IOAVVideoTimingElement::withData failed\n");
-		return;
-	}
-	*(uint64_t *)((uint8_t *)t + 0x10) = 0; /* ID */
-	*(uint32_t *)((uint8_t *)t + 0x18) = 1; /* Score */
-	t->setColorElements(gColorObjs); /* must come before copyProperties (L9b) */
-	gTimingElement = t;
-	OSDictionary *tprops = t->copyProperties();
-	OSArray *timingElements = OSArray::withCapacity(1);
-	if (timingElements != nullptr) {
+	 * refresh's 16.16 unit: 800 x 60 << 16 fits in 32 bits).  With dtvfbmodes=1, one such
+	 * element for each mode of the table, the console's first, its ID 0 and its Score the
+	 * highest. */
+	uint32_t modeCount = gModesOn ? gModes.count : 1;
+	OSArray *timingElements = OSArray::withCapacity(modeCount);
+	for (uint32_t i = 0; i < modeCount; i++) {
+		struct dtv_mode mode = { 0, modeW, modeH, 1 };
+		if (gModesOn) {
+			mode = gModes.mode[i];
+		}
+		uint8_t data[0x60] = {};
+		*(uint32_t *)(data + 0x08) = mode.width;
+		*(uint32_t *)(data + 0x18) = mode.height * (60u << 16);
+		*(uint32_t *)(data + 0x28) = mode.height;
+		*(uint32_t *)(data + 0x38) = 60u << 16;
+		IOAVVideoTimingElement *t = IOAVVideoTimingElement::withData(
+		    (const IOAVVideoTimingData *)data, (IOAVStandardType)2, (IOAVVideoTimingStandard)4);
+		if (t == nullptr) {
+			IOLog("DtvMobileFramebuffer: IOAVVideoTimingElement::withData failed\n");
+			if (i != 0) {
+				continue; /* one mode less; the console's is there */
+			}
+			if (timingElements != nullptr) {
+				timingElements->release();
+			}
+			return;
+		}
+		*(uint64_t *)((uint8_t *)t + 0x10) = mode.id; /* ID */
+		*(uint32_t *)((uint8_t *)t + 0x18) = mode.score; /* Score */
+		t->setColorElements(gColorObjs); /* must come before copyProperties (L9b) */
+		gTimingElement[i] = t;
+		OSDictionary *tprops = t->copyProperties();
 		if (tprops != nullptr) {
-			timingElements->setObject(0, tprops);
+			if (timingElements != nullptr) {
+				timingElements->setObject(tprops);
+			}
 			tprops->release();
 		}
+	}
+	if (timingElements != nullptr) {
 		self->setProperty("TimingElements", timingElements);
 		timingElements->release();
-	} else if (tprops != nullptr) {
-		tprops->release();
 	}
 	/* The mode properties: DisplayWidth / DisplayHeight 32-bit, DPTimingModeId 64-bit. */
 	dtvSetNumberProp(self, "DisplayWidth", modeW, 32);
@@ -1290,6 +1357,8 @@ DtvMobileFramebuffer::__kexthdr_slot_409(uint64_t a1, uint64_t a2, uint64_t, uin
 	 * these, kc-vma2-27.2.1.bin; the family's swap_submit reads them too). */
 	*(uint32_t *)((uint8_t *)this + kFB_DisplayWidth) = (uint32_t)video.v_width;
 	*(uint32_t *)((uint8_t *)this + kFB_DisplayHeight) = (uint32_t)video.v_height;
+	gActiveW = (uint32_t)video.v_width;
+	gActiveH = (uint32_t)video.v_height;
 	/* dtvswapexact (night lot A), off by default: 1 aligns the completion on APD's, 2 only
 	 * measures; any other value leaves the engine as it was. */
 	uint32_t swapExact = 0;
@@ -1376,8 +1445,10 @@ DtvMobileFramebuffer::__kexthdr_slot_409(uint64_t a1, uint64_t a2, uint64_t, uin
 	 * APD's createDisplayAttributes() then hotPlug_notify(1) (slot 382) do: this runs before
 	 * registerService(), so the properties exist when WindowServer matches, and
 	 * hotPlug_notify writes this+0x1dc0 = 1, which get_digital_out_state (292) returns. */
+	dtvModesStart();
 	dtvAnnounceDisplayMode(this);
 	dtv_iomfb_hotPlug_notify(this, 1); /* IOMobileFramebufferLegacy::hotPlug_notify(1) */
+	dtvModesTestSchedule(this);
 	return 1;
 }
 
@@ -1396,6 +1467,7 @@ DtvMobileFramebuffer::__kexthdr_slot_410(uint64_t a1, uint64_t a2, uint64_t, uin
 		gRetireTimer = nullptr;
 	}
 	gPresentedSwap = nullptr;
+	dtvModesStop();
 	if (gConsoleMap != nullptr) {
 		gConsoleMap->release();
 		gConsoleMap = nullptr;
@@ -1458,6 +1530,7 @@ DtvMobileFramebuffer::__kexthdr_slot_411(uint64_t a1, uint64_t a2, uint64_t, uin
 	IOSurface *surface = *(IOSurface **)(req + kSwap_Surface0);
 	uint64_t takenAt = mach_absolute_time();
 	if ((layerMask & 1) != 0 && surface != nullptr) {
+		dtvModesFollow(req, surface);
 		dtvPresent(surface);
 	}
 	if (gSwapExact != 0) {
@@ -1760,6 +1833,9 @@ dtvSwapBeginExact(DtvMobileFramebuffer *self)
 		}
 		uint32_t layerMask = *(uint32_t *)(req + kSwap_LayerMask);
 		IOSurface *surface = *(IOSurface **)(req + kSwap_Surface0);
+		if ((layerMask & 1) != 0 && surface != nullptr) {
+			dtvModesFollow(req, surface); /* before the cursor, placed in the picture */
+		}
 		bool cursorChanged = gFbCursor && dtvCursorNote(req, layerMask);
 		if ((layerMask & 1) != 0 && surface != nullptr) {
 			uint64_t takenAt = mach_absolute_time();
@@ -1898,10 +1974,11 @@ dtvPresent(IOSurface *surface)
 	if (!gHaveConsole || gConsoleMap == nullptr) {
 		return;
 	}
-	uint64_t copyWidth = surfaceWidth < gConsoleVideo.v_width ? surfaceWidth
-	                                                          : gConsoleVideo.v_width;
-	uint64_t copyHeight = surfaceHeight < gConsoleVideo.v_height ? surfaceHeight
-	                                                             : gConsoleVideo.v_height;
+	/* Clipped to the active mode, which is never larger than the console: a late frame of the
+	 * mode just left (dtvfbmodes=1) shows its top-left corner until the next one, and nothing
+	 * is written outside of what the panel shows. */
+	uint64_t copyWidth = surfaceWidth < gActiveW ? surfaceWidth : gActiveW;
+	uint64_t copyHeight = surfaceHeight < gActiveH ? surfaceHeight : gActiveH;
 	if (copyWidth == 0 || copyHeight == 0) {
 		return;
 	}
@@ -1987,17 +2064,19 @@ dtvPresent(IOSurface *surface)
 	gLastUnlockSeed = unlockSeed;
 	gLastSampleSum = sampleSum;
 	uint64_t tGrid = mach_absolute_time();
-	/* dtvfbgpu=1: a BGRA frame of exactly the console's size, copied by the GPU's TFU.  The
+	/* dtvfbgpu=1: a BGRA frame of exactly the active mode's size, copied by the GPU's TFU: the
+	 * kernel takes any size up to the console's and writes it to the console frame's top-left at
+	 * the console's own pitch (DtvV3D::present), which is where a smaller mode goes.  The
 	 * kernel takes the surface's descriptor, not the map, and holds the surface wired for
 	 * its call: so the map, which only the sampling above needed, is released first, and the
-	 * copy runs without a kernel mapping of the 8 MB.  (A surface smaller than the console,
+	 * copy runs without a kernel mapping of the 8 MB.  (A surface of another size than the mode,
 	 * or of another format, keeps the processor's copy below: the kernel copies a whole
 	 * frame from its first texel.) */
 	bool gpuDone = false;
 	int gpuErr = 0;
 	uint64_t gpuClean = 0, gpuWait = 0, gpuCopy = 0;
 	if (gFbGpu != 0 && format == 0x42475241u /* 'BGRA' */ &&
-	    surfaceWidth == gConsoleVideo.v_width && surfaceHeight == gConsoleVideo.v_height) {
+	    surfaceWidth >= gActiveW && surfaceHeight >= gActiveH) {
 		map->release();
 		map = nullptr;
 		gpuErr = dtv_v3d_present(desc, baseOffset, (uint32_t)bytesPerRow,
@@ -2169,6 +2248,12 @@ dtvCursorNote(const uint8_t *req, uint32_t layerMask)
 	int32_t y = 0;
 	memcpy(&x, req + kSwap_Layer1X, sizeof(x));
 	memcpy(&y, req + kSwap_Layer1Y, sizeof(y));
+	if (gActiveW != (uint32_t)gConsoleVideo.v_width || gActiveH != (uint32_t)gConsoleVideo.v_height) {
+		/* The origin is the panel's; the image is drawn in the picture, which the HVS scales,
+		 * the cursor with it. */
+		x = dtv_modes_to_picture(x, gPictureRect.x, gPictureRect.w, gActiveW);
+		y = dtv_modes_to_picture(y, gPictureRect.y, gPictureRect.h, gActiveH);
+	}
 	uint32_t id = surface->getSurfaceID();
 	uint32_t lockSeed = surface->getLockSeed();
 	uint32_t unlockSeed = surface->getUnlockSeed();
@@ -2221,7 +2306,7 @@ dtvCursorErase(void)
 	gCursorSaveValid = false;
 }
 
-/* Blend the cursor image over the console at macOS's position, clipped to the frame, keeping
+/* Blend the cursor image over the console at macOS's position, clipped to the mode, keeping
  * the pixels it covers: premultiplied source over, d = s + d * (255 - a) / 255 per channel. */
 void
 dtvCursorDraw(void)
@@ -2233,11 +2318,11 @@ dtvCursorDraw(void)
 	int64_t y0 = gCursorY < 0 ? 0 : gCursorY;
 	int64_t x1 = (int64_t)gCursorX + gCursorW;
 	int64_t y1 = (int64_t)gCursorY + gCursorH;
-	if (x1 > (int64_t)gConsoleVideo.v_width) {
-		x1 = (int64_t)gConsoleVideo.v_width;
+	if (x1 > (int64_t)gActiveW) {
+		x1 = (int64_t)gActiveW;
 	}
-	if (y1 > (int64_t)gConsoleVideo.v_height) {
-		y1 = (int64_t)gConsoleVideo.v_height;
+	if (y1 > (int64_t)gActiveH) {
+		y1 = (int64_t)gActiveH;
 	}
 	if (x0 >= x1 || y0 >= y1) {
 		return;
@@ -2289,6 +2374,258 @@ dtvCursorShow(bool frameCopied, bool cursorChanged)
 		dtvCursorErase();
 		dtvCursorDraw();
 	}
+}
+
+/* --- dtvfbmodes: several modes on one signal ---------------------------------------------- */
+
+/* The modes, before they are announced.  dtvfbmodes=1 without dtvfbmode=1 changes nothing: the
+ * mode announced then is not the console's, and there is nothing to scale from. */
+void
+dtvModesStart(void)
+{
+	uint32_t modes = 0;
+	int fbmode = 0;
+
+	if (!PE_parse_boot_argn("dtvfbmodes", &modes, sizeof(modes)) || modes != 1) {
+		return;
+	}
+	if (!PE_parse_boot_argn("dtvfbmode", &fbmode, sizeof(fbmode)) || fbmode != 1 || !gHaveConsole ||
+	    gConsoleMap == nullptr) {
+		IOLog("dtvfbmodes: off: it needs dtvfbmode=1 and the console's frame\n");
+		return;
+	}
+	dtv_modes_build(&gModes, (uint32_t)gConsoleVideo.v_width, (uint32_t)gConsoleVideo.v_height);
+	if (gModes.count == 0) {
+		return;
+	}
+	gActiveID = DTV_MODES_NATIVE_ID;
+	gModesOn = true;
+	for (uint32_t i = 0; i < gModes.count; i++) {
+		IOLog("dtvfbmodes: mode ID %u: %ux%u%s\n", gModes.mode[i].id, gModes.mode[i].width,
+		    gModes.mode[i].height, i == 0 ? ", the console's" : ", scaled by the HVS");
+	}
+}
+
+/* One line of what the HVS was asked, and what it did. */
+static void
+dtvModesSay(const char *what, const struct dtv_mode *mode, const struct dtv_hvs_scale *r)
+{
+	if (r->result == DTV_HVS_SCALE_REFUSED) {
+		IOLog("dtvfbmodes: %s: ID %u, %ux%u: REFUSED, nothing written: %s\n", what, mode->id,
+		    mode->width, mode->height, r->why != nullptr ? r->why : "?");
+		return;
+	}
+	IOLog("dtvfbmodes: %s: ID %u, %ux%u shown %ux%u at %u,%u: ch%u list 0x%03x -> 0x%03x, LACT "
+	    "0x%03x, FRCNT %u -> %u, CTRL1 %#x -> %#x: %s%s\n", what, mode->id, mode->width,
+	    mode->height, r->place.width, r->place.height, r->place.x, r->place.y, r->channel, r->from,
+	    r->arm.list, r->arm.lact, r->frcnt, r->arm.frcnt1, r->ctrl1_was, r->ctrl1,
+	    r->arm.taken ? "taken" : "not taken",
+	    !r->rolled_back ? "" : r->back.taken ? ", the list before it is back"
+	                                         : ", the list before it is armed again, not seen back");
+}
+
+/* The HVS on a mode: the firmware's own list for the console's, a scaled plane for the others. */
+static enum dtv_hvs_scale_result
+dtvModesArm(const char *what, const struct dtv_mode *mode)
+{
+	struct dtv_hvs_scale r;
+	bool native = mode->id == DTV_MODES_NATIVE_ID;
+	enum dtv_hvs_scale_result result = dtvHvsScale(&r,
+	    (uint64_t)(gConsoleVideo.v_baseAddr & ~0xfffULL), (uint32_t)gConsoleVideo.v_rowBytes,
+	    native ? 0 : mode->width, native ? 0 : mode->height);
+
+	dtvModesSay(what, mode, &r);
+	return result;
+}
+
+/* The mode the HVS now shows: frames go to its rectangle from now on. */
+static void
+dtvModesActive(const struct dtv_mode *mode)
+{
+	gActiveID = mode->id;
+	gActiveW = mode->width;
+	gActiveH = mode->height;
+	/* The whole frame to black: what the mode before left would show scaled wrongly now, or
+	 * around the picture at the next switch.  Aligned 32-bit stores, never memset: the console
+	 * is mapped as device memory (dtvCursorErase). */
+	uint8_t *dst = (uint8_t *)gConsoleMap->getAddress();
+	for (uint32_t y = 0; y < (uint32_t)gConsoleVideo.v_height; y++) {
+		volatile uint32_t *row = (volatile uint32_t *)(dst + (uint64_t)y * gConsoleVideo.v_rowBytes);
+		for (uint32_t x = 0; x < (uint32_t)gConsoleVideo.v_width; x++) {
+			row[x] = 0;
+		}
+	}
+	/* The next frame is copied whatever it holds, and the cursor has no pixels to put back. */
+	gLastSurface = nullptr;
+	gCursorSaveValid = false;
+}
+
+/* Before a frame is copied: the HVS scaled to the picture macOS drew, whatever it asked for
+ * (dtv_modes_picture).  The gate is held, as for all that presents.  A size the HVS refused is not
+ * tried again until another one came. */
+void
+dtvModesFollow(const uint8_t *req, IOSurface *surface)
+{
+	uint64_t width = 0;
+	uint64_t height = 0;
+
+	if (!gModesOn || gModesTesting) {
+		return;
+	}
+	memcpy(&gPictureRect, req + kSwap_Layer0Dest, sizeof(gPictureRect));
+	dtv_modes_picture(surface->getWidth(), surface->getHeight(), gPictureRect.w, gPictureRect.h,
+	    &width, &height);
+	if (!dtv_modes_fits(width, height, gConsoleVideo.v_width, gConsoleVideo.v_height)) {
+		return;
+	}
+	struct dtv_mode mode = { UINT32_MAX, (uint32_t)width, (uint32_t)height, 0 };
+	if ((mode.width == gActiveW && mode.height == gActiveH) ||
+	    (mode.width == gRefusedW && mode.height == gRefusedH)) {
+		return;
+	}
+	for (uint32_t i = 0; i < gModes.count; i++) {
+		if (gModes.mode[i].width == mode.width && gModes.mode[i].height == mode.height) {
+			mode.id = gModes.mode[i].id;
+		}
+	}
+	IOLog("dtvfbmodes: macOS draws %ux%u in a surface of %ux%u, for %ux%u at %d,%d\n", mode.width,
+	    mode.height, (uint32_t)surface->getWidth(), (uint32_t)surface->getHeight(), gPictureRect.w, gPictureRect.h, gPictureRect.x, gPictureRect.y);
+	enum dtv_hvs_scale_result result = dtvModesArm("picture", &mode);
+	if (result == DTV_HVS_SCALE_REFUSED ||
+	    (result == DTV_HVS_SCALE_NOT_TAKEN && mode.id != DTV_MODES_NATIVE_ID)) {
+		gRefusedW = mode.width;
+		gRefusedH = mode.height;
+		return;
+	}
+	gRefusedW = gRefusedH = 0;
+	dtvModesActive(&mode);
+}
+
+/* A switch of mode, on the family's work loop with its gate held (see gModesOn): the HVS first,
+ * for a list it does not take leaves everything as it was, and WindowServer is told so. */
+IOReturn
+dtvModesSwitchGated(OSObject *owner, void *arg, void *, void *, void *)
+{
+	DtvMobileFramebuffer *self = static_cast<DtvMobileFramebuffer *>(owner);
+	const struct dtv_mode *mode = static_cast<const struct dtv_mode *>(arg);
+
+	if (gConsoleMap == nullptr) {
+		return kIOReturnNotReady;
+	}
+	if (gModesTesting) {
+		IOLog("dtvfbmodes: ID %u asked while dtvfbmodes_test has the plane: refused\n", mode->id);
+		return kIOReturnBusy;
+	}
+	if (mode->id == gActiveID) {
+		return kIOReturnSuccess; /* WindowServer sets the mode it finds, at its start */
+	}
+	enum dtv_hvs_scale_result result = dtvModesArm("switch", mode);
+	/* The firmware's list stays armed even when it was not seen taken in time, so the console's
+	 * mode is then the right answer all the same. */
+	if (result == DTV_HVS_SCALE_REFUSED ||
+	    (result == DTV_HVS_SCALE_NOT_TAKEN && mode->id != DTV_MODES_NATIVE_ID)) {
+		return kIOReturnIOError;
+	}
+	dtvModesActive(mode);
+	*(uint32_t *)((uint8_t *)self + kFB_DisplayWidth) = mode->width;
+	*(uint32_t *)((uint8_t *)self + kFB_DisplayHeight) = mode->height;
+	dtvSetNumberProp(self, "DisplayWidth", mode->width, 32);
+	dtvSetNumberProp(self, "DisplayHeight", mode->height, 32);
+	dtvSetNumberProp(self, "DPTimingModeId", mode->id, 64);
+	return kIOReturnSuccess;
+}
+
+/* dtvfbmodes_test, both halves with the gate held: the plane of one mode armed over whatever the
+ * frame holds, and the firmware's list again.  Nothing WindowServer reads changes. */
+static IOReturn
+dtvModesTestBeginGated(OSObject *, void *arg, void *, void *, void *)
+{
+	const struct dtv_mode *mode = static_cast<const struct dtv_mode *>(arg);
+
+	if (gModesTestStop || gConsoleMap == nullptr || gActiveID != DTV_MODES_NATIVE_ID) {
+		IOLog("dtvfbmodes: test: not run: the display is stopped or not in the console's mode\n");
+		return kIOReturnNotReady;
+	}
+	if (dtvModesArm("test", mode) != DTV_HVS_SCALE_OK) {
+		return kIOReturnIOError;
+	}
+	gModesTesting = true;
+	return kIOReturnSuccess;
+}
+
+static IOReturn
+dtvModesTestEndGated(OSObject *, void *, void *, void *, void *)
+{
+	enum dtv_hvs_scale_result result = DTV_HVS_SCALE_REFUSED;
+
+	if (!gModesTesting) {
+		return kIOReturnSuccess; /* dtvModesStop put the firmware's list back */
+	}
+	for (uint32_t i = 0; i < kModesTestRestores && result != DTV_HVS_SCALE_OK; i++) {
+		result = dtvModesArm("test: restore", &gModes.mode[0]);
+	}
+	gModesTesting = false;
+	return kIOReturnSuccess;
+}
+
+static void
+dtvModesTestRun(thread_call_param_t param0, thread_call_param_t)
+{
+	DtvMobileFramebuffer *self = static_cast<DtvMobileFramebuffer *>(param0);
+	const struct dtv_mode *mode = dtv_modes_find(&gModes, gModesTestID);
+	IOWorkLoop *loop = self->getWorkLoop();
+
+	if (mode != nullptr && loop != nullptr &&
+	    loop->runAction(&dtvModesTestBeginGated, self, const_cast<struct dtv_mode *>(mode)) ==
+	    kIOReturnSuccess) {
+		IOSleep(kModesTestHoldMs); /* without the gate: frames go on */
+		loop->runAction(&dtvModesTestEndGated, self);
+	}
+	self->release(); /* dtvModesTestSchedule's */
+}
+
+/* dtvfbmodes_test=ID: the scaled plane of that mode for 5 s, 60 s after the start, with no
+ * request of WindowServer's, so that the plane is proved apart from macOS. */
+void
+dtvModesTestSchedule(DtvMobileFramebuffer *self)
+{
+	uint32_t id = 0;
+	uint64_t deadline = 0;
+
+	if (!gModesOn || !PE_parse_boot_argn("dtvfbmodes_test", &id, sizeof(id))) {
+		return;
+	}
+	if (id == DTV_MODES_NATIVE_ID || dtv_modes_find(&gModes, id) == nullptr) {
+		IOLog("dtvfbmodes: test: ID %u is not a scaled mode: no test\n", id);
+		return;
+	}
+	gModesTestID = id;
+	gModesTestStop = false;
+	if (gModesTestCall == nullptr) {
+		gModesTestCall = thread_call_allocate(&dtvModesTestRun, self);
+	}
+	if (gModesTestCall == nullptr) {
+		IOLog("dtvfbmodes: test: no thread call: no test\n");
+		return;
+	}
+	IOLog("dtvfbmodes: test: ID %u in %u s, for %u s\n", id, kModesTestAtMs / 1000,
+	    kModesTestHoldMs / 1000);
+	self->retain();
+	clock_interval_to_deadline(kModesTestAtMs, kMillisecondScale, &deadline);
+	if (thread_call_enter_delayed(gModesTestCall, deadline)) {
+		self->release(); /* it was pending already, with its own reference */
+	}
+}
+
+/* The display stops (stop_hardware_gated, the gate held): the firmware's list again. */
+void
+dtvModesStop(void)
+{
+	gModesTestStop = true;
+	if (gModesOn && (gActiveID != DTV_MODES_NATIVE_ID || gModesTesting)) {
+		(void)dtvModesArm("stop", &gModes.mode[0]);
+	}
+	gModesTesting = false;
 }
 
 /* --- the nine pure slots ------------------------------------------------------------------ */

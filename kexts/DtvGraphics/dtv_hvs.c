@@ -14,6 +14,14 @@
  *   P/display_bcm2712.cpp:2579-2615 the frame counter and the two steps that mean "taken";
  *   P/hvs_plane.hpp:9-12            unity, end, context, pointer_word.
  *
+ * The scaled plane (dtv_hvs_build_scaled) is Pectin's hvs_plane.hpp rewritten as plain C (MIT,
+ * Copyright (c) 2026 pectin contributors, commit 3c57ff2): the word order of Plane::compose, the
+ * scaler modes, the filter's coefficients, the step and phase of Axis::desktop, the centring of
+ * Desktop and the 512 line-buffer units of each port; where the filter and the lists go in the list
+ * memory is P/display_bcm2712.cpp:171-179, 331-332. Pectin's trapezoid filter, for a picture shrunk
+ * by more than a third, is left out: a picture is never larger than the output here.  The
+ * background bit is P/hdmi_kms_bcm2712.cpp:148, 482.
+ *
  * The list memory belongs to the firmware as much as the registers do.  A word of it that a
  * list of the firmware's reaches is never written here: the copy of the flip test goes after
  * the last of them, and only once every one of them has been walked to its END word.
@@ -87,6 +95,20 @@
 #define DTV_HVS_CONTEXT 0xc0c0c0c0u	 /* P/hvs_plane.hpp:11 */
 #define DTV_HVS_NEXT_MASK (63u << 24) /* P/hvs_plane.hpp:13-14, chain() */
 #define DTV_HVS_COMPOSE_SLOT 0x600u
+
+/* ---- The scaled plane (P/hvs_plane.hpp:18-139) --------------------------------------------------- */
+#define DTV_HVS_CTRL1 0x04u		 /* from the channel's CTRL, both layouts (P/hdmi_kms:148) */
+#define DTV_HVS_CTRL1_BGENB (1u << 8)	 /* fill what no plane covers (P/hdmi_kms:482) */
+#define DTV_HVS_W_SCL_MASK (63u << 5)	 /* word 0: the scaler modes, 3 bits each, twice */
+#define DTV_HVS_W_SCL0_SHIFT 5
+#define DTV_HVS_W_SCL1_SHIFT 8
+#define DTV_HVS_SCL_HPPF_VPPF 0u	 /* both axes polyphase (P/hvs_plane.hpp:58-61, mode()) */
+#define DTV_HVS_SCL_HPPF 4u		 /* the horizontal one alone */
+#define DTV_HVS_SCL_VPPF 5u		 /* the vertical one alone */
+#define DTV_HVS_PPF_ON (1u << 30)	 /* the scaler's word: bit 30, step << 8, phase */
+#define DTV_HVS_PORT_LINES 512u	 /* line-buffer units of a port (P/hvs_plane.hpp:66) */
+#define DTV_HVS_PORTS 2u		 /* ... which Pectin shares between two ports only */
+#define DTV_HVS_SCALED_END (DTV_HVS_SCALED_FILTER + DTV_HVS_FILTER_WORDS)
 
 /*
  * A copied list of one plane is one word longer than the plane.  The HVS resumes at the word
@@ -534,4 +556,318 @@ enum dtv_hvs_flip_result dtv_hvs_flip_test(struct dtv_hvs_flip *out, const struc
 	f.why = "";
 	*out = f;
 	return f.result;
+}
+
+/* ---- The scaled picture ---------------------------------------------------------------------- */
+
+bool dtv_hvs_place(struct dtv_hvs_place *out, uint32_t src_w, uint32_t src_h, uint32_t out_w,
+		   uint32_t out_h)
+{
+	uint32_t across, down;
+
+	memset(out, 0, sizeof(*out));
+	if (src_w == 0u || src_h == 0u || src_w > out_w || src_h > out_h ||
+	    out_w > DTV_HVS_AXIS_MAX || out_h > DTV_HVS_AXIS_MAX) {
+		return false;
+	}
+	/* The largest rectangle of the picture's aspect ratio, rounded to the nearest pixel
+	 * (P/hvs_plane.hpp:128-133, Desktop).  4096 x 4096 fits in 32 bits. */
+	across = src_w * out_h;
+	down = src_h * out_w;
+	out->width = across < down ? (across + src_h / 2u) / src_h : out_w;
+	out->height = down < across ? (down + src_w / 2u) / src_w : out_h;
+	out->x = (out_w - out->width) / 2u;
+	out->y = (out_h - out->height) / 2u;
+	return true;
+}
+
+/*
+ * Eight phases of a linear filter, sampled at the phases' centres: four taps of 9 bits a phase,
+ * three taps a word, normalized to 256.  The second half mirrors the first about word 5 (P/
+ * hvs_plane.hpp:18-32, coefficient_word).
+ */
+uint32_t dtv_hvs_filter_word(uint32_t i)
+{
+	uint32_t start, tap, j, value = 0u;
+
+	if (i >= DTV_HVS_FILTER_WORDS) {
+		return 0u;
+	}
+	if (i == 5u) {
+		return 240u | (240u << 9);
+	}
+	start = 3u * (i < 5u ? i : 10u - i);
+	for (j = 0u; j < 3u; j++) {
+		tap = start + j;
+		if (tap >= 8u) {
+			value |= (16u + 32u * (tap - 8u)) << (9u * j);
+		}
+	}
+	return value;
+}
+
+/* The scaler's word of one axis: the step in 16.16, even, and the phase that spreads what the
+ * step's rounding lost (P/hvs_plane.hpp:45-52, 109-111).  in <= out <= 4096. */
+static uint32_t ppf_word(uint32_t in, uint32_t out)
+{
+	uint32_t step = ((in << 16) / out) & ~1u;
+	uint32_t lost = ((in << 16) - step * out) >> 11;
+
+	return DTV_HVS_PPF_ON | (step << 8) | ((lost - 32u) & 127u);
+}
+
+uint32_t dtv_hvs_build_scaled(uint32_t words[DTV_HVS_SCALED_MAX], const uint32_t base[8],
+			      uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h,
+			      uint32_t lines, uint32_t filter)
+{
+	struct dtv_hvs_place at;
+	uint32_t n = 0u;
+	uint32_t i, mode;
+	bool h, v;
+
+	if (!dtv_hvs_place(&at, src_w, src_h, out_w, out_h)) {
+		return 0u;
+	}
+	h = src_w != at.width;
+	v = src_h != at.height;
+	words[n++] = base[0] & ~(DTV_HVS_W_UNITY | DTV_HVS_W_SCL_MASK | DTV_HVS_NEXT_MASK);
+	if (h || v) {
+		mode = h && v ? DTV_HVS_SCL_HPPF_VPPF : (h ? DTV_HVS_SCL_HPPF : DTV_HVS_SCL_VPPF);
+		words[0] |= (mode << DTV_HVS_W_SCL0_SHIFT) | (mode << DTV_HVS_W_SCL1_SHIFT);
+	} else {
+		words[0] |= DTV_HVS_W_UNITY;
+	}
+	words[n++] = (at.y << 16) | at.x;
+	words[n++] = base[2]; /* the alpha, whose place differs between C0 and D0: kept */
+	if (h || v) {
+		words[n++] = ((at.height - 1u) << 16) | (at.width - 1u);
+	}
+	words[n++] = ((src_h - 1u) << 16) | (src_w - 1u);
+	words[n++] = DTV_HVS_CONTEXT;
+	words[n++] = base[DTV_HVS_W_PTR0];
+	words[n++] = base[DTV_HVS_W_PTR1];
+	words[n++] = base[DTV_HVS_W_PITCH];
+	if (v) {
+		words[n++] = lines;
+	}
+	if (h) {
+		words[n++] = ppf_word(src_w, at.width);
+	}
+	if (v) {
+		words[n++] = ppf_word(src_h, at.height);
+		words[n++] = DTV_HVS_CONTEXT;
+	}
+	if (h || v) {
+		for (i = 0u; i < 4u; i++) {
+			words[n++] = filter;
+		}
+	}
+	words[n++] = DTV_HVS_W_END; /* the plane's, which NEXT counts */
+	words[0] |= n << DTV_HVS_W_NEXT_SHIFT;
+	words[n++] = DTV_HVS_W_END; /* the list's, where NEXT names */
+	return n;
+}
+
+static bool ours_list(uint32_t list)
+{
+	return list == DTV_HVS_SCALED_LIST0 || list == DTV_HVS_SCALED_LIST1;
+}
+
+/*
+ * Whether the words [DTV_HVS_SCALED_LIST0, DTV_HVS_SCALED_END) are nobody's: every list that is
+ * running or armed on any channel is walked, ours apart (Pectin's secondary_cursor_slots_free,
+ * P/display_bcm2712.cpp:2990-3019).
+ */
+static bool scaled_words_free(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops,
+			      void *ctx)
+{
+	uint32_t channel, h, end;
+
+	for (channel = 0u; channel < DTV_HVS_CHANNELS; channel++) {
+		uint32_t heads[2];
+
+		heads[0] = rd(ops, ctx, dl_of(sc->layout, channel)) & DTV_HVS_LIST_MASK;
+		heads[1] = rd(ops, ctx, lptrs_of(sc->layout, channel)) & DTV_HVS_LIST_MASK;
+		for (h = 0u; h < 2u; h++) {
+			if (channel == sc->channel && ours_list(heads[h])) {
+				continue;
+			}
+			if (!walk_list(&end, ops, ctx, heads[h]) ||
+			    (heads[h] < DTV_HVS_SCALED_END && end >= DTV_HVS_SCALED_LIST0)) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/* Find the channel whose list scans the frame, whole and unscaled, as the firmware leaves it.
+ * NULL and *sc ready, or why not. */
+static const char *scaler_find(struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, void *ctx,
+			       uint64_t address, uint32_t pitch)
+{
+	struct dtv_hvs_snapshot s;
+	uint32_t channel, i;
+	bool bars = sc->bars; /* a background bit of ours stays ours to clear */
+
+	memset(sc, 0, sizeof(*sc));
+	sc->bars = bars;
+	sc->layout = dtv_hvs_identify(ops, ctx);
+	if (sc->layout == 0u) {
+		return "the HVS is of neither layout";
+	}
+	for (channel = 0u; channel < DTV_HVS_CHANNELS; channel++) {
+		if (dtv_hvs_snapshot(&s, ops, ctx, sc->layout, channel) && s.ch.enabled &&
+		    s.ch.mode != 0u && s.plane.ok && s.plane.address == address) {
+			break;
+		}
+	}
+	if (channel == DTV_HVS_CHANNELS) {
+		return "no running channel scans the console's frame, unscaled";
+	}
+	if (channel >= DTV_HVS_PORTS) {
+		return "the channel is not one of the two whose line buffer is known";
+	}
+	if (s.plane.x != 0u || s.plane.y != 0u || s.plane.width != s.ch.width ||
+	    s.plane.height != s.ch.height || s.plane.width > DTV_HVS_AXIS_MAX ||
+	    s.plane.height > DTV_HVS_AXIS_MAX) {
+		return "the firmware's plane is not the whole output";
+	}
+	if (s.plane.pitch != pitch) {
+		return "the firmware's plane has not the console's pitch";
+	}
+	sc->channel = channel;
+	sc->original = s.ch.list;
+	sc->pitch = pitch;
+	sc->out_w = s.ch.width;
+	sc->out_h = s.ch.height;
+	for (i = 0u; i < DTV_HVS_PLANE_WORDS; i++) {
+		sc->base[i] = rd(ops, ctx, dlist_of(s.ch.list + i));
+	}
+	sc->ready = true;
+	return NULL;
+}
+
+/* Words of ours in the list memory, those that are there already left alone: the filter is
+ * read by the HVS while a scaled list runs. */
+static void put_words(const struct dtv_hvs_ops *ops, void *ctx, uint32_t at, const uint32_t *words,
+		      uint32_t count)
+{
+	uint32_t i;
+
+	for (i = 0u; i < count; i++) {
+		if (rd(ops, ctx, dlist_of(at + i)) != words[i]) {
+			wr(ops, ctx, dlist_of(at + i), words[i]);
+		}
+	}
+}
+
+/* The background bit of the channel, set for a picture with bars around it.  Only a bit that
+ * was clear is set, and only that one is cleared again: sc->bars says it is ours. */
+static void set_bars(struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, void *ctx, bool on)
+{
+	uint32_t off = ctrl_of(sc->layout, sc->channel) + DTV_HVS_CTRL1;
+	uint32_t was = rd(ops, ctx, off);
+	bool set = (was & DTV_HVS_CTRL1_BGENB) != 0u;
+
+	if (on == set || (!on && !sc->bars)) {
+		return;
+	}
+	wr(ops, ctx, off, was ^ DTV_HVS_CTRL1_BGENB);
+	sc->bars = on;
+}
+
+enum dtv_hvs_scale_result dtv_hvs_scale(struct dtv_hvs_scale *out, struct dtv_hvs_scaler *sc,
+					const struct dtv_hvs_ops *ops, void *ctx, uint64_t address,
+					uint32_t pitch, uint32_t src_w, uint32_t src_h,
+					uint32_t wait_ms)
+{
+	uint32_t words[DTV_HVS_SCALED_MAX];
+	uint32_t filter[DTV_HVS_FILTER_WORDS];
+	uint32_t count = 0u;
+	uint32_t ctrl1_off, armed, target, i;
+	bool native, had_bars, need_bars = false;
+
+	memset(out, 0, sizeof(*out));
+	out->result = DTV_HVS_SCALE_REFUSED;
+
+	/* --- Every doubt is settled before the first write -------------------------------------
+	 */
+
+	if (sc->ready) {
+		out->from = rd(ops, ctx, dl_of(sc->layout, sc->channel)) & DTV_HVS_LIST_MASK;
+	}
+	if (!sc->ready || (out->from != sc->original && !ours_list(out->from))) {
+		/* The first call, or the firmware moved to another list meanwhile. */
+		out->why = scaler_find(sc, ops, ctx, address, pitch);
+		if (out->why != NULL) {
+			return out->result;
+		}
+		out->from = sc->original;
+	}
+	out->channel = sc->channel;
+	native = (src_w == 0u && src_h == 0u) || (src_w == sc->out_w && src_h == sc->out_h);
+	if (native) {
+		src_w = sc->out_w;
+		src_h = sc->out_h;
+	}
+	if (!dtv_hvs_place(&out->place, src_w, src_h, sc->out_w, sc->out_h)) {
+		out->why = "the picture is empty, or larger than the output";
+		return out->result;
+	}
+	armed = rd(ops, ctx, lptrs_of(sc->layout, sc->channel)) & DTV_HVS_LIST_MASK;
+	target = sc->original;
+	if (!native) {
+		if (!scaled_words_free(sc, ops, ctx)) {
+			out->why = "the list memory of the scaled lists is not known to be free";
+			return out->result;
+		}
+		/* A list that neither runs nor is armed for the next frame. */
+		target = DTV_HVS_SCALED_LIST0;
+		if (out->from == target || armed == target) {
+			target = DTV_HVS_SCALED_LIST1;
+		}
+		if (out->from == target || armed == target) {
+			out->why = "both scaled lists are in use";
+			return out->result;
+		}
+		count =
+		    dtv_hvs_build_scaled(words, sc->base, src_w, src_h, sc->out_w, sc->out_h,
+					 sc->channel * DTV_HVS_PORT_LINES, DTV_HVS_SCALED_FILTER);
+		need_bars = out->place.width != sc->out_w || out->place.height != sc->out_h;
+	}
+
+	/* --- The words, then the arm ------------------------------------------------------------
+	 */
+
+	if (wait_ms > DTV_HVS_WAIT_MAX_MS) {
+		wait_ms = DTV_HVS_WAIT_MAX_MS;
+	}
+	ctrl1_off = ctrl_of(sc->layout, sc->channel) + DTV_HVS_CTRL1;
+	out->ctrl1_was = rd(ops, ctx, ctrl1_off);
+	had_bars = sc->bars;
+	if (!native) {
+		for (i = 0u; i < DTV_HVS_FILTER_WORDS; i++) {
+			filter[i] = dtv_hvs_filter_word(i);
+		}
+		put_words(ops, ctx, DTV_HVS_SCALED_FILTER, filter, DTV_HVS_FILTER_WORDS);
+		put_words(ops, ctx, target, words, count);
+	}
+	if (need_bars) {
+		set_bars(sc, ops, ctx, true); /* before the list that leaves pixels uncovered */
+	}
+	out->frcnt = frcnt_of(rd(ops, ctx, status_of(sc->layout, sc->channel)));
+	arm_and_wait(&out->arm, ops, ctx, sc->layout, sc->channel, target, wait_ms);
+	out->result = out->arm.taken ? DTV_HVS_SCALE_OK : DTV_HVS_SCALE_NOT_TAKEN;
+	if (!out->arm.taken && !native) {
+		out->rolled_back = true;
+		arm_and_wait(&out->back, ops, ctx, sc->layout, sc->channel, out->from, wait_ms);
+		need_bars = had_bars;
+	}
+	/* The bit goes only once the list that needed it is no longer the one running. */
+	if (!need_bars && (out->arm.taken || out->back.taken)) {
+		set_bars(sc, ops, ctx, false);
+	}
+	out->ctrl1 = rd(ops, ctx, ctrl1_off);
+	return out->result;
 }

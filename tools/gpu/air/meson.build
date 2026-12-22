@@ -14,6 +14,8 @@ files_libair = files(
   'air_module.h',
   'air_print.c',
   'air_private.h',
+  'air_specialize.c',
+  'air_specialize.h',
   'air_to_nir.c',
   'air_intrinsics.c',
   'nir_air.h',

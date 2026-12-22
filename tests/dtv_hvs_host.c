@@ -4,9 +4,10 @@
  * compiles this file with dtv_hvs.c under ASan and UBSan.
  *
  * The fake is strict on purpose: it fails the test on what would be a bug in the driver -- a
- * write to any register but a channel's LPTRS, a write to a word of the list memory that a
- * list of the firmware's reaches, an address out of the block or unaligned, a log that grows
- * past what a boot may carry.
+ * write to any register but a channel's LPTRS (and, in the scenarios of a picture with bars, the
+ * background bit of its CTRL1), a write to a word of the list memory that a list of the
+ * firmware's reaches or that a scaled list the HVS runs is made of, an address out of the block or
+ * unaligned, a log that grows past what a boot may carry.
  *
  * The firmware's list is not invented here: its words are those Pectin writes for such a plane
  * (Pectin 3c57ff2, MIT, drivers/display/hdmi_kms_bcm2712.cpp:459-476), and the check the fake
@@ -113,6 +114,7 @@ struct fake {
 	 * is told them when it is set up, and a write to one of them fails the test. */
 	uint32_t fw_first, fw_end;
 	uint32_t fw2_first, fw2_end; /* a second extent a scenario adds; empty by default */
+	bool bars_allowed;	     /* the background bit of CTRL1 may be written */
 
 	/* The writes, in order: what the driver did. */
 	struct {
@@ -226,6 +228,25 @@ static bool f_firmware_word(const struct fake *f, uint32_t word)
 	       (word >= f->fw2_first && word < f->fw2_end);
 }
 
+/* A word of a scaled list (at most 19 words from 0x630 or 0x660) that a channel runs or has
+ * armed: the HVS may be reading it. */
+static bool f_scaled_word_in_use(const struct fake *f, uint32_t word)
+{
+	uint32_t channel, h;
+
+	for (channel = 0u; channel < DTV_HVS_CHANNELS; channel++) {
+		uint32_t heads[2] = {f->regs[f_dl(f, channel) / 4u], lptrs_word(f, channel)};
+
+		for (h = 0u; h < 2u; h++) {
+			if ((heads[h] == 0x630u || heads[h] == 0x660u) && word >= heads[h] &&
+			    word < heads[h] + 19u) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 /* What the driver may write: a channel's LPTRS alone, and a word of the list memory that no
  * list of the firmware's reaches.  Anything else is a bug, and fails the test. */
 static bool f_write_allowed(const struct fake *f, uint32_t off, uint32_t val)
@@ -236,11 +257,15 @@ static bool f_write_allowed(const struct fake *f, uint32_t off, uint32_t val)
 		if (off == f_lptrs(f, channel)) {
 			return (val & ~DTV_HVS_LIST_MASK) == 0u;
 		}
+		if (f->bars_allowed && off == f_ctrl(f, channel) + 4u) {
+			return (val ^ f->regs[off / 4u]) == 0x100u; /* bit 8, and no other */
+		}
 	}
 	if (off < DTV_HVS_DLIST || off >= DTV_HVS_LEN || (off & 3u) != 0u) {
 		return false;
 	}
-	return !f_firmware_word(f, (off - DTV_HVS_DLIST) / 4u);
+	return !f_firmware_word(f, (off - DTV_HVS_DLIST) / 4u) &&
+	       !f_scaled_word_in_use(f, (off - DTV_HVS_DLIST) / 4u);
 }
 
 static void f_wr32(void *ctx, uint32_t off, uint32_t val)
@@ -1569,6 +1594,474 @@ static void test_flip_the_copy_goes_past_a_second_firmware_list(void)
 	}
 }
 
+/* ---- The scenarios: the scaled picture ------------------------------------------------------- */
+
+/* The firmware's plane as the board's list holds it (m27-hw-72: channel 1, list 0x3e0, 32 words
+ * by its NEXT, no END word in it), and the same on C0, where the fixed alpha is in word 2. */
+#define BOARD_LIST 0x3e0u
+#define BOARD_CH 1u
+#define BOARD_PITCH 7680u
+
+static const uint32_t kBoardD0[8] = {0x600cc007u, 0x00000000u, 0x0000fff0u, 0x0437077fu,
+				     0x800001c2u, 0x01992000u, 0x3f400000u, 0x00001e00u};
+static const uint32_t kBoardC0[8] = {0x6000c007u, 0x00000000u, 0x4000fff0u, 0x0437077fu,
+				     0x800001c2u, 0x01992000u, 0x3f400000u, 0x00001e00u};
+
+/*
+ * What the lists must be, word for word: a 1920x1080 output, the console's pitch, the filter at
+ * 0x690.  These literals are not this core's: they were printed once by Pectin's own
+ * hvs_plane.hpp (3c57ff2, MIT), hvs::Desktop compiled on the host over the words above, and the
+ * list's END word added.  By hand, for 1280x720: 0x520c4007 is 0x600cc007 with UNITY cleared and
+ * NEXT 18; 0x40aaaa60 is bit 30, the step (1280 << 16) / 1920 = 43690 = 0xaaaa, and the phase
+ * -32 modulo 128 = 0x60; 0x200 is the second port's line buffer.  For 1024x768 the picture is
+ * 1440x1080 (0x0437059f) at x = 240 (0xf0).
+ */
+static const struct {
+	uint32_t layout, channel, w, h;
+	uint32_t words[19];
+} kScaled[] = {
+    {DTV_HVS_ID_D0,
+     1u,
+     1280u,
+     720u,
+     {0x520c4007u, 0x00000000u, 0x0000fff0u, 0x0437077fu, 0x02cf04ffu, 0xc0c0c0c0u, 0x01992000u,
+      0x3f400000u, 0x00001e00u, 0x00000200u, 0x40aaaa60u, 0x40aaaa60u, 0xc0c0c0c0u, 0x00000690u,
+      0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u}},
+    {DTV_HVS_ID_D0,
+     1u,
+     1600u,
+     900u,
+     {0x520c4007u, 0x00000000u, 0x0000fff0u, 0x0437077fu, 0x0383063fu, 0xc0c0c0c0u, 0x01992000u,
+      0x3f400000u, 0x00001e00u, 0x00000200u, 0x40d55461u, 0x40d55460u, 0xc0c0c0c0u, 0x00000690u,
+      0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u}},
+    {DTV_HVS_ID_D0,
+     1u,
+     1024u,
+     768u,
+     {0x520c4007u, 0x000000f0u, 0x0000fff0u, 0x0437059fu, 0x02ff03ffu, 0xc0c0c0c0u, 0x01992000u,
+      0x3f400000u, 0x00001e00u, 0x00000200u, 0x40b60a60u, 0x40b60a60u, 0xc0c0c0c0u, 0x00000690u,
+      0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u}},
+    {DTV_HVS_ID_C0,
+     1u,
+     1280u,
+     720u,
+     {0x52004007u, 0x00000000u, 0x4000fff0u, 0x0437077fu, 0x02cf04ffu, 0xc0c0c0c0u, 0x01992000u,
+      0x3f400000u, 0x00001e00u, 0x00000200u, 0x40aaaa60u, 0x40aaaa60u, 0xc0c0c0c0u, 0x00000690u,
+      0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u}},
+    {DTV_HVS_ID_C0,
+     1u,
+     1600u,
+     900u,
+     {0x52004007u, 0x00000000u, 0x4000fff0u, 0x0437077fu, 0x0383063fu, 0xc0c0c0c0u, 0x01992000u,
+      0x3f400000u, 0x00001e00u, 0x00000200u, 0x40d55461u, 0x40d55460u, 0xc0c0c0c0u, 0x00000690u,
+      0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u}},
+    {DTV_HVS_ID_C0,
+     1u,
+     1024u,
+     768u,
+     {0x52004007u, 0x000000f0u, 0x4000fff0u, 0x0437059fu, 0x02ff03ffu, 0xc0c0c0c0u, 0x01992000u,
+      0x3f400000u, 0x00001e00u, 0x00000200u, 0x40b60a60u, 0x40b60a60u, 0xc0c0c0c0u, 0x00000690u,
+      0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u}},
+    {DTV_HVS_ID_D0,
+     0u,
+     1280u,
+     720u,
+     {0x520c4007u, 0x00000000u, 0x0000fff0u, 0x0437077fu, 0x02cf04ffu, 0xc0c0c0c0u, 0x01992000u,
+      0x3f400000u, 0x00001e00u, 0x00000000u, 0x40aaaa60u, 0x40aaaa60u, 0xc0c0c0c0u, 0x00000690u,
+      0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u}},
+};
+
+/* The filter: Pectin's coefficient_word(0..10), printed the same way. */
+static const uint32_t kFilter[11] = {0x00000000u, 0x00000000u, 0x00400000u, 0x01c0a030u,
+				     0x03416090u, 0x0001e0f0u, 0x03416090u, 0x01c0a030u,
+				     0x00400000u, 0x00000000u, 0x00000000u};
+
+/* The board, as the firmware leaves it: channel 1 scans the console, channel 0 runs an empty
+ * list (640x480 and no plane), channel 2 is off. */
+static void board_reset(struct fake *f, uint32_t id)
+{
+	const uint32_t *base = id == DTV_HVS_ID_D0 ? kBoardD0 : kBoardC0;
+	uint32_t i;
+
+	memset(f, 0, sizeof(*f));
+	f->present = true;
+	f->regs[DTV_HVS_VERSION / 4u] = id;
+	f->latches_left = 0xffffffffu;
+	for (i = 0u; i < DTV_HVS_DLIST_WORDS; i++) {
+		set_dl_word(f, i, 0xb0b0b0b0u);
+	}
+	for (i = 0u; i < 8u; i++) {
+		set_dl_word(f, BOARD_LIST + i, base[i]);
+	}
+	f->fw_first = BOARD_LIST;
+	f->fw_end = BOARD_LIST + 33u;
+	f->fw2_first = 0x100u;
+	f->fw2_end = 0x101u;
+	f->regs[f_ctrl(f, 1) / 4u] = 0x80000000u | (1919u << 16) | 1079u;
+	f->regs[f_lptrs(f, 1) / 4u] = BOARD_LIST;
+	f->regs[f_dl(f, 1) / 4u] = BOARD_LIST;
+	f->running[1] = true;
+	f->regs[f_ctrl(f, 0) / 4u] = 0x80000000u | (639u << 16) | 479u;
+	f->regs[f_lptrs(f, 0) / 4u] = 0x100u;
+	f->regs[f_dl(f, 0) / 4u] = 0x100u;
+	f->running[0] = true;
+	f->frcnt[1] = 62u; /* the counter wraps under the first arm */
+	f->now_ms = 1000u;
+	f->next_frame_ms = f->now_ms + F_FRAME_MS;
+}
+
+static uint32_t f_ctrl1(const struct fake *f)
+{
+	return f->regs[(f_ctrl(f, BOARD_CH) + 4u) / 4u];
+}
+
+/* The firmware's plane is as it left it, on the board's fake. */
+static void check_board_list(const struct fake *f, const uint32_t base[8])
+{
+	uint32_t i;
+
+	for (i = 0u; i < 33u; i++) {
+		CHECK(dl_word(f, BOARD_LIST + i) == (i < 8u ? base[i] : 0xb0b0b0b0u));
+	}
+}
+
+/* dtv_hvs_scale() with the board's frame, on the one fake. */
+static enum dtv_hvs_scale_result scale(struct dtv_hvs_scale *r, struct dtv_hvs_scaler *sc,
+				       uint32_t w, uint32_t h)
+{
+	return dtv_hvs_scale(r, sc, &kOps, &g, 0x3f400000ull, BOARD_PITCH, w, h, F_WAIT_MS);
+}
+
+static void test_scaled_words_are_pectins(void)
+{
+	uint32_t c, i;
+
+	for (c = 0u; c < sizeof(kScaled) / sizeof(kScaled[0]); c++) {
+		const uint32_t *base = kScaled[c].layout == DTV_HVS_ID_D0 ? kBoardD0 : kBoardC0;
+		uint32_t words[DTV_HVS_SCALED_MAX] = {};
+
+		CHECK(dtv_hvs_build_scaled(words, base, kScaled[c].w, kScaled[c].h, 1920u, 1080u,
+					   kScaled[c].channel * 512u, 0x690u) == 19u);
+		for (i = 0u; i < 19u; i++) {
+			CHECK(words[i] == kScaled[c].words[i]);
+		}
+	}
+	for (i = 0u; i < 11u; i++) {
+		CHECK(dtv_hvs_filter_word(i) == kFilter[i]);
+	}
+	CHECK(dtv_hvs_filter_word(11u) == 0u);
+}
+
+/* One axis alone: 1440x1080 is shown as it is, between two bars, and needs no scaler: Pectin's
+ * words are the eight of an unscaled plane, 0x490cc007 0xf0 0xfff0 0x0437059f ... */
+static void test_scaled_words_of_an_unscaled_picture(void)
+{
+	static const uint32_t want[10] = {0x490cc007u, 0x000000f0u, 0x0000fff0u, 0x0437059fu,
+					  0xc0c0c0c0u, 0x01992000u, 0x3f400000u, 0x00001e00u,
+					  0x80000000u, 0x80000000u};
+	uint32_t words[DTV_HVS_SCALED_MAX] = {};
+	uint32_t i;
+
+	CHECK(dtv_hvs_build_scaled(words, kBoardD0, 1440u, 1080u, 1920u, 1080u, 512u, 0x690u) ==
+	      10u);
+	for (i = 0u; i < 10u; i++) {
+		CHECK(words[i] == want[i]);
+	}
+}
+
+static void test_scaled_place(void)
+{
+	struct dtv_hvs_place p;
+	uint32_t words[DTV_HVS_SCALED_MAX] = {};
+
+	CHECK(dtv_hvs_place(&p, 1280u, 720u, 1920u, 1080u));
+	CHECK(p.x == 0u && p.y == 0u && p.width == 1920u && p.height == 1080u);
+	CHECK(dtv_hvs_place(&p, 1440u, 900u, 1920u, 1080u)); /* 16:10: bars of 96 */
+	CHECK(p.x == 96u && p.y == 0u && p.width == 1728u && p.height == 1080u);
+	CHECK(dtv_hvs_place(&p, 1024u, 768u, 1920u, 1080u)); /* 4:3: bars of 240 */
+	CHECK(p.x == 240u && p.y == 0u && p.width == 1440u && p.height == 1080u);
+	CHECK(dtv_hvs_place(&p, 1280u, 720u, 1920u, 1200u)); /* bars above and below */
+	CHECK(p.x == 0u && p.y == 60u && p.width == 1920u && p.height == 1080u);
+	/* Larger than the output in one direction, or empty: refused, and no list is built. */
+	CHECK(!dtv_hvs_place(&p, 2560u, 1080u, 1920u, 1080u));
+	CHECK(!dtv_hvs_place(&p, 1280u, 1081u, 1920u, 1080u));
+	CHECK(!dtv_hvs_place(&p, 0u, 720u, 1920u, 1080u));
+	CHECK(!dtv_hvs_place(&p, 1280u, 0u, 1920u, 1080u));
+	CHECK(!dtv_hvs_place(&p, 1280u, 720u, 4097u, 1080u));
+	CHECK(dtv_hvs_build_scaled(words, kBoardD0, 2560u, 1440u, 1920u, 1080u, 512u, 0x690u) ==
+	      0u);
+	CHECK(words[0] == 0u);
+}
+
+/* From the firmware's list to 1280x720 and back, on both steppings: the list and the filter in
+ * the list memory, LPTRS, and nothing else written. */
+static void test_scale_to_a_mode_and_back(void)
+{
+	static const uint32_t layouts[2] = {DTV_HVS_ID_D0, DTV_HVS_ID_C0};
+	uint32_t l, i;
+
+	for (l = 0u; l < 2u; l++) {
+		const uint32_t *base = l == 0u ? kBoardD0 : kBoardC0;
+		const uint32_t *want = l == 0u ? kScaled[0].words : kScaled[3].words;
+		struct dtv_hvs_scaler sc = {};
+		struct dtv_hvs_scale r = {};
+		uint32_t values[8] = {};
+		uint32_t before;
+
+		board_reset(&g, layouts[l]);
+		CHECK(scale(&r, &sc, 1280u, 720u) == DTV_HVS_SCALE_OK);
+		CHECK(r.channel == 1u && r.from == 0x3e0u && r.arm.list == 0x630u);
+		CHECK(r.arm.taken && r.arm.lact == 0x630u && !r.rolled_back);
+		CHECK(r.frcnt == 62u && r.arm.frcnt1 == 0u); /* two frames, over the wrap */
+		CHECK(latched(&g, 1u) == 0x630u && armed(&g, 1u) == 0x630u);
+		for (i = 0u; i < 19u; i++) {
+			CHECK(dl_word(&g, 0x630u + i) == want[i]);
+		}
+		for (i = 0u; i < 11u; i++) {
+			CHECK(dl_word(&g, 0x690u + i) == kFilter[i]);
+		}
+		CHECK(g.nwrites == 19u + 11u + 1u); /* the list, the filter, one arm */
+		CHECK(g.writes[g.nwrites - 1u].off == f_lptrs(&g, 1u)); /* the arm comes last */
+		CHECK(f_ctrl1(&g) == 0u); /* no bars: the background is left alone */
+		check_board_list(&g, base);
+		before = g.nwrites;
+
+		CHECK(scale(&r, &sc, 0u, 0u) == DTV_HVS_SCALE_OK);
+		CHECK(r.from == 0x630u && r.arm.list == 0x3e0u && r.arm.taken);
+		CHECK(r.place.width == 1920u && r.place.height == 1080u);
+		CHECK(latched(&g, 1u) == 0x3e0u);
+		CHECK(g.nwrites == before + 1u); /* LPTRS alone */
+		CHECK(lptrs_writes(&g, values, 1u) == 2u);
+		CHECK(lptrs_writes(&g, values, 0u) == 0u); /* the other output is not touched */
+		check_board_list(&g, base);
+	}
+}
+
+/* The console's own size, by its numbers, is the firmware's list too. */
+static void test_scale_the_output_s_size_is_the_firmware_s_list(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(scale(&r, &sc, 1920u, 1080u) == DTV_HVS_SCALE_OK);
+	CHECK(r.arm.list == 0x3e0u && g.nwrites == 1u && armed(&g, 1u) == 0x3e0u);
+}
+
+/* From one scaled mode to the next: the other list, the filter not written again.  The fake
+ * fails the test on a write to a list the HVS runs. */
+static void test_scale_between_two_modes(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	uint32_t i, before;
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(scale(&r, &sc, 1280u, 720u) == DTV_HVS_SCALE_OK);
+	before = g.nwrites;
+	CHECK(scale(&r, &sc, 1600u, 900u) == DTV_HVS_SCALE_OK);
+	CHECK(r.from == 0x630u && r.arm.list == 0x660u && r.arm.taken);
+	for (i = 0u; i < 19u; i++) {
+		CHECK(dl_word(&g, 0x660u + i) == kScaled[1].words[i]);
+		CHECK(dl_word(&g, 0x630u + i) == kScaled[0].words[i]);
+	}
+	CHECK(g.nwrites == before + 19u + 1u);
+	/* And back to the first list, which is free again: only the words that differ. */
+	before = g.nwrites;
+	CHECK(scale(&r, &sc, 1600u, 900u) == DTV_HVS_SCALE_OK);
+	CHECK(r.arm.list == 0x630u);
+	CHECK(g.nwrites == before + 3u + 1u); /* the source's size, the two steps, and the arm */
+}
+
+/* A picture with bars needs the background bit, before the arm; it goes when the bars go, after
+ * the arm, and never when the firmware had set it. */
+static void test_scale_bars_set_the_background_and_clear_it(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	uint32_t i, ctrl1, bit_at = 0u;
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	g.bars_allowed = true;
+	ctrl1 = f_ctrl(&g, 1u) + 4u;
+	CHECK(ctrl1 == 0x144u);	    /* D0: 0x100 + 0x40 + 4 (P/hdmi_kms_bcm2712.cpp:144-148) */
+	g.regs[ctrl1 / 4u] = 0x21u; /* bits that are not ours, kept */
+	CHECK(scale(&r, &sc, 1024u, 768u) == DTV_HVS_SCALE_OK);
+	CHECK(f_ctrl1(&g) == 0x121u && r.ctrl1_was == 0x21u && r.ctrl1 == 0x121u);
+	for (i = 0u; i < g.nwrites; i++) {
+		if (g.writes[i].off == ctrl1) {
+			bit_at = i;
+		}
+	}
+	CHECK(bit_at == g.nwrites - 2u); /* just before the arm */
+	for (i = 0u; i < 19u; i++) {
+		CHECK(dl_word(&g, 0x630u + i) == kScaled[2].words[i]);
+	}
+	/* Another picture with bars: the bit stays. */
+	CHECK(scale(&r, &sc, 1280u, 800u) == DTV_HVS_SCALE_OK);
+	CHECK(f_ctrl1(&g) == 0x121u);
+	/* None: the bit goes, after the arm. */
+	CHECK(scale(&r, &sc, 0u, 0u) == DTV_HVS_SCALE_OK);
+	CHECK(f_ctrl1(&g) == 0x21u);
+	CHECK(g.writes[g.nwrites - 1u].off == ctrl1);
+
+	/* The firmware's own bit is neither written nor cleared. */
+	board_reset(&g, DTV_HVS_ID_D0);
+	memset(&sc, 0, sizeof(sc));
+	g.regs[ctrl1 / 4u] = 0x100u;
+	CHECK(scale(&r, &sc, 1024u, 768u) == DTV_HVS_SCALE_OK);
+	CHECK(scale(&r, &sc, 0u, 0u) == DTV_HVS_SCALE_OK);
+	CHECK(f_ctrl1(&g) == 0x100u);
+}
+
+/* The list is armed and never taken: the firmware's is armed again, the bit of the bars goes,
+ * and the caller is told. */
+static void test_scale_not_taken_rolls_back(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	uint32_t values[8] = {};
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	g.bars_allowed = true;
+	g.never_latches = true;
+	CHECK(scale(&r, &sc, 1024u, 768u) == DTV_HVS_SCALE_NOT_TAKEN);
+	CHECK(r.arm.stepped && !r.arm.latched && !r.arm.taken && r.arm.lact == 0x3e0u);
+	CHECK(r.rolled_back && r.back.list == 0x3e0u && r.back.taken);
+	CHECK(lptrs_writes(&g, values, 1u) == 2u);
+	CHECK(values[0] == 0x630u && values[1] == 0x3e0u);
+	CHECK(armed(&g, 1u) == 0x3e0u && latched(&g, 1u) == 0x3e0u);
+	CHECK(f_ctrl1(&g) == 0u);
+	CHECK(g.slept_ms <= 2u * F_WAIT_MS);
+	check_board_list(&g, kBoardD0);
+
+	/* A counter that never moves: both waits run to their bound, and end. */
+	board_reset(&g, DTV_HVS_ID_D0);
+	memset(&sc, 0, sizeof(sc));
+	g.next_frame_ms = 0xffffffffu;
+	CHECK(scale(&r, &sc, 1280u, 720u) == DTV_HVS_SCALE_NOT_TAKEN);
+	CHECK(!r.arm.stepped && !r.back.stepped && r.rolled_back);
+	CHECK(armed(&g, 1u) == 0x3e0u);
+	CHECK(g.slept_ms == 2u * F_WAIT_MS);
+}
+
+/* Not taken while a scaled mode is on: that mode's list is what is armed again, for it is the
+ * mode the caller stays in; the firmware's list, once asked, stays armed. */
+static void test_scale_not_taken_from_a_scaled_mode(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	g.bars_allowed = true;
+	CHECK(scale(&r, &sc, 1024u, 768u) == DTV_HVS_SCALE_OK);
+	g.never_latches = true;
+	CHECK(scale(&r, &sc, 1280u, 720u) == DTV_HVS_SCALE_NOT_TAKEN);
+	CHECK(r.rolled_back && r.back.list == 0x630u && r.back.taken);
+	CHECK(armed(&g, 1u) == 0x630u && latched(&g, 1u) == 0x630u);
+	CHECK(f_ctrl1(&g) == 0x100u); /* its bars are still on screen */
+
+	CHECK(scale(&r, &sc, 0u, 0u) == DTV_HVS_SCALE_NOT_TAKEN);
+	CHECK(!r.rolled_back && armed(&g, 1u) == 0x3e0u);
+	CHECK(f_ctrl1(&g) == 0x100u); /* the bars may still be there */
+	/* The HVS takes lists again: asked once more, it is done, and the bit goes. */
+	g.never_latches = false;
+	CHECK(scale(&r, &sc, 0u, 0u) == DTV_HVS_SCALE_OK);
+	CHECK(latched(&g, 1u) == 0x3e0u && f_ctrl1(&g) == 0u);
+}
+
+/* Every doubt writes nothing. */
+static void test_scale_refuses_and_writes_nothing(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	uint32_t i;
+
+#define REFUSED(w, h, text)                                                                        \
+	do {                                                                                       \
+		CHECK(scale(&r, &sc, (w), (h)) == DTV_HVS_SCALE_REFUSED);                          \
+		CHECK(r.why != NULL && strstr(r.why, (text)) != NULL);                             \
+		CHECK(g.nwrites == 0u);                                                            \
+		memset(&sc, 0, sizeof(sc));                                                        \
+		board_reset(&g, DTV_HVS_ID_D0);                                                    \
+	} while (0)
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	REFUSED(2560u, 1440u, "larger than the output");
+	REFUSED(1280u, 1200u, "larger than the output");
+	REFUSED(1280u, 0u, "empty");
+	g.regs[DTV_HVS_VERSION / 4u] = 0x52u;
+	REFUSED(1280u, 720u, "neither layout");
+	g.present = false;
+	REFUSED(1280u, 720u, "neither layout");
+	g.regs[f_ctrl(&g, 1u) / 4u] &= 0x7fffffffu; /* the channel is off */
+	REFUSED(1280u, 720u, "no running channel");
+	set_dl_word(&g, BOARD_LIST + 6u, 0x3f000000u); /* another frame */
+	REFUSED(1280u, 720u, "no running channel");
+	set_dl_word(&g, BOARD_LIST, 0x600c4007u); /* a scaled plane of the firmware's */
+	REFUSED(1280u, 720u, "no running channel");
+	set_dl_word(&g, BOARD_LIST + 7u, 8192u);
+	REFUSED(1280u, 720u, "pitch");
+	set_dl_word(&g, BOARD_LIST + 3u, 0x02cf04ffu); /* a plane smaller than the output */
+	REFUSED(1280u, 720u, "whole output");
+	set_dl_word(&g, BOARD_LIST + 1u, 0x00000010u); /* or not at its corner */
+	REFUSED(1280u, 720u, "whole output");
+	/* The list memory: another channel's list runs over our words, or never ends. */
+	g.regs[f_lptrs(&g, 0u) / 4u] = 0x668u;
+	REFUSED(1280u, 720u, "free");
+	set_dl_word(&g, 0x618u, 0x600cc007u); /* 32 words from 0x618: over 0x630 */
+	g.regs[f_dl(&g, 0u) / 4u] = 0x618u;
+	REFUSED(1280u, 720u, "free");
+	set_dl_word(&g, 0x100u, 0x40000007u); /* NEXT 0 */
+	REFUSED(1280u, 720u, "free");
+	/* The third output, whose part of the line buffer no source gives. */
+	for (i = 0u; i < 8u; i++) {
+		set_dl_word(&g, 0x200u + i, kBoardD0[i]);
+	}
+	g.regs[f_ctrl(&g, 2u) / 4u] = g.regs[f_ctrl(&g, 1u) / 4u];
+	g.regs[f_ctrl(&g, 1u) / 4u] = 0u;
+	g.regs[f_dl(&g, 2u) / 4u] = g.regs[f_lptrs(&g, 2u) / 4u] = 0x200u;
+	g.running[2] = true;
+	REFUSED(1280u, 720u, "line buffer");
+#undef REFUSED
+}
+
+/* The firmware moved to another list between two calls: it is found again, and it is the one
+ * the native mode goes back to. */
+static void test_scale_the_firmware_moved_on(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	uint32_t i;
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(scale(&r, &sc, 1280u, 720u) == DTV_HVS_SCALE_OK);
+	for (i = 0u; i < 8u; i++) {
+		set_dl_word(&g, 0x200u + i, kBoardD0[i]);
+	}
+	g.regs[f_dl(&g, 1u) / 4u] = g.regs[f_lptrs(&g, 1u) / 4u] = 0x200u;
+	CHECK(scale(&r, &sc, 1600u, 900u) == DTV_HVS_SCALE_OK);
+	CHECK(r.from == 0x200u);
+	CHECK(scale(&r, &sc, 0u, 0u) == DTV_HVS_SCALE_OK);
+	CHECK(r.arm.list == 0x200u && latched(&g, 1u) == 0x200u);
+}
+
+/* The flip of dtvhvs=2 and a scaled mode: the flip refuses a list that is not plain. */
+static void test_flip_refuses_while_a_scaled_mode_is_on(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	struct dtv_hvs_flip fl = {};
+	uint32_t before;
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(scale(&r, &sc, 1280u, 720u) == DTV_HVS_SCALE_OK);
+	before = g.nwrites;
+	CHECK(dtv_hvs_flip_test(&fl, &kOps, &g, DTV_HVS_ID_D0, 1u, OURS_ADDR, NULL, F_WAIT_MS) ==
+	      DTV_HVS_FLIP_REFUSED);
+	CHECK(g.nwrites == before);
+}
+
 /* ---- The scenarios: the log ---------------------------------------------------------------- */
 
 /* One line for a snapshot, with all the brief asks of it: enabled, mode, frame counter, list
@@ -1658,6 +2151,18 @@ int main(void)
 	test_flip_a_frame_between_a_counter_reading_and_the_arm();
 	test_flip_the_copy_goes_past_a_second_firmware_list();
 	test_format_one_line_per_channel();
+	test_scaled_words_are_pectins();
+	test_scaled_words_of_an_unscaled_picture();
+	test_scaled_place();
+	test_scale_to_a_mode_and_back();
+	test_scale_the_output_s_size_is_the_firmware_s_list();
+	test_scale_between_two_modes();
+	test_scale_bars_set_the_background_and_clear_it();
+	test_scale_not_taken_rolls_back();
+	test_scale_not_taken_from_a_scaled_mode();
+	test_scale_refuses_and_writes_nothing();
+	test_scale_the_firmware_moved_on();
+	test_flip_refuses_while_a_scaled_mode_is_on();
 	printf("%u checks, %u failed\n", checks, failures);
 	return failures != 0u ? 1 : 0;
 }
