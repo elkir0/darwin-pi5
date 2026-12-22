@@ -118,13 +118,18 @@ def _on_mac_arm64_with_xcrun() -> bool:
 def test_bench_on_mac(tmp_path: Path) -> None:
     """Build and run the bench once; assert only what every Mac with SIP gives."""
     out_dir = tmp_path / "b"
-    subprocess.run(
+    build = subprocess.run(
         ["sh", str(BENCH / "build.sh"), str(out_dir)],
-        check=True,
         capture_output=True,
         text=True,
         timeout=120,
     )
+    if build.returncode != 0:
+        said = (build.stderr or build.stdout).strip()[-600:]
+        # The bench asks questions about macOS 27; an older Mac's tools may not build it.
+        if int(platform.mac_ver()[0].split(".")[0]) < 27:
+            pytest.skip(f"the bench does not build on macOS {platform.mac_ver()[0]}: {said}")
+        pytest.fail(said)
     run = subprocess.run(
         ["sh", str(BENCH / "secparity.sh"), str(out_dir)],
         check=True,
