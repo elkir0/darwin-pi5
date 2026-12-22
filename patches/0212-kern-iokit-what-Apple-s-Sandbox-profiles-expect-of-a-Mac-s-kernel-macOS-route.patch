@@ -1,0 +1,204 @@
+From 0000000000000000000000000000000000000212 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 08:02:00 -0400
+Subject: [PATCH] kern, iokit: what Apple's Sandbox profiles expect of a Mac's
+ kernel (macOS route)
+
+With Apple's Sandbox (dtvapplesec=, bit 0x10) and SIP on, the profiles of macOS 27.2.1 judge what our
+kernel asks and the names our drivers carry. Four differences, each seen in the refusals the kext prints
+with its own boot argument sb_serial_reporting=1 (m27-sec-07):
+
+- gethostuuid() asked the Sandbox for "hw.uuid", as an iPhone's kernel does. macOS's does not, so no
+  profile allows it, and apsd died of the refusal at each launch.
+- A connection derived from an XPC service port is told to the policy, as in macOS's kernel
+  (mac_proc_notify_service_port_derive()).
+- The key store's user client is of class AppleKeyStoreUserClient: 125 profiles name it.
+- The GPU's client can be opened on the IOAccelerator of the Metal plug-in too, with the type
+  DTV_V3D_ACCELERATOR_TYPE: a profile lets a program open the clients below an IOAccelerator
+  (iokit-connection "IOAccelerator"), and none names DtvV3D. The older door stays. With type 0 the
+  accelerator has no client, as before.
+
+Under QEMU (m27-sec-08) apsd stays, and WindowServer runs under its own profile. The GPU's new door is
+not run: QEMU has no V3D.
+---
+ bsd/kern/sys_generic.c           |  6 +++++-
+ iokit/Kernel/arm/DtvKeyStore.cpp | 15 ++++++++-------
+ iokit/Kernel/arm/DtvV3D.cpp      | 11 +++++++++--
+ iokit/Kernel/arm/dtv_v3d_abi.h   |  8 ++++++++
+ osfmk/ipc/ipc_service_port.c     |  8 ++++----
+ 5 files changed, 34 insertions(+), 14 deletions(-)
+
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index edac75b..2861b21 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -2199,7 +2199,11 @@ gethostuuid(struct proc *p, struct gethostuuid_args *uap, __unused int32_t *retv
+ 
+ 	/* Check entitlement */
+ 	if (!IOCurrentTaskHasEntitlement("com.apple.private.getprivatesysid")) {
+-#if !defined(XNU_TARGET_OS_OSX)
++		/*
++		 * DarwinTV (ADR 0023): macOS's kernel does not ask, so macOS's Sandbox profiles do not allow
++		 * "hw.uuid", and apsd dies of the refusal.
++		 */
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #if CONFIG_MACF
+ 		if ((error = mac_system_check_info(kauth_cred_get(), "hw.uuid")) != 0) {
+ 			/* EPERM invokes userspace upcall if present */
+diff --git a/iokit/Kernel/arm/DtvKeyStore.cpp b/iokit/Kernel/arm/DtvKeyStore.cpp
+index 590e821..7a8b25c 100644
+--- a/iokit/Kernel/arm/DtvKeyStore.cpp
++++ b/iokit/Kernel/arm/DtvKeyStore.cpp
+@@ -22,7 +22,8 @@
+  * sweet-console-crash-log (selector 103), and of 0055,
+  * sweet-aks-ext-state-sampler-depth (MIT, Copyright (c) 2026
+  * dipa-studio): iokit/Kernel/arm/SweetKeyStore.cpp. For this tree: the
+- * class and its user client are DtvKeyStore and DtvKeyStoreUserClient;
++ * class is DtvKeyStore, and its user client AppleKeyStoreUserClient, the
++ * name that the Sandbox profiles of macOS allow (ADR 0023);
+  * the service is instantiated as the subclass AppleKeyStore and registered
+  * under that name, which are what userland matches, as 0051 registers its
+  * root under IOCoreSurfaceRoot; the log is "dtv aks:".
+@@ -95,7 +96,7 @@ bool DtvKeyStore::start(IOService *provider)
+ 	if (!IOService::start(provider)) {
+ 		return false;
+ 	}
+-	setProperty(kIOUserClientClassKey, "DtvKeyStoreUserClient");
++	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
+ 	setName("AppleKeyStore");
+ 	registerService();
+ 	IOLog("dtv aks: AppleKeyStore registered: a store of DarwinTV in software, no hardware key "
+@@ -117,9 +118,9 @@ class AppleKeyStore : public DtvKeyStore
+ 
+ OSDefineMetaClassAndStructors(AppleKeyStore, DtvKeyStore);
+ 
+-class DtvKeyStoreUserClient : public IOUserClient
++class AppleKeyStoreUserClient : public IOUserClient
+ {
+-	OSDeclareDefaultStructors(DtvKeyStoreUserClient);
++	OSDeclareDefaultStructors(AppleKeyStoreUserClient);
+ 
+       public:
+ 	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+@@ -128,9 +129,9 @@ class DtvKeyStoreUserClient : public IOUserClient
+ 				void *reference) APPLE_KEXT_OVERRIDE;
+ };
+ 
+-OSDefineMetaClassAndStructors(DtvKeyStoreUserClient, IOUserClient);
++OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient);
+ 
+-IOReturn DtvKeyStoreUserClient::clientClose(void)
++IOReturn AppleKeyStoreUserClient::clientClose(void)
+ {
+ 	terminate();
+ 	return kIOReturnSuccess;
+@@ -211,7 +212,7 @@ static uint32_t dtv_aks_struct_out_size(IOExternalMethodArguments *args)
+ 		   : args->structureOutputSize;
+ }
+ 
+-IOReturn DtvKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++IOReturn AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+ 					       __unused IOExternalMethodDispatch *dispatch,
+ 					       __unused OSObject *target, __unused void *reference)
+ {
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 703b1a5..2f33a93 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -3897,6 +3897,7 @@ class DtvV3DUserClient : public IOUserClient
+ 	OSDeclareDefaultStructors(DtvV3DUserClient);
+ 
+ 	DtvV3D *fService;
++	bool fByAccelerator; /* opened with DTV_V3D_ACCELERATOR_TYPE */
+ 
+       public:
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -3966,13 +3967,14 @@ dtv_v3d_client_open(struct dtv_v3d_client *c, task_t task)
+ bool
+ DtvV3DUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {
+-	if (type != DTV_V3D_CONNECT_TYPE) {
++	if (type != DTV_V3D_CONNECT_TYPE && type != DTV_V3D_ACCELERATOR_TYPE) {
+ 		return false;
+ 	}
+ 	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+ 		return false;
+ 	}
+ 	fService = NULL;
++	fByAccelerator = type == DTV_V3D_ACCELERATOR_TYPE;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	dtv_v3d_client_open(&fClient, owningTask);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+@@ -3985,7 +3987,12 @@ DtvV3DUserClient::start(IOService *provider)
+ 	if (!IOUserClient::start(provider)) {
+ 		return false;
+ 	}
+-	fService = OSDynamicCast(DtvV3D, provider);
++	/*
++	 * Opened on the IOAccelerator of the Metal plug-in, the client hangs below it in the registry, where
++	 * Apple's Sandbox looks (ADR 0023), and serves the GPU all the same.  The type says which door it was:
++	 * type 0 on an IOAccelerator means a surface client of Apple's, which there is none of here.
++	 */
++	fService = fByAccelerator ? dtv_v3d_service : OSDynamicCast(DtvV3D, provider);
+ 	if (fService == NULL) {
+ 		return false;
+ 	}
+diff --git a/iokit/Kernel/arm/dtv_v3d_abi.h b/iokit/Kernel/arm/dtv_v3d_abi.h
+index 6a18fbf..d91125d 100644
+--- a/iokit/Kernel/arm/dtv_v3d_abi.h
++++ b/iokit/Kernel/arm/dtv_v3d_abi.h
+@@ -45,6 +45,14 @@
+ /* The type given to IOServiceOpen(). */
+ #define DTV_V3D_CONNECT_TYPE 0u
+ 
++/*
++ * The other door to the same client: the IOAccelerator of the Metal plug-in, with a type of its own.
++ * A sandboxed program may open the clients of an IOAccelerator and no other GPU service (system.sb,
++ * system-graphics: iokit-connection "IOAccelerator"), so this one is tried first.
++ */
++#define DTV_V3D_ACCELERATOR_CLASS "DtvMetalAccelerator"
++#define DTV_V3D_ACCELERATOR_TYPE  0x44563344u /* "DV3D" */
++
+ /* The version of this interface, returned by DTV_V3D_SEL_VERSION. */
+ #define DTV_V3D_ABI_VERSION 2u
+ 
+diff --git a/osfmk/ipc/ipc_service_port.c b/osfmk/ipc/ipc_service_port.c
+index 7879d3e..9631dcf 100644
+--- a/osfmk/ipc/ipc_service_port.c
++++ b/osfmk/ipc/ipc_service_port.c
+@@ -229,7 +229,7 @@ ipc_bootstrap_port_label_dealloc(ipc_object_label_t label)
+ 	}
+ }
+ 
+-#if CONFIG_MACF && XNU_TARGET_OS_OSX
++#if CONFIG_MACF && (XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX))
+ __static_testable __mockable bool
+ ipc_service_port_string_name_is_empty(struct mach_service_port_info *sp_info)
+ {
+@@ -281,7 +281,7 @@ ipc_service_port_derive_sblabel(
+ 	 * sandbox by not passing certain MPO flags.
+ 	 */
+ 	bool is_forward_connection_channel = !(flags & MPO_IMMOVABLE_RECEIVE);
+-#if CONFIG_MACF && XNU_TARGET_OS_OSX
++#if CONFIG_MACF && (XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX))
+ 	struct mach_service_port_info sp_info = {};
+ #endif
+ 
+@@ -306,7 +306,7 @@ ipc_service_port_derive_sblabel(
+ 			return KERN_INVALID_CAPABILITY;
+ 		}
+ 
+-#if CONFIG_MACF && XNU_TARGET_OS_OSX
++#if CONFIG_MACF && (XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX))
+ 		ipc_service_port_label_get_info(sp_label.iol_service, &sp_info);
+ #endif
+ 
+@@ -328,7 +328,7 @@ ipc_service_port_derive_sblabel(
+ 			}
+ 		}
+ 
+-#if CONFIG_MACF && XNU_TARGET_OS_OSX
++#if CONFIG_MACF && (XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX))
+ 		if (!ipc_service_port_string_name_is_empty(&sp_info) && is_forward_connection_channel) {
+ 			mac_proc_notify_service_port_derive(&sp_info);
+ 		}

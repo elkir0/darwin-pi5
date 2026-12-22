@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000221 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 14:17:12 -0400
+Subject: [PATCH] sched: a larger share for background work, when asked (macOS
+ route)
+
+A Mac has efficiency cores, where background work runs beside the rest.  This
+board has four equal cores in one cluster.  When they are all busy, the clutch
+scheduler gives the background bucket one window of 2 ms every 175 to 250 ms,
+about 1 %.  At the first login under Apple's security, 329 background threads
+were ready, some for 32 s; seven of them were opendirectoryd's, which answered
+nobody meanwhile (m27-hw-130, spindump).
+
+Two boot arguments, in microseconds: dtvbgwcel= (the bucket's deadline, 250000
+in Apple's source; refused at or below the utility bucket's 150000) and
+dtvbgwin= (its window, 2000 in Apple's source, 40000 at most).  Without them
+Apple's values stay.
+---
+ osfmk/kern/sched_clutch.c | 41 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 768efa7..8f415e3 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -251,6 +251,39 @@ static uint32_t sched_clutch_thread_quantum_us[TH_BUCKET_SCHED_MAX] = {
+ 
+ static uint64_t sched_clutch_thread_quantum[TH_BUCKET_SCHED_MAX] = {0};
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * A Mac has efficiency cores, where background work runs beside the rest.  This
++ * board has four equal cores in one cluster.  When they are all busy, the
++ * background bucket gets one window of 2 ms every 175 to 250 ms, about 1 %, and
++ * whatever waits for a background thread waits with it: at the first login under
++ * Apple's security, opendirectoryd had threads ready for up to 17 s and answered
++ * nobody (m27-hw-130).  Two boot arguments, in microseconds, set the bucket's
++ * deadline and its window.  Without them, or out of range, Apple's values stay.
++ * The deadline stays behind that of the utility bucket: an earlier one would
++ * put the background first.
++ */
++static TUNABLE(uint32_t, dtv_bg_wcel_us, "dtvbgwcel", 0);
++static TUNABLE(uint32_t, dtv_bg_window_us, "dtvbgwin", 0);
++static uint64_t dtv_bg_window;
++
++#define DTV_BG_WCEL_MAX_US      1000000
++#define DTV_BG_WINDOW_MAX_US    40000
++
++static void
++dtv_bg_tunables_init(void)
++{
++	if (dtv_bg_wcel_us > sched_clutch_root_bucket_wcel_us[TH_BUCKET_SHARE_UT] &&
++	    dtv_bg_wcel_us <= DTV_BG_WCEL_MAX_US) {
++		sched_clutch_root_bucket_wcel_us[TH_BUCKET_SHARE_BG] = dtv_bg_wcel_us;
++	}
++	if (dtv_bg_window_us > sched_clutch_thread_quantum_us[TH_BUCKET_SHARE_BG] &&
++	    dtv_bg_window_us <= DTV_BG_WINDOW_MAX_US) {
++		clock_interval_to_absolutetime_interval(dtv_bg_window_us, NSEC_PER_USEC, &dtv_bg_window);
++	}
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ /*
+  * sched_clutch_us_to_abstime()
+  *
+@@ -916,6 +949,11 @@ evaluate_root_buckets:
+ 	if (edf_bucket->scrb_starvation_avoidance) {
+ 		/* Check if the EDF bucket is in an expired starvation avoidance window */
+ 		uint64_t starvation_window = sched_clutch_thread_quantum[edf_bucket->scrb_bucket];
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (edf_bucket->scrb_bucket == TH_BUCKET_SHARE_BG && dtv_bg_window != 0) {
++			starvation_window = dtv_bg_window;
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		if (timestamp >= (edf_bucket->scrb_starvation_ts + starvation_window)) {
+ 			/* Starvation avoidance window is over; update deadline and re-evaluate EDF */
+ 			edf_bucket->scrb_starvation_avoidance = false;
+@@ -3317,6 +3355,9 @@ sched_clutch_pset_init(processor_set_t pset)
+ static void
+ sched_clutch_tunables_init(void)
+ {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_bg_tunables_init();
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	sched_clutch_us_to_abstime(sched_clutch_root_bucket_wcel_us, sched_clutch_root_bucket_wcel);
+ 	sched_clutch_us_to_abstime(sched_clutch_root_bucket_warp_us, sched_clutch_root_bucket_warp);
+ 	sched_clutch_us_to_abstime(sched_clutch_thread_quantum_us, sched_clutch_thread_quantum);
+-- 
+2.52.0
+

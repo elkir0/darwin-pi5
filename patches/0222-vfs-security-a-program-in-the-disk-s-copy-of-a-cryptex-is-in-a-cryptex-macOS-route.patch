@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000222 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 14:17:12 -0400
+Subject: [PATCH] vfs, security: a program in the disk's copy of a cryptex is
+ in a cryptex (macOS route)
+
+Apple's AMFI starts Safari, its helpers and WebKit's from a sealed volume only
+(launch constraint on-authorized-authapfs-volume), and asks the file system by
+FSIOC_AUTH_FS.  A Mac grafts the sealed images of the cryptexes on the Preboot
+volume.  Our disk has a copy of their files in the same folders, and APFS says
+no.  VNOP_IOCTL() now answers for a regular file below
+/System/Volumes/Preboot/Cryptexes that has the flag SF_RESTRICTED: no program
+can change such a file while System Integrity Protection is on.
+tools/guest-update/guard-cryptex.sh sets the flag.
+
+On the board (m27-hw-132) Safari opens under the strict profile in 10 to 12 s,
+where the launch was refused, and no launch constraint is broken.
+---
+ bsd/kern/amfi_static.c | 42 +++++++++++++++++++++++++++++++++++++++++-
+ bsd/vfs/kpi_vfs.c      | 10 ++++++++++
+ 2 files changed, 51 insertions(+), 1 deletion(-)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index 9695c90..91b1b0f 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -41,7 +41,9 @@
+ #endif
+ #include <sys/proc.h>
+ #include <sys/systm.h>
++#include <sys/stat.h>
+ #include <sys/vnode.h>
++#include <kern/zalloc.h>       /* ZV_NAMEI, for the paths below */
+ #include <security/mac_policy.h>
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -265,6 +267,45 @@ amfi_static_set_category(mount_t mp, struct cs_blob *cs_blob)
+ 		(void) csblob_set_validation_category(cs_blob, CS_VALIDATION_CATEGORY_NONE);
+ 	}
+ }
++
++/*
++ * Is this file in a cryptex?  Apple's AMFI asks the file system, by
++ * FSIOC_AUTH_FS, whether a program is on a sealed volume, and starts Safari and
++ * its helpers from nowhere else (launch constraints).  A Mac grafts the sealed
++ * image of the cryptex on the Preboot volume; our disk has a copy of its files
++ * in the same folder, which APFS cannot vouch for.  The kernel answers for that
++ * folder, and only for a file System Integrity Protection guards (SF_RESTRICTED):
++ * as in the sealed image, no program can change it while SIP is on.
++ */
++int amfi_static_in_cryptex(vnode_t vp, vfs_context_t ctx);      /* for VNOP_IOCTL() */
++
++int
++amfi_static_in_cryptex(vnode_t vp, vfs_context_t ctx)
++{
++	static const char folder[] = "/System/Volumes/Preboot/Cryptexes/";
++	struct vnode_attr va;
++	mount_t mp = vnode_mount(vp);
++	char *path;
++	int len = MAXPATHLEN;
++	int in = 0;
++
++	if (mp == NULL || !vnode_isreg(vp) ||
++	    strcmp(vfs_statfs(mp)->f_mntonname, "/System/Volumes/Preboot") != 0) {
++		return 0;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_flags);
++	if (vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_flags) ||
++	    (va.va_flags & SF_RESTRICTED) == 0) {
++		return 0;
++	}
++	path = zalloc(ZV_NAMEI);
++	if (vn_getpath(vp, path, &len) == 0) {
++		in = strncmp(path, folder, sizeof(folder) - 1) == 0;
++	}
++	zfree(ZV_NAMEI, path);
++	return in;
++}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+@@ -461,7 +502,6 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, amfi_static_policy_start);
+ #include <sys/proc_private.h>   /* proc_task(), for dtv_sb_check_answer() below */
+ #include <sys/kauth.h>          /* kauth_cred_proc_ref(), for dtv_sb_container_get() below */
+ #include <kern/locks.h>         /* LCK_MTX_DECLARE, for the container table's mutex */
+-#include <kern/zalloc.h>       /* ZV_NAMEI, for dtv_sb_check_xpc_service() below */
+ /* security/mac_dtv_rootless.c (ADR 0017) */
+ extern int dtv_rootless_syscall(struct proc *p, int call, user_addr_t arg);
+ /* osfmk/kern/dtv_permissive.c */
+diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
+index 307bf55..0f06cb6 100644
+--- a/bsd/vfs/kpi_vfs.c
++++ b/bsd/vfs/kpi_vfs.c
+@@ -4162,6 +4162,10 @@ struct vnop_ioctl_args {
+ 	vfs_context_t a_context;
+ };
+ #endif /* 0*/
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++extern int amfi_static_in_cryptex(vnode_t vp, vfs_context_t ctx);       /* bsd/kern/amfi_static.c */
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ errno_t
+ VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_t ctx)
+ {
+@@ -4207,6 +4211,12 @@ VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_t ct
+ 	_err = (*vp->v_op[vnop_ioctl_desc.vdesc_offset])(&a);
+ 	DTRACE_FSINFO(ioctl, vnode_t, vp);
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (_err != 0 && command == FSIOC_AUTH_FS && amfi_static_in_cryptex(vp, ctx)) {
++		_err = 0;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ 	return _err;
+ }
+ 
+-- 
+2.52.0
+

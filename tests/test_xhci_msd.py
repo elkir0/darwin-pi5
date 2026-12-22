@@ -163,14 +163,26 @@ def run_host(binary: Path) -> subprocess.CompletedProcess:
 
 
 def head_core(tmp_path: Path, name: str) -> Path | None:
-    """The four core files as HEAD leaves them, in their own directory; None when absent."""
+    """The four core files as they were before the recovery, in their own directory.
+
+    That is the parent of the commit that gave the operations their clock (now_us), or HEAD
+    where the recovery is not committed yet.  None when they are absent.
+    """
     if not shutil.which("git"):
         return None
+    header = "iokit/Kernel/arm/dtv_usb_msd.h"
+    found = subprocess.run(
+        ["git", "-C", str(XNU), "log", "--format=%H", "-S", "now_us", "HEAD", "--", header],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.split()
+    base = f"{found[-1]}^" if found else "HEAD"
     out = tmp_path / name
     out.mkdir()
     for file in CORE_FILES:
         shown = subprocess.run(
-            ["git", "-C", str(XNU), "show", f"HEAD:iokit/Kernel/arm/{file}"],
+            ["git", "-C", str(XNU), "show", f"{base}:iokit/Kernel/arm/{file}"],
             capture_output=True,
             check=False,
         )
@@ -199,14 +211,14 @@ def test_xhci_msd_host(tmp_path: Path) -> None:
 
 
 def test_xhci_msd_old_code_fails(tmp_path: Path) -> None:
-    """The same scenarios built against the HEAD cores must fail: the tests bite.
+    """The same scenarios built against the cores without the recovery must fail: the tests bite.
 
     The harness is built with -DDTV_MSD_HOST_LEGACY=1, which compiles out the checks that
-    name the recovery counters the HEAD cores do not have; everything else is identical.
+    name the recovery counters these cores do not have; everything else is identical.
     """
     legacy = head_core(tmp_path, "legacy")
     if legacy is None:
-        pytest.skip("no git, or HEAD has no patched cores to compare against")
+        pytest.skip("no git, or no patched cores to compare against")
     binary = build_host(tmp_path, "xhci_msd_legacy", legacy, ["-DDTV_MSD_HOST_LEGACY=1"])
     ran = run_host(binary)
     stdout = ran.stdout.decode(errors="replace")
@@ -248,7 +260,7 @@ def test_xhci_msd_same_without_the_macro(tmp_path: Path) -> None:
         pytest.skip("no unifdef: cannot compare the cores without the macro")
     legacy = head_core(tmp_path, "legacy-unifdef")
     if legacy is None:
-        pytest.skip("no git, or HEAD has no patched cores to compare against")
+        pytest.skip("no git, or no patched cores to compare against")
 
     def unifdef(source: Path) -> bytes:
         # unifdef exits 1 when it processed any line: the output is what matters.

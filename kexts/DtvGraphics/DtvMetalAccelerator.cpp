@@ -72,6 +72,12 @@ DtvMetalAccelerator::start(IOService *provider)
 		setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
 		IOLog("DtvMetalAccelerator: IOGLBundleName AppleMetalOpenGLRenderer (dtvgl=1)\n");
 	}
+	/*
+	 * The GPU's client can be opened here too, with a type of its own (tools/gpu/dtvdrm/dtv_v3d_abi.h): the
+	 * Sandbox lets a program open the clients of an IOAccelerator, and no service named DtvV3D (ADR 0023).
+	 * IOService::newUserClient() makes the client of this class, which the kernel defines.
+	 */
+	setProperty("IOUserClientClass", "DtvV3DUserClient");
 	OSString *pluginName = OSDynamicCast(OSString, getProperty("MetalPluginName"));
 	OSString *pluginClass = OSDynamicCast(OSString, getProperty("MetalPluginClassName"));
 	IOLog("DtvMetalAccelerator: IOAccelerator::start %d, MetalPluginName %s, "

@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000215 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 10:48:57 -0400
+Subject: [PATCH] osfmk: Apple's EndpointSecurity and AppleSystemPolicy start
+ when asked (macOS route)
+
+Under dtv_permissive=1 the two kexts are held back like Apple's Sandbox and
+Quarantine: dtvapplesec=0x40 lets com.apple.iokit.EndpointSecurity start and
+0x80 com.apple.AppleSystemPolicy.  One prelinked kernel then serves the daily
+profile (mask 0) and the strict one (mask 255).  No stand-in of ours answers
+for them.
+---
+ osfmk/kern/dtv_permissive.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/osfmk/kern/dtv_permissive.c b/osfmk/kern/dtv_permissive.c
+index 805ccf7..c30e5d4 100644
+--- a/osfmk/kern/dtv_permissive.c
++++ b/osfmk/kern/dtv_permissive.c
+@@ -48,6 +48,8 @@ __private_extern__ int dtv_permissive_on(void);
+ #define DTV_APPLESEC_AMFI       0x8u    /* bit 8: com.apple.driver.AppleMobileFileIntegrity */
+ #define DTV_APPLESEC_SANDBOX    0x10u   /* bit 16: com.apple.security.sandbox */
+ #define DTV_APPLESEC_QUARANTINE 0x20u   /* bit 32: com.apple.security.quarantine */
++#define DTV_APPLESEC_ES         0x40u   /* bit 64: com.apple.iokit.EndpointSecurity */
++#define DTV_APPLESEC_ASP        0x80u   /* bit 128: com.apple.AppleSystemPolicy */
+ 
+ struct dtv_permissive_kext {
+ 	const char *identifier;
+@@ -64,6 +66,9 @@ static struct dtv_permissive_kext dtv_permissive_kexts[] = {
+ 	/* Both register a MAC policy of the name of one of our stand-ins, which stand down with the bit. */
+ 	{ "com.apple.security.sandbox", "Apple's Sandbox policy", DTV_APPLESEC_SANDBOX, 0 },
+ 	{ "com.apple.security.quarantine", "Apple's Quarantine policy", DTV_APPLESEC_QUARANTINE, 0 },
++	/* No stand-in of ours to stand down: they are only held back, as the two above, without their bit. */
++	{ "com.apple.iokit.EndpointSecurity", "Apple's EndpointSecurity", DTV_APPLESEC_ES, 0 },
++	{ "com.apple.AppleSystemPolicy", "Apple's System Policy", DTV_APPLESEC_ASP, 0 },
+ };
+ 
+ static int dtv_permissive_state;                /* 0 unread, 1 off, 2 on */

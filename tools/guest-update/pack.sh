@@ -29,8 +29,9 @@ while [ $# -gt 0 ]; do
 	esac
 	shift 2
 done
+# no owner names: with one, the guest's tar asks opendirectoryd for it, which can take minutes at the first login
+COPYFILE_DISABLE=1 tar -czf "$out" --uid 0 --gid 0 --uname '' --gname '' -C "$tmp" .
 # the registry hands a property out in a form whose lengths have 24 bits
-COPYFILE_DISABLE=1 tar -czf "$out" -C "$tmp" .
 size=$(wc -c < "$out" | tr -d ' ')
 [ "$size" -lt 16777216 ] || { echo "pack.sh: $size bytes: the registry gives 16 MiB at most" >&2; exit 1; }
 echo "$out: $(wc -l < "$tmp/owners.tsv" | tr -d ' ') files, $size bytes"

@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000216 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 11:07:27 -0400
+Subject: [PATCH] security: a Mac's list of policies and label slots (macOS
+ route)
+
+A Mac's kernel allocates the list of MAC policies and lets it grow, and has
+seven label slots; an iPhone's has a fixed list in memory made read-only and
+three or four slots.  With AppleImage4, AMFI, Sandbox, Quarantine and
+EndpointSecurity registered, AppleSystemPolicy found no slot left and
+panicked: "AppleSystemPolicy unable to register MAC policy".  The macOS
+variant now takes the Mac's choices.
+---
+ security/_label.h   |  2 +-
+ security/mac_base.c | 20 +++++++++++++++-----
+ 2 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/security/_label.h b/security/_label.h
+index da6e35a..2291417 100644
+--- a/security/_label.h
++++ b/security/_label.h
+@@ -68,7 +68,7 @@
+  * XXXMAC: This shouldn't be exported to userland, but is because of ucred.h
+  * and various other messes.
+  */
+-#if defined(XNU_TARGET_OS_OSX)
++#if defined(XNU_TARGET_OS_OSX) || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define MAC_MAX_SLOTS   7
+ #else
+ #if CONFIG_VNGUARD
+diff --git a/security/mac_base.c b/security/mac_base.c
+index 9f90247..572bc2b 100644
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -243,6 +243,16 @@ SYSCTL_UINT(_security_mac, OID_AUTO, vnode_enforce, SECURITY_MAC_CTLFLAGS,
+ static LCK_GRP_DECLARE(mac_lck_grp, "MAC lock");
+ static LCK_MTX_DECLARE(mac_policy_mtx, &mac_lck_grp);
+ 
++/*
++ * DarwinTV (ADR 0023): the macOS variant has a Mac's list of policies, allocated and able to grow, in place
++ * of an iPhone's fixed one in memory made read-only: Apple's security kexts of macOS register late.
++ */
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#define MAC_POLICY_LIST_GROWS 1
++#else
++#define MAC_POLICY_LIST_GROWS 0
++#endif
++
+ /*
+  * Policy list array allocation chunk size. Each entry holds a pointer.
+  */
+@@ -250,7 +260,7 @@ static LCK_MTX_DECLARE(mac_policy_mtx, &mac_lck_grp);
+ 
+ static int mac_policy_busy;
+ 
+-#if !XNU_TARGET_OS_OSX
++#if !MAC_POLICY_LIST_GROWS
+ SECURITY_READ_ONLY_LATE(mac_policy_list_t) mac_policy_list;
+ SECURITY_READ_ONLY_LATE(static struct mac_policy_list_element) mac_policy_static_entries[MAC_POLICY_LIST_CHUNKSIZE];
+ #else
+@@ -340,7 +350,7 @@ mac_policy_init(void)
+ 	mac_policy_list.freehint = 0;
+ 	mac_policy_list.chunks = 1;
+ 
+-#if !XNU_TARGET_OS_OSX
++#if !MAC_POLICY_LIST_GROWS
+ 	mac_policy_list.entries = mac_policy_static_entries;
+ #else
+ 	mac_policy_list.entries = kalloc_type(struct mac_policy_list_element,
+@@ -607,7 +617,7 @@ int
+ mac_policy_register(struct mac_policy_conf *mpc, mac_policy_handle_t *handlep,
+     void *xd)
+ {
+-#if XNU_TARGET_OS_OSX
++#if MAC_POLICY_LIST_GROWS
+ 	struct mac_policy_list_element *tmac_policy_list_element;
+ #endif
+ 	int error, slot, static_entry = 0;
+@@ -646,7 +656,7 @@ mac_policy_register(struct mac_policy_conf *mpc, mac_policy_handle_t *handlep,
+ 	}
+ 
+ 	if (mac_policy_list.numloaded >= mac_policy_list.max) {
+-#if XNU_TARGET_OS_OSX
++#if MAC_POLICY_LIST_GROWS
+ 		/* allocate new policy list array, zero new chunk */
+ 		tmac_policy_list_element =
+ 		    kalloc_type(struct mac_policy_list_element,
+@@ -671,7 +681,7 @@ mac_policy_register(struct mac_policy_conf *mpc, mac_policy_handle_t *handlep,
+ #else
+ 		printf("out of space in mac_policy_list.\n");
+ 		return ENOMEM;
+-#endif /* XNU_TARGET_OS_OSX */
++#endif /* MAC_POLICY_LIST_GROWS */
+ 	}
+ 
+ 	/* Check for policy with same name already loaded */

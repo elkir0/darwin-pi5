@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### A real Mac's security, on the board (2026-12-22, day)
+
+- **Added:** the strict profile opens the session of macOS 27.2.1 on the Pi 5: Apple's six security modules, SIP on. `secparity` finds 56 of 59 checks as on a Mac, the three others are names of switches. Safari opens there, and WebKit runs in Apple's Sandbox; WebGL does not yet.
+- **Added:** `tools/bench/secparity`: one program that asks the same security questions of a Mac and of the guest, and compares.
+- **Added:** `tools/guest-update/containers.sh` (the signer written in each application's container) and `guard-cryptex.sh` (System Integrity Protection on the files of the cryptexes).
+- **Changed:** memory that is both writable and executable is refused outside `MAP_JIT`, as on a Mac, and WebKit keeps the right to run its JIT (kernel patch 0219).
+- **Added:** kernel patches 0220 (the validation category), 0221 (`dtvbgwcel=`, `dtvbgwin=`: a larger share for background work, off by default: no gain measured) and 0222 (a file of the cryptexes' copy counts as in a cryptex).
+- **Changed:** on the author's SSD the everyday profile is ready about a minute sooner, with the two small volumes macOS waited for.
+- **Measured:** the endurance of the night went to its end: 8 h 30, 131 rounds, 7.4 million GPU jobs, no crash; and `dtvgpu_quick=3` gives 21 % more compute dispatches a second in Toroid, nothing lost elsewhere.
+
+### A real Mac's security, under QEMU (2026-12-22)
+
+- **Added:** the six modules of a Mac's security start with SIP on (`dtvapplesec=255`, kernel patches 0211 to 0218): AMFI, Sandbox, Quarantine, EndpointSecurity, AppleSystemPolicy and AppleImage4. The session of macOS 27.2.1 opens under them in the virtual machine (`m27-sec-21`), and their switches have the values of a real Mac. Not run on the board, and off by default. What is measured and what is not: [facts](docs/facts.md).
+- **Added:** `tools/guest-update/protect-data.sh`, `isc-volumes.sh` and `vaults.sh`: the marks, the two small volumes and the protected folders that our disk recipe leaves without what macOS expects. The missing volumes cost a minute at every boot.
+- **Changed:** `tools/guest-update/pack.sh` packs no owner names: the guest asked opendirectoryd for them, which took minutes at the first login.
+
 ### A night of use: the web through a relay, a queue for the GPU, an endurance (2026-12-22, night)
 
 - **Added:** `dtvgpu_queue=1` (kernel patches 0203 to 0205 and 0208, `DtvV3DQueue.cpp`): the GPU's jobs are queued and a thread of the kernel runs them, where a program waited for each one; an unmapped page leaves the GPU's queue before the MMU forgets it.

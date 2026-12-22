@@ -45,6 +45,14 @@
 /* The type given to IOServiceOpen(). */
 #define DTV_V3D_CONNECT_TYPE 0u
 
+/*
+ * The other door to the same client: the IOAccelerator of the Metal plug-in, with a type of its own.
+ * A sandboxed program may open the clients of an IOAccelerator and no other GPU service (system.sb,
+ * system-graphics: iokit-connection "IOAccelerator"), so this one is tried first.
+ */
+#define DTV_V3D_ACCELERATOR_CLASS "DtvMetalAccelerator"
+#define DTV_V3D_ACCELERATOR_TYPE  0x44563344u /* "DV3D" */
+
 /* The version of this interface, returned by DTV_V3D_SEL_VERSION. */
 #define DTV_V3D_ABI_VERSION 2u
 

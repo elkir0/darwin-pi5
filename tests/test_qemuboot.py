@@ -1431,6 +1431,14 @@ def test_payload_argv_apfs_options_absent_vs_present(tmp_path: Path) -> None:
     assert with_apfs[with_apfs.index("--lp-sip1") + 1] == "1"
     assert "--virtio-mmio" in with_apfs
     assert with_apfs.index("--virtio-mmio") < with_apfs.index("--cmdline")
+    # SIP on, as on a Mac: 0 is a value, not the absence of one.
+    sip_on = payload_argv(**common, apfs_route=True, lp_sip0=0)
+    assert sip_on[sip_on.index("--lp-sip0") + 1] == "0"
+    assert sip_on[sip_on.index("--lp-sip1") + 1] == "1"
+    # Blobs of the payload, in their order; none by default.
+    assert "--blob" not in with_apfs
+    blobs = payload_argv(**common, blobs=["update=u.tgz", "x=y"])
+    assert [blobs[i + 1] for i, a in enumerate(blobs) if a == "--blob"] == ["update=u.tgz", "x=y"]
 
 
 def test_payload_argv_pcie_ecam_only_when_asked(tmp_path: Path) -> None:
@@ -1523,6 +1531,10 @@ def test_disk_mode_run_boot_passes_apfs_options_and_creates_no_ram_file(
             "--preboot-volume-uuid",
             preboot_u,
             "--apfs-route",
+            "--lp-sip0",
+            "0",
+            "--blob",
+            "update=u.tgz",
             "--multiuser",
         ]
     )
@@ -1540,6 +1552,8 @@ def test_disk_mode_run_boot_passes_apfs_options_and_creates_no_ram_file(
     assert seen_payload["root_volume_uuid"] == root_u
     assert seen_payload["preboot_volume_uuid"] == preboot_u
     assert seen_payload["apfs_route"] is True
+    assert seen_payload["lp_sip0"] == 0
+    assert seen_payload["blobs"] == ["update=u.tgz"]
     assert seen_payload["virtio_mmio"] is True
     assert seen_payload["cmdline"] == DISK_MULTIUSER_LINE
 

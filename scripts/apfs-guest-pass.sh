@@ -140,7 +140,8 @@ parse_spec() {   # SPEC -> sets SRC VOL VOLPATH OWNER_UID OWNER_GID OWNER_MODE
     VOL="${rest%%:*}"; rest="${rest#*:}"
     [ "$rest" != "$VOL" ] || die "--stage needs SRC:VOLUME:PATH (got $spec)"
     case "$VOL" in preboot|data) ;; *) die "--stage VOLUME must be preboot or data (got $VOL)" ;; esac
-    VOLPATH="${rest%%:*}"; rest="${rest#*:}"
+    VOLPATH="${rest%%:*}"
+    case "$rest" in *:*) rest="${rest#*:}" ;; *) rest="" ;; esac   # no owner given: the defaults
     [ -n "$VOLPATH" ] || die "--stage PATH is empty (got $spec)"
     case "$VOLPATH" in /*) die "--stage PATH $VOLPATH is absolute: it is a path inside $VOL" ;; esac
     if [ -n "$rest" ]; then

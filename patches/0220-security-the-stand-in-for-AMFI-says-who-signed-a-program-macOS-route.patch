@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000220 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 13:29:39 -0400
+Subject: [PATCH] security: the stand-in for AMFI says who signed a program
+ (macOS route)
+
+csops(CS_OPS_VALIDATION_CATEGORY) answered "invalid" for every program.
+secinitd writes that answer into the access list of each application's
+container, so all the containers made under the stand-in were foreign to
+Apple's own AMFI, and the first strict boot of the board asked some thirty
+questions at login. Apple's programs are now "platform", the ad hoc ones
+"none"; a signature with a certificate is not judged and stays "invalid".
+---
+ bsd/kern/amfi_static.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index fe52d12..9695c90 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -245,6 +245,28 @@ amfi_static_attach_entitlements(struct cs_blob *code_signing_blob)
+ 	osobject_release(ent);
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * Who signed the binary, for csops(CS_OPS_VALIDATION_CATEGORY).  secinitd
++ * writes the answer into the access list of each application's container when
++ * it makes one, and asks the user about every program whose answer has changed
++ * since.  Left at "invalid", all the containers made with this stand-in were
++ * foreign to Apple's own AMFI (m27-hw-128: some thirty questions at login).
++ * Apple's programs are on the root volume and in the cryptexes of the Preboot
++ * volume.  A signature with a certificate is not judged here: it stays invalid.
++ */
++static void
++amfi_static_set_category(mount_t mp, struct cs_blob *cs_blob)
++{
++	if (mp != NULL && ((vfs_flags(mp) & MNT_ROOTFS) ||
++	    strcmp(vfs_statfs(mp)->f_mntonname, "/System/Volumes/Preboot") == 0)) {
++		(void) csblob_set_validation_category(cs_blob, CS_VALIDATION_CATEGORY_PLATFORM);
++	} else if (cs_blob->csb_flags & CS_ADHOC) {
++		(void) csblob_set_validation_category(cs_blob, CS_VALIDATION_CATEGORY_NONE);
++	}
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ /*
+  * Every signed binary on the root file system is a platform binary.  New
+  * signatures (ubc_cs_blob_add passes its writable copy; revalidation passes
+@@ -264,6 +286,9 @@ amfi_static_vnode_check_signature(struct vnode *vp, __unused struct label *label
+ 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
+ 		amfi_static_attach_entitlements(cs_blob);
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	amfi_static_set_category(mp, cs_blob);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return 0;
+ }
+ 
+-- 
+2.52.0
+

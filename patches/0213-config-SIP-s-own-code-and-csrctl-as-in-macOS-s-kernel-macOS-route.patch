@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000213 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 08:17:00 -0400
+Subject: [PATCH] config: SIP's own code and csrctl(), as in macOS's kernel
+ (macOS route)
+
+The macOS route compiled only csr_check(), by a file of ours (kern_csr_nvram.c), and the system call
+csrctl(), number 483, did not exist: csrutil and libsystem could not ask whether SIP is on. The macOS
+configuration now sets CONFIG_CSR and CONFIG_CSR_FROM_DT, as Apple's kernel for a Mac does. kern_csr.c
+brings csr_check(), csr_get_active_config() and the call; the state is read from /chosen/asmb as before
+(lp-sip0, lp-sip1). The other places that look at CONFIG_CSR then behave as on a Mac: the kernel's debug
+ports, dtrace, the environment of another process in sysctl, the unauthenticated root image.
+
+The embedded configuration is unchanged. Under QEMU the kernel w66 boots macOS 27.2.1 with SIP on
+(m27-sec-09).
+---
+ bsd/kern/kern_csr_nvram.c   | 8 +++++---
+ config/MASTER.arm64.bcm2712 | 2 +-
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/bsd/kern/kern_csr_nvram.c b/bsd/kern/kern_csr_nvram.c
+index 3ca222a..d674b5f 100644
+--- a/bsd/kern/kern_csr_nvram.c
++++ b/bsd/kern/kern_csr_nvram.c
+@@ -42,13 +42,15 @@
+  * attempt at this file compiled that branch and stopped at kern_csr.c:272).
+  *
+  * Off, this is an empty translation unit and the link is the embedded one,
+- * byte for byte.
++ * byte for byte.  And so it is with CONFIG_CSR, which the macOS route now sets
++ * (ADR 0023): kern_csr.c is then compiled as macOS's kernel compiles it, with
++ * the system call csrctl() that csrutil and libsystem ask.
+  */
+ 
+ #include <sys/csr.h>
+ #include <sys/types.h>
+ 
+-#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX) && !CONFIG_CSR
+ 
+ #ifndef CONFIG_CSR_FROM_DT
+ #define CONFIG_CSR_FROM_DT 1
+@@ -56,4 +58,4 @@
+ 
+ #include "kern_csr.c"
+ 
+-#endif /* defined(DARWIN_TV_KEXT_ABI_MACOSX) */
++#endif /* defined(DARWIN_TV_KEXT_ABI_MACOSX) && !CONFIG_CSR */
+diff --git a/config/MASTER.arm64.bcm2712 b/config/MASTER.arm64.bcm2712
+index 9d913d1..4f43ccf 100644
+--- a/config/MASTER.arm64.bcm2712
++++ b/config/MASTER.arm64.bcm2712
+@@ -89,7 +89,7 @@
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal ]
+ #  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tbi]
+ #if DTV_KEXT_ABI_MACOSX
+-#  SECURITY_BASE =     [ config_macf config_audit kernel_integrity config_secure_bsd_root ]
++#  SECURITY_BASE =     [ config_macf config_audit kernel_integrity config_csr config_csr_from_dt config_secure_bsd_root ]
+ #else
+ #  SECURITY_BASE =     [ config_macf kernel_integrity config_secure_bsd_root ]
+ #endif

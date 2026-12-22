@@ -8,7 +8,7 @@
  *   - No HakiosGPU IOKit client or kHakiosSurface (0x7e) / kDrmGemClose (0x09)
  *     requests: surface metadata is read directly from IOSurface.framework.
  *   - Uses air_metal.h directly and looks up rwa_texture_from_surface from
- *     /usr/local/lib/libdtv-air.dylib (RTLD_NOLOAD).
+ *     libdtv-air.dylib (air_library.h, RTLD_NOLOAD).
  *   - Drops the Adreno-specific 64-byte pitch requirement (libdtv-air.dylib
  *     checks the active Gallium driver's own alignment).
  *   - Logs with the dtvmetal[<progname> <pid>]: prefix.
@@ -28,6 +28,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
+#include "air_library.h"
 #include "drawable.h"
 #include "import.h"
 
@@ -261,14 +262,16 @@ static rwd_import_call
 rwd_import(void)
 {
 #ifndef DTV_AIR_LIBRARY /* (tests/metal_queue_host.m has its own) */
-#define DTV_AIR_LIBRARY "/usr/local/lib/libdtv-air.dylib"
+#define DTV_AIR_LIBRARY dtv_air_library(path, sizeof(path))
 #endif
 	static rwd_import_call import;
 	static dispatch_once_t looked;
 
 	dispatch_once(&looked, ^{
+	  char path[1024] = "";
 	  void *library = dlopen(DTV_AIR_LIBRARY, RTLD_NOW | RTLD_NOLOAD);
 
+	  (void)path;
 	  if (library != NULL) {
 		  *(void **)&import = dlsym(library, "rwa_texture_from_surface");
 	  }

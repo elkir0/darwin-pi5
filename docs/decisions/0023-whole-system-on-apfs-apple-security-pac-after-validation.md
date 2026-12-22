@@ -106,6 +106,11 @@ The route is cut into phases, each closed by a gate under QEMU unless it says ot
 | P7 | The desktop under QEMU | B1 to B4 of `NEXT_TASK.md` |
 | P8 | The board: the card (ADMA2, writes) or a USB SSD under APFS, HDMI, the GPU path, USB input | ADR 0022's proof-of-concept criteria |
 
+G4 was reached under QEMU on 2026-12-22 (`m27-sec-12`, `dtvapplesec=63`, SIP on), then with Apple's
+`EndpointSecurity` and `AppleSystemPolicy` too (`m27-sec-21`, `dtvapplesec=255`), without
+`ipc_control_port_options=0`. The board runs it since `m27-hw-128`, the same day. `dtv_permissive=1` is
+still in the boot line ([facts](../facts.md)).
+
 - P1, P2, the disk device, the disk recipe, the boot data and P4 are independent and go to fleet workers in
   parallel (briefs under the lab notes (not published)); the boots, the gates and the review of every
   diff stay with the supervising session.

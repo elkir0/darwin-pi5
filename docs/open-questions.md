@@ -2321,3 +2321,10 @@ history; it is how the next agent knows what was already tried.
   without that name. `diskutil` printed nothing, `DADiskCopyDescription()` was NULL for every volume, `filecoordinationd` read the path of
   a volume in that NULL and died in a loop. The code is gone: each volume has its description, macOS mounts what it finds, and the
   picture of "Macintosh HD" stays (`tools/guest-update/volume-icon.sh`). A disk with no picture of its own is drawn without one, as before Q180.
+- **Q188 — a real Mac's security: what is left on the board?** Open (2026-12-22, `m27-hw-132`). (a) WebKit's GPU process may not map our Metal plug-in:
+  Apple's profile allows a graphics driver from `/System/Library/Extensions` only, on the sealed volume, which we do not change. A narrow answer of the
+  kernel for the guarded folder `/Library/GPUBundles` is the likely way, with its row in `docs/security-debt.md`; the GPU's user client comes next.
+  (b) The cryptexes are copies, not the sealed images (patch 0222). (c) At the first login of a strict start, `opendirectoryd` answers nobody for 25 to 45 s, or our own job is held for a minute. The everyday profile does not
+  do it. Its threads wait at the lowest priority; a larger share for them (patch 0221) did not help. Next: which programs take the processors then.
+- **Q189 — why are the widgets of the desktop drawn with noise?** Open (2026-12-22, `m27-hw-127` on). They show for the first time under Apple's modules:
+  the calendar and the weather have holes in their text, a third one is coloured noise. Likely the same cause as the icons composed anew.

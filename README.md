@@ -28,7 +28,7 @@ If you know of an earlier one, open an issue and this sentence will change.
 Apple has not published macOS 27's kernel source. The newest tag is `xnu-12377.121.6`, the macOS 26 generation.
 This repository makes that kernel run macOS 27's userland on a board Apple never supported:
 
-- **195 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
+- **207 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
   explained in [`docs/patches.md`](docs/patches.md).
 - **A board configuration for the BCM2712**: GIC-400, the architectural timer, PL011, PCIe and the RP1, USB (xHCI), SD card,
   four cores by PSCI.
@@ -39,7 +39,7 @@ This repository makes that kernel run macOS 27's userland on a board Apple never
 
 Because it is source, you can read it, change it, add a `printf` and rebuild it in a couple of minutes on a Mac.
 
-## Where it stands (22 December 2026, morning)
+## Where it stands (22 December 2026, afternoon)
 
 | | On a real Pi 5 (4 GB) |
 |---|---|
@@ -58,11 +58,12 @@ Because it is source, you can read it, change it, add a `printf` and rebuild it 
 | Apple's applications | Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor open and draw; Maps draws, without maps; QuickTime Player shows a movie it is given; Preview shows a PNG and a HEIC; OpenGL draws in a window on the GPU: Grapher shows its 3D and 2D documents, the heaviest tried at 4.3 images a second; no program has to be named at boot any more. Icons that macOS composes anew come out as noise |
 | The web | **works in part, and browsing freely is not safe**: Safari reaches only the sites of a list, through a relay ([`docs/web-access.md`](docs/web-access.md)); a canvas animates at 60 images a second, JavaScript's floats and sorting take about 250 ms on our test page; whole-number arithmetic is slow, twice as fast as it was (one instruction the Pi's processor lacks, computed by the kernel); WebGL 1 and 2 draw, a simple animation at 58 images a second; a CSS animation of 24 boxes runs at 43 to 45 from a new Safari, translucent boxes at 21 to 23 (about 6 before); the first second is slow, while shaders compile ([`ROADMAP.md`](ROADMAP.md)) |
 | Resolutions | 1920x1080, and five smaller sizes down to 1024x768, scaled by the display hardware (changed by a program; System Settings not tried) |
+| A Mac's security | **on request, not the everyday profile yet**: with Apple's six security modules, Sandbox and AMFI among them, and System Integrity Protection on, the session opens, Safari opens and WebKit runs in its sandbox, without WebGL; 56 of the 59 checks of [`tools/bench/secparity`](tools/bench/secparity/README.md) give what a Mac gives ([what is still missing](docs/security-debt.md)) |
 | Metal features | heaps, texture views with a swizzle, and 4x MSAA (offered only to programs named at boot) |
 | Sound, Bluetooth, App Store, Apple ID | apps play on HDMI, 48 kHz stereo, when the screen says it has sound, and the volume acts (recorded by a capture dongle, not tried on a television yet); the rest not there |
 
 The drivers for the board's devices are recent, each behind a boot argument that is off by default
-([`kexts/README.md`](kexts/README.md)), and they have run on one board only. Boots last hours, not days: on 22 December, rounds of six applications, Safari, WebGL and sound had run for 3 h 10 without a crash or a GPU fault when they were read, and were still running.
+([`kexts/README.md`](kexts/README.md)), and they have run on one board only. Boots last hours, not days: on 22 December, rounds of six applications, Safari, WebGL and sound ran for 8 h 30 without a crash or a GPU fault.
 The journal of every run is [`HIL_JOURNAL.md`](HIL_JOURNAL.md), failures included.
 
 The captures are of 20 December (Safari, Chess) and 19 December (Spotlight, before the clock and the icons were there), with

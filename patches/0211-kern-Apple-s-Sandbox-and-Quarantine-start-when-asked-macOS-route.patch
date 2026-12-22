@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000211 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 07:45:00 -0400
+Subject: [PATCH] kern: Apple's Sandbox and Quarantine start when asked (macOS
+ route)
+
+The mask dtvapplesec= says which of Apple's security kexts run their own start routine, where the
+permissive profile otherwise leaves only their symbols (corecrypto, AppleImage4, the trust cache, AMFI).
+Two bits more, for the two that remain (ADR 0023, P6):
+
+- 0x10: com.apple.security.sandbox registers its MAC policy. Our stand-in of that name
+  (amfi_static.c) does not register, and its sysctls security.mac.sandbox and .sentinel are not
+  published: Apple's kext adds both names itself. They are now registered by hand, when the bit is
+  off only. A static sysctl is permanent, and Apple's kext taking its place panicked the kernel
+  ("Trying to unregister permanent sysctl", m27-sec-02).
+- 0x20: com.apple.security.quarantine registers its MAC policy, and ours (mac_dtv_quarantine.c)
+  stands down.
+
+Each stand-in that stands down says so on the console. Without the bits nothing changes, but for the
+moment the two sysctls appear: still before the first process.
+
+Under QEMU (m27-sec-05, mask 63, lp-sip0=0) both policies load, rootless-init finds the volume in
+order, and sandboxd, loginwindow and WindowServer start. Not run on the board.
+---
+ bsd/kern/amfi_static.c        | 36 +++++++++++++++++++++++++++++++----
+ osfmk/kern/dtv_permissive.c   |  5 +++++
+ security/mac_dtv_quarantine.c | 13 ++++++++++++-
+ 3 files changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/kern/amfi_static.c b/bsd/kern/amfi_static.c
+index 0d65ca6..fe52d12 100644
+--- a/bsd/kern/amfi_static.c
++++ b/bsd/kern/amfi_static.c
+@@ -52,6 +52,7 @@
+  * stand-ins stand down and say so (G3 of ADR 0023).
+  */
+ #define DTV_APPLESEC_AMFI 0x8u
++#define DTV_APPLESEC_SANDBOX 0x10u
+ extern int dtv_applesec_on(unsigned int bit);
+ extern unsigned int dtv_applesec(void);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+@@ -1036,7 +1037,20 @@ static void
+ dtv_sandbox_policy_start(void)
+ {
+ 	mac_policy_handle_t handle;
+-	int error = mac_policy_register(&dtv_sandbox_conf, &handle, NULL);
++	int error;
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): bit 16 of dtvapplesec= lets Apple's Sandbox start.  It registers the
++	 * policy of this name and publishes its own sentinel: two would answer EEXIST and two suffixes.
++	 */
++	if (dtv_applesec_on(DTV_APPLESEC_SANDBOX)) {
++		printf("sandbox: the stand-in is off, Apple's Sandbox answers (dtvapplesec=0x%x, ADR 0023)\n",
++		    dtv_applesec());
++		return;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	error = mac_policy_register(&dtv_sandbox_conf, &handle, NULL);
+ 
+ 	printf("sandbox: policy %s (%d)\n", error ? "NOT registered" : "registered", error);
+ }
+@@ -1056,9 +1070,23 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, dtv_sandbox_policy_start);
+  */
+ SYSCTL_DECL(_security_mac);
+ static char dtv_sandbox_sentinel[] = ".sb-64747600";
+-SYSCTL_NODE(_security_mac, OID_AUTO, sandbox, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
++SYSCTL_NODE_MANUAL(_security_mac, OID_AUTO, sandbox, CTLFLAG_RW | CTLFLAG_LOCKED, 0,
+     "DarwinTV: the Sandbox stand-in");
+-SYSCTL_STRING(_security_mac_sandbox, OID_AUTO, sentinel, CTLFLAG_RD | CTLFLAG_LOCKED,
+-    dtv_sandbox_sentinel, 0, "suffix of the temporary files of an atomic replace");
++SYSCTL_OID_MANUAL(_security_mac_sandbox, OID_AUTO, sentinel,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, dtv_sandbox_sentinel, 0, sysctl_handle_string, "A",
++    "suffix of the temporary files of an atomic replace");
++
++/* Registered by hand: Apple's Sandbox adds the same two names, and a static one is permanent. */
++__startup_func
++static void
++dtv_sandbox_sentinel_start(void)
++{
++	if (!dtv_applesec_on(DTV_APPLESEC_SANDBOX)) {
++		sysctl_register_oid(&sysctl__security_mac_sandbox);
++		sysctl_register_oid(&sysctl__security_mac_sandbox_sentinel);
++	}
++}
++
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, dtv_sandbox_sentinel_start);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #endif /* BCM2837 || BCM2712 */
+diff --git a/osfmk/kern/dtv_permissive.c b/osfmk/kern/dtv_permissive.c
+index ee039a7..805ccf7 100644
+--- a/osfmk/kern/dtv_permissive.c
++++ b/osfmk/kern/dtv_permissive.c
+@@ -46,6 +46,8 @@ __private_extern__ int dtv_permissive_on(void);
+ #define DTV_APPLESEC_CORECRYPTO 0x1u    /* bit 1: com.apple.kec.corecrypto's FIPS self-test */
+ #define DTV_APPLESEC_IMAGE4     0x2u    /* bit 2: com.apple.security.AppleImage4 */
+ #define DTV_APPLESEC_AMFI       0x8u    /* bit 8: com.apple.driver.AppleMobileFileIntegrity */
++#define DTV_APPLESEC_SANDBOX    0x10u   /* bit 16: com.apple.security.sandbox */
++#define DTV_APPLESEC_QUARANTINE 0x20u   /* bit 32: com.apple.security.quarantine */
+ 
+ struct dtv_permissive_kext {
+ 	const char *identifier;
+@@ -59,6 +61,9 @@ static struct dtv_permissive_kext dtv_permissive_kexts[] = {
+ 	{ "com.apple.security.AppleImage4", "AppleImage4's manifest hash", DTV_APPLESEC_IMAGE4, 0 },
+ 	{ "com.apple.driver.AppleMobileFileIntegrity", "AppleMobileFileIntegrity's policy registration",
+ 	  DTV_APPLESEC_AMFI, 0 },
++	/* Both register a MAC policy of the name of one of our stand-ins, which stand down with the bit. */
++	{ "com.apple.security.sandbox", "Apple's Sandbox policy", DTV_APPLESEC_SANDBOX, 0 },
++	{ "com.apple.security.quarantine", "Apple's Quarantine policy", DTV_APPLESEC_QUARANTINE, 0 },
+ };
+ 
+ static int dtv_permissive_state;                /* 0 unread, 1 off, 2 on */
+diff --git a/security/mac_dtv_quarantine.c b/security/mac_dtv_quarantine.c
+index 91dd4d1..e931639 100644
+--- a/security/mac_dtv_quarantine.c
++++ b/security/mac_dtv_quarantine.c
+@@ -53,6 +53,9 @@
+ 
+ /* osfmk/kern/dtv_permissive.c */
+ extern int dtv_permissive_on(void);
++extern int dtv_applesec_on(unsigned int bit);
++extern unsigned int dtv_applesec(void);
++#define DTV_APPLESEC_QUARANTINE 0x20u   /* osfmk/kern/dtv_permissive.c */
+ 
+ static int dtv_quarantine_announced;
+ static uint64_t dtv_quarantine_seen[4];      /* the calls 0-255 already printed */
+@@ -276,7 +279,15 @@ static void
+ dtv_quarantine_policy_start(void)
+ {
+ 	mac_policy_handle_t handle;
+-	int error = mac_policy_register(&dtv_quarantine_conf, &handle, NULL);
++	int error;
++
++	/* DarwinTV (ADR 0023): bit 32 of dtvapplesec= lets Apple's Quarantine register this policy. */
++	if (dtv_applesec_on(DTV_APPLESEC_QUARANTINE)) {
++		printf("dtv quarantine: the stand-in is off, Apple's Quarantine answers (dtvapplesec=0x%x, ADR 0023)\n",
++		    dtv_applesec());
++		return;
++	}
++	error = mac_policy_register(&dtv_quarantine_conf, &handle, NULL);
+ 
+ 	printf("dtv quarantine: policy %s (%d)\n", error ? "NOT registered" : "registered", error);
+ }

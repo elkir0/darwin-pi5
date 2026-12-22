@@ -58,7 +58,7 @@
  * those bytes were checked against our own AIR reader over all eleven functions of
  * AV1SW.metallib -- same lengths, same checksums (docs/metal.md 10.12). The front end that
  * reads them lives in Mesa, so the compiling and the dispatching are asked of
- * /usr/local/lib/libdtv-air.dylib through the contract in tools/mesa/air/air_metal.h.
+ * libdtv-air.dylib (air_library.h says where) through the contract in tools/mesa/air/air_metal.h.
  *
  * That library is loaded with dlopen rather than linked, for a measured reason: the device
  * object must exist even when there is no GPU. The port starts the Adreno only with the
@@ -313,6 +313,7 @@ extern kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry
 						       uint64_t *entryID);
 #endif
 
+#include "air_library.h"            /* where libdtv-air.dylib is: in the bundle, else its old place */
 #include "air_metal.h"
 #include "answers.h"                /* which image hears yes to which family (dtvmetal_auto=N), pure C */
 #include "ctrace.h"                 /* what a traced dispatch's texels hold (dtvmetal_ctrace=N) */
@@ -732,7 +733,7 @@ static struct {
 } mesa;
 
 #ifndef DTV_AIR_LIBRARY   /* (tests/metal_queue_host.m has its own) */
-#define DTV_AIR_LIBRARY "/usr/local/lib/libdtv-air.dylib"
+#define DTV_AIR_LIBRARY dtv_air_library(air_path, sizeof(air_path))
 #endif
 
 /* Loaded once, and its absence is an answer rather than a crash: without the GPU there is
@@ -804,6 +805,8 @@ mesa_available(void)
 			}
 		}
 	}
+	char air_path[1024] = "";
+	(void)air_path;
 	mesa.handle = dlopen(DTV_AIR_LIBRARY, RTLD_NOW);
 	if (mesa.handle == NULL) {
 		rw_print("no compiler library: %s\n", dlerror());

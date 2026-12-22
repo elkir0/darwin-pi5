@@ -718,7 +718,12 @@ int dtvdrm_open(void)
 
 	uint32_t io_conn = 0;
 	uint64_t t0 = mach_absolute_time();
-	int32_t kr = ops->service_open(DTV_V3D_SERVICE_CLASS, DTV_V3D_CONNECT_TYPE, &io_conn);
+	/* The accelerator's door first: the only one a sandboxed program may open. A kernel without it
+	 * answers "unsupported", and the GPU's own service is the older door. */
+	int32_t kr = ops->service_open(DTV_V3D_ACCELERATOR_CLASS, DTV_V3D_ACCELERATOR_TYPE, &io_conn);
+
+	if (kr != kIOReturnSuccess)
+		kr = ops->service_open(DTV_V3D_SERVICE_CLASS, DTV_V3D_CONNECT_TYPE, &io_conn);
 
 	dtvdrm_counted(&g_other_calls, &g_other_ns, t0);
 	if (kr != kIOReturnSuccess) {

@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000219 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 13:29:39 -0400
+Subject: [PATCH] vm: a Mac's rules for writable and executable memory (macOS
+ route)
+
+A program that asked for memory it can both write and run was given it
+without the right to run, as on an embedded target. A Mac refuses. The
+maps of the programs now follow a Mac's rules: such a request fails, JIT
+memory can be several regions, is kept by fork() and can be shared, and
+com.apple.security.cs.single-jit limits it to one. The kernel's own maps
+keep the embedded rule.
+
+Found by tools/bench/secparity (wx-adhoc, wx-hardened).
+---
+ bsd/kern/kern_exec.c       |  8 ++++----
+ bsd/kern/mach_loader.c     |  4 ++--
+ osfmk/vm/vm_map.c          | 10 +++++-----
+ osfmk/vm/vm_map_internal.h | 10 ++++++++++
+ osfmk/vm/vm_map_xnu.h      |  4 ++--
+ 5 files changed, 23 insertions(+), 13 deletions(-)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 7d2e84e..e2b49f0 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5441,12 +5441,12 @@ bad:
+ 
+ 		memorystatus_set_proc_entitlement_flags(p);
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define SINGLE_JIT_ENTITLEMENT "com.apple.security.cs.single-jit"
+ 		if (IOTaskHasEntitlement(new_task, SINGLE_JIT_ENTITLEMENT)) {
+ 			vm_map_single_jit(get_task_map(new_task));
+ 		}
+-#endif /* XNU_TARGET_OS_OSX */
++#endif /* XNU_TARGET_OS_OSX || DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #if __has_feature(ptrauth_calls)
+ 		task_set_pac_exception_fatal_flag(new_task);
+@@ -6285,11 +6285,11 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
+ 
+ 		memorystatus_set_proc_entitlement_flags(p);
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		if (IOTaskHasEntitlement(new_task, SINGLE_JIT_ENTITLEMENT)) {
+ 			vm_map_single_jit(get_task_map(new_task));
+ 		}
+-#endif /* XNU_TARGET_OS_OSX */
++#endif /* XNU_TARGET_OS_OSX || DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 		/* Sever any extant thread affinity */
+ 		thread_affinity_exec(current_thread());
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index a5e2327..5ae55bd 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -1896,7 +1896,7 @@ parse_machfile(
+ 				}
+ 				vmc = (struct version_min_command *) lcp;
+ 				ret = load_version(vmc, &found_version_cmd, imgp, result);
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 				if (ret == LOAD_SUCCESS) {
+ 					if (result->ip_platform == PLATFORM_IOS) {
+ 						vm_map_mark_alien(map);
+@@ -1924,7 +1924,7 @@ parse_machfile(
+ 				result->lr_sdk = bvc->sdk;
+ 				result->lr_min_sdk = bvc->minos;
+ 				found_version_cmd = TRUE;
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 				if (result->ip_platform == PLATFORM_IOS) {
+ 					vm_map_mark_alien(map);
+ 				} else {
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index fd9e108..9e2a36d 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -3241,7 +3241,7 @@ vm_map_enter(
+ 		 * strictly disallowed.
+ 		 */
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		/*
+ 		 * Continue to allow non-RWX JIT
+ 		 */
+@@ -4934,11 +4934,11 @@ vm_map_enter_mem_object(
+ 					 */
+ 					assert(!copy_entry->needs_copy);
+ 				}
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 				if (copy_entry->used_for_jit) {
+ 					vmk_remap_flags.vmkf_map_jit = TRUE;
+ 				}
+-#endif /* XNU_TARGET_OS_OSX */
++#endif /* XNU_TARGET_OS_OSX || DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 				/*
+ 				 * vm_object_copy_strategically() could set do_copy to FALSE, so let's use
+@@ -16179,7 +16179,7 @@ vm_map_is_alien(
+ 	return VM_MAP_IS_ALIEN(map);
+ }
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ void
+ vm_map_mark_alien(
+ 	vm_map_t map)
+@@ -16203,7 +16203,7 @@ vm_map_single_jit(
+ 	vm_map_ilk_unlock(map);
+ 	vmlp_api_end(VM_MAP_SINGLE_JIT, 0);
+ }
+-#endif /* XNU_TARGET_OS_OSX */
++#endif /* XNU_TARGET_OS_OSX || DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #if HAS_MTE || HAS_MTE_EMULATION_SHIMS
+ bool
+diff --git a/osfmk/vm/vm_map_internal.h b/osfmk/vm/vm_map_internal.h
+index d798dff..cc84d66 100644
+--- a/osfmk/vm/vm_map_internal.h
++++ b/osfmk/vm/vm_map_internal.h
+@@ -915,6 +915,16 @@ VM_MAP_IS_ALIEN(
+ 		return true;
+ 	}
+ 	return false;
++#elif defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * DarwinTV (ADR 0023): the kernel of the macOS route is built for an
++	 * embedded target, but its programs are macOS's, and follow a Mac's rules:
++	 * a mapping that asks for write and execute together is refused (it was
++	 * accepted here without its execute right), and JIT memory is several
++	 * regions if wanted, kept by fork() and shared. The kernel's own maps keep
++	 * the embedded rule, under which they lose the execute right.
++	 */
++	return map->is_alien || map->pmap == kernel_pmap;
+ #else /* XNU_TARGET_OS_OSX */
+ 	return true;
+ #endif /* XNU_TARGET_OS_OSX */
+diff --git a/osfmk/vm/vm_map_xnu.h b/osfmk/vm/vm_map_xnu.h
+index 9d9e4a4..51bdc08 100644
+--- a/osfmk/vm/vm_map_xnu.h
++++ b/osfmk/vm/vm_map_xnu.h
+@@ -1259,10 +1259,10 @@ extern void             vm_map_kernel_flags_update_range_id(
+ 	vm_map_t                map,
+ 	vm_map_size_t           size);
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ extern void vm_map_mark_alien(vm_map_t map);
+ extern void vm_map_single_jit(vm_map_t map);
+-#endif /* XNU_TARGET_OS_OSX */
++#endif /* XNU_TARGET_OS_OSX || DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ extern kern_return_t vm_map_page_info(
+ 	vm_map_t                map,
+-- 
+2.52.0
+

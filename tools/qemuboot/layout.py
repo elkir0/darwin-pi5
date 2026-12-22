@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -304,6 +304,7 @@ def payload_argv(
     apfs_route: bool = False,
     lp_sip0: int | None = None,
     lp_sip1: int | None = None,
+    blobs: Sequence[str] = (),
     virtio_mmio: bool = False,
     pcie_ecam: bool = False,
     python: str = sys.executable,
@@ -384,6 +385,8 @@ def payload_argv(
             argv += ["--lp-sip0", str(lp_sip0)]
         if lp_sip1 is not None:
             argv += ["--lp-sip1", str(lp_sip1)]
+    for blob in blobs:
+        argv += ["--blob", blob]
     if virtio_mmio:
         argv.append("--virtio-mmio")
     if pcie_ecam:

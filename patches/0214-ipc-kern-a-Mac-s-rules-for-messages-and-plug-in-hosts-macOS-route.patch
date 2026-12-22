@@ -1,0 +1,418 @@
+From 0000000000000000000000000000000000000214 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 09:24:35 -0400
+Subject: [PATCH] ipc, kern: a Mac's rules for messages and plug-in hosts
+ (macOS route)
+
+The macOS variant is compiled as an embedded kernel. In these places Apple's
+source chooses by XNU_TARGET_OS_OSX a rule that programs of macOS count on:
+
+- mach_msg2() with MACH64_SEND_ANY: the copy of libsyscall in macOS's dyld
+  sends so, and an embedded kernel ends the process with a port guard. Seen
+  when `sample` watches a process that calls dlopen(): the process watched
+  was killed (loginwindow, m27-sec-10).
+- the message rules that follow SIP (weak reply ports, protected exception
+  ports) and the ones a Mac does not have: a platform binary may take the
+  task port of another, a third party's control ports stay movable, no
+  panic for a foreign control port without Developer Mode.
+- a program that hosts plug-ins (library validation off by entitlement) is
+  known as one and leaves the hardest message rules, and a program with the
+  entitlement may drop its library validation (CS_OPS_CLEAR_LV, ENOTSUP
+  before).
+- pid_suspend() and pid_resume() ask the task access server, a CPU limit
+  needs no privilege for oneself, the host name is not hidden.
+
+The embedded configuration is unchanged.
+---
+ bsd/kern/kern_exec.c      |  6 +++---
+ bsd/kern/kern_proc.c      |  6 +++---
+ bsd/kern/kern_sysctl.c    |  2 +-
+ bsd/kern/mach_loader.c    |  4 ++--
+ bsd/kern/process_policy.c |  2 +-
+ bsd/sys/imgact.h          |  2 +-
+ osfmk/ipc/ipc_policy.c    | 18 +++++++++---------
+ osfmk/ipc/ipc_policy.h    |  6 +++---
+ osfmk/ipc/ipc_types.h     |  4 ++--
+ osfmk/kern/ipc_tt.c       |  6 +++---
+ osfmk/kern/task.c         |  6 +++---
+ osfmk/kern/task.h         |  4 ++--
+ osfmk/kern/thread_act.c   |  2 +-
+ osfmk/mach/message.h      |  4 ++--
+ 14 files changed, 36 insertions(+), 36 deletions(-)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2dd056a..7d2e84e 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2465,7 +2465,7 @@ grade:
+ 		task_set_platform_binary(task, FALSE);
+ 	}
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	/* Disable mach hardening for all 1P tasks which load 3P plugins */
+ 	if (imgp->ip_flags & IMGPF_3P_PLUGINS) {
+ 		if (cs_debug) {
+@@ -4249,13 +4249,13 @@ proc_apply_jit_and_vm_policies(struct image_params *imgp, proc_t p, task_t task)
+ 	}
+ #endif /* CONFIG_MACF */
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	/* TPRO cannot be enforced on binaries that load 3P plugins on macos - rdar://107420220 */
+ 	const bool task_loads_3P_plugins = imgp->ip_flags & IMGPF_3P_PLUGINS;
+ #endif /* XNU_TARGET_OS_OSX */
+ 
+ 	if (task_has_tpro(task)
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	    && !task_loads_3P_plugins
+ #endif /* XNU_TARGET_OS_OSX */
+ 	    ) {
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index dfb3a45..b5c961a 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -4041,7 +4041,7 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		 * your application without library validation, or
+ 		 * fork an untrusted child.
+ 		 */
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		// We only support dropping library validation on macOS
+ 		error = ENOTSUP;
+ #else
+@@ -6391,7 +6391,7 @@ pid_suspend(struct proc *p __unused, struct pid_suspend_args *args, int *ret)
+ #endif
+ 
+ 	target = proc_task(targetproc);
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if (target != TASK_NULL) {
+ 		/* If we aren't root and target's task access port is set... */
+ 		if (!kauth_cred_issuser(kauth_cred_get()) &&
+@@ -6618,7 +6618,7 @@ pid_resume(struct proc *p __unused, struct pid_resume_args *args, int *ret)
+ #endif
+ 
+ 	target = proc_task(targetproc);
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if (target != TASK_NULL) {
+ 		/* If we aren't root and target's task access port is set... */
+ 		if (!kauth_cred_issuser(kauth_cred_get()) &&
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index 94a949b..33cb737 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2910,7 +2910,7 @@ sysctl_hostname
+ 	char tmpname[MAXHOSTNAMELEN] = {};
+ 	const char * name;
+ 
+-#if  XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	name = hostname;
+ #else /* XNU_TARGET_OS_OSX */
+ #define ENTITLEMENT_USER_ASSIGNED_DEVICE_NAME                           \
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index db3bca1..a5e2327 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -589,7 +589,7 @@ note_all_image_info_section(const struct segment_command_64 *scp,
+ const int fourk_binary_compatibility_unsafe = TRUE;
+ #endif /* __arm64__ */
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
+ /* Determines whether this process may host/run third party plugins. */
+ static inline bool
+@@ -1143,7 +1143,7 @@ load_machfile(
+ 	}
+ 	*mapp = map;
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if (process_is_plugin_host(imgp, result)) {
+ 		/*
+ 		 * We need to disable security policies for processes
+diff --git a/bsd/kern/process_policy.c b/bsd/kern/process_policy.c
+index e4eaadf..5d99c81 100644
+--- a/bsd/kern/process_policy.c
++++ b/bsd/kern/process_policy.c
+@@ -274,7 +274,7 @@ handle_cpuuse(int action, user_addr_t attrp, proc_t proc, __unused uint64_t targ
+ 	int                             error = 0;
+ 	uint8_t                         percentage;
+ 
+-#if defined(XNU_TARGET_OS_OSX)
++#if defined(XNU_TARGET_OS_OSX) || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	/* On macOS, tasks can only set and clear their own CPU limits. */
+ 	if ((action == PROC_POLICY_ACTION_APPLY || action == PROC_POLICY_ACTION_RESTORE)
+ 	    && curp != proc) {
+diff --git a/bsd/sys/imgact.h b/bsd/sys/imgact.h
+index c5028e4..4811829 100644
+--- a/bsd/sys/imgact.h
++++ b/bsd/sys/imgact.h
+@@ -146,7 +146,7 @@ struct image_params {
+ #define IMGPF_SPAWN             0x00000010      /* spawn (without setexec) */
+ #define IMGPF_DISABLE_ASLR      0x00000020      /* disable ASLR */
+ #define IMGPF_ALLOW_DATA_EXEC   0x00000040      /* forcibly disallow data execution */
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define IMGPF_3P_PLUGINS        0x00000080      /* this platform binary might load third party plugins */
+ #endif /* XNU_TARGET_OS_OSX */
+ #define IMGPF_EXEC              0x00000100      /* exec */
+diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
+index cde19c6..b3bcfdc 100644
+--- a/osfmk/ipc/ipc_policy.c
++++ b/osfmk/ipc/ipc_policy.c
+@@ -106,7 +106,7 @@ ip_has_reply_port_semantics(ipc_port_t port)
+ ipc_space_policy_t
+ ipc_policy_for_task(task_t task)
+ {
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	struct proc *proc = get_bsdtask_info(task);
+ #endif /* XNU_TARGET_OS_OSX */
+ 	ipc_space_policy_t policy = IPC_SPACE_POLICY_DEFAULT;
+@@ -128,13 +128,13 @@ ipc_policy_for_task(task_t task)
+ 		policy |= IPC_POLICY_ENHANCED_V2;
+ 	} else if (task_get_platform_restrictions_version(task) == 1) {
+ 		policy |= IPC_POLICY_ENHANCED_V1;
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	} else if (proc && csproc_hardened_runtime(proc)) {
+ 		policy |= IPC_POLICY_ENHANCED_V0;
+ #endif /* XNU_TARGET_OS_OSX */
+ 	}
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if (task_opted_out_mach_hardening(task)) {
+ 		policy |= IPC_SPACE_POLICY_OPTED_OUT;
+ 	}
+@@ -147,7 +147,7 @@ ipc_policy_for_task(task_t task)
+ 	/*
+ 	 * policy modifiers
+ 	 */
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if (proc && proc_is_simulated(proc)) {
+ 		policy |= IPC_SPACE_POLICY_SIMULATED;
+ 	}
+@@ -235,7 +235,7 @@ ipc_preflight_msg_option64(mach_msg_option64_t opts)
+ 	if ((opts & MACH64_SEND_MSG) && (opts & MACH64_MACH_MSG2)) {
+ 		mach_msg_option64_t cfi = opts & MACH64_MSG_OPTION_CFI_MASK;
+ 
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		cfi &= ~MACH64_SEND_ANY;
+ #endif
+ 		/* mach_msg2() calls must have exactly _one_ of these set */
+@@ -800,7 +800,7 @@ ipc_validate_kmsg_dest_from_user(
+ 	 *
+ 	 * CFI check cannot be bypassed by simply setting MACH64_SEND_ANY.
+ 	 */
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if (opts & MACH64_SEND_ANY) {
+ 		return MACH_MSG_SUCCESS;
+ 	}
+@@ -808,7 +808,7 @@ ipc_validate_kmsg_dest_from_user(
+ 
+ 	natural_t otype = ip_type(port);
+ 	if (otype == IOT_TIMER_PORT) {
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		if (__improbable(opts & MACH64_POLICY_ENHANCED)) {
+ 			return MACH_SEND_INVALID_OPTIONS;
+ 		}
+@@ -1814,7 +1814,7 @@ STARTUP(MACH_IPC, STARTUP_RANK_LAST, ipc_policy_set_defaults);
+ 
+ #pragma mark infra for handling security policy violations
+ 
+-#if XNU_TARGET_OS_OSX && CONFIG_CSR
++#if (XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)) && CONFIG_CSR
+ bool
+ SIP_is_enabled(void)
+ {
+@@ -1825,7 +1825,7 @@ SIP_is_enabled(void)
+ static bool
+ ipc_sec_policy_should_apply_weak_reply_port(void)
+ {
+-#if XNU_TARGET_OS_OSX && CONFIG_CSR
++#if (XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)) && CONFIG_CSR
+ 	/* Apply policy if SIP is enabled */
+ 	return SIP_is_enabled();
+ #else
+diff --git a/osfmk/ipc/ipc_policy.h b/osfmk/ipc/ipc_policy.h
+index 0f2ac68..116ba2d 100644
+--- a/osfmk/ipc/ipc_policy.h
++++ b/osfmk/ipc/ipc_policy.h
+@@ -53,7 +53,7 @@ __exported_push_hidden
+  * @const IPC_HAS_LEGACY_MACH_MSG_TRAP
+  * Whether the legacy mach_msg_trap() is (somewhat) supported
+  */
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define IPC_HAS_LEGACY_MACH_MSG_TRAP    1
+ #else
+ #define IPC_HAS_LEGACY_MACH_MSG_TRAP    0
+@@ -157,7 +157,7 @@ __options_decl(ipc_control_port_options_t, uint8_t, {
+ });
+ 
+ /* The default of ipc_control_port_options (ipc_policy.c). */
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define IPC_CONTROL_PORT_OPTIONS_DEFAULT (ICP_OPTIONS_IMMOVABLE_1P_HARD | \
+ 	ICP_OPTIONS_PINNED_1P_HARD | ICP_OPTIONS_IMMOVABLE_3P_HARD | ICP_OPTIONS_PINNED_3P_SOFT)
+ #else
+@@ -189,7 +189,7 @@ extern ipc_control_port_options_t ipc_control_port_options;
+  */
+ #define ipc_release_assert(expr)        release_assert(expr)
+ 
+-#if XNU_TARGET_OS_OSX && CONFIG_CSR
++#if (XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)) && CONFIG_CSR
+ /*!
+  * @brief
+  * Check if SIP is enabled in the system. It affects certain
+diff --git a/osfmk/ipc/ipc_types.h b/osfmk/ipc/ipc_types.h
+index 4f5d7be..56fb63c 100644
+--- a/osfmk/ipc/ipc_types.h
++++ b/osfmk/ipc/ipc_types.h
+@@ -151,7 +151,7 @@ __options_closed_decl(ipc_space_policy_t, uint32_t, {
+ 	IPC_SPACE_POLICY_KERNEL        = 0x0010,
+ 
+ 	/* flags to turn off security */
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	IPC_SPACE_POLICY_SIMULATED     = 0x0020,
+ #else
+ 	IPC_SPACE_POLICY_SIMULATED     = 0x0000,
+@@ -161,7 +161,7 @@ __options_closed_decl(ipc_space_policy_t, uint32_t, {
+ #else
+ 	IPC_SPACE_POLICY_TRANSLATED    = 0x0000,
+ #endif
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	IPC_SPACE_POLICY_OPTED_OUT     = 0x0080,
+ #else
+ 	IPC_SPACE_POLICY_OPTED_OUT     = 0x0000,
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+index a555ffa..66441f5 100644
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -2311,7 +2311,7 @@ task_conversion_eval_internal(
+ 	if (!developer_mode_state()) {
+ 		if ((caller != victim) &&
+ 		    (flavor == TASK_FLAVOR_CONTROL) && !task_is_a_corpse(victim)) {
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 			return KERN_INVALID_SECURITY;
+ #else
+ 			/*
+@@ -2347,7 +2347,7 @@ task_conversion_eval_internal(
+ 		return KERN_INVALID_SECURITY;
+ 	}
+ 
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	/*
+ 	 * On platforms other than macOS, only a platform binary can resolve the task port
+ 	 * of another platform binary.
+@@ -3890,7 +3890,7 @@ exception_is_identity_protected(const ipc_port_t new_port, int new_behavior,
+ 	if (exception_exposes_protected_ports(new_port)
+ 	    && (!excepting_task || ipc_should_apply_policy(policy, IPC_POLICY_ENHANCED_V1))
+ 	    && !behavior_is_identity_protected(new_behavior)
+-#if XNU_TARGET_OS_OSX && CONFIG_CSR
++#if (XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)) && CONFIG_CSR
+ 	    && SIP_is_enabled()     /* cannot enforce if SIP is disabled */
+ #endif /* XNU_TARGET_OS_OSX && CONFIG_CSR */
+ #if CONFIG_ROSETTA
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index bac41b9..1a5c91b 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -738,7 +738,7 @@ task_set_platform_binary(
+ 	}
+ }
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #if DEVELOPMENT || DEBUG
+ SECURITY_READ_ONLY_LATE(bool) AMFI_bootarg_disable_mach_hardening = false;
+ #endif /* DEVELOPMENT || DEBUG */
+@@ -1501,7 +1501,7 @@ task_create_internal(
+ #endif /* __has_feature(ptrauth_calls) */
+ 		/* Inherit the platform restrictions flags from parent if in fork */
+ 		task_ro_data.t_flags_ro |= parent_t_flags_ro & (TFRO_PLATFORM | TFRO_JIT_EXC_FATAL);
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		task_ro_data.t_flags_ro |= parent_t_flags_ro & TFRO_MACH_HARDENING_OPT_OUT;
+ #endif /* XNU_TARGET_OS_OSX */
+ 
+@@ -10114,7 +10114,7 @@ task_set_pac_exception_fatal_flag(
+ 	 */
+ 	ipc_space_policy_t pol = ipc_policy_for_task(task);
+ 	bool platform_binary = pol & IPC_SPACE_POLICY_PLATFORM;
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	platform_binary &= !(pol & IPC_SPACE_POLICY_OPTED_OUT);
+ #endif /* XNU_TARGET_OS_OSX */
+ 
+diff --git a/osfmk/kern/task.h b/osfmk/kern/task.h
+index a9a1c9a..74e2dad 100644
+--- a/osfmk/kern/task.h
++++ b/osfmk/kern/task.h
+@@ -415,7 +415,7 @@ struct task {
+  * RO-protected flags:
+  */
+ #define TFRO_CORPSE                     0x00000020                      /* task is a corpse */
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define TFRO_MACH_HARDENING_OPT_OUT     0x00000040                      /* task might load third party plugins on macOS and should be opted out of mach hardening */
+ #endif /* XNU_TARGET_OS_OSX */
+ #define TFRO_PLATFORM                   0x00000080                      /* task is a platform binary */
+@@ -1050,7 +1050,7 @@ extern void     task_set_platform_binary(
+ 	task_t task,
+ 	boolean_t is_platform);
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #if DEVELOPMENT || DEBUG
+ /* Disables task identity security hardening (*_set_exception_ports policy)
+  * for all tasks if amfi_get_out_of_my_way is set. */
+diff --git a/osfmk/kern/thread_act.c b/osfmk/kern/thread_act.c
+index 8e4e746..28fff76 100644
+--- a/osfmk/kern/thread_act.c
++++ b/osfmk/kern/thread_act.c
+@@ -148,7 +148,7 @@ thread_set_state_allowed(
+ 	 * handler is allowed iff it comes from the same process, or if the process is
+ 	 * being debugged (in dev mode)
+ 	 */
+-#if !(XNU_TARGET_OS_OSX || XNU_TARGET_OS_BRIDGE)
++#if !(XNU_TARGET_OS_OSX || XNU_TARGET_OS_BRIDGE || defined(DARWIN_TV_KEXT_ABI_MACOSX))
+ 	exception_tss_policy_level = IPC_POLICY_ENHANCED_V1;
+ #else
+ 	exception_tss_policy_level = IPC_POLICY_ENHANCED_V2;
+diff --git a/osfmk/mach/message.h b/osfmk/mach/message.h
+index e7fcbd6..f71fbb0 100644
+--- a/osfmk/mach/message.h
++++ b/osfmk/mach/message.h
+@@ -1137,7 +1137,7 @@ __options_decl(mach_msg_option64_t, uint64_t, {
+ 	MACH64_POLICY_CONTAINED                = 0x0000080000000000ull, /* IPC_SPACE_POLICY_CONTAINED */
+ 	MACH64_POLICY_KERNEL                   = 0x0000100000000000ull, /* IPC_SPACE_POLICY_KERNEL */
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	MACH64_POLICY_SIMULATED                = 0x0000200000000000ull, /* IPC_SPACE_POLICY_SIMULATED */
+ #else
+ 	MACH64_POLICY_SIMULATED                = 0x0000000000000000ull, /* IPC_SPACE_POLICY_SIMULATED */
+@@ -1147,7 +1147,7 @@ __options_decl(mach_msg_option64_t, uint64_t, {
+ #else
+ 	MACH64_POLICY_TRANSLATED               = 0x0000000000000000ull, /* IPC_SPACE_POLICY_TRANSLATED */
+ #endif
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	MACH64_POLICY_OPTED_OUT                = 0x0000800000000000ull, /* IPC_SPACE_POLICY_OPTED_OUT */
+ #else
+ 	MACH64_POLICY_OPTED_OUT                = 0x0000000000000000ull, /* IPC_SPACE_POLICY_OPTED_OUT */

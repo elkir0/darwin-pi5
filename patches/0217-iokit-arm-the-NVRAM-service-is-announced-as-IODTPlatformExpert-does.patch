@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000217 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 11:07:27 -0400
+Subject: [PATCH] iokit/arm: the NVRAM service is announced, as
+ IODTPlatformExpert does
+
+BCM2712PlatformExpert::processTopLevel() replaced Apple's without its call of
+publishNVRAM(): the IODTNVRAM of /options existed and was never registered.
+AMFI said "NVRAM service not available", and AppleSystemPolicy waited for the
+service without an end, so the root disk was never found.  /options is also
+left out of the nubs: one would take the service's place in the registry.
+---
+ iokit/Kernel/arm/BCM2712PlatformExpert.cpp | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/iokit/Kernel/arm/BCM2712PlatformExpert.cpp b/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
+index c756554..c8716aa 100644
+--- a/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
++++ b/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
+@@ -64,10 +64,11 @@ BCM2712PlatformExpert::start(IOService *provider)
+ /*
+  * The tree tools/adt writes has four top-level nodes: chosen, cpus, arm-io and
+  * defaults.  Each CPU and each device of the SoC (arm-io) gets a nub a driver
+- * can match, and so does every other top-level node except three: cpus, whose
+- * children are published above, and chosen and defaults, which are read where
++ * can match, and so does every other top-level node except four: cpus, whose
++ * children are published above, chosen and defaults, which are read where
+  * they are in the registry (the boot arguments and the memory map;
+- * IODTGetDefault) and are not matched by a driver.
++ * IODTGetDefault) and are not matched by a driver, and options, which is the
++ * NVRAM service itself: a nub would take its place in the registry.
+  */
+ void
+ BCM2712PlatformExpert::processTopLevel(IORegistryEntry *rootEntry)
+@@ -78,6 +79,12 @@ BCM2712PlatformExpert::processTopLevel(IORegistryEntry *rootEntry)
+ 		cpus->release();
+ 	}
+ 
++	/*
++	 * As IODTPlatformExpert::processTopLevel() does: the NVRAM of the tree's /options, if there is one, is
++	 * announced. Apple's AMFI and AppleSystemPolicy wait for the service; the second one without an end.
++	 */
++	publishNVRAM();
++
+ 	IORegistryEntry *soc = rootEntry->childFromPath("arm-io", gIODTPlane);
+ 	if (soc != NULL) {
+ 		createNubs(this, IODTFindMatchingEntries(soc, kIODTExclusive, NULL));
+@@ -85,7 +92,7 @@ BCM2712PlatformExpert::processTopLevel(IORegistryEntry *rootEntry)
+ 	}
+ 
+ 	createNubs(this, IODTFindMatchingEntries(rootEntry, kIODTExclusive,
+-	    "('chosen', 'cpus', 'defaults')"));
++	    "('chosen', 'cpus', 'defaults', 'options')"));
+ }
+ 
+ /*
+@@ -101,7 +108,7 @@ BCM2712PlatformExpert::deleteList(void)
+ const char *
+ BCM2712PlatformExpert::excludeList(void)
+ {
+-	return "('chosen', 'cpus', 'defaults')";
++	return "('chosen', 'cpus', 'defaults', 'options')";
+ }
+ 
+ #endif /* ARM64_BOARD_CONFIG_BCM2712 */

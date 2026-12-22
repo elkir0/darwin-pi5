@@ -99,6 +99,7 @@ struct fake_kernel_state {
 	uint64_t last_unmap_addr;
 
 	int32_t next_open_kr;
+	int next_open_refusals;
 	int32_t next_method_kr;
 	int32_t next_map_kr;
 	int32_t next_unmap_kr;
@@ -116,7 +117,14 @@ static int32_t fake_service_open(const char *service_class, uint32_t connect_typ
 	g_fake.last_connect_type = connect_type;
 	if (g_fake.next_open_kr != FAKE_IORETURN_SUCCESS) {
 		int32_t kr = g_fake.next_open_kr;
-		g_fake.next_open_kr = FAKE_IORETURN_SUCCESS;
+
+		/* one door refused, or as many as asked */
+		if (g_fake.next_open_refusals > 1) {
+			g_fake.next_open_refusals--;
+		} else {
+			g_fake.next_open_kr = FAKE_IORETURN_SUCCESS;
+			g_fake.next_open_refusals = 0;
+		}
 		return kr;
 	}
 	*conn_out = ++g_fake.next_conn;
@@ -298,10 +306,10 @@ int main(void)
 	check(g_fake.last_selector == DTV_V3D_SEL_WAIT_SEQ && g_fake.last_scalar_cnt == 2u &&
 		  g_fake.last_scalars[0] == 0u && g_fake.last_scalars[1] == 0u,
 	      "dtvdrm_open probes the job queue with WAIT_SEQ(0, 0)");
-	check(strcmp(g_fake.last_service_class, DTV_V3D_SERVICE_CLASS) == 0,
-	      "dtvdrm_open matches DtvV3D class");
-	check(g_fake.last_connect_type == DTV_V3D_CONNECT_TYPE,
-	      "dtvdrm_open uses DTV_V3D_CONNECT_TYPE");
+	check(strcmp(g_fake.last_service_class, DTV_V3D_ACCELERATOR_CLASS) == 0,
+	      "dtvdrm_open tries the accelerator's door first");
+	check(g_fake.last_connect_type == DTV_V3D_ACCELERATOR_TYPE,
+	      "dtvdrm_open uses DTV_V3D_ACCELERATOR_TYPE there");
 
 	uint32_t abi_ver = 0;
 	check(dtvdrm_get_version(fd, &abi_ver) == 0, "dtvdrm_get_version succeeds");
@@ -715,10 +723,22 @@ int main(void)
 	check(drmIoctl(fd, DRM_IOCTL_V3D_GET_PARAM, &gp) == -1 && errno == EIO,
 	      "other IOReturn maps to -1 / EIO");
 
+	/* An older kernel has no such door on the accelerator: the GPU's own service is next. */
+	int calls_before = (int)g_fake.open_calls;
 	g_fake.next_open_kr = FAKE_IORETURN_NO_DEVICE;
+	int fd_old_door = dtvdrm_open();
+	check(fd_old_door >= 0, "dtvdrm_open falls back to the GPU's service");
+	check((int)g_fake.open_calls == calls_before + 2 &&
+		  strcmp(g_fake.last_service_class, DTV_V3D_SERVICE_CLASS) == 0 &&
+		  g_fake.last_connect_type == DTV_V3D_CONNECT_TYPE,
+	      "... of class DtvV3D, with DTV_V3D_CONNECT_TYPE");
+	check(close(fd_old_door) == 0, "the connection by the older door closes");
+
+	g_fake.next_open_kr = FAKE_IORETURN_NO_DEVICE;
+	g_fake.next_open_refusals = 2;
 	errno = 0;
 	check(dtvdrm_open() == -1 && errno == EIO,
-	      "dtvdrm_open maps service_open failure to -1 / EIO");
+	      "dtvdrm_open maps service_open failure at both doors to -1 / EIO");
 
 	/* 16. Submission statistics (dtvdrm_get_stats): every SUBMIT_CL and SUBMIT_CSD
 	 * above, succeeding and failing, counted with the nanoseconds inside the

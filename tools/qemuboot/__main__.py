@@ -251,6 +251,21 @@ def _add_common(parser: argparse.ArgumentParser, mode: Mode) -> None:
         action="store_true",
         help="set sha2-384, 48-byte boot-manifest-hash, and /chosen/asmb (lp-sip0=2, lp-sip1=1)",
     )
+    parser.add_argument(
+        "--lp-sip0",
+        type=lambda text: int(text, 0),
+        metavar="N",
+        help="the SIP configuration the kernel reads in /chosen/asmb (0: SIP on, as on a Mac;"
+        " --apfs-route says 2 without it, protected files writable)",
+    )
+    parser.add_argument(
+        "--blob",
+        action="append",
+        default=[],
+        metavar="NAME=FILE",
+        help="carry FILE in the payload under NAME, as tools.payload pack --blob does"
+        " (update=OUT.tgz with dtvupdate=1: tools/guest-update); repeatable",
+    )
     if mode is not DISK:
         parser.add_argument(
             "--disk",
@@ -493,6 +508,8 @@ def run_boot(args: argparse.Namespace, mode: Mode, image: Path | None) -> int:
             root_volume_uuid=args.root_volume_uuid,
             preboot_volume_uuid=args.preboot_volume_uuid,
             apfs_route=args.apfs_route,
+            lp_sip0=args.lp_sip0,
+            blobs=args.blob,
             virtio_mmio=disk_path is not None,
             pcie_ecam=usb_disk is not None or nvme_disk is not None or args.input,
         )
