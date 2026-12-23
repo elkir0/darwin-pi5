@@ -1869,10 +1869,13 @@ static void link_event(struct dtv_cyw43455 *w, const uint8_t *body, uint32_t byt
 			return;
 		}
 		if (type != DTV_CYW_EVENT_ESCAN_RESULT) {
-			/* The station's events (SET_SSID, LINK, DEAUTH, DISASSOC) go to the
-			 * station; the rest is logged once per decade. */
+			/* The station's events (SET_SSID, AUTH, ASSOC, LINK, DEAUTH, DISASSOC) go
+			 * to the station; AUTH and ASSOC log which join step failed (Project
+			 * Malum, commit 85ae010, MIT).  The rest is logged once per decade. */
 			switch (type) {
 			case DTV_CYW_EVENT_SET_SSID:
+			case DTV_CYW_EVENT_AUTH:
+			case DTV_CYW_EVENT_ASSOC:
 			case DTV_CYW_EVENT_LINK:
 			case DTV_CYW_EVENT_DEAUTH:
 			case DTV_CYW_EVENT_DEAUTH_IND:
@@ -2552,6 +2555,44 @@ static bool nvram_macaddr(const uint8_t *text, uint32_t bytes, uint8_t mac[6])
 }
 
 /*
+ * Raises the firmware's short and long frame retry limits from its defaults (7 and 6) to
+ * DTV_CYW_FRAME_TRIES (15) (Project Malum, commit c565e2c, MIT: on a Pi 5 in a busy home
+ * 1 to 3% of pings were lost at 7 tries, 0 of 800 at 15).  A firmware that refuses either
+ * command is logged and not fatal.  ampdu_retry_limit is not asked: the firmware refuses it.
+ */
+static void firmware_set_retries(struct dtv_cyw43455 *w)
+{
+	uint8_t value[4];
+	int brief = -1, extended = -1;
+
+	store_le32(value, DTV_CYW_FRAME_TRIES);
+	if (exchange(w, DTV_CYW_WLC_SET_SRL, true, NULL, value, sizeof(value), false, NULL, 0u,
+		     NULL) != DTV_CYW43455_OK) {
+		logv(w, "short retry limit %u refused by the firmware (status=%08x)",
+		     DTV_CYW_FRAME_TRIES, w->firmware_status);
+	}
+	store_le32(value, DTV_CYW_FRAME_TRIES);
+	if (exchange(w, DTV_CYW_WLC_SET_LRL, true, NULL, value, sizeof(value), false, NULL, 0u,
+		     NULL) != DTV_CYW43455_OK) {
+		logv(w, "long retry limit %u refused by the firmware (status=%08x)",
+		     DTV_CYW_FRAME_TRIES, w->firmware_status);
+	}
+	zero(value, sizeof(value));
+	if (exchange(w, DTV_CYW_WLC_GET_SRL, false, NULL, value, sizeof(value), false, NULL, 0u,
+		     NULL) == DTV_CYW43455_OK) {
+		brief = (int)load_le32(value);
+	}
+	zero(value, sizeof(value));
+	if (exchange(w, DTV_CYW_WLC_GET_LRL, false, NULL, value, sizeof(value), false, NULL, 0u,
+		     NULL) == DTV_CYW43455_OK) {
+		extended = (int)load_le32(value);
+	}
+	w->short_tries = brief > 0 ? (uint32_t)brief : 0u;
+	w->long_tries = extended > 0 ? (uint32_t)extended : 0u;
+	logv(w, "frame retry limits: short=%d long=%d", brief, extended);
+}
+
+/*
  * Step 3 and 4 (M/cyw43455_firmware.cpp start_radio, M/wifi_bcm43455.cpp boot_firmware): the
  * three blobs are asked for, the firmware and the NVRAM downloaded and verified, the chip
  * released, F2 brought up, the firmware waited for; then its version, the MAC and the
@@ -2722,6 +2763,7 @@ int dtv_cyw43455_download(struct dtv_cyw43455 *w, const char *country)
 		logv(w, "the firmware could not be brought up");
 		return DTV_CYW43455_EIO;
 	}
+	firmware_set_retries(w);
 	logv(w, "the interface is up: ready to scan");
 	if (dat1_enable(w) != DTV_CYW43455_OK) {
 		logv(w, "the card's interrupt could not be enabled: polling");
@@ -3140,10 +3182,12 @@ static const uint8_t k_rsn_ie[] = {48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00
 				   0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0};
 
 /*
- * The join request (M/ pack_station_join): the name, the default scan type and dwell times, one
- * BSSID, one channel.  The chanspec is the D11AC form: the band in bits 15:14 (0 at 2.4 GHz, 3
- * at 5 GHz), the width of 20 MHz (2 in bits 13:11), the control channel (M/
- * station_join_chanspec; Linux brcmutil d11.h, BRCMU_CHSPEC_D11AC_BND_*).
+ * The join request (M/ pack_station_join; Project Malum, commit 85ae010, MIT): the name, the
+ * default scan type, explicit dwell and probe parameters on the single known channel (3 probes,
+ * 150 ms active so a 102 ms beacon is heard, 250 ms passive, default home), one BSSID, one
+ * channel.  The chanspec is the D11AC form: the band in bits 15:14 (0 at 2.4 GHz, 3 at 5 GHz),
+ * the width of 20 MHz (2 in bits 13:11), the control channel (M/ station_join_chanspec; Linux
+ * brcmutil d11.h, BRCMU_CHSPEC_D11AC_BND_*).
  */
 static void station_pack_join(const struct dtv_cyw43455 *w, uint8_t *request,
 			      const struct dtv_cyw43455_bss *bss)
@@ -3152,9 +3196,10 @@ static void station_pack_join(const struct dtv_cyw43455 *w, uint8_t *request,
 	store_le32(request + DTV_CYW_JOIN_SSID_LEN_OFF, w->join_ssid_len);
 	copy(request + DTV_CYW_JOIN_SSID_OFF, w->join_ssid, w->join_ssid_len);
 	request[DTV_CYW_JOIN_SCAN_TYPE_OFF] = 0xffu;
-	for (uint32_t i = 40u; i < 56u; i++) {
-		request[i] = 0xffu;
-	}
+	store_le32(request + DTV_CYW_JOIN_NPROBES_OFF, DTV_CYW_JOIN_NPROBES);
+	store_le32(request + DTV_CYW_JOIN_ACTIVE_MS_OFF, DTV_CYW_JOIN_ACTIVE_MS);
+	store_le32(request + DTV_CYW_JOIN_PASSIVE_MS_OFF, DTV_CYW_JOIN_PASSIVE_MS);
+	store_le32(request + DTV_CYW_JOIN_HOME_MS_OFF, 0xffffffffu);
 	copy(request + DTV_CYW_JOIN_BSSID_OFF, bss->bssid, 6u);
 	store_le32(request + DTV_CYW_JOIN_CHANSPEC_COUNT_OFF, 1u);
 	store_le16(request + DTV_CYW_JOIN_CHANSPEC_OFF,
@@ -3251,6 +3296,11 @@ static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusa
 	w->pairwise_key = false;
 	w->group_keys = 0u;
 	w->m2_sent = false;
+	w->handshake_began = false;
+	w->join_attempts = 0u;
+	w->join_retry_pending = false;
+	w->join_began_us = 0u;
+	wipe(w->join_request, sizeof(w->join_request));
 	if (w->wpa2_ready) {
 		dtv_wpa2_reset(&w->wpa2);
 	}
@@ -3279,11 +3329,13 @@ static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusa
 
 /* ---- The join ------------------------------------------------------------------------------- */
 
-/* The firmware's settings for a station (M/ prepare_station, then join_native's for WPA2). */
+/* The firmware's settings for a station (M/ prepare_station, then join_native's for WPA2;
+ * AUTH and ASSOC added from Project Malum, commit 85ae010, MIT). */
 static bool station_settings(struct dtv_cyw43455 *w)
 {
-	static const uint8_t selected[] = {DTV_CYW_EVENT_SET_SSID, DTV_CYW_EVENT_DEAUTH,
-					   DTV_CYW_EVENT_DEAUTH_IND, DTV_CYW_EVENT_DISASSOC_IND,
+	static const uint8_t selected[] = {DTV_CYW_EVENT_SET_SSID,     DTV_CYW_EVENT_AUTH,
+					   DTV_CYW_EVENT_DEAUTH,       DTV_CYW_EVENT_DEAUTH_IND,
+					   DTV_CYW_EVENT_ASSOC,	       DTV_CYW_EVENT_DISASSOC_IND,
 					   DTV_CYW_EVENT_LINK};
 	uint8_t value[4], events[16], ie[sizeof(k_rsn_ie)];
 
@@ -3313,13 +3365,42 @@ static bool station_settings(struct dtv_cyw43455 *w)
 	       iovar_u32(w, "wpa_auth", DTV_CYW_WPA_AUTH_WPA2_PSK) == DTV_CYW43455_OK;
 }
 
+/*
+ * Sends the saved join request to the firmware (Project Malum, commit 85ae010, MIT): copies it
+ * into a local buffer because the iovar exchange may overwrite its payload, clears the retry
+ * flag, increments join_attempts, and resets phase_us for this attempt's timeout.
+ */
+static bool station_send_join(struct dtv_cyw43455 *w)
+{
+	uint8_t request[DTV_CYW_JOIN_BYTES];
+
+	copy(request, w->join_request, sizeof(request));
+	w->join_retry_pending = false;
+	w->join_attempts++;
+	w->phase_us = now_us(w);
+	return iovar(w, DTV_CYW_WLC_SET_VAR, "join", request, sizeof(request), false) ==
+	       DTV_CYW43455_OK;
+}
+
+/*
+ * Whether a failed join may be sent again without a scan (Project Malum, commit 85ae010, MIT):
+ * at most DTV_CYW_JOIN_RETRY_MAX (3) tries in all, only within DTV_CYW_JOIN_RETRY_WINDOW_US
+ * (6 s) of the first try, never if aborted on purpose, and never once the handshake has begun.
+ */
+static bool station_join_can_retry(const struct dtv_cyw43455 *w, uint32_t status)
+{
+	return w->link_state == DTV_CYW_LINK_JOINING && !w->handshake_began &&
+	       status != DTV_CYW_EVENT_STATUS_ABORTED &&
+	       w->join_attempts < DTV_CYW_JOIN_RETRY_MAX &&
+	       now_us(w) - w->join_began_us < DTV_CYW_JOIN_RETRY_WINDOW_US;
+}
+
 /* Joins the network of join_ssid with join_pmk: the first time, or again. */
 static void station_join(struct dtv_cyw43455 *w)
 {
 	static const struct dtv_wpa2_ops wpa2_ops = {station_random};
 	const struct dtv_cyw43455_bss *bss = NULL;
 	enum dtv_cyw43455_refusal refusal = station_find(w, &bss);
-	uint8_t request[DTV_CYW_JOIN_BYTES];
 
 	if (refusal != DTV_CYW_REFUSED_NONE) {
 		logv(w, "join refused (%u): no network of the table with that name is WPA2-PSK "
@@ -3331,6 +3412,7 @@ static void station_join(struct dtv_cyw43455 *w)
 	w->join_channel = bss->channel;
 	w->join_rssi = bss->rssi;
 	w->m2_sent = false;
+	w->handshake_began = false;
 	if (!w->wpa2_ready) {
 		w->wpa2_ready = dtv_wpa2_init(&w->wpa2, &wpa2_ops, w) == 0;
 	}
@@ -3352,12 +3434,13 @@ static void station_join(struct dtv_cyw43455 *w)
 	 * the answer to the command. */
 	inbox_flush(w);
 	w->link_state = DTV_CYW_LINK_JOINING;
-	w->phase_us = now_us(w);
+	w->join_attempts = 0u;
+	w->join_retry_pending = false;
+	w->join_began_us = now_us(w);
 	w->in_network = true;
 	w->joins++;
-	station_pack_join(w, request, bss);
-	if (iovar(w, DTV_CYW_WLC_SET_VAR, "join", request, sizeof(request), false) !=
-	    DTV_CYW43455_OK) {
+	station_pack_join(w, w->join_request, bss);
+	if (!station_send_join(w)) {
 		logv(w, "join refused by the firmware");
 		station_end(w, DTV_CYW_REFUSED_FIRMWARE, true);
 		return;
@@ -3371,18 +3454,39 @@ static void station_join(struct dtv_cyw43455 *w)
 static bool station_ends(const struct dtv_cyw43455_inbox *in)
 {
 	return in->len == 0u && in->type != DTV_CYW_EVENT_SET_SSID &&
+	       in->type != DTV_CYW_EVENT_AUTH && in->type != DTV_CYW_EVENT_ASSOC &&
 	       !(in->type == DTV_CYW_EVENT_LINK && (in->flags & 1u) != 0u);
 }
 
-/* An event of the link (M/ station_event). */
+/* An event of the link (M/ station_event; AUTH, ASSOC and join retries from Project Malum,
+ * commit 85ae010, MIT). */
 static void station_event(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbox *in)
 {
+	if (in->type == DTV_CYW_EVENT_AUTH || in->type == DTV_CYW_EVENT_ASSOC) {
+		if (w->link_state == DTV_CYW_LINK_JOINING) {
+			uint32_t ms = (uint32_t)((now_us(w) - w->join_began_us) / 1000u);
+
+			logv(w, "join step %s (status=%u reason=%u try=%u ms=%u)",
+			     in->type == DTV_CYW_EVENT_AUTH ? "auth" : "assoc", in->status,
+			     in->reason, w->join_attempts, ms);
+		}
+		return;
+	}
 	if (in->type == DTV_CYW_EVENT_SET_SSID) {
 		if (w->link_state != DTV_CYW_LINK_JOINING) {
 			return;
 		}
 		if (in->status != DTV_CYW_EVENT_STATUS_SUCCESS) {
-			logv(w, "the association failed (status=%u reason=%u)", in->status, in->reason);
+			uint32_t ms = (uint32_t)((now_us(w) - w->join_began_us) / 1000u);
+			bool retry = station_join_can_retry(w, in->status);
+
+			logv(w, "join step set_ssid failed (status=%u reason=%u try=%u ms=%u "
+				"again=%u)",
+			     in->status, in->reason, w->join_attempts, ms, retry ? 1u : 0u);
+			if (retry) {
+				w->join_retry_pending = true;
+				return;
+			}
 			station_end(w, DTV_CYW_REFUSED_ASSOCIATION, true);
 		} else if (same_bytes(in->peer, w->join_bssid, 6u)) {
 			w->link_state = DTV_CYW_LINK_KEYS;
@@ -3415,10 +3519,40 @@ static void station_open_port(struct dtv_cyw43455 *w)
 }
 
 /*
+ * Installs keys whose 150 ms wait after M4 has elapsed (Project Malum, commit 0f63300, MIT).
+ * Called by station_service() on each tick, never from the receive path and never sleeping.
+ */
+static void station_keys_tick(struct dtv_cyw43455 *w)
+{
+	struct dtv_wpa2_keys keys;
+	bool good = true;
+
+	if (!station_linked(w) || !w->wpa2_ready ||
+	    !dtv_wpa2_keys_tick(&w->wpa2, now_us(w), &keys)) {
+		return;
+	}
+	if (keys.have_tk) {
+		good = station_set_key(w, true, 0u, keys.tk, NULL) == DTV_CYW43455_OK;
+		w->pairwise_key = w->pairwise_key || good;
+	}
+	if (good && keys.have_gtk) {
+		good = station_set_group(w, keys.gtk_id, keys.gtk, keys.rsc);
+	}
+	dtv_wpa2_keys_wipe(&keys);
+	if (!good) {
+		logv(w, "handshake ended: a delayed key did not reach the firmware");
+		station_end(w, DTV_CYW_REFUSED_FIRMWARE, true);
+	} else {
+		station_open_port(w);
+	}
+}
+
+/*
  * An EAPOL frame: the supplicant says what to answer and which keys to set.  The answer goes
- * out first (the access point waits for M4 in the clear), then the pairwise key, then the group
- * key.  A key comes with an index of the supplicant's; 0 is a key that is set already, and it is
- * NOT set again (the KRACK rule).  What cannot be sent or set ends the association: half a
+ * out first (the access point waits for M4 in the clear), and for M3 the keys wait 150 ms
+ * before being installed so M4 leaves the radio unencrypted (Project Malum, commit 0f63300,
+ * MIT).  A key comes with an index of the supplicant's; 0 is a key that is set already, and it
+ * is NOT set again (the KRACK rule).  What cannot be sent or set ends the association: half a
  * handshake is no link.
  */
 static void station_eapol(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbox *in)
@@ -3430,6 +3564,9 @@ static void station_eapol(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbo
 		return;
 	}
 	w->eapol_received++;
+	if (r.action != DTV_WPA2_NONE) {
+		w->handshake_began = true;
+	}
 	if (r.reply_len != 0u) {
 		good = dtv_cyw43455_send_data(w, r.reply, r.reply_len) == DTV_CYW43455_OK;
 		w->eapol_sent += good ? 1u : 0u;
@@ -3442,16 +3579,16 @@ static void station_eapol(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbo
 	case DTV_WPA2_INSTALL_PAIRWISE:
 		w->m2_sent = false;
 		if (good && r.key_index != 0u) {
-			good = station_set_key(w, true, 0u, r.key, NULL) == DTV_CYW43455_OK;
-			w->pairwise_key = w->pairwise_key || good;
-		}
-		if (good && r.have_gtk && r.gtk_index != 0u) {
-			good = station_set_group(w, r.gtk_id, r.gtk, r.rsc);
+			/* Stage keys to wait 150 ms so M4 leaves unencrypted (M/0f63300). */
+			(void)dtv_wpa2_schedule_keys(&w->wpa2, &r, now_us(w));
 		}
 		break;
 	case DTV_WPA2_INSTALL_GROUP:
 		if (good && r.key_index != 0u) {
 			good = station_set_group(w, r.key_id, r.key, r.rsc);
+			if (good) {
+				dtv_wpa2_note_gtk_installed(&w->wpa2, r.key);
+			}
 		}
 		break;
 	case DTV_WPA2_MIC_FAILURE:
@@ -3467,8 +3604,20 @@ static void station_eapol(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbo
 		logv(w, "handshake refused: no random bytes");
 		station_end(w, DTV_CYW_REFUSED_NO_ENTROPY, false);
 		goto out;
-	case DTV_WPA2_REPLY_ONLY:
 	case DTV_WPA2_NONE:
+		/* Log ignored handshake frames (Project Malum, commit 0f63300, MIT). */
+		w->eapol_ignored++;
+		if (log_nth(w->eapol_ignored)) {
+			logv(w, "EAPOL frame ignored (info=%02x%02x bytes=%u)",
+			     in->len > 20u ? in->frame[19] : 0u,
+			     in->len > 20u ? in->frame[20] : 0u, (unsigned)in->len);
+		}
+		break;
+	case DTV_WPA2_REPLY_ONLY:
+		if (good) {
+			dtv_wpa2_keys_again(&w->wpa2, now_us(w));
+		}
+		break;
 	default:
 		break;
 	}
@@ -3606,11 +3755,22 @@ static void station_service(struct dtv_cyw43455 *w)
 		logv(w, "more events than the station keeps: the link is started again");
 		station_end(w, DTV_CYW_REFUSED_DEAUTH, true);
 	}
+	/* Retry a failed join outside the receive path (Project Malum, commit 85ae010, MIT). */
+	if (w->join_retry_pending && w->link_state == DTV_CYW_LINK_JOINING) {
+		if (!station_send_join(w)) {
+			logv(w, "join retry %u refused by the firmware (ms=%u)", w->join_attempts,
+			     (unsigned)((now_us(w) - w->join_began_us) / 1000u));
+			station_end(w, DTV_CYW_REFUSED_FIRMWARE, true);
+		}
+	}
+	/* Release delayed keys once their 150 ms wait has elapsed (M/0f63300). */
+	station_keys_tick(w);
 	spent = now_us(w) - w->phase_us;
 	if (w->link_state == DTV_CYW_LINK_JOINING && spent >= DTV_CYW_JOIN_TIMEOUT_US) {
 		logv(w, "the association did not come in %u s", DTV_CYW_JOIN_TIMEOUT_US / 1000000u);
 		station_end(w, DTV_CYW_REFUSED_TIMEOUT, true);
-	} else if (w->link_state == DTV_CYW_LINK_KEYS && spent >= DTV_CYW_HANDSHAKE_TIMEOUT_US) {
+	} else if (w->link_state == DTV_CYW_LINK_KEYS && !dtv_wpa2_keys_pending(&w->wpa2) &&
+		   spent >= DTV_CYW_HANDSHAKE_TIMEOUT_US) {
 		/* An access point that does not accept our M2 does not say so: it is silent. */
 		logv(w, "the handshake did not end in %u s%s", DTV_CYW_HANDSHAKE_TIMEOUT_US / 1000000u,
 		     w->m2_sent ? " (no answer to M2: a wrong passphrase, most often)" : "");
@@ -3620,6 +3780,36 @@ static void station_service(struct dtv_cyw43455 *w)
 		station_join(w);
 	}
 	station_publish(w);
+}
+
+/*
+ * How long service() asks the shell to sleep before the next tick (Project Malum, commit
+ * 0f63300, MIT): at most DTV_CYW_POLL_US, shortened when pending keys need an earlier wake so
+ * they are installed at the exact deadline without sleeping inside the core.
+ */
+static uint32_t station_wait_us(const struct dtv_cyw43455 *w)
+{
+	uint32_t wait = DTV_CYW_POLL_US;
+	uint64_t now = now_us(w);
+
+	if (w->join_retry_pending && w->link_state == DTV_CYW_LINK_JOINING) {
+		return 0u;
+	}
+	if (w->inbox_head != w->inbox_tail && station_linked(w) && link_may_send(w) &&
+	    (w->priority_flow & (1u << 2)) == 0u) {
+		return 0u;
+	}
+	if (w->wpa2_ready && dtv_wpa2_keys_pending(&w->wpa2)) {
+		uint64_t deadline = dtv_wpa2_keys_deadline(&w->wpa2);
+
+		if (now >= deadline) {
+			return 0u;
+		}
+		if (deadline - now < wait) {
+			wait = (uint32_t)(deadline - now);
+		}
+	}
+	return wait;
 }
 
 /* ---- The public API of the station: from any thread ----------------------------------------- */
@@ -3777,11 +3967,17 @@ int dtv_cyw43455_service(struct dtv_cyw43455 *w)
 		}
 	}
 	dat1_rearm(w);
-	if (rc == DTV_CYW43455_OK && w->ops->wait_irq != NULL && w->dat1_available) {
-		/* Sleep until the card interrupts or 100 ms pass. */
-		w->ops->wait_irq(w->ctx, DTV_CYW_POLL_US);
-	} else if (rc == DTV_CYW43455_OK) {
-		delay_us(w, DTV_CYW_POLL_US);
+	if (rc == DTV_CYW43455_OK) {
+		uint32_t wait_us = station_wait_us(w);
+
+		if (wait_us != 0u) {
+			if (w->ops->wait_irq != NULL && w->dat1_available) {
+				/* Sleep until the card interrupts or wait_us pass. */
+				w->ops->wait_irq(w->ctx, wait_us);
+			} else {
+				delay_us(w, wait_us);
+			}
+		}
 	}
 	return rc;
 }

@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000232 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Wed, 23 Dec 2026 06:42:21 -0400
+Subject: [PATCH] iokit: the board restarts and goes off when macOS asks for it
+ (macOS route)
+
+Nothing answered PEHaltRestart(): at "Restart" or "Shut Down" the volumes were unmounted,
+the last thread span, and the kernel panicked 30 s later, "Halt/Restart Timed Out", the
+picture still on the screen.
+
+With dtvpower=1 a restart is PSCI's SYSTEM_RESET, with dtvpower=2 a shutdown is its
+SYSTEM_OFF, by the conduit of /psci that starts the cores; 3 is both.  The Pi 5's firmware
+answers both: it boots again 1.7 s after the reset, and halts after the other, from where
+the board's button wakes it.  A panic stays on the screen and on the console as before.
+Without the argument nothing changes.
+---
+ iokit/Kernel/arm/DtvCPU.cpp | 51 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 51 insertions(+)
+
+diff --git a/iokit/Kernel/arm/DtvCPU.cpp b/iokit/Kernel/arm/DtvCPU.cpp
+index 54d0fa7..092f07b 100644
+--- a/iokit/Kernel/arm/DtvCPU.cpp
++++ b/iokit/Kernel/arm/DtvCPU.cpp
+@@ -42,6 +42,7 @@
+ #include <IOKit/IOCPU.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
+ #include <libkern/c++/OSData.h>
+ #include <libkern/c++/OSNumber.h>
+ #include <arm64/proc_reg.h>
+@@ -71,6 +72,9 @@ extern "C" boolean_t dtv_cpu_signal_is_enabled(unsigned int cpu);
+  * PSCI 1.0 (docs/facts.md, "PSCI in the firmware's tree").
+  */
+ #define DTV_PSCI_CPU_ON_SMC64   0xC4000003ULL
++/* SYSTEM_OFF and SYSTEM_RESET, which take no argument and do not come back. */
++#define DTV_PSCI_SYSTEM_OFF     0x84000008ULL
++#define DTV_PSCI_SYSTEM_RESET   0x84000009ULL
+ #define DTV_PSCI_SUCCESS        0
+ 
+ /* How long the boot CPU waits for the instances to register, and for a core to take its first IPI. */
+@@ -134,6 +138,51 @@ dtv_psci_conduit_of_tree(void)
+ 	return conduit;
+ }
+ 
++/*
++ * The board restarts and goes off when macOS asks for it (dtvpower=, DTV_POWER_*).
++ * Without this nothing answers PEHaltRestart(): the volumes are unmounted, the last
++ * thread spins and the kernel panics after 30 s, "Halt/Restart Timed Out".
++ * SYSTEM_OFF leaves the board to its firmware, which its button wakes.
++ */
++#define DTV_POWER_RESTART       (1u << 0)
++#define DTV_POWER_OFF           (1u << 1)
++
++static uint32_t                 dtv_power;
++static enum dtv_psci_conduit    dtv_power_conduit;
++
++/* PE_halt_restart: every volume is unmounted, or a panic is being told. */
++static int
++dtv_halt_restart(unsigned int type)
++{
++	int32_t rc;
++
++	/* A panic stays on the screen and on the console, as without this. */
++	if ((type != kPERestartCPU || (dtv_power & DTV_POWER_RESTART) == 0) &&
++	    (type != kPEHaltCPU || (dtv_power & DTV_POWER_OFF) == 0)) {
++		return -1;
++	}
++	printf("DtvCPU: the board %s, by PSCI\n", type == kPERestartCPU ? "restarts" : "goes off");
++	IODelay(20000); /* the UART's FIFO goes out */
++	rc = dtv_psci_call(dtv_power_conduit,
++	    type == kPERestartCPU ? DTV_PSCI_SYSTEM_RESET : DTV_PSCI_SYSTEM_OFF, 0, 0, 0);
++	printf("DtvCPU: PSCI came back with %d\n", rc);
++	return -1;
++}
++
++static void
++dtv_power_start(enum dtv_psci_conduit conduit)
++{
++	if (!PE_parse_boot_argn("dtvpower", &dtv_power, sizeof(dtv_power)) || dtv_power == 0 ||
++	    conduit == DTV_PSCI_NONE) {
++		return;
++	}
++	dtv_power_conduit = conduit;
++	PE_halt_restart = dtv_halt_restart;
++	IOLog("DtvCPU: dtvpower=%u: a restart %s the board, a shutdown %s\n", dtv_power,
++	    (dtv_power & DTV_POWER_RESTART) != 0 ? "restarts" : "does not restart",
++	    (dtv_power & DTV_POWER_OFF) != 0 ? "turns it off" : "leaves it on");
++}
++
+ class DtvCPU : public IOCPU
+ {
+ 	OSDeclareDefaultStructors(DtvCPU);
+@@ -284,6 +333,8 @@ DtvCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	    topology->num_cpus, (unsigned int)MAX_CPUS,
+ 	    dtv_psci_conduit == DTV_PSCI_SMC ? "smc" : dtv_psci_conduit == DTV_PSCI_HVC ? "hvc" : "none");
+ 
++	dtv_power_start(dtv_psci_conduit);
++
+ 	nanoseconds_to_deadline(DTV_CPU_REGISTER_TIMEOUT_NS, &deadline);
+ 	while (__atomic_load_n(&dtv_cpus_registered, __ATOMIC_ACQUIRE) != topology->num_cpus) {
+ 		if (mach_absolute_time() > deadline) {
+-- 
+2.52.0
+

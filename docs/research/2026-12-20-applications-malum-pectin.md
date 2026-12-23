@@ -109,6 +109,6 @@ measured quieting of the services, and the kernels of known results used on the 
 | Argument buffers | apps that need tier 2 | recorded only; every tier answered no | M | later |
 | The trap rate is not known | `dtvtrap=1` | it counts by class but no total was ever written down | S | before the corecrypto question |
 | QEMU's counter | under QEMU | 62.5 MHz where macOS's userland expects 24 | S | low |
-| An empty volume "Hardware" on the bench's disk | the desktop | left from a trial; deleting it is the author's call | S | when the author says |
+| An empty volume "Hardware" on the bench's disk | the desktop | left from a trial; deleted on 2026-12-22 | S | done |
 | The README says the clock is only read | `README.md` | patch 0179 writes it, rate-limited; the write was never tried on the board | S | with the next documentation pass |
 | Our script loop in the guest stops | the bench | after the 241st script of a boot it took no more | S | before the next long session |

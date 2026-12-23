@@ -151,6 +151,49 @@ Not taken: a threadgroup pointer made into an integer and back, refused with a s
 `tests/test_air_int64.py`, `test_air_narrow.py`, `test_air_v3d_code.py`, `test_air_address_space.py`,
 `test_air_malum.py`.
 
+### What a function takes (DarwinTV, 2026-12-22)
+
+`air_reflect.c` reads the metadata of an entry point: each argument's name, index, size and type,
+down to the members of its structs, and the `[[stage_in]]` attributes the function reads. It is
+what a pipeline's reflection is made of (`rwa_module_reflect`, `tools/gpu/metal/DtvMetalReflection.m`).
+The metadata comes from an application, so the reader has bounds on the nesting, the fields and the
+names, and `tests/test_air_reflect.py` runs it with the sanitizers over modules cut short, changed
+and shuffled. Three differences from Apple's reflection: an argument that is read only under a false
+function constant is still called used; a struct that points at itself says so without the struct,
+where Apple's leads back to it; and every vertex buffer that a patch's control points read is called
+used, where Apple's says so of the first attribute's alone.
+
+### Small draws narrowed to where they land (DarwinTV, 2026-12-23)
+
+The V3D renders by tiles, and a job loads and stores every tile inside the scissors of its draws. The window server
+draws small quads into the screen with no scissor: 1920x1080 texels loaded and stored for each job. When a pipeline is
+made, `air_bounds.c` cuts a copy of its vertex stage down to what the position depends on and writes that down as a
+short list of operations. `rwa_render_draw` runs the list for the vertices of a small draw, all at once, and gives the
+draw the rectangle they land in, one texel wider on every side, for a scissor. The picture is the same.
+
+Each float that was rounded carries how far the GPU's own may be from it, since the driver regroups sums and the V3D's
+divisions, roots and sines are approximations. The rectangle is widened by that. Where a rounding would decide more than
+a number (the side of an `if`, a float made a whole number), the draw keeps its scissor.
+
+So it does whenever something is in doubt, for one of these reasons (`enum rwa_bounds`, `air_metal.h`):
+
+- the draw: points, lines, triangles filled with lines, more than 64 vertices over its instances, or a rectangle of its
+  own of 128x128 texels or less;
+- the job: it clears, or already draws as wide;
+- the stage: it reads a texture, writes memory, picks a layer, or has an operation with no code here. Mesa's log names
+  it when the pipeline is made (32 at most);
+- its buffers: one is not mapped, the GPU was given one to write and the processor has not waited for it since, or a
+  read falls outside;
+- its vertices: one is not surely in front of the eye, is not a number, or is too far away; or together they are nearly
+  as wide as the scissor.
+
+The first draw of each kind has a line in Mesa's log. The precisions of the V3D's special functions are assumed, wider
+than Vulkan's table asks for, and not measured.
+
+`dtvmetal_bounds=0` in the boot arguments, or `RWA_BOUNDS=0` in the environment, turns it off. On softpipe, which has no
+tiles, it is off unless `RWA_BOUNDS=1`. Tests: `tests/test_air_bounds.py` (the positions beside softpipe's own, and the
+same pictures with and without for random draws).
+
 ### Per-configuration variant compilation of a fragment stage with a run-time `config_buffer` (DarwinTV, 2026-12-19)
 
 CoreAnimation draws with a GENERIC fragment shader while a configuration's own pipeline is being made: one
@@ -213,5 +256,39 @@ variant, so the line is written after that draw.
 
 Tests: `tests/test_generic_config.py`, `tests/test_air_variant_specialize.py` (both ways on CoreAnimation's own shader,
 the same pixels for 400 configurations), `tests/test_air_variant_table.py`, `tests/test_air_variant_cache.py`.
+
+What a later process finds of the variants (`dtvmetal_varcache=1`) is the configurations an earlier one met. In
+`m27-hw-98` Safari's second launch found 31 of the first 64 variants of one pipeline, so the kept stage's identity
+(`config_base_hash`) was the same in both; on the Mac the NIR it is made from is the same too, for QuartzCore's
+functions, over nine processes, some with another allocator. What differs is the 52 bytes. A configuration leaves many
+of them unread: over 60 drawn at random, changing a byte's low bit left the program as it was for 28 bytes of 52 on
+average, and always for the last four. Two configurations that differ only there are two variants, in memory and on the
+disk. Which bytes CoreAnimation changes from one launch to the next is not known yet: `dtvmetal_varlog=1` prints them.
+
+### Translations kept on the disk (DarwinTV, 2026-12-23)
+
+Making a pipeline is mostly translating its shaders: for `fixed_frag_lph_cpf`, with every feature on, 97 ms of 105 on an
+M4, and nine tenths too for its small specialisations. Mesa's disk cache keeps the backend's part only. With
+`dtvmetal_aircache=1` (`RWA_AIR_CACHE=1` on the Mac) beside `dtvmetal_cache=1`, `air_cache.c` keeps the translation in
+the same cache: the NIR and the interface (`struct air_shader_info`). The same pipeline then takes 12.5 ms, of which 5.5
+for the translation: the rest is `config_stage_keep`, which copies the stage and prepares its variants. Off by default.
+
+- **Where it is looked for.** Render pipelines look in the process's own 32 translations first (`air_to_nir_kept`),
+  then on the disk; compute pipelines on the disk. A translation that was made is compressed and written by Mesa's
+  thread. No lock is held meanwhile. The GPU's screen has a cache already (v3d's); a software screen is given one.
+- **The key** is a hash of all a translation depends on; the comment at the top of `air_cache.c` lists it. The
+  translator's code is in it through the library's `LC_UUID`, which the linker makes from the contents: any change of
+  `libdtv-air` starts afresh.
+- **An entry** is a version, a blake3 of the rest, the interface field by field and the NIR as `nir_serialize` writes it.
+  One that is short, altered, of another version or whose counts do not fit is a miss, said once, and is replaced. With
+  a directory that cannot be written, or a full disk, every shader is translated, as without the cache. The hash is
+  against accidents: whoever may write to the user's cache directory could write a good one, as with Mesa's own entries.
+- **A field added** to one of the interface's structures has to be added to `air_cache.c`: an assertion of the
+  structure's size fails, or, where the field fits in padding, a test that looks for its name.
+- **Size.** An entry of the generic function takes 136 KB on the disk (410 KB before zlib; no build has zstd), one of a
+  small specialisation less than 1 KB, a block of 4 KB. A hundred of the largest are 13.6 MB, a fifth of the cache's 64 MB.
+
+`rwa_translation_stats` counts the translations the disk gave and those made, with the time of each; the driver's
+`stats+` line ends with them. Tests: `tests/test_air_cache.py`.
 
 <!-- REUSE-IgnoreEnd -->

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.cardimage.build import BuildError, build, verify
+from tools.cardimage.build import JUNK, BuildError, _populate_boot_volume, build, verify
 from tools.cardimage.mbr import (
     SIGNATURE,
     TABLE_OFFSET,
@@ -176,3 +176,30 @@ def test_verify_refuses_a_table_that_names_nothing(tmp_path: Path) -> None:
     card.write_bytes(bytes(510) + SIGNATURE)
     with pytest.raises(BuildError, match="names no slice"):
         verify(card)
+
+
+def test_populate_boot_volume_strips_junk_and_disables_spotlight(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    (source / "sub").mkdir(parents=True)
+    (source / "config.txt").write_bytes(b"arm_64bit=1\n")
+    (source / "sub" / "kernel8.img").write_bytes(b"img")
+
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    for name in JUNK:
+        (mount / name).mkdir()
+        (mount / name / "marker").write_bytes(b"junk")
+    (mount / "._config.txt").write_bytes(b"ad")
+    (mount / "sub").mkdir()
+    (mount / "sub" / "._kernel8.img").write_bytes(b"ad")
+
+    _populate_boot_volume(source, mount)
+
+    assert (mount / "config.txt").read_bytes() == b"arm_64bit=1\n"
+    assert (mount / "sub" / "kernel8.img").read_bytes() == b"img"
+    for name in JUNK:
+        assert not (mount / name).exists()
+    assert list(mount.rglob("._*")) == []
+    sentinel = mount / ".metadata_never_index"
+    assert sentinel.is_file()
+    assert sentinel.read_bytes() == b""

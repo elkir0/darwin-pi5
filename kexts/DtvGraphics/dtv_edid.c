@@ -365,6 +365,84 @@ static void parse_cta_block(const uint8_t *blk, struct dtv_edid_info *info)
 	}
 }
 
+/* ---- Chromaticity and text descriptor helpers ----------------------------------------------- */
+
+/*
+ * 2D cross product (b - a) x (c - a) for 16.16 chromaticity coordinates.  Each coordinate is at
+ * most 65536, so every difference fits in int32_t and the product fits in int64_t without
+ * overflow.
+ */
+static int64_t chroma_cross(uint32_t ax, uint32_t ay, uint32_t bx, uint32_t by, uint32_t cx,
+			    uint32_t cy)
+{
+	int64_t dx1 = (int64_t)bx - (int64_t)ax;
+	int64_t dy1 = (int64_t)by - (int64_t)ay;
+	int64_t dx2 = (int64_t)cx - (int64_t)ax;
+	int64_t dy2 = (int64_t)cy - (int64_t)ay;
+
+	return dx1 * dy2 - dy1 * dx2;
+}
+
+/*
+ * Minimum |2 * area| of the primaries triangle in 16.16^2 units (1.0^2 = 2^32): 2^23 / 2^32 =
+ * 1/512, so area > 1/1024 (~0.001, roughly 1% of sRGB's 0.112).  Rejects collinear and
+ * nearly-collinear primaries while accepting any real display gamut.
+ */
+#define DTV_EDID_CHROMA_MIN_AREA2 ((int64_t)1 << 23)
+
+static bool chroma_usable(uint32_t rx, uint32_t ry, uint32_t gx, uint32_t gy, uint32_t bx,
+			  uint32_t by, uint32_t wx, uint32_t wy)
+{
+	int64_t area2, abs_area2, dr, dg, db;
+
+	if (rx == 0u || ry == 0u || gx == 0u || gy == 0u || bx == 0u || by == 0u || wx == 0u ||
+	    wy == 0u) {
+		return false;
+	}
+	if (rx + ry > 65536u || gx + gy > 65536u || bx + by > 65536u || wx + wy > 65536u) {
+		return false;
+	}
+	area2 = chroma_cross(rx, ry, gx, gy, bx, by);
+	abs_area2 = (area2 < 0) ? -area2 : area2;
+	if (abs_area2 <= DTV_EDID_CHROMA_MIN_AREA2) {
+		return false;
+	}
+	/* White point strictly inside triangle (R, G, B): all three sub-areas share area2's
+	 * sign. */
+	dr = chroma_cross(gx, gy, bx, by, wx, wy);
+	dg = chroma_cross(bx, by, rx, ry, wx, wy);
+	db = chroma_cross(rx, ry, gx, gy, wx, wy);
+	if (area2 > 0) {
+		return dr > 0 && dg > 0 && db > 0;
+	}
+	return dr < 0 && dg < 0 && db < 0;
+}
+
+/*
+ * Monitor name (tag 0xFC) or alphanumeric serial (tag 0xFF): at most 13 bytes starting at d[5],
+ * ended by 0x0A (or NUL), printable ASCII only, trailing spaces cut.  False when nothing remains.
+ */
+static bool parse_desc_text(const uint8_t *d, char out[DTV_EDID_NAME_CHARS + 1u])
+{
+	uint32_t i, n = 0u;
+
+	for (i = 0u; i < DTV_EDID_NAME_CHARS; ++i) {
+		uint8_t ch = d[5u + i];
+
+		if (ch == 0x0au || ch == 0x00u) {
+			break;
+		}
+		if (ch >= 0x20u && ch <= 0x7eu) {
+			out[n++] = (char)ch;
+		}
+	}
+	while (n > 0u && out[n - 1u] == ' ') {
+		--n;
+	}
+	out[n] = '\0';
+	return n > 0u;
+}
+
 /* ---- The parser ------------------------------------------------------------------------------ */
 
 bool dtv_edid_parse(const uint8_t *buf, size_t len, struct dtv_edid_info *out)
@@ -395,38 +473,54 @@ bool dtv_edid_parse(const uint8_t *buf, size_t len, struct dtv_edid_info *out)
 	/* The base block's identity (M/ parse_edid_full). */
 	{
 		uint16_t mfg = (uint16_t)(((uint16_t)buf[8] << 8) | buf[9]);
+		uint32_t rg_lo = buf[25];
+		uint32_t bw_lo = buf[26];
 
+		out->maker_id = mfg;
 		out->manufacturer[0] = (char)(((mfg >> 10) & 0x1fu) + '@');
 		out->manufacturer[1] = (char)(((mfg >> 5) & 0x1fu) + '@');
 		out->manufacturer[2] = (char)((mfg & 0x1fu) + '@');
 		out->manufacturer[3] = '\0';
 		out->product_code = rd16(buf + 10);
+		out->serial_number = rd32(buf + 12);
+		out->week_of_manufacture = buf[16];
+		out->year_of_manufacture = (uint16_t)(1990u + (uint16_t)buf[17]);
 		out->version = buf[18];
 		out->revision = buf[19];
+		out->width_cm = buf[21];
+		out->height_cm = buf[22];
+		out->srgb_default = (buf[24] & 0x04u) != 0u;
+		/* 10-bit CIE 1931 coordinates (high 8 bits in bytes 27-34, low 2 in 25-26) to
+		 * 16.16 fixed point (<< 6). */
+		out->red_x = (((uint32_t)buf[27] << 2) | ((rg_lo >> 6) & 3u)) << 6;
+		out->red_y = (((uint32_t)buf[28] << 2) | ((rg_lo >> 4) & 3u)) << 6;
+		out->green_x = (((uint32_t)buf[29] << 2) | ((rg_lo >> 2) & 3u)) << 6;
+		out->green_y = (((uint32_t)buf[30] << 2) | (rg_lo & 3u)) << 6;
+		out->blue_x = (((uint32_t)buf[31] << 2) | ((bw_lo >> 6) & 3u)) << 6;
+		out->blue_y = (((uint32_t)buf[32] << 2) | ((bw_lo >> 4) & 3u)) << 6;
+		out->white_x = (((uint32_t)buf[33] << 2) | ((bw_lo >> 2) & 3u)) << 6;
+		out->white_y = (((uint32_t)buf[34] << 2) | (bw_lo & 3u)) << 6;
+		out->chromaticity_ok =
+		    chroma_usable(out->red_x, out->red_y, out->green_x, out->green_y, out->blue_x,
+				  out->blue_y, out->white_x, out->white_y);
 		out->extension_count = buf[126];
 	}
 
-	/* The four descriptor slots of the base block: DTDs and the monitor name (M/). */
+	/* The four descriptor slots of the base block: DTDs, name (0xFC) and serial (0xFF). */
 	for (i = 0u; i < 4u; ++i) {
 		const uint8_t *d = buf + 54u + i * 18u;
 		struct dtv_edid_dtd dt;
 		bool preferred = false;
 
 		if (d[0] == 0u && d[1] == 0u && d[2] == 0u && d[3] == 0xfcu) {
-			/* The monitor name: 13 bytes, ended by 0x0a, trailing spaces trimmed. */
 			if (!out->name_present) {
-				uint32_t n = 0u;
-
-				while (n < DTV_EDID_NAME_CHARS && d[5u + n] != 0x0au &&
-				       d[5u + n] != 0x00u) {
-					out->name[n] = (char)d[5u + n];
-					++n;
-				}
-				while (n > 0u && out->name[n - 1u] == ' ') {
-					--n;
-				}
-				out->name[n] = '\0';
-				out->name_present = true;
+				out->name_present = parse_desc_text(d, out->name);
+			}
+			continue;
+		}
+		if (d[0] == 0u && d[1] == 0u && d[2] == 0u && d[3] == 0xffu) {
+			if (!out->serial_text_present) {
+				out->serial_text_present = parse_desc_text(d, out->serial_text);
 			}
 			continue;
 		}

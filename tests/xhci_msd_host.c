@@ -2431,8 +2431,15 @@ static void fake_log(void *ctx, const char *fmt, ...)
 }
 
 static const struct dtv_xhci_ops fake_ops = {
-	fake_rd32,      fake_wr32,     fake_dma_alloc, fake_dma_free, fake_to_device,
-	fake_from_device, fake_delay_us, fake_now_us,   fake_log,
+	.rd32 = fake_rd32,
+	.wr32 = fake_wr32,
+	.dma_alloc = fake_dma_alloc,
+	.dma_free = fake_dma_free,
+	.dma_to_device = fake_to_device,
+	.dma_from_device = fake_from_device,
+	.delay_us = fake_delay_us,
+	.now_us = fake_now_us,
+	.log = fake_log,
 };
 
 /* ---- The whole stack: dtv_usb_msd.c over dtv_xhci.c over the fake controller -------------- */

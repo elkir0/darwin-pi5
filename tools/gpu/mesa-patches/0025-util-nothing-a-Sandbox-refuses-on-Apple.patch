@@ -1,0 +1,90 @@
+From: DarwinTV <darwintv@local>
+Date: Tue, 22 Dec 2026 18:20:00 -0400
+Subject: [PATCH] util: nothing a Sandbox refuses on Apple
+
+The Sandbox profile of WebKit's GPU process leaves a program few system
+calls.  Three of Mesa's on the way to the GPU were refused:
+
+- sysconf(_SC_PAGESIZE) asks the sysctl hw.pagesize.  It answers -1, and
+  v3d_get_device_info() went on with a page size it had never been given.
+  vm_page_size is the same number, in the process already;
+- sysconf(_SC_PHYS_PAGES) asks it too: hw.memsize is allowed;
+- fcntl(F_DUPFD_CLOEXEC): no screen, for want of a second descriptor.  dup()
+  and F_SETFD are allowed.  Between the two a fork could take the
+  descriptor along: only where the first way is refused.
+
+Generated-by: LLM
+---
+diff --git a/src/util/disk_cache_os.c b/src/util/disk_cache_os.c
+index 5438ba3..538e2bf 100644
+--- a/src/util/disk_cache_os.c
++++ b/src/util/disk_cache_os.c
+@@ -104,6 +104,7 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
+ #include "util/blob.h"
+ #include "util/crc32.h"
+ #include "util/u_debug.h"
++#include "util/os_misc.h"
+ #include "util/ralloc.h"
+ #include "util/rand_xor.h"
+ 
+@@ -1353,7 +1354,9 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
+     * guarantees of the cryptographic hash, a corrupt entry is
+     * unlikely to ever match a real cache key).
+     */
+-   const size_t page_size = sysconf(_SC_PAGESIZE);
++   uint64_t page_size = 0;
++   if (!os_get_page_size(&page_size))
++      goto path_fail;
+    const size_t reserve_size = ALIGN_POT(size, page_size) + 2 * page_size;
+    uint8_t *reserve = mmap(NULL, reserve_size, PROT_NONE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+diff --git a/src/util/os_file.c b/src/util/os_file.c
+index 7d99383..18c9018 100644
+--- a/src/util/os_file.c
++++ b/src/util/os_file.c
+@@ -65,6 +65,18 @@ os_dupfd_cloexec(int fd)
+    if (newfd >= 0)
+       return newfd;
+ 
++#if DETECT_OS_APPLE
++   /* A Sandbox may refuse this command, and F_DUPFD and F_GETFD, and leave dup() and F_SETFD. */
++   if (errno == EPERM) {
++      newfd = dup(fd);
++      if (newfd >= 0 && fcntl(newfd, F_SETFD, FD_CLOEXEC) == -1) {
++         close(newfd);
++         return -1;
++      }
++      return newfd;
++   }
++#endif
++
+    if (errno != EINVAL)
+       return -1;
+ 
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+index 372032a..745eddd 100644
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -370,7 +370,7 @@ os_set_option(const char *name, const char *value, bool override)
+ bool
+ os_get_total_physical_memory(uint64_t *size)
+ {
+-#if HAVE_SYSCONF && HAVE_SC_PHYS_PAGES
++#if HAVE_SYSCONF && HAVE_SC_PHYS_PAGES && !DETECT_OS_APPLE
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+@@ -505,7 +505,12 @@ os_get_available_system_memory(uint64_t *size)
+ bool
+ os_get_page_size(uint64_t *size)
+ {
+-#if HAVE_SYSCONF
++#if DETECT_OS_APPLE
++   /* sysconf() asks the sysctl hw.pagesize, which a Sandbox may refuse; libsystem read this one from the
++    * kernel's shared page. */
++   *size = (uint64_t)vm_page_size;
++   return true;
++#elif HAVE_SYSCONF
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+    if (page_size <= 0)

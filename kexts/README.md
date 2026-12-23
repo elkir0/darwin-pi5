@@ -140,7 +140,7 @@ One kext, twelve classes (ADR 0018 point 2):
   firmware 7.45.234 of Raspberry Pi OS, which is not ours to give, it scans both bands (`m27-hw-15`,
   `m27-hw-16`); **no network was joined there yet**.
 - `AppleSMC`, a plain `IOService` over the core `dtv_smc.c`, with the user client
-  `DtvSMCUserClient`: the SMC service this machine does not have. libSMC finds the service by
+  `AppleSMCClient` (the name Apple's Sandbox profiles allow): the SMC service this machine does not have. libSMC finds the service by
   CLASS name -- `SMCOpenConnectionWithDefaultService` calls `IOServiceMatching("AppleSMC")` -- so
   the class is named `AppleSMC` (Apple's own kext of that name, `com.apple.driver.AppleSMC`, is not
   in our collection); off unless the boot argument is `dtvsmc=1`. It answers as an SMC whose keys
@@ -244,6 +244,16 @@ and the linked `build/kexts/DtvGraphics`.
   connector, on RP1's PWM1, regulated once a second on the firmware's temperature by Raspberry Pi OS's curve. Whatever is in
   doubt is full speed: a temperature that cannot be read, a driver that stops, a system that powers off. It publishes
   `temperature-millicelsius`, `fan-duty`, `fan-rpm` and `throttled`. After Project Malum's (MIT).
+- `DtvHardwareReset` (`DtvHardwareReset.cpp` over the core `dtv_wdog.c`; `dtvwatchdog=N` with `N` in 5..15 s, absent or 0 = off and
+  touches nothing; NOT in the daily profile): the BCM2712 power manager's hardware watchdog at physical `0x107d200000`
+  (`pm@7d200000`, mapped solely through `dtv_platform_map`; on a non-Pi machine it gives up quietly). It checks `RSTC`
+  first and refuses to arm if somebody else already armed a watchdog; otherwise it loads `WDOG` (20 bits, 65536 ticks/s)
+  and arms `RSTC` (full reset on expiry), every write carrying password `0x5a000000`, and feeds the counter at `N/3` from a
+  thread call. It disarms on `systemWillShutdown` (so a slow shutdown is not cut) and `stop`. No panic hook is registered:
+  by default `dtvwatchdog` is absent so the board stays on its panic for the author to read; when `dtvwatchdog=N` is
+  enabled, a kernel panic, a frozen kernel or a dead scheduler stops feeding and the hardware counter resets the board by
+  itself after `N` seconds. After Pectin (`platform/bcm2712/vc_mailbox.cpp`, commit `b831063`, MIT); tested on the host
+  over a fake time-running counter (`tests/dtv_wdog_host.c`).
 - `DtvClock` (`DtvClock.cpp` over the cores `dtv_clock.c` and `dtv_clockgov.c`; `dtvclock=1|2|3`, off without it): the ARM cores' clock through the
   VideoCore firmware's property tags. `dtvclock=1` logs one line of the ARM, V3D and CORE clocks (rate and measured), the
   temperature, the core voltage and the throttle word at the start and then every 10 s for 120 s. `dtvclock=2` also raises
@@ -299,8 +309,8 @@ and the linked `build/kexts/DtvGraphics`.
   3 s, and the firmware's list is armed again. Nothing else is ever written: only the copy's
   words and the channel's list pointer. Any doubt — a disabled channel, a plane that is not
   linear, unscaled RGBA8888 of at most 4096x4096, a list that does not end where its first word
-  says, a plane larger than the console frame — is logged and nothing is written. The flip is
-  not wired into the frame path yet (`DtvMobileFramebuffer` still copies each frame). After
+  says, a plane larger than the console frame — is logged and nothing is written. It is a proof
+  only: the frames are flipped by `dtvfbring`, below, which refuses to start with it. After
   Pectin's (MIT, commit `3c57ff2`, `drivers/display/`); tested on the host over a fake register
   file that holds a firmware-like list built from Pectin's own words (`tests/dtv_hvs_host.c`),
   and by thirty mutations of the core, twenty-eight of them caught by a check and the two
@@ -309,7 +319,61 @@ and the linked `build/kexts/DtvGraphics`.
   WindowServer begins a frame at the end of the last one; held a whole period more, a frame that took 20 ms to draw was shown
   every 37 ms. A window moved on the Pi 5: 27 images a second instead of 23, and 50 to 55 with `dtvmetal_gpuout=1`
   (`m27-hw-120`). A frame that is ready early still waits for the 1/60 s.
-- `dtvfbmodes=1` (with `dtvfbmode=1`, which it needs; off without it): several modes in System Settings > Displays, on an HDMI
+- `dtvfbring=1` or `2` (with `dtvfbgpu=1`, which it needs; off without it): three buffers of ours, of the console frame's size, in
+  the place of the console's frame. `DtvMobileFramebuffer` gives each frame to a thread, which has the GPU copy it into a buffer
+  the HVS neither scans nor has armed (kernel patch 0227), draws the cursor on it and arms its list: the HVS takes it at its next
+  frame. WindowServer does not wait for the copy, and nothing is written where the panel reads. A frame's swap may complete while
+  the frame is copied, never while the frame before it is (`dtv_fbring.h` says why; `tests/dtv_fbring_host.c` walks it). `2`: the
+  GPU's jobs run beside the copy too (the everyday profile since `m27-hw-203`: a film goes from 50 to 53 images a second). The smaller modes of `dtvfbmodes` keep the console's frame and come back to the ring, and
+  so does everything after a doubt: a GPU that refuses is followed by a copy by the processor, a list the firmware changed ends
+  the ring with one line. Measured: a window moved over an inactive Finder window goes from 30 to 49 images a second, over the bare desktop from 37 to 54 (`m27-hw-165` to `-169`).
+  A frame may come while the GPU still draws it (`dtvmetal_early=1`, `tools/gpu/metal/README.md`): it goes to the thread as it is, unread, and the thread waits
+  for the jobs that name its surface, ten seconds at most, then copies. The last three surfaces given are in the property `DtvShownSurfaces`, for the Metal
+  driver. The `ring:` line of `dtvfbcost` counts the frames given early.
+- `dtvfbdamage=1` or `2` (with `dtvfbring`, which it needs; off without it): a frame's copy covers only what its buffer does not
+  hold yet, after the idea of Project Malum's `bufage`. The GPU's driver tells the kernel, with each job, which rectangle of a
+  surface it writes (mesa patch "the kernel is told what a job writes in a surface"); the kernel keeps the sum for each surface
+  that is shown, and `DtvMobileFramebuffer` takes it when a frame is given. A buffer that holds an older frame gets the damage of
+  that frame and of all those since, and what the cursor covered in it, in one or two rectangles; nothing at all when they are empty.
+  A frame is copied whole when anything is in doubt: a job that did not say what it writes, a surface mapped or locked to
+  write by the processor, seen for the first time or changed, a buffer more than 7 frames old, the
+  console's frame or another mode shown in between. The rules and why they are enough are in `dtv_fbdamage.h`;
+  `tests/dtv_fbdamage_host.c` runs them against a model of WindowServer, of the driver and of the buffers, with random frames.
+  They rest on WindowServer drawing again, in a surface that comes back, all that changed since it was last shown. `2` proves it:
+  the buffer is compared with the frame after each copy, all rows, a difference is logged (8 lines, then one by power of ten)
+  and the frame copied whole; it reads 8 MB of uncached memory each time, so it is slow. `dtvfbcost` adds the mean share of the
+  frame copied to its line, and a line `damage:`. On the Pi 5: every frame compared, none wrong, from the start to a film (`m27-hw-206`); under a film
+  in a window of Safari 50 to 56 % of the frame is copied, in 3.9 ms (`m27-hw-207`).
+- `dtvgpu_overlap=1` is the kernel's, not a kext's (`DtvV3D.cpp`; with `dtvgpu_queue=1`, which it needs; off without it): the GPU
+  bins the next job while it renders the one before. The next job only, never another, so the renders keep their order; and only
+  if its submission names nothing for its bin to wait for (`in_sync_bcl`), neither of the two has shaders that write to memory
+  (`DRM_V3D_SUBMIT_CL_FLUSH_CACHE`) and they share no surface. For the presents of `dtvfbring` nothing changes: one that waits
+  for the GPU gets it with nothing on the core, after the bin begun and before its render. Tested on the host over a fake GPU
+  whose binner and renderer run at once (`tests/test_dtv_v3d_overlap.py`), and on the Pi 5 under a film (`m27-hw-213`): it works
+  and gains nothing one can see, so it is in no profile (`docs/boot-profiles.md`).
+- `dtvgpu_slice=N` is the kernel's, not a kext's (`DtvV3D.cpp`, `dtv_v3d_hw.c`; with `dtvgpu_queue=1`, which it needs; off
+  without it, and absent or 0; N is 1 to 100 ms): a compute job (`DTV_V3D_SEL_SUBMIT_CSD`) of more than 1,024 batches runs in
+  slices. The CSD begins a dispatch at any workgroup of the grid (`cfg[0..2]`: the count in bits 31..16, the first index in
+  bits 15..0), and a shader has its workgroup's index from the payload the hardware makes and the grid's size from a uniform,
+  so one box of the grid run alone writes what it writes in the whole: whole planes while it can, else whole rows of one, else
+  a part of a row in whole supergroups. The first slice is at most 1,024 batches; each next one is sized by the time the last
+  took towards N ms, at most four times it, one supergroup at least; each has its own timeout. `cfg[4]` of a slice is Mesa's
+  count for its own workgroups, and a job whose `cfg` is not what Mesa submits for its whole grid runs whole. Between two
+  slices the queue has the job again at the head of its connection, with its slot and its number: the jobs of the others pass
+  one each in turn, and a present; the next job of its connection, and a job that names a surface it names, wait for its last
+  slice; a connection that closes between two drops it. Its surfaces are cleaned before the first slice and invalidated after
+  the last. For the presents nothing changes but the wait. Tested on the host (`tests/test_dtv_v3d.py`,
+  `tests/test_dtv_v3d_queue.py`, `tests/test_dtv_v3d_driver.py`) and on the Pi 5 (`m27-hw-223`): `dtvgpu_slice=8` is in the
+  `daily` profile (`docs/boot-profiles.md`).
+- `dtvhdmirange=1` (off without it): the levels of the picture on HDMI. The firmware announces a television format (VIC 16, no
+  quantization bits), which by CTA-861 promises levels of 16 to 235, and leaves the HDMI block's colour matrix off: 0 to 255 is
+  sent. A display that believes the promise shows everything under 16 as black and everything over 235 as white, so the light
+  greys of macOS are gone (the round buttons of an inactive window). `dtvHdmiRangeStart()` reads the InfoFrame the firmware
+  sends and, if it promises limited levels, turns the matrix on with a scale of 219/255 and an offset of 16. Our firmware's
+  channel crossbar is the identity and the matrix then turns the three channels by one, so the matrix's rows are turned
+  back; any other crossbar, a matrix already on, a format of a computer or a DVI display is left alone, with one line in the
+  log. The rules are in `dtv_hdmirange.h`, tested on the host (`tests/test_dtv_hdmirange.py`); on the Pi 5: `m27-hw-178`, `-180`.
+- `dtvfbmodes=1` (with `dtvfbmode=1`, which it needs; off without it; `2` is the same with the Underscan slider, below): several modes in System Settings > Displays, on an HDMI
   signal that never changes. The table is `dtv_modes.c`'s: the console's own mode (timing ID 0), then 1600x900 (1), 1280x720 (2),
   1440x900 (3), 1280x800 (4) and 1024x768 (5), those larger than the console left out. What is scaled is the picture of each
   frame, not the mode asked for: `DtvMobileFramebuffer` reads the surface's size and layer 0's rectangle on the panel (request
@@ -325,6 +389,32 @@ and the linked `build/kexts/DtvGraphics`.
   no request of WindowServer's. After Pectin's (MIT, commit `3c57ff2`, `drivers/display/hvs_plane.hpp`); the words are tested on
   the host against those Pectin's own header gives (`tests/dtv_hvs_host.c`, `tests/dtv_modes_host.c`). On the Pi 5: the six sizes
   shown and photographed, each list taken within two or three frames (`m27-hw-109`, `-110`, `-112`).
+- `dtvfbmodes=2`, the same as `dtvfbmodes=1 dtvunderscan=1` in one argument (`dtvunderscan=0` beside it turns the slider off;
+  off without them): macOS's Underscan slider (System Settings > Displays >
+  Underscan) for televisions that overscan HDMI. Sets field 76 (`0x4c`) of the 80-byte `IOAVVideoTimingData` to `1` in every
+  timing element so `IOAVVideoTimingElement` publishes `IsOverscanned` (After Project Malum, `docs/OVERSCAN.md`, MIT; without
+  the slider not one byte changes). It also publishes `external` = true and, unless `dtvfbuuid=` gives another, the
+  identity `IOMFBUUID` `D77D15B0-0001-4000-8000-000000000001`: QuartzCore 27.2.1 insets the picture of an external display
+  alone, and SkyLight takes an external display that has no identity for an unplugged one (no desktop, `m27-hw-215`). When WindowServer hands over a centred destination rectangle smaller than the panel and
+  at least 75 % of it in each direction (`dtv_modes_underscan()`), `dtv_hvs_scale_rect()` arms a scaled HVS plane into that
+  rectangle with `CTRL1` `BGENB` filling the border black, keeps frames on the console frame instead of `dtvfbring`, and maps the
+  cursor as for a scaled mode; back at "Off" (the full rectangle) it restores the normal list and the ring. Refused rectangles are
+  not retried until another arrives, and slider drags log only the first step and the settled rectangle. Tested on the host
+  (`tests/dtv_modes_host.c`, `tests/dtv_hvs_host.c`). On the Pi 5 (`m27-hw-216`): 0.90 shows the desktop in 1728x972 with black
+  borders and the pointer in its place, a drag down to 0.76 follows, and 1.0 brings back the whole frame. macOS does not save
+  the value: `tools/guest-update/display-keep` keeps it and gives it back at boot, before the login (`m27-hw-230`, `-231`).
+- `dtvfbident=1` (off without it): `DtvMobileFramebuffer` reads EDID
+  block 0 through the firmware mailbox ops shared with `DtvEdid` (`DtvEdidOps.h`) before
+  `registerService()` and publishes the monitor's own identity and colours in `DisplayAttributes`
+  through the pure core `dtv_ident.c` — `ManufacturerID`, 32-bit `LegacyManufacturerID`,
+  `ProductID` (0 becomes 1; `dtvfbpid=1` keeps its 64-bit `"A1"` meaning), `SerialNumber` (0
+  becomes 1), `AlphanumericSerialNumber` (only when descriptor `0xFF` is present), `ProductName`
+  (descriptor `0xFC`), `WeekOfManufacture`, `YearOfManufacture`, `MaxHorizontalImageSize` /
+  `MaxVerticalImageSize` when non-zero, `Chromaticity` when usable (with each primary's CIE Y
+  computed from the primaries and white point in integer arithmetic, and `DefaultWhitePoint` also
+  directly in `DisplayAttributes`), and `DefaultColorSpaceIsSRGB` from byte 24 bit 2 when EDID
+  primaries are used. Absent, 0, no EDID, a bad header or a bad checksum keeps the fixed values
+  bit for bit. Tested on the host (`tests/dtv_ident_host.c`).
 - `DtvEdid` (`DtvEdid.cpp` over the core `dtv_edid.c`; `dtvedid=1`, off without it): the
   monitor's EDID, read once through the firmware and logged. It publishes `DtvEDID` (the raw
   bytes), `DtvEDIDPreferred` and `DtvEDIDAudio` (OSBoolean, true when the sink takes 2-channel
@@ -350,6 +440,18 @@ and the linked `build/kexts/DtvGraphics`.
   `drivers/audio/`), rewritten as plain C -- none of its hooks of Apple's kernel binary is ported; tested on the host over a fake
   of both ports' blocks (`tests/dtv_hdmiaudio_host.c`). On the Pi 5 (`m27-hw-109`): 47,975 frames a second through Core Audio, no
   frame lost, none silent, about 5 ms of processor a second; the volume acts.
+- `DtvHevc` (`DtvHevc.cpp` over the cores `dtv_hevc.c`, `dtv_hevc_session.c`, `dtv_hevc_regs.c`, `dtv_hevc_layout.c` and
+  `dtv_hevc_check.c`; `dtvhevc=1`, off without it): the BCM2712's HEVC decoder. The driver takes jobs, not films: a program's side
+  (`tools/video/hevc`, inside the Metal plug-in) reads the stream and writes the register commands, and the kernel copies them,
+  checks every one against the session's own buffers and runs them. Nothing is touched before the first session: then clock 11,
+  the decoder at `0x1000800000`, IOMMU2, which lets the decoder reach the session's buffers and no other memory, and SPI 98. Its
+  user client, `DtvHevcUserClient`, is a connection type of `DtvMetalAccelerator` (`dtv_hevc_uapi.h`), the one service of ours that
+  Apple's Sandbox profiles let a program open. Four sessions, one job at a time, every wait bounded; a decoder that does what it
+  should not is left alone until the restart, and the programs go on with Apple's software decoder. `ioreg -rc DtvHevc` shows the
+  pictures decoded, those that failed and the time each took. The clock stays on once a film has played. After Pectin's (MIT,
+  commit `83945a2`, `drivers/video/`), rewritten as plain C; tested on the host over a model of the decoder
+  (`tests/dtv_hevc_host.c`). On the Pi 5 (`m27-hw-184`): the pictures of Apple's software decoder, bit for bit, at 368 a second in
+  1920x1080 and 85 in 3840x2160.
 
 They are written against `DtvPlatform.h`, what kernel patch 0178 gives our kext of the board, as every driver of a device of
 the Pi 5 is. A core has no kernel header and is tested on the host over a strict fake (`tests/dtv_fan_host.c`).

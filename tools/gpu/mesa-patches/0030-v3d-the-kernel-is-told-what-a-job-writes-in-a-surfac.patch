@@ -1,0 +1,521 @@
+From: DarwinTV <darwintv@local>
+Date: Wed, 23 Dec 2026 02:25:02 -0400
+Subject: [PATCH] v3d: the kernel is told what a job writes in a surface
+
+The frame that WindowServer gives to the screen is copied whole to a buffer
+of the display, 8 MB read and as much written, however little has changed. The
+kernel copies only what was written since when it knows where that is
+(dtvfbdamage in its boot arguments), and the driver is who knows: a job stores
+whole supertiles, those that its draws touched.
+
+A kernel that asks (DTV_V3D_PARAM_DAMAGE) gets with each job an extension of
+submit_cl that says, for each BO of the job that others know (an imported
+IOSurface), whether the job writes it and in which rectangle. It is gathered
+where the writes are ordered:
+
+- a store of the tile buffer, by store_general(): the supertiles that the
+  command list names, when what is stored is a level 0, layer 0 colour
+  buffer in raster order; anywhere for the rest;
+- what a shader or the transform feedback writes, and the second image of
+  v3d_tlb_blit_fast(), all of which go by v3d_job_add_write_resource():
+  anywhere;
+- otherwise nothing: the job only reads it.
+
+A job with no word on a BO counts as writing it anywhere, as do a dispatch
+and a job of the TFU, which carry no extension.
+
+The same rectangles are kept for each resource until somebody takes them
+(v3d_dtv_written() and v3d_dtv_written_taken()), for the copy of a texture to
+such a surface. Any write that is not a store of the tile buffer moves
+rsc->writes alone, which makes them unknown.
+
+The size of the supertiles is found by a function of its own, that the
+command list and the rectangle share.
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3d_context.h b/src/gallium/drivers/v3d/v3d_context.h
+--- a/src/gallium/drivers/v3d/v3d_context.h
++++ b/src/gallium/drivers/v3d/v3d_context.h
+@@ -371,7 +371,21 @@
+  * need to flush an existing CL just to switch to rendering to a new render
+  * target (which would mean reading back from the old render target when
+  * starting to render to it again).
++ */
++/**
++ * DarwinTV: what a job writes in a BO that others know too (an IOSurface).
++ * The BO is only compared: it is the job's as long as job->bos has it.
+  */
++struct v3d_dtv_claim {
++        const struct v3d_bo *bo;
++        bool everywhere;
++        uint32_t offset, stride;
++        struct v3d_dtv_rect written; /* x in bytes from the start of a row */
++};
++
++/** A framebuffer's attachments and a blit's destination, and some more. */
++#define V3D_DTV_CLAIMS 16
++
+ struct v3d_job {
+         struct v3d_context *v3d;
+         struct v3d_cl bcl;
+@@ -394,6 +408,9 @@
+ 
+         struct set *write_prscs;
+         struct set *tf_write_prscs;
++
++        struct v3d_dtv_claim dtv_claims[V3D_DTV_CLAIMS];
++        uint32_t dtv_claim_count; /* more than there is room for: all unknown */
+ 
+         /* Size of the submit.bo_handles array. */
+         uint32_t bo_handles_size;
+@@ -849,6 +866,15 @@
+ void v3d_job_add_bo(struct v3d_job *job, struct v3d_bo *bo);
+ void v3d_job_add_write_resource(struct v3d_job *job, struct pipe_resource *prsc);
+ void v3d_job_add_tf_write_resource(struct v3d_job *job, struct pipe_resource *prsc);
++void v3d_dtv_job_supertile(const struct v3d_job *job, uint32_t *width,
++                           uint32_t *height);
++struct v3d_dtv_rect v3d_dtv_job_rect(const struct v3d_job *job);
++void v3d_dtv_stored(struct v3d_job *job, struct v3d_resource *rsc,
++                    const struct pipe_surface *psurf, unsigned layer,
++                    bool plain);
++bool v3d_dtv_written(struct pipe_context *pctx, struct pipe_resource *prsc,
++                     struct pipe_box *box);
++void v3d_dtv_written_taken(struct pipe_resource *prsc);
+ void v3d_job_submit(struct v3d_context *v3d, struct v3d_job *job);
+ void v3d_flush_jobs_using_bo(struct v3d_context *v3d, struct v3d_bo *bo);
+ void v3d_flush_jobs_writing_resource(struct v3d_context *v3d,
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -29,6 +29,8 @@
+ #include <xf86drm.h>
+ #ifndef __APPLE__
+ #include <libsync.h>
++#else
++#include <dtv_v3d_abi.h>
+ #endif
+ #include "v3d_context.h"
+ /* The OQ/semaphore packets are the same across V3D versions. */
+@@ -138,12 +140,276 @@
+                 job->submit.bo_handles = (uintptr_t)(void *)bo_handles;
+         }
+         bo_handles[job->submit.bo_handle_count++] = bo->handle;
++}
++
++/**
++ * The size in tiles of the supertiles that the job is rendered by.
++ */
++void
++v3d_dtv_job_supertile(const struct v3d_job *job, uint32_t *width,
++                      uint32_t *height)
++{
++        uint32_t supertile_w = 1, supertile_h = 1;
++
++        /* Size up our supertiles until we get under the limit. */
++        for (;;) {
++                uint32_t frame_w_in_supertiles =
++                        DIV_ROUND_UP(job->tile_desc.draw_x, supertile_w);
++                uint32_t frame_h_in_supertiles =
++                        DIV_ROUND_UP(job->tile_desc.draw_y, supertile_h);
++                uint32_t num_supertiles = frame_w_in_supertiles *
++                                          frame_h_in_supertiles;
++                /* While the hardware allows up to V3D_MAX_SUPERTILES,
++                 * it doesn't allow 1xV3D_MAX_SUPERTILES or
++                 * V3D_MAX_SUPERTILESx1 frame configurations; in these
++                 * cases we need to increase the supertile size.
++                 */
++                if (frame_w_in_supertiles < V3D_MAX_SUPERTILES &&
++                    frame_h_in_supertiles < V3D_MAX_SUPERTILES &&
++                    num_supertiles <= V3D_MAX_SUPERTILES) {
++                        break;
++                }
++
++                if (supertile_w < supertile_h)
++                        supertile_w++;
++                else
++                        supertile_h++;
++        }
++
++        *width = supertile_w;
++        *height = supertile_h;
++}
++
++/**
++ * The pixels that the job stores: a tile is stored whole, whatever was drawn
++ * in it, and tiles go by supertiles. This holds every one of those that
++ * emit_render_layer() gives coordinates for, which the scissors of the job
++ * may still thin out.
++ */
++struct v3d_dtv_rect
++v3d_dtv_job_rect(const struct v3d_job *job)
++{
++        struct v3d_dtv_rect rect = { 0 };
++        uint32_t width, height;
++
++        if (!job->does_rasterization)
++                return rect;
++
++        v3d_dtv_job_supertile(job, &width, &height);
++        width *= job->tile_desc.width;
++        height *= job->tile_desc.height;
++
++        rect.x0 = job->draw_min_x / width * width;
++        rect.y0 = job->draw_min_y / height * height;
++        rect.x1 = width;
++        rect.y1 = height;
++        if (job->draw_max_x != 0 && job->draw_max_y != 0) {
++                /* (a supertile may be of three tiles: no power of two) */
++                rect.x1 = DIV_ROUND_UP(job->draw_max_x, width) * width;
++                rect.y1 = DIV_ROUND_UP(job->draw_max_y, height) * height;
++        }
++        return rect;
++}
++
++static bool
++v3d_dtv_rect_empty(const struct v3d_dtv_rect *rect)
++{
++        return rect->x1 <= rect->x0 || rect->y1 <= rect->y0;
++}
++
++static void
++v3d_dtv_rect_add(struct v3d_dtv_rect *to, const struct v3d_dtv_rect *rect)
++{
++        if (v3d_dtv_rect_empty(rect))
++                return;
++        if (v3d_dtv_rect_empty(to)) {
++                *to = *rect;
++                return;
++        }
++        to->x0 = MIN2(to->x0, rect->x0);
++        to->y0 = MIN2(to->y0, rect->y0);
++        to->x1 = MAX2(to->x1, rect->x1);
++        to->y1 = MAX2(to->y1, rect->y1);
++}
++
++/**
++ * The job writes the BO: `written` of the raster image of that offset and
++ * stride, or anywhere when it is NULL.
++ */
++static void
++v3d_dtv_claim(struct v3d_job *job, const struct v3d_bo *bo, uint32_t offset,
++              uint32_t stride, const struct v3d_dtv_rect *written)
++{
++        struct v3d_dtv_claim *claim = NULL;
++
++        if (!bo || bo->private || !job->v3d->screen->dtv_damage)
++                return;
++
++        for (uint32_t i = 0; i < MIN2(job->dtv_claim_count, V3D_DTV_CLAIMS); i++) {
++                if (job->dtv_claims[i].bo == bo)
++                        claim = &job->dtv_claims[i];
++        }
++        if (!claim) {
++                if (job->dtv_claim_count++ >= V3D_DTV_CLAIMS)
++                        return;
++                claim = &job->dtv_claims[job->dtv_claim_count - 1];
++                *claim = (struct v3d_dtv_claim) {
++                        .bo = bo,
++                        .offset = offset,
++                        .stride = stride,
++                };
++        }
++
++        if (!written || claim->offset != offset || claim->stride != stride)
++                claim->everywhere = true;
++        else
++                v3d_dtv_rect_add(&claim->written, written);
++}
++
++/**
++ * The job stores its tiles in a layer of an attachment, as its command list
++ * is made. `plain`: the pixels of a colour buffer, one for one.
++ */
++void
++v3d_dtv_stored(struct v3d_job *job, struct v3d_resource *rsc,
++               const struct pipe_surface *psurf, unsigned layer, bool plain)
++{
++        const struct v3d_resource_slice *slice = &rsc->slices[0];
++        struct v3d_dtv_rect rect = v3d_dtv_job_rect(job);
++
++        rect.x1 = MIN2(rect.x1, rsc->base.width0);
++        rect.y1 = MIN2(rect.y1, rsc->base.height0);
++        if (!plain || psurf->level != 0 || psurf->first_layer + layer != 0 ||
++            rsc->base.nr_samples > 1) {
++                rsc->dtv_followed = false;
++                v3d_dtv_claim(job, rsc->bo, 0, 0, NULL);
++                return;
++        }
++
++        rsc->dtv_writes++;
++        v3d_dtv_rect_add(&rsc->dtv_written, &rect);
++
++        if (slice->tiling != V3D_TILING_RASTER) {
++                v3d_dtv_claim(job, rsc->bo, 0, 0, NULL);
++                return;
++        }
++        rect.x0 *= rsc->cpp;
++        rect.x1 = MIN2(rect.x1 * rsc->cpp, slice->stride);
++        v3d_dtv_claim(job, rsc->bo, slice->offset, slice->stride, &rect);
+ }
+ 
++/**
++ * Where a texture of one level was written since the last call of
++ * v3d_dtv_written_taken() for it: in the box, which may be empty. False when
++ * that is not known, or when the kernel did not ask for any of this. What the
++ * open job drew is counted: it is submitted, since its tiles are only known
++ * then.
++ */
++bool
++v3d_dtv_written(struct pipe_context *pctx, struct pipe_resource *prsc,
++                struct pipe_box *box)
++{
++        struct v3d_context *v3d = v3d_context(pctx);
++        struct v3d_resource *rsc = v3d_resource(prsc);
++
++        if (!v3d->screen->dtv_damage || prsc->last_level != 0 ||
++            prsc->array_size > 1 || prsc->depth0 > 1)
++                return false;
++
++        v3d_flush_jobs_writing_resource(v3d, prsc, V3D_FLUSH_ALWAYS, false);
++
++        if (!rsc->dtv_followed || rsc->dtv_writes != rsc->writes)
++                return false;
++
++        const struct v3d_dtv_rect *r = &rsc->dtv_written;
++        if (v3d_dtv_rect_empty(r))
++                u_box_2d(0, 0, 0, 0, box);
++        else
++                u_box_2d(r->x0, r->y0, r->x1 - r->x0, r->y1 - r->y0, box);
++        return true;
++}
++
++/**
++ * All that was written in the texture by now has been copied.
++ */
+ void
++v3d_dtv_written_taken(struct pipe_resource *prsc)
++{
++        struct v3d_resource *rsc = v3d_resource(prsc);
++
++        rsc->dtv_followed = true;
++        rsc->dtv_writes = rsc->writes;
++        rsc->dtv_written = (struct v3d_dtv_rect) { 0 };
++}
++
++#ifdef __APPLE__
++/**
++ * Tell the kernel what the job writes in each BO that others know: only what
++ * its command list stores, from v3d_dtv_stored(), or anywhere for what a
++ * shader or the transform feedback writes, from v3d_job_add_write_resource().
++ * The GPU writes such a BO in no other way. No word at all counts as anywhere.
++ */
++static void
++v3d_dtv_tell(struct v3d_job *job, struct dtv_v3d_damage_ext *ext,
++             struct dtv_v3d_damage_claim *claims)
++{
++        uint32_t count = 0;
++
++        if (!job->v3d->screen->dtv_damage ||
++            job->dtv_claim_count > V3D_DTV_CLAIMS)
++                return;
++
++        set_foreach(job->bos, entry) {
++                const struct v3d_bo *bo = entry->key;
++
++                if (bo->private)
++                        continue;
++                if (count == DTV_V3D_DAMAGE_CLAIMS_MAX)
++                        return;
++
++                struct dtv_v3d_damage_claim *to = &claims[count++];
++                *to = (struct dtv_v3d_damage_claim) {
++                        .handle = bo->handle,
++                        .writes = DTV_V3D_WRITES_NOTHING,
++                };
++                for (uint32_t i = 0; i < job->dtv_claim_count; i++) {
++                        const struct v3d_dtv_claim *claim = &job->dtv_claims[i];
++
++                        if (claim->bo != bo)
++                                continue;
++                        if (claim->everywhere) {
++                                to->writes = DTV_V3D_WRITES_EVERYWHERE;
++                        } else if (!v3d_dtv_rect_empty(&claim->written)) {
++                                to->writes = DTV_V3D_WRITES_RECT;
++                                to->offset = claim->offset;
++                                to->stride = claim->stride;
++                                to->x0 = claim->written.x0;
++                                to->x1 = claim->written.x1;
++                                to->y0 = claim->written.y0;
++                                to->y1 = claim->written.y1;
++                        }
++                }
++        }
++        if (count == 0)
++                return;
++
++        *ext = (struct dtv_v3d_damage_ext) {
++                .id = DTV_V3D_EXT_ID_DAMAGE,
++                .claims = (uintptr_t)claims,
++                .count = count,
++        };
++        job->submit.extensions = (uintptr_t)ext;
++        job->submit.flags |= DRM_V3D_SUBMIT_EXTENSION;
++}
++#endif
++
++void
+ v3d_job_add_write_resource(struct v3d_job *job, struct pipe_resource *prsc)
+ {
+         struct v3d_context *v3d = job->v3d;
++
++        v3d_resource(prsc)->dtv_followed = false;
++        v3d_dtv_claim(job, v3d_resource(prsc)->bo, 0, 0, NULL);
+ 
+         if (!job->write_prscs) {
+                 job->write_prscs = _mesa_set_create(job,
+@@ -798,6 +1064,12 @@
+ 
+         v3d_clif_dump(v3d, job);
+ 
++#ifdef __APPLE__
++        struct dtv_v3d_damage_ext dtv_ext;
++        struct dtv_v3d_damage_claim dtv_claims[DTV_V3D_DAMAGE_CLAIMS_MAX];
++        v3d_dtv_tell(job, &dtv_ext, dtv_claims);
++#endif
++
+         if (!V3D_DBG(NORAST)) {
+                 int ret;
+                 ret = v3d_ioctl(v3d->fd, DRM_IOCTL_V3D_SUBMIT_CL, &job->submit);
+diff --git a/src/gallium/drivers/v3d/v3d_resource.h b/src/gallium/drivers/v3d/v3d_resource.h
+--- a/src/gallium/drivers/v3d/v3d_resource.h
++++ b/src/gallium/drivers/v3d/v3d_resource.h
+@@ -48,6 +48,11 @@
+         enum v3d_tiling_mode tiling;
+ };
+ 
++/** Pixels, the ends not included. Empty when an end is not after its start. */
++struct v3d_dtv_rect {
++        uint32_t x0, y0, x1, y1;
++};
++
+ struct v3d_resource {
+         struct pipe_resource base;
+         struct v3d_bo *bo;
+@@ -102,6 +107,15 @@
+          */
+         uint32_t serial_id;
+ 
++        /**
++         * DarwinTV: with dtv_followed, and as long as dtv_writes counts all of
++         * `writes`, what was written since v3d_dtv_written_taken() is level 0
++         * of layer 0 and lies in dtv_written. Otherwise nothing is known.
++         */
++        bool dtv_followed;
++        uint64_t dtv_writes;
++        struct v3d_dtv_rect dtv_written;
++
+         enum pipe_format internal_format;
+ 
+         /* Resource storing the S8 part of a Z32F_S8 resource, or NULL. */
+diff --git a/src/gallium/drivers/v3d/v3d_screen.c b/src/gallium/drivers/v3d/v3d_screen.c
+--- a/src/gallium/drivers/v3d/v3d_screen.c
++++ b/src/gallium/drivers/v3d/v3d_screen.c
+@@ -42,6 +42,7 @@
+ #include <xf86drm.h>
+ #ifdef __APPLE__
+ #include <dtvdrm.h>
++#include <dtv_v3d_abi.h>
+ #endif
+ #include "v3d_screen.h"
+ #include "v3d_context.h"
+@@ -897,6 +898,10 @@
+         screen->has_cpu_queue = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_CPU_QUEUE);
+         screen->has_multisync = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_MULTISYNC_EXT);
+         screen->has_tfu_ccol = v3d_has_feature(screen, DRM_V3D_PARAM_SUPPORTS_TFU_CCOL);
++#ifdef __APPLE__
++        screen->dtv_damage =
++                v3d_has_feature(screen, (enum drm_v3d_param)DTV_V3D_PARAM_DAMAGE);
++#endif
+ 
+         v3d_fence_screen_init(screen);
+ 
+diff --git a/src/gallium/drivers/v3d/v3d_screen.h b/src/gallium/drivers/v3d/v3d_screen.h
+--- a/src/gallium/drivers/v3d/v3d_screen.h
++++ b/src/gallium/drivers/v3d/v3d_screen.h
+@@ -94,6 +94,8 @@
+         bool has_cpu_queue;
+         bool has_multisync;
+         bool has_tfu_ccol;
++        /** DarwinTV: the kernel asks what a job writes in the surfaces it names. */
++        bool dtv_damage;
+ 
+         float heap_memory_percent;
+ 
+diff --git a/src/gallium/drivers/v3d/v3dx_rcl.c b/src/gallium/drivers/v3d/v3dx_rcl.c
+--- a/src/gallium/drivers/v3d/v3dx_rcl.c
++++ b/src/gallium/drivers/v3d/v3dx_rcl.c
+@@ -128,6 +128,8 @@
+ 
+         rsc->writes++;
+         rsc->graphics_written = true;
++        v3d_dtv_stored(job, rsc, psurf, layer,
++                       (pipe_bit & PIPE_CLEAR_COLOR) && !resolve_4x);
+ 
+         uint32_t layer_offset =
+                 v3d_layer_offset(&rsc->base, psurf->level,
+@@ -580,30 +582,11 @@
+         cl_emit(&job->rcl, MULTICORE_RENDERING_SUPERTILE_CFG, config) {
+                 uint32_t frame_w_in_supertiles, frame_h_in_supertiles;
+ 
+-                /* Size up our supertiles until we get under the limit. */
+-                for (;;) {
+-                        frame_w_in_supertiles = DIV_ROUND_UP(job->tile_desc.draw_x,
+-                                                             supertile_w);
+-                        frame_h_in_supertiles = DIV_ROUND_UP(job->tile_desc.draw_y,
+-                                                             supertile_h);
+-                        uint32_t num_supertiles = frame_w_in_supertiles *
+-                                                  frame_h_in_supertiles;
+-                        /* While the hardware allows up to V3D_MAX_SUPERTILES,
+-                         * it doesn't allow 1xV3D_MAX_SUPERTILES or
+-                         * V3D_MAX_SUPERTILESx1 frame configurations; in these
+-                         * cases we need to increase the supertile size.
+-                         */
+-                        if (frame_w_in_supertiles < V3D_MAX_SUPERTILES &&
+-                            frame_h_in_supertiles < V3D_MAX_SUPERTILES &&
+-                            num_supertiles <= V3D_MAX_SUPERTILES) {
+-                                break;
+-                        }
+-
+-                        if (supertile_w < supertile_h)
+-                                supertile_w++;
+-                        else
+-                                supertile_h++;
+-                }
++                v3d_dtv_job_supertile(job, &supertile_w, &supertile_h);
++                frame_w_in_supertiles = DIV_ROUND_UP(job->tile_desc.draw_x,
++                                                     supertile_w);
++                frame_h_in_supertiles = DIV_ROUND_UP(job->tile_desc.draw_y,
++                                                     supertile_h);
+ 
+                 config.number_of_bin_tile_lists = 1;
+                 config.total_frame_width_in_tiles = job->tile_desc.draw_x;
+@@ -676,6 +659,7 @@
+         uint32_t min_x_supertile = job->draw_min_x / supertile_w_in_pixels;
+         uint32_t min_y_supertile = job->draw_min_y / supertile_h_in_pixels;
+ 
++        UNUSED const struct v3d_dtv_rect written = v3d_dtv_job_rect(job);
+         uint32_t max_x_supertile = 0;
+         uint32_t max_y_supertile = 0;
+         if (job->draw_max_x != 0 && job->draw_max_y != 0) {
+@@ -688,6 +672,10 @@
+                         if (supertile_in_job_scissors(job, x, y,
+                                                       supertile_w_in_pixels,
+                                                       supertile_h_in_pixels)) {
++                                assert(x * supertile_w_in_pixels >= written.x0 &&
++                                       y * supertile_h_in_pixels >= written.y0 &&
++                                       (x + 1) * supertile_w_in_pixels <= written.x1 &&
++                                       (y + 1) * supertile_h_in_pixels <= written.y1);
+                                 cl_emit(&job->rcl, SUPERTILE_COORDINATES, coords) {
+                                       coords.column_number_in_supertiles = x;
+                                       coords.row_number_in_supertiles = y;

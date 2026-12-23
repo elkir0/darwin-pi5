@@ -74,19 +74,22 @@ extern "C" {
 /*
  * What the driver answers in result@40, and what this Mac's libSMC makes of it:
  *   0x00  success, everywhere.
- *   0xb8  no such key, or an index past the end.  In _SMCGetKeyFromIndex ONLY this byte
+ *   0xb8  an index past the end.  In _SMCGetKeyFromIndex ONLY this byte
  *         becomes -4 (0x1958CD094: cmp w8,#0xb8; 0x1958CD09C: mov w8,#0xfc) -- every other
  *         nonzero byte becomes -3 (0x1958CD0B0: mov w8,#0xfd).  That -4 is what ends
  *         PowerlogLiteOperators' enumeration loop; Malum's 0x84 would be answered -3 and the
  *         loop would never end.  Everywhere else (info, read, write) any nonzero byte is -3.
  *   0x86  a write to a key that exists: refused, read-only (Malum's not-writable byte; any
  *         nonzero byte would do, libSMC maps them all to -3 on the write path).
- *   0x84  the key exists but its value cannot be read just now (the firmware did not answer,
- *         or the fan's speed is not known).
+ *   0x84  no such key: what the SMC of a Mac answers to the info of a key it does not have
+ *         (asked on 2026-12-22, macOS 27; the same Mac answers 0xb8 to an index past the end).
+ *         Ours also says it for a key whose value cannot be read just now (the firmware did
+ *         not answer, or the fan's speed is not known).
  *   0x01  a command byte the core does not know.
  */
 #define DTV_SMC_RESULT_OK 0x00u
-#define DTV_SMC_RESULT_NO_KEY 0xb8u
+#define DTV_SMC_RESULT_PAST_END 0xb8u
+#define DTV_SMC_RESULT_NO_KEY 0x84u
 #define DTV_SMC_RESULT_NOT_WRITABLE 0x86u
 #define DTV_SMC_RESULT_READ_FAILED 0x84u
 #define DTV_SMC_RESULT_BAD_COMMAND 0x01u

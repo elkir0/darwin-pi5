@@ -12,8 +12,15 @@
  * ports unchanged.  Its declaration is generated into build/kexts/gen/IOAccelerator.h by
  * tools/kexthdr at build time (ADR 0020) and is never committed.  The class adds no data
  * member: the generated parent is padded to Apple's exact size.
+ *
+ * The HEVC decoder's connection is made here too: a client that opens this accelerator with the
+ * type DTV_HEVC_CONNECT_TYPE gets DtvHevcUserClient (DtvHevc.cpp, dtv_hevc_uapi.h) -- the
+ * accelerator is where Apple's Sandbox lets a program open a client (ADR 0023) --, and every
+ * other type goes to IOAccelerator::newUserClient unchanged (the kernel's DtvV3DUserClient).
  */
+#include "DtvHevc.h"
 #include "IOAccelerator.h"
+#include "dtv_hevc_uapi.h"
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -27,6 +34,8 @@ class DtvMetalAccelerator : public IOAccelerator
 
 public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(DtvMetalAccelerator, IOAccelerator);
@@ -86,4 +95,15 @@ DtvMetalAccelerator::start(IOService *provider)
 	    pluginClass ? pluginClass->getCStringNoCopy() : "(none)");
 	registerService();
 	return true;
+}
+
+/* Only the HEVC decoder's type is ours; anything else is IOService's default, unchanged. */
+IOReturn
+DtvMetalAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+    OSDictionary *properties, IOUserClient **handler)
+{
+	if (type == DTV_HEVC_CONNECT_TYPE) {
+		return dtv_hevc_new_user_client(this, owningTask, securityID, properties, handler);
+	}
+	return IOAccelerator::newUserClient(owningTask, securityID, type, properties, handler);
 }

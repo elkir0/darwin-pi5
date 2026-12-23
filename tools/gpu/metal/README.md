@@ -59,15 +59,20 @@ outside it is refused from a heap by name.
 | --- | --- | --- |
 | `DtvMetalDevice.m` | Full Metal device and object graph (`DtvMetalDevice` and `DtvMetal*` classes). Ported from `oosexgang/hakios-xnu-kernel` (`components/metal/src/metal_driver.m`). | APSL-2.0 |
 | `answers.h` | Which image hears yes to which GPU family (`dtvmetal_auto=N`): pure C, checked on the host by `tests/answers_host.c` and `tests/test_metal_answers.py`. | MIT |
+| `gpu_memory.h` | The memory the device answers for (`recommendedMaxWorkingSetSize`, `sharedMemorySize`): `dtvgpu_mem=` when it is there, else an eighth of the RAM, between 512 MiB and 4 GiB. Pure C, checked on the host by `tests/gpu_memory_host.c` and `tests/test_metal_gpu_memory.py`. | MIT |
 | `drawable.h` | Public interface for the IOSurface-to-texture bridge. Ported from `oosexgang/hakios-xnu-kernel` (`userland/userland/src/board/drawable.h`). | APSL-2.0 |
 | `drawable.m` | IOSurface metadata validation and `rwa_texture_from_surface` bridge. Ported from `oosexgang/hakios-xnu-kernel` (`userland/userland/src/drawable.m`). | APSL-2.0 |
 | `gldrawable.h`, `gldrawable.m` | `DtvMetalGLDrawable`, what an OpenGL context attached to a window draws into (`-newGLDrawable`), behind `dtvgl=1`; without a surface client in the kernel it shows the frames of a layer-backed `NSOpenGLView` itself (`docs/research/2026-12-21-gl-drawable.md`). | MIT |
+| `DtvMetalReflection.h`, `DtvMetalReflection.m` | A pipeline's reflection (`MTLRenderPipelineReflection`, `MTLComputePipelineReflection`) when its options ask for one: Metal's own objects, filled with what `libdtv-air.dylib` reads in the functions' metadata (`rwa_module_reflect`). SceneKit binds the buffers of its draws by it. Without one of Metal's classes or selectors: no reflection and one log line. `tests/test_air_reflect.py` compares it with the reflection of the Mac's own GPU driver. After Pectin 83945a2. | MIT |
 | `rw_null.metal` | Stand-in discard fragment shader embedded as `rw_null_air.h` at build time for `dtvmetal_generic=2`. Ported from `oosexgang/hakios-xnu-kernel` (`components/metal/src/rw_null.metal`). | APSL-2.0 |
-| `rw_depth.metal` | Empty fragment shader embedded as `rw_depth_air.h` at build time, for a pipeline with no fragment function and no colour attachment (a shadow map). | MIT |
+| `rw_depth.metal` | Empty fragment shader embedded as `rw_depth_air.h` at build time, for a pipeline with no fragment function: a shadow map, or a pass that keeps its colour attachment as it is (its write masks and blending are then off). | MIT |
+| `ycbcr_target.h`, `ycbcr_target.m`, `ycbcr_numbers.h` | Both planes of a Y'CbCr surface as one render target, behind `dtvmetal_ycbcr=1` (see "How a screen recording is drawn"): the formats, their matrices and ranges, and the picture that stands for the surface while it is drawn. The formats and what Apple's GPUs do with them after Project Malum `0928d99`. | MIT |
+| `rw_ycbcr_load.metal`, `rw_ycbcr_luma.metal`, `rw_ycbcr_chroma.metal` | Its three fragment shaders, embedded as `rw_ycbcr_*_air.h` at build time: a surface into the picture, and the picture into the luma and the chroma of a surface. | MIT |
 | `air_metal.h` | C ABI contract (`rwa_*`) with `libdtv-air.dylib`. Copied from `oosexgang/hakios-xnu-kernel` (`components/metal/tools/mesa/air/air_metal.h`). | MIT |
 | `dtv_metal_probe.m` | `dtv-metal-probe`: toggles `MetalPluginName`/`MetalPluginClassName` on `IOAcceleratorES`, queries Metal discovery, and clears the properties. Adapted from `oosexgang/hakios-xnu-kernel` (`components/metal/src/metal_props.c`). | APSL-2.0 |
 | `tests/float_probe.m` | `float-probe`: what the GPU answers for NaN, infinities, zeros and tiny numbers — one table of entries run in a compute kernel and in a fragment shader, each compiled with fast math and with safe math, in float and in half, plus target-conversion and blending read-backs (RGBA16Float, RG16Float, RGBA8Unorm; source-over and (One, Zero) over NaN- and infinity-cleared targets). Built as `<dir>/float-probe` by `scripts/build-metal-macos.sh`; `--source` prints its shader and exits before any Metal call. | MIT |
 | `Info-macos.plist` | `DtvMetal.bundle` bundle metadata for the macOS 13.5 build (`NSPrincipalClass` = `DtvMetalDevice`, `CFBundleSupportedPlatforms` `MacOSX`, `LSMinimumSystemVersion` `13.0`). | MIT |
+| `tools/video/hevc/` (linked in) | The user side of the HEVC decoder of BCM2712, twelve C files of Pectin compiled into the bundle for both architectures with `-fvisibility=hidden`: the front end, the engine, the VideoToolbox provider and its constructor, on the kernel's interface `kexts/DtvGraphics/dtv_hevc_uapi.h` through the plug-in's `DtvMetalAccelerator`. It links nothing the bundle does not (IOKit, CoreFoundation) and loads nothing: VideoToolbox, CoreMedia and CoreVideo are looked up with `dlsym` in a program that has them ([`tools/video/hevc/README.md`](../../video/hevc/README.md)). | MIT |
 | `README.md` | This document. | MIT |
 
 ## Boot arguments
@@ -85,16 +90,20 @@ All HakiOS `metal_*` boot arguments are renamed to `dtvmetal_*` (read from `kern
 | `dtvmetal_fetch=0` | on | CoreAnimation's fragment shaders are given `fc_framebuffer_fetch` true: those that blend by themselves, or whose image is what they draw over, return NaN or black without it. `0` leaves the constant as CoreAnimation gives it. |
 | `dtvmetal_sync=1` | `0` (off) | Logs each draw before submission and calls `rwa_finish` after every draw. |
 | `dtvmetal_fence=1` | `0` (off) | With `dtvmetal_async=1\|2\|3` and the kernel's queue of GPU jobs (`dtvgpu_queue=1`): a command buffer's run ends when its work is submitted, and a second thread waits for the GPU, writes the surfaces back, and then says "scheduled" and "completed". With `dtvmetal_async=2`, a `-commit` that waits lasts until the surface is written. At most 3 buffers of a queue are under way. Off, with one line that says why, when one of the two is missing, with an older `libdtv-air`, or with a trace. |
+| `dtvmetal_early=1` | `0` (off) | In WindowServer only, with `dtvmetal_fence=1`, `dtvmetal_gpuout=1` and `dtvfbring` (`kexts/README.md`): `-commitAndWaitUntilSubmitted` returns once the frame is submitted, not once it is drawn, so that WindowServer prepares the next frame while the GPU draws this one. Only for a frame that goes whole, by the GPU's own copy, into surfaces of the display (`DtvShownSurfaces`, which the framebuffer publishes): its thread waits for the drawing before it copies. Any other surface, a capture for instance, is still written when the call returns. A film of 60 images a second in Safari: 50 composed a second instead of 33, 226 dropped of 1,800 instead of 542 (`m27-hw-202`). |
 | `dtvmetal_wrapper=1\|2` | `0` (off) | `MTLCopyDeviceForRegistryID`, which CoreDisplay and VFX ask for the device of a display, answers this device in every process but WindowServer (`1`), in WindowServer too (`2`). Without it the answer is nil: once WindowServer has died, the login window's animated picture uses a freed manager and SecurityAgent dies every 15 s. One line per process says when it answers. |
-| `dtvmetal_gpuout=1` | `0` (off) | With the kernel's half of `dtvgpu_import=1`: what is drawn into the copy of a surface goes back to the surface by a GPU job, not by the processor. The drawing itself stays in the copy, also for the surfaces `dtvgpu_import=1` alone would have drawn in place (`dtvgpu_import=2` still does). A surface the GPU cannot take (planes, rows of no multiple of 64 bytes, another size than the texture, memory that may be taken away), one the kernel refuses, and one whose copy failed once are written by the processor, with one line for each reason; so is, alone, a frame whose surface somebody else locked to write while the GPU copied it. |
+| `dtvmetal_gpuout=1` | `0` (off) | With the kernel's half of `dtvgpu_import=1`: what is drawn into the copy of a surface goes back to the surface by a GPU job, not by the processor. The drawing itself stays in the copy, also for the surfaces `dtvgpu_import=1` alone would have drawn in place (`dtvgpu_import=2` still does). A surface the GPU cannot take (planes, rows of no multiple of 64 bytes, another size than the texture, memory that may be taken away), one the kernel refuses, and one whose copy failed once are written by the processor, with one line for each reason; so is, alone, a frame whose surface somebody else locked to write while the GPU copied it. With the kernel's `dtvfbdamage=1\|2`, only what was drawn in the copy since the last time is written back, when the surface still holds that image, and the kernel is told of the moves of the surface's seed that are this driver's own. |
+| `dtvmetal_ycbcr=1` | `0` (off; 1 in the `daily` profile) | `-supportsYCBCRFormats12` answers YES, and a texture of one of Metal's private formats 500, 502, 503, 505, 506 and 507 (4:2:0, 4:2:2 and 4:4:4, of 8 and of 10 bits) over an IOSurface with two planes is a render target that takes RGB: what SkyLight wants for a screen recording. Without it the answer is `_MTLDevice`'s NO, and SkyLight ends WindowServer when a recording of 4:2:2, of 4:4:4 or of 10 bits begins. See "How a screen recording is drawn" below. |
 | `dtvmetal_syncdisp=1` | `0` (off) | Read by `libdtv-air`: each compute dispatch is flushed and waited for, as before the command buffer's one `rwa_finish` spoke for the dispatches too. |
 | `dtvmetal_gpucopy=0` | on | Read by `libdtv-air`: with `0` a texture is copied into another by the processor, as before, and not drawn into it by the GPU (`rwa_texture_copy`). |
+| `dtvmetal_bounds=0` | on | Read by `libdtv-air`: with `0` a small draw keeps the scissor it came with. On, `rwa_render_draw` works out on the processor where the vertices of a small draw land and gives it that rectangle for a scissor, so the GPU loads and stores those tiles and not the whole screen (`tools/gpu/air/README.md`). |
 | `dtvmetal_skip=pat[:N],...` | unset (none) | Comma-separated substrings of `vertex/fragment` pipeline names (with optional `:N` vertex-count threshold) whose draws are skipped. Unlike HakiOS (which defaulted to `uber_vertex:4` for an Adreno 830 hang), unset skips nothing. |
 | `dtvmetal_tiny=pat[:N],...` | unset (none) | Same pattern syntax as `dtvmetal_skip=`, rendering matching draws with a 1x1 scissor. |
 | `dtvmetal_bisect=S` | unset (off) | Starts timed pipeline-group bisection after `S` seconds of uptime (optionally reading label names from `/usr/local/share/dtv-metal/bisect.txt`). |
 | `dtvmetal_bisect_names=a,b,...` | unset | Comma-separated pipeline label substrings defining bisection phases. |
 | `dtvmetal_bisect_group=G` | `-1` (all) | Refines bisection within hash group `G`. |
 | `dtvmetal_cache=1` | `0` (off) | The shaders compiled for the V3D are kept on the disk for the next boot (Mesa's disk cache, `tools/gpu/mesa-patches/0018`), in `com.darwintv.gpu` of the per-user cache directory: the user's own, mode 0700, 64 MB at most. An entry of another build, or altered, is compiled again. |
+| `dtvmetal_aircache=1` | `0` (off) | With `dtvmetal_cache=1`: the shaders' translations (AIR to NIR, the larger part of making a pipeline) are kept in the same directory, under the same 64 MB, and the next process that makes the same pipeline reads them back (`tools/gpu/air/air_cache.c`; `RWA_AIR_CACHE=1` on the Mac). A software screen, under QEMU, then has such a directory too. An entry of another build, or altered, is translated again. |
 | `dtvmetal_stats=N` | `0` (off) | Two lines of per-second counters of what a frame costs, printed at the end of a command buffer's run every N seconds (1 to 60) while something is drawn; off costs one test of a static per counted place. See "Per-second counters" below. |
 
 Notes on HakiOS's non-`metal_*` boot arguments:
@@ -143,6 +152,12 @@ shader: MESA_SHADER_COMPUTE
 rwa: end of the NIR of ir
 ```
 
+A state made for a grid that its groups do not divide (`-dispatchThreads:threadsPerThreadgroup:`)
+says which at the end of its first line: `resources, guarded` is the whole groups of the size
+asked for with the kernel behind the thread count, and `resources, a piece` one of the pieces of
+whole groups that a kernel whose workgroups meet at a barrier is run in instead, each with the
+size of its own groups (`grid_pieces`, `air_metal.c`; `tests/test_air_grid.py` reads these lines).
+
 The arithmetic behind the texture lines is `ctrace.h` in this directory, pure C so that it is
 checked on the host (`tests/ctrace_host.c`, `tests/test_ctrace.py`) rather than only on a guest.
 A traced dispatch reads its textures through `rwa_texture_read` and not `-[DtvMetalTexture
@@ -158,10 +173,10 @@ are off by default and, off, cost one compare per draw.
 
 | Boot argument | Meaning |
 | --- | --- |
-| `dtvmetal_dtrace=1` | Trace every draw of the process to `/private/var/tmp/dtvmetal-dtrace/<pid>.log`, or `<pid>-2.log` and on when an earlier boot's process of the same pid left one. One block per draw: its pipeline label and its two function names, its target and that target's level and slice, the clear, the viewport, the scissor, the vertex and instance counts, each source's identity and what its sampled bands hold, and the first floats of the first four vertex and fragment buffers. After the command buffer's finish, one line per distinct colour target. |
-| `dtvmetal_dtrace=2` | The same, and also each draw's target read **after that draw**. That finishes the GPU's work draw by draw, where the library submits a command buffer's draws together and waits for them once: **level 2 can change the picture**. Compare two boots at level 1; use level 2 to ask what one draw wrote. |
-| `dtvmetal_dtrace_dump=1` | With either of the above, also write an image's full texels, tightly packed, the first time its sampled content is seen: `<pid>-<NNN>-<hash>-<W>x<H>-f<F>.raw`, for images of at least 200x100 texels and of at most 16 MiB, at most 60 files a process. An image whose sampled texels are all zero is not written. |
-| `dtvmetal_dtrace_only=NAME,NAME` | Only the programs named are traced (`iconservicesagent`, `Finder`...), and `dtvmetal_dtrace_dump=1` then writes their small images too. Without it, every program is. |
+| `dtvmetal_dtrace=1` | Trace every draw of the process to `/private/var/tmp/dtvmetal-dtrace/<pid>.log`, or `<pid>-2.log` and on when an earlier boot's process of the same pid left one. One block per draw: its pipeline label and its two function names, its target and that target's level and slice, the clear, the viewport, the scissor, the vertex and instance counts, each source's identity and what its sampled bands hold, and the first floats of the first four vertex and fragment buffers. After the command buffer's finish, one line per distinct colour target. Each block also says the primitive, the first vertex, the culling, the depth test, the blending of each target, and the first 24 and last 7 indices. |
+| `dtvmetal_dtrace=2` | The same, and also each draw's target read **after that draw**. That finishes the GPU's work draw by draw, where the library submits a command buffer's draws together and waits for them once: **level 2 can change the picture**. Compare two boots at level 1; use level 2 to ask what one draw wrote. It also writes 160 floats of a vertex buffer, and it hides a fault of order or of the caches: the dashes in the icons were gone under it (`m27-hw-160`). |
+| `dtvmetal_dtrace_dump=N` | With either of the above, also write an image's full texels, tightly packed, the first time its sampled content is seen: `<pid>-<NNN>-<hash>-<W>x<H>-f<F>.raw`, for images of at least 200x100 texels and of at most 16 MiB, at most N files a process (1 stands for 60; up to 9999). An image whose sampled texels are all zero is not written. |
+| `dtvmetal_dtrace_only=NAME,NAME` | Only the programs named are traced (`iconservicesagent`, `Finder`...), and `dtvmetal_dtrace_dump=N` then writes their small images too. Without it, every program is. |
 
 The file, and the console. The console is a 115200 baud UART, so it gets one terse line per NEW
 signature -- a draw it has not seen, a target whose sampled content changed -- and at most 300 of
@@ -254,7 +269,7 @@ stats 1.00 s: 14 buffers 212 draws 3 dispatches 1 blits | run 613 ms max 71 | gp
 A second line is printed right after the first, at most 400 characters like it:
 
 ```
-stats+ draw 45 ms setup 20.1 ms finish 3 ms | textures 4 in 18.2 ms | away 900 ms max 120 | bo 12 new 33.1 MB 41 ms, 12 mapped 3 ms, 9 closed 1.2 ms, other 120 in 0.8 ms | variants 2 in 70.1 ms | import 3 draws 2 | cache 5 hits 2 misses
+stats+ draw 45 ms setup 20.1 ms finish 3 ms | textures 4 in 18.2 ms | away 900 ms max 120 | bo 12 new 33.1 MB 41 ms, 12 mapped 3 ms, 9 closed 1.2 ms, other 120 in 0.8 ms | variants 2 in 70.1 ms | import 3 draws 2 | cache 5 hits 2 misses | bounds 88 of 120, 140 us | air 6 from disk 71 ms, 1 made 640 ms
 ```
 
 - `draw` is the time inside `MESA(render_draw, ...)`; `setup` is the rest of a draw's work in the plug-in, from the start of its item in the run to that call (it makes and refreshes textures, finds buffers); `finish` is the time inside the `rwa_finish` at the end of a run. The GPU's time is inside `draw` or `finish`, whichever submitted the job, and a shader v3d compiles at a draw because the state it was compiled for changed is inside `draw`.
@@ -264,9 +279,53 @@ stats+ draw 45 ms setup 20.1 ms finish 3 ms | textures 4 in 18.2 ms | away 900 m
 - `variants` are the config variants `libdtv-air` compiled inside a draw (`config_variant_for` in air_metal.c). `bo -` and `variants -` when there are no GPU figures, as the first line's `gpu -`.
 - `import N draws M` counts the surfaces imported (`dtvgpu_import=1`: textures made over one) and the buffers that drew into one.
 - `cache N hits M misses` is the disk cache's delta for the interval (`dtvmetal_cache=1`, or `RWA_SHADER_CACHE=1` on the Mac): shaders the disk gave and shaders compiled because it had none, read through `rwa_shader_cache_stats`; `cache -` when the library has no such function.
+- `| bounds N of M, T us` follows: of the interval's `M` draws, the `N` that were given where their vertices land for a scissor, and the processor's time spent finding out (`rwa_bounds_stats`; `dtvmetal_bounds=0` turns it off and leaves zeros).
+- `| air N from disk X ms, M made Y ms` ends the line: the shaders translated since the last one, `N` whose translation the disk gave (`dtvmetal_aircache=1`) and `M` that were made, each with its time (`rwa_translation_stats`). One the process still had in memory is in neither. With `dtvmetal_aircache=1` each lookup on the disk is also a hit or a miss of `cache`.
 
 Not included: the wait for the context lock before a run, `-copyFromBuffer:` copies, and time spent outside these methods.
 The arithmetic is `stats.h`, pure C and checked on the host (`tests/stats_host.c`, `tests/test_stats.py`); the GPU figures are `dtvdrm_get_stats` read through `rwa_gpu_stats`, which also carries the `bo` and `variants` totals.
+
+## How a screen recording is drawn
+
+WindowServer draws the desktop into the surfaces of a recording itself. A recorder that asks for
+`420v`, or for one of the formats beside it, gets surfaces of two planes, luma and chroma, and
+SkyLight fills them in one of two ways.
+
+**A texture on each plane.** Without `dtvmetal_ycbcr=1`, and for 4:2:0 of 8 bits only: one pipeline
+with two colour attachments, `R8Unorm` and `RG8Unorm`, draws luma and chroma at once; the chroma
+goes to a texture of its own, which a second pass shrinks into its plane. The textures are the
+driver's copies of the planes, as for any surface with planes, and the processor writes them back.
+Two planes have no pixel in common, so drawing into one does not wait for the other to be written
+(`rw_back_key`).
+
+**One texture on both planes**, with `dtvmetal_ycbcr=1`. An Apple GPU converts RGB as it writes a
+tile back; V3D cannot. So:
+
+1. The pass is drawn into a picture of the same size, `RGBA16Float`, for which the pipeline is made
+   too. A blend that reads the target's alpha reads 1, as on an Apple GPU.
+2. When the encoder ends, two small draws read the picture and store the luma and the chroma into
+   the textures of the planes, which go back to the surface as above. RGB is limited to 0 to 1; a
+   chroma sample is the mean of the pixels it covers. The matrix is the one the surface names when
+   the texture is made (BT.601 when it names none, BT.709, BT.2020), the range that of its format.
+3. A pass that does not clear is given the surface's own pixels first, by one draw put before its
+   first one. That load and the two stores cover the scissor rectangles of the pass, rounded out to
+   whole chroma samples. A second pass of the same command buffer loads nothing that is there.
+4. A sample whose pixels nothing was drawn into keeps every bit it had, a colour that RGB does not
+   have too: the shaders know it by the codes its colour gives.
+
+A draw or a kernel that samples such a texture gets the picture, loaded whole. The picture (16 MB
+at 1920 by 1080) is given back after 3 seconds without use. A surface that does not fit the format
+gets a texture all the same, which nothing is drawn into, since SkyLight ends the program for a nil
+one: the recording misses its frames, and the log says so once.
+
+What differs from an Apple GPU: chroma is loaded as it is, where Apple's interpolates it; a blend
+sees colours over 1 as they are drawn, where Apple's limits them first; copies from and into such a
+texture are left out.
+
+`tests/guest/ycbcr_guest.m` is the check for the board, without a window; its header has the command
+that builds it. `tests/test_metal_ycbcr.py` runs it on the Mac's own GPU and over this driver.
+On the board (`m27-hw-220`): 477 cases, none wrong. A recording made by SkyLight itself has not been
+tried there yet.
 
 ## Changes from HakiOS for tvOS 16.6 and AppleTVOS SDK
 
@@ -330,9 +389,10 @@ Outputs, in `<dir>` = `build/gpu/metal-macos` for `arm64` and `build/gpu/metal-m
 - `<dir>/DtvMetal.bundle/Contents/Info.plist` (from `tools/gpu/metal/Info-macos.plist`:
   `CFBundleExecutable` `DtvMetal`, `NSPrincipalClass` `DtvMetalDevice`, `CFBundleSupportedPlatforms`
   `MacOSX`, `LSMinimumSystemVersion` `13.0`)
-- `<dir>/rw_null_air.h` (Metal 3.0 / macOS 13.0 AIR, embedded in the device; the AIR does not
-  depend on the architecture and is rebuilt in each tree)
+- `<dir>/rw_null_air.h` and those of the device's other shaders (Metal 3.0 / macOS 13.0 AIR,
+  embedded in the device; the AIR does not depend on the architecture and is rebuilt in each tree)
 - `<dir>/dtv-metal-probe` (ad-hoc signed `MH_EXECUTE`)
+- `<dir>/hevc-probe` (ad-hoc signed `MH_EXECUTE`; `tools/video/hevcprobe.c`: the HEVC decoder from a command line, without a display, for the board and against Apple's own decoders on a Mac)
 
 It builds with `xcrun --sdk macosx` and `-target <arch>-apple-macos13.0` (`<arch>` = `arm64` or
 `arm64e`), with `-Wall -Wextra -Werror` and no exception: the macOS SDK ships IOKit.framework and Metal.tbd

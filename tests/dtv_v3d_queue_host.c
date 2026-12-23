@@ -11,6 +11,13 @@
  * surface's order, that the oldest job is never blocked (no cycle), and that no connection
  * is served twice while another has a job that could run.
  *
+ * With the overlap (dtvgpu_overlap=1) the core also names the job to bin beside the one that
+ * runs.  For the model that is the pick it would make were the running job gone, given only when
+ * nothing in either job forbids it.
+ *
+ * The slices (dtvgpu_slice=N): a running job answers AGAIN now and then, and is queued again
+ * where it was.  For the model it never left; only the clock of the idle time moves.
+ *
  * The last line is "N checks, F failed".
  */
 
@@ -63,6 +70,7 @@ struct m_job {
 	uint64_t surfaces; /* a bit each; all of them when it names more than the core keeps */
 	uint32_t conn;
 	bool waited;
+	bool has_bin, syncs, cleans; /* a bin list, an in_sync_bcl, the flag FLUSH_CACHE */
 };
 
 struct m_bo {
@@ -90,6 +98,10 @@ static struct m_conn conn[CONNS];
 static struct m_job live[DTV_V3D_QUEUE_JOBS]; /* by age */
 static uint32_t nlive;
 static struct dtv_v3d_queue_job *running;
+static struct dtv_v3d_queue_job *early; /* the next one, already given to the binner */
+static bool early_busy;                 /* its bin outlived the job before it */
+static uint32_t in_a_row;               /* how many times that has just happened */
+static uint64_t early_taken, early_kept, early_dropped_conn;
 static uint32_t served[CONNS]; /* the connections served, the longest ago first */
 static uint32_t nserved;
 static uint32_t line[CONNS]; /* the connections that wait for a place, the first first */
@@ -97,6 +109,8 @@ static uint32_t nline;
 static uint32_t holds;
 static uint64_t now, last_end, frees;
 static struct dtv_v3d_queue_stats stats;
+static uint64_t again_taken;   /* the runs that answered AGAIN */
+static uint64_t again_dropped; /* ... of a connection closed meanwhile: dropped */
 
 /* Jobs that ended and that their submitters have not collected. */
 static struct dtv_v3d_queue_job *uncollected[4096];
@@ -122,13 +136,21 @@ static uint32_t jobs_of(uint32_t c)
 	return n;
 }
 
-static bool runnable(uint32_t at)
+/* Whether nothing before it blocks a job, `gone` (or NULL) taken as over. */
+static bool runnable_without(uint32_t at, const struct dtv_v3d_queue_job *gone)
 {
 	for (uint32_t i = 0; i < at; i++) {
+		if (gone != NULL && live[i].core == gone)
+			continue;
 		if (live[i].conn == live[at].conn || (live[i].surfaces & live[at].surfaces) != 0)
 			return false;
 	}
 	return true;
+}
+
+static bool runnable(uint32_t at)
+{
+	return runnable_without(at, NULL);
 }
 
 static uint32_t service_rank(uint32_t c)
@@ -195,6 +217,55 @@ static bool is_live(uint64_t seq)
 	return false;
 }
 
+#if defined(DTV_V3D_QUEUE_ROW)
+/* The model's answer to dtv_v3d_queue_early(). */
+static struct dtv_v3d_queue_job *model_early(void)
+{
+	uint32_t best = DTV_V3D_QUEUE_JOBS, at = 0;
+	bool freed = false;
+
+	if (running == NULL || early != NULL || holds != 0)
+		return NULL;
+	while (live[at].core != running)
+		at++;
+	for (uint32_t i = 0; i < nlive; i++) {
+		if (i == at || !runnable_without(i, running))
+			continue;
+		if (best == DTV_V3D_QUEUE_JOBS ||
+		    service_rank(live[i].conn) < service_rank(live[best].conn))
+			best = i;
+	}
+	for (uint32_t c = 0; c < CONNS; c++) {
+		for (uint32_t i = 0; i < BOS; i++)
+			freed |= conn[c].bo[i].freed_at != 0;
+	}
+	if (best == DTV_V3D_QUEUE_JOBS)
+		return NULL;
+	if (freed && in_a_row >= 8)
+		return NULL;
+	if (live[at].cleans || live[best].cleans || live[best].syncs || !live[best].has_bin)
+		return NULL;
+	if ((live[at].surfaces & live[best].surfaces) != 0)
+		return NULL;
+	return live[best].core;
+}
+
+static void do_early(bool take)
+{
+	struct dtv_v3d_queue_job *job = model_early();
+
+	CHECK(dtv_v3d_queue_early(&q) == job);
+	if (!take)
+		return;
+	CHECK(dtv_v3d_queue_take_early(&q) == job);
+	if (job != NULL) {
+		early = job;
+		early_taken++;
+	}
+	CHECK(q.early == early);
+}
+#endif
+
 /* ---- The steps ------------------------------------------------------------------------------ */
 
 static void do_submit(uint32_t c)
@@ -218,6 +289,21 @@ static void do_submit(uint32_t c)
 	}
 	if (__builtin_popcountll(surfaces) > (int)DTV_V3D_QUEUE_KEYS)
 		surfaces = ~0ULL;
+	bool has_bin = rnd(8) != 0, syncs = rnd(8) == 0, cleans = rnd(8) == 0;
+#if defined(DTV_V3D_QUEUE_ROW)
+	struct drm_v3d_submit_cl cl = {
+		.bcl_start = 0x1000u,
+		.bcl_end = has_bin ? 0x1040u : 0x1000u,
+		.in_sync_bcl = syncs ? 5u : 0u,
+		.in_sync_rcl = rnd(2), /* the render's, which waits for its turn anyway */
+		.flags = cleans ? DRM_V3D_SUBMIT_CL_FLUSH_CACHE : 0u,
+	};
+
+	if (rnd(16) != 0)
+		dtv_v3d_queue_job_cl(job, &cl);
+	else
+		has_bin = false, cleans = true; /* a compute job, of which nothing is said */
+#endif
 
 	CHECK(dtv_v3d_queue_has_place(&q, &m->core) == place(c));
 	seq = dtv_v3d_queue_submit(&q, &m->core, job, now);
@@ -235,7 +321,7 @@ static void do_submit(uint32_t c)
 	CHECK(nlive == 0 || seq > live[nlive - 1].seq);
 	CHECK(seq > m->last);
 	m->last = seq;
-	live[nlive++] = (struct m_job){job, seq, now, surfaces, c, waited};
+	live[nlive++] = (struct m_job){job, seq, now, surfaces, c, waited, has_bin, syncs, cleans};
 	if (m->waiters != 0) {
 		dtv_v3d_queue_done_waiting(&q, &m->core);
 		drop(line, &nline, c);
@@ -257,7 +343,7 @@ static void do_pick(void)
 	uint64_t ready;
 	bool can[CONNS] = {false};
 
-	if (running != NULL || holds != 0 || nlive == 0) {
+	if (running != NULL || (holds != 0 && !early_busy) || nlive == 0) {
 		CHECK(job == NULL);
 		return;
 	}
@@ -269,6 +355,10 @@ static void do_pick(void)
 		if (best == DTV_V3D_QUEUE_JOBS ||
 		    service_rank(live[i].conn) < service_rank(live[best].conn))
 			best = i;
+	}
+	for (uint32_t i = 0; i < nlive && early != NULL; i++) {
+		if (live[i].core == early)
+			best = i; /* decided while another ran, whatever came since */
 	}
 	CHECK(job != NULL && job == live[best].core);
 	if (job == NULL)
@@ -298,8 +388,15 @@ static void do_pick(void)
 	drop(served, &nserved, c);
 	served[nserved++] = c;
 	ready = live[0].came > last_end ? live[0].came : last_end;
-	stats.idle += now - ready;
+	if (!early_busy)
+		stats.idle += now - ready;
+	in_a_row = early_busy ? in_a_row + 1 : 0;
+	early = NULL;
+	early_busy = false;
 	running = job;
+#if defined(DTV_V3D_QUEUE_ROW)
+	do_early(rnd(2) == 0);
+#endif
 }
 
 /* Each freed BO as soon as no job of before its free is left, and none is on the GPU. */
@@ -323,7 +420,7 @@ static void do_reap(void)
 					given = b;
 			}
 		}
-		if (running != NULL || holds != 0 || q.keep_bos)
+		if (running != NULL || early_busy || holds != 0 || q.keep_bos)
 			ready = 0;
 		CHECK(has == (ready != 0) && (bo != NULL) == has);
 		CHECK(bo == NULL || given != NULL);
@@ -343,6 +440,13 @@ static void do_complete(void)
 		return;
 	while (live[at].core != job)
 		at++;
+#if defined(DTV_V3D_QUEUE_ROW)
+	if (early != NULL && rnd(4) != 0) {
+		early_busy = holds == 0;
+		CHECK(dtv_v3d_queue_keep_early(&q) == early_busy);
+		early_kept += early_busy;
+	}
+#endif
 	struct m_job was = live[at];
 	back = dtv_v3d_queue_complete(&q, status, now);
 	memmove(&live[at], &live[at + 1], (nlive - at - 1) * sizeof(live[0]));
@@ -362,6 +466,58 @@ static void do_complete(void)
 	if (rnd(3) != 0)
 		do_reap();
 }
+
+#if defined(DTV_V3D_QUEUE_AGAIN)
+/* The running job answers AGAIN (a compute job between two slices): queued again where it was,
+ * and nothing of an end: its slot, its number, what waits for it, the count of the jobs, and the
+ * statistics of the ends.  Unless its connection closed while the slice ran: then it is dropped
+ * as a queued one is. */
+static void do_again(void)
+{
+	struct dtv_v3d_queue_job *job = running, *back;
+	struct m_conn *m;
+	struct m_job was;
+	uint32_t at = 0, failed;
+
+	if (running == NULL || early != NULL) /* a compute job lets no bin beside it */
+		return;
+	m = (struct m_conn *)job->conn;
+	failed = m->nfailed;
+	while (live[at].core != job)
+		at++;
+	was = live[at];
+	back = dtv_v3d_queue_again(&q, now);
+	again_taken++;
+	running = NULL;
+	last_end = now;
+	if (!m->closed) {
+		CHECK(back == NULL);
+		CHECK(q.running == NULL && q.job[job->slot] == job);
+		CHECK(job->state == DTV_V3D_QUEUE_QUEUED && job->conn->head == job);
+		CHECK(q.jobs == nlive &&
+		      job->conn->jobs == jobs_of((uint32_t)(m - conn)));
+		CHECK(!dtv_v3d_queue_job_ended(&q, job->seq));
+		CHECK(!dtv_v3d_queue_conn_ended(job->conn, job->seq));
+		CHECK(!dtv_v3d_queue_all_ended(&q, job->seq));
+		CHECK(q.stats.ended == stats.ended);
+		return;
+	}
+	again_dropped++;
+	memmove(&live[at], &live[at + 1], (nlive - at - 1) * sizeof(live[0]));
+	nlive--;
+	CHECK(m->core.head == NULL && m->core.tail == NULL && q.jobs == nlive);
+	CHECK(m->core.jobs == jobs_of((uint32_t)(m - conn)));
+	if (was.waited) {
+		CHECK(back == NULL && job->state == DTV_V3D_QUEUE_ENDED);
+		CHECK(job->status == DTV_V3D_QUEUE_CANCELLED);
+		uncollected[nuncollected++] = job;
+	} else {
+		CHECK(back == job);
+		free(job);
+	}
+	CHECK(q.stats.ended == stats.ended && m->nfailed == failed); /* a drop fails nothing */
+}
+#endif
 
 /* A waiting submitter is killed, before the end of its job or right after it. */
 static void do_abandon(void)
@@ -420,8 +576,9 @@ static void do_cancel(uint32_t c)
 	for (uint32_t i = 0; i < nlive; i++) {
 		struct m_job job = live[i];
 
-		if (job.conn != c || job.core == running) {
+		if (job.conn != c || job.core == running || job.core == early) {
 			live[kept++] = job;
+			early_dropped_conn += job.core == early;
 		} else if (job.waited) {
 			CHECK(job.core->state == DTV_V3D_QUEUE_ENDED &&
 			      job.core->status == DTV_V3D_QUEUE_CANCELLED);
@@ -486,6 +643,9 @@ static void do_ask(uint32_t c)
 	if (m->open) {
 		CHECK(dtv_v3d_queue_place_due(&q, &m->core) == model_place_due(c));
 	}
+#if defined(DTV_V3D_QUEUE_ROW)
+	do_early(rnd(2) == 0);
+#endif
 	if (rnd(3) == 0) {
 		int error = dtv_v3d_queue_take_error(&m->core);
 
@@ -523,8 +683,14 @@ static void one_step(uint32_t busy)
 		do_submit(rnd(2) == 0 ? c : c % 2); /* two of them submit the most */
 	else if (what < 500 + busy / 4)
 		do_pick();
-	else if (what < 760 + busy / 8)
-		do_complete();
+	else if (what < 760 + busy / 8) {
+#if defined(DTV_V3D_QUEUE_AGAIN)
+		if (early == NULL && rnd(6) == 0)
+			do_again();
+		else
+#endif
+			do_complete();
+	}
 	else if (what < 860)
 		do_free(c);
 	else if (what < 890)
@@ -564,7 +730,9 @@ static void run(uint64_t seed, uint64_t steps)
 	memset(conn, 0, sizeof(conn));
 	memset(&stats, 0, sizeof(stats));
 	nlive = nserved = nline = holds = nuncollected = 0;
-	running = NULL;
+	running = early = NULL;
+	early_busy = false;
+	in_a_row = 0;
 	now = last_end = frees = 0;
 	for (uint32_t c = 0; c < CONNS; c++) {
 		dtv_v3d_queue_open(&q, &conn[c].core);
@@ -607,7 +775,7 @@ static void run(uint64_t seed, uint64_t steps)
 			do_leave(c);
 		}
 	}
-	CHECK(q.jobs == 0 && q.conns == NULL && q.running == NULL);
+	CHECK(q.jobs == 0 && q.conns == NULL && q.running == NULL && early == NULL);
 	while (nuncollected != 0)
 		free(uncollected[--nuncollected]);
 	/* The bound was reached and the places kept were used, or it proves little. */
@@ -627,7 +795,9 @@ static void test_place_due_drains(void)
 	memset(conn, 0, sizeof(conn));
 	memset(&stats, 0, sizeof(stats));
 	nlive = nserved = nline = holds = nuncollected = 0;
-	running = NULL;
+	running = early = NULL;
+	early_busy = false;
+	in_a_row = 0;
 	now = last_end = frees = 0;
 	for (uint32_t c = 0; c < CONNS; c++) {
 		dtv_v3d_queue_open(&q, &conn[c].core);
@@ -645,7 +815,7 @@ static void test_place_due_drains(void)
 			free(job);
 			break;
 		}
-		live[nlive++] = (struct m_job){job, seq, now, 0, 0, false};
+		live[nlive++] = (struct m_job){job, seq, now, 0, 0, false, false, false, true};
 		conn[0].last = seq;
 		stats.submitted++;
 		stats.depth_sum += nlive;
@@ -694,8 +864,136 @@ static void test_place_due_drains(void)
 			do_leave(c);
 		}
 	}
-	CHECK(q.jobs == 0 && q.conns == NULL && q.running == NULL);
+	CHECK(q.jobs == 0 && q.conns == NULL && q.running == NULL && early == NULL);
 }
+
+#if defined(DTV_V3D_QUEUE_ROW)
+/* A GPU that always has the next job's bin is never idle, and a BO is given back only then:
+ * with one freed, a job in nine starts after the end of the one before, and the BO goes.
+ * With none, the bins go on. */
+static void test_row_gives_back(bool with_bo)
+{
+	struct drm_v3d_submit_cl cl = {.bcl_start = 1u, .bcl_end = 2u};
+	uint32_t run = 0, longest = 0;
+	bool given = false;
+
+	dtv_v3d_queue_init(&q);
+	memset(conn, 0, sizeof(conn));
+	memset(&stats, 0, sizeof(stats));
+	nlive = nserved = nline = holds = nuncollected = in_a_row = 0;
+	running = early = NULL;
+	early_busy = false;
+	dtv_v3d_queue_open(&q, &conn[0].core);
+	dtv_v3d_queue_open(&q, &conn[1].core);
+	if (with_bo) /* of a connection with no job: free to go at the first idle moment */
+		CHECK(dtv_v3d_queue_free_bo(&conn[1].core, &conn[1].bo[0].core));
+	for (uint32_t i = 0; i < 40u; i++) {
+		struct dtv_v3d_queue_job *job = malloc(sizeof(*job));
+
+		dtv_v3d_queue_job_init(job, false);
+		dtv_v3d_queue_job_cl(job, &cl);
+		CHECK(dtv_v3d_queue_submit(&q, &conn[0].core, job, i) != 0u);
+	}
+	CHECK(dtv_v3d_queue_early(&q) == NULL); /* nothing runs: nothing to be beside */
+	for (uint32_t i = 0; i < 40u; i++) {
+		struct dtv_v3d_queue_job *job = dtv_v3d_queue_pick(&q, 100u + i);
+		struct dtv_v3d_queue_job *next = dtv_v3d_queue_take_early(&q);
+
+		CHECK(job != NULL && next != job);
+		CHECK(dtv_v3d_queue_early(&q) == NULL); /* one at a time */
+		CHECK(dtv_v3d_queue_keep_early(&q) == (next != NULL));
+		run = next != NULL ? run + 1u : 0u;
+		longest = run > longest ? run : longest;
+		CHECK(dtv_v3d_queue_complete(&q, 0, 100u + i) == job);
+		free(job);
+		if (dtv_v3d_queue_has_freed(&q)) {
+			CHECK(next == NULL && !given);
+			CHECK(dtv_v3d_queue_freed_bo(&q) == &conn[1].bo[0].core);
+			given = true;
+		}
+	}
+	CHECK(given == with_bo && longest == (with_bo ? 30u : 39u));
+	for (uint32_t c = 0; c < 2u; c++) {
+		CHECK(dtv_v3d_queue_cancel(&q, &conn[c].core) == NULL);
+		dtv_v3d_queue_leave(&q, &conn[c].core);
+	}
+	memset(conn, 0, sizeof(conn));
+}
+#endif
+
+#if defined(DTV_V3D_QUEUE_AGAIN)
+/* A long job of A in three slices, with B's two jobs, A's next job and a job of C that names a
+ * surface of A's queued behind: B's pass one each in turn between two slices, C's waits for the
+ * last, and so does A's next; a present passes between two slices, and no job is picked while it
+ * holds the queue; a BO A frees meanwhile waits for A's jobs. */
+static void test_again_in_turn(void)
+{
+	static struct dtv_v3d_queue_job job[5];
+	struct dtv_v3d_queue_bo bo;
+	/* J, B1, J, B2, J, J, C's, A's next */
+	static const uint32_t order[] = {0, 1, 0, 2, 0, 0, 4, 3};
+
+	dtv_v3d_queue_init(&q);
+	memset(conn, 0, sizeof(conn));
+	memset(&stats, 0, sizeof(stats));
+	nlive = nserved = nline = holds = nuncollected = 0;
+	running = early = NULL;
+	early_busy = false;
+	in_a_row = 0;
+	now = last_end = frees = 0;
+	for (uint32_t c = 0; c < 3; c++) {
+		dtv_v3d_queue_open(&q, &conn[c].core);
+		conn[c].open = true;
+	}
+	/* J of A names a surface, and C's job the same one: it waits for J. */
+	for (uint32_t i = 0; i < 5; i++) {
+		dtv_v3d_queue_job_init(&job[i], false);
+	}
+	dtv_v3d_queue_job_key(&job[0], key_of(3));
+	dtv_v3d_queue_job_key(&job[4], key_of(3));
+	CHECK(dtv_v3d_queue_submit(&q, &conn[0].core, &job[0], now) != 0u); /* J */
+	CHECK(dtv_v3d_queue_submit(&q, &conn[1].core, &job[1], now) != 0u); /* B1 */
+	CHECK(dtv_v3d_queue_submit(&q, &conn[1].core, &job[2], now) != 0u); /* B2 */
+	CHECK(dtv_v3d_queue_submit(&q, &conn[0].core, &job[3], now) != 0u); /* A's next */
+	CHECK(dtv_v3d_queue_submit(&q, &conn[2].core, &job[4], now) != 0u); /* C's */
+	/* A frees a BO while J runs: it has A's jobs to wait for, J included. */
+	CHECK(dtv_v3d_queue_free_bo(&conn[0].core, &bo));
+
+	for (uint32_t i = 0; i < 8; i++) {
+		struct dtv_v3d_queue_job *ran = dtv_v3d_queue_pick(&q, now);
+
+		CHECK(ran == &job[order[i]]);
+		now += 10;
+		if (ran == &job[0] && i < 5) {
+			/* Between two slices: nothing of J ended, and what waits for it waits. */
+			CHECK(!dtv_v3d_queue_job_ended(&q, job[0].seq));
+			CHECK(!dtv_v3d_queue_key_ended(&q, key_of(3), UINT64_MAX));
+			CHECK(dtv_v3d_queue_all_ended(&q, UINT64_MAX) == false);
+			CHECK(!dtv_v3d_queue_has_freed(&q));
+			dtv_v3d_queue_again(&q, now);
+			CHECK(q.job[job[0].slot] == &job[0] && conn[0].core.head == &job[0]);
+			CHECK(q.jobs == 5u - (i >= 1u) - (i >= 3u) && conn[0].core.jobs == 2);
+			if (i == 2) {
+				/* A present holds the queue between two slices: no job is picked,
+				 * no BO given back, until it lets go. */
+				dtv_v3d_queue_hold(&q);
+				CHECK(dtv_v3d_queue_pick(&q, now) == NULL);
+				CHECK(dtv_v3d_queue_has_freed(&q) == false);
+				dtv_v3d_queue_let_go(&q);
+			}
+		} else {
+			CHECK(dtv_v3d_queue_complete(&q, 0, now) == ran);
+		}
+	}
+	CHECK(q.jobs == 0 && q.running == NULL && dtv_v3d_queue_all_ended(&q, UINT64_MAX));
+	CHECK(dtv_v3d_queue_freed_bo(&q) == &bo);
+	for (uint32_t c = 0; c < 3; c++) {
+		CHECK(dtv_v3d_queue_cancel(&q, &conn[c].core) == NULL);
+		dtv_v3d_queue_leave(&q, &conn[c].core);
+	}
+	memset(conn, 0, sizeof(conn));
+}
+#endif
 
 int main(int argc, char **argv)
 {
@@ -704,6 +1002,24 @@ int main(int argc, char **argv)
 	for (int i = 2; i < argc; i++)
 		run(strtoull(argv[i], NULL, 0), steps);
 	test_place_due_drains();
+#if defined(DTV_V3D_QUEUE_ROW)
+	test_row_gives_back(false);
+	test_row_gives_back(true);
+	printf("overlap: %llu jobs early, %llu kept past an end, %llu of a closed connection\n",
+	       (unsigned long long)early_taken, (unsigned long long)early_kept,
+	       (unsigned long long)early_dropped_conn);
+	if (steps >= 100000 && argc > 4)
+		CHECK(early_taken > 1000 && early_kept > 1000 && early_dropped_conn > 10);
+#else
+	(void)early_taken, (void)early_kept, (void)early_dropped_conn;
+#endif
+#if defined(DTV_V3D_QUEUE_AGAIN)
+	test_again_in_turn();
+	printf("slices: %llu runs answered again, %llu dropped by a close\n",
+	       (unsigned long long)again_taken, (unsigned long long)again_dropped);
+	if (steps >= 100000 && argc > 4)
+		CHECK(again_taken > 1000 && again_dropped > 0);
+#endif
 	printf("%lu checks, %lu failed\n", checks, failures);
 	return failures != 0;
 }

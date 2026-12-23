@@ -181,6 +181,8 @@ struct f_gem {
 	bool rx_overrun_pending; /* RSR.OVR is set: the MAC had no descriptor in time */
 	bool tx_fail_next;	/* the next frame the GEM sends fails: an underrun */
 	bool tx_busy;		/* a frame is going out on a slow link: the GEM sends nothing */
+	bool tx_hold_on_wire;	/* start one frame with TSR.TGO set and wait for f_tx_complete_one */
+	uint32_t tx_ignored_tstarts; /* TSTART writes ignored while TSR.TGO was set */
 	bool clean_disabled;	/* the cache rules, taken away: clean does nothing */
 	/* The unmask race: the next write of IER delivers this frame first. */
 	bool race_on_unmask;
@@ -585,6 +587,14 @@ static uint32_t f_rd32(void *ctx, uint32_t off)
 		if (!G.queues_stopped && G.firmware_running) {
 			G.regs_read_before_stop = true;
 		}
+		/* TBQP/TBQPH hold the descriptor the GEM will read next once a walk has started,
+		 * while G.reg[] retains the programmed base for WRAP (L/macb_main.c). */
+		if (off == DTV_GEM_TBQP && G.tx_cursor_valid) {
+			return lo32(G.tx_cursor);
+		}
+		if (off == DTV_GEM_TBQPH && G.tx_cursor_valid) {
+			return hi32(G.tx_cursor);
+		}
 	}
 	return v;
 }
@@ -726,7 +736,13 @@ static void f_wr32(void *ctx, uint32_t off, uint32_t val)
 		}
 		G.reg[DTV_GEM_NCR / 4u] = val;
 		if ((val & DTV_GEM_NCR_TSTART) != 0) {
-			f_tx_kick(f);
+			/* The real GEM can ignore TSTART written while TSR.TGO is set
+			 * (Pectin commit 032a981, Linux macb). */
+			if ((G.reg[DTV_GEM_TSR / 4u] & DTV_GEM_TSR_TGO) != 0) {
+				G.tx_ignored_tstarts++;
+			} else {
+				f_tx_kick(f);
+			}
 			/* TSTART is a command, not a state: the device does not keep it. */
 			G.reg[DTV_GEM_NCR / 4u] = val & ~DTV_GEM_NCR_TSTART;
 		}
@@ -735,6 +751,7 @@ static void f_wr32(void *ctx, uint32_t off, uint32_t val)
 			 * (M/1404-1406: "THALT lets the frame on the wire finish"); so does
 			 * disabling it.  The frame in progress is completed, nothing after it. */
 			G.tx_busy = false;
+			G.tx_hold_on_wire = false;
 			G.reg[DTV_GEM_TSR / 4u] &= ~DTV_GEM_TSR_TGO;
 		}
 		/* The queues are stopped once RE and TE are both off and no frame is in flight. */
@@ -742,6 +759,7 @@ static void f_wr32(void *ctx, uint32_t off, uint32_t val)
 		    (G.reg[DTV_GEM_TSR / 4u] & DTV_GEM_TSR_TGO) == 0) {
 			if (!G.queues_stopped) {
 				G.queues_stopped = true;
+				G.firmware_running = false;
 				G.firmware_seen_stop = true;
 				G.firmware_rx_in_flight = false;
 			}
@@ -1153,6 +1171,10 @@ static void f_tx_kick(struct f_gem *f)
 		}
 		/* The GEM is sending from here on. */
 		G.reg[DTV_GEM_TSR / 4u] |= DTV_GEM_TSR_TGO;
+		if (G.tx_hold_on_wire) {
+			/* Hold this frame on the wire with TGO set until f_tx_complete_one(). */
+			return;
+		}
 		buf_bus = ((uint64_t)addrh << 32) | (uint64_t)(addr & DTV_GEM_RX_ADDR_MASK);
 		buf = f_block_of_bus(buf_bus, 4u);
 		if (buf == NULL || buf != bufs) {
@@ -1245,6 +1267,70 @@ static void f_tx_kick(struct f_gem *f)
 	}
 	strict("the transmit ring was walked past its end: no descriptor carries WRAP");
 	G.tx_ring_wrap_bad = true;
+	G.reg[DTV_GEM_TSR / 4u] &= ~DTV_GEM_TSR_TGO;
+}
+
+/*
+ * Complete exactly the one frame currently held on the wire (tx_hold_on_wire), advance TBQP
+ * past it, and drop TSR.TGO without looking at any descriptor queued behind it: the exact
+ * state after the GEM ignored a TSTART written while TGO was set.
+ */
+static void f_tx_complete_one(struct f_gem *f)
+{
+	struct f_block *ring = NULL;
+	struct f_block *bufs = NULL;
+	uint64_t desc_bus;
+	size_t off;
+	uint32_t addr, ctrl, addrh, len, i;
+	uint64_t buf_bus;
+	struct f_block *buf;
+	size_t buf_off;
+
+	(void)f;
+	for (i = 0; i < (size_t)G.nblocks; i++) {
+		if (G.blocks[i].ring_tx) {
+			ring = &G.blocks[i];
+		}
+		if (G.blocks[i].kind == F_BLK_TX_BUF) {
+			bufs = &G.blocks[i];
+		}
+	}
+	if (ring == NULL || bufs == NULL || !G.tx_cursor_valid) {
+		strict("f_tx_complete_one with no active transmit ring");
+		return;
+	}
+	desc_bus = G.tx_cursor - G.dma_offset;
+	off = (size_t)(desc_bus - (uint64_t)(uintptr_t)ring->cpu);
+	addr = f_dev_read32(ring, off);
+	ctrl = f_dev_read32(ring, off + 4u);
+	addrh = f_dev_read32(ring, off + 8u);
+	if ((ctrl & DTV_GEM_TX_USED) != 0) {
+		G.reg[DTV_GEM_TSR / 4u] &= ~DTV_GEM_TSR_TGO;
+		return;
+	}
+	buf_bus = ((uint64_t)addrh << 32) | (uint64_t)(addr & DTV_GEM_RX_ADDR_MASK);
+	buf = f_block_of_bus(buf_bus, 4u);
+	if (buf == NULL || buf != bufs) {
+		strict("transmit descriptor at +%#zx points outside the transmit buffers", off);
+		return;
+	}
+	buf_off = f_bus_off(buf, buf_bus);
+	len = ctrl & DTV_GEM_TX_LEN_MASK;
+	if (G.tx_sent_count < 4u * DTV_GEM_TX_DESCS) {
+		memcpy(G.tx_sent[G.tx_sent_count].bytes, buf->dev + buf_off, len);
+		G.tx_sent[G.tx_sent_count].len = len;
+		G.tx_sent_count++;
+	}
+	f_dev_write32(ring, off + 4u, ctrl | DTV_GEM_TX_USED);
+	G.reg[DTV_GEM_TSR / 4u] |= DTV_GEM_TSR_COMP;
+	f_set_isr(DTV_GEM_ISR_TCOMP);
+	if ((ctrl & DTV_GEM_TX_WRAP) != 0) {
+		G.tx_wraps++;
+		G.tx_cursor = ((uint64_t)G.reg[DTV_GEM_TBQPH / 4u] << 32) |
+			      G.reg[DTV_GEM_TBQP / 4u];
+	} else {
+		G.tx_cursor += DTV_GEM_DESC_BYTES;
+	}
 	G.reg[DTV_GEM_TSR / 4u] &= ~DTV_GEM_TSR_TGO;
 }
 
@@ -1531,6 +1617,8 @@ static int f_stack_tx(const uint8_t *frame, uint32_t len)
 {
 	int rc = dtv_gem_output(&G.gem, frame, len);
 
+	/* Each stack send is a separate call, not one spin loop inside the core. */
+	G.spin_since_delay_us = 0;
 	/* The GEM sends at once on the doorbell; its completion raises the line. */
 	if (f_irq_line()) {
 		f_irq_handler(&G, F_IRQ_VEC);
@@ -2151,6 +2239,117 @@ static void scenario_unmask_race(void)
 	(void)more;
 }
 
+/*
+ * A doorbell rung while the transmitter is still sending (TSR.TGO set) is ignored by the
+ * Cadence GEM.  The core must note that TSTART was written while TGO was set, wait until TGO
+ * clears, compare TBQP with tx_head, and ring TSTART again if frames remain unsent -- never
+ * leaving a queued frame stuck in the ring and never ringing when TBQP has caught up.
+ * After Pectin, commit 032a981 (MIT).
+ */
+static void scenario_missed_tstart(void)
+{
+	uint8_t frame_a[DTV_GEM_MAX_FRAME_BYTES];
+	uint8_t frame_b[DTV_GEM_MAX_FRAME_BYTES];
+	uint8_t frame_c[DTV_GEM_MAX_FRAME_BYTES];
+	uint8_t rx_frame[DTV_GEM_MAX_FRAME_BYTES];
+	struct dtv_gem_stats st;
+	uint32_t walks_before;
+	uint32_t i;
+
+	printf("== missed TSTART while TSR.TGO is set: restarted once the transmitter stops\n");
+	f_reset();
+	CHECK(f_bring_up() == DTV_GEM_OK);
+
+	/* Frame A starts transmitting and stays on the wire (TSR.TGO set). */
+	G.tx_hold_on_wire = true;
+	f_frame(frame_a, 64, 10);
+	CHECK(dtv_gem_output(&G.gem, frame_a, 64) == DTV_GEM_OK);
+	CHECK((G.reg[DTV_GEM_TSR / 4u] & DTV_GEM_TSR_TGO) != 0);
+	CHECK(G.tx_sent_count == 0);
+	CHECK(G.tx_ignored_tstarts == 0);
+	CHECK(G.gem.tx_kick_pending == false);
+
+	/* Frames B and C are queued while TGO is set: the GEM ignores both TSTARTs. */
+	f_frame(frame_b, 80, 11);
+	f_frame(frame_c, 96, 12);
+	CHECK(dtv_gem_output(&G.gem, frame_b, 80) == DTV_GEM_OK);
+	CHECK(dtv_gem_output(&G.gem, frame_c, 96) == DTV_GEM_OK);
+	CHECK(G.tx_ignored_tstarts == 2);
+	CHECK(G.gem.tx_kick_pending == true);
+	CHECK(G.tx_sent_count == 0);
+
+	/* A poll arriving while TGO is STILL set (e.g. an RX frame) must keep tx_kick_pending
+	 * and must not ring a premature TSTART. */
+	f_frame(rx_frame, 64, 99);
+	f_wire_rx(rx_frame, 64, true);
+	CHECK(G.input_count == 1);
+	CHECK(G.gem.tx_kick_pending == true);
+	CHECK(G.tx_sent_count == 0);
+	CHECK(G.gem.stats.tx_restarts == 0);
+
+	/* Frame A finishes on the wire and the GEM stops at descriptor 1 (TGO clears, TBQP
+	 * points to descriptor 1, short of tx_head == 3).  The TCOMP poll must restart TX. */
+	G.tx_hold_on_wire = false;
+	f_tx_complete_one(&G);
+	CHECK(G.tx_sent_count == 1);
+	CHECK((G.reg[DTV_GEM_TSR / 4u] & DTV_GEM_TSR_TGO) == 0);
+	CHECK(f_irq_line());
+	f_irq_handler(&G, F_IRQ_VEC);
+	f_thread_half();
+
+	CHECK(G.tx_sent_count == 3);
+	CHECK(G.tx_sent[0].len == 64 && memcmp(G.tx_sent[0].bytes, frame_a, 64) == 0);
+	CHECK(G.tx_sent[1].len == 80 && memcmp(G.tx_sent[1].bytes, frame_b, 80) == 0);
+	CHECK(G.tx_sent[2].len == 96 && memcmp(G.tx_sent[2].bytes, frame_c, 96) == 0);
+	dtv_gem_stats(&G.gem, &st);
+	CHECK(st.tx_packets == 3);
+	CHECK(st.tx_restarts == 1);
+	CHECK(G.gem.tx_free == DTV_GEM_TX_DESCS - 1u);
+	CHECK(G.gem.tx_kick_pending == false);
+
+	/* When the GEM already caught up to tx_head before stopping, no extra TSTART is rung. */
+	G.tx_busy = true;
+	f_frame(frame_a, 64, 20);
+	f_frame(frame_b, 64, 21);
+	CHECK(dtv_gem_output(&G.gem, frame_a, 64) == DTV_GEM_OK);
+	CHECK(dtv_gem_output(&G.gem, frame_b, 64) == DTV_GEM_OK);
+	CHECK(G.gem.tx_kick_pending == true);
+	G.tx_busy = false;
+	f_tx_kick(&G); /* GEM drains both frames up to tx_head and clears TGO */
+	walks_before = G.tx_walks;
+	f_irq_handler(&G, F_IRQ_VEC);
+	f_thread_half();
+	CHECK(G.tx_walks == walks_before);
+	CHECK(G.gem.stats.tx_restarts == 1);
+	CHECK(G.gem.tx_kick_pending == false);
+
+	/* Across the TX ring's WRAP boundary: Frame A at descriptor 255 (WRAP), Frame B at 0. */
+	while (G.gem.tx_head != DTV_GEM_TX_DESCS - 1u) {
+		f_frame(frame_a, 64, G.gem.tx_head);
+		CHECK(f_stack_tx(frame_a, 64) == DTV_GEM_OK);
+	}
+	i = G.tx_sent_count;
+	G.tx_hold_on_wire = true;
+	f_frame(frame_a, 70, 30);
+	CHECK(dtv_gem_output(&G.gem, frame_a, 70) == DTV_GEM_OK);
+	CHECK(G.gem.tx_head == 0u);
+	f_frame(frame_b, 74, 31);
+	CHECK(dtv_gem_output(&G.gem, frame_b, 74) == DTV_GEM_OK);
+	CHECK(G.gem.tx_head == 1u);
+	CHECK(G.gem.tx_kick_pending == true);
+	G.tx_hold_on_wire = false;
+	f_tx_complete_one(&G); /* completes desc 255 (WRAP): TBQP wraps to ring base (desc 0) */
+	CHECK(G.tx_wraps >= 1u);
+	CHECK(G.tx_sent_count == i + 1u);
+	f_irq_handler(&G, F_IRQ_VEC);
+	f_thread_half();
+	CHECK(G.tx_sent_count == i + 2u);
+	CHECK(G.tx_sent[i].len == 70 && memcmp(G.tx_sent[i].bytes, frame_a, 70) == 0);
+	CHECK(G.tx_sent[i + 1u].len == 74 && memcmp(G.tx_sent[i + 1u].bytes, frame_b, 74) == 0);
+	CHECK(G.gem.stats.tx_restarts == 2);
+	CHECK(G.gem.tx_free == DTV_GEM_TX_DESCS - 1u);
+}
+
 int main(void)
 {
 	scenario_bring_up();
@@ -2163,6 +2362,7 @@ int main(void)
 	scenario_stop_in_flight();
 	scenario_cache_rules();
 	scenario_unmask_race();
+	scenario_missed_tstart();
 
 	printf("%u checks, %u failed\n", checks, failures);
 	return failures != 0 ? 1 : 0;

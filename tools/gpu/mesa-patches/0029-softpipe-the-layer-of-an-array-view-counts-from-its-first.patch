@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Wed, 23 Dec 2026 01:31:00 -0400
+Subject: [PATCH] softpipe: the layer of an array view counts from its first
+
+A sampler view of layers 2 to 5 of an array gave layer 2 for the coordinates
+0, 1 and 2: the coordinate was clamped to the resource's layers and never moved
+by first_layer. The views of one layer, of a cube and of an array of cubes were
+right. The layer is now first_layer plus the coordinate clamped to the view, in
+the filtered fetches and in TXF.
+
+Images added first_layer already, but checked the coordinate against the
+array_size of the resource, so that a store past the end of a view landed in
+another layer or past the texture. And they refused (reads of zero, stores that
+do nothing) a 2D array viewed as a cube, a cube as a 2D array and a 2D texture
+as an array of one, which sampler_view_target promises for sampler views.
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/softpipe/sp_image.c b/src/gallium/drivers/softpipe/sp_image.c
+--- a/src/gallium/drivers/softpipe/sp_image.c
++++ b/src/gallium/drivers/softpipe/sp_image.c
+@@ -93,18 +93,28 @@
+ 
+ /*
+  * Checks if the texture target compatible with the image resource
+- * pipe target.
++ * pipe target. 2D textures, arrays of them, cubes and arrays of cubes can
++ * be viewed as one another, and so can 1D textures and arrays of them:
++ * their layers are laid out in the same way.
+  */
+ static inline bool
+ has_compat_target(unsigned pipe_target, unsigned tgsi_target)
+ {
+    switch (pipe_target) {
+    case PIPE_TEXTURE_1D:
+-      if (tgsi_target == TGSI_TEXTURE_1D)
++   case PIPE_TEXTURE_1D_ARRAY:
++      if (tgsi_target == TGSI_TEXTURE_1D ||
++          tgsi_target == TGSI_TEXTURE_1D_ARRAY)
+          return true;
+       break;
+    case PIPE_TEXTURE_2D:
+-      if (tgsi_target == TGSI_TEXTURE_2D)
++   case PIPE_TEXTURE_2D_ARRAY:
++   case PIPE_TEXTURE_CUBE:
++   case PIPE_TEXTURE_CUBE_ARRAY:
++      if (tgsi_target == TGSI_TEXTURE_2D ||
++          tgsi_target == TGSI_TEXTURE_2D_ARRAY ||
++          tgsi_target == TGSI_TEXTURE_CUBE ||
++          tgsi_target == TGSI_TEXTURE_CUBE_ARRAY)
+          return true;
+       break;
+    case PIPE_TEXTURE_RECT:
+@@ -116,27 +126,6 @@
+           tgsi_target == TGSI_TEXTURE_2D)
+          return true;
+       break;
+-   case PIPE_TEXTURE_CUBE:
+-      if (tgsi_target == TGSI_TEXTURE_CUBE ||
+-          tgsi_target == TGSI_TEXTURE_2D)
+-         return true;
+-      break;
+-   case PIPE_TEXTURE_1D_ARRAY:
+-      if (tgsi_target == TGSI_TEXTURE_1D ||
+-          tgsi_target == TGSI_TEXTURE_1D_ARRAY)
+-         return true;
+-      break;
+-   case PIPE_TEXTURE_2D_ARRAY:
+-      if (tgsi_target == TGSI_TEXTURE_2D ||
+-          tgsi_target == TGSI_TEXTURE_2D_ARRAY)
+-         return true;
+-      break;
+-   case PIPE_TEXTURE_CUBE_ARRAY:
+-      if (tgsi_target == TGSI_TEXTURE_CUBE ||
+-          tgsi_target == TGSI_TEXTURE_CUBE_ARRAY ||
+-          tgsi_target == TGSI_TEXTURE_2D)
+-         return true;
+-      break;
+    case PIPE_BUFFER:
+       return (tgsi_target == TGSI_TEXTURE_BUFFER);
+    }
+@@ -173,7 +162,7 @@
+       if (spr->base.target == PIPE_TEXTURE_3D)
+          *depth = u_minify(spr->base.depth0, level);
+       else
+-         *depth = spr->base.array_size;
++         *depth = iview->u.tex.last_layer - iview->u.tex.first_layer + 1;
+ 
+       /* Make sure the resource and view have compatible formats */
+       if (util_format_get_blocksize(pformat) >
+diff --git a/src/gallium/drivers/softpipe/sp_tex_sample.c b/src/gallium/drivers/softpipe/sp_tex_sample.c
+--- a/src/gallium/drivers/softpipe/sp_tex_sample.c
++++ b/src/gallium/drivers/softpipe/sp_tex_sample.c
+@@ -490,12 +490,13 @@
+ 
+ /**
+  * Do coordinate to array index conversion.  For array textures.
++ * The coordinate counts from the view's first layer.
+  */
+ static inline int
+ coord_to_layer(float coord, unsigned first_layer, unsigned last_layer)
+ {
+    const int c = util_ifloor(coord + 0.5F);
+-   return CLAMP(c, (int)first_layer, (int)last_layer);
++   return (int)first_layer + CLAMP(c, 0, (int)(last_layer - first_layer));
+ }
+ 
+ static void
+@@ -3409,8 +3410,10 @@
+    case PIPE_TEXTURE_1D_ARRAY:
+       for (j = 0; j < TGSI_QUAD_SIZE; j++) {
+          const int x = CLAMP(v_i[j] + offset[0], 0, width - 1);
+-         const int y = CLAMP(v_j[j], sp_sview->base.u.tex.first_layer,
+-                             sp_sview->base.u.tex.last_layer);
++         const int y = sp_sview->base.u.tex.first_layer +
++                       CLAMP(v_j[j], 0,
++                             (int)sp_sview->base.u.tex.last_layer -
++                             (int)sp_sview->base.u.tex.first_layer);
+          tx = get_texel_2d_no_border(sp_sview, addr, x, y);
+          for (c = 0; c < 4; c++) {
+             rgba[c][j] = tx[c];
+@@ -3433,8 +3436,10 @@
+       for (j = 0; j < TGSI_QUAD_SIZE; j++) {
+          const int x = CLAMP(v_i[j] + offset[0], 0, width - 1);
+          const int y = CLAMP(v_j[j] + offset[1], 0, height - 1);
+-         const int layer = CLAMP(v_k[j], sp_sview->base.u.tex.first_layer,
+-                                 sp_sview->base.u.tex.last_layer);
++         const int layer = sp_sview->base.u.tex.first_layer +
++                           CLAMP(v_k[j], 0,
++                                 (int)sp_sview->base.u.tex.last_layer -
++                                 (int)sp_sview->base.u.tex.first_layer);
+          tx = get_texel_3d_no_border(sp_sview, addr, x, y, layer);
+          for (c = 0; c < 4; c++) {
+             rgba[c][j] = tx[c];

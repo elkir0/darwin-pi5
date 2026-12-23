@@ -22,6 +22,9 @@
  * by more than a third, is left out: a picture is never larger than the output here.  The
  * background bit is P/hdmi_kms_bcm2712.cpp:148, 482.
  *
+ * The ring of screen buffers (dtv_hvs_ring_set) is that plane left unscaled, from the same eight
+ * words: one list of ten words for each buffer, and a flip is one write of LPTRS.
+ *
  * The list memory belongs to the firmware as much as the registers do.  A word of it that a
  * list of the firmware's reaches is never written here: the copy of the flip test goes after
  * the last of them, and only once every one of them has been walked to its END word.
@@ -126,6 +129,7 @@
 #define DTV_HVS_WAIT_POLL_MS 1u	   /* the counter is read once a millisecond (P/: 2716) */
 #define DTV_HVS_FRAMES_TAKEN 2u	   /* two steps of the counter mean taken (P/: 2613) */
 #define DTV_HVS_FRCNT_MOD 64u	   /* the counter is six bits (P/: 2613) */
+#define DTV_HVS_RING_ALIGN 0x1000u /* the buffers of the ring are aligned on a page (the brief) */
 /* clang-format on */
 
 /* ---- The registers, through the ops --------------------------------------------------------- */
@@ -386,6 +390,13 @@ bool dtv_hvs_free_word(uint32_t *first_free, const struct dtv_hvs_ops *ops, void
 	return *first_free <= DTV_HVS_DLIST_WORDS - DTV_HVS_COPY_WORDS;
 }
 
+/* Arm `list`: one write, of LPTRS, which the HVS takes at the start of its next frame. */
+static void arm_list(const struct dtv_hvs_ops *ops, void *ctx, uint32_t layout, uint32_t channel,
+		     uint32_t list)
+{
+	wr(ops, ctx, lptrs_of(layout, channel), list & DTV_HVS_LIST_MASK);
+}
+
 /*
  * Arm `list` in LPTRS and wait for the HVS to take it: the frame counter must step twice
  * since the arm, at most wait_ms (P/ display_bcm2712.cpp:227-230, 2583-2613).  The counter is
@@ -395,12 +406,11 @@ bool dtv_hvs_free_word(uint32_t *first_free, const struct dtv_hvs_ops *ops, void
 static void arm_and_wait(struct dtv_hvs_arm *a, const struct dtv_hvs_ops *ops, void *ctx,
 			 uint32_t layout, uint32_t channel, uint32_t list, uint32_t wait_ms)
 {
-	uint32_t lptrs = lptrs_of(layout, channel);
 	uint32_t waited = 0u;
 
 	memset(a, 0, sizeof(*a));
 	a->list = list;
-	wr(ops, ctx, lptrs, list & DTV_HVS_LIST_MASK);
+	arm_list(ops, ctx, layout, channel, list);
 	a->frcnt0 = frcnt_of(rd(ops, ctx, status_of(layout, channel)));
 	for (;;) {
 		a->frcnt1 = frcnt_of(rd(ops, ctx, status_of(layout, channel)));
@@ -607,7 +617,8 @@ uint32_t dtv_hvs_filter_word(uint32_t i)
 }
 
 /* The scaler's word of one axis: the step in 16.16, even, and the phase that spreads what the
- * step's rounding lost (P/hvs_plane.hpp:45-52, 109-111).  in <= out <= 4096. */
+ * step's rounding lost (P/hvs_plane.hpp:45-52, 109-111).  in, out in 1..4096 and 2 * in <= 3 * out
+ * (shrunk by at most a third, so the step fits in bits 24:8 without a trapezoid filter). */
 static uint32_t ppf_word(uint32_t in, uint32_t out)
 {
 	uint32_t step = ((in << 16) / out) & ~1u;
@@ -616,20 +627,30 @@ static uint32_t ppf_word(uint32_t in, uint32_t out)
 	return DTV_HVS_PPF_ON | (step << 8) | ((lost - 32u) & 127u);
 }
 
-uint32_t dtv_hvs_build_scaled(uint32_t words[DTV_HVS_SCALED_MAX], const uint32_t base[8],
-			      uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h,
-			      uint32_t lines, uint32_t filter)
+uint32_t dtv_hvs_build_scaled_rect(uint32_t words[DTV_HVS_SCALED_MAX], const uint32_t base[8],
+				   uint32_t src_w, uint32_t src_h, const struct dtv_hvs_place *dst,
+				   uint32_t out_w, uint32_t out_h, uint32_t lines, uint32_t filter)
 {
-	struct dtv_hvs_place at;
 	uint32_t n = 0u;
 	uint32_t i, mode;
 	bool h, v;
 
-	if (!dtv_hvs_place(&at, src_w, src_h, out_w, out_h)) {
+	if (dst == NULL || src_w == 0u || src_h == 0u || out_w == 0u || out_h == 0u ||
+	    out_w > DTV_HVS_AXIS_MAX || out_h > DTV_HVS_AXIS_MAX || src_w > out_w ||
+	    src_h > out_h || dst->width == 0u || dst->height == 0u || dst->x > out_w ||
+	    dst->width > out_w - dst->x || dst->y > out_h || dst->height > out_h - dst->y) {
 		return 0u;
 	}
-	h = src_w != at.width;
-	v = src_h != at.height;
+	/* The polyphase filter handles upscaling and downscaling by at most a third (a steeper
+	 * shrink needs Pectin's trapezoid filter, which is not built here). */
+	if (src_w * 2u > dst->width * 3u || src_h * 2u > dst->height * 3u) {
+		return 0u;
+	}
+	h = src_w != dst->width;
+	v = src_h != dst->height;
+	if ((h || v) && (filter > DTV_HVS_DLIST_WORDS - DTV_HVS_FILTER_WORDS)) {
+		return 0u;
+	}
 	words[n++] = base[0] & ~(DTV_HVS_W_UNITY | DTV_HVS_W_SCL_MASK | DTV_HVS_NEXT_MASK);
 	if (h || v) {
 		mode = h && v ? DTV_HVS_SCL_HPPF_VPPF : (h ? DTV_HVS_SCL_HPPF : DTV_HVS_SCL_VPPF);
@@ -637,10 +658,10 @@ uint32_t dtv_hvs_build_scaled(uint32_t words[DTV_HVS_SCALED_MAX], const uint32_t
 	} else {
 		words[0] |= DTV_HVS_W_UNITY;
 	}
-	words[n++] = (at.y << 16) | at.x;
+	words[n++] = (dst->y << 16) | dst->x;
 	words[n++] = base[2]; /* the alpha, whose place differs between C0 and D0: kept */
 	if (h || v) {
-		words[n++] = ((at.height - 1u) << 16) | (at.width - 1u);
+		words[n++] = ((dst->height - 1u) << 16) | (dst->width - 1u);
 	}
 	words[n++] = ((src_h - 1u) << 16) | (src_w - 1u);
 	words[n++] = DTV_HVS_CONTEXT;
@@ -651,10 +672,10 @@ uint32_t dtv_hvs_build_scaled(uint32_t words[DTV_HVS_SCALED_MAX], const uint32_t
 		words[n++] = lines;
 	}
 	if (h) {
-		words[n++] = ppf_word(src_w, at.width);
+		words[n++] = ppf_word(src_w, dst->width);
 	}
 	if (v) {
-		words[n++] = ppf_word(src_h, at.height);
+		words[n++] = ppf_word(src_h, dst->height);
 		words[n++] = DTV_HVS_CONTEXT;
 	}
 	if (h || v) {
@@ -668,20 +689,61 @@ uint32_t dtv_hvs_build_scaled(uint32_t words[DTV_HVS_SCALED_MAX], const uint32_t
 	return n;
 }
 
-static bool ours_list(uint32_t list)
+uint32_t dtv_hvs_build_scaled(uint32_t words[DTV_HVS_SCALED_MAX], const uint32_t base[8],
+			      uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h,
+			      uint32_t lines, uint32_t filter)
 {
-	return list == DTV_HVS_SCALED_LIST0 || list == DTV_HVS_SCALED_LIST1;
+	struct dtv_hvs_place at;
+
+	if (!dtv_hvs_place(&at, src_w, src_h, out_w, out_h)) {
+		return 0u;
+	}
+	return dtv_hvs_build_scaled_rect(words, base, src_w, src_h, &at, out_w, out_h, lines,
+					 filter);
+}
+
+/* The list of the ring's buffer i. */
+static uint32_t ring_list(uint32_t i)
+{
+	return DTV_HVS_RING_LIST0 + i * DTV_HVS_RING_STRIDE;
 }
 
 /*
- * Whether the words [DTV_HVS_SCALED_LIST0, DTV_HVS_SCALED_END) are nobody's: every list that is
- * running or armed on any channel is walked, ours apart (Pectin's secondary_cursor_slots_free,
- * P/display_bcm2712.cpp:2990-3019).
+ * The ring buffer whose list is `list`: one of the scaler's, below its count, or
+ * DTV_HVS_RING_NONE.  It is ours on the scaler's channel only, which the callers know: they
+ * read that channel's registers, or walk the others' lists.
  */
-static bool scaled_words_free(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops,
-			      void *ctx)
+static uint32_t ring_index(uint32_t list, const struct dtv_hvs_scaler *sc)
 {
-	uint32_t channel, h, end;
+	uint32_t i;
+
+	if (list < DTV_HVS_RING_LIST0 ||
+	    list >= DTV_HVS_RING_LIST0 + DTV_HVS_RING_MAX * DTV_HVS_RING_STRIDE) {
+		return DTV_HVS_RING_NONE;
+	}
+	i = (list - DTV_HVS_RING_LIST0) / DTV_HVS_RING_STRIDE;
+	if (ring_list(i) != list || i >= sc->ring) {
+		return DTV_HVS_RING_NONE;
+	}
+	return i;
+}
+
+/* A list of ours: one of the two scaled ones, or one of the ring's. */
+static bool ours_list(uint32_t list, const struct dtv_hvs_scaler *sc)
+{
+	return list == DTV_HVS_SCALED_LIST0 || list == DTV_HVS_SCALED_LIST1 ||
+	       ring_index(list, sc) != DTV_HVS_RING_NONE;
+}
+
+/*
+ * Whether the words [first, end) are nobody's: every list that is running or armed on any
+ * channel is walked, ours apart (Pectin's secondary_cursor_slots_free, P/
+ * display_bcm2712.cpp:2990-3019).
+ */
+static bool words_free(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, void *ctx,
+		       uint32_t first, uint32_t end)
+{
+	uint32_t channel, h, e;
 
 	for (channel = 0u; channel < DTV_HVS_CHANNELS; channel++) {
 		uint32_t heads[2];
@@ -689,11 +751,10 @@ static bool scaled_words_free(const struct dtv_hvs_scaler *sc, const struct dtv_
 		heads[0] = rd(ops, ctx, dl_of(sc->layout, channel)) & DTV_HVS_LIST_MASK;
 		heads[1] = rd(ops, ctx, lptrs_of(sc->layout, channel)) & DTV_HVS_LIST_MASK;
 		for (h = 0u; h < 2u; h++) {
-			if (channel == sc->channel && ours_list(heads[h])) {
+			if (channel == sc->channel && ours_list(heads[h], sc)) {
 				continue;
 			}
-			if (!walk_list(&end, ops, ctx, heads[h]) ||
-			    (heads[h] < DTV_HVS_SCALED_END && end >= DTV_HVS_SCALED_LIST0)) {
+			if (!walk_list(&e, ops, ctx, heads[h]) || (heads[h] < end && e >= first)) {
 				return false;
 			}
 		}
@@ -708,10 +769,12 @@ static const char *scaler_find(struct dtv_hvs_scaler *sc, const struct dtv_hvs_o
 {
 	struct dtv_hvs_snapshot s;
 	uint32_t channel, i;
-	bool bars = sc->bars; /* a background bit of ours stays ours to clear */
+	bool bars = sc->bars;	  /* a background bit of ours stays ours to clear */
+	uint32_t ring = sc->ring; /* and a ring of ours stays its callers' to drop */
 
 	memset(sc, 0, sizeof(*sc));
 	sc->bars = bars;
+	sc->ring = ring;
 	sc->layout = dtv_hvs_identify(ops, ctx);
 	if (sc->layout == 0u) {
 		return "the HVS is of neither layout";
@@ -777,10 +840,11 @@ static void set_bars(struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, v
 	sc->bars = on;
 }
 
-enum dtv_hvs_scale_result dtv_hvs_scale(struct dtv_hvs_scale *out, struct dtv_hvs_scaler *sc,
-					const struct dtv_hvs_ops *ops, void *ctx, uint64_t address,
-					uint32_t pitch, uint32_t src_w, uint32_t src_h,
-					uint32_t wait_ms)
+enum dtv_hvs_scale_result dtv_hvs_scale_rect(struct dtv_hvs_scale *out, struct dtv_hvs_scaler *sc,
+					     const struct dtv_hvs_ops *ops, void *ctx,
+					     uint64_t address, uint32_t pitch, uint32_t src_w,
+					     uint32_t src_h, const struct dtv_hvs_place *dst,
+					     uint32_t wait_ms)
 {
 	uint32_t words[DTV_HVS_SCALED_MAX];
 	uint32_t filter[DTV_HVS_FILTER_WORDS];
@@ -797,28 +861,52 @@ enum dtv_hvs_scale_result dtv_hvs_scale(struct dtv_hvs_scale *out, struct dtv_hv
 	if (sc->ready) {
 		out->from = rd(ops, ctx, dl_of(sc->layout, sc->channel)) & DTV_HVS_LIST_MASK;
 	}
-	if (!sc->ready || (out->from != sc->original && !ours_list(out->from))) {
-		/* The first call, or the firmware moved to another list meanwhile. */
+	if (!sc->ready || (out->from != sc->original && !ours_list(out->from, sc))) {
+		/*
+		 * The first call, or the firmware moved to another list meanwhile: the channel is
+		 * looked for anew, and a ring of ours, built from the former list, is lost.
+		 */
 		out->why = scaler_find(sc, ops, ctx, address, pitch);
 		if (out->why != NULL) {
 			return out->result;
 		}
+		sc->ring = 0u;
 		out->from = sc->original;
 	}
 	out->channel = sc->channel;
-	native = (src_w == 0u && src_h == 0u) || (src_w == sc->out_w && src_h == sc->out_h);
-	if (native) {
-		src_w = sc->out_w;
-		src_h = sc->out_h;
-	}
-	if (!dtv_hvs_place(&out->place, src_w, src_h, sc->out_w, sc->out_h)) {
-		out->why = "the picture is empty, or larger than the output";
-		return out->result;
+	if (dst == NULL) {
+		native = (src_w == 0u && src_h == 0u) || (src_w == sc->out_w && src_h == sc->out_h);
+		if (native) {
+			src_w = sc->out_w;
+			src_h = sc->out_h;
+		}
+		if (!dtv_hvs_place(&out->place, src_w, src_h, sc->out_w, sc->out_h)) {
+			out->why = "the picture is empty, or larger than the output";
+			return out->result;
+		}
+	} else {
+		if (src_w == 0u || src_h == 0u || src_w > sc->out_w || src_h > sc->out_h) {
+			out->why = "the picture is empty, or larger than the output";
+			return out->result;
+		}
+		if (dst->width == 0u || dst->height == 0u || dst->x > sc->out_w ||
+		    dst->width > sc->out_w - dst->x || dst->y > sc->out_h ||
+		    dst->height > sc->out_h - dst->y) {
+			out->why = "the destination rectangle is empty, or outside the output";
+			return out->result;
+		}
+		if (src_w * 2u > dst->width * 3u || src_h * 2u > dst->height * 3u) {
+			out->why = "the scale factor is past the polyphase filter's limit";
+			return out->result;
+		}
+		out->place = *dst;
+		native = src_w == sc->out_w && src_h == sc->out_h && dst->x == 0u && dst->y == 0u &&
+			 dst->width == sc->out_w && dst->height == sc->out_h;
 	}
 	armed = rd(ops, ctx, lptrs_of(sc->layout, sc->channel)) & DTV_HVS_LIST_MASK;
 	target = sc->original;
 	if (!native) {
-		if (!scaled_words_free(sc, ops, ctx)) {
+		if (!words_free(sc, ops, ctx, DTV_HVS_SCALED_LIST0, DTV_HVS_SCALED_END)) {
 			out->why = "the list memory of the scaled lists is not known to be free";
 			return out->result;
 		}
@@ -831,10 +919,15 @@ enum dtv_hvs_scale_result dtv_hvs_scale(struct dtv_hvs_scale *out, struct dtv_hv
 			out->why = "both scaled lists are in use";
 			return out->result;
 		}
-		count =
-		    dtv_hvs_build_scaled(words, sc->base, src_w, src_h, sc->out_w, sc->out_h,
-					 sc->channel * DTV_HVS_PORT_LINES, DTV_HVS_SCALED_FILTER);
-		need_bars = out->place.width != sc->out_w || out->place.height != sc->out_h;
+		count = dtv_hvs_build_scaled_rect(
+		    words, sc->base, src_w, src_h, &out->place, sc->out_w, sc->out_h,
+		    sc->channel * DTV_HVS_PORT_LINES, DTV_HVS_SCALED_FILTER);
+		if (count == 0u) {
+			out->why = "the scaled plane could not be built";
+			return out->result;
+		}
+		need_bars = out->place.x != 0u || out->place.y != 0u ||
+			    out->place.width != sc->out_w || out->place.height != sc->out_h;
 	}
 
 	/* --- The words, then the arm ------------------------------------------------------------
@@ -870,4 +963,172 @@ enum dtv_hvs_scale_result dtv_hvs_scale(struct dtv_hvs_scale *out, struct dtv_hv
 	}
 	out->ctrl1 = rd(ops, ctx, ctrl1_off);
 	return out->result;
+}
+
+enum dtv_hvs_scale_result dtv_hvs_scale(struct dtv_hvs_scale *out, struct dtv_hvs_scaler *sc,
+					const struct dtv_hvs_ops *ops, void *ctx, uint64_t address,
+					uint32_t pitch, uint32_t src_w, uint32_t src_h,
+					uint32_t wait_ms)
+{
+	return dtv_hvs_scale_rect(out, sc, ops, ctx, address, pitch, src_w, src_h, NULL, wait_ms);
+}
+
+/* ---- The ring of screen buffers -------------------------------------------------------------- */
+
+/* Whether the scaler has a ring to act on. */
+static bool has_ring(const struct dtv_hvs_scaler *sc)
+{
+	return sc->ready && sc->ring != 0u;
+}
+
+const char *dtv_hvs_ring_set(struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, void *ctx,
+			     uint64_t frame, uint32_t pitch, const uint64_t *address,
+			     uint32_t count)
+{
+	uint32_t words[DTV_HVS_SCALED_MAX];
+	const char *why;
+	uint32_t from = DTV_HVS_RING_NONE;
+	uint32_t i, j, n, w, h;
+
+	/* --- Every doubt is settled before the first write --------------------------------------
+	 */
+
+	if (count < 2u || count > DTV_HVS_RING_MAX) {
+		return "the ring takes 2 to 3 buffers";
+	}
+	if (address == NULL) {
+		return "no address was given";
+	}
+	for (i = 0u; i < count; i++) {
+		if (address[i] == 0u) {
+			return "an address is zero";
+		}
+		if (address[i] > ((DTV_HVS_ADDRESS_MAX << 32) | 0xffffffffull)) {
+			return "an address does not fit in 40 bits";
+		}
+		if ((address[i] & (DTV_HVS_RING_ALIGN - 1u)) != 0u) {
+			return "an address is not aligned on 4096 bytes";
+		}
+		if (address[i] == frame) {
+			return "a buffer is the console's frame itself";
+		}
+		for (j = 0u; j < i; j++) {
+			if (address[j] == address[i]) {
+				return "twice the same address";
+			}
+		}
+	}
+	if (sc->ready) {
+		from = rd(ops, ctx, dl_of(sc->layout, sc->channel)) & DTV_HVS_LIST_MASK;
+	}
+	if (!sc->ready || (from != sc->original && !ours_list(from, sc))) {
+		/* As dtv_hvs_scale() finds it: the first call, or the firmware moved on meanwhile,
+		 * and a ring built from the former list is lost. */
+		why = scaler_find(sc, ops, ctx, frame, pitch);
+		if (why != NULL) {
+			return why;
+		}
+		sc->ring = 0u;
+	}
+	if (sc->ring != 0u) {
+		return "a ring is written already";
+	}
+	/* The plane unscaled: a source of the output's own size needs no scaler word. */
+	w = sc->out_w;
+	h = sc->out_h;
+	n = dtv_hvs_build_scaled(words, sc->base, w, h, w, h, 0u, 0u);
+	if (n != DTV_HVS_COPY_WORDS) {
+		return "the ring's lists are not ten words";
+	}
+	if (!words_free(sc, ops, ctx, DTV_HVS_RING_LIST0,
+			DTV_HVS_RING_LIST0 + count * DTV_HVS_RING_STRIDE)) {
+		return "the list memory of the ring is not known to be free";
+	}
+
+	/* --- The lists, each read back as it is written ------------------------------------------
+	 */
+
+	for (i = 0u; i < count; i++) {
+		words[DTV_HVS_W_PTR0] = (sc->base[DTV_HVS_W_PTR0] & ~DTV_HVS_PTR0_ADDR_MASK) |
+					(uint32_t)(address[i] >> 32);
+		words[DTV_HVS_W_PTR1] = (uint32_t)address[i];
+		put_words(ops, ctx, ring_list(i), words, n);
+		for (j = 0u; j < n; j++) {
+			if (rd(ops, ctx, dlist_of(ring_list(i) + j)) != words[j]) {
+				return "a word of the ring's lists did not read back";
+			}
+		}
+	}
+	sc->ring = count;
+	return NULL;
+}
+
+uint32_t dtv_hvs_ring_free(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops,
+			   void *ctx)
+{
+	uint32_t armed, running, i;
+
+	if (!has_ring(sc)) {
+		return DTV_HVS_RING_NONE;
+	}
+	/*
+	 * LPTRS is read first and DL second.  LPTRS is written by us alone: its value cannot move
+	 * under this call, and it is what the next frame start latches into DL.  So a frame that
+	 * starts between the two readings makes DL name the armed list, and the buffer DL named
+	 * before is then already really free, the HVS having left it; without such a frame it is
+	 * believed free a call later at the earliest.  Either way, the two values read are every
+	 * list the HVS can scan from now on, so no buffer it scans is ever returned.
+	 */
+	armed = rd(ops, ctx, lptrs_of(sc->layout, sc->channel));
+	running = rd(ops, ctx, dl_of(sc->layout, sc->channel));
+	if (armed == DTV_HVS_RING_NONE || running == DTV_HVS_RING_NONE) {
+		return DTV_HVS_RING_NONE; /* a register that did not answer */
+	}
+	armed &= DTV_HVS_LIST_MASK;
+	running &= DTV_HVS_LIST_MASK;
+	if (running != sc->original && !ours_list(running, sc)) {
+		return DTV_HVS_RING_NONE; /* the firmware moved on */
+	}
+	for (i = 0u; i < sc->ring && i < DTV_HVS_RING_MAX; i++) {
+		if (ring_list(i) != armed && ring_list(i) != running) {
+			return i;
+		}
+	}
+	return DTV_HVS_RING_NONE;
+}
+
+bool dtv_hvs_ring_arm(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, void *ctx,
+		      uint32_t i)
+{
+	uint32_t running;
+
+	if (!has_ring(sc) || i >= sc->ring || i >= DTV_HVS_RING_MAX) {
+		return false;
+	}
+	running = rd(ops, ctx, dl_of(sc->layout, sc->channel)) & DTV_HVS_LIST_MASK;
+	if (running != sc->original && !ours_list(running, sc)) {
+		return false; /* the firmware moved on */
+	}
+	arm_list(ops, ctx, sc->layout, sc->channel, ring_list(i));
+	return true;
+}
+
+uint32_t dtv_hvs_ring_running(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops,
+			      void *ctx)
+{
+	uint32_t running;
+
+	if (!has_ring(sc)) {
+		return DTV_HVS_RING_NONE;
+	}
+	running = rd(ops, ctx, dl_of(sc->layout, sc->channel)) & DTV_HVS_LIST_MASK;
+	return ring_index(running, sc);
+}
+
+void dtv_hvs_ring_home(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, void *ctx)
+{
+	if (!has_ring(sc)) {
+		return;
+	}
+	arm_list(ops, ctx, sc->layout, sc->channel, sc->original);
 }

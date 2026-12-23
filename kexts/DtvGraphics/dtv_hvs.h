@@ -212,10 +212,22 @@ uint32_t dtv_hvs_build_scaled(uint32_t words[DTV_HVS_SCALED_MAX], const uint32_t
 			      uint32_t src_w, uint32_t src_h, uint32_t out_w, uint32_t out_h,
 			      uint32_t lines, uint32_t filter);
 
+/*
+ * The same scaled plane placed in a given destination rectangle `dst` of an out_w x out_h output
+ * (for Underscan, where the whole surface is shrunk into a centred rectangle with black around
+ * it).  The polyphase filter shrinks by at most a third in each direction (no trapezoid filter).
+ * Returns the number of words, both END words included, or 0 on any invalid size, position,
+ * scale factor or filter address.
+ */
+uint32_t dtv_hvs_build_scaled_rect(uint32_t words[DTV_HVS_SCALED_MAX], const uint32_t base[8],
+				   uint32_t src_w, uint32_t src_h, const struct dtv_hvs_place *dst,
+				   uint32_t out_w, uint32_t out_h, uint32_t lines, uint32_t filter);
+
 /* What is kept between two calls: zeroed by the caller once, then the core's own. */
 struct dtv_hvs_scaler {
 	bool ready;	   /* the channel of the frame was found; the rest is to be believed */
 	bool bars;	   /* CTRL1's background bit was set by us, and is ours to clear */
+	uint32_t ring;	   /* the ring's lists that are written (2..DTV_HVS_RING_MAX); 0: no ring */
 	uint32_t layout;   /* DTV_HVS_ID_C0 or DTV_HVS_ID_D0 */
 	uint32_t channel;  /* the channel that scans the frame */
 	uint32_t original; /* the firmware's list */
@@ -262,6 +274,58 @@ enum dtv_hvs_scale_result dtv_hvs_scale(struct dtv_hvs_scale *out, struct dtv_hv
 					const struct dtv_hvs_ops *ops, void *ctx, uint64_t address,
 					uint32_t pitch, uint32_t src_w, uint32_t src_h,
 					uint32_t wait_ms);
+
+/*
+ * The same, with an explicit destination rectangle `dst` on the output (the rest filled black via
+ * CTRL1's background bit).  NULL `dst` behaves as dtv_hvs_scale().  A full-output `dst` with a
+ * full-output source is the firmware's own list again.
+ */
+enum dtv_hvs_scale_result dtv_hvs_scale_rect(struct dtv_hvs_scale *out, struct dtv_hvs_scaler *sc,
+					     const struct dtv_hvs_ops *ops, void *ctx,
+					     uint64_t address, uint32_t pitch, uint32_t src_w,
+					     uint32_t src_h, const struct dtv_hvs_place *dst,
+					     uint32_t wait_ms);
+
+/* ---- The ring of screen buffers ------------------------------------------------------------ */
+
+/*
+ * Buffers of our own, each with its display list written once: a flip is then one write, of
+ * LPTRS, which the HVS takes at the start of its next frame.  DL names the list the HVS runs now,
+ * so a buffer is free when neither DL nor LPTRS names its list.  The lists sit after the scaler's,
+ * past its filter; DTV_HVS_RING_NONE names no buffer.
+ */
+#define DTV_HVS_RING_MAX 3u
+#define DTV_HVS_RING_LIST0 0x6a0u /* after the scaler's filter, which ends at 0x69b */
+#define DTV_HVS_RING_STRIDE 0x10u /* list i is at LIST0 + i * STRIDE; each is 10 words */
+#define DTV_HVS_RING_NONE 0xffffffffu
+
+/*
+ * Write the lists of count buffers (2 at least, DTV_HVS_RING_MAX at most) of the frame's own
+ * size and pitch.  NULL, or why not (then NOTHING was written and there is no ring).  The
+ * channel must run the firmware's own list (or one of ours) of the console's frame `frame`, as
+ * dtv_hvs_scale() finds it.
+ */
+const char *dtv_hvs_ring_set(struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, void *ctx,
+			     uint64_t frame, uint32_t pitch, const uint64_t *address,
+			     uint32_t count);
+/* A buffer the HVS neither runs nor has armed, or DTV_HVS_RING_NONE. */
+uint32_t dtv_hvs_ring_free(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops,
+			   void *ctx);
+/*
+ * Arm buffer i: one write, of LPTRS, no wait.  False and nothing written when there is no ring,
+ * i is out of it, or the list the channel runs is neither the firmware's original nor one of
+ * ours (the firmware moved).
+ */
+bool dtv_hvs_ring_arm(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, void *ctx,
+		      uint32_t i);
+/* The buffer whose list the HVS runs now, or DTV_HVS_RING_NONE. */
+uint32_t dtv_hvs_ring_running(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops,
+			      void *ctx);
+/*
+ * The firmware's own list armed again: one write, no wait, no log.
+ * Nothing without a ring.
+ */
+void dtv_hvs_ring_home(const struct dtv_hvs_scaler *sc, const struct dtv_hvs_ops *ops, void *ctx);
 
 #if defined(__cplusplus)
 }

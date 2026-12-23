@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000226 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 20:03:41 -0400
+Subject: [PATCH] iokit: the caches of a surface the GPU imports, above the
+ first GiB (macOS route)
+
+The import of an IOSurface asks whether every page of it is RAM the kernel
+manages, and only then are the processor's caches cleaned before a GPU job and
+invalidated after it.  pmap_valid_page() takes the kernel's page numbers, of
+16 KiB, and was given the GPU's, of 4 KiB: a page above the first quarter of the
+memory was taken for a device's, and its surface was never maintained.
+
+What the GPU wrote was then hidden or overwritten by lines the processor still
+held.  A program that reads its surface back saw it: icons composed by
+iconservicesagent had lines of zeros, 8 pixels of RGBA16Float each, and a test
+that fills 400 fresh surfaces read nine lines in ten as zeros (m27-hw-159, 160).
+
+Ask with the kernel's page numbers.
+---
+ iokit/Kernel/arm/DtvV3D.cpp   | 16 ++++++++++------
+ iokit/Kernel/arm/dtv_v3d_hw.c | 12 ++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.h |  8 ++++++++
+ 3 files changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 2f33a93..5f643e5 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -382,6 +382,12 @@ extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
+  */
+ extern "C" boolean_t pmap_valid_page(uint32_t pn);
+ 
++static bool
++dtv_v3d_managed_page(uint32_t page)
++{
++	return pmap_valid_page(page) != 0;
++}
++
+ /*
+  * bsd/kern/kern_memorystatus.c (sys/kern_memorystatus_xnu.h, not on this component's
+  * include paths): the pages the VM could give now, those free and those of files it can
+@@ -4358,13 +4364,11 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 	 * and a wrong "no" would give a corrupt picture with no message.
+ 	 * pmap_valid_page() is pa_valid(): RAM the VM manages, inside the physical
+ 	 * aperture the cache maintenance reaches (phystokv_range() panics outside it).
++	 * It takes the kernel's page numbers, of 16 KiB, and pfns are the GPU's, of 4: asked
++	 * with those it said no above the first quarter of the memory, and the icons that
++	 * iconservicesagent reads back had lines of zeros (m27-hw-159).
+ 	 */
+-	for (uint32_t i = 0; i < npages; i++) {
+-		if (!pmap_valid_page(pfns[i])) {
+-			cached = false;
+-			break;
+-		}
+-	}
++	cached = dtv_v3d_import_cached(pfns, npages, PAGE_SHIFT, dtv_v3d_managed_page);
+ 
+ 	IOLockLock(fBoLock);
+ 	existing = findAppleImportLocked(client, req->surface_id);
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index c75ced1..613f068 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -2686,6 +2686,18 @@ dtv_v3d_hw_present(struct dtv_v3d_hw *hw, const struct dtv_v3d_source_ops *ops,
+  * tests drive them directly (tests/dtv_v3d_host.c).
+  * -------------------------------------------------------------------------- */
+ 
++bool
++dtv_v3d_import_cached(const uint32_t *pfns, uint32_t npages, uint32_t kernel_page_shift,
++    bool (*managed)(uint32_t page))
++{
++	for (uint32_t i = 0; i < npages; i++) {
++		if (!managed(pfns[i] >> (kernel_page_shift - DTV_V3D_PAGE_SHIFT))) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ void
+ dtv_v3d_import_open(struct dtv_v3d_import *imp, uint32_t seed)
+ {
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 5981eef..e27547b 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -907,6 +907,14 @@ struct dtv_v3d_import {
+ 	bool     job_since; /* a job naming the surface ran since the seed was read */
+ };
+ 
++/*
++ * Whether the processor caches the memory of a surface: every page of it is RAM the kernel
++ * manages. pfns are the GPU's page numbers, of 4 KiB; managed() is asked with the kernel's,
++ * of 1 << kernel_page_shift bytes.
++ */
++bool dtv_v3d_import_cached(const uint32_t *pfns, uint32_t npages, uint32_t kernel_page_shift,
++    bool (*managed)(uint32_t page));
++
+ /* The first import of a surface: the processor may have written it before us. */
+ void dtv_v3d_import_open(struct dtv_v3d_import *imp, uint32_t seed);
+ 
+-- 
+2.52.0
+

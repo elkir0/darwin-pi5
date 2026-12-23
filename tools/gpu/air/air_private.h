@@ -382,6 +382,20 @@ bool air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsign
 bool air_argbuf_data_ptr(struct air_ctx *c, struct air_ptr *ptr);
 struct air_ptr air_ptr_add(struct air_ctx *c, struct air_ptr ptr, nir_def *bytes);
 
+/* The metadata reader (air_to_nir.c), which air_reflect.c shares. `i` is an operand of the
+ * node, and a node that is NULL or too short answers NULL, false or -1. */
+const char *md_str(const struct air_md *node, unsigned i);
+bool md_int(const struct air_md *node, unsigned i, uint64_t *out);
+int md_key(const struct air_md *node, const char *key);
+bool md_key_int(const struct air_md *node, const char *key, uint64_t *out);
+const struct air_md *md_key_node(const struct air_md *node, const char *key);
+const char *md_key_str(const struct air_md *node, const char *key);
+const struct air_named_md *named_md(const struct air_module *m, const char *name);
+/* These two may run the module's static initializers over the function constants: they read
+ * the context's m, options and mem_ctx and nothing else of it. */
+bool md_int_or_eval(struct air_ctx *c, const struct air_md *node, unsigned i, uint64_t *out);
+bool gated_off(struct air_ctx *c, const struct air_md *node);
+
 /* air.* and llvm.* calls; the result is set on the instruction by the callee */
 bool air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *name);
 /* a call of a function defined in this module, folded in by nir_inline_functions */

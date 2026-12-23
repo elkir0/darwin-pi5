@@ -1,0 +1,801 @@
+From 0000000000000000000000000000000000000233 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Wed, 23 Dec 2026 08:36:53 -0400
+Subject: [PATCH] iokit: a long compute job runs in slices, and the frames pass
+ between them (macOS route)
+
+The GPU ran one job at a time and nothing could interrupt it.  Measured in 40 runs: 72
+compute jobs of the animated wallpaper's extension lasted more than 100 ms, up to 1.6 s
+(60x68x1 workgroups of 256, 65,280 batches), 27 of the video toolbox's service up to 1.2 s,
+and one of the photo analysis ran past the two seconds and failed.  WindowServer's frames
+waited behind them: the screen stood still.
+
+The CSD begins a dispatch at any workgroup of a grid -- cfg[0..2] hold the count in bits
+31..16 and the first index in bits 15..0 --, a shader has its workgroup's index from the
+payload the hardware makes and the grid's size from a uniform, as Linux's indirect dispatch
+counts on too.  So a box of the grid run alone writes what it writes in the whole.
+
+With dtvgpu_slice=N (1 to 100 ms, and dtvgpu_queue=1) a compute job of more than 1,024
+batches runs one box at a time: whole planes, else whole rows of one, else a part of a row
+in whole supergroups.  The first slice is at most those 1,024 batches; each next one is
+sized by the time the last took towards N ms, at most four times it, one supergroup at
+least.  cfg[4] of a slice is Mesa's count for its own workgroups, by the IP revision's
+convention; cfg[3], cfg[5] and cfg[6] stay.  A job whose cfg is not what Mesa submits for
+its whole grid, or that starts at an offset, runs whole.  A slice has its own timeout.
+
+Between two slices the queue has the job again, at the head of its connection, with its
+slot and its number, and nothing of an end comes: the jobs of the others pass one each in
+turn, and a present that holds the queue; the next job of its connection, and a job that
+names a surface it names, wait for its last slice; a connection closed meanwhile drops it
+as a queued one.  Its surfaces are cleaned before the first slice and invalidated after
+the last or the failure; it is counted, logged and profiled once, and goes on with its
+next slice after a reset another job asked for.
+
+On the board with 8 ms: a WebGL picture beside long jobs goes from 28 to 50 images a second,
+its longest wait from 2.1 to 0.1 s, and the jobs take no longer.
+
+Without the argument the registers are read and written in the same order as before.
+Tests: tests/test_dtv_v3d.py, tests/test_dtv_v3d_queue.py, tests/test_dtv_v3d_driver.py.
+---
+ iokit/Kernel/arm/DtvV3D.cpp      | 189 +++++++++++++++++++++++++++++--
+ iokit/Kernel/arm/DtvV3DQueue.cpp |  31 +++--
+ iokit/Kernel/arm/DtvV3DQueue.h   |  11 +-
+ iokit/Kernel/arm/dtv_v3d_hw.c    | 166 +++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_hw.h    |  63 +++++++++++
+ iokit/Kernel/arm/dtv_v3d_queue.c |  30 +++++
+ iokit/Kernel/arm/dtv_v3d_queue.h |  23 ++++
+ 7 files changed, 491 insertions(+), 22 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index e0a6f61..21fe512 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -148,6 +148,14 @@ static bool     dtv_v3d_queue_on;
+ static uint32_t dtv_v3d_bo_key[DTV_V3D_MAX_BOS];
+ static volatile SInt32 dtv_v3d_queue_failed_logged;
+ 
++/*
++ * dtvgpu_slice=N: a compute job longer than its first slice runs in slices of about N
++ * milliseconds (struct dtv_v3d_csd_slice in dtv_v3d_hw.h, runCSD), and the jobs of the others
++ * pass between them.  0 without the argument, with a value out of 1 to 100, or without the
++ * queue: a job runs whole, as ever.  Read by the worker's thread alone.
++ */
++static uint32_t dtv_v3d_csd_slice_ms;
++
+ /*
+  * dtvfbdamage=1|2: what the jobs write in the surfaces that are shown (dtv_v3d_damage.h), under
+  * fBoLock.  dtv_v3d_bo_page is the key of the book, the first page of an Apple surface's memory,
+@@ -1285,8 +1293,10 @@ class DtvV3D : public IOService
+ 	bool               fJobKept;
+ 	uint32_t           fEarlyImports;
+ 	uint64_t           fEarlyFlushed;
++	/* One slice of a compute dispatch, or NULL: a whole one.  DTV_V3D_QUEUE_AGAIN when another
++	 * slice is to run (dtvgpu_slice=N), an errno of enum dtv_v3d_status when the job is over. */
+ 	int runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+-	    const uint32_t *handles, uint32_t count, uint64_t entry);
++	    const uint32_t *handles, uint32_t count, uint64_t entry, struct dtv_v3d_csd_slice *slice);
+ 	void resetGpu(void);
+ 	bool gpuReady(void);
+ 	void giveBack(DtvV3DUserClient *client, bool freed);
+@@ -1697,6 +1707,27 @@ DtvV3D::start(IOService *provider)
+ 		} else if (overlap == 1u) {
+ 			IOLog("dtv gpu: no overlap: dtvgpu_overlap=1 needs dtvgpu_queue=1\n");
+ 		}
++		/*
++		 * A long compute job in slices, only when asked: absent or 0, a job runs whole, as
++		 * ever.  The target is 1 to 100 ms; another value is off, and so is the argument
++		 * without the queue, which alone lets the jobs of the others pass between two slices.
++		 */
++		dtv_v3d_csd_slice_ms = 0;
++		uint32_t slice = 0;
++		PE_parse_boot_argn("dtvgpu_slice", &slice, sizeof(slice));
++		if (slice != 0u) {
++			if (slice > DTV_V3D_CSD_SLICE_MAX_MS) {
++				IOLog("dtv gpu: no slices: dtvgpu_slice=%u is not 1 to %u\n", slice,
++				    DTV_V3D_CSD_SLICE_MAX_MS);
++			} else if (!dtv_v3d_queue_on) {
++				IOLog("dtv gpu: no slices: dtvgpu_slice=%u needs dtvgpu_queue=1\n", slice);
++			} else {
++				dtv_v3d_csd_slice_ms = slice;
++				IOLog("dtv gpu: slices on (dtvgpu_slice=%u): a compute job of more than %u "
++				    "batches runs in slices of about %u ms, and the jobs of the others pass "
++				    "between them\n", slice, DTV_V3D_CSD_SLICE_FIRST, slice);
++			}
++		}
+ 	}
+ 	{
+ 		/* What the jobs write is followed only when the display asks for it (the kext
+@@ -2960,7 +2991,7 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	IOLockLock(fBoLock);
+ 	dtv_v3d_note_job(client, handles, count, NULL, 0);
+ 	IOLockUnlock(fBoLock);
+-	rc = runCSD(client, args, handles, count, entry);
++	rc = runCSD(client, args, handles, count, entry, NULL);
+ 	IOLockLock(fBoLock);
+ 	dtv_v3d_note_job(client, handles, count, NULL, 0); /* (as submitCL) */
+ 	IOLockUnlock(fBoLock);
+@@ -2970,10 +3001,98 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 	return dtv_v3d_status_to_ioreturn(rc);
+ }
+ 
+-/* As runCL, a compute dispatch. */
++/* The dispatch of a slice: the job's, with the cfg of the slice in place of its own. */
++static const struct drm_v3d_submit_csd *
++dtv_v3d_csd_piece(const struct drm_v3d_submit_csd *args, const struct dtv_v3d_csd_slice *slice,
++    struct drm_v3d_submit_csd *piece)
++{
++	*piece = *args;
++	memcpy(piece->cfg, slice->cfg, sizeof(piece->cfg));
++	return piece;
++}
++
++/*
++ * The steps of one slice of a compute job (dtvgpu_prof=1) added to those of the slices before
++ * it.  The stamps of `all` are where the job is along the time it spent on its own steps, from
++ * the entry of its first slice: each stamp of the slice moves that place on by the step it ends,
++ * so that dtv_v3d_prof_add(), which reads the steps from one stamp to the next, finds the whole
++ * job's in them, given once at its end.  For a slice that ran to its end: its stamps are in
++ * their order.
++ */
++static void
++dtv_v3d_prof_add_slice(struct dtv_v3d_prof_job *all, const struct dtv_v3d_prof_job *slice)
++{
++	const struct dtv_v3d_stage *render = &slice->hw.render;
++	const uint64_t end = render->irq != 0u ? render->irq : render->done;
++	uint64_t at;
++
++	if (all->entry == 0u) {
++		all->entry = slice->entry;
++		all->after = all->entry;
++	}
++	at = all->after;
++	all->copied = at += slice->copied - slice->entry;
++	all->locked = at += slice->locked - slice->copied;
++	all->cleaned = at += slice->cleaned - slice->locked;
++	all->hw.render.start = at += render->start - slice->cleaned;
++	all->hw.render.irq = at += end - render->start;
++	all->hw.render.done = at += slice->hw.render.done - end;
++	all->after = at += slice->after - slice->hw.render.done;
++	all->before_bytes += slice->before_bytes;
++	all->after_bytes += slice->after_bytes;
++	all->hw.no_irq += slice->hw.no_irq;
++	all->hw.csd = true;
++}
++
++/*
++ * The last slice of a cut job: its steps too, and then the time its slices did not have the GPU
++ * -- the jobs of the others, the presents, that passed between them -- is the job's wait for it,
++ * the step LOCK.  So the steps of the job cover it from its entry to its end, and those of a
++ * connection still add up to its time, whoever ran between two slices.  False: that slice did
++ * not finish on the GPU, and the job counts for nothing, as one that does not (the caller gives
++ * profJob() the slice's own job).
++ */
++static bool
++dtv_v3d_prof_end_slices(struct dtv_v3d_prof_job *all, const struct dtv_v3d_prof_job *slice)
++{
++	uint64_t between;
++	const uint64_t now = mach_absolute_time();
++
++	if (slice->hw.render.done == 0u) {
++		return false;
++	}
++	dtv_v3d_prof_add_slice(all, slice);
++	between = now > all->after ? now - all->after : 0u;
++	all->locked += between;
++	all->cleaned += between;
++	all->hw.render.start += between;
++	all->hw.render.irq += between;
++	all->hw.render.done += between;
++	all->after += between;
++	return true;
++}
++
++/*
++ * As runCL, a compute dispatch: whole, when slice is NULL (no queue, or dtvgpu_slice absent);
++ * else one slice a call.  The first call decides whether the job is cut
++ * (dtv_v3d_csd_slice_first()); a call that answers DTV_V3D_QUEUE_AGAIN has left the next slice
++ * in *slice, and the worker runs it in the job's turn (dtv_v3d_queue_again()), with the jobs of
++ * the others between.
++ *
++ * Between two slices the job is as a queued one, and nothing of its end comes early: its
++ * counters, its line, its profile, the invalidation of its imported surfaces, and what a
++ * failure does.  The imported surfaces are cleaned before the first slice alone -- nothing of
++ * another job may touch them meanwhile, as one that names a surface the job names waits for the
++ * job (the queue's keys) -- and invalidated after the last, or after the failure.  A reset that
++ * another job asks for between two slices is no concern of this one: the GPU held nothing of it
++ * then, the workgroups of its slices that ran are done and in memory, and the next slice runs
++ * the others from where the last stopped.  A slice that meets an MMU violation, or that the GPU
++ * does not finish, ends the job with it, as a whole job would; so does a GPU found blocked at the
++ * start of a slice, its surfaces left as they are.
++ */
+ int
+ DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+-    const uint32_t *handles, uint32_t count, uint64_t entry)
++    const uint32_t *handles, uint32_t count, uint64_t entry, struct dtv_v3d_csd_slice *slice)
+ {
+ 	uint32_t imports = 0;
+ 	uint32_t imports_after = 0;
+@@ -2983,9 +3102,16 @@ DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+ 	uint64_t took_us, jobs, failed;
+ 	bool reset;
+ 	bool last = false;
++	bool again = false; /* another slice is to run: nothing of the job's end */
++	const bool first = slice == NULL || slice->count == 0u;
++	bool cut = false;  /* the job was cut in slices: its end is the end of all of them */
++	bool profiled = false; /* ... and its profile is that of all of them */
+ 	char name[24];
++	char slices[40] = "";
+ 	const bool prof = dtv_v3d_hw_state.prof_on;
+ 	struct dtv_v3d_prof_job job;
++	struct drm_v3d_submit_csd piece;
++	const struct drm_v3d_submit_csd *dispatch;
+ 	uint64_t flushed = 0;
+ 	int rc;
+ 
+@@ -3008,7 +3134,7 @@ DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+ 	if (prof) {
+ 		job.locked = mach_absolute_time();
+ 	}
+-	if (count > 0) {
++	if (first && count > 0) {
+ 		flushed = flushImports(client, handles, count, &imports);
+ 		flushed += flushAppleImports(client, handles, count, &apple_imports, false);
+ 	}
+@@ -3016,10 +3142,35 @@ DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+ 		job.cleaned = mach_absolute_time();
+ 		job.before_bytes = flushed;
+ 	}
+-	rc = dtv_v3d_hw_submit_csd(&dtv_v3d_hw_state, args);
++	if (slice == NULL) {
++		dispatch = args;
++	} else if (first) {
++		dispatch = dtv_v3d_csd_slice_first(slice, &dtv_v3d_hw_state, args, dtv_v3d_csd_slice_ms,
++		    &piece);
++	} else {
++		dispatch = dtv_v3d_csd_piece(args, slice, &piece);
++	}
++	rc = dtv_v3d_hw_submit_csd(&dtv_v3d_hw_state, dispatch);
+ 	vios = dtv_v3d_hw_state.job_vios;
+ 	took_us = dtv_v3d_hw_state.csd_last_us;
+ 	reset = dtv_v3d_hw_state.reset_wanted;
++	cut = slice != NULL && slice->cut;
++	if (cut) {
++		slice->spent_us += took_us; /* a slice that failed ran too */
++	}
++	if (rc == DTV_V3D_OK && cut && dtv_v3d_csd_slice_next(slice, took_us)) {
++		again = true;
++	}
++	if (again) {
++		if (prof) {
++			job.after = mach_absolute_time();
++			job.after_bytes = 0;
++			job.hw = dtv_v3d_hw_state.prof;
++			dtv_v3d_prof_add_slice(&slice->prof, &job);
++		}
++		IOLockUnlock(fJobLock);
++		return DTV_V3D_QUEUE_AGAIN;
++	}
+ 	countJob(rc);
+ 	if (vios != 0u || reset) {
+ 		/* As submitCL: the table stays still while the violation is placed, and no
+@@ -3034,7 +3185,9 @@ DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+ 		}
+ 		IOLockUnlock(fBoLock);
+ 	}
+-	if (imports > 0) {
++	/* A slice after the first did not look at the handles: the last invalidates what the first
++	 * cleaned. */
++	if (imports > 0u || (cut && !first)) {
+ 		flushed += flushImports(client, handles, count, &imports_after);
+ 		flushed += flushAppleImports(client, handles, count, &apple_after, true);
+ 	}
+@@ -3042,6 +3195,7 @@ DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+ 		job.after = mach_absolute_time();
+ 		job.after_bytes = flushed - job.before_bytes;
+ 		job.hw = dtv_v3d_hw_state.prof;
++		profiled = cut && dtv_v3d_prof_end_slices(&slice->prof, &job);
+ 	}
+ 	jobs = ++fCsdJobs;
+ 	if (rc != DTV_V3D_OK) {
+@@ -3050,6 +3204,9 @@ DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+ 	failed = fCsdFailed;
+ 	IOLockUnlock(fJobLock);
+ 
++	if (cut) {
++		(void)snprintf(slices, sizeof(slices), ", %u slices", slice->count);
++	}
+ 	if (dtv_v3d_may_log(rc == DTV_V3D_OK ? &dtv_v3d_csd_logged : &dtv_v3d_csd_failed_logged,
+ 	    &last)) {
+ 		uint32_t wg_x = args->cfg[0] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT;
+@@ -3069,18 +3226,20 @@ DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+ 		}
+ 		dtv_v3d_job_name(client, name, (int)sizeof(name));
+ 		IOLog("dtv gpu: csd job #%llu by %s: %ux%ux%u workgroups, cfg3 0x%08x, %u batches "
+-		    "(cfg4 %u, iprev %u), shader 0x%08x uniforms 0x%08x, %u BOs: %s in %llu us, "
++		    "(cfg4 %u, iprev %u), shader 0x%08x uniforms 0x%08x, %u BOs: %s in %llu us%s, "
+ 		    "%u mmu violations (%d)%s\n", (unsigned long long)jobs, name, wg_x, wg_y, wg_z,
+ 		    args->cfg[3], dtv_v3d_hw_csd_batches(&dtv_v3d_hw_state, args->cfg[4]),
+ 		    args->cfg[4], dtv_v3d_hw_state.csd_iprev, args->cfg[5], args->cfg[6], count,
+-		    what, (unsigned long long)took_us, vios, rc, last ? " (then quiet)" : "");
++		    what, (unsigned long long)(cut ? slice->spent_us : took_us), slices, vios, rc,
++		    last ? " (then quiet)" : "");
+ 	}
+ 	if (jobs % DTV_V3D_LOG_SUBMITS_EVERY == 0) {
+ 		IOLog("dtv gpu: %llu csd jobs, %llu of them failed\n", (unsigned long long)jobs,
+ 		    (unsigned long long)failed);
+ 	}
+ 	if (prof) {
+-		profJob(client, &job);
++		/* A cut job whose last slice did not finish counts for nothing, as a whole one would. */
++		profJob(client, profiled ? &slice->prof : &job);
+ 	}
+ 	return rc;
+ }
+@@ -3135,8 +3294,15 @@ DtvV3D::queueRun(void *ctx, struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job
+ 	int rc;
+ 
+ 	rc = job->csd ?
+-	    me->runCSD(conn->client, &job->args.csd, job->handles, job->count, entry) :
++	    me->runCSD(conn->client, &job->args.csd, job->handles, job->count, entry,
++	        dtv_v3d_csd_slice_ms != 0u ? &job->slice : NULL) :
+ 	    me->runCL(conn->client, &job->args.cl, job->handles, job->count, entry);
++	if (rc == DTV_V3D_QUEUE_AGAIN) {
++		/* One slice of a compute job ran, and another is to: the job is the queue's again
++		 * (dtv_v3d_queue_again()).  What the end of a job does -- the BOs of a GPU that was
++		 * blocked given back, a failure told -- is for its last slice. */
++		return rc;
++	}
+ 	/* The GPU was blocked, and is no more.  Not with fJobLock kept: after the next job. */
+ 	if (!me->fJobKept && __atomic_load_n(&dtv_v3d_orphans, __ATOMIC_RELAXED) &&
+ 	    !__atomic_load_n(&dtv_v3d_blocked, __ATOMIC_RELAXED)) {
+@@ -3294,6 +3460,7 @@ DtvV3D::submitQueued(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *c
+ 	} else {
+ 		job->csd = true;
+ 		job->args.csd = *csd;
++		memset(&job->slice, 0, sizeof(job->slice)); /* no slice begun */
+ 	}
+ 	if (count > 0) {
+ 		const vm_size_t size = (vm_size_t)count * sizeof(uint32_t);
+diff --git a/iokit/Kernel/arm/DtvV3DQueue.cpp b/iokit/Kernel/arm/DtvV3DQueue.cpp
+index 7868b12..c324e5e 100644
+--- a/iokit/Kernel/arm/DtvV3DQueue.cpp
++++ b/iokit/Kernel/arm/DtvV3DQueue.cpp
+@@ -238,6 +238,7 @@ dtv_v3d_kq_worker(void *arg __unused, wait_result_t wait __unused)
+ 		struct dtv_v3d_kq_job *job = (struct dtv_v3d_kq_job *)picked;
+ 		struct dtv_v3d_queue_stats stats;
+ 		bool log = false;
++		bool wake = false; /* the sleepers are woken, as after the end of a job */
+ 		int status;
+ 
+ 		IOLockUnlock(fQueueLock);
+@@ -245,15 +246,29 @@ dtv_v3d_kq_worker(void *arg __unused, wait_result_t wait __unused)
+ 		    job);
+ 		IOLockLock(fQueueLock);
+ 
+-		/* Its connection may go from here on.  The job is not touched any more when its
+-		 * submitter waits for it: it frees it. */
+-		job = (struct dtv_v3d_kq_job *)dtv_v3d_queue_complete(&dtv_v3d_kq, status,
+-		    dtv_v3d_kq_now_ns());
+-		if (dtv_v3d_kq.stats.ended >= DTV_V3D_KQ_LOG_EVERY) {
+-			stats = dtv_v3d_queue_take_stats(&dtv_v3d_kq);
+-			log = true;
++		if (status == DTV_V3D_QUEUE_AGAIN) {
++			/* One slice of a compute job ran: back at the head of its connection, as a job
++			 * that has not begun, and nothing is woken, counted or freed.  The loop then
++			 * looks for a freed BO and for the job that runs before the next slice.  Unless
++			 * its connection closed meanwhile: the job is dropped, as a queued one is, to be
++			 * freed here, and the sleepers are woken. */
++			wake = picked->conn->closed;
++			job = (struct dtv_v3d_kq_job *)dtv_v3d_queue_again(&dtv_v3d_kq,
++			    dtv_v3d_kq_now_ns());
++		} else {
++			/* Its connection may go from here on.  The job is not touched any more when its
++			 * submitter waits for it: it frees it. */
++			job = (struct dtv_v3d_kq_job *)dtv_v3d_queue_complete(&dtv_v3d_kq, status,
++			    dtv_v3d_kq_now_ns());
++			if (dtv_v3d_kq.stats.ended >= DTV_V3D_KQ_LOG_EVERY) {
++				stats = dtv_v3d_queue_take_stats(&dtv_v3d_kq);
++				log = true;
++			}
++			wake = true;
++		}
++		if (wake) {
++			dtv_v3d_kq_wake_nodes(false);
+ 		}
+-		dtv_v3d_kq_wake_nodes(false);
+ 		if (job != NULL || log) {
+ 			IOLockUnlock(fQueueLock);
+ 			if (job != NULL) {
+diff --git a/iokit/Kernel/arm/DtvV3DQueue.h b/iokit/Kernel/arm/DtvV3DQueue.h
+index ee66bfc..1c0fcf7 100644
+--- a/iokit/Kernel/arm/DtvV3DQueue.h
++++ b/iokit/Kernel/arm/DtvV3DQueue.h
+@@ -15,6 +15,7 @@
+ #include <IOKit/IOReturn.h>
+ 
+ #include "dtv_v3d_drm.h"
++#include "dtv_v3d_hw.h"
+ #include "dtv_v3d_queue.h"
+ 
+ /* A connection in the queue: a part of its DtvV3DUserClient. */
+@@ -29,6 +30,8 @@ struct dtv_v3d_kq_job {
+ 	uint32_t                 *handles;      /* copied in; those not the connection's are 0 */
+ 	uint32_t                  count;
+ 	bool                      csd;
++	struct dtv_v3d_csd_slice  slice;         /* a compute job between two slices (dtvgpu_slice=N);
++	                                          * zeroed: none begun */
+ 	union {
+ 		struct drm_v3d_submit_cl  cl;
+ 		struct drm_v3d_submit_csd csd;
+@@ -37,7 +40,9 @@ struct dtv_v3d_kq_job {
+ 
+ /* The first two are the worker's, called without a lock of this file and never two at once. */
+ struct dtv_v3d_kq_ops {
+-	/* Run the job on the GPU and wait for it: 0 or an errno of enum dtv_v3d_status. */
++	/* Run the job on the GPU and wait for it: 0 or an errno of enum dtv_v3d_status; or
++	 * DTV_V3D_QUEUE_AGAIN, for a job that ran one slice and has another: the worker then calls
++	 * dtv_v3d_queue_again() and takes the job up again in its turn, the job untouched. */
+ 	int  (*run)(void *ctx, struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job);
+ 	/* No job runs, and none will meanwhile: give back the BOs dtv_v3d_kq_freed_bo()
+ 	 * answers, each under one hold of fBoLock from the answer to its empty slot. */
+@@ -85,8 +90,8 @@ struct dtv_v3d_kq_job *dtv_v3d_kq_early(struct dtv_v3d_kq_conn **conn);
+ bool dtv_v3d_kq_beside(bool runs, uint64_t ns, bool starved);
+ 
+ void dtv_v3d_kq_open(struct dtv_v3d_kq_conn *conn, class DtvV3DUserClient *client);
+-/* The queued jobs of conn are dropped, its running one and one binned early waited for.  May be
+- * called again. */
++/* The queued jobs of conn are dropped -- a compute job between two slices among them --, its
++ * running one and one binned early waited for.  May be called again. */
+ void dtv_v3d_kq_close(struct dtv_v3d_kq_conn *conn);
+ void dtv_v3d_kq_leave(struct dtv_v3d_kq_conn *conn);
+ 
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 994ae43..e614f88 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -2404,6 +2404,172 @@ dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *ar
+ 	return DTV_V3D_OK;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* --------------------------------------------------------------------------
++ * A compute job in slices (the boot argument dtvgpu_slice=N): dtv_v3d_hw.h, struct
++ * dtv_v3d_csd_slice.  No register and no clock here: what a dispatch costs is counted, and the
++ * next box of the grid is chosen.
++ *
++ * The count is Mesa's for the whole grid (M/src/gallium/drivers/v3d/v3dx_draw.c:1512-1516):
++ * a supergroup of wgs_per_sg workgroups takes ceil(wgs_per_sg * wg_size / 16) batches, and the
++ * workgroups left over ceil(rest * wg_size / 16).  A slice is a dispatch of its own and is
++ * counted the same for its own workgroups; so the slices together differ from the whole by the
++ * last supergroup of each, a partial one where the whole's is not.
++ *
++ * cfg[3] is the job's and holds for a slice.  The workgroups a supergroup and their size are
++ * the shader's; the batches a supergroup takes (bits 19..12) follow from them, and are required
++ * to be Mesa's, since a cfg[4] that agrees by chance would be cut by a wrong count; the maximum
++ * supergroup ID (bits 25..20) and the overlap with the dispatch before (bit 26) are written by
++ * neither Linux nor Mesa, and what they mean for a dispatch that is part of another is in no
++ * source here: a job that has either runs whole.
++ * -------------------------------------------------------------------------- */
++
++/* The batches of n workgroups of the job: its whole supergroups, then the rest. */
++static uint64_t
++dtv_v3d_csd_slice_batches(const struct dtv_v3d_csd_slice *slice, uint64_t n)
++{
++	const uint64_t rest = n % slice->wps;
++
++	return n / slice->wps * slice->bps + (rest != 0u ? (rest * slice->ws + 15u) / 16u : 0u);
++}
++
++/*
++ * The next slice, of at most budget batches, into slice->cfg: false, nothing is left.  One box
++ * of the grid.  Whole planes while the budget reaches one, else whole rows of the plane, else a
++ * part of the row in whole supergroups: a cut falls where the next slice begins a plane or a
++ * row again, and inside a row at the edge of a supergroup, which keeps the last supergroup of the
++ * slice whole.  Workgroups are numbered x first, then y, then z, as the CSD runs them.
++ */
++static bool
++dtv_v3d_csd_slice_cut(struct dtv_v3d_csd_slice *slice, uint64_t budget)
++{
++	const uint64_t plane = (uint64_t)slice->nx * slice->ny;
++	const uint64_t done = (uint64_t)slice->z * plane + (uint64_t)slice->y * slice->nx + slice->x;
++	const uint64_t left = (uint64_t)slice->nz * plane - done;
++	uint32_t bx, by, bz;
++	uint64_t n, rest, k;
++
++	if (left == 0u) {
++		return false;
++	}
++	if (budget < slice->bps) {
++		budget = slice->bps; /* a supergroup at least: never an empty slice */
++	}
++	/* The most workgroups whose batches fit the budget: its whole supergroups, then those of
++	 * a last, partial one. */
++	n = budget / slice->bps * slice->wps;
++	rest = budget % slice->bps;
++	for (k = 1u; k < slice->wps && (k * slice->ws + 15u) / 16u <= rest; k++) {
++		n++;
++	}
++	if (n > left) {
++		n = left;
++	}
++	if (slice->x == 0u && slice->y == 0u && n >= plane) {
++		bx = slice->nx;
++		by = slice->ny;
++		bz = (uint32_t)(n / plane);
++	} else if (slice->x == 0u && n >= slice->nx) {
++		bx = slice->nx;
++		by = (uint32_t)(n / slice->nx);
++		if (by > slice->ny - slice->y) {
++			by = slice->ny - slice->y; /* the plane ends before the budget does */
++		}
++		bz = 1u;
++	} else {
++		/* The end of the row if the budget reaches it: the next slice begins a row. */
++		bx = n >= slice->nx - slice->x ? slice->nx - slice->x : (uint32_t)(n - n % slice->wps);
++		by = 1u;
++		bz = 1u;
++	}
++	slice->cfg[0] = bx << DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT | slice->x;
++	slice->cfg[1] = by << DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT | slice->y;
++	slice->cfg[2] = bz << DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT | slice->z;
++	slice->batches = (uint32_t)dtv_v3d_csd_slice_batches(slice, (uint64_t)bx * by * bz);
++	slice->cfg[4] = slice->exact ? slice->batches : slice->batches - 1u;
++	slice->count++;
++	/* The first workgroup after the box: x runs out with the row, y with the plane. */
++	slice->x += bx;
++	if (slice->x == slice->nx) {
++		slice->x = 0u;
++		slice->y += by;
++		if (slice->y == slice->ny) {
++			slice->y = 0u;
++			slice->z += bz;
++		}
++	}
++	return true;
++}
++
++const struct drm_v3d_submit_csd *
++dtv_v3d_csd_slice_first(struct dtv_v3d_csd_slice *slice, const struct dtv_v3d_hw *hw,
++    const struct drm_v3d_submit_csd *args, uint32_t target_ms, struct drm_v3d_submit_csd *piece)
++{
++	const uint32_t cfg3 = args->cfg[3];
++	uint32_t cfg4;
++	uint64_t batches;
++
++	memset(slice, 0, sizeof(*slice));
++	slice->nx = args->cfg[0] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT;
++	slice->ny = args->cfg[1] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT;
++	slice->nz = args->cfg[2] >> DTV_V3D_CSD_CFG012_WG_COUNT_SHIFT;
++	slice->wps = (cfg3 >> DTV_V3D_CSD_CFG3_WGS_PER_SG_SHIFT) & 0xfu;
++	slice->ws = cfg3 & 0xffu;
++	if (slice->wps == 0u) {
++		slice->wps = 16u;
++	}
++	if (slice->ws == 0u) {
++		slice->ws = 256u;
++	}
++	slice->bps = (slice->wps * slice->ws + 15u) / 16u;
++	slice->exact = dtv_v3d_hw_csd_batches(hw, 1u) == 1u;
++	slice->target_ms = target_ms;
++	memcpy(slice->cfg, args->cfg, sizeof(slice->cfg));
++
++	/* Whole, as ever, unless the job is what Mesa submits for its whole grid and is long.  A
++	 * count of 0 is 65536 to the CSD and no workgroup to Mesa: dtv_v3d_hw_submit_csd() starts
++	 * none of it. */
++	batches = dtv_v3d_csd_slice_batches(slice, (uint64_t)slice->nx * slice->ny * slice->nz);
++	cfg4 = slice->exact ? (uint32_t)batches : (uint32_t)(batches - 1u);
++	if (slice->nx == 0u || slice->ny == 0u || slice->nz == 0u || batches == 0u ||
++	    batches - 1u > UINT32_MAX || (slice->exact && batches > UINT32_MAX) ||
++	    ((args->cfg[0] | args->cfg[1] | args->cfg[2]) & 0xffffu) != 0u ||
++	    (cfg3 >> DTV_V3D_CSD_CFG3_MAX_SG_ID_SHIFT) != 0u ||
++	    ((cfg3 >> DTV_V3D_CSD_CFG3_BATCHES_PER_SG_M1_SHIFT) & 0xffu) != slice->bps - 1u ||
++	    args->cfg[4] != cfg4 || batches <= DTV_V3D_CSD_SLICE_FIRST ||
++	    target_ms == 0u || target_ms > DTV_V3D_CSD_SLICE_MAX_MS) {
++		return args;
++	}
++	slice->cut = true;
++	slice->budget = DTV_V3D_CSD_SLICE_FIRST;
++	(void)dtv_v3d_csd_slice_cut(slice, slice->budget);
++	*piece = *args;
++	memcpy(piece->cfg, slice->cfg, sizeof(piece->cfg));
++	return piece;
++}
++
++bool
++dtv_v3d_csd_slice_next(struct dtv_v3d_csd_slice *slice, uint64_t spent_us)
++{
++	uint64_t budget;
++
++	if (!slice->cut) {
++		return false;
++	}
++	/* As many batches as took the target's time at this slice's pace.  One that took no time
++	 * on this clock is taken to have taken a microsecond, and so grows by the most. */
++	budget = (uint64_t)slice->batches * slice->target_ms * 1000u / (spent_us != 0u ? spent_us : 1u);
++	if (budget > (uint64_t)slice->batches * DTV_V3D_CSD_SLICE_GROW) {
++		budget = (uint64_t)slice->batches * DTV_V3D_CSD_SLICE_GROW;
++	}
++	if (budget < slice->bps) {
++		budget = slice->bps;
++	}
++	slice->budget = budget;
++	return dtv_v3d_csd_slice_cut(slice, budget);
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ void
+ dtv_v3d_hw_set_prof(struct dtv_v3d_hw *hw, bool enable)
+ {
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 26e9b8f..71836f7 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -301,6 +301,12 @@ extern "C" {
+  * L/drivers/gpu/drm/v3d/v3d_regs.h:439-442; M/src/broadcom/common/v3d_csd.h:36-37 */
+ #define DTV_V3D_CSD_CFG3_WGS_PER_SG_SHIFT 8u
+ #define DTV_V3D_CSD_CFG3_WG_SIZE_SHIFT    0u
++/* ... its batches less one in bits 19..12, the greatest supergroup ID in bits 25..20, and bit 26:
++ * the dispatch may begin while the one before runs.  Mesa writes the first of the three, and 0
++ * in the other two.  L/drivers/gpu/drm/v3d/v3d_regs.h:434-438; M/src/broadcom/common/v3d_csd.h:30-34 */
++#define DTV_V3D_CSD_CFG3_BATCHES_PER_SG_M1_SHIFT 12u
++#define DTV_V3D_CSD_CFG3_MAX_SG_ID_SHIFT         20u
++#define DTV_V3D_CSD_CFG3_OVERLAP_WITH_PREV       (1u << 26)
+ /* From IP revision 6 of V3D 7.1 on, cfg[4] is the number of batches; before, the number
+  * minus 1. L/drivers/gpu/drm/v3d/v3d_sched.c:472-476; M/src/gallium/drivers/v3d/v3dx_draw.c:1528-1536 */
+ #define DTV_V3D_CSD_IPREV_EXACT_BATCHES   6u
+@@ -537,6 +543,63 @@ struct dtv_v3d_beside {
+ 	uint32_t starved; /* 1 when it waited for that job's overflow memory */
+ 	uint64_t us;      /* its time on the GPU by the end of the render */
+ };
++
++/*
++ * A compute job cut in slices (the boot argument dtvgpu_slice=N).  The CSD begins a dispatch at
++ * any workgroup of a grid: cfg[0..2] carry the count of workgroups in bits 31..16 and the index
++ * of the first one in bits 15..0 (L/drivers/gpu/drm/v3d/v3d_regs.h:415-429).  A shader has its
++ * workgroup's index from the payload the hardware makes, and the grid's size from a uniform
++ * that the processor wrote (M/src/broadcom/compiler/nir_to_vir.c:3979-3996): Linux's indirect
++ * dispatch rewrites those and counts on the same (L/drivers/gpu/drm/v3d/v3d_sched.c:440-466).
++ * So a box of the grid, run alone, writes what it writes in the whole: a workgroup sees neither
++ * the supergroup it is packed in nor when its neighbours ran.  The frames of the desktop pass
++ * between two slices, where a whole job kept the GPU for up to its two seconds.
++ */
++#define DTV_V3D_CSD_SLICE 1
++#define DTV_V3D_CSD_SLICE_FIRST 1024u /* batches: a job of no more runs whole, as ever */
++#define DTV_V3D_CSD_SLICE_MAX_MS 100u /* dtvgpu_slice=N: 1 to this, ms */
++#define DTV_V3D_CSD_SLICE_GROW   4u   /* a slice is at most this times the one before */
++
++/* Where a compute job is between two slices; zeroed before its first. */
++struct dtv_v3d_csd_slice {
++	uint32_t x, y, z;       /* the first workgroup of the grid not run yet */
++	uint32_t nx, ny, nz;    /* the grid */
++	uint32_t wps;           /* workgroups a supergroup: cfg[3] bits 11..8, 0 there means 16 */
++	uint32_t ws;            /* invocations a workgroup: cfg[3] bits 7..0, 0 there means 256 */
++	uint32_t bps;           /* batches a supergroup takes */
++	bool     exact;         /* cfg[4] counts the batches, not one less: IP revision 6 and later */
++	bool     cut;           /* the job is cut; else it runs whole */
++	uint32_t cfg[7];        /* the slice to run: its cfg[0..2] and [4], the job's cfg[3], [5], [6] */
++	uint32_t batches;       /* ... and its batches */
++	uint64_t budget;        /* the batches the slice after it may have */
++	uint32_t target_ms;     /* dtvgpu_slice=N */
++	uint32_t count;         /* the slices begun, this one included: 0 before the first */
++	uint64_t spent_us;      /* the time of the slices that ran, the caller's sum */
++#if defined(DTV_V3D_JOB_PROF)
++	/* The profile of the job (dtvgpu_prof=1), made once at its end: what its slices did so far. */
++	struct dtv_v3d_prof_job prof;
++#endif
++};
++
++struct dtv_v3d_hw;
++/*
++ * The dispatch to run now for a job that may be cut (target_ms: dtvgpu_slice=N; 0: never):
++ * args itself, which then runs whole as ever -- no more than DTV_V3D_CSD_SLICE_FIRST batches,
++ * or a cfg[3] that is not what Mesa writes for its workgroup size and supergroup, a cfg[4] that
++ * is not the batches of the whole grid, a dispatch that starts at an offset already --; else
++ * the first slice, whose cfg[0..2] and [4] are in *piece, a copy of args.  Nothing is read of
++ * the hardware but its revision (dtv_v3d_hw_csd_batches()).
++ */
++const struct drm_v3d_submit_csd *dtv_v3d_csd_slice_first(struct dtv_v3d_csd_slice *slice,
++    const struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *args, uint32_t target_ms,
++    struct drm_v3d_submit_csd *piece);
++/*
++ * The slice slice->cfg ran and took spent_us (dtv_v3d_hw_submit_csd()'s csd_last_us).
++ * True: the job is not over, and slice->cfg is its next slice: sized by the time this one took
++ * towards the target, at most DTV_V3D_CSD_SLICE_GROW times the one before, one supergroup at
++ * least.  False: the job is over (whole, or nothing left).  No register, no clock.
++ */
++bool dtv_v3d_csd_slice_next(struct dtv_v3d_csd_slice *slice, uint64_t spent_us);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /* Where a CL job is. */
+diff --git a/iokit/Kernel/arm/dtv_v3d_queue.c b/iokit/Kernel/arm/dtv_v3d_queue.c
+index 864428d..3ad820c 100644
+--- a/iokit/Kernel/arm/dtv_v3d_queue.c
++++ b/iokit/Kernel/arm/dtv_v3d_queue.c
+@@ -379,6 +379,36 @@ dtv_v3d_queue_complete(struct dtv_v3d_queue *q, int status, uint64_t now)
+ 	return job;
+ }
+ 
++struct dtv_v3d_queue_job *
++dtv_v3d_queue_again(struct dtv_v3d_queue *q, uint64_t now)
++{
++	struct dtv_v3d_queue_job *job = q->running;
++	struct dtv_v3d_queue_conn *conn = job->conn;
++
++	if (!conn->closed) {
++		/* The running job is its connection's head still (dtv_v3d_queue_complete() is what
++		 * takes it off): it goes on waiting for nothing, and all that waits for it goes on. */
++		job->state = DTV_V3D_QUEUE_QUEUED;
++		q->running = NULL;
++		q->last_end = now;
++		return NULL;
++	}
++	/* As dtv_v3d_queue_cancel() drops a queued job.  It left this one the connection's head
++	 * and tail, with nothing after it. */
++	job->next = NULL;
++	dtv_v3d_queue_vacate(q, job);
++	conn->head = NULL;
++	conn->tail = NULL;
++	q->running = NULL;
++	q->last_end = now;
++	if (job->waited) {
++		job->status = DTV_V3D_QUEUE_CANCELLED;
++		job->state = DTV_V3D_QUEUE_ENDED;
++		return NULL;
++	}
++	return job;
++}
++
+ bool
+ dtv_v3d_queue_abandon(struct dtv_v3d_queue_job *job)
+ {
+diff --git a/iokit/Kernel/arm/dtv_v3d_queue.h b/iokit/Kernel/arm/dtv_v3d_queue.h
+index 9b024d7..01851ef 100644
+--- a/iokit/Kernel/arm/dtv_v3d_queue.h
++++ b/iokit/Kernel/arm/dtv_v3d_queue.h
+@@ -21,6 +21,11 @@
+  * running one over, or nothing: never another one, so the order of the renders is the same.
+  * From then on that job is the next, whatever comes.  Its bin must read nothing that a job
+  * before it still has to write (dtv_v3d_queue_job_cl()).
++ *
++ * The slices (the boot argument dtvgpu_slice=N).  A compute job too long for the desktop to wait
++ * behind it runs a part of its grid at a time, and between two parts the queue is as between two
++ * jobs: dtv_v3d_queue_again().  The job keeps its place, its number and its slot, so what comes
++ * behind it in its connection, and what names a surface it names, waits for its last slice.
+  */
+ 
+ #ifndef DTV_V3D_QUEUE_H
+@@ -62,6 +67,9 @@ extern "C" {
+ 
+ /* The status of a job dropped with its connection; the hardware core's are 0 and below. */
+ #define DTV_V3D_QUEUE_CANCELLED     1
++/* What the service's run answers for a job that is not over and is to run again: a compute job
++ * between two slices (dtvgpu_slice=N).  Not a status: it never reaches a submitter. */
++#define DTV_V3D_QUEUE_AGAIN         2
+ 
+ enum dtv_v3d_queue_state {
+ 	DTV_V3D_QUEUE_QUEUED = 0,
+@@ -206,6 +214,21 @@ bool dtv_v3d_queue_keep_early(struct dtv_v3d_queue *q);
+ struct dtv_v3d_queue_job *dtv_v3d_queue_complete(struct dtv_v3d_queue *q, int status,
+     uint64_t now);
+ 
++/*
++ * The running job answered AGAIN: it is QUEUED, where it was, at the head of its connection, and
++ * nothing of an end happens -- its slot, its number, what waits for it and what it waits for stay,
++ * nobody is woken, it is not counted, and it is not freed.  Its connection had its turn when it
++ * was picked, so the jobs of the others pass one each in turn before its next slice, and a
++ * present that holds the queue passes too.  last_end moves to now, as at an end: the time until
++ * the next job is picked is idle, and is counted so.  NULL.
++ *
++ * Not so when its connection closed while the slice ran: dtv_v3d_queue_cancel() kept the job, as
++ * one running.  No slice more: the job is dropped as a queued one is, by the same rules -- ENDED,
++ * CANCELLED, and its submitter's, or given back for the caller to free --; the caller wakes the
++ * sleepers as after an end.
++ */
++struct dtv_v3d_queue_job *dtv_v3d_queue_again(struct dtv_v3d_queue *q, uint64_t now);
++
+ /* The submitter of a waited job leaves before its end: true when the job had ended after
+  * all and its memory is the submitter's, false when complete() or cancel() gives it back. */
+ bool dtv_v3d_queue_abandon(struct dtv_v3d_queue_job *job);
+-- 
+2.52.0
+

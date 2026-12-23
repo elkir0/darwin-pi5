@@ -83,8 +83,14 @@
 #define DTV_FAN_TACH_STOPPED 64u   /* below this the fan is not turning (M/: thousands when it is) */
 #define DTV_FAN_TEMP_MIN (-40000)  /* -40 C: below this a reading is not believed (M/) */
 #define DTV_FAN_TEMP_MAX 150000u   /* +150 C: above this, either */
-#define DTV_FAN_QUIET_LIMIT 80000u /* quiet: at or above 80 C, full speed (the brief) */
-#define DTV_FAN_QUIET_OFF 75000u   /* ... until the die is back at 75 C */
+#define DTV_FAN_HOT_LIMIT 80000u   /* emergency: at or above 80 C (raw), full speed at once */
+#define DTV_FAN_HOT_OFF 75000u	   /* ... until the die is back at or below 75 C */
+/* Acoustic slew-rate limiter (after Pectin, drivers/sensors/fan_control.hpp, commit 6b0047b,
+ * MIT): +10/s up, -8/s down, min spin-up duty 75 from rest, clean cutoff below 40 on spindown. */
+#define DTV_FAN_SLEW_UP 10u
+#define DTV_FAN_SLEW_DOWN 8u
+#define DTV_FAN_SLEW_MIN_SPIN 75u
+#define DTV_FAN_SLEW_CUTOFF 40u
 /* clang-format on */
 
 /* ---- The policy: pure ---------------------------------------------------------------------- */
@@ -131,6 +137,68 @@ static uint32_t curve_level(const struct dtv_fan_curve *c, uint32_t temp, uint32
 static uint32_t curve_duty(const struct dtv_fan_curve *c, uint32_t level)
 {
 	return level == 0u ? c->floor : c->duties[level - 1u];
+}
+
+/*
+ * Exponential moving average of the die temperature (alpha = 1/4, integer arithmetic only):
+ * smooths brief sensor jitter so the fan does not hunt across a trip, and moves at least
+ * 1 mC toward raw whenever raw != ema so a steady temperature converges to the exact
+ * millidegree without an integer rounding dead zone.  The first valid reading seeds the
+ * filter; readings at or above the emergency threshold bypass filtering immediately.
+ * After Pectin, drivers/sensors/fan_control.hpp, commit 6b0047b (MIT).
+ */
+static uint32_t temp_ema_update(struct dtv_fan_state *s, uint32_t raw, uint32_t bypass)
+{
+	uint32_t ema;
+
+	if (!s->temp_ema_valid || raw >= bypass) {
+		s->temp_ema = raw;
+		s->temp_ema_valid = true;
+		return raw;
+	}
+	ema = s->temp_ema;
+	if (raw > ema) {
+		uint32_t step = (raw - ema + 2u) / 4u;
+
+		ema += step > 0u ? step : 1u;
+	} else if (raw < ema) {
+		uint32_t step = (ema - raw + 2u) / 4u;
+
+		ema -= step > 0u ? step : 1u;
+	}
+	s->temp_ema = ema;
+	return ema;
+}
+
+/*
+ * Acoustic slew-rate limiter for automatic PWM transitions: ramps up quickly (+10/s) and down
+ * slowly (-8/s), jumps straight to min(target, 75) from rest so the fan spins up cleanly,
+ * cuts cleanly to 0 below 40 on spindown, and snaps immediately on snap or full-speed
+ * emergency (target >= 255).  After Pectin, drivers/sensors/fan_control.hpp, commit 6b0047b
+ * (MIT).
+ */
+static uint32_t slew_step(uint32_t current, uint32_t target, bool snap)
+{
+	if (snap || target >= 255u || target == current) {
+		return target > 255u ? 255u : target;
+	}
+	if (target > current) {
+		uint32_t delta;
+
+		if (current == 0u) {
+			return target < DTV_FAN_SLEW_MIN_SPIN ? target : DTV_FAN_SLEW_MIN_SPIN;
+		}
+		delta = target - current;
+		return current + (delta < DTV_FAN_SLEW_UP ? delta : DTV_FAN_SLEW_UP);
+	} else {
+		uint32_t delta = current - target;
+		uint32_t next = current - (delta < DTV_FAN_SLEW_DOWN ? delta : DTV_FAN_SLEW_DOWN);
+
+		if (target == 0u && next < DTV_FAN_SLEW_CUTOFF) {
+			next = 0u;
+		}
+		return next;
+	}
 }
 
 static uint32_t elapsed(uint32_t later, uint32_t earlier)
@@ -275,6 +343,7 @@ int dtv_fan_start(struct dtv_fan_state *s, const struct dtv_fan_ops *ops, void *
 	s->unknown_arg = unknown_arg;
 	s->start_ms = now_ms;
 	s->first_step = true;
+	s->target_duty = 255u;
 	s->duty = 255u;
 	s->running = true;
 
@@ -356,6 +425,7 @@ void dtv_fan_stop(struct dtv_fan_state *s)
 {
 	if (s->running && !s->stopping) {
 		s->stopping = true;
+		s->target_duty = 255u;
 		set_duty(s, 255u);
 		s->ops->log(s->ctx, "dtv fan: let go: full speed written, and kept\n");
 	}
@@ -370,10 +440,13 @@ void dtv_fan_step(struct dtv_fan_state *s, uint32_t now_ms)
 {
 	const struct dtv_fan_curve *curve = s->mode == DTV_FAN_MODE_QUIET ? &kQuiet : &kPios;
 	uint32_t temp = 0;
+	uint32_t filtered = 0;
 	uint32_t tach;
 	uint32_t want;
+	uint32_t next_duty;
 	uint32_t flags = 0;
 	bool temp_ok;
+	bool snap = false;
 
 	if (!s->running) {
 		return;
@@ -463,6 +536,10 @@ void dtv_fan_step(struct dtv_fan_state *s, uint32_t now_ms)
 		flags |= DTV_FAN_F_UNREAD;
 	}
 
+	if (temp_ok) {
+		filtered = temp_ema_update(s, temp, DTV_FAN_HOT_LIMIT);
+	}
+
 	if (flags & (DTV_FAN_F_SPINUP | DTV_FAN_F_STOPPING | DTV_FAN_F_TEMPFAIL |
 		     DTV_FAN_F_STALLED | DTV_FAN_F_UNREAD)) {
 		/*
@@ -470,29 +547,31 @@ void dtv_fan_step(struct dtv_fan_state *s, uint32_t now_ms)
 		 * latch to where the curve was and the hysteresis still holds.
 		 */
 		want = 255u;
+		snap = true;
 	} else if (s->mode == DTV_FAN_MODE_MAX) {
 		want = 255u;
-	} else {
-		uint32_t level = curve_level(curve, temp, s->level);
-
+		snap = true;
+	} else if (temp >= DTV_FAN_HOT_LIMIT ||
+		   ((s->flags & DTV_FAN_F_HOT) != 0u && temp > DTV_FAN_HOT_OFF)) {
 		/*
-		 * Quiet: at or above 80 C full speed, latched until the die is back at or below 75
-		 * C (the brief).  The curve's own trips end below 80 C, so the latch is the only
-		 * way to full speed in this mode.
+		 * Emergency (our hottest threshold, 80 C): acts on the RAW temperature at once
+		 * and at full speed, latched until raw <= 75 C.
 		 */
-		if (s->mode == DTV_FAN_MODE_QUIET &&
-		    (temp >= DTV_FAN_QUIET_LIMIT ||
-		     ((s->flags & DTV_FAN_F_HOT) != 0u && temp > DTV_FAN_QUIET_OFF))) {
-			flags |= DTV_FAN_F_HOT;
-			want = 255u;
-		} else {
-			want = curve_duty(curve, level);
-		}
+		flags |= DTV_FAN_F_HOT;
+		s->level = (uint8_t)curve_level(curve, temp, s->level);
+		want = 255u;
+		snap = true;
+	} else {
+		uint32_t level = curve_level(curve, filtered, s->level);
+
+		want = curve_duty(curve, level);
 		s->level = (uint8_t)level;
 	}
 
-	if (want != s->duty || (flags & DTV_FAN_F_UNREAD) != 0u) {
-		set_duty(s, want);
+	s->target_duty = want;
+	next_duty = slew_step(s->duty, want, snap);
+	if (next_duty != s->duty || (flags & DTV_FAN_F_UNREAD) != 0u) {
+		set_duty(s, next_duty);
 	}
 
 	/*

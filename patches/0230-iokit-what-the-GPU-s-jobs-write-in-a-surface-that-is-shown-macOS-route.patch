@@ -1,0 +1,917 @@
+From 0000000000000000000000000000000000000230 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Wed, 23 Dec 2026 03:25:58 -0400
+Subject: [PATCH] iokit: what the GPU's jobs write in a surface that is shown
+ (macOS route)
+
+The display driver copied every frame whole to the screen, 8 MB, where most frames
+differ from the last by a few windows' lines.  Mesa's driver knows what its job writes.
+
+With dtvfbdamage=1 or 2 a render job carries, in an extension of its submit, one claim
+for each imported surface it names: nothing, a rectangle, or everything.  The kernel
+adds them up, for the few surfaces that are shown, from the moment a job is queued, and
+gives the sum to the display once for each frame (dtv_v3d_take_damage).  A job without a
+claim, a compute job, a claim that is not of the surface as it is, a surface mapped into
+a program or not followed: all of it is written.  The Metal driver moves the surface's
+lock seed itself to say that it drew; it says so (DTV_V3D_SEL_SURFACE_SEED), so that the
+display tells these moves from a lock by the processor.
+
+dtv_v3d_present_part copies at most two rectangles of a frame into a buffer of the
+display's, each a job of the TFU.  Without the argument no program is asked for a claim
+and nothing changes.  Tests: tests/test_dtv_v3d_damage.py, tests/test_dtv_v3d_driver.py.
+---
+ config/Private.arm64.darwintv.exports |   5 +-
+ iokit/Kernel/arm/DtvV3D.cpp           | 332 +++++++++++++++++++++++++-
+ iokit/Kernel/arm/dtv_v3d_abi.h        |  52 ++++
+ iokit/Kernel/arm/dtv_v3d_damage.h     | 185 ++++++++++++++
+ iokit/Kernel/arm/dtv_v3d_kernel.h     |  28 +++
+ 5 files changed, 595 insertions(+), 7 deletions(-)
+ create mode 100644 iokit/Kernel/arm/dtv_v3d_damage.h
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index b4c4736..2109db4 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -533,10 +533,13 @@ _dtv_platform_blob
+ # present, behind the boot argument dtvfbgpu=1, which answers 0 or an errno and leaves the
+ # processor's copy to the caller on an errno.  The same copy into a buffer of the display's
+ # (made known once by dtv_v3d_present_target, then named by its index to dtv_v3d_present_to,
+-# which may let the GPU's jobs run beside it).  (No colon in these comment lines.)
++# which may let the GPU's jobs run beside it, or to dtv_v3d_present_part, which copies only what
++# dtv_v3d_take_damage says the jobs wrote).  (No colon in these comment lines.)
+ _dtv_v3d_present
++_dtv_v3d_present_part
+ _dtv_v3d_present_target
+ _dtv_v3d_present_to
++_dtv_v3d_take_damage
+ _dtv_v3d_wait_surface
+ 
+ # The kernel C API that finds the first NVMe controller for our kext (iokit/Kernel/arm/DtvNVMePCI.cpp
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 22db08a..34f36d1 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -59,6 +59,7 @@
+ #include "dtv_v3d_hw.h"
+ #include "dtv_v3d_kernel.h"
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include "dtv_v3d_damage.h"
+ #include "dtv_v3d_quota.h"
+ #include "DtvV3DQueue.h"
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+@@ -109,6 +110,7 @@ struct dtv_v3d_bo {
+ 	uint64_t                          queue_seq;
+ 	struct dtv_v3d_queue_bo           freed;
+ 	bool                              zombie;
++	bool                              mapped; /* into a program, once: it may write there */
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -146,6 +148,15 @@ static bool     dtv_v3d_queue_on;
+ static uint32_t dtv_v3d_bo_key[DTV_V3D_MAX_BOS];
+ static volatile SInt32 dtv_v3d_queue_failed_logged;
+ 
++/*
++ * dtvfbdamage=1|2: what the jobs write in the surfaces that are shown (dtv_v3d_damage.h), under
++ * fBoLock.  dtv_v3d_bo_page is the key of the book, the first page of an Apple surface's memory,
++ * with the queue or without; 0 for every other BO, and everywhere without the argument.
++ */
++static bool                       dtv_v3d_damage_on;
++static uint32_t                   dtv_v3d_bo_page[DTV_V3D_MAX_BOS];
++static struct dtv_v3d_damage_book dtv_v3d_damage_book;
++
+ /*
+  * With the queue, a GPU whose reset failed is blocked: it may still write to any BO, so none
+  * is given back, and it is given no job, until a reset succeeds, tried once a second at most
+@@ -775,6 +786,8 @@ dtv_v3d_bo_gone(uint32_t handle)
+ {
+ 	dtv_v3d_bo_count--;
+ 	dtv_v3d_bo_key[handle] = 0;
++	dtv_v3d_damage_forget(&dtv_v3d_damage_book, dtv_v3d_bo_page[handle]);
++	dtv_v3d_bo_page[handle] = 0;
+ 	if (handle < dtv_v3d_bo_lowest) {
+ 		dtv_v3d_bo_lowest = handle;
+ 	}
+@@ -1196,6 +1209,8 @@ struct dtv_v3d_present_dst {
+ 	uint32_t stride;   /* bytes from one row to the next */
+ 	uint32_t width;    /* the largest frame, in texels of 4 bytes */
+ 	uint32_t height;
++	const struct dtv_v3d_rect *part; /* what to copy of the frame, `parts` of them */
++	uint32_t parts;                  /* (part NULL: all of it; never in the table) */
+ };
+ 
+ /*
+@@ -1302,6 +1317,8 @@ class DtvV3D : public IOService
+ 	    const struct drm_v3d_submit_csd *csd, uint64_t *seqOut);
+ 	IOReturn waitSeq(DtvV3DUserClient *client, uint64_t seq, uint64_t timeout_ns);
+ 	IOReturn queueWaitSurface(uint32_t key, bool unknown_all, uint64_t timeout_ns);
++	IOReturn surfaceSeed(DtvV3DUserClient *client, uint64_t surface_id, uint64_t seed);
++	void takeDamage(uint32_t page, struct dtv_v3d_damage *out);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	int copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64_t *tfu_ns);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -1311,6 +1328,9 @@ class DtvV3D : public IOService
+ 	int presentTo(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
+ 	    uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns,
+ 	    uint64_t *wait_ns, uint64_t *copy_ns);
++	int presentPart(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
++	    uint32_t stride, uint32_t width, uint32_t height, const struct dtv_v3d_rect *part,
++	    uint32_t parts, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns);
+ 	int presentTarget(uint32_t index, IOMemoryDescriptor *dst, uint32_t stride, uint32_t width,
+ 	    uint32_t height);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+@@ -1632,6 +1652,8 @@ DtvV3D::start(IOService *provider)
+ 		}
+ 		dtv_v3d_hw_set_quick_poll(&dtv_v3d_hw_state, (quick & 1u) != 0u);
+ 		bzero(dtv_v3d_bo_key, sizeof(dtv_v3d_bo_key));
++		bzero(dtv_v3d_bo_page, sizeof(dtv_v3d_bo_page));
++		bzero(&dtv_v3d_damage_book, sizeof(dtv_v3d_damage_book));
+ 		dtv_v3d_blocked = false;
+ 		dtv_v3d_orphans = false;
+ 		fProfEnd = 0;
+@@ -1646,6 +1668,13 @@ DtvV3D::start(IOService *provider)
+ 			IOLog("dtv gpu: no job queue: its lock or its thread could not be made\n");
+ 		}
+ 	}
++	{
++		/* What the jobs write is followed only when the display asks for it (the kext
++		 * reads the same argument): without it no program is told to say it. */
++		uint32_t damage = 0;
++		PE_parse_boot_argn("dtvfbdamage", &damage, sizeof(damage));
++		dtv_v3d_damage_on = damage == 1u || damage == 2u;
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	setupFramebuffer();
+@@ -1750,6 +1779,12 @@ DtvV3D::free(void)
+ IOReturn
+ DtvV3D::getParam(struct drm_v3d_get_param *param)
+ {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (param->param == DTV_V3D_PARAM_DAMAGE && param->pad == 0) {
++		param->value = dtv_v3d_damage_on ? 1u : 0u;
++		return kIOReturnSuccess;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	return dtv_v3d_status_to_ioreturn(dtv_v3d_hw_get_param(&dtv_v3d_hw_state, param));
+ }
+ 
+@@ -2510,6 +2545,85 @@ DtvV3D::flushAppleImports(DtvV3DUserClient *client, const uint32_t *handles, uin
+ 	*importsOut = imports;
+ 	return done;
+ }
++
++/*
++ * What the caller says that its job writes (struct dtv_v3d_damage_ext), copied in, and args
++ * without it: the core refuses every extension, as it does when nobody asked for this one.
++ * *claims, NULL without any, is the caller's to free.
++ */
++static IOReturn
++dtv_v3d_copy_claims(struct drm_v3d_submit_cl *args, struct dtv_v3d_damage_claim **claims,
++    uint32_t *count)
++{
++	struct dtv_v3d_damage_ext ext;
++	vm_size_t size;
++
++	*claims = NULL;
++	*count = 0;
++	if (!dtv_v3d_damage_on || (args->flags & DRM_V3D_SUBMIT_EXTENSION) == 0) {
++		return kIOReturnSuccess;
++	}
++	if (args->extensions == 0 ||
++	    copyin((user_addr_t)args->extensions, &ext, sizeof(ext)) != 0 || ext.next != 0 ||
++	    ext.id != DTV_V3D_EXT_ID_DAMAGE || ext.flags != 0 || ext.pad != 0 ||
++	    ext.count > DTV_V3D_DAMAGE_CLAIMS_MAX) {
++		return kIOReturnBadArgument;
++	}
++	args->flags &= ~(uint32_t)DRM_V3D_SUBMIT_EXTENSION;
++	args->extensions = 0;
++	if (ext.count == 0) {
++		return kIOReturnSuccess;
++	}
++	size = (vm_size_t)ext.count * sizeof(**claims);
++	*claims = (struct dtv_v3d_damage_claim *)IOMallocData(size);
++	if (*claims == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (copyin((user_addr_t)ext.claims, *claims, size) != 0) {
++		IOFreeData(*claims, size);
++		*claims = NULL;
++		return kIOReturnBadArgument;
++	}
++	*count = ext.count;
++	return kIOReturnSuccess;
++}
++
++static void
++dtv_v3d_free_claims(struct dtv_v3d_damage_claim *claims, uint32_t count)
++{
++	if (claims != NULL) {
++		IOFreeData(claims, (vm_size_t)count * sizeof(*claims));
++	}
++}
++
++/*
++ * A job of client that names these handles is about to be queued, or to run: what it writes in
++ * the surfaces that are shown is noted before it can write it, so that whoever asks once the job
++ * has ended is told. fBoLock held.
++ */
++static void
++dtv_v3d_note_job(DtvV3DUserClient *client, const uint32_t *handles, uint32_t count,
++    const struct dtv_v3d_damage_claim *claims, uint32_t claimed)
++{
++	for (uint32_t i = 0; i < count && dtv_v3d_damage_on; i++) {
++		const uint32_t h = handles[i];
++		const struct dtv_v3d_bo *slot;
++		struct dtv_v3d_followed *f;
++
++		if (h == 0 || h >= DTV_V3D_MAX_BOS || dtv_v3d_bo_page[h] == 0) {
++			continue;
++		}
++		slot = &dtv_v3d_bo_table[h];
++		f = dtv_v3d_damage_find(&dtv_v3d_damage_book, dtv_v3d_bo_page[h]);
++		if (f != NULL && dtv_v3d_bo_usable(slot) && slot->owner == client) {
++			const struct dtv_v3d_image image = {
++				slot->apple.bytes_per_row / 4u, slot->apple.height,
++				slot->apple.bytes_per_row, slot->apple.offset
++			};
++			dtv_v3d_damage_job(f, h, &image, claims, claimed);
++		}
++	}
++}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+@@ -2527,8 +2641,12 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 	vm_size_t handles_size = 0;
+ 	uint64_t entry = 0;
+ 	int rc;
+-
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	struct drm_v3d_submit_cl plain = *args;
++	struct dtv_v3d_damage_claim *claims = NULL;
++	uint32_t claimed = 0;
++	IOReturn ret;
++
+ 	if (dtv_v3d_queue_on) {
+ 		return submitQueued(client, args, NULL, NULL);
+ 	}
+@@ -2551,7 +2669,27 @@ DtvV3D::submitCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args)
+ 			return kIOReturnBadArgument;
+ 		}
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	ret = dtv_v3d_copy_claims(&plain, &claims, &claimed);
++	if (ret != kIOReturnSuccess) {
++		if (handles != NULL) {
++			IOFreeData(handles, handles_size);
++		}
++		return ret;
++	}
++	IOLockLock(fBoLock);
++	dtv_v3d_note_job(client, handles, count, claims, claimed);
++	IOLockUnlock(fBoLock);
++	rc = runCL(client, &plain, handles, count, entry);
++	/* Without the queue nobody can wait for the job: whoever asked while it ran took what is
++	 * noted above before it was drawn, and is told again. */
++	IOLockLock(fBoLock);
++	dtv_v3d_note_job(client, handles, count, claims, claimed);
++	IOLockUnlock(fBoLock);
++	dtv_v3d_free_claims(claims, claimed);
++#else
+ 	rc = runCL(client, args, handles, count, entry);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (handles != NULL) {
+ 		IOFreeData(handles, handles_size);
+ 	}
+@@ -2769,7 +2907,13 @@ DtvV3D::submitCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *arg
+ 			return kIOReturnBadArgument;
+ 		}
+ 	}
++	IOLockLock(fBoLock);
++	dtv_v3d_note_job(client, handles, count, NULL, 0);
++	IOLockUnlock(fBoLock);
+ 	rc = runCSD(client, args, handles, count, entry);
++	IOLockLock(fBoLock);
++	dtv_v3d_note_job(client, handles, count, NULL, 0); /* (as submitCL) */
++	IOLockUnlock(fBoLock);
+ 	if (handles != NULL) {
+ 		IOFreeData(handles, handles_size);
+ 	}
+@@ -3003,6 +3147,8 @@ DtvV3D::submitQueued(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *c
+ 	const uint64_t from = cl != NULL ? cl->bo_handles : csd->bo_handles;
+ 	const uint32_t count = cl != NULL ? cl->bo_handle_count : csd->bo_handle_count;
+ 	struct dtv_v3d_kq_job *job;
++	struct dtv_v3d_damage_claim *claims = NULL;
++	uint32_t claimed = 0;
+ 	uint64_t seq = 0;
+ 	bool waiting = false;
+ 	int status = 0;
+@@ -3038,6 +3184,13 @@ DtvV3D::submitQueued(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *c
+ 			return kIOReturnBadArgument;
+ 		}
+ 	}
++	if (cl != NULL) {
++		ret = dtv_v3d_copy_claims(&job->args.cl, &claims, &claimed);
++		if (ret != kIOReturnSuccess) {
++			dtv_v3d_kq_job_free(job);
++			return ret;
++		}
++	}
+ 
+ 	do {
+ 		/*
+@@ -3057,6 +3210,8 @@ DtvV3D::submitQueued(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *c
+ 			}
+ 			dtv_v3d_queue_job_key(&job->q, dtv_v3d_bo_key[h]);
+ 		}
++		/* A job refused a place is noted for nothing, then again. */
++		dtv_v3d_note_job(client, job->handles, count, claims, claimed);
+ 		ret = dtv_v3d_kq_submit(conn, job, &waiting, &seq);
+ 		IOLockUnlock(fBoLock);
+ 		if (ret == kIOReturnSuccess) {
+@@ -3066,6 +3221,7 @@ DtvV3D::submitQueued(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *c
+ 			ret = dtv_v3d_kq_place(conn, &waiting);
+ 		}
+ 	} while (ret == kIOReturnSuccess);
++	dtv_v3d_free_claims(claims, claimed);
+ 	if (ret != kIOReturnSuccess) {
+ 		dtv_v3d_kq_job_free(job);
+ 		return ret;
+@@ -3122,6 +3278,64 @@ DtvV3D::queueWaitSurface(uint32_t key, bool unknown_all, uint64_t timeout_ns)
+ 	}
+ 	return dtv_v3d_kq_wait(NULL, known ? DTV_V3D_KQ_KEY : DTV_V3D_KQ_ALL, key, timeout_ns);
+ }
++
++/* DTV_V3D_SEL_SURFACE_SEED: a move of a surface's lock seed that is client's own. */
++IOReturn
++DtvV3D::surfaceSeed(DtvV3DUserClient *client, uint64_t surface_id, uint64_t seed)
++{
++	IOReturn ret = kIOReturnNotFound;
++
++	if (!dtv_v3d_damage_on) {
++		return kIOReturnUnsupported;
++	}
++	IOLockLock(fBoLock);
++	for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS; h++) {
++		const struct dtv_v3d_bo *slot = &dtv_v3d_bo_table[h];
++		struct dtv_v3d_followed *f;
++
++		if (dtv_v3d_bo_page[h] == 0 || slot->surface_id != surface_id ||
++		    !dtv_v3d_bo_usable(slot) || slot->owner != client) {
++			continue;
++		}
++		/* (Not a surface that is shown: there is nobody to tell.) */
++		f = dtv_v3d_damage_find(&dtv_v3d_damage_book, dtv_v3d_bo_page[h]);
++		if (f != NULL) {
++			dtv_v3d_damage_seed(f, (uint32_t)seed);
++		}
++		ret = kIOReturnSuccess;
++		break;
++	}
++	IOLockUnlock(fBoLock);
++	return ret;
++}
++
++/*
++ * What the jobs queued by now write in the memory whose first page is given, since the last call
++ * for it.  Nothing is known of memory that is no BO here, nor of a surface that a program has
++ * mapped as a BO: it writes there by the processor, and nobody is told.
++ */
++void
++DtvV3D::takeDamage(uint32_t page, struct dtv_v3d_damage *out)
++{
++	bool found = false;
++	bool mapped = false;
++
++	bzero(out, sizeof(*out));
++	IOLockLock(fBoLock);
++	for (uint32_t h = DTV_V3D_FIRST_CLIENT_HANDLE; h < DTV_V3D_MAX_BOS && page != 0; h++) {
++		if (dtv_v3d_bo_page[h] == page) {
++			found = true;
++			mapped |= dtv_v3d_bo_table[h].mapped;
++		}
++	}
++	if (found) {
++		dtv_v3d_damage_take(&dtv_v3d_damage_book, page, out);
++	}
++	IOLockUnlock(fBoLock);
++	if (mapped) {
++		out->known = 0;
++	}
++}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+@@ -3397,6 +3611,11 @@ static volatile SInt32 dtv_v3d_target_logged; /* the line of the first frame to
+  * *wait_ns is the time taken by them and by the lock(s) of the GPU, *clean_ns the cache maintenance
+  * and *copy_ns the TFU's job; each may be NULL.
+  *
++ * dst->part, when it is not NULL, is the parts of the frame to copy, each a job of the TFU: its
++ * addresses then start at that row and column.  They have to be multiples of 64 bytes: the
++ * columns are, as presentPart() cut them, and the rows of a source whose stride is not get the
++ * whole frame copied.
++ *
+  * The source is cached RAM and the GPU is not coherent: its lines are cleaned to the
+  * point of coherency before the copy, over the rows copied only.  The destination is
+  * the console's frame, which the processor draws the cursor on right after, or a buffer
+@@ -3541,9 +3760,22 @@ DtvV3D::present(const struct dtv_v3d_present_dst *dst, uint32_t flags, IOMemoryD
+ 				worker_held = false;
+ 			}
+ 		}
+-		rc = dtv_v3d_hw_present_blit(&dtv_v3d_hw_state, &dtv_v3d_source_ops, NULL, src,
+-		    offset, src_gpu, stride, width, height, dst_gpu, dst_stride,
+-		    &clean_bytes, &clean_us, &copy_us);
++		const struct dtv_v3d_rect whole = {0u, 0u, width, height};
++		const bool cut = dst != NULL && dst->part != NULL && (stride & 63u) == 0u;
++		const struct dtv_v3d_rect *part = cut ? dst->part : &whole;
++
++		for (uint32_t i = 0; i < (cut ? dst->parts : 1u) && rc == DTV_V3D_OK; i++, part++) {
++			uint64_t bytes = 0, clean = 0, copy = 0;
++
++			rc = dtv_v3d_hw_present_blit(&dtv_v3d_hw_state, &dtv_v3d_source_ops, NULL, src,
++			    offset + (uint64_t)part->y0 * stride + part->x0 * 4u, src_gpu, stride,
++			    part->x1 - part->x0, part->y1 - part->y0,
++			    dst_gpu + part->y0 * dst_stride + part->x0 * 4u, dst_stride,
++			    &bytes, &clean, &copy);
++			clean_bytes += bytes;
++			clean_us += clean;
++			copy_us += copy;
++		}
+ 		if (beside &&
+ 		    resets != __atomic_load_n(&dtv_v3d_hw_state.reset_count, __ATOMIC_ACQUIRE)) {
+ 			/* A job of the core reset the GPU during the copy: what the blit read of
+@@ -3727,11 +3959,44 @@ DtvV3D::presentTo(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint6
+     uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
+     uint64_t *copy_ns)
+ {
++	return presentPart(index, flags, src, offset, stride, width, height, NULL, 0, clean_ns,
++	    wait_ns, copy_ns);
++}
++
++/*
++ * presentTo() of the parts given alone, at most DTV_V3D_PRESENT_PARTS (dtv_v3d_kernel.h:
++ * dtv_v3d_present_part()): each cut to the frame, its columns out to a multiple of 64 texels or
++ * to the frame's edge.  part NULL: the whole frame.  Parts that are all empty: 0, and the GPU is
++ * not asked.
++ */
++int
++DtvV3D::presentPart(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
++    uint32_t stride, uint32_t width, uint32_t height, const struct dtv_v3d_rect *part,
++    uint32_t parts, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns)
++{
++	struct dtv_v3d_rect cut[DTV_V3D_PRESENT_PARTS];
+ 	struct dtv_v3d_present_dst dst;
+ 	uint32_t targets = 0;
++	uint32_t used = 0;
+ 	bool first = false;
+ 	int rc;
+ 
++	if (part != NULL && parts > DTV_V3D_PRESENT_PARTS) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	for (uint32_t i = 0; part != NULL && i < parts; i++) {
++		struct dtv_v3d_rect r = part[i];
++
++		r.x1 = r.x1 < width ? r.x1 : width;
++		r.y1 = r.y1 < height ? r.y1 : height;
++		if (r.x1 <= r.x0 || r.y1 <= r.y0) {
++			continue;
++		}
++		r.x0 &= ~63u;
++		r.x1 = width - r.x1 < 63u ? width : (r.x1 + 63u) & ~63u;
++		cut[used++] = r;
++	}
++
+ 	if ((flags & ~(uint32_t)DTV_V3D_PRESENT_BESIDE) != 0u ||
+ 	    index >= DTV_V3D_PRESENT_TARGETS) {
+ 		return DTV_V3D_ERR_INVAL;
+@@ -3747,6 +4012,8 @@ DtvV3D::presentTo(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint6
+ 	rc = dtv_v3d_present_targets[index].in_use ? DTV_V3D_OK : DTV_V3D_ERR_NOTFOUND;
+ 	if (rc == DTV_V3D_OK) {
+ 		dst = dtv_v3d_present_targets[index].dst;
++		dst.part = part != NULL ? cut : NULL;
++		dst.parts = used;
+ 		/* One line a boot, as the first frame goes to a buffer of the display's. */
+ 		first = OSIncrementAtomic(&dtv_v3d_target_logged) == 0;
+ 	}
+@@ -3757,6 +4024,9 @@ DtvV3D::presentTo(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint6
+ 		    (flags & DTV_V3D_PRESENT_BESIDE) != 0u ? ", beside the GPU's jobs" : "");
+ 	}
+ 
++	if (rc == DTV_V3D_OK && part != NULL && used == 0u) {
++		return DTV_V3D_OK;
++	}
+ 	return rc != DTV_V3D_OK ? rc :
+ 	    present(&dst, flags, src, offset, stride, width, height, clean_ns, wait_ns, copy_ns);
+ }
+@@ -3848,6 +4118,16 @@ extern "C" int
+ dtv_v3d_present_to(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
+     uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
+     uint64_t *copy_ns)
++{
++	return dtv_v3d_present_part(index, flags, src, offset, stride, width, height, NULL, 0,
++	    clean_ns, wait_ns, copy_ns);
++}
++
++/* What dtv_v3d_kernel.h says. */
++extern "C" int
++dtv_v3d_present_part(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
++    uint32_t stride, uint32_t width, uint32_t height, const struct dtv_v3d_rect *part,
++    uint32_t parts, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns)
+ {
+ 	DtvV3D *svc = dtv_v3d_service;
+ 	uint64_t clean = 0, wait = 0, copy = 0;
+@@ -3866,8 +4146,8 @@ dtv_v3d_present_to(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint
+ 	if (svc == NULL || !dtv_v3d_hw_state.started) {
+ 		return ENODEV;
+ 	}
+-	rc = dtv_v3d_present_errno(svc->presentTo(index, flags, src, offset, stride, width, height,
+-	    &clean, &wait, &copy));
++	rc = dtv_v3d_present_errno(svc->presentPart(index, flags, src, offset, stride, width,
++	    height, part, parts, &clean, &wait, &copy));
+ 	if (clean_ns != NULL) {
+ 		*clean_ns = clean;
+ 	}
+@@ -3907,6 +4187,33 @@ dtv_v3d_wait_surface(IOMemoryDescriptor *src, uint32_t timeout_ms)
+ 	       kIOReturnSuccess ? 0 : ETIMEDOUT;
+ }
+ 
++/* What dtv_v3d_kernel.h says. */
++extern "C" int
++dtv_v3d_take_damage(IOMemoryDescriptor *src, struct dtv_v3d_damage *out)
++{
++	DtvV3D *svc = dtv_v3d_service;
++	uint32_t page;
++
++	if (src == NULL || out == NULL) {
++		return EINVAL;
++	}
++	bzero(out, sizeof(*out));
++	__asm__ volatile("dmb ishld" ::: "memory");
++	if (svc == NULL || !dtv_v3d_hw_state.started || !dtv_v3d_damage_on) {
++		return ENODEV;
++	}
++	src->retain();
++	if (src->prepare(kIODirectionNone) != kIOReturnSuccess) {
++		src->release();
++		return ENOMEM;
++	}
++	page = dtv_v3d_first_page(src);
++	(void)src->complete(kIODirectionNone);
++	src->release();
++	svc->takeDamage(page, out);
++	return 0;
++}
++
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ IOReturn
+@@ -3981,6 +4288,9 @@ DtvV3D::retainBOMemory(DtvV3DUserClient *client, uint32_t handle,
+ 		slot->memory->retain();
+ 		*memOut = slot->memory;
+ 		*cacheOut = slot->map_cache;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		slot->mapped = true;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(fBoLock);
+@@ -4575,6 +4885,14 @@ DtvV3DUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a
+ 		args->scalarOutputCount = 0;
+ 		return fService->waitSeq(this, args->scalarInput[0], args->scalarInput[1]);
+ 	}
++
++	case DTV_V3D_SEL_SURFACE_SEED: {
++		if (args->scalarInputCount != 2) {
++			return kIOReturnBadArgument;
++		}
++		args->scalarOutputCount = 0;
++		return fService->surfaceSeed(this, args->scalarInput[0], args->scalarInput[1]);
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	default:
+@@ -4748,10 +5066,12 @@ DtvV3D::importAppleSurface(DtvV3DUserClient *client, struct dtv_v3d_import_surfa
+ 				slot->apple = apple;    /* the hold, given back by drop() */
+ 				slot->apple_ops = apple_ops;
+ 				dtv_v3d_import_open(&slot->import_state, apple.seed);
++				slot->mapped = false;
+ 				slot->in_use = true;
+ 				held = false;           /* the slot owns the hold now */
+ 				mark = dtv_v3d_bo_taken(handle);
+ 				dtv_v3d_bo_key[handle] = dtv_v3d_queue_on ? pfns[0] : 0u;
++				dtv_v3d_bo_page[handle] = dtv_v3d_damage_on ? pfns[0] : 0u;
+ 			}
+ 		}
+ 		if (held && refusal.why == DTV_V3D_QUOTA_OK) {
+diff --git a/iokit/Kernel/arm/dtv_v3d_abi.h b/iokit/Kernel/arm/dtv_v3d_abi.h
+index d91125d..54ce70e 100644
+--- a/iokit/Kernel/arm/dtv_v3d_abi.h
++++ b/iokit/Kernel/arm/dtv_v3d_abi.h
+@@ -135,6 +135,15 @@ enum dtv_v3d_selector {
+ 	 * probe: kIOReturnSuccess when the queue is on, and no report.
+ 	 */
+ 	DTV_V3D_SEL_WAIT_SEQ = 12,
++	/*
++	 * two scalars in: the ID of a surface this connection has imported, and a
++	 * value of its lock seed (IOSurfaceGetSeed()). The move of the seed to that
++	 * value was made by the caller, by a lock and an unlock around nothing, to
++	 * say that the GPU drew in the surface: the processor wrote nothing. Only on
++	 * a kernel whose DTV_V3D_PARAM_DAMAGE is 1; the others answer
++	 * kIOReturnUnsupported or kIOReturnBadArgument.
++	 */
++	DTV_V3D_SEL_SURFACE_SEED = 13,
+ 	DTV_V3D_SEL_COUNT
+ };
+ 
+@@ -161,6 +170,49 @@ struct dtv_v3d_import_surface {
+ 	uint64_t size;       /* out: bytes of the BO: the surface's memory, rounded up to 4 KiB */
+ };
+ 
++/*
++ * What a render job writes in the imported surfaces it names (dtvfbdamage=1), so that the
++ * display copies only that part of a frame. DTV_V3D_PARAM_DAMAGE, asked with
++ * DTV_V3D_SEL_GET_PARAM, is 1 when the kernel wants it; a kernel that does not know the
++ * parameter refuses it, and must then not be given the extension, for it refuses the job.
++ * Without the extension, as with an older library, and for every compute job, each surface
++ * named is taken for written everywhere.
++ *
++ * The extension goes with DRM_V3D_SUBMIT_EXTENSION in the flags of struct drm_v3d_submit_cl and
++ * its address in `extensions`, alone there. Both numbers are far from Linux's, which count from
++ * 0 (enum drm_v3d_param) and 1 (DRM_V3D_EXT_ID_*).
++ */
++#define DTV_V3D_PARAM_DAMAGE      0x64747600u
++#define DTV_V3D_EXT_ID_DAMAGE     0x64747601u
++#define DTV_V3D_DAMAGE_CLAIMS_MAX 64u /* more: the job must go without the extension */
++
++/* dtv_v3d_damage_claim.writes; any other value is "everywhere" too. */
++#define DTV_V3D_WRITES_NOTHING    0u
++#define DTV_V3D_WRITES_RECT       1u
++#define DTV_V3D_WRITES_EVERYWHERE 2u
++
++/* One BO of the job. Several of the same handle add up; a surface without any is written
++ * everywhere. */
++struct dtv_v3d_damage_claim {
++	uint32_t handle;
++	uint32_t writes; /* DTV_V3D_WRITES_* */
++	/* The image written, which has to be the surface's own: its first byte in the BO, and
++	 * the bytes from one row to the next. */
++	uint32_t offset;
++	uint32_t stride;
++	uint32_t x0, x1; /* bytes from the start of a row, the end not included */
++	uint32_t y0, y1; /* rows */
++};
++
++struct dtv_v3d_damage_ext {
++	uint64_t next;  /* the three fields of struct drm_v3d_extension: 0, */
++	uint32_t id;    /* DTV_V3D_EXT_ID_DAMAGE */
++	uint32_t flags; /* and 0 */
++	uint64_t claims; /* the address of `count` struct dtv_v3d_damage_claim */
++	uint32_t count;
++	uint32_t pad;   /* zero */
++};
++
+ /* 'BGRA' as an OSType (the IOSurface format of the display, `fmt 0x42475241` in
+  * its log): 32 bits a pixel, blue in the first byte of memory, alpha last. */
+ #define DTV_V3D_FORMAT_BGRA8888 0x42475241u
+diff --git a/iokit/Kernel/arm/dtv_v3d_damage.h b/iokit/Kernel/arm/dtv_v3d_damage.h
+new file mode 100644
+index 0000000..d8b6486
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_v3d_damage.h
+@@ -0,0 +1,185 @@
++/*
++ * Which part of a surface the GPU's jobs wrote since a present last asked (boot argument
++ * dtvfbdamage of DtvV3D.cpp, the macOS route only), so that DtvMobileFramebuffer copies to the
++ * screen what changed and not the whole frame.
++ *
++ * The book alone: no lock, no log and no kernel header but the ABI's, so that
++ * tests/dtv_v3d_damage_host.c runs it on the Mac. The caller serializes every call.
++ *
++ * A surface is followed from the first present of it on, by the first page of its memory, which
++ * is what the handles of several connections have in common: the few surfaces that are shown are in
++ * here, not the hundreds that are imported. What is not in here is written everywhere, for the one
++ * who asks. A surface leaves as soon as one of its BOs goes: its pages may then be another's.
++ */
++
++#ifndef DTV_V3D_DAMAGE_H
++#define DTV_V3D_DAMAGE_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "dtv_v3d_abi.h"
++
++#define DTV_V3D_DAMAGE_SURFACES 8u
++
++/* Texels of 4 bytes, the ends not included; nothing when an end is not after its start. */
++struct dtv_v3d_rect {
++	uint32_t x0, y0, x1, y1;
++};
++
++/* What dtv_v3d_take_damage() answers. */
++struct dtv_v3d_damage {
++	uint32_t            known;  /* 0: anything may have been written, rect says nothing */
++	struct dtv_v3d_rect rect;   /* all that was written lies in it */
++	/*
++	 * The moves of the surface's lock seed that the GPU's driver made itself, to say that it
++	 * drew (DTV_V3D_SEL_SURFACE_SEED): bit i, the move to seed - i. Any other move is of
++	 * somebody who locked the surface to write in it by the processor.
++	 */
++	uint32_t            seed;
++	uint64_t            seeds;
++};
++
++struct dtv_v3d_followed {
++	uint32_t              page;  /* 0: an empty place */
++	uint64_t              taken; /* when it was last asked for, by `clock` */
++	struct dtv_v3d_damage damage;
++};
++
++struct dtv_v3d_damage_book {
++	struct dtv_v3d_followed surface[DTV_V3D_DAMAGE_SURFACES];
++	uint64_t                clock;
++};
++
++/* The surface as the kernel knows it, against which a claim is checked. */
++struct dtv_v3d_image {
++	uint32_t width, height; /* texels of 4 bytes */
++	uint32_t stride;        /* bytes */
++	uint64_t offset;        /* its first texel, in its memory */
++};
++
++static inline struct dtv_v3d_followed *
++dtv_v3d_damage_find(struct dtv_v3d_damage_book *book, uint32_t page)
++{
++	for (uint32_t i = 0; i < DTV_V3D_DAMAGE_SURFACES && page != 0u; i++) {
++		if (book->surface[i].page == page) {
++			return &book->surface[i];
++		}
++	}
++	return NULL;
++}
++
++/*
++ * A job that names the surface is about to be queued. claims, of `count`, are what its program
++ * says of the BOs it names (struct dtv_v3d_damage_claim), handle is this surface's among them:
++ * without a claim, or with one that is not of the surface as it is, the whole of it is written.
++ *
++ * A claim is taken at its word. A program can claim less than it draws only of a surface that it
++ * can write anyway, and only makes its own picture wrong: old pixels of that surface stay on the
++ * screen. The rectangle never leaves the surface, so nothing else can be shown by it.
++ */
++static inline void
++dtv_v3d_damage_job(struct dtv_v3d_followed *f, uint32_t handle, const struct dtv_v3d_image *image,
++    const struct dtv_v3d_damage_claim *claims, uint32_t count)
++{
++	struct dtv_v3d_rect *all = &f->damage.rect;
++	bool said = false;
++
++	for (uint32_t i = 0; i < count; i++) {
++		const struct dtv_v3d_damage_claim *c = &claims[i];
++		struct dtv_v3d_rect r;
++
++		if (c->handle != handle) {
++			continue;
++		}
++		said = true;
++		if (c->writes == DTV_V3D_WRITES_NOTHING) {
++			continue;
++		}
++		if (c->writes != DTV_V3D_WRITES_RECT || c->stride != image->stride ||
++		    c->offset != image->offset) {
++			f->damage.known = 0u;
++			continue;
++		}
++		r.x0 = c->x0 / 4u;
++		r.x1 = c->x1 / 4u + (c->x1 % 4u != 0u);
++		r.y0 = c->y0;
++		r.y1 = c->y1;
++		r.x1 = r.x1 < image->width ? r.x1 : image->width;
++		r.y1 = r.y1 < image->height ? r.y1 : image->height;
++		if (r.x1 <= r.x0 || r.y1 <= r.y0) {
++			continue;
++		}
++		if (all->x1 <= all->x0 || all->y1 <= all->y0) {
++			*all = r;
++			continue;
++		}
++		all->x0 = r.x0 < all->x0 ? r.x0 : all->x0;
++		all->y0 = r.y0 < all->y0 ? r.y0 : all->y0;
++		all->x1 = r.x1 > all->x1 ? r.x1 : all->x1;
++		all->y1 = r.y1 > all->y1 ? r.y1 : all->y1;
++	}
++	if (!said) {
++		f->damage.known = 0u;
++	}
++}
++
++/* The surface's lock seed moved to `seed` by a move of the GPU's driver, which wrote nothing. */
++static inline void
++dtv_v3d_damage_seed(struct dtv_v3d_followed *f, uint32_t seed)
++{
++	const uint32_t ahead = seed - f->damage.seed;
++	const uint32_t back = f->damage.seed - seed;
++
++	if (f->damage.seeds == 0u || (ahead >= 64u && back >= 64u)) {
++		f->damage.seed = seed;
++		f->damage.seeds = 1u;
++	} else if (ahead < 64u) {
++		f->damage.seeds = (f->damage.seeds << ahead) | 1u;
++		f->damage.seed = seed;
++	} else {
++		f->damage.seeds |= 1ULL << back; /* two threads told it in the other order */
++	}
++}
++
++/* A BO of that memory goes. */
++static inline void
++dtv_v3d_damage_forget(struct dtv_v3d_damage_book *book, uint32_t page)
++{
++	struct dtv_v3d_followed *f = dtv_v3d_damage_find(book, page);
++
++	if (f != NULL) {
++		f->page = 0u;
++	}
++}
++
++/*
++ * What was written in the surface since it was last asked for, and nothing written any more. The
++ * first time it is asked for it is followed from here on, in the place of the one asked for the
++ * longest ago, and the answer is that nothing is known. The seeds stay: each is said once.
++ */
++static inline void
++dtv_v3d_damage_take(struct dtv_v3d_damage_book *book, uint32_t page, struct dtv_v3d_damage *out)
++{
++	const struct dtv_v3d_damage nothing = {1u, {0u, 0u, 0u, 0u}, 0u, 0u};
++	struct dtv_v3d_followed *f = dtv_v3d_damage_find(book, page);
++
++	if (f == NULL) {
++		f = &book->surface[0];
++		for (uint32_t i = 1; i < DTV_V3D_DAMAGE_SURFACES && f->page != 0u; i++) {
++			if (book->surface[i].page == 0u || book->surface[i].taken < f->taken) {
++				f = &book->surface[i];
++			}
++		}
++		f->page = page;
++		f->damage = nothing;
++		f->damage.known = 0u;
++	}
++	*out = f->damage;
++	f->damage.known = 1u;
++	f->damage.rect = nothing.rect;
++	f->taken = ++book->clock;
++}
++
++#endif /* DTV_V3D_DAMAGE_H */
+diff --git a/iokit/Kernel/arm/dtv_v3d_kernel.h b/iokit/Kernel/arm/dtv_v3d_kernel.h
+index 5c54cef..bf6bde7 100644
+--- a/iokit/Kernel/arm/dtv_v3d_kernel.h
++++ b/iokit/Kernel/arm/dtv_v3d_kernel.h
+@@ -11,6 +11,7 @@
+ #include <stdint.h>
+ 
+ #include "DtvSurface.h"
++#include "dtv_v3d_damage.h"
+ 
+ #if defined(__cplusplus)
+ extern "C" {
+@@ -88,6 +89,33 @@ int dtv_v3d_present_to(uint32_t index, uint32_t flags, IOMemoryDescriptor *src,
+     uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
+     uint64_t *copy_ns);
+ 
++/*
++ * dtv_v3d_present_to() for the parts of the frame alone that differ from what the buffer holds
++ * (dtvfbdamage): `parts` rectangles in texels, at most DTV_V3D_PRESENT_PARTS, each cut to the
++ * frame and its columns taken out to a multiple of 64.  The rest of the buffer is not written.
++ * The arguments before `part` are the whole frame's.  A source whose stride is not a multiple of
++ * 64 bytes is copied whole, and so is any with part NULL; empty rectangles copy nothing.  After
++ * an errno the buffer is anything, whatever the parts were.
++ */
++#define DTV_V3D_PRESENT_PARTS 2u
++int dtv_v3d_present_part(uint32_t index, uint32_t flags, IOMemoryDescriptor *src,
++    uint64_t offset, uint32_t stride, uint32_t width, uint32_t height,
++    const struct dtv_v3d_rect *part, uint32_t parts, uint64_t *clean_ns, uint64_t *wait_ns,
++    uint64_t *copy_ns);
++
++/*
++ * What the GPU's jobs queued by now write in the surface whose memory is src (as for
++ * dtv_v3d_present) since the last call for it (dtvfbdamage=1|2; dtv_v3d_damage.h).  Meant for
++ * the moment the surface is shown, before a job of a later frame may be queued on it; the caller
++ * then waits for the jobs, with dtv_v3d_wait_surface().  Returns 0 and *out, whose `known` is 0
++ * when anything may have been written: the first call for a surface, one that the GPU driver does
++ * not know or that a program has mapped, a job that did not say what it writes.  ENODEV without
++ * the argument or the GPU service, ENOMEM when src cannot be wired, EINVAL for a null pointer:
++ * *out then knows nothing either.  What the processor writes is not in it, only which moves of
++ * the surface's lock seed were the GPU driver's own.  May sleep.
++ */
++int dtv_v3d_take_damage(IOMemoryDescriptor *src, struct dtv_v3d_damage *out);
++
+ /*
+  * Before the processor reads the frame src holds (as for dtv_v3d_present): wait for the
+  * GPU jobs queued by now that name it (dtvgpu_queue=1), timeout_ms at most.  Returns 0 when
+-- 
+2.52.0
+

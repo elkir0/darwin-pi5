@@ -216,6 +216,7 @@ static int32_t fake_call_method(uint32_t conn, uint32_t selector, const uint64_t
 		break;
 	}
 	case DTV_V3D_SEL_FREE_BO:
+	case DTV_V3D_SEL_SURFACE_SEED:
 		break;
 	case DTV_V3D_SEL_OPEN_FB: {
 		struct dtv_v3d_fb fb = {
@@ -317,6 +318,22 @@ int main(void)
 	      "dtvdrm_get_version calls DTV_V3D_SEL_VERSION");
 	check(abi_ver == DTV_V3D_ABI_VERSION && abi_ver == 2u,
 	      "dtvdrm_get_version returns ABI version 2");
+
+	/* The driver's own move of a surface's seed. */
+	check(dtvdrm_surface_seed(fd, 77u, 0xfffffff0u) == 0, "dtvdrm_surface_seed succeeds");
+	check(g_fake.last_selector == DTV_V3D_SEL_SURFACE_SEED && g_fake.last_scalar_cnt == 2u &&
+		  g_fake.last_scalars[0] == 77u && g_fake.last_scalars[1] == 0xfffffff0u &&
+		  g_fake.last_in_struct_cnt == 0,
+	      "dtvdrm_surface_seed gives the surface and the seed to DTV_V3D_SEL_SURFACE_SEED");
+	g_fake.next_method_kr = FAKE_IORETURN_UNSUPPORTED;
+	errno = 0;
+	check(dtvdrm_surface_seed(fd, 77u, 1u) == -1 && errno == EIO,
+	      "dtvdrm_surface_seed says that the kernel does not want to know");
+	g_fake.next_method_kr = FAKE_IORETURN_NOT_FOUND;
+	check(dtvdrm_surface_seed(fd, 78u, 1u) == -1 && errno == ENOENT,
+	      "and another way that the surface is not imported");
+	check(dtvdrm_surface_seed(-1, 77u, 1u) == -1 && errno == EBADF,
+	      "dtvdrm_surface_seed refuses a descriptor that is no connection");
 
 	/* 2. DRM_IOCTL_V3D_GET_PARAM. */
 	struct drm_v3d_get_param gp = {

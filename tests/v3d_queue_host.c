@@ -351,7 +351,7 @@ static void step(void)
 			copy_texture(t, u, 0, 0, WIDTH, HEIGHT);
 			copy_texture(t, u, 5, 7, 90, 80);
 		} else if (rwa_buffer_texture_copy(buffers[a], 0, 60 * 4, 60 * 4 * 40, textures[t],
-						   0, 0, origin, size, 1, why, sizeof(why)) != 0) {
+						   0, 0, origin, size, 1, 0, why, sizeof(why)) != 0) {
 			die("rwa_buffer_texture_copy");
 		}
 		break;

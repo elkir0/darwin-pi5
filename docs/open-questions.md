@@ -278,7 +278,7 @@ history; it is how the next agent knows what was already tried.
   CMD17, through the Buffer Data Port register, four bits at 25 MHz): 64 MiB in 15.955 s, 121.7 us
   a block. The same capture. M4 is not started (Q85).
 
-- **Q102 — does the Pi 5's A76 have SHA-512 (and SHA-3)?** The QEMU `cortex-a76` model reports
+- **Q102 — does the Pi 5's A76 have SHA-512 (and SHA-3)?** Answered (2026-12-22, `m27-hw-140`): no, macOS reports 0 for both; `libcorecrypto` does without, and patches 0133 and 0224 serve the programs that do not ask. The question as it was: the QEMU `cortex-a76` model reports
   `ID_AA64ISAR0.SHA2 = 1` (SHA-256 only) and `SHA3 = 0`, and its `sha512h` and `eor3` take a
   synchronous exception (`tools/bench/instruction-probe/`). A SHA-384/512 digest through the asm of
   `libcorecrypto` — 144 words of the `0xCE` class in each of its two images — would therefore be a
@@ -2321,10 +2321,13 @@ history; it is how the next agent knows what was already tried.
   without that name. `diskutil` printed nothing, `DADiskCopyDescription()` was NULL for every volume, `filecoordinationd` read the path of
   a volume in that NULL and died in a loop. The code is gone: each volume has its description, macOS mounts what it finds, and the
   picture of "Macintosh HD" stays (`tools/guest-update/volume-icon.sh`). A disk with no picture of its own is drawn without one, as before Q180.
-- **Q188 — a real Mac's security: what is left on the board?** Open (2026-12-22, `m27-hw-132`). (a) WebKit's GPU process may not map our Metal plug-in:
-  Apple's profile allows a graphics driver from `/System/Library/Extensions` only, on the sealed volume, which we do not change. A narrow answer of the
-  kernel for the guarded folder `/Library/GPUBundles` is the likely way, with its row in `docs/security-debt.md`; the GPU's user client comes next.
+- **Q188 — a real Mac's security: what is left on the board?** Open (2026-12-22, `m27-hw-132`). (a) **Answered** (`m27-hw-149`): WebKit's GPU process maps our
+  Metal plug-in by a narrow answer of the kernel (patch 0225, its row in `docs/security-debt.md`), and WebGL is drawn by the GPU at 57 to 59 images/s. The
+  user client was allowed already; three calls of Mesa and of our library were not (`docs/facts.md`).
   (b) The cryptexes are copies, not the sealed images (patch 0222). (c) At the first login of a strict start, `opendirectoryd` answers nobody for 25 to 45 s, or our own job is held for a minute. The everyday profile does not
   do it. Its threads wait at the lowest priority; a larger share for them (patch 0221) did not help. Next: which programs take the processors then.
-- **Q189 — why are the widgets of the desktop drawn with noise?** Open (2026-12-22, `m27-hw-127` on). They show for the first time under Apple's modules:
-  the calendar and the weather have holes in their text, a third one is coloured noise. Likely the same cause as the icons composed anew.
+- **Q189 — why are the widgets of the desktop drawn with noise?** Answered (2026-12-22, `m27-hw-153`). The shader compiler
+  read a pixel's colour from the tile buffer in several words, and a thread switch of a spill came between them: the
+  second word was another thread's. Mesa patch 0026 keeps the switch out. The icons composed anew did not share the cause:
+  they had two of their own, strips that were not cut at an index of all ones and a surface whose caches the kernel did
+  not maintain (patch 0226); they are right since `m27-hw-161`.

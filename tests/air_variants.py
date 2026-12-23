@@ -12,6 +12,7 @@ import os
 import re
 import struct
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,8 +45,8 @@ class Function:
     name: str
 
 
-def find_function(library: Path, name: str) -> Function | None:
-    """`name` in a .metallib, fat or not (air_kernels.cut_bitcode has the layout)."""
+def functions(library: Path) -> Iterator[Function]:
+    """The functions of a .metallib, fat or not (air_kernels.cut_bitcode has the layout)."""
     data = library.read_bytes()
     base = 0
     if data[:4] == FAT_MAGIC:
@@ -64,12 +65,16 @@ def find_function(library: Path, name: str) -> Function | None:
             (length,) = struct.unpack_from("<H", data, at + 4)
             tags[data[at : at + 4]] = data[at + 6 : at + 6 + length]
             at += 6 + length
-        if tags[b"NAME"].rstrip(b"\0").decode() == name:
-            (offset,) = struct.unpack_from("<Q", tags[b"OFFT"], 16)
-            (module_size,) = struct.unpack_from("<Q", tags[b"MDSZ"])
-            return Function(library, base + section_at + offset, module_size, name)
+        name = tags[b"NAME"].rstrip(b"\0").decode()
+        (offset,) = struct.unpack_from("<Q", tags[b"OFFT"], 16)
+        (module_size,) = struct.unpack_from("<Q", tags[b"MDSZ"])
+        yield Function(library, base + section_at + offset, module_size, name)
         entry += size
-    return None
+
+
+def find_function(library: Path, name: str) -> Function | None:
+    """`name` in a .metallib."""
+    return next((f for f in functions(library) if f.name == name), None)
 
 
 @dataclass(frozen=True)

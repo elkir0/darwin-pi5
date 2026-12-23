@@ -133,11 +133,108 @@ static void test_picture(void)
 	CHECK(dtv_modes_to_picture(-3, 0, 1920u, 1280u) == -2);
 	/* No rectangle: as it is. */
 	CHECK(dtv_modes_to_picture(-77, 5, 0u, 1280u) == -77);
+	/* Underscan 90% on 1920x1080 ({96, 54, 1728, 972}): panel corners and centre map back to
+	 * the desktop's own corners and centre. */
+	CHECK(dtv_modes_to_picture(96, 96, 1728u, 1920u) == 0);
+	CHECK(dtv_modes_to_picture(54, 54, 972u, 1080u) == 0);
+	CHECK(dtv_modes_to_picture(960, 96, 1728u, 1920u) == 960);
+	CHECK(dtv_modes_to_picture(540, 54, 972u, 1080u) == 540);
+	CHECK(dtv_modes_to_picture(1823, 96, 1728u, 1920u) == 1918);
+	CHECK(dtv_modes_to_picture(1824, 96, 1728u, 1920u) == 1920);
+}
+
+static void check_underscan_yes(uint64_t sw, uint64_t sh, uint32_t aw, uint32_t ah, uint32_t pw,
+				uint32_t ph, int32_t rx, int32_t ry, uint32_t rw, uint32_t rh)
+{
+	struct dtv_rect out;
+
+	memset(&out, 0xa5, sizeof(out));
+	CHECK(dtv_modes_underscan(sw, sh, aw, ah, pw, ph, rx, ry, rw, rh, &out));
+	CHECK(out.x == (uint32_t)rx && out.y == (uint32_t)ry && out.width == rw &&
+	      out.height == rh);
+}
+
+static void check_underscan_no(uint64_t sw, uint64_t sh, uint32_t aw, uint32_t ah, uint32_t pw,
+			       uint32_t ph, int32_t rx, int32_t ry, uint32_t rw, uint32_t rh)
+{
+	struct dtv_rect out;
+
+	memset(&out, 0xa5, sizeof(out));
+	CHECK(!dtv_modes_underscan(sw, sh, aw, ah, pw, ph, rx, ry, rw, rh, &out));
+	CHECK(out.x == 0u && out.y == 0u && out.width == 0u && out.height == 0u);
+}
+
+static void test_underscan(void)
+{
+	uint64_t w, h;
+
+	/* 100 %: the slider at "Off", not an underscan. */
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 0, 0, 1920u, 1080u);
+	/* 97 %, 90 %, and 75 % on a 1920x1080 panel. */
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 29, 16, 1862u, 1048u);
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 96, 54, 1728u, 972u);
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 240, 135, 1440u, 810u);
+	/* 75 % with two pixels of rounding allowed, and three pixels below refused. */
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 241, 136, 1438u, 808u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 241, 136, 1437u, 808u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 241, 136, 1438u, 807u);
+	/* 74 %: below the slider's 75 % floor. */
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 250, 140, 1420u, 800u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 249, 140, 1421u, 799u);
+	/* Centring: one pixel of rounding on each side allowed, two pixels off centre refused. */
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 28, 16, 1862u, 1048u);
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 30, 16, 1862u, 1048u);
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 29, 15, 1862u, 1048u);
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 29, 17, 1862u, 1048u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 27, 16, 1862u, 1048u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 31, 16, 1862u, 1048u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 29, 14, 1862u, 1048u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 29, 18, 1862u, 1048u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 100, 54, 1728u, 972u);
+	/* Odd sizes: either floor or ceil of the half-margin is centred, one more off is not. */
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 29, 16, 1861u, 1047u);
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 30, 17, 1861u, 1047u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 28, 16, 1861u, 1047u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 31, 16, 1861u, 1047u);
+	check_underscan_yes(1365u, 767u, 1365u, 767u, 1365u, 767u, 68, 38, 1229u, 691u);
+	check_underscan_yes(1365u, 767u, 1365u, 767u, 1365u, 767u, 171, 96, 1023u, 575u);
+	check_underscan_no(1365u, 767u, 1365u, 767u, 1365u, 767u, 172, 96, 1021u, 575u);
+	/* Smaller in one direction only. */
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 96, 0, 1728u, 1080u);
+	check_underscan_yes(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 0, 54, 1920u, 972u);
+	/* Empty rectangle or panel. */
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 0, 0, 0u, 0u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 96, 54, 0u, 972u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 96, 54, 1728u, 0u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 0u, 1080u, 0, 0, 1728u, 972u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 0u, 0, 0, 1728u, 972u);
+	/* Outside the panel, negative origin, or uint32 overflow on x + w. */
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, -1, 54, 1728u, 972u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 96, -1, 1728u, 972u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 200, 54, 1728u, 972u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 96, 120, 1728u, 972u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 0, 0, 1921u, 1080u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 0x7fffffff, 0, 1728u, 972u);
+	/* A top-left corner picture of a table timing (origin 0,0) is NOT an underscan, and
+	 * dtv_modes_picture() still yields its mode size. */
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 0, 0, 1600u, 900u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 0, 0, 1440u, 900u);
+	check_underscan_no(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 0, 0, 1280u, 800u);
+	dtv_modes_picture(1920u, 1080u, 1440u, 900u, &w, &h);
+	CHECK(w == 1440u && h == 900u);
+	/* Surface matches active mode (1280x720) vs unrelated surface. */
+	check_underscan_yes(1280u, 720u, 1280u, 720u, 1920u, 1080u, 96, 54, 1728u, 972u);
+	check_underscan_no(1280u, 720u, 1920u, 1080u, 1920u, 1080u, 96, 54, 1728u, 972u);
+	check_underscan_no(0x100000780ull, 1080u, 1920u, 1080u, 1920u, 1080u, 96, 54, 1728u, 972u);
+	/* NULL out pointer is allowed. */
+	CHECK(dtv_modes_underscan(1920u, 1080u, 1920u, 1080u, 1920u, 1080u, 96, 54, 1728u, 972u,
+				  NULL));
 }
 
 int main(void)
 {
 	test_picture();
+	test_underscan();
 	test_table_of_a_1080p_console();
 	test_table_of_a_smaller_console();
 	test_table_of_no_console();

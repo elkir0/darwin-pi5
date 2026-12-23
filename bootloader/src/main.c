@@ -80,9 +80,9 @@ void loader_main(uint64_t dtb)
 	__asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
 	/* AArch64 Instruction Set Attribute Register 0: RNDR, the architected random
 	 * number generator, is bits [63:60] (1: implemented); the LSE atomics are
-	 * [23:20] (2: implemented) and CRC32 is [19:16] (1: implemented). The loader's
-	 * seed for the kernel's random numbers is no entropy source; this is what the
-	 * core has. */
+	 * [23:20] (2: implemented) and CRC32 is [19:16] (1: implemented). The
+	 * kernel's seed takes its numbers from the board's generator (entropy.c); this
+	 * is what the core has. */
 	__asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
 	/* AArch64 Instruction Set Attribute Register 1: the features that decide
 	 * whether an instruction of ARMv8.3 is architectural on this core --

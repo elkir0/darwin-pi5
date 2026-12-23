@@ -17,9 +17,13 @@
  * Off by default: without the boot argument dtvsmc=1 this start() logs nothing and returns
  * false; a value that is not exactly "1" logs one line and returns false.
  *
- * The user client is DtvSMCUserClient, named by the personality's IOUserClientClass (and set
- * again in start(), so the property is there whatever the personality merging does), so
- * IOService's default newUserClient instantiates it on IOServiceOpen.  Its externalMethod
+ * The user client is AppleSMCClient, Apple's own name again: the Sandbox profiles of macOS that
+ * let a daemon open the SMC say (iokit-user-client-class "AppleSMCClient") -- WindowServer's,
+ * PerfPowerServices', frameworks.sb.  Under another name they were all refused, and
+ * PerfPowerServices went through 2^32 keys (m27-hw-149).  The personality's IOUserClientClass
+ * names it (and start() sets it again, so the property is there whatever the personality
+ * merging does), so IOService's default newUserClient instantiates it on IOServiceOpen.  Its
+ * externalMethod
  * answers the selectors libSMC uses -- 0 (open) and 1 (close) as scalar calls, answered with
  * success (_SMCOpenAppleSMC 0x1958CC2F8, _SMCCloseAppleSMC 0x1958CC6BC) -- and 2, the struct
  * call (_SMCKextCall 0x1958CC744: selector 2, 168-byte structures both ways), checking every
@@ -61,13 +65,13 @@ class AppleSMC : public IOService
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
 
-	/* dtv_smc_handle for DtvSMCUserClient::externalMethod, one caller at a time. */
+	/* dtv_smc_handle for AppleSMCClient::externalMethod, one caller at a time. */
 	int handle(const uint8_t *req, size_t reqBytes, uint8_t *ans, size_t ansBytes);
 };
 
-class DtvSMCUserClient : public IOUserClient
+class AppleSMCClient : public IOUserClient
 {
-	OSDeclareDefaultStructors(DtvSMCUserClient);
+	OSDeclareDefaultStructors(AppleSMCClient);
 
       public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -77,7 +81,7 @@ class DtvSMCUserClient : public IOUserClient
 };
 
 OSDefineMetaClassAndStructors(AppleSMC, IOService);
-OSDefineMetaClassAndStructors(DtvSMCUserClient, IOUserClient);
+OSDefineMetaClassAndStructors(AppleSMCClient, IOUserClient);
 
 /* --- The ops the core sees ------------------------------------------------------------------ */
 
@@ -142,7 +146,7 @@ bool AppleSMC::start(IOService *provider)
 	}
 	/* The user client class, so the default newUserClient finds it even if the
 	 * personality's property did not reach the registry entry. */
-	setProperty("IOUserClientClass", "DtvSMCUserClient");
+	setProperty("IOUserClientClass", "AppleSMCClient");
 	dtv_smc_init(&fSmc, &kOps, this);
 	registerService();
 	IOLog("dtv smc: AppleSMC up: the die temperature under Malum's names, and the fan "
@@ -169,10 +173,10 @@ int AppleSMC::handle(const uint8_t *req, size_t reqBytes, uint8_t *ans, size_t a
 	return rc;
 }
 
-/* --- DtvSMCUserClient ------------------------------------------------------------------------ */
+/* --- AppleSMCClient -------------------------------------------------------------------------- */
 
 /* The same locking as DtvWiFiUserClient: one call at a time on one connection. */
-bool DtvSMCUserClient::start(IOService *provider)
+bool AppleSMCClient::start(IOService *provider)
 {
 	if (!IOUserClient::start(provider)) {
 		return false;
@@ -183,14 +187,14 @@ bool DtvSMCUserClient::start(IOService *provider)
 	return true;
 }
 
-IOReturn DtvSMCUserClient::clientClose(void)
+IOReturn AppleSMCClient::clientClose(void)
 {
 	terminate();
 	return kIOReturnSuccess;
 }
 
-IOReturn DtvSMCUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
-					  IOExternalMethodDispatch *, OSObject *, void *)
+IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
+					IOExternalMethodDispatch *, OSObject *, void *)
 {
 	AppleSMC *owner;
 	uint8_t in[DTV_SMC_WIRE_BYTES];

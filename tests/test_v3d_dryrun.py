@@ -100,6 +100,33 @@ fragment half4 writes(Corner in [[stage_in]], device float4 *out [[buffer(1)]])
     out[0] = in.position;
     return half4(1);
 }
+
+struct Two {
+    float4 colour [[color(0)]];
+    half2 cover [[color(1)]];
+};
+
+constant uint4 mode [[function_constant(5)]];
+
+/* More values alive at once than a thread has registers, and both targets read. */
+#define TAKE(n) \\
+    float4 a##n = image.sample(linear, at); \\
+    at = a##n.yx + in.uv; \\
+    float4 b##n = image.sample(linear, at); \\
+    at = b##n.wz + in.uv;
+#define USE(n) sum = fract(sum * a##n + b##n.wzyx);
+
+fragment Two crowded(Corner in [[stage_in]], float4 under [[color(0)]], half2 cover [[color(1)]],
+                     texture2d<float> image [[texture(0)]], sampler linear [[sampler(0)]])
+{
+    float2 at = in.uv;
+    TAKE(0) TAKE(1) TAKE(2) TAKE(3) TAKE(4) TAKE(5) TAKE(6) TAKE(7) TAKE(8) TAKE(9)
+    TAKE(10) TAKE(11) TAKE(12) TAKE(13) TAKE(14) TAKE(15)
+    float4 sum = in.uv.xyxy * float(mode.y);
+    USE(15) USE(14) USE(13) USE(12) USE(11) USE(10)
+    USE(9) USE(8) USE(7) USE(6) USE(5) USE(4) USE(3) USE(2) USE(1) USE(0)
+    return {sum + under, cover.yx + half2(sum.xy)};
+}
 """
 
 
@@ -233,6 +260,47 @@ def test_a_fragment_reads_the_framebuffer_from_the_tile_buffer(library: Path) ->
     assert reads == {"shade": 0, "over": 2}
 
 
+def test_no_thread_switch_cuts_a_load_from_the_tile_buffer(library: Path) -> None:
+    """A colour is loaded in up to four words (four with RGBA32Float, two with RG16Float). With no
+    register left Mesa spilled the first one before it read the second, and the thread switch of the
+    spill let another thread load in between: the desktop's widgets were drawn with noise
+    (tools/gpu/mesa-patches/0026-*)."""
+    done = dryrun(library, "numbered", "crowded", "--format", "125,65", debug="fs,shaderdb")
+    assert done.returncode == 0, done.stderr[-4000:]
+    stats = re.search(r"SHADER-DB-crowded .*?(\d+):\d+ spills:fills", done.stderr)
+    assert stats and int(stats[1]) > 0, "the shader has to spill, or this proves nothing"
+
+    code = re.split(r"MESA_SHADER_FRAGMENT prog \S+ QPU:", done.stderr)[-1]
+    lines = [line for line in code.splitlines() if re.search(r"\b0x[0-9a-f]{16}\b", line)]
+    # a switch takes effect after the two instructions that follow it
+    switches = [i + 2 for i, line in enumerate(lines) if re.search(r"\bthrsw\b", line)]
+    # ldtlbu starts a load; the first target's may start without it
+    words = [(i, "ldtlbu" in line) for i, line in enumerate(lines) if "ldtlb" in line]
+    assert [starts for _, starts in words] == [True, False, False, False, True, False]
+    for (word, _), (following, starts) in zip(words, words[1:], strict=False):
+        if not starts:
+            assert not [at for at in switches if word <= at < following], lines[word:following]
+
+
+def test_a_constant_given_as_bytes(library: Path) -> None:
+    """As a "fcvals" line of the plug-in has it: a vector does not fit a whole number."""
+    whole = "5=x" + "00000000" + "02000000" + "00000000" * 2
+    done = dryrun(
+        library, "numbered", "crowded", "--constants-fragment", whole, "--format", "115,65"
+    )
+    assert done.returncode == 0, done.stderr[-4000:]
+    for bad in ("5=x", "5=x0", "5=x0g"):
+        done = dryrun(library, "numbered", "crowded", "--constants-fragment", bad)
+        assert_refused(done, "expected INDEX=VALUE")
+
+
+@pytest.fixture
+def reads_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The processor may read a buffer a job reads: air_bounds.c does, to narrow a small draw."""
+    monkeypatch.setenv("DTV_FAKE_READS", "1")
+
+
+@pytest.mark.usefixtures("reads_free")
 def test_the_draws_of_one_target_share_a_job(library: Path) -> None:
     """Each job loads and stores the whole target: on the Pi 5, a job a draw was 250 jobs and half a
     second an image (Mesa patch 0015).  Two draws that read the same buffers share one; a fragment
@@ -245,6 +313,20 @@ def test_the_draws_of_one_target_share_a_job(library: Path) -> None:
         assert count, done.stdout
         jobs[fragment] = int(count.group(1))
     assert jobs == {"shade": 1, "over": 1, "writes": 8}
+
+
+@pytest.mark.usefixtures("reads_free")
+def test_a_draw_that_samples_its_target_ends_the_job(library: Path) -> None:
+    """What the job drew is in the tile buffer, and the texture unit reads memory: a draw that goes
+    on with the job reads old pixels (Mesa patch 0027)."""
+    jobs = {}
+    for options in ((), ("--sample-target", "0")):
+        done = dryrun(library, "numbered", "shade", "--draws", "8", *options, debug="")
+        assert done.returncode == 0, done.stderr[-4000:]
+        count = re.search(r"^8 draws, (\d+) jobs$", done.stdout, re.MULTILINE)
+        assert count, done.stdout
+        jobs[options] = int(count.group(1))
+    assert jobs == {(): 1, ("--sample-target", "0"): 8}
 
 
 def test_the_air_slice_of_a_fat_file(library: Path, tmp_path: Path) -> None:

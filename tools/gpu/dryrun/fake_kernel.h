@@ -47,4 +47,15 @@ unsigned rwa_dryrun_surfaces_held(void);
 unsigned rwa_dryrun_imports(void);
 unsigned rwa_dryrun_surface_jobs(void);
 
+/*
+ * With DTV_FAKE_DAMAGE=1 the kernel knows the extension that says what a job writes in the
+ * surfaces it names (dtv_v3d_abi.h: struct dtv_v3d_damage_ext), as DtvV3D does with dtvfbdamage;
+ * without it, a job that has one is refused. What the jobs wrote in a surface since the last call:
+ * 0 nothing, 1 the rectangle left in rect (x0, y0, x1, y1; x in bytes of a row, all that was
+ * claimed together), 2 anywhere. And the last seed that the driver said is its own move, 0 before
+ * the first.
+ */
+int rwa_dryrun_surface_written(unsigned id, unsigned rect[4]);
+unsigned rwa_dryrun_surface_seed(unsigned id);
+
 #endif /* DTV_FAKE_KERNEL_H */

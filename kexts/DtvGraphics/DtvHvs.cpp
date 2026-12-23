@@ -18,7 +18,9 @@
  * (DtvMobileFramebuffer.cpp, m27-mu-56).
  *
  * dtvHvsScale(), at the end, is another door to the same core, for DtvMobileFramebuffer's
- * dtvfbmodes=1: it needs neither this service nor dtvhvs=.
+ * dtvfbmodes=1: it needs neither this service nor dtvhvs=.  The ring of screen buffers under it
+ * (dtvHvsRingSet() and its four companions, DtvHvsScale.h) is a third: each buffer's list is
+ * written once, and a flip is one write of the list pointer.
  *
  * Apple's IOService is the only parent: this class has no Apple parent to declare.  The log
  * strings keep at least one constant in __TEXT: ld -kext -segaddr asserts when __TEXT is empty
@@ -625,10 +627,11 @@ void DtvHvs::free()
 	IOService::free();
 }
 
-/* --- The scaled picture (dtvfbmodes=1, DtvHvsScale.h) --------------------------------------- */
+/* --- The scaled picture and the ring (dtvfbmodes=1, DtvHvsScale.h) ---------------------------- */
 
-/* The registers, mapped at the first call and for good (there is no unmap, DtvPlatform.h), and
- * what the core keeps between two calls.  Written under gDtvHvsBusy only. */
+/* The registers, mapped at the first call that may sleep, and for good (there is no unmap,
+ * DtvPlatform.h), and what the core keeps between two calls.  gScaler is written under
+ * gDtvHvsBusy only. */
 static volatile uint32_t *gScaleRegs;
 static struct dtv_hvs_scaler gScaler;
 
@@ -672,28 +675,101 @@ static void dtvHvsScaleLog(void *ctx, const char *fmt, ...)
 	(void)fmt;
 }
 
-enum dtv_hvs_scale_result dtvHvsScale(struct dtv_hvs_scale *out, uint64_t frame, uint32_t pitch,
-				      uint32_t width, uint32_t height)
-{
-	static const struct dtv_hvs_ops kOps = {
-	    dtvHvsScaleRd32, dtvHvsScaleWr32, dtvHvsScaleDelayMs, dtvHvsScaleNowMs, dtvHvsScaleLog};
+static const struct dtv_hvs_ops kScaleOps = {dtvHvsScaleRd32, dtvHvsScaleWr32, dtvHvsScaleDelayMs,
+					     dtvHvsScaleNowMs, dtvHvsScaleLog};
 
+/* The HVS's registers, mapped once: nullptr when the block did not map.  May sleep. */
+static volatile uint32_t *dtvHvsRegs(void)
+{
+	if (gScaleRegs == nullptr) {
+		gScaleRegs = static_cast<volatile uint32_t *>(
+		    dtv_platform_map(kDtvSocBase + DTV_HVS_BASE, DTV_HVS_LEN));
+	}
+	return gScaleRegs;
+}
+
+enum dtv_hvs_scale_result dtvHvsScaleRect(struct dtv_hvs_scale *out, uint64_t frame, uint32_t pitch,
+					  uint32_t width, uint32_t height,
+					  const struct dtv_hvs_place *dst)
+{
 	memset(out, 0, sizeof(*out));
 	out->result = DTV_HVS_SCALE_REFUSED;
 	if (!OSCompareAndSwap(0u, 1u, &gDtvHvsBusy)) {
 		out->why = "the flip of dtvhvs=2 is running";
 		return out->result;
 	}
-	if (gScaleRegs == nullptr) {
-		gScaleRegs = static_cast<volatile uint32_t *>(
-		    dtv_platform_map(kDtvSocBase + DTV_HVS_BASE, DTV_HVS_LEN));
-	}
-	if (gScaleRegs == nullptr) {
+	if (dtvHvsRegs() == nullptr) {
 		out->why = "the HVS could not be mapped";
 	} else {
-		(void)dtv_hvs_scale(out, &gScaler, &kOps, nullptr, frame, pitch, width, height,
-				    kDtvHvsWaitMs);
+		(void)dtv_hvs_scale_rect(out, &gScaler, &kScaleOps, nullptr, frame, pitch, width,
+					 height, dst, kDtvHvsWaitMs);
 	}
 	(void)OSCompareAndSwap(1u, 0u, &gDtvHvsBusy);
 	return out->result;
+}
+
+enum dtv_hvs_scale_result dtvHvsScale(struct dtv_hvs_scale *out, uint64_t frame, uint32_t pitch,
+				      uint32_t width, uint32_t height)
+{
+	return dtvHvsScaleRect(out, frame, pitch, width, height, nullptr);
+}
+
+const char *dtvHvsRingSet(uint64_t frame, uint32_t pitch, const uint64_t *address, uint32_t count)
+{
+	char arg[16] = {};
+	const char *why;
+
+	if (!OSCompareAndSwap(0u, 1u, &gDtvHvsBusy)) {
+		return "another caller holds the channel's list pointer";
+	}
+	if (PE_parse_boot_arg_str("dtvhvs", arg, sizeof(arg)) && strcmp(arg, "2") == 0) {
+		/* The flip test arms lists of its own, and takes the channel from the ring: its
+		 * lists would then be built from one the firmware has left. */
+		why = "dtvhvs=2 proves its flip, and arms lists of its own";
+	} else if (dtvHvsRegs() == nullptr) {
+		why = "the HVS could not be mapped";
+	} else {
+		why = dtv_hvs_ring_set(&gScaler, &kScaleOps, nullptr, frame, pitch, address, count);
+	}
+	(void)OSCompareAndSwap(1u, 0u, &gDtvHvsBusy);
+	return why;
+}
+
+/* A buffer of the ring as its callers number them: -1 for the core's none. */
+static int dtvHvsRingIndex(uint32_t i)
+{
+	return i == DTV_HVS_RING_NONE ? -1 : (int)i;
+}
+
+/*
+ * The ring between two frames.  None takes gDtvHvsBusy, sleeps or logs.  The caller serializes
+ * them with dtvHvsScale() and dtvHvsRingSet(), and so keeps them from the flip test of dtvhvs=2,
+ * which arms lists of its own under that lock.  With no registers mapped there is no ring.
+ */
+int dtvHvsRingFree(void)
+{
+	if (gScaleRegs == nullptr) {
+		return -1;
+	}
+	return dtvHvsRingIndex(dtv_hvs_ring_free(&gScaler, &kScaleOps, nullptr));
+}
+
+int dtvHvsRingRunning(void)
+{
+	if (gScaleRegs == nullptr) {
+		return -1;
+	}
+	return dtvHvsRingIndex(dtv_hvs_ring_running(&gScaler, &kScaleOps, nullptr));
+}
+
+bool dtvHvsRingArm(uint32_t index)
+{
+	return gScaleRegs != nullptr && dtv_hvs_ring_arm(&gScaler, &kScaleOps, nullptr, index);
+}
+
+void dtvHvsRingHome(void)
+{
+	if (gScaleRegs != nullptr) {
+		dtv_hvs_ring_home(&gScaler, &kScaleOps, nullptr);
+	}
 }

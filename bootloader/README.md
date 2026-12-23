@@ -44,6 +44,9 @@ On a board with a firmware device tree, the loader:
 7. copies the segments to `phys_base + 16 KiB + (vmaddr - virt_base)`, patches the ADT
    (`dram-base`, `dram-size`, `timebase-frequency`, `random-seed`), builds `boot_args` behind
    it, and jumps to the entry at EL1 with `x0` = physical `boot_args`, MMU and caches off.
+   `random-seed` starts as a counter through an xorshift; on a Pi 5 the numbers of the BCM2712's
+   generator (RNG200, `src/entropy.c`) are then mixed in, if all of them came and passed its own
+   health tests. The console says which: `random:  rng200`, or why not.
    Just before the jump it enables floating point and SIMD at EL1 (`CPACR_EL1.FPEN`, then
    `isb`): XNU's `start.s` enables them with one write and no context synchronization event,
    which QEMU forgives and the Cortex-A76 of the bench did not.

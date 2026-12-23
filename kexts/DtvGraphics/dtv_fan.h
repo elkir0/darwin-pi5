@@ -49,7 +49,7 @@ enum dtv_fan_mode {
 #define DTV_FAN_F_SPINUP (1u << 0)   /* the first seconds at full speed: the kick a fan needs */
 #define DTV_FAN_F_TEMPFAIL (1u << 1) /* the temperature could not be read: doubt */
 #define DTV_FAN_F_STALLED (1u << 2)  /* a duty above its threshold and no rotation for 5 s */
-#define DTV_FAN_F_HOT (1u << 3)	     /* quiet: the die at or above its limit */
+#define DTV_FAN_F_HOT (1u << 3)	     /* the die at or above its emergency limit (80 C, raw) */
 #define DTV_FAN_F_STOPPING (1u << 4) /* the driver is stopping, or the system powers off */
 #define DTV_FAN_F_NOTACH (1u << 6)   /* no tachometer pulse was ever seen (a 2-wire fan) */
 #define DTV_FAN_F_UNREAD (1u << 7)   /* RP1's PWM block does not answer: the duty is unknown */
@@ -93,6 +93,11 @@ struct dtv_fan_state {
 	/* The curve's memory: its last level, kept across the hysteresis. */
 	uint8_t level;
 
+	/* Exponential moving average of the die temperature (alpha = 1/4, integer only,
+	 * millidegrees C), used by the curve; emergency acts on the raw temperature. */
+	uint32_t temp_ema;
+	bool temp_ema_valid;
+
 	/* The stall detector: the duty above its threshold with no rotation since stall_since_ms.
 	 */
 	bool stall_timing;
@@ -104,6 +109,7 @@ struct dtv_fan_state {
 	bool notach_logged;
 
 	/* The last step. */
+	uint32_t target_duty; /* the duty the policy asked for before slew-rate limiting */
 	uint32_t duty;	      /* the duty the hardware was last asked for */
 	uint32_t flags;	      /* DTV_FAN_F_* of the last step */
 	uint32_t last_log_ms; /* the last duty line */

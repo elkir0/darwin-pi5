@@ -49,6 +49,9 @@
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
 #include "nir_format_convert.h"
+#include "air_bounds.h"
+#include "air_cache.h"
+#include "air_reflect.h"
 #include "air_specialize.h"
 #include "nir_air.h"
 #include "nir_serialize.h"
@@ -70,6 +73,7 @@
 #include "null/null_sw_winsys.h"
 #ifdef GALLIUM_V3D
 #include "v3d/drm/v3d_drm_public.h"
+#include "util/build_id.h"
 #include "util/disk_cache.h"
 #include <dtvdrm.h>
 /* v3d_resource.c, from mesa-patches/0022 and 0023: v3d's own headers are not on this file's path */
@@ -83,6 +87,9 @@ struct v3d_dtv_reading *v3d_dtv_reading_create(struct pipe_resource *prsc);
 void v3d_dtv_reading_read(struct v3d_dtv_reading *reading, uint32_t width, uint32_t height,
                           void *dst, uint32_t dst_stride);
 void v3d_dtv_reading_destroy(struct v3d_dtv_reading *reading);
+/* (mesa-patches/0030) */
+bool v3d_dtv_written(struct pipe_context *pctx, struct pipe_resource *prsc, struct pipe_box *box);
+void v3d_dtv_written_taken(struct pipe_resource *prsc);
 #endif
 #ifdef GALLIUM_FREEDRENO
 #include "freedreno/drm/freedreno_drm_public.h"
@@ -95,6 +102,7 @@ void v3d_dtv_reading_destroy(struct v3d_dtv_reading *reading);
 #endif
 #include "util/format/u_format.h"
 #include "util/half_float.h"
+#include "util/u_framebuffer.h"
 #include "util/u_inlines.h"
 #include "util/u_gen_mipmap.h"
 #include "util/u_sampler.h"
@@ -196,9 +204,11 @@ struct rwa_device {
    struct pipe_context *pipe;
 #ifdef GALLIUM_V3D
    int drm_fd;
+   bool no_seeds;   /* the kernel does not want them (rwa_surface_seed) */
    driOptionCache option_info;
    driOptionCache option_cache;
    bool options_initialized;
+   struct disk_cache *translations_disk;   /* a software screen's (translation_cache_open) */
 #endif
 
    /* SOFTPIPE ONLY: for the draw being bound, the copies of the attachments its fragment stage
@@ -292,6 +302,18 @@ struct rwa_device {
     * construction: a buffer joins only when something is encoded into it.
     */
    struct rwa_buffer *encoded;
+
+   /* Small draws narrowed to where they land (draw_bounds): the switch, the registers of the last
+    * run, what became of the last draw, and the attachments drawn into with the largest rectangle
+    * of theirs drawn since the last flush, { x0, y0, x1, y1 }. */
+   struct {
+      bool on;
+      struct air_bounds_scratch scratch;
+      struct rwa_bounds_last last;
+      struct pipe_framebuffer_state pass;
+      unsigned drawn[4];
+      uint64_t jobs;
+   } bounds;
 };
 
 /*
@@ -376,6 +398,10 @@ struct rwa_texture {
     * identity {X, Y, Z, W} on every texture not made with one, and composed into the sampler
     * view's own swizzle when the texture is bound to a shader (bind_stage) */
    unsigned char swizzle[4];
+   /* what of `res` this texture is: all of it, or a VIEW's part (rwa_texture_view_range). The
+    * levels and slices of every call count from these two, and `shape` is the part's own */
+   unsigned base_level, base_layer;
+   unsigned levels;
    unsigned layers;                 /* array slices, or the six faces of a cube */
    /* the samples per texel asked for, on a screen that pretends multisampling with one
     * (msaa_pretended): what the texture answers to as an attachment; 0 when it has them */
@@ -387,6 +413,8 @@ struct rwa_texture {
     * lenient one.
     */
    bool shader_read, shader_write;
+
+   uint64_t copied_out_lost;        /* jobs_lost() at the last copy out (copy_out) */
 };
 
 /* the format a texture is read and drawn in: a view's own, or the resource's */
@@ -446,15 +474,38 @@ struct rwa_slot {
    unsigned declared_bits;         /* 16 for half/short/ushort, 32 for the rest */
 };
 
-/* One compiled state of a kernel and what was folded into it: the threadgroup's size, the
- * lengths its threadgroup bases come from, whether its body is guarded on the thread count,
- * the buffers it compares, and the format of the image at each index on a device that formats
- * its images (rwa_device::format_images; NONE elsewhere). What a kernel does not use is zero. */
+/* What a compiled variant assumes of the groups it runs, and what it is told of the grid
+ * (struct rwa_compute_key::kind). */
+enum rwa_grid_kind {
+   RWA_GRID_WHOLE = 0,    /* whole groups, as the launch counts them */
+   RWA_GRID_GUARDED,      /* whole groups of the size asked for, the body behind the thread count:
+                            * for a kernel whose workgroups never meet at a barrier */
+   RWA_GRID_PIECE,        /* whole groups all of one size -- at an edge a smaller one than the
+                            * size asked for -- and their first not always the grid's first: one
+                            * piece of what a grid that its groups do not divide is cut into for a
+                            * kernel with a barrier (grid_pieces) */
+};
+
+/* How many pieces a grid is cut into at most: along each axis the groups that are whole and the
+ * one that is not (grid_pieces). Fewer than the variants a pipeline keeps (RWA_COMPUTE_VARIANTS),
+ * so that one dispatch never drops a variant of its own (compute_state_for). */
+#define RWA_GRID_PIECES 8
+
+/* The words of the constant buffer a variant of a grid that its groups do not divide reads
+ * (lower_grid_threads): the first twelve say something, and four of nothing end it, so that the
+ * buffer is whole sixteen-byte words wide and no load out of it ends at its last byte. The
+ * guarded variant reads the first three only. */
+#define GRID_WORDS 16
+
+/* One compiled state of a kernel and what was folded into it: the threadgroup's size, the kind of
+ * groups it runs, the lengths its threadgroup bases come from, the buffers it compares, and the
+ * format of the image at each index on a device that formats its images (rwa_device::format_images;
+ * NONE elsewhere). What a kernel does not use is zero. */
 #define RWA_COMPUTE_VARIANTS 16
 
 struct rwa_compute_key {
    unsigned block[3];
-   unsigned guarded;
+   enum rwa_grid_kind kind;
    unsigned tg_len[32];
    unsigned buffer_ids[64];
    enum pipe_format image_formats[RWA_MAX_TEXTURES];
@@ -503,11 +554,18 @@ struct rwa_compute {
    uint64_t variant_clock;
    unsigned variants_made;
 
+   /* Whether the kernel has a barrier its workgroup meets (has_workgroup_barrier). On V3D such a
+    * barrier waits for every hardware thread of the workgroup, so a grid that its groups do not
+    * divide is not run guarded for it but in pieces, each of whole groups (grid_pieces). */
+   bool barrier;
+
    /* the threads the next dispatch asks for (rwa_grid_threads), zero for whole groups; a
     * count the groups do not divide is run by the variant that guards its body on it, which
-    * reads the count from the constant buffer at grid_slot */
+    * reads the count from the constant buffer at grid_slot, or in pieces (rwa_dispatch_buffers) */
    unsigned grid_threads[3];
-   unsigned grid_words[4];        /* ... as the constant buffer that hands them over */
+   unsigned grid_words[4];        /* the guarded variant's constant buffer: the threads asked for */
+   /* ... and a piece's, laid out at piece_constant below */
+   unsigned piece_words[RWA_GRID_PIECES][GRID_WORDS];
    /* for a kernel that compares buffers (AIR_BUFFER_ID_INPUT), the next dispatch's buffer
     * per index, as the first index bound to it, and how far after that index's offset each is
     * bound, two words an index */
@@ -1408,34 +1466,152 @@ fold_threadgroup_bases(nir_shader *nir, const unsigned len[32], unsigned imagebl
 /* Metal's [[threads_per_grid]] (nir_air.h, AIR_GRID_THREADS_INPUT): for a dispatch of whole
  * groups, the groups times their size; for one whose last groups are partial, the count it asked
  * for, read from the constant buffer at `slot` -- the one channel into a running kernel that
- * both freedreno and softpipe have, neither taking Gallium's last_block nor a kernel input. */
+ * both freedreno and softpipe have, neither taking Gallium's last_block nor a kernel input.
+ * The size of a thread's own group and its index in it follow from that count.
+ *
+ * In a piece (RWA_GRID_PIECE) every group has the size compiled in, which is the piece's, so
+ * the size of a thread's group is that and its index the one the launch counts; the rest -- the
+ * grid's threads, the size the dispatch asked for ([[dispatch_threads_per_threadgroup]]) -- is
+ * read from the buffer, where a piece's words are (rwa_dispatch_buffers). The guarded variant
+ * is left what it was: [[dispatch_threads_per_threadgroup]] is the size compiled in there. */
+
+/* What a variant is told of the grid: its kind, and the constant buffer its words are bound at
+ * (-1 for whole groups, which read none). */
+struct rwa_grid {
+   enum rwa_grid_kind kind;
+   int slot;
+};
+
+/* Three words of the constant buffer at `slot`, from word `word` of it */
+static nir_def *
+grid_words(nir_builder *b, int slot, unsigned word)
+{
+   return nir_load_ubo(b, 3, 32, nir_imm_int(b, slot), nir_imm_int(b, 4 * word),
+                       .align_mul = 16, .align_offset = (4 * word) & 15, .range_base = 4 * word,
+                       .range = 12);
+}
+
 static bool
 lower_grid_threads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   const int *slot = data;
-   if (intr->intrinsic != nir_intrinsic_load_kernel_input ||
-       nir_intrinsic_base(intr) != AIR_GRID_THREADS_INPUT)
+   const struct rwa_grid *grid = data;
+   if (intr->intrinsic != nir_intrinsic_load_kernel_input)
+      return false;
+   const unsigned base = nir_intrinsic_base(intr);
+   if (base != AIR_GRID_THREADS_INPUT && base != AIR_GROUP_THREADS_INPUT &&
+       base != AIR_GROUP_INDEX_INPUT && base != AIR_ASKED_THREADS_INPUT)
       return false;
    b->cursor = nir_before_instr(&intr->instr);
-   nir_def *v = *slot < 0
-      ? nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b))
-      : nir_load_ubo(b, 3, 32, nir_imm_int(b, *slot), nir_imm_int(b, 0),
-                     .align_mul = 16, .align_offset = 0, .range_base = 0, .range = 12);
+   const bool piece = grid->kind == RWA_GRID_PIECE;
+   const int slot = grid->slot;
+   nir_def *v, *size = nir_load_workgroup_size(b);
+   if (slot < 0) {
+      v = base == AIR_GRID_THREADS_INPUT ? nir_imul(b, nir_load_num_workgroups(b), size)
+          : base == AIR_GROUP_INDEX_INPUT ? nir_load_local_invocation_index(b) : size;
+   } else if (base == AIR_GRID_THREADS_INPUT || (piece && base == AIR_ASKED_THREADS_INPUT)) {
+      v = grid_words(b, slot, base == AIR_GRID_THREADS_INPUT ? 0 : 6);
+   } else if (piece || base == AIR_ASKED_THREADS_INPUT) {
+      v = base == AIR_GROUP_INDEX_INPUT ? nir_load_local_invocation_index(b) : size;
+   } else {
+      /* the guarded variant: the group's size as it is at an edge, and the index counted in it */
+      v = nir_umin(b, size, nir_isub(b, grid_words(b, slot, 0),
+                                     nir_imul(b, nir_load_workgroup_id(b), size)));
+      if (base == AIR_GROUP_INDEX_INPUT) {
+         nir_def *at = nir_load_local_invocation_id(b);
+         nir_def *row = nir_iadd(b, nir_channel(b, at, 1),
+                                 nir_imul(b, nir_channel(b, v, 1), nir_channel(b, at, 2)));
+         v = nir_iadd(b, nir_channel(b, at, 0), nir_imul(b, nir_channel(b, v, 0), row));
+      }
+   }
    nir_def_replace(&intr->def, v);
    return true;
 }
 
 static void
-fold_grid_threads(nir_shader *nir, int slot)
+fold_grid_threads(nir_shader *nir, struct rwa_grid grid)
 {
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_grid_threads,
+            nir_metadata_control_flow, &grid);
+}
+
+/* The variant of a piece (RWA_GRID_PIECE): what the launch tells of the grid is the piece's,
+ * and the kernel asked for the whole grid's. The group's index becomes itself and the piece's
+ * first group, the grid's groups come from the constant buffer, and a thread's place in the grid
+ * is that index times the size the dispatch ASKED FOR plus its place in its group: the size
+ * compiled in is the piece's, smaller at an edge, and Mesa's own lowering
+ * (nir_lower_compute_system_values, at the end of finalize_for_gallium) would multiply by that
+ * one -- which is why this runs first. */
+static bool
+lower_piece_ids(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const int slot = *(const int *)data;
+   const unsigned bits = intr->def.bit_size;
+   nir_def *v;
+
+   /* each in 32 bits, which is what the launch and the words give; widened at the end if asked */
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_workgroup_id:
+      b->cursor = nir_before_instr(&intr->instr);
+      v = nir_iadd(b, nir_load_workgroup_id(b), grid_words(b, slot, 3));
+      break;
+   case nir_intrinsic_load_num_workgroups:
+      b->cursor = nir_before_instr(&intr->instr);
+      v = grid_words(b, slot, 9);
+      break;
+   case nir_intrinsic_load_global_invocation_id:
+      b->cursor = nir_before_instr(&intr->instr);
+      v = nir_iadd(b,
+                   nir_imul(b, nir_iadd(b, nir_load_workgroup_id(b), grid_words(b, slot, 3)),
+                            grid_words(b, slot, 6)),
+                   nir_load_local_invocation_id(b));
+      break;
+   default:
+      return false;
+   }
+   if (bits != 32)
+      v = nir_u2uN(b, v, bits);
+   /* (which takes the old intrinsic out with it, its result no longer read) */
+   nir_def_replace(&intr->def, v);
+   return true;
+}
+
+static void
+fold_piece_ids(nir_shader *nir, int slot)
+{
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_piece_ids,
             nir_metadata_control_flow, &slot);
+}
+
+/* Whether the kernel has a barrier its workgroup meets: a nir_intrinsic_barrier whose
+ * execution scope is the workgroup's or wider, which is the test the v3d compiler makes to emit
+ * the barrier at all (nir_to_vir.c, nir_intrinsic_barrier); a SIMD group's, which is a no-op
+ * there, and a fence's, which has no execution scope, do not count. On V3D the barrier waits for
+ * every hardware thread of the workgroup: in the guarded variant a thread all of whose lanes are
+ * past the edge leaves the body before the barrier, and the others wait for the GPU's reset two
+ * seconds later (tests/guest/grid_guest.m, the sums cases of the edges). */
+static bool
+has_workgroup_barrier(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+            if (intr->intrinsic == nir_intrinsic_barrier &&
+                nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP)
+               return true;
+         }
+   return false;
 }
 
 /* The partial-group variant: the whole of the kernel behind `thread_position_in_grid <
  * threads`, which is what Metal's non-uniform threadgroups are -- the threads past the edge do
  * not exist, so they read nothing and write nothing. A barrier then sits in divergent control
- * flow, where the threads that left are the ones that would not have been there at all. */
+ * flow, where the threads that left are the ones that would not have been there at all.
+ * On V3D they would have: its barrier waits for them, so a kernel with one is not run this
+ * way but in pieces of whole groups (has_workgroup_barrier, grid_pieces). */
 static void
 guard_grid(nir_shader *nir, unsigned slot)
 {
@@ -1733,6 +1909,41 @@ lower_int64_if_asked(nir_shader *nir)
    nir->options = &all;
 }
 
+static bool
+is_wide_def(nir_def *def, void *wide)
+{
+   *(bool *)wide |= def->num_components > 4;
+   return true;
+}
+
+static bool
+is_wide_undef(nir_undef_instr *undef)
+{
+   return undef->def.num_components > 4;
+}
+
+/* softpipe's registers have four channels, and nir_to_tgsi asks for the fifth lane of a longer vector as if there
+ * were one (the kernel aborts, or reads the first lane again): a shader that has such a vector is taken apart lane
+ * by lane, as v3d and ir3 take every shader. */
+static void
+sw_lower_wide_vectors(nir_shader *nir)
+{
+   bool wide = false;
+
+   nir_foreach_function_impl(impl, nir)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block)
+            nir_foreach_def(instr, is_wide_def, &wide);
+   if (!wide)
+      return;
+   NIR_PASS(_, nir, nir_lower_undef_to_zero, is_wide_undef);   /* (no pass splits an undef) */
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+   NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -1748,7 +1959,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
    /* (a compile that gave no lengths: compute_state_for folds the real ones first) */
    fold_threadgroup_bases(nir, NULL, 0);
-   fold_grid_threads(nir, -1);
+   fold_grid_threads(nir, (struct rwa_grid){ RWA_GRID_WHOLE, -1 });
    fold_buffer_ids(nir, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, fold_tess_level_instr,
             nir_metadata_control_flow, NULL);
@@ -1763,6 +1974,7 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
                &(nir_lower_mem_access_bit_sizes_options){
                   .callback = sw_mem_access_size_align, .modes = nir_var_mem_ssbo | nir_var_mem_shared,
                   .may_lower_unaligned_stores_to_atomics = true });
+      sw_lower_wide_vectors(nir);
       /* (its byte of a dword comes out as unpack_32_4x8, which widen_16bit does not take
        * apart: to shifts and masks first) */
       NIR_PASS(_, nir, nir_lower_pack);
@@ -1805,6 +2017,10 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       NIR_PASS(_, nir, widen_16bit);
       NIR_PASS(_, nir, nir_shader_alu_pass, lp_split_ffma, nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_opt_dce);
+      /* The frontend claims one element's alignment for buffers and threadgroup memory
+       * (element_align, air_to_nir.c); where the offset proves a multiple of 16, a float4 stays one
+       * access here instead of four (v3d_nir_lower_load_store_bitsize splits the others). */
+      NIR_PASS(_, nir, nir_opt_load_store_update_alignments);
    }
    /* A fragment shader's [[position]]: the frontend hands it over as a system-value
     * variable, because that is the one form both of the drivers behind this library can
@@ -2209,6 +2425,35 @@ inline_config_enabled(void)
 
 static bool config_switch(const char *name, const char *arg);
 
+/* dtvmetal_aircache=1 (RWA_AIR_CACHE=1 on the Mac), off by default: translations kept in the
+ * disk cache for a later process (air_cache.c). Only where dtvmetal_cache=1 made a cache. Read
+ * once. */
+static bool
+air_cache_asked(void)
+{
+   static int on = -1;
+   if (on < 0)
+      on = config_switch("RWA_AIR_CACHE", "dtvmetal_aircache=1");
+   return on == 1;
+}
+
+/* Where the translations are kept on the disk: with the GPU's compiled shaders, or in a software
+ * screen's own cache (translation_cache_open). NULL when nothing is kept. */
+static struct disk_cache *
+translation_disk_cache(struct rwa_device *device)
+{
+#ifdef GALLIUM_V3D
+   if (!air_cache_asked())
+      return NULL;
+   if (device->screen->get_disk_shader_cache)
+      return device->screen->get_disk_shader_cache(device->screen);
+   return device->translations_disk;
+#else
+   (void)device;
+   return NULL;
+#endif
+}
+
 #ifdef GALLIUM_V3D
 /* dtvmetal_cache=1 (off by default): compiled shaders kept on disk between two
  * boots, in Mesa's own disk cache (tools/gpu/mesa-patches/0018). Every boot
@@ -2283,6 +2528,24 @@ shader_cache_configure(void)
    }
    char dir[1024];
    disk_cache_dtv_configure(shader_cache_dir(dir, sizeof(dir)));
+}
+
+/* A disk cache for the translations of a screen that has none for its shaders: softpipe, which
+ * draws under QEMU, where a translation takes seconds, and in the host tests. Named by the
+ * screen and by this library's build, as v3d_disk_cache_init names the GPU's. */
+static struct disk_cache *
+translation_cache_open(struct rwa_device *device)
+{
+   if (!air_cache_asked() || device->screen->get_disk_shader_cache)
+      return NULL;
+   const struct build_id_note *note = build_id_find_nhdr_for_addr(translation_cache_open);
+   if (!note)
+      return NULL;
+   char id[2 * BUILD_ID_EXPECTED_HASH_LENGTH + 1] = "";
+   for (unsigned i = 0; i < build_id_length(note) && i < BUILD_ID_EXPECTED_HASH_LENGTH; i++)
+      snprintf(id + 2 * i, 3, "%02x", build_id_data(note)[i]);
+   shader_cache_configure();
+   return disk_cache_create(device->screen->get_name(device->screen), id, 0);
 }
 #endif
 
@@ -2399,6 +2662,10 @@ no_gpu:
       goto fail;
    }
 
+#ifdef GALLIUM_V3D
+   device->translations_disk = translation_cache_open(device);
+#endif
+
    /* The context, one per device: it is what compiles a shader, binds buffers, launches
     * a grid and hands out fences. Flags zero on purpose -- not PIPE_CONTEXT_PREFER_THREADED,
     * so there is no Gallium worker thread between this library and the driver. A map held
@@ -2445,6 +2712,10 @@ no_gpu:
    device->sync_dispatch = config_switch("RWA_SYNC_DISPATCH", "dtvmetal_syncdisp=1");
    device->gpu_copy = device->v3d && !config_switch("RWA_NO_GPU_COPY", "dtvmetal_gpucopy=0");
    device->ubo_base = device->v3d ? 1 : 0;
+   /* (softpipe has no tiles to spare: only when asked, which is how the tests see the pictures) */
+   device->bounds.on = (device->v3d || device->software) &&
+                       debug_get_bool_option("RWA_BOUNDS", device->v3d) &&
+                       !config_switch("RWA_NO_BOUNDS", "dtvmetal_bounds=0");
 
    /* Whether a compute state's images take the format of what is bound (format_images_for):
     * what the screen says it cannot do without, v3d's false and softpipe's true.
@@ -2473,6 +2744,7 @@ fail:
    if (device->screen)
       device->screen->destroy(device->screen);
 #ifdef GALLIUM_V3D
+   disk_cache_destroy(device->translations_disk);
    if (device->options_initialized) {
       driDestroyOptionCache(&device->option_cache);
       driDestroyOptionInfo(&device->option_info);
@@ -2490,6 +2762,7 @@ rwa_device_close(struct rwa_device *device)
 {
    if (!device)
       return;
+   free(device->bounds.scratch.memory);
    if (device->default_sampler)
       device->pipe->delete_sampler_state(device->pipe, device->default_sampler);
    if (device->null_view)
@@ -2507,6 +2780,7 @@ rwa_device_close(struct rwa_device *device)
    device->pipe->destroy(device->pipe);
    device->screen->destroy(device->screen);
 #ifdef GALLIUM_V3D
+   disk_cache_destroy(device->translations_disk);
    if (device->options_initialized) {
       driDestroyOptionCache(&device->option_cache);
       driDestroyOptionInfo(&device->option_info);
@@ -2595,6 +2869,18 @@ rwa_shader_cache_stats(uint64_t *hits, uint64_t *misses)
    *hits = 0;
    *misses = 0;
 #endif
+}
+
+/* The translations since the process started (air_metal.h). Takes no lock. */
+void
+rwa_translation_stats(struct rwa_translation_stats *out)
+{
+   struct air_cache_stats stats;
+   air_cache_get_stats(&stats);
+   out->disk = stats.disk;
+   out->disk_ns = stats.disk_ns;
+   out->made = stats.made;
+   out->made_ns = stats.made_ns;
 }
 
 struct rwa_buffer *
@@ -2960,6 +3246,20 @@ image_unit_format(enum pipe_format format, bool *swap, bool *srgb)
    *swap = format == PIPE_FORMAT_B8G8R8A8_UNORM || format == PIPE_FORMAT_B8G8R8A8_SRGB;
    *srgb = format == PIPE_FORMAT_R8G8B8A8_SRGB || format == PIPE_FORMAT_B8G8R8A8_SRGB;
    return *swap || *srgb ? PIPE_FORMAT_R8G8B8A8_UNORM : format;
+}
+
+/* Whether a shader may store to a texture of this format, beside the bindings it has: the driver is asked about the
+ * format its image unit is given (image_unit_format), which for BGRA8Unorm on the V3D is another one. */
+static bool
+image_can_be_stored(const struct rwa_device *device, enum pipe_format format, enum pipe_texture_target target,
+                    unsigned bind)
+{
+   bool swap = false, srgb = false;
+   enum pipe_format stored = device->format_images ? image_unit_format(format, &swap, &srgb) : format;
+
+   if (stored != format)
+      return device->screen->is_format_supported(device->screen, stored, target, 0, 0, PIPE_BIND_SHADER_IMAGE);
+   return device->screen->is_format_supported(device->screen, format, target, 0, 0, bind | PIPE_BIND_SHADER_IMAGE);
 }
 
 /*
@@ -3432,16 +3732,28 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
       read = true;
    }
 
-   /* A surface somebody else made, imported without MTLTextureUsageShaderWrite, is still
-    * stored to where the format lets it be: VideoToolbox's transfer kernel
-    * (VTMTSComputeFunction1x1) writes the IOSurface textures its CVMetalTextureCache made
-    * with ShaderRead only, Apple's own GPUs do not hold it to the flag, and refusing it was
-    * the wallpaper's whole frame (MercuryPoster, run glass29). */
-   if (import && !write && !multisample && !depth_stencil &&
-       device->screen->is_format_supported(device->screen, fmt->pipe, target, 0, 0,
-                                           bind | PIPE_BIND_SHADER_IMAGE)) {
-      write = true;
-      bind |= PIPE_BIND_SHADER_IMAGE;
+   /* What the usage does not ask for is given where the format has it: MTLTextureUsage tells Apple's GPUs how to
+    * lay a texture out, and only Metal's validation layer holds an application to it. Apple's own code does not
+    * keep to it: VideoToolbox's transfer kernel (VTMTSComputeFunction1x1) writes the IOSurface textures its
+    * CVMetalTextureCache made with ShaderRead only, and refusing it was the wallpaper's whole frame (MercuryPoster,
+    * run glass29), then mediaanalysisd's pictures (m27-hw-194); SpriteKit draws an SKEffectNode's blur into a
+    * texture made without RenderTarget (m27-hw-196). None of the three costs the V3D anything: it lays a texture
+    * out by its shape. */
+   if (!multisample) {
+      struct pipe_screen *screen = device->screen;
+      unsigned target_bind = depth_stencil ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET;
+
+      if (!(bind & target_bind) &&
+          screen->is_format_supported(screen, fmt->pipe, target, 0, 0, bind | target_bind))
+         bind |= target_bind;
+      if (!read && screen->is_format_supported(screen, fmt->pipe, target, 0, 0, bind | PIPE_BIND_SAMPLER_VIEW)) {
+         read = true;
+         bind |= PIPE_BIND_SAMPLER_VIEW;
+      }
+      if (!write && !depth_stencil && image_can_be_stored(device, fmt->pipe, target, bind)) {
+         write = true;
+         bind |= PIPE_BIND_SHADER_IMAGE;
+      }
    }
 
    /* Gallium counts a texture that is not multisampled as zero samples, not one,
@@ -3506,6 +3818,7 @@ texture_of_shape(struct rwa_device *device, const struct rwa_texture_shape *shap
    texture->swizzle[1] = PIPE_SWIZZLE_Y;
    texture->swizzle[2] = PIPE_SWIZZLE_Z;
    texture->swizzle[3] = PIPE_SWIZZLE_W;
+   texture->levels = mips;
    texture->layers = array_size;
    texture->pretended_samples = pretend ? samples : 0;
    texture->shader_read = read;
@@ -3678,65 +3991,173 @@ rwa_texture_from_surface(struct rwa_device *device, const struct rwa_texture_sha
    return texture_of_shape(device, shape, &import, why, why_size);
 }
 
-/* A second texture over the first one's memory, read and drawn in another format of
- * the same size a texel (MTLTexture's -newTextureViewWithPixelFormat:): the window
- * server reads its BGRA8 layers through _sRGB views, and every one of them was nil. */
-struct rwa_texture *
-rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t why_size)
-{
-   const struct rwa_pixel_format *fmt = pixel_format(mtl_format);
-
-   if (!of || !fmt) {
-      say(why, why_size, "a view in MTLPixelFormat %u, which this library does not know",
-          mtl_format);
-      return NULL;
-   }
-   if (util_format_get_blocksize(fmt->pipe) != util_format_get_blocksize(of->res->format)) {
-      say(why, why_size, "a view in %s of a texture whose texels are another size", fmt->name);
-      return NULL;
-   }
-   struct rwa_texture *t = calloc(1, sizeof(*t));
-   if (!t)
-      return NULL;
-   *t = *of;
-   t->view = NULL;
-   t->res = NULL;
-   pipe_resource_reference(&t->res, of->res);
-   t->format = fmt->pipe;
-   t->shape.pixel_format = mtl_format;
-   t->format_name = fmt->name;
-   /* a view made without a swizzle has the identity one, whatever its parent carries */
-   t->swizzle[0] = PIPE_SWIZZLE_X;
-   t->swizzle[1] = PIPE_SWIZZLE_Y;
-   t->swizzle[2] = PIPE_SWIZZLE_Z;
-   t->swizzle[3] = PIPE_SWIZZLE_W;
-   return t;
-}
-
 /* MTLTextureSwizzle's six values in Gallium's PIPE_SWIZZLE_*, which is the encoding
  * air_metal.h promises: Zero, One, Red, Green, Blue, Alpha. */
 static const unsigned char mtl_swizzle_to_pipe[6] = {
    PIPE_SWIZZLE_0, PIPE_SWIZZLE_1, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W,
 };
 
+/* The slices one array element of a type takes: a cube is six of them. */
+static unsigned
+type_faces(unsigned type)
+{
+   return type == RWA_TYPE_CUBE || type == RWA_TYPE_CUBE_ARRAY ? 6 : 1;
+}
+
+static bool
+type_is_array(unsigned type)
+{
+   return type == RWA_TYPE_1D_ARRAY || type == RWA_TYPE_2D_ARRAY || type == RWA_TYPE_CUBE_ARRAY ||
+          type == RWA_TYPE_2D_MULTISAMPLE_ARRAY;
+}
+
+/* The types a texture can be viewed as one another: those that share their memory's layout. A 3D texture is
+ * viewed as one and as nothing else. (Metal's own list, measured on an M4 with macOS 27.0.1.) */
+static unsigned
+type_family(unsigned type)
+{
+   switch (type) {
+   case RWA_TYPE_1D:
+   case RWA_TYPE_1D_ARRAY:
+      return RWA_TYPE_1D;
+   case RWA_TYPE_2D_MULTISAMPLE:
+   case RWA_TYPE_2D_MULTISAMPLE_ARRAY:
+      return RWA_TYPE_2D_MULTISAMPLE;
+   case RWA_TYPE_3D:
+      return RWA_TYPE_3D;
+   default:
+      return RWA_TYPE_2D;
+   }
+}
+
+static enum pipe_texture_target
+target_of_type(unsigned type)
+{
+   switch (type) {
+   case RWA_TYPE_1D:         return PIPE_TEXTURE_1D;
+   case RWA_TYPE_1D_ARRAY:   return PIPE_TEXTURE_1D_ARRAY;
+   case RWA_TYPE_2D_ARRAY:
+   case RWA_TYPE_2D_MULTISAMPLE_ARRAY:
+                             return PIPE_TEXTURE_2D_ARRAY;
+   case RWA_TYPE_CUBE:       return PIPE_TEXTURE_CUBE;
+   case RWA_TYPE_CUBE_ARRAY: return PIPE_TEXTURE_CUBE_ARRAY;
+   case RWA_TYPE_3D:         return PIPE_TEXTURE_3D;
+   default:                  return PIPE_TEXTURE_2D;
+   }
+}
+
+/* A second texture over a part of the first one's memory, read and drawn as another type and in
+ * another format of the same size a texel (air_metal.h). */
+struct rwa_texture *
+rwa_texture_view_range(struct rwa_texture *of, const struct rwa_texture_range *range, char *why,
+                       size_t why_size)
+{
+   const struct rwa_pixel_format *fmt = range ? pixel_format(range->pixel_format) : NULL;
+
+   if (!of || !fmt) {
+      say(why, why_size, "a view in MTLPixelFormat %u, which this library does not know",
+          range ? range->pixel_format : 0);
+      return NULL;
+   }
+   /* (the format the texture was made in is one it can always be viewed in: a Stencil8 may be made as another,
+    * with larger texels) */
+   const bool same_format = range->pixel_format == of->shape.pixel_format;
+   if (!same_format &&
+       util_format_get_blocksize(fmt->pipe) != util_format_get_blocksize(of->res->format)) {
+      say(why, why_size, "a view in %s of a texture whose texels are another size", fmt->name);
+      return NULL;
+   }
+   const char *type_name = texture_type_name(range->type);
+   if (!type_name || range->type == RWA_TYPE_TEXTURE_BUFFER ||
+       type_family(range->type) != type_family(of->shape.type)) {
+      say(why, why_size, "a view of a %s as a %s: Metal has no such view",
+          texture_type_name(of->shape.type), type_name ? type_name : "type it does not know");
+      return NULL;
+   }
+   if (range->levels == 0 || range->level >= of->levels ||
+       range->levels > of->levels - range->level) {
+      say(why, why_size, "a view of %u levels from level %u of a texture with %u", range->levels,
+          range->level, of->levels);
+      return NULL;
+   }
+   if (range->slices == 0 || range->slice >= of->layers ||
+       range->slices > of->layers - range->slice) {
+      say(why, why_size, "a view of %u slices from slice %u of a texture with %u", range->slices,
+          range->slice, of->layers);
+      return NULL;
+   }
+   const unsigned faces = type_faces(range->type);
+   if (faces == 1 ? !type_is_array(range->type) && range->slices != 1 : range->slices % faces != 0) {
+      say(why, why_size, "a view of %u slices as a %s, which has %s", range->slices, type_name,
+          faces == 1 ? "one" : "six for each cube");
+      return NULL;
+   }
+   if (faces == 6 && of->shape.width != (of->shape.height ? of->shape.height : 1)) {
+      say(why, why_size, "a view of slices of %ux%u as a %s: a cube's faces are square",
+          of->shape.width, of->shape.height, type_name);
+      return NULL;
+   }
+   for (unsigned i = 0; i < 4; i++) {
+      if (range->swizzle[i] >= ARRAY_SIZE(mtl_swizzle_to_pipe)) {
+         say(why, why_size, "a view's channel %u is swizzled with %u, which is not one of "
+                            "MTLTextureSwizzle's six values", i, range->swizzle[i]);
+         return NULL;
+      }
+   }
+
+   struct rwa_texture *t = calloc(1, sizeof(*t));
+   if (!t) {
+      say(why, why_size, "out of memory making a view of a texture");
+      return NULL;
+   }
+   *t = *of;
+   t->view = NULL;
+   t->res = NULL;
+   pipe_resource_reference(&t->res, of->res);
+   if (!same_format)
+      t->format = fmt->pipe;
+   t->format_name = fmt->name;
+   /* a view of a view counts from where that one starts */
+   t->base_level = of->base_level + range->level;
+   t->base_layer = of->base_layer + range->slice;
+   t->levels = range->levels;
+   t->layers = range->slices;
+   t->shape.pixel_format = range->pixel_format;
+   t->shape.type = range->type;
+   t->shape.width = u_minify(of->shape.width, range->level);
+   t->shape.height = u_minify(of->shape.height, range->level);
+   t->shape.depth = u_minify(of->shape.depth, range->level);
+   t->shape.mip_levels = range->levels;
+   t->shape.array_length = range->slices / faces;
+   for (unsigned i = 0; i < 4; i++)
+      t->swizzle[i] = mtl_swizzle_to_pipe[range->swizzle[i]];
+   return t;
+}
+
+/* All of a texture in another format (MTLTexture's -newTextureViewWithPixelFormat:): the window
+ * server reads its BGRA8 layers through _sRGB views, and every one of them was nil. */
+struct rwa_texture *
+rwa_texture_view(struct rwa_texture *of, unsigned mtl_format, char *why, size_t why_size)
+{
+   /* a view made without a swizzle has the identity one, whatever its parent carries */
+   static const unsigned identity[4] = { 2, 3, 4, 5 };
+
+   return rwa_texture_view_swizzled(of, mtl_format, identity, why, why_size);
+}
+
 struct rwa_texture *
 rwa_texture_view_swizzled(struct rwa_texture *of, unsigned mtl_format, const unsigned swizzle[4],
                           char *why, size_t why_size)
 {
-   struct rwa_texture *t = rwa_texture_view(of, mtl_format, why, why_size);
+   const struct rwa_texture_range all = {
+      .pixel_format = mtl_format,
+      .type = of ? of->shape.type : 0,
+      .levels = of ? of->levels : 0,
+      .slices = of ? of->layers : 0,
+      .swizzle = { swizzle[0], swizzle[1], swizzle[2], swizzle[3] },
+   };
 
-   if (!t)
-      return NULL;
-   for (unsigned i = 0; i < 4; i++) {
-      if (swizzle[i] >= ARRAY_SIZE(mtl_swizzle_to_pipe)) {
-         say(why, why_size, "a view's channel %u is swizzled with %u, which is not one of "
-                            "MTLTextureSwizzle's six values", i, swizzle[i]);
-         rwa_texture_destroy(t);
-         return NULL;
-      }
-      t->swizzle[i] = mtl_swizzle_to_pipe[swizzle[i]];
-   }
-   return t;
+   return rwa_texture_view_range(of, &all, why, why_size);
 }
 
 void
@@ -3769,9 +4190,12 @@ rwa_texture_destroy(struct rwa_texture *texture)
  * softpipe asserts exactly that (sp_texture.c, softpipe_transfer_map), so a 1D array
  * written through z lands on the wrong slice -- and in a release build, where that
  * assertion is compiled out, it lands there quietly.
+ *
+ * `level` and `layer` come in as the texture's own, a view's part of its resource; the box and
+ * `*level` go out as the resource's.
  */
 static bool
-texture_box(const struct rwa_texture *texture, unsigned level, unsigned layer,
+texture_box(const struct rwa_texture *texture, unsigned *level, unsigned layer,
             const unsigned origin[3], const unsigned size[3], struct pipe_box *box,
             char *why, size_t why_size)
 {
@@ -3782,16 +4206,17 @@ texture_box(const struct rwa_texture *texture, unsigned level, unsigned layer,
     */
    unsigned o[3] = { origin ? origin[0] : 0, origin ? origin[1] : 0, origin ? origin[2] : 0 };
 
-   if (level > res->last_level) {
-      say(why, why_size, "level %u of a texture with %u", level, res->last_level + 1);
+   if (*level >= texture->levels) {
+      say(why, why_size, "level %u of a texture with %u", *level, texture->levels);
       return false;
    }
+   *level += texture->base_level;
 
    bool volume = res->target == PIPE_TEXTURE_3D;
    bool rows = res->target != PIPE_TEXTURE_1D && res->target != PIPE_TEXTURE_1D_ARRAY;
-   unsigned w = u_minify(res->width0, level);
-   unsigned h = rows ? u_minify(res->height0, level) : 1;
-   unsigned d = volume ? u_minify(res->depth0, level) : 1;
+   unsigned w = u_minify(res->width0, *level);
+   unsigned h = rows ? u_minify(res->height0, *level) : 1;
+   unsigned d = volume ? u_minify(res->depth0, *level) : 1;
    unsigned s[3] = { size ? size[0] : w, size ? size[1] : h, size ? size[2] : d };
 
    if (layer >= texture->layers) {
@@ -3808,6 +4233,7 @@ texture_box(const struct rwa_texture *texture, unsigned level, unsigned layer,
       return false;
    }
 
+   layer += texture->base_layer;
    *box = (struct pipe_box){ .x = o[0], .width = s[0] };
    if (!rows) {
       box->y = layer;
@@ -3823,16 +4249,74 @@ texture_box(const struct rwa_texture *texture, unsigned level, unsigned layer,
    return true;
 }
 
+/*
+ * The bytes of one texel in the rows of a copy. They are the texel's own, but for a texture that holds a depth and a
+ * stencil: Metal copies one of the two, in rows of that one alone, and leaves the other as it is. Measured on an M4
+ * (macOS 27.0.1): -replaceRegion:, -getBytes: and a blit take the depth of a Depth32Float_Stencil8, 4 bytes, and
+ * MTLBlitOptionStencilFromDepthStencil its stencil, 1 byte, with or without the depth's option beside it. A format
+ * of one aspect gives that one whatever the option says, so a Stencil8 made as format_made says is 1 byte too.
+ */
+static unsigned
+copied_texel(const struct rwa_texture *t, unsigned options)
+{
+   if (!format_has_depth(t->res->format) || !format_has_stencil(t->res->format))
+      return util_format_get_blocksize(t->res->format);
+   return texture_has_depth(t) && !(options & RWA_BLIT_STENCIL_FROM_DEPTH_STENCIL) ? sizeof(float)
+                                                                                 : sizeof(uint8_t);
+}
+
+/* Rows of one aspect (copied_texel) into or out of a depth or stencil texture. Where the texels hold two, Mesa's own
+ * packers take it apart, as in rwa_depth_read, and a texel to write is read first: they change their aspect of it
+ * and keep the other. */
+static int
+aspect_copy(struct rwa_texture *texture, unsigned level, const struct pipe_box *box, unsigned texel,
+            bool to_texture, uint8_t *bytes, size_t row, size_t image, char *why, size_t why_size)
+{
+   struct pipe_context *pipe = texture->device->pipe;
+   const struct util_format_pack_description *pack = util_format_pack_description(texture->res->format);
+   const struct util_format_unpack_description *unpack =
+      util_format_unpack_description(texture->res->format);
+   const bool alone = texel == util_format_get_blocksize(texture->res->format);
+   const bool stencil = texel == sizeof(uint8_t);
+   const unsigned usage = !to_texture ? PIPE_MAP_READ : alone ? PIPE_MAP_WRITE : PIPE_MAP_READ | PIPE_MAP_WRITE;
+   struct pipe_transfer *xfer = NULL;
+   uint8_t *map = pipe->texture_map(pipe, texture->res, level, usage, box, &xfer);
+
+   if (!map) {
+      say(why, why_size, "the GPU driver would not map a %ux%u region of this %s texture for the processor",
+          box->width, box->height, texture->format_name);
+      return -1;
+   }
+   for (int z = 0; z < box->depth; z++) {
+      for (int y = 0; y < box->height; y++) {
+         uint8_t *texels = map + (size_t)z * xfer->layer_stride + (size_t)y * xfer->stride;
+         uint8_t *values = bytes + (size_t)z * image + (size_t)y * row;
+
+         if (alone)
+            memcpy(to_texture ? texels : values, to_texture ? values : texels, (size_t)box->width * texel);
+         else if (to_texture && stencil)
+            pack->pack_s_8uint(texels, 0, values, 0, box->width, 1);
+         else if (to_texture)
+            pack->pack_z_float(texels, 0, (const float *)values, 0, box->width, 1);
+         else if (stencil)
+            unpack->unpack_s_8uint(values, 0, texels, 0, box->width, 1);
+         else
+            unpack->unpack_z_float((float *)values, 0, texels, 0, box->width, 1);
+      }
+   }
+   pipe->texture_unmap(pipe, xfer);
+   return 0;
+}
+
 /* How wide a row of the caller's memory is, with Metal's convention that zero means
  * tightly packed, and the check that it is at least a row: a stride shorter than the
  * region would make every row after the first read from inside the one before it,
  * which produces an image rather than an error.
  */
 static bool
-caller_stride(const struct rwa_texture *texture, const struct pipe_box *box, size_t stride,
+caller_stride(const struct rwa_texture *texture, unsigned texel, const struct pipe_box *box, size_t stride,
               size_t *out, char *why, size_t why_size)
 {
-   unsigned texel = util_format_get_blocksize(texture->res->format);
    size_t least = (size_t)box->width * texel;
    if (stride == 0) {
       *out = least;
@@ -3859,23 +4343,9 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
       say(why, why_size, "no bytes to write into a texture");
       return -1;
    }
-   /* A depth or stencil texture is refused here and read through rwa_depth_read, and
-    * the two go together on purpose: a texel of Depth32Float_Stencil8 holds two values
-    * of two kinds, so a call whose only argument is "bytes" cannot say which of them
-    * the caller means. Nothing in this path needs to write one -- a depth attachment is
-    * filled by the pass's clear and by the draw -- so this declines rather than
-    * inventing an aspect argument no caller has asked for.
-    */
-   if (format_is_depth_stencil(texture->res->format)) {
-      say(why, why_size, "writing texels into a %s texture: a depth or stencil texel has "
-                         "an aspect and this call has nowhere to name it. A depth "
-                         "attachment is filled by the render pass's clearDepth and by what "
-                         "the draw writes", texture->format_name);
-      return -1;
-   }
    /*
-    * And a multisample texture is refused for a harder reason than an argument the call
-    * lacks: there is no way to write one from the processor at all, on either side.
+    * A multisample texture is refused: there is no way to write one from the processor at
+    * all, on either side.
     *
     * Metal forbids it twice. A multisample texture cannot be MTLStorageModeShared on
     * this device -- Metal's own "MTLTextureDescriptor: Multisample textures cannot be
@@ -3903,9 +4373,13 @@ rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
                          "into it", texture->format_name, texture->res->nr_samples);
       return -1;
    }
-   if (!texture_box(texture, level, layer, origin, size, &box, why, why_size) ||
-       !caller_stride(texture, &box, stride, &row, why, why_size))
+   const unsigned texel = copied_texel(texture, 0);
+   if (!texture_box(texture, &level, layer, origin, size, &box, why, why_size) ||
+       !caller_stride(texture, texel, &box, stride, &row, why, why_size))
       return -1;
+   if (texel != util_format_get_blocksize(texture->res->format))
+      return aspect_copy(texture, level, &box, texel, true, (uint8_t *)bytes, row, row * box.height, why,
+                         why_size);
 
    /* The slice stride is the region's own rows, because the contract has one stride: a
     * caller handing over a 3D region hands over a packed stack of its rows, which is
@@ -3931,21 +4405,9 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
       say(why, why_size, "nowhere to read a texture into");
       return -1;
    }
-   if (format_is_depth_stencil(texture->res->format)) {
-      say(why, why_size, "reading texels out of a %s texture: it has %s, and the one answer "
-                         "this call can give would be whichever aspect the caller did not "
-                         "mean. rwa_depth_read takes a float per texel, a byte per texel, "
-                         "or both", texture->format_name,
-          format_has_depth(texture->res->format) && format_has_stencil(texture->res->format)
-             ? "a depth and a stencil aspect"
-             : format_has_depth(texture->res->format) ? "a depth aspect"
-                                                      : "a stencil aspect");
-      return -1;
-   }
    /* A multisample texture has no one texel to give back: it holds nr_samples values
-    * per texel and this call's answer is one of them, which is the same shape of
-    * refusal as a depth texel's two aspects -- except that there is nowhere to add a
-    * sample argument either, because Metal has no call that reads one sample of a
+    * per texel and this call's answer is one of them, and there is nowhere to add a
+    * sample argument, because Metal has no call that reads one sample of a
     * multisample texture to the processor (-getBytes: refuses one for the storage-mode
     * reason rwa_texture_write gives). The two things that read one in Metal are a
     * shader (read(coord, sample), which is what this library binds it for) and a
@@ -3960,9 +4422,12 @@ rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer,
           texture->res->nr_samples);
       return -1;
    }
-   if (!texture_box(texture, level, layer, origin, size, &box, why, why_size) ||
-       !caller_stride(texture, &box, stride, &row, why, why_size))
+   const unsigned texel = copied_texel(texture, 0);
+   if (!texture_box(texture, &level, layer, origin, size, &box, why, why_size) ||
+       !caller_stride(texture, texel, &box, stride, &row, why, why_size))
       return -1;
+   if (texel != util_format_get_blocksize(texture->res->format))
+      return aspect_copy(texture, level, &box, texel, false, bytes, row, row * box.height, why, why_size);
 
 #ifdef GALLIUM_V3D
    /* straight into the caller's rows, on several cores when it is large */
@@ -4001,7 +4466,8 @@ struct rwa_reading *
 rwa_reading_create(struct rwa_texture *texture)
 {
 #ifdef GALLIUM_V3D
-   if (texture->device->v3d)
+   /* (it reads the resource's first level and slice, which a view may not start at) */
+   if (texture->device->v3d && !texture->base_level && !texture->base_layer)
       return (struct rwa_reading *)v3d_dtv_reading_create(texture->res);
 #endif
    (void)texture;
@@ -4087,7 +4553,7 @@ rwa_depth_read(struct rwa_texture *texture, unsigned level, unsigned layer,
           texture->format_name, texture->res->nr_samples, texture->res->nr_samples);
       return -1;
    }
-   if (!texture_box(texture, level, layer, origin, size, &box, why, why_size))
+   if (!texture_box(texture, &level, layer, origin, size, &box, why, why_size))
       return -1;
 
    const struct util_format_unpack_description *unpack =
@@ -5133,8 +5599,11 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
       .num_linked = num_linked,
    };
    const char *error;
-   compute->nir = air_to_nir(compute->mem_ctx, bitcode, size, entry, &options,
-                             device->nir_options, &compute->info, &error);
+   blake3_hash key;
+   air_translation_key(bitcode, size, entry, &options, key);
+   compute->nir = air_to_nir_cached(translation_disk_cache(device), key, compute->mem_ctx, bitcode,
+                                    size, entry, &options, device->nir_options, &compute->info,
+                                    &error);
    if (!compute->nir) {
       /* The sentence the translator wrote, which is the one that matters: it begins
        * with its own category (reader, stage, interface, instruction, intrinsic) and
@@ -5168,6 +5637,10 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
                 ? _mesa_shader_stage_to_string(compute->info.stage) : "non-compute");
       goto fail;
    }
+
+   /* Whether its workgroups meet at a barrier, looked for once in the translation as it stands:
+    * it decides how a grid that its groups do not divide is run (rwa_dispatch_buffers) */
+   compute->barrier = has_workgroup_barrier(compute->nir);
 
    /* What the shader expects to be bound, counted the way Metal counts it: by the
     * highest index plus one, because the indices are the binding numbers and a kernel
@@ -5335,7 +5808,7 @@ resource_kind_word(enum air_resource_kind kind)
 }
 
 static void
-print_compute_cs(nir_shader *cs, const struct air_shader_info *info)
+print_compute_cs(nir_shader *cs, const struct air_shader_info *info, enum rwa_grid_kind kind)
 {
    const char *want = getenv("RWA_PRINT_CS");
    const char *entry = info->entry_point ? info->entry_point : "the function";
@@ -5345,9 +5818,13 @@ print_compute_cs(nir_shader *cs, const struct air_shader_info *info)
    if (strcmp(want, "1") != 0 && strcmp(want, "*") != 0 && strstr(entry, want) == NULL)
       return;
 
-   fprintf(stderr, "rwa: compute %s for a group of %ux%ux%u (RWA_PRINT_CS): %u resources\n",
+   /* the kind of a variant of a grid that its groups do not divide is said after the resources,
+    * where a line of a whole-grid variant is as it was */
+   fprintf(stderr, "rwa: compute %s for a group of %ux%ux%u (RWA_PRINT_CS): %u resources%s%s\n",
            entry, cs->info.workgroup_size[0], cs->info.workgroup_size[1],
-           cs->info.workgroup_size[2], info->num_resources);
+           cs->info.workgroup_size[2], info->num_resources,
+           kind == RWA_GRID_WHOLE ? "" : ", ",
+           kind == RWA_GRID_GUARDED ? "guarded" : kind == RWA_GRID_PIECE ? "a piece" : "");
    for (unsigned i = 0; i < info->num_resources; i++) {
       const struct air_resource *r = &info->resources[i];
       const char *kind = resource_kind_word(r->kind);
@@ -5542,16 +6019,30 @@ format_images_for(nir_shader *cs, const enum pipe_format formats[RWA_MAX_TEXTURE
  * `image_formats` is the format of the image bound at each index, on a device that has to
  * write it into the shader (format_images_for), and NULL elsewhere: there it is part of the
  * key, and a softpipe dispatch that changes formats does not recompile.
+ *
+ * `grid` says which groups the variant runs (`kind`) and where it reads what it is told of them
+ * (`slot`; -1 for whole groups). A piece (RWA_GRID_PIECE) compiles in the size of its own groups,
+ * `block`, and `asked` is the size the dispatch asked for, which its kernel is told of and by
+ * which its imageblock is laid out (asked_group_size, air_intrinsics.c); NULL for any other
+ * variant, whose block is that size.
+ *
+ * The variants of one dispatch are fewer than the places (RWA_GRID_PIECES against
+ * RWA_COMPUTE_VARIANTS), and each is the most recently used when the next is made, so the least
+ * recently used one that is dropped for a later piece is never an earlier piece of the same
+ * dispatch: rwa_dispatch_buffers makes them all before it binds any.
  */
 static void *
-compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid_slot,
-                  const enum pipe_format *image_formats, char *why, size_t why_size)
+compute_state_for(struct rwa_compute *compute, const unsigned block[3], struct rwa_grid grid,
+                  const unsigned asked[3], const enum pipe_format *image_formats, char *why,
+                  size_t why_size)
 {
    struct rwa_device *device = compute->device;
-   bool guarded = grid_slot >= 0;
    bool formats = device->format_images && image_formats;
+   const int grid_slot = grid.slot;
 
-   struct rwa_compute_key key = { .block = { block[0], block[1], block[2] }, .guarded = guarded };
+   struct rwa_compute_key key = {
+      .block = { block[0], block[1], block[2] }, .kind = grid.kind,
+   };
 
    /* the threadgroup bases matter only to a kernel with a buffer past index 0 */
    if (compute->info.threadgroup_buffers & ~1u)
@@ -5588,12 +6079,17 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
     * access went to address 0 and up (an MMU violation, what came back being what the cache still held). */
    cs->info.cs.has_variable_shared_mem =
       compute->dynamic_threadgroup || compute->info.imageblock_pixel_bytes;
+   /* the imageblock spans the size the dispatch asked for, in a piece as in any other variant
+    * (asked_group_size): the memory it takes follows the layout, not the piece's groups */
+   const unsigned *tile = asked ? asked : block;
    fold_threadgroup_bases(cs, compute->threadgroup_len,
-                          compute->info.imageblock_pixel_bytes * block[0] * block[1]);
-   fold_grid_threads(cs, grid_slot);
+                          compute->info.imageblock_pixel_bytes * tile[0] * tile[1]);
+   fold_grid_threads(cs, grid);
    fold_buffer_ids(cs, compute->buffer_ids);
-   if (guarded)
+   if (grid.kind == RWA_GRID_GUARDED)
       guard_grid(cs, (unsigned)grid_slot);
+   else if (grid.kind == RWA_GRID_PIECE)
+      fold_piece_ids(cs, grid_slot);
    /* the formats of the images bound, on a device that cannot store without them, before
     * the driver's own passes read them (format_images_for above) */
    if (formats)
@@ -5604,7 +6100,7 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
 
    /* RWA_PRINT_CS: what this threadgroup's kernel is and what the driver is about to be
     * handed, before create_compute_state takes the shader (print_compute_cs above). */
-   print_compute_cs(cs, &compute->info);
+   print_compute_cs(cs, &compute->info, grid.kind);
 
    /* (rwa_dispatch_buffers refuses first; this is the last word before the call through
     * the hook, should another caller reach here) */
@@ -5666,7 +6162,9 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], int grid
    if (++compute->variants_made == 4 * RWA_COMPUTE_VARIANTS) {
       fprintf(stderr, "rwa: %s has been compiled %u times, now for groups of %ux%ux%u%s%s%s\n",
               compute->info.entry_point ? compute->info.entry_point : "a kernel",
-              compute->variants_made, block[0], block[1], block[2], guarded ? ", guarded" : "",
+              compute->variants_made, block[0], block[1], block[2],
+              grid.kind == RWA_GRID_GUARDED ? ", guarded"
+                                            : grid.kind == RWA_GRID_PIECE ? ", a piece" : "",
               compute->info.threadgroup_buffers & ~1u ? ", with threadgroup buffers" : "",
               compute->info.compares_buffers ? ", comparing buffers" : "");
       fflush(stderr);
@@ -5713,6 +6211,9 @@ rwa_draw_wait(int wait)
    rwa_draws_waited = wait;
 }
 
+/* The jobs that a wait has told to have failed (jobs_lost). */
+static uint64_t rwa_failed_jobs;
+
 /* Wait for a flush's fence: 0, or -1 and a sentence. Asks only the screen, never the context. */
 static int
 fence_or_say_why(struct pipe_screen *screen, bool v3d, struct pipe_fence_handle *fence,
@@ -5722,6 +6223,7 @@ fence_or_say_why(struct pipe_screen *screen, bool v3d, struct pipe_fence_handle 
    if (screen->fence_finish(screen, NULL, fence,
                             v3d ? RWA_V3D_FENCE_TIMEOUT_NS : RWA_FENCE_TIMEOUT_NS))
       return 0;
+   __atomic_add_fetch(&rwa_failed_jobs, 1, __ATOMIC_RELAXED);
    if (v3d) {
       if (errno == ETIME)
          say(why, why_size, "the GPU did not finish the %s within %u seconds", what,
@@ -5744,11 +6246,19 @@ fence_or_say_why(struct pipe_screen *screen, bool v3d, struct pipe_fence_handle 
    return -1;
 }
 
+/* What is drawn after a flush is another job's (draw_bounds). */
+static void
+bounds_forget(struct rwa_device *device)
+{
+   memset(device->bounds.drawn, 0, sizeof(device->bounds.drawn));
+}
+
 static int
 finish_or_say_why(struct rwa_device *device, bool required, const char *what,
                   char *why, size_t why_size)
 {
    struct pipe_fence_handle *fence = NULL;
+   bounds_forget(device);
    device->pipe->flush(device->pipe, &fence, 0);
    if (!fence) {
       if (!required)
@@ -5782,6 +6292,7 @@ rwa_flush_fence(struct rwa_device *device, char *why, size_t why_size)
    }
    f->screen = device->screen;
    f->v3d = device->v3d;
+   bounds_forget(device);
    device->pipe->flush(device->pipe, &f->fence, 0);
    if (!f->fence) {
       say(why, why_size, "the GPU driver gave no fence for the work, so nothing can tell "
@@ -6576,11 +7087,13 @@ image_view_level(const struct air_resource *r, const struct rwa_bindings *bindin
          *level = (unsigned)at_bias;
       }
    }
-   if (*level > t->res->last_level) {
+   if (*level >= t->levels) {
       say(why, why_size, "%s writes image %u at mip level %u, and the %s bound there has %u",
-          name, r->index, *level, t->format_name, t->res->last_level + 1);
+          name, r->index, *level, t->format_name, t->levels);
       return -1;
    }
+   /* the resource's level, where the shader counts from a view's first */
+   *level += t->base_level;
    return 0;
 }
 
@@ -6816,6 +7329,16 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
          if (!t->view) {
             struct pipe_sampler_view tmpl = { 0 };
             u_sampler_view_default_template(&tmpl, t->res, TEXFMT(t));
+            /* its part of the resource, as its type; a MTLTextureTypeCube of more than six
+             * slices, which Metal's checks let through, is its first cube */
+            tmpl.target = target_of_type(t->shape.type);
+            tmpl.u.tex.first_level = t->base_level;
+            tmpl.u.tex.last_level = t->base_level + t->levels - 1;
+            if (t->shape.type != RWA_TYPE_3D) {
+               tmpl.u.tex.first_layer = t->base_layer;
+               tmpl.u.tex.last_layer =
+                  t->base_layer + (t->shape.type == RWA_TYPE_CUBE ? 6 : t->layers) - 1;
+            }
             /* The view's own swizzle (rwa_texture_view_swizzled), COMPOSED with the
              * template's and not substituted for it: the template already carries what the
              * format needs (a channel the format does not have reads as 0), and the view's
@@ -6866,8 +7389,9 @@ bind_stage(struct rwa_device *device, mesa_shader_stage stage,
             .shader_access = (r->read ? PIPE_IMAGE_ACCESS_READ : 0) |
                              (r->write ? PIPE_IMAGE_ACCESS_WRITE : 0),
             .u.tex.level = level,
-            .u.tex.first_layer = 0,
-            .u.tex.last_layer = (t->shape.type == RWA_TYPE_3D ? u_minify(t->res->depth0, level)
+            .u.tex.first_layer = t->base_layer,
+            .u.tex.last_layer = t->base_layer +
+                                (t->shape.type == RWA_TYPE_3D ? u_minify(t->res->depth0, level)
                                                               : t->layers) - 1,
          };
          num_images = MAX2(num_images, r->index + 1);
@@ -7072,6 +7596,15 @@ unbind_stage(struct rwa_device *device, mesa_shader_stage stage,
    }
 }
 
+/* The level and the slice of its resource a pass draws into, where the pass names a texture's own: a view's
+ * count from the view's first. */
+static void
+attachment_place(struct pipe_surface *surface, const struct rwa_texture *t, unsigned level, unsigned layer)
+{
+   surface->level = t->base_level + level;
+   surface->first_layer = surface->last_layer = t->base_layer + layer;
+}
+
 /*
  * A render pass that clears and draws nothing (an encoder ended with no draw in it): its
  * load actions still have to happen. Each colour attachment in `clear_mask` is cleared to
@@ -7120,12 +7653,13 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
          continue;
       fb.cbufs[i].texture = color[i]->res;
       fb.cbufs[i].format = TEXFMT(color[i]);
-      fb.cbufs[i].level = color_level ? color_level[i] : 0;
-      fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = color_layer ? color_layer[i] : 0;
+      attachment_place(&fb.cbufs[i], color[i], color_level ? color_level[i] : 0,
+                       color_layer ? color_layer[i] : 0);
    }
    if (depth) {
       fb.zsbuf.texture = depth->res;
       fb.zsbuf.format = depth->res->format;
+      attachment_place(&fb.zsbuf, depth, 0, 0);
    }
    pipe->set_framebuffer_state(pipe, &fb);
    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
@@ -7165,7 +7699,19 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
 static unsigned
 layer_or_z(const struct rwa_texture *t, unsigned slice, unsigned z)
 {
-   return t->res->target == PIPE_TEXTURE_3D ? z : slice;
+   return t->res->target == PIPE_TEXTURE_3D ? z : t->base_layer + slice;
+}
+
+/* Whether a texture, which may be a view, has the level and the slice a copy names. */
+static bool
+copy_place_fits(const struct rwa_texture *t, unsigned slice, unsigned level, const char *what,
+                char *why, size_t why_size)
+{
+   if (level < t->levels && slice < t->layers)
+      return true;
+   say(why, why_size, "a copy %s level %u, slice %u of a texture of %u levels and %u slices", what,
+       level, slice, t->levels, t->layers);
+   return false;
 }
 
 /*
@@ -7211,11 +7757,11 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
    enum pipe_format sf = src->res->format, df = dst->res->format;
    struct pipe_box box;
 
-   if (src_level > src->res->last_level || dst_level > dst->res->last_level) {
-      say(why, why_size, "a copy from level %u of %u to level %u of %u", src_level,
-          src->res->last_level + 1, dst_level, dst->res->last_level + 1);
+   if (!copy_place_fits(src, src_slice, src_level, "from", why, why_size) ||
+       !copy_place_fits(dst, dst_slice, dst_level, "to", why, why_size))
       return -1;
-   }
+   src_level += src->base_level;
+   dst_level += dst->base_level;
    u_box_3d(src_origin[0], src_origin[1], layer_or_z(src, src_slice, src_origin[2]),
             size[0], size[1], MAX2(size[2], 1u), &box);
    /* a multisample source into a one-sample destination is a resolve, which only a blit does */
@@ -7245,13 +7791,43 @@ rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_level
    return 0;
 }
 
-/* The whole of a tiled texture stored over a surface's memory by the GPU (air_metal.h). */
-int
-rwa_texture_copy_out(struct rwa_texture *src, struct rwa_texture *surface, char *why,
-                     size_t why_size)
+#ifdef GALLIUM_V3D
+/*
+ * The part [*at, *at + *size) of `whole` texels, as v3d's copies by tiles want it (v3d_tlb_blit):
+ * from a multiple of 64, the largest tile, to another or to the edge; and of 64 at least where
+ * there are as many, or a corner would be too small for copy_on_gpu_format.
+ */
+static void
+part_in_tiles(unsigned whole, unsigned *at, unsigned *size)
+{
+   const unsigned end = MIN2(align(*at + *size, 64), whole);
+
+   *at &= ~63u;
+   if (end - *at < 64 && *at >= 64)
+      *at -= 64;
+   *size = end - *at;
+}
+
+/* The jobs that did not draw what they were to, refused by the kernel or failed. Which ones is not
+ * known here, and one may have been a copy out. */
+static uint64_t
+jobs_lost(void)
+{
+   struct dtvdrm_stats stats;
+
+   dtvdrm_get_stats(&stats);
+   return stats.cl_failed + __atomic_load_n(&rwa_failed_jobs, __ATOMIC_RELAXED);
+}
+#endif
+
+/* The whole of a tiled texture stored over a surface's memory by the GPU (air_metal.h), or what was
+ * drawn in it since the last time. */
+static int
+copy_out(struct rwa_texture *src, struct rwa_texture *surface, bool changed, char *why,
+         size_t why_size)
 {
    const struct pipe_resource *from = src->res, *to = surface->res;
-   const unsigned size[3] = { from->width0, from->height0, 1 }, origin[3] = { 0, 0, 0 };
+   unsigned size[3] = { from->width0, from->height0, 1 }, origin[3] = { 0, 0, 0 };
 
    if (!src->device->v3d || from->width0 != to->width0 || from->height0 != to->height0 ||
        from->target != to->target || from->last_level || to->last_level ||
@@ -7263,7 +7839,61 @@ rwa_texture_copy_out(struct rwa_texture *src, struct rwa_texture *surface, char 
           to->height0, util_format_short_name(to->format));
       return -1;
    }
-   return rwa_texture_copy(src, 0, 0, origin, size, surface, 0, 0, origin, why, why_size);
+#ifdef GALLIUM_V3D
+   struct pipe_box box;
+   const uint64_t lost = jobs_lost();
+
+   if (changed && src->copied_out_lost == lost &&
+       v3d_dtv_written(src->device->pipe, src->res, &box)) {
+      if (box.width == 0 || box.height == 0)
+         return 0;
+      origin[0] = box.x;
+      origin[1] = box.y;
+      size[0] = box.width;
+      size[1] = box.height;
+      part_in_tiles(from->width0, &origin[0], &size[0]);
+      part_in_tiles(from->height0, &origin[1], &size[1]);
+      if (size[0] * size[1] < 64 * 64) {
+         origin[0] = origin[1] = 0;
+         size[0] = from->width0;
+         size[1] = from->height0;
+      }
+   }
+#endif
+   const int rc = rwa_texture_copy(src, 0, 0, origin, size, surface, 0, 0, origin, why, why_size);
+#ifdef GALLIUM_V3D
+   if (rc == 0) {
+      v3d_dtv_written_taken(src->res);
+      src->copied_out_lost = lost;
+   }
+#endif
+   return rc;
+}
+
+int
+rwa_texture_copy_out(struct rwa_texture *src, struct rwa_texture *surface, char *why,
+                     size_t why_size)
+{
+   return copy_out(src, surface, false, why, why_size);
+}
+
+int
+rwa_texture_copy_out_changed(struct rwa_texture *src, struct rwa_texture *surface, char *why,
+                             size_t why_size)
+{
+   return copy_out(src, surface, true, why, why_size);
+}
+
+void
+rwa_surface_seed(struct rwa_device *device, uint32_t surface_id, uint32_t seed)
+{
+#ifdef GALLIUM_V3D
+   if (!device->v3d || __atomic_load_n(&device->no_seeds, __ATOMIC_RELAXED))
+      return;
+   /* (a surface that this program did not import is not an answer for the others) */
+   if (dtvdrm_surface_seed(device->drm_fd, surface_id, seed) != 0 && errno != ENOENT)
+      __atomic_store_n(&device->no_seeds, true, __ATOMIC_RELAXED);
+#endif
 }
 
 int
@@ -7310,18 +7940,56 @@ rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t valu
    return 0;
 }
 
+/* rwa_buffer_texture_copy of a depth or stencil texture. */
+static int
+buffer_depth_stencil_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_per_row,
+                          size_t bytes_per_image, struct rwa_texture *texture, unsigned slice, unsigned level,
+                          const unsigned origin[3], const unsigned size[3], bool to_texture,
+                          unsigned options, char *why, size_t why_size)
+{
+   const unsigned texel = copied_texel(texture, options);
+   const unsigned region[3] = { size[0], size[1], MAX2(size[2], 1u) };
+   struct pipe_box box;
+   size_t row;
+
+   if (texture->res->nr_samples > 1) {
+      say(why, why_size, "a copy between a buffer and a %s of %u samples per texel, which Metal has not",
+          texture->format_name, texture->res->nr_samples);
+      return -1;
+   }
+   if (!texture_box(texture, &level, slice, origin, region, &box, why, why_size) ||
+       !caller_stride(texture, texel, &box, bytes_per_row, &row, why, why_size))
+      return -1;
+   const size_t bytes = bytes_per_image * (region[2] - 1) + row * (size[1] - 1) + (size_t)size[0] * texel;
+   if (!buffer->map || offset > buffer->size || bytes > buffer->size - offset) {
+      say(why, why_size, "a copy of %zu bytes at offset %zu of a buffer of %zu", bytes, offset, buffer->size);
+      return -1;
+   }
+   buffer_wait(buffer, !to_texture);
+   return aspect_copy(texture, level, &box, texel, to_texture, (uint8_t *)buffer->map + offset, row,
+                      bytes_per_image, why, why_size);
+}
+
 /* Buffer to texture and back, through the processor: Gallium copies between a buffer and
- * a texture only by shader, and these are rare (uploads of image data). */
+ * a texture only by shader, and these are rare (uploads of image data). Of a depth and stencil
+ * texture `options` choose what the rows hold (copied_texel). */
 int
 rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_per_row,
                         size_t bytes_per_image, struct rwa_texture *texture, unsigned slice,
                         unsigned level, const unsigned origin[3], const unsigned size[3],
-                        int to_texture, char *why, size_t why_size)
+                        int to_texture, unsigned options, char *why, size_t why_size)
 {
    struct pipe_context *pipe = buffer->device->pipe;
    struct pipe_box box;
    unsigned depth = MAX2(size[2], 1u);
 
+   if (format_is_depth_stencil(texture->res->format))
+      return buffer_depth_stencil_copy(buffer, offset, bytes_per_row, bytes_per_image, texture, slice, level,
+                                       origin, size, to_texture, options, why, why_size);
+
+   if (!copy_place_fits(texture, slice, level, to_texture ? "to" : "from", why, why_size))
+      return -1;
+   level += texture->base_level;
    u_box_3d(origin[0], origin[1], layer_or_z(texture, slice, origin[2]), size[0], size[1], depth,
             &box);
    if (!buffer->map || offset + bytes_per_image * (depth - 1) + bytes_per_row * size[1] >
@@ -7357,13 +8025,13 @@ rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_
 {
    struct pipe_resource *res = texture->res;
 
-   if (res->last_level == 0)
+   if (texture->levels == 1)
       return 0;
-   if (!util_gen_mipmap(texture->device->pipe, res, res->format, 0, res->last_level, 0,
-                        res->target == PIPE_TEXTURE_3D ? 0 : util_max_layer(res, 0),
-                        PIPE_TEX_FILTER_LINEAR)) {
-      say(why, why_size, "the mipmaps of a %ux%u texture could not be made", res->width0,
-          res->height0);
+   if (!util_gen_mipmap(texture->device->pipe, res, TEXFMT(texture), texture->base_level,
+                        texture->base_level + texture->levels - 1, texture->base_layer,
+                        texture->base_layer + texture->layers - 1, PIPE_TEX_FILTER_LINEAR)) {
+      say(why, why_size, "the mipmaps of a %ux%u texture could not be made", texture->shape.width,
+          texture->shape.height);
       return -1;
    }
    return 0;
@@ -7433,6 +8101,74 @@ bound_image_formats(const struct rwa_compute *compute, const struct rwa_bindings
       if (t && t->res)
          formats[r->index] = TEXFMT(t);
    }
+}
+
+/* One piece of a grid that its groups do not divide (grid_pieces): whole groups of one size. */
+struct rwa_piece {
+   unsigned first[3];   /* its first group, in the grid's */
+   unsigned count[3];   /* its groups, each axis */
+   unsigned block[3];   /* their size: the threads these groups really have */
+};
+
+/* The groups of an axis, cut where the last group is partial: the ones that are whole and the
+ * one that is not, each a run of `count` groups from `first` that is `width` threads wide. */
+struct rwa_span {
+   unsigned first, count, width;
+};
+
+/* A grid of `threads` in groups of `size` as pieces of whole groups: along each axis the groups
+ * that are whole (threads / size of them) and then the one that is not (threads % size threads
+ * wide), and the products -- one piece for each way of taking one or the other on every axis,
+ * at most RWA_GRID_PIECES, and one alone for a grid smaller than a group.
+ *
+ * Each piece is launched with the group size its threads really have (block), so no thread is
+ * past an edge and every thread of a workgroup reaches its barrier, and the threads of a partial
+ * group are packed as an Apple GPU packs them: a thread's index in its group is counted in the
+ * group's own size. What the kernel is told of the grid stays the dispatch's (piece_constant).
+ * How many pieces there are is returned. */
+static unsigned
+grid_pieces(const unsigned threads[3], const unsigned size[3],
+            struct rwa_piece piece[RWA_GRID_PIECES])
+{
+   struct rwa_span along[3][2];
+   unsigned spans[3], n = 0;
+
+   for (unsigned i = 0; i < 3; i++) {
+      const unsigned whole = threads[i] / size[i], rest = threads[i] % size[i];
+
+      spans[i] = 0;
+      if (whole)
+         along[i][spans[i]++] = (struct rwa_span){ 0, whole, size[i] };
+      if (rest)
+         along[i][spans[i]++] = (struct rwa_span){ whole, 1, rest };
+   }
+   for (unsigned z = 0; z < spans[2]; z++)
+      for (unsigned y = 0; y < spans[1]; y++)
+         for (unsigned x = 0; x < spans[0]; x++) {
+            const struct rwa_span *const s[3] = { &along[0][x], &along[1][y], &along[2][z] };
+
+            for (unsigned i = 0; i < 3; i++) {
+               piece[n].first[i] = s[i]->first;
+               piece[n].count[i] = s[i]->count;
+               piece[n].block[i] = s[i]->width;
+            }
+            n++;
+         }
+   return n;
+}
+
+/* A piece's constant buffer, GRID_WORDS: the threads of the whole grid, the piece's first group,
+ * the group size the dispatch asked for, the groups of the whole grid, and four words of nothing
+ * (lower_grid_threads and lower_piece_ids say which are read). */
+static void
+piece_constant(unsigned words[GRID_WORDS], const struct rwa_piece *piece,
+               const unsigned threads[3], const unsigned size[3], const unsigned groups[3])
+{
+   memset(words, 0, GRID_WORDS * sizeof(*words));
+   memcpy(words, threads, 3 * sizeof(*words));
+   memcpy(words + 3, piece->first, 3 * sizeof(*words));
+   memcpy(words + 6, size, 3 * sizeof(*words));
+   memcpy(words + 9, groups, 3 * sizeof(*words));
 }
 
 int
@@ -7559,6 +8295,22 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
       grid_slot = (int)slot;
    }
 
+   /* Which groups each launch of this dispatch runs. One, the grid's, for whole groups and for
+    * a kernel whose workgroups never meet at a barrier, whose one variant is guarded on the
+    * thread count (guard_grid). For a kernel with a barrier the grid is cut into pieces of whole
+    * groups, each launched with the group size its threads really have (grid_pieces): on V3D
+    * the barrier waits for every hardware thread of the workgroup, and in the guarded variant a
+    * thread all of whose lanes are past the edge never reaches it. */
+   const bool in_pieces = grid_slot >= 0 && compute->barrier;
+   struct rwa_piece piece[RWA_GRID_PIECES] = {
+      { .count = { groups[0], groups[1], groups[2] },
+        .block = { group_size[0], group_size[1], group_size[2] } },
+   };
+   unsigned pieces = 1;
+
+   if (in_pieces)
+      pieces = grid_pieces(compute->grid_threads, group_size, piece);
+
    /* which indices are one buffer and how far apart they are bound, for a kernel that
     * compares them (equal or not, nothing else): a buffer bound at one index is itself
     * wherever it is bound, and a caller that streams through it compiles once */
@@ -7588,60 +8340,111 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
    if (device->format_images)
       bound_image_formats(compute, bindings, table, table_count, name, image_formats);
 
-   void *cso = compute_state_for(compute, group_size, grid_slot,
+   /* Every state before one is bound or launched, so that a piece that cannot be compiled
+    * leaves the dispatch not run at all, as a variant that cannot be compiled does -- and so
+    * that none of the dispatch's own variants is dropped for another while it is bound
+    * (compute_state_for). A piece is told the size the dispatch asked for, which its imageblock
+    * is laid out by. */
+   void *cso[RWA_GRID_PIECES];
+   const struct rwa_grid grid = {
+      in_pieces ? RWA_GRID_PIECE : grid_slot >= 0 ? RWA_GRID_GUARDED : RWA_GRID_WHOLE,
+      grid_slot,
+   };
+   for (unsigned p = 0; p < pieces; p++) {
+      cso[p] = compute_state_for(compute, piece[p].block, grid, in_pieces ? group_size : NULL,
                                  device->format_images ? image_formats : NULL, why, why_size);
-   if (!cso)
-      return -1;
-   pipe->bind_compute_state(pipe, cso);
+      if (!cso[p])
+         return -1;
+   }
 
    /* The binding is bind_stage's, shared with the fragment stage of a draw. On a
     * failure mid-bind nothing has been set yet (the set_* calls are at its end), so
     * there is nothing to take back; the compute state stays bound and is replaced by
     * the next dispatch or dropped at delete, as before.
+    *
+    * Bound once for every launch of the dispatch where the driver keeps what is bound over a
+    * change of the compute state -- v3d's sets the state and a dirty bit
+    * (v3d_compute_state_bind) and softpipe's its pointer (softpipe_bind_compute_state), and of a
+    * piece only the state, its constant buffer and the launch are its own -- and for each launch
+    * on any other driver, which is not known to.
     */
+   const bool keeps_bindings = device->v3d || device->software;
    struct rwa_bound bound = { 0 };
-   if (bind_stage(device, MESA_SHADER_COMPUTE, &compute->info, compute->own_sampler,
+   if (keeps_bindings &&
+       bind_stage(device, MESA_SHADER_COMPUTE, &compute->info, compute->own_sampler,
                   compute->compare_sampler, NULL, NULL,
                   bindings, table, table_count, name, &bound, why, why_size) != 0)
       return -1;
 
-   if (grid_slot >= 0) {
-      /* (kept with the pipeline: a driver may read a user buffer when it emits the
-       * dispatch rather than when it is set) */
-      memcpy(compute->grid_words, compute->grid_threads, sizeof(compute->grid_threads));
-      compute->grid_words[3] = 0;
-      struct pipe_constant_buffer cb = {
-         .user_buffer = compute->grid_words, .buffer_size = 16,
-      };
-      pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE, (unsigned)grid_slot + device->ubo_base,
-                                &cb);
-   }
+   int rc = 0;
+   for (unsigned p = 0; p < pieces && rc == 0; p++) {
+      const struct rwa_piece *pc = &piece[p];
 
-   struct pipe_grid_info grid = {
-      .work_dim = 3,
-      .block = { group_size[0], group_size[1], group_size[2] },
-      .grid = { groups[0], groups[1], groups[2] },
-      .variable_shared_mem = compute->dynamic_threadgroup || compute->info.imageblock_pixel_bytes
+      if (!keeps_bindings &&
+          bind_stage(device, MESA_SHADER_COMPUTE, &compute->info, compute->own_sampler,
+                     compute->compare_sampler, NULL, NULL,
+                     bindings, table, table_count, name, &bound, why, why_size) != 0) {
+         rc = -1;
+         break;
+      }
+      pipe->bind_compute_state(pipe, cso[p]);
+
+      if (grid_slot >= 0) {
+         /* (kept with the pipeline: a driver may read a user buffer when it emits the
+          * dispatch rather than when it is set. v3d keeps the pointer and copies the words
+          * when it writes a launch's uniforms -- the first time after the buffer is set, for
+          * it keeps that copy until the buffer is set again (v3d_write_uniforms,
+          * QUNIFORM_UBO_ADDR) -- and softpipe copies them as it sets the buffer
+          * (softpipe_user_buffer_create). So every piece sets its own before its launch,
+          * and no piece rewrites the words of another.) */
+         const void *words;
+         unsigned bytes;
+         if (in_pieces) {
+            piece_constant(compute->piece_words[p], pc, compute->grid_threads, group_size,
+                           groups);
+            words = compute->piece_words[p];
+            bytes = sizeof(compute->piece_words[p]);
+         } else {
+            memcpy(compute->grid_words, compute->grid_threads, sizeof(compute->grid_threads));
+            compute->grid_words[3] = 0;
+            words = compute->grid_words;
+            bytes = sizeof(compute->grid_words);
+         }
+         struct pipe_constant_buffer cb = {
+            .user_buffer = words, .buffer_size = bytes,
+         };
+         pipe->set_constant_buffer(pipe, MESA_SHADER_COMPUTE,
+                                   (unsigned)grid_slot + device->ubo_base, &cb);
+      }
+
+      struct pipe_grid_info launch = {
+         .work_dim = 3,
+         .block = { pc->block[0], pc->block[1], pc->block[2] },
+         .grid = { pc->count[0], pc->count[1], pc->count[2] },
+         .variable_shared_mem = compute->dynamic_threadgroup || compute->info.imageblock_pixel_bytes
                                 ? variable_shared : 0,
-   };
-   pipe->launch_grid(pipe, &grid);
-   /* (softpipe: a later draw sampling what this wrote reads its texture tile cache, flushed
-    * here as after a draw) */
-   if (device->software)
-      pipe->flush(pipe, NULL, 0);
+      };
+      pipe->launch_grid(pipe, &launch);
+      /* (softpipe: a later draw sampling what this wrote reads its texture tile cache, flushed
+       * here as after a draw) */
+      if (device->software)
+         pipe->flush(pipe, NULL, 0);
 
-   /* Waited for here, and not left to rwa_finish, because this is the call that can
-    * say which dispatch did not come back -- and because the buffers are mapped the
-    * whole time, so a caller that read them before the fence would read what it wrote
-    * and call it a result. rwa_finish is for a caller that wants to wait again, or to
-    * wait for work dispatched through another pipeline of the same device.
-    */
-   /* Except for a driver that waits once for all the work of a command buffer
-    * (rwa_draw_wait(0)), as its draws do: v3d submitted the dispatch, what reads its results
-    * on the processor waits for them (buffer_wait, Mesa's maps), and rwa_finish says whether
-    * it came back. */
-   int rc = rwa_draws_waited || !device->v3d || device->sync_dispatch
+      /* Waited for here, and not left to rwa_finish, because this is the call that can
+       * say which dispatch did not come back -- and because the buffers are mapped the
+       * whole time, so a caller that read them before the fence would read what it wrote
+       * and call it a result. rwa_finish is for a caller that wants to wait again, or to
+       * wait for work dispatched through another pipeline of the same device. A piece is
+       * waited for as a dispatch of its own, so that one that did not come back is said
+       * before the next is launched.
+       */
+      /* Except for a driver that waits once for all the work of a command buffer
+       * (rwa_draw_wait(0)), as its draws do: v3d submitted the dispatch, what reads its results
+       * on the processor waits for them (buffer_wait, Mesa's maps), and rwa_finish says whether
+       * it came back. */
+      rc = rwa_draws_waited || !device->v3d || device->sync_dispatch
                ? finish_or_say_why(device, true, "dispatch", why, why_size) : 0;
+   }
    unbind_stage(device, MESA_SHADER_COMPUTE, &bound);
    return rc;
 }
@@ -7793,11 +8596,15 @@ index_type_name(unsigned type)
  * the same cost in u_vbuf and caches it per buffer; nothing is cached here yet, and the
  * draw already waits for the GPU on this thread (rwa_render_draw's fence), which is the
  * larger of the two by far.
+ *
+ * `restart`: an index of all ones cuts the strip and is no vertex, so it bounds nothing. A
+ * draw that holds only such indices draws nothing, and its bounds are 0 and 0.
  */
 static void
-index_range(const uint8_t *indices, unsigned count, unsigned index_size, unsigned *min_out,
-            unsigned *max_out)
+index_range(const uint8_t *indices, unsigned count, unsigned index_size, bool restart,
+            unsigned *min_out, unsigned *max_out)
 {
+   const unsigned cut = index_size == 2 ? UINT16_MAX : UINT32_MAX;
    unsigned min = UINT32_MAX, max = 0;
    for (unsigned i = 0; i < count; i++) {
       unsigned v;
@@ -7810,11 +8617,15 @@ index_range(const uint8_t *indices, unsigned count, unsigned index_size, unsigne
          memcpy(&u, indices + (size_t)i * 4, sizeof(u));
          v = u;
       }
+      if (restart && v == cut)
+         continue;
       if (v < min)
          min = v;
       if (v > max)
          max = v;
    }
+   if (min > max)
+      min = max;
    *min_out = min;
    *max_out = max;
 }
@@ -8208,6 +9019,32 @@ rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t size,
       *count = n;
    ralloc_free(mem_ctx);
    return 0;
+}
+
+struct air_reflection *
+rwa_module_reflect(const void *bitcode, size_t size, const char *entry, char *why,
+                   size_t why_size)
+{
+   if (!bitcode || size < 4) {
+      say(why, why_size, "%zu bytes is not a shader module", size);
+      return NULL;
+   }
+   void *mem_ctx = ralloc_context(NULL);
+   struct air_constant_value *constants;
+   unsigned num_constants = module_constants(mem_ctx, bitcode, size, &constants);
+   const char *error = NULL;
+   struct air_reflection *reflection =
+      air_reflect(mem_ctx, bitcode, size, entry, constants, num_constants, &error);
+   if (!reflection)
+      say(why, why_size, "%s", error ? error : "the module could not be read");
+   ralloc_free(mem_ctx);
+   return reflection;
+}
+
+void
+rwa_reflection_free(struct air_reflection *reflection)
+{
+   air_reflection_free(reflection);
 }
 
 /*
@@ -8902,13 +9739,15 @@ lib_pipe_leave(void)
  * draws with -- under QEMU A3Xghfc was translated twelve times in the first minutes of a boot,
  * four seconds each, after the stage cache had made its compiling a hit. A translation is a
  * function of the module's bytes, the function's name, the constants and linked functions
- * registered for those bytes, and the screen's NIR options, so that is the key; the NIR and the
- * interface it came with are kept under a context of the cache's own and handed back as copies.
- * Thirty-two of them, the oldest given up first.
+ * registered for those bytes (air_translation_key has the whole list), and the screen's NIR
+ * options, so that is the key; the NIR and the interface it came with are kept under a context
+ * of the cache's own and handed back as copies. Thirty-two of them, the oldest given up first.
+ * What is not here is looked for on the disk, when there is a cache there (air_cache.c).
  */
 #define TRANSLATION_CACHE 32
 struct translation_entry {
    blake3_hash key;
+   const nir_shader_compiler_options *nir_options;
    void *mem;                     /* the entry's own: its NIR and its info's arrays */
    nir_shader *nir;
    struct air_shader_info info;
@@ -8916,41 +9755,6 @@ struct translation_entry {
 static struct translation_entry translations[TRANSLATION_CACHE];
 static unsigned translations_next;
 static simple_mtx_t translation_lock = SIMPLE_MTX_INITIALIZER;
-
-static void
-translation_key(const void *bitcode, size_t size, const char *entry,
-                const struct air_to_nir_options *opts, const nir_shader_compiler_options *nir_options,
-                blake3_hash key)
-{
-   struct mesa_blake3 h;
-   _mesa_blake3_init(&h);
-   _mesa_blake3_update(&h, &size, sizeof(size));
-   _mesa_blake3_update(&h, bitcode, size);
-   _mesa_blake3_update(&h, entry ? entry : "", entry ? strlen(entry) + 1 : 1);
-   _mesa_blake3_update(&h, &nir_options, sizeof(nir_options));
-   _mesa_blake3_update(&h, &opts->num_constants, sizeof(opts->num_constants));
-   for (unsigned i = 0; i < opts->num_constants; i++)
-      _mesa_blake3_update(&h, &opts->constants[i], sizeof(opts->constants[i]));
-   _mesa_blake3_update(&h, &opts->num_linked, sizeof(opts->num_linked));
-   for (unsigned i = 0; i < opts->num_linked; i++) {
-      const struct air_linked_function *l = &opts->linked[i];
-      _mesa_blake3_update(&h, l->name ? l->name : "", l->name ? strlen(l->name) + 1 : 1);
-      _mesa_blake3_update(&h, l->entry ? l->entry : "", l->entry ? strlen(l->entry) + 1 : 1);
-      _mesa_blake3_update(&h, &l->size, sizeof(l->size));
-      _mesa_blake3_update(&h, l->bitcode, l->size);
-      for (unsigned k = 0; k < l->num_constants; k++)
-         _mesa_blake3_update(&h, &l->constants[k], sizeof(l->constants[k]));
-   }
-   _mesa_blake3_update(&h, &opts->library_wrapper, sizeof(opts->library_wrapper));
-   /* and the layout a [[stage_in]] is read out of: one kernel or post-tessellation vertex function
-    * under two layouts is two translations */
-   _mesa_blake3_update(&h, &opts->sample_count, sizeof(opts->sample_count));
-   bool has_stage_in = opts->stage_in != NULL;
-   _mesa_blake3_update(&h, &has_stage_in, sizeof(has_stage_in));
-   if (opts->stage_in)
-      _mesa_blake3_update(&h, opts->stage_in, sizeof(*opts->stage_in));
-   _mesa_blake3_final(&h, key);
-}
 
 static const char *
 info_strdup(void *mem, const char *s)
@@ -8999,16 +9803,17 @@ info_copy(void *mem, struct air_shader_info *d, const struct air_shader_info *s)
 
 /* air_to_nir through the cache: what it returns is mem_ctx's, as air_to_nir's own is */
 static nir_shader *
-air_to_nir_kept(void *mem_ctx, const void *bitcode, size_t size, const char *entry,
-                const struct air_to_nir_options *opts, const nir_shader_compiler_options *nir_options,
+air_to_nir_kept(struct rwa_device *device, void *mem_ctx, const void *bitcode, size_t size,
+                const char *entry, const struct air_to_nir_options *opts,
                 struct air_shader_info *info, const char **error)
 {
+   const nir_shader_compiler_options *nir_options = device->nir_options;
    blake3_hash key;
-   translation_key(bitcode, size, entry, opts, nir_options, key);
+   air_translation_key(bitcode, size, entry, opts, key);
    simple_mtx_lock(&translation_lock);
    for (unsigned i = 0; i < TRANSLATION_CACHE; i++) {
       struct translation_entry *e = &translations[i];
-      if (e->nir && memcmp(e->key, key, sizeof(key)) == 0) {
+      if (e->nir && e->nir_options == nir_options && memcmp(e->key, key, sizeof(key)) == 0) {
          nir_shader *nir = nir_shader_clone(mem_ctx, e->nir);
          info_copy(mem_ctx, info, &e->info);
          simple_mtx_unlock(&translation_lock);
@@ -9017,7 +9822,8 @@ air_to_nir_kept(void *mem_ctx, const void *bitcode, size_t size, const char *ent
    }
    simple_mtx_unlock(&translation_lock);
 
-   nir_shader *nir = air_to_nir(mem_ctx, bitcode, size, entry, opts, nir_options, info, error);
+   nir_shader *nir = air_to_nir_cached(translation_disk_cache(device), key, mem_ctx, bitcode, size,
+                                       entry, opts, nir_options, info, error);
    if (!nir)
       return NULL;
    void *mem = ralloc_context(NULL);
@@ -9027,6 +9833,7 @@ air_to_nir_kept(void *mem_ctx, const void *bitcode, size_t size, const char *ent
    ralloc_free(e->mem);
    e->mem = mem;
    e->nir = kept;
+   e->nir_options = nir_options;
    memcpy(e->key, key, sizeof(key));
    info_copy(mem, &e->info, info);
    simple_mtx_unlock(&translation_lock);
@@ -9148,6 +9955,11 @@ struct rwa_render {
     * the draw binds the streams it names instead of the quad.
     */
    struct rwa_vertex_state vstate;
+
+   /* what works out where a small draw lands, or NULL and what of the vertex stage is not
+    * followed (make_bounds) */
+   struct air_bounds *bounds;
+   const char *bounds_why;
 
    /* how long its making took, by part (rwa_render_times) */
    double times_ms[RWA_RENDER_TIMES];
@@ -9746,7 +10558,7 @@ config_optimize(nir_shader *nir)
 
 /* The version of what a variant is made of -- the fold and the passes above. Bumped
  * when either changes, so an older process's entry is not read as a new one. */
-#define RWA_CONFIG_CACHE_VERSION "rwa-config-variant-2"
+#define RWA_CONFIG_CACHE_VERSION "rwa-config-variant-3"
 
 /* The screen's disk cache, when it has one: v3d's, which v3d_disk_cache_init makes when
  * the cache is on (shader_cache_configure). NULL on a screen with no cache and while it
@@ -9754,7 +10566,10 @@ config_optimize(nir_shader *nir)
 /* dtvmetal_varcache=1 (or RWA_VARIANT_CACHE=1 on the Mac): off by default. On the board the
  * second Safari launch found about half its variants (m27-hw-98: 37 to 52 hits for 57 to 65
  * misses an interval, 31 ms a variant instead of about 53): not yet enough to change what a
- * user sees, and not yet run through an endurance. Read once. */
+ * user sees, and not yet run through an endurance. The stage's identity was the same in both
+ * launches (31 of one pipeline's first 64 variants were found): the others' configurations were
+ * new, though about half of their bytes are read by nothing that configuration reaches. Read
+ * once. */
 static bool
 config_variant_cache_on(void)
 {
@@ -9832,8 +10647,11 @@ config_variant_disk_store(struct disk_cache *cache, const cache_key key, const n
    blob_init(&payload);
    blob_write_bytes(&payload, sum, sizeof(sum));
    blob_write_bytes(&payload, b.data, b.size);
-   if (!payload.out_of_memory)
+   if (!payload.out_of_memory) {
+      /* (Mesa's cache never writes over a file that is there: a damaged one would stay a miss) */
+      disk_cache_remove(cache, key);
       disk_cache_put(cache, key, payload.data, payload.size, NULL);
+   }
    blob_finish(&payload);
    blob_finish(&b);
 }
@@ -10583,19 +11401,11 @@ blend_operation_name(unsigned op)
    return op < ARRAY_SIZE(names) ? names[op] : NULL;
 }
 
-/* The factors this library cannot serve, and WHY each one -- the reason differs, and
- * "unsupported" would hide which of the two it is. Returns NULL for a factor that is
+/* The factors this library cannot serve, and WHY. Returns NULL for a factor that is
  * served. */
 static const char *
 blend_factor_refusal(unsigned f)
 {
-   if (f >= 11 && f <= 14)
-      return "one of Metal's BLEND COLOUR factors, whose colour is ENCODER state "
-             "(-setBlendColorRed:green:blue:alpha:) and not pipeline state: this "
-             "contract has nowhere to carry it and the driver's own setter drops it, so "
-             "the blend would be against the zero a Gallium context starts with -- the "
-             "layer would vanish rather than fail. Serving it is one float[4] in "
-             "rwa_draw and one set_blend_color, on the day something asks";
    if (f >= 15 && f <= 18)
       /* Deliberately short: `why` is 512 bytes here and in the driver, and the prefix
        * naming the field takes some of it, so a longer sentence would arrive truncated
@@ -10630,11 +11440,11 @@ blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const cha
       PIPE_BLENDFACTOR_DST_ALPHA,          /* ...DestinationAlpha                    8 */
       PIPE_BLENDFACTOR_INV_DST_ALPHA,      /* ...OneMinusDestinationAlpha            9 */
       PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE, /* ...SourceAlphaSaturated               10 */
-      PIPE_BLENDFACTOR_CONST_COLOR,        /* ...BlendColor            11  REFUSED, above */
-      PIPE_BLENDFACTOR_INV_CONST_COLOR,    /* ...OneMinusBlendColor    12  REFUSED */
-      PIPE_BLENDFACTOR_CONST_ALPHA,        /* ...BlendAlpha            13  REFUSED */
-      PIPE_BLENDFACTOR_INV_CONST_ALPHA,    /* ...OneMinusBlendAlpha    14  REFUSED */
-      PIPE_BLENDFACTOR_SRC1_COLOR,         /* ...Source1Color          15  REFUSED */
+      PIPE_BLENDFACTOR_CONST_COLOR,        /* ...BlendColor                         11 */
+      PIPE_BLENDFACTOR_INV_CONST_COLOR,    /* ...OneMinusBlendColor                 12 */
+      PIPE_BLENDFACTOR_CONST_ALPHA,        /* ...BlendAlpha                         13 */
+      PIPE_BLENDFACTOR_INV_CONST_ALPHA,    /* ...OneMinusBlendAlpha                 14 */
+      PIPE_BLENDFACTOR_SRC1_COLOR,         /* ...Source1Color          15  REFUSED, above */
       PIPE_BLENDFACTOR_INV_SRC1_COLOR,     /* ...OneMinusSource1Color  16  REFUSED */
       PIPE_BLENDFACTOR_SRC1_ALPHA,         /* ...Source1Alpha          17  REFUSED */
       PIPE_BLENDFACTOR_INV_SRC1_ALPHA,     /* ...OneMinusSource1Alpha  18  REFUSED */
@@ -11134,6 +11944,251 @@ rwa_render_patch_vertices(const struct rwa_render *render)
    return air_tess_vertices(render->vinfo.tess_domain, tess_level());
 }
 
+/* -- small draws narrowed to where they land (air_bounds.h, and rwa_bounds in air_metal.h) ------ */
+
+static struct rwa_bounds_stats g_bounds;      /* (atomic: rwa_bounds_stats is asked from any thread) */
+
+const char *
+rwa_bounds_name(enum rwa_bounds how)
+{
+   return air_bounds_name(how);
+}
+
+void
+rwa_bounds_stats(struct rwa_bounds_stats *out)
+{
+   out->draws = __atomic_load_n(&g_bounds.draws, __ATOMIC_RELAXED);
+   out->ns = __atomic_load_n(&g_bounds.ns, __ATOMIC_RELAXED);
+   for (unsigned i = 0; i < RWA_BOUNDS_COUNT; i++)
+      out->by[i] = __atomic_load_n(&g_bounds.by[i], __ATOMIC_RELAXED);
+}
+
+void
+rwa_bounds_last(const struct rwa_device *device, struct rwa_bounds_last *out)
+{
+   *out = device->bounds.last;
+}
+
+/* The program of a pipeline's vertex stage, made of a copy with the integers and halves it will be
+ * compiled with (finalize_for_gallium): the numbers are then the GPU's. */
+static void
+make_bounds(struct rwa_render *render, const nir_shader *vs)
+{
+   static unsigned said;
+
+   if (!render->device->bounds.on)
+      return;
+   if (render->generated_vertex) {
+      render->bounds_why = "it is this library's own, over everything";
+      return;
+   }
+   nir_shader *copy = nir_shader_clone(NULL, vs);
+   NIR_PASS(_, copy, nir_lower_pack);
+   NIR_PASS(_, copy, nir_opt_copy_prop);
+   NIR_PASS(_, copy, nir_opt_dce);
+   lower_int64(copy);
+   NIR_PASS(_, copy, widen_16bit);
+   render->bounds = air_bounds_create(render->mem_ctx, copy, &render->bounds_why);
+   ralloc_free(copy);
+   if (!render->bounds && __atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 32)
+      mesa_log(MESA_LOG_WARN, "libdtv-air", "bounds: %s is not followed: %s",
+               render->vinfo.entry_point ? render->vinfo.entry_point : "the vertex shader",
+               render->bounds_why);
+}
+
+/* A buffer the program reads: RWA_BOUNDS_NARROWED when the processor may read it too. */
+static enum rwa_bounds
+bounds_readable(const struct rwa_buffer *b)
+{
+   if (!b || !b->map)
+      return RWA_BOUNDS_BUFFER;
+   return b->gpu_wrote ? RWA_BOUNDS_GPU_WROTE : RWA_BOUNDS_NARROWED;
+}
+
+/* What the program reads, found as bind_stage and the draw find it. The size of a buffer is what
+ * the GPU is given of it, a copy or an upload included: a read past that is not the buffer's. */
+static enum rwa_bounds
+bounds_inputs(const struct rwa_render *render, const struct rwa_draw *draw, struct air_bounds_memory ubo[32],
+              struct air_bounds_memory ssbo[32], struct air_bounds_attribute attribute[32])
+{
+   const struct rwa_device *device = render->device;
+   const struct rwa_vertex_state *vst = &render->vstate;
+   uint32_t ubos = air_bounds_ubos(render->bounds), ssbos = air_bounds_ssbos(render->bounds);
+   enum rwa_bounds how;
+
+   for (unsigned i = 0; (ubos | ssbos) && i < render->vinfo.num_resources; i++) {
+      const struct air_resource *r = &render->vinfo.resources[i];
+      const bool constant = r->kind == AIR_RESOURCE_CONSTANT_BUFFER;
+      uint32_t *wanted = constant ? &ubos : &ssbos;
+      struct rwa_buffer *b = NULL;
+      size_t offset = 0;
+
+      if ((!constant && r->kind != AIR_RESOURCE_DEVICE_BUFFER) || r->unused || r->index >= 32 ||
+          !(*wanted & (1u << r->index)))
+         continue;
+      if (r->argbuf_set != ~0u) {
+         if (argbuf_member(r, draw->vertex_buffer_table, draw->vertex_buffer_table_count, "", &b, &offset,
+                           NULL, NULL, NULL, 0) != 0)
+            return RWA_BOUNDS_BUFFER;
+      } else {
+         b = r->index < draw->vertex.buffer_count ? draw->vertex.buffers[r->index] : NULL;
+         if (direct_buffer_offset(r, &draw->vertex, draw->vertex_buffer_table,
+                                  draw->vertex_buffer_table_count, "", &offset, NULL, 0) != 0)
+            return RWA_BOUNDS_BUFFER;
+      }
+      if ((how = bounds_readable(b)) != RWA_BOUNDS_NARROWED)
+         return how;
+      size_t left = b->size - MIN2(b->size, offset);
+      if (offset % (constant ? device->ubo_offset_align : device->ssbo_offset_align) != 0)
+         left = MIN2(left, r->size ? (size_t)r->size : (size_t)(constant ? RWA_UNSIZED_UPLOAD : RWA_UNSIZED_COPY));
+      (constant ? ubo : ssbo)[r->index] =
+         (struct air_bounds_memory){ (const char *)b->map + MIN2(b->size, offset), left };
+      *wanted &= ~(1u << r->index);
+   }
+   if (ubos | ssbos)
+      return RWA_BOUNDS_BUFFER;
+
+   u_foreach_bit(i, air_bounds_attributes(render->bounds)) {
+      if (i >= vst->count)
+         return RWA_BOUNDS_BUFFER;
+      const struct pipe_vertex_element *e = &vst->element[i];
+      const char *data = (const char *)rwa_quad_verts;
+      size_t size = sizeof(rwa_quad_verts), offset = e->src_offset;
+      if (e->vertex_buffer_index < RWA_MAX_VERTEX_BUFFERS) {
+         const struct rwa_vertex_stream *s = &draw->vertex_streams[e->vertex_buffer_index];
+         if ((how = bounds_readable(s->buffer)) != RWA_BOUNDS_NARROWED)
+            return how;
+         data = s->buffer->map;
+         size = s->buffer->size;
+         offset += s->offset;
+      }
+      attribute[i] = (struct air_bounds_attribute){ .data = data + MIN2(offset, size),
+                                                    .size = size - MIN2(offset, size),
+                                                    .stride = e->src_stride,
+                                                    .divisor = e->instance_divisor,
+                                                    .format = e->src_format };
+   }
+   return RWA_BOUNDS_NARROWED;
+}
+
+/* The rectangle of the draw's vertices in `caller`, both { x0, y0, x1, y1 }. */
+static enum rwa_bounds
+bounds_work_out(struct rwa_render *render, const struct rwa_draw *draw, bool strip, unsigned index_size,
+                unsigned instances, const float viewport[4], const unsigned caller[4], unsigned box[4])
+{
+   struct rwa_device *device = render->device;
+   struct rwa_bounds_last *last = &device->bounds.last;
+   struct air_bounds_memory ubo[32], ssbo[32];
+   struct air_bounds_attribute attribute[32];
+   uint32_t vertex[AIR_BOUNDS_MAX_VERTICES], instance[AIR_BOUNDS_MAX_VERTICES];
+
+   enum rwa_bounds how = bounds_inputs(render, draw, ubo, ssbo, attribute);
+   if (how != RWA_BOUNDS_NARROWED)
+      return how;
+   const void *indices = index_size ? (const char *)draw->index_buffer->map + draw->index_buffer_offset : NULL;
+   const struct air_bounds_draw run = {
+      .vertex = vertex, .instance = instance,
+      .count = air_bounds_vertices(draw, indices, index_size, strip, instances, vertex, instance),
+      .first_vertex = index_size ? (uint32_t)draw->base_vertex : draw->vertex_start,
+      .base_instance = draw->base_instance,
+      /* (softpipe sets no such value: it stays 0) */
+      .base_instance_read = device->software ? 0 : draw->base_instance,
+      .ubo = ubo, .ssbo = ssbo, .attribute = attribute,
+   };
+   if (run.count == 0)
+      return RWA_BOUNDS_NOWHERE;
+   how = air_bounds_run(render->bounds, &device->bounds.scratch, &run, last->vertex);
+   if (how != RWA_BOUNDS_NARROWED)
+      return how;
+   last->count = run.count;
+   return air_bounds_narrow(last->vertex, run.count, viewport, caller, box);
+}
+
+/* Whether this draw is to be made with `scissor` (x, y, width, height) in place of its own: a few
+ * triangles that may touch far more tiles than they cover, in a job that does not load those tiles
+ * for another draw. The picture is the same with and without: any doubt, and the draw keeps its
+ * scissor. Called once the draw's streams, bindings and attachments have been checked. */
+static bool
+draw_bounds(struct rwa_render *render, const struct rwa_draw *draw, enum mesa_prim prim, unsigned index_size,
+            unsigned instances, const struct pipe_framebuffer_state *fb, const float viewport[4],
+            unsigned scissor[4])
+{
+   struct rwa_device *device = render->device;
+   unsigned *drawn = device->bounds.drawn;
+   const unsigned size[2] = { fb->width, fb->height };
+   unsigned caller[4], box[4];
+
+   if (!device->bounds.on)
+      return false;
+   air_bounds_caller(draw->scissor, viewport, size, caller);
+
+   /* the job this draw joins: another one when the attachments change, or when one was submitted
+    * meanwhile. (A job taken for another costs the work below, never a texel.) */
+   uint64_t jobs = 0;
+#ifdef GALLIUM_V3D
+   if (device->v3d) {
+      struct dtvdrm_stats stats;
+      dtvdrm_get_stats(&stats);
+      jobs = stats.cl_calls;
+   }
+#endif
+   if (jobs != device->bounds.jobs || !util_framebuffer_state_equal(&device->bounds.pass, fb))
+      bounds_forget(device);
+   device->bounds.jobs = jobs;
+   device->bounds.pass = *fb;
+   if (draw->clear_color || (draw->clear_colors && draw->clear_mask) || draw->clear_depth ||
+       draw->clear_stencil)
+      memcpy(drawn, (unsigned[4]){ 0, 0, size[0], size[1] }, 4 * sizeof(*drawn));
+
+   enum rwa_bounds how;
+   uint64_t start = 0;
+   device->bounds.last.count = 0;
+   if (air_bounds_area(caller) <= AIR_BOUNDS_MIN_TEXELS) {
+      how = RWA_BOUNDS_SMALL;
+   } else if (drawn[0] <= caller[0] && drawn[1] <= caller[1] && drawn[2] >= caller[2] &&
+              drawn[3] >= caller[3]) {
+      how = RWA_BOUNDS_COVERED;
+   } else if ((prim != MESA_PRIM_TRIANGLES && prim != MESA_PRIM_TRIANGLE_STRIP) || draw->fill_mode) {
+      how = RWA_BOUNDS_PRIMITIVE;
+   } else if (draw->vertex_count > AIR_BOUNDS_MAX_VERTICES || instances > AIR_BOUNDS_MAX_VERTICES ||
+              draw->vertex_count * instances > AIR_BOUNDS_MAX_VERTICES) {
+      how = RWA_BOUNDS_MANY;
+   } else if (!render->bounds) {
+      how = RWA_BOUNDS_STAGE;
+   } else {
+      start = cost_now_ns();
+      how = bounds_work_out(render, draw, prim == MESA_PRIM_TRIANGLE_STRIP, index_size, instances, viewport,
+                            caller, box);
+   }
+
+   const bool narrow = how == RWA_BOUNDS_NARROWED;
+   const unsigned *now = narrow ? box : caller;
+   if (air_bounds_area(now) > air_bounds_area(drawn))
+      memcpy(drawn, now, 4 * sizeof(*drawn));
+
+   struct rwa_bounds_last *last = &device->bounds.last;
+   last->how = how;
+   last->stage = render->bounds_why;
+   for (unsigned axis = 0; axis < 2; axis++) {
+      last->caller[axis] = caller[axis];
+      last->caller[2 + axis] = caller[2 + axis] - MIN2(caller[axis], caller[2 + axis]);
+      if (narrow) {
+         scissor[axis] = last->rectangle[axis] = box[axis];
+         scissor[2 + axis] = last->rectangle[2 + axis] = box[2 + axis] - box[axis];
+      }
+   }
+   __atomic_add_fetch(&g_bounds.draws, 1, __ATOMIC_RELAXED);
+   if (start)
+      __atomic_add_fetch(&g_bounds.ns, cost_now_ns() - start, __ATOMIC_RELAXED);
+   /* the first of each kind is said: that small draws are narrowed at all, or what stops them */
+   if (__atomic_fetch_add(&g_bounds.by[how], 1, __ATOMIC_RELAXED) == 0)
+      mesa_log(MESA_LOG_WARN, "libdtv-air", "bounds: %s, %u vertices over %u,%u %ux%u: %s",
+               render->vinfo.entry_point ? render->vinfo.entry_point : "the generated vertex stage",
+               draw->vertex_count, caller[0], caller[1], last->caller[2], last->caller[3],
+               rwa_bounds_name(how));
+   return narrow;
+}
+
 struct rwa_render *
 rwa_render_create(struct rwa_device *device,
                   const void *vertex_bitcode, size_t vertex_size,
@@ -11319,9 +12374,8 @@ rwa_render_create(struct rwa_device *device,
                                              .sample_count = device->software ? 1 : shape->sample_count };
    const char *error;
    double t_fs = cost_now_ms();
-   nir_shader *fs = air_to_nir_kept(render->mem_ctx, fragment_bitcode, fragment_size,
-                                    fragment_entry, &fopts, device->nir_options, &render->finfo,
-                                    &error);
+   nir_shader *fs = air_to_nir_kept(device, render->mem_ctx, fragment_bitcode, fragment_size,
+                                    fragment_entry, &fopts, &render->finfo, &error);
    render->times_ms[0] = cost_now_ms() - t_fs;
    if (!fs) {
       say(why, why_size, "%s", error ? error : "the fragment module could not be translated");
@@ -11396,8 +12450,8 @@ rwa_render_create(struct rwa_device *device,
                                                 .linked = vlinked, .num_linked = num_vlinked,
                                                 .stage_in = vsi };
       double t_vs = cost_now_ms();
-      vs = air_to_nir_kept(render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry, &vopts,
-                           device->nir_options, &render->vinfo, &error);
+      vs = air_to_nir_kept(device, render->mem_ctx, vertex_bitcode, vertex_size, vertex_entry,
+                           &vopts, &render->vinfo, &error);
       render->times_ms[1] = cost_now_ms() - t_vs;
       if (!vs) {
          say(why, why_size, "%s", error ? error : "the vertex module could not be translated");
@@ -11489,6 +12543,7 @@ rwa_render_create(struct rwa_device *device,
        !link_varyings(vs, &render->vinfo, fs, &render->finfo, why, why_size))
       goto fail;
    render->times_ms[2] = cost_now_ms() - t_link;
+   make_bounds(render, vs);
 
    /* Compile both stages now. A failure here is a creation failure and says so; the
     * stages are linked later, at the draw.
@@ -11834,13 +12889,15 @@ rwa_render_destroy(struct rwa_render *render)
  * halves. Gallium gives no second opinion to fall back on here, because a framebuffer's
  * sample count IS the attachment's resource's (util_framebuffer_get_num_samples): a
  * mismatch would silently become whatever the first attachment happened to be.
+ *
+ * An array's slice and a cube's face are 2D images too, the ones the pass names (color_layer).
  */
 static bool
 attachment_shape_fits(const struct rwa_texture *t, unsigned samples, const char *what,
                       char *why, size_t why_size)
 {
    unsigned want_type = samples > 1 ? RWA_TYPE_2D_MULTISAMPLE : RWA_TYPE_2D;
-   if (t->shape.type != want_type) {
+   if (type_family(t->shape.type) != want_type) {
       say(why, why_size, "%s is a %s and a pass of %u sample%s per pixel renders into a %s",
           what, texture_type_name(t->shape.type), samples, samples == 1 ? "" : "s",
           texture_type_name(want_type));
@@ -11970,6 +13027,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * the draw at the bottom reads one field and not a flag plus a field.
     */
    unsigned index_size = 0, index_start = 0;
+   /* Metal cuts a strip at an index of all ones, always (the draw at the bottom). */
+   const bool restart = draw->index_buffer &&
+                        (prim == MESA_PRIM_LINE_STRIP || prim == MESA_PRIM_TRIANGLE_STRIP);
    unsigned min_index = draw->vertex_start;
    unsigned max_index = draw->vertex_start + draw->vertex_count - 1;
    if (!draw->index_buffer) {
@@ -12029,8 +13089,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       index_start = (unsigned)(draw->index_buffer_offset / index_size);
       buffer_wait(draw->index_buffer, false);
       index_range((const uint8_t *)rwa_buffer_map(draw->index_buffer) +
-                  draw->index_buffer_offset, draw->vertex_count, index_size, &min_index,
-                  &max_index);
+                  draw->index_buffer_offset, draw->vertex_count, index_size, restart,
+                  &min_index, &max_index);
       /* The generated vertex stage's own quad has four corners and this library owns the
        * buffer they are in, so an index past it is not the application's mistake to make
        * -- it is a fetch outside a resource of ours, and both back ends answer one with
@@ -12140,10 +13200,9 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       /* (the level's size: a pass into level n of a pyramid is that level's pixels) */
       unsigned level = draw->color_level ? draw->color_level[i] : 0;
       unsigned layer = draw->color_layer ? draw->color_layer[i] : 0;
-      if (level > t->res->last_level || layer > t->res->array_size - 1u + (t->res->depth0 - 1u)) {
+      if (level >= t->levels || layer > t->layers - 1u + (t->res->depth0 - 1u)) {
          say(why, why_size, "colour attachment %u is level %u slice %u of a texture of %u "
-                            "levels and %u slices", i, level, layer, t->res->last_level + 1,
-             t->res->array_size);
+                            "levels and %u slices", i, level, layer, t->levels, t->layers);
          return -1;
       }
       /* Attachments of different sizes are a pass over the smallest (Metal's render area, and
@@ -12219,12 +13278,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    for (unsigned i = 0; i < draw->color_count; i++) {
       fb.cbufs[i].texture = draw->color[i]->res;
       fb.cbufs[i].format = TEXFMT(draw->color[i]);
-      fb.cbufs[i].level = draw->color_level ? draw->color_level[i] : 0;
-      fb.cbufs[i].first_layer = fb.cbufs[i].last_layer = draw->color_layer ? draw->color_layer[i] : 0;
+      attachment_place(&fb.cbufs[i], draw->color[i], draw->color_level ? draw->color_level[i] : 0,
+                       draw->color_layer ? draw->color_layer[i] : 0);
    }
    if (draw->depth) {
       fb.zsbuf.texture = draw->depth->res;
       fb.zsbuf.format = draw->depth->res->format;
+      attachment_place(&fb.zsbuf, draw->depth, 0, 0);
    }
    pipe->set_framebuffer_state(pipe, &fb);
 
@@ -12256,6 +13316,15 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        */
       .scale = { vw / 2.0f, -(vh / 2.0f), zfar - znear },
       .translate = { vx + vw / 2.0f, vy + vh / 2.0f, znear } });
+   /* a small draw that would load and store far more tiles than it touches: the same draw, with
+    * where it lands for its scissor */
+   unsigned narrow[4];
+   struct rwa_draw narrowed;
+   if (draw_bounds(render, draw, prim, index_size, instances, &fb, (float[4]){ vx, vy, vw, vh }, narrow)) {
+      narrowed = *draw;
+      narrowed.scissor = narrow;
+      draw = &narrowed;
+   }
    if (draw->scissor) {
       unsigned sx = MIN2(draw->scissor[0], w), sy = MIN2(draw->scissor[1], h);
       pipe->set_scissor_states(pipe, 0, 1, &(struct pipe_scissor_state){
@@ -12264,6 +13333,12 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    }
 
    pipe->bind_blend_state(pipe, render->blend);
+   /* Set for every draw, 0 too: the context keeps the last one, and Metal's encoders each start from 0. (Project
+    * Malum met the same in the V3D, which keeps it from one job to the next: f684c5d. Mesa's driver sets it again
+    * in every job.) */
+   struct pipe_blend_color blend_color;
+   memcpy(blend_color.color, draw->blend_color, sizeof(blend_color.color));
+   pipe->set_blend_color(pipe, &blend_color);
    /* The caller's depth/stencil state, or the pipeline's zeroed one, which is Metal's
     * behaviour with no MTLDepthStencilState set: no test and no write.
     */
@@ -12394,8 +13469,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
       if (!(render->sw_fbfetch & (1u << i)) || !draw->color[i])
          continue;
       struct pipe_resource *src = draw->color[i]->res;
-      unsigned level = draw->color_level ? draw->color_level[i] : 0;
-      unsigned layer = draw->color_layer ? draw->color_layer[i] : 0;
+      unsigned level = fb.cbufs[i].level, layer = fb.cbufs[i].first_layer;
       struct pipe_resource tmpl = {
          .target = PIPE_TEXTURE_2D, .format = src->format,
          .width0 = u_minify(src->width0, level), .height0 = u_minify(src->height0, level),
@@ -12490,9 +13564,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
    for (unsigned i = 0; i < 8 && i < draw->color_count; i++) {
       if (!fetch_views[i] || !((draw->clear_colors ? draw->clear_mask : draw->clear_color ? ~0u : 0) & (1u << i)))
          continue;
-      unsigned level = draw->color_level ? draw->color_level[i] : 0;
-      pipe->resource_copy_region(pipe, fetch_views[i]->texture, 0, 0, 0, 0, draw->color[i]->res, level,
-                                 &fetch_boxes[i]);
+      pipe->resource_copy_region(pipe, fetch_views[i]->texture, 0, 0, 0, 0, draw->color[i]->res,
+                                 fb.cbufs[i].level, &fetch_boxes[i]);
    }
 
    {
@@ -12503,9 +13576,11 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
        * buffer's base), and `index_bias` is the base vertex. Nothing below is
        * conditional except what the index buffer itself provides.
        *
-       * primitive_restart stays off, and that is a decision: Metal has no restart index
-       * anywhere in MTLRenderCommandEncoder, so 0xFFFF is an ordinary index and a strip
-       * drawn with one would break into two primitives for nobody's reason.
+       * primitive_restart is on for strips and off for the rest. No call of
+       * MTLRenderCommandEncoder names it, but a Metal strip is always cut at an index of
+       * all ones, and applications count on it: RenderBox draws the parts of a path as one
+       * strip whose indices are 1 0 2 3 65535 5 4 6 7 65535 ... This library took 65535 for
+       * a vertex once, and tied every part to the next (the striped icons of m27-hw-157).
        *
        * take_index_buffer_ownership stays off as well: the reference belongs to the
        * caller's rwa_buffer, which outlives this draw and may be drawn with again.
@@ -12516,6 +13591,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .min_index = min_index, .max_index = max_index,
          .instance_count = instances,
          .start_instance = draw->base_instance,
+         .primitive_restart = restart,
+         .restart_index = index_size == 2 ? UINT16_MAX : UINT32_MAX,
       };
       if (index_size)
          info.index.resource = draw->index_buffer->res;
@@ -12712,7 +13789,7 @@ cost_compile(struct ir3_compiler *compiler, nir_shader *nir, struct ir3_shader *
     * 15, so that what ir3 makes of the guard is measured too */
    const char *partial = getenv("RWA_COST_PARTIAL");
    if (partial && *partial == '1' && clone->info.stage == MESA_SHADER_COMPUTE) {
-      fold_grid_threads(clone, 15);
+      fold_grid_threads(clone, (struct rwa_grid){ RWA_GRID_GUARDED, 15 });
       guard_grid(clone, 15);
    }
    finalize_for_gallium(clone, &screen);

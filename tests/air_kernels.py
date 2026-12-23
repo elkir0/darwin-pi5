@@ -10,10 +10,16 @@ SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import platform
+import re
+import shlex
 import shutil
 import struct
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -30,6 +36,9 @@ HOST_HINT = "host libdtv-air.dylib not built; run: bash scripts/build-mesa.sh --
 V3D_DIR = ROOT / "build" / "gpu" / "host-v3d"
 V3D_DYLIB = V3D_DIR / "libdtv-air.dylib"
 V3D_HINT = "host-v3d libdtv-air.dylib not built; run: bash scripts/build-mesa.sh --host-v3d"
+
+# the shaders of the Metal plug-in's own, which scripts/build-metal-macos.sh embeds in it
+PLUGIN_SHADERS = ("rw_null", "rw_depth", "rw_ycbcr_load", "rw_ycbcr_luma", "rw_ycbcr_chroma")
 
 METAL_HINT = "no Metal toolchain; run: xcodebuild -downloadComponent MetalToolchain"
 
@@ -99,6 +108,28 @@ def assemble_fixture(llvm_as: str, name: str, out_dir: Path) -> Path:
     )
     assert res.returncode == 0, f"llvm-as failed on {src.name}:\n{res.stderr}"
     return dst
+
+
+def assemble_kernels(llvm_as: str, name: str, out_dir: Path) -> dict[str, Path]:
+    """tools/gpu/air/tests/NAME.ll, a fixture of several kernels, assembled to one module per
+    kernel, by name: the translator takes a module's one entry point, as Metal hands it over."""
+    text = (FIXTURE_DIR / f"{name}.ll").read_text()
+    entries = re.findall(r"^!(\d+) = !\{ptr @(\w+), !\d+, !\d+\}$", text, re.M)
+    assert entries, f"no kernel in {name}.ll"
+    modules = {}
+    for node, kernel in entries:
+        only = re.sub(r"^!air\.kernel = .*$", f"!air.kernel = !{{!{node}}}", text, flags=re.M)
+        modules[kernel] = out_dir / f"{kernel}.bc"
+        done = subprocess.run(
+            [llvm_as, "-o", str(modules[kernel]), "-"],
+            input=only,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        assert done.returncode == 0, f"llvm-as failed on {name}.ll:\n{done.stderr}"
+    return modules
 
 
 def pack_metallib(modules: list[tuple[str, int, bytes]]) -> bytes:
@@ -291,3 +322,173 @@ def run_kernel(
         timeout=120,
         check=False,
     )
+
+
+def mesa_host_tree(name: str = "mesa-host") -> Path | None:
+    """The read-only Mesa host build a patched library is relinked from: softpipe's, or with
+    "mesa-host-v3d" the V3D's over the fake kernel.
+
+    The worktree's own build first, then the main checkout's, the way test_glcoreir.py looks
+    for v3d-dryrun. None when neither has been built.
+    """
+    for candidate in (
+        ROOT / "build" / name / "mesa",
+        Path.home() / "dev" / "darwin-pi5" / "build" / name / "mesa",
+    ):
+        commands = candidate / "compile_commands.json"
+        if commands.is_file() and (candidate / "build.ninja").is_file():
+            return candidate
+    return None
+
+
+PATCHED_HINT = "no read-only Mesa host build tree to relink the translator from"
+
+
+def build_patched_library(
+    out_root: Path, *sources: str, tree_name: str = "mesa-host"
+) -> Path | None:
+    """A libdtv-air.dylib in `out_root` with the worktree's translator `sources` compiled in.
+
+    The Mesa host build tree is read-only, so each named file of tools/gpu/air/ is compiled
+    with the tree's own command (its compile_commands.json entry, the source path swapped)
+    and the dylib relinked from the tree's archives, the recompiled objects replacing their
+    members in a copy of libair.a, or their own object (air_metal.c is linked by itself). The
+    result is content-addressed: a directory named by a hash of the sources, the headers beside
+    them and the tree with its libair.a, so an edit or a new Mesa build rebuilds, and two test
+    files share one build. air_metal.c brings along the library's sources that the tree does not
+    have yet: it calls them, and they are in no archive there.
+    None when the tree or ninja is absent; the tree itself is never written to.
+    """
+    tree = mesa_host_tree(tree_name)
+    ninja = shutil.which("ninja")
+    if tree is None or ninja is None:
+        return None
+    commands = json.loads((tree / "compile_commands.json").read_text())
+    if "air_metal.c" in sources:
+        known = {Path(entry["file"]).name for entry in commands} | set(sources)
+        listed_sources = (AIR_INCLUDE / "meson.build").read_text()
+        sources += tuple(
+            path.name
+            for path in sorted(AIR_INCLUDE.glob("*.c"))
+            if path.name not in known and f"'{path.name}'" in listed_sources
+        )
+    inputs = [AIR_INCLUDE / name for name in sources] + sorted(AIR_INCLUDE.glob("*.h"))
+    inputs += sorted(tree.glob("**/libair.a"))  # the rest of the translator, as the tree has it
+    key = hashlib.sha256(
+        b"".join(path.read_bytes() for path in inputs) + str(tree).encode()
+    ).hexdigest()[:16]
+    out = out_root / f"patched-{key}"
+    dylib = out / "libdtv-air.dylib"
+    if dylib.is_file():
+        return dylib
+    out.mkdir(parents=True, exist_ok=True)
+    objects = []
+    linked = {}  # (air_metal.c is an object of the dylib itself, not a member of libair.a)
+    for name in sources:
+        built_as = name
+        entry = next((e for e in commands if e["file"].endswith(f"/air/{name}")), None)
+        if entry is None:  # a file newer than the tree: as its neighbour, into the archive
+            built_as = "air_to_nir.c"
+            entry = next((e for e in commands if e["file"].endswith(f"/air/{built_as}")), None)
+        assert entry is not None, f"no compile command for {name} in {tree}"
+        rewritten = []
+        skip = False
+        for arg in shlex.split(entry["command"]):
+            if skip:
+                skip = False
+                continue
+            if arg == "-o":
+                obj = out / f"{name}.o"
+                rewritten += ["-o", str(obj)]
+                if "/libair.a.p/" in entry["output"]:
+                    objects.append(obj)
+                else:
+                    linked[entry["output"]] = obj
+                skip = True
+                continue
+            if arg in ("-MF", "-MQ"):
+                skip = True
+                continue
+            if arg == "-MD":
+                continue
+            if arg.endswith(f"/air/{built_as}") and not arg.startswith("-"):
+                rewritten.append(str(AIR_INCLUDE / name))
+                continue
+            rewritten.append(arg)
+        done = subprocess.run(rewritten, cwd=tree, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr[-4000:]
+    archive = out / "libair.a"
+    shutil.copy(tree / "src" / "compiler" / "air" / "libair.a", archive)
+    if objects:
+        subprocess.run(
+            ["ar", "r", str(archive), *(str(o) for o in objects)], check=True, capture_output=True
+        )
+    listed = subprocess.run(
+        [ninja, "-C", str(tree), "-t", "commands", "src/gallium/libdtv-air.dylib"],
+        capture_output=True,
+        text=True,
+    )
+    assert listed.returncode == 0, listed.stderr
+    link = next(
+        (ln for ln in listed.stdout.splitlines() if " -o src/gallium/libdtv-air.dylib " in ln),
+        None,
+    )
+    assert link is not None, "no link command for libdtv-air.dylib in the build tree"
+    link = link.replace("-o src/gallium/libdtv-air.dylib", f"-o {dylib}")
+    link = link.replace("src/compiler/air/libair.a", str(archive))
+    for built, obj in linked.items():
+        assert built in link, f"{built} is not in the link command of {tree}"
+        link = link.replace(built, str(obj))
+    done = subprocess.run(shlex.split(link), cwd=tree, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-4000:]
+    subprocess.run(["codesign", "-f", "-s", "-", str(dylib)], capture_output=True, check=False)
+    return dylib
+
+
+def patched_library(
+    tmp_path_factory: pytest.TempPathFactory, *sources: str, tree_name: str = "mesa-host"
+) -> Path:
+    """The fixture body for a test module that needs the worktree's translator built in."""
+    out_root = Path(tempfile.gettempdir()) / "dtv-patched-air"
+    dylib = build_patched_library(out_root, *sources, tree_name=tree_name)
+    if dylib is None:
+        pytest.skip(PATCHED_HINT)
+    return dylib
+
+
+def link_fixture(name: str, out: Path) -> Path:
+    """tools/gpu/air/tests/NAME.ll as a .metallib this Mac's own Metal loads, through xcrun's air-as
+    and metallib. Its AIR is macOS 27's, the first with the opaque pointers of our fixtures."""
+    if int(platform.mac_ver()[0].split(".")[0] or 0) < 27:
+        pytest.skip("this Mac's Metal does not read AIR of macOS 27")
+    air, metallib = out / f"{name}.air", out / f"{name}.metallib"
+    for command in (
+        ["air-as", str(FIXTURE_DIR / f"{name}.ll"), "-o", str(air)],
+        ["metallib", str(air), "-o", str(metallib)],
+    ):
+        _xcrun_find("--sdk", "macosx", *command)
+    return metallib
+
+
+def mac_answers(
+    metallib: Path, kernels: list[str], threads: int, input_path: Path, out: Path
+) -> dict[str, bytes]:
+    """What this Mac's own GPU writes for each kernel dispatched as ``run_kernel`` does it
+    (tests/metal_kernel_ref.m): offscreen, by a command-line program. Skips without a GPU."""
+    if platform.system() != "Darwin" or platform.machine() != "arm64":
+        pytest.skip("the reference is an Apple GPU")
+    reference = out / "metal_kernel_ref"
+    clang = ["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-framework", "Foundation"]
+    source = ROOT / "tests" / "metal_kernel_ref.m"
+    _xcrun_find("--sdk", "macosx", *clang, "-framework", "Metal", "-o", str(reference), str(source))
+    done = subprocess.run(
+        [str(reference), str(metallib), str(threads), str(input_path), str(out), *kernels],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if done.returncode == 2:
+        pytest.skip("no Metal device")
+    assert done.returncode == 0, done.stderr
+    return {kernel: (out / f"{kernel}.bin").read_bytes() for kernel in kernels}

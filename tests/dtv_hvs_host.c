@@ -6,8 +6,9 @@
  * The fake is strict on purpose: it fails the test on what would be a bug in the driver -- a
  * write to any register but a channel's LPTRS (and, in the scenarios of a picture with bars, the
  * background bit of its CTRL1), a write to a word of the list memory that a list of the
- * firmware's reaches or that a scaled list the HVS runs is made of, an address out of the block or
- * unaligned, a log that grows past what a boot may carry.
+ * firmware's reaches or that a list of ours the HVS runs or has armed is made of (a scaled one,
+ * or one of the ring's), an address out of the block or unaligned, a log that grows past what a
+ * boot may carry.
  *
  * The firmware's list is not invented here: its words are those Pectin writes for such a plane
  * (Pectin 3c57ff2, MIT, drivers/display/hdmi_kms_bcm2712.cpp:459-476), and the check the fake
@@ -109,6 +110,17 @@ struct fake {
 	uint32_t move_dl_on_read;  /* n: on the n-th read of DL, another list is latched first */
 	uint32_t move_dl_to;	   /* ... to this list */
 	bool frame_on_lptrs_write; /* a frame starts just before a write of LPTRS lands */
+
+	/*
+	 * Two hooks more, for the ring (0: never).  A frame starts just AFTER the n-th read of
+	 * LPTRS or DL of channel frame_ch: between two of the core's readings, whichever it reads
+	 * first, as a frame that starts between them would.  And a read of the word bad_word of the
+	 * list memory answers another value than the one written.
+	 */
+	uint32_t frame_ch;	   /* the channel whose head registers are watched */
+	uint32_t head_reads;	   /* the reads of its LPTRS or DL since the hook was armed */
+	uint32_t frame_after_read; /* n: a frame starts just after the n-th of them */
+	uint32_t bad_word;	   /* a read of this word of the list memory differs */
 
 	/* The words of the list memory that are the firmware's, [fw_first, fw_end): the fake
 	 * is told them when it is set up, and a write to one of them fails the test. */
@@ -216,6 +228,20 @@ static uint32_t f_rd32(void *ctx, uint32_t off)
 			f->move_dl_on_read = 0u; /* once */
 		}
 	}
+	if (off == dlist_of(f->bad_word) && f->bad_word != 0u) {
+		return f->regs[off / 4u] ^ 0x10000u; /* written, and not read back */
+	}
+	if (f->frame_after_read != 0u &&
+	    (off == f_dl(f, f->frame_ch) || off == f_lptrs(f, f->frame_ch))) {
+		uint32_t val = f->regs[off / 4u]; /* read before the frame starts */
+
+		f->head_reads++;
+		if (f->head_reads == f->frame_after_read) {
+			f_frame(f);
+			f->frame_after_read = 0u; /* once */
+		}
+		return val;
+	}
 	return f->regs[off / 4u];
 }
 
@@ -228,19 +254,24 @@ static bool f_firmware_word(const struct fake *f, uint32_t word)
 	       (word >= f->fw2_first && word < f->fw2_end);
 }
 
-/* A word of a scaled list (at most 19 words from 0x630 or 0x660) that a channel runs or has
- * armed: the HVS may be reading it. */
-static bool f_scaled_word_in_use(const struct fake *f, uint32_t word)
+/* A word of a list of ours that a channel runs or has armed: a scaled one (at most 19 words from
+ * 0x630 or 0x660), or one of the ring's (10 words from 0x6a0, 0x6b0 or 0x6c0).  The HVS may be
+ * reading it. */
+static bool f_ours_word_in_use(const struct fake *f, uint32_t word)
 {
-	uint32_t channel, h;
+	static const uint32_t starts[5] = {0x630u, 0x660u, 0x6a0u, 0x6b0u, 0x6c0u};
+	uint32_t channel, h, i;
 
 	for (channel = 0u; channel < DTV_HVS_CHANNELS; channel++) {
-		uint32_t heads[2] = {f->regs[f_dl(f, channel) / 4u], lptrs_word(f, channel)};
+		uint32_t heads[2] = {f->regs[f_dl(f, channel) / 4u] & DTV_HVS_LIST_MASK,
+				     lptrs_word(f, channel)};
 
 		for (h = 0u; h < 2u; h++) {
-			if ((heads[h] == 0x630u || heads[h] == 0x660u) && word >= heads[h] &&
-			    word < heads[h] + 19u) {
-				return true;
+			for (i = 0u; i < 5u; i++) {
+				if (heads[h] == starts[i] && word >= heads[h] &&
+				    word < heads[h] + (i < 2u ? 19u : 10u)) {
+					return true;
+				}
 			}
 		}
 	}
@@ -265,7 +296,7 @@ static bool f_write_allowed(const struct fake *f, uint32_t off, uint32_t val)
 		return false;
 	}
 	return !f_firmware_word(f, (off - DTV_HVS_DLIST) / 4u) &&
-	       !f_scaled_word_in_use(f, (off - DTV_HVS_DLIST) / 4u);
+	       !f_ours_word_in_use(f, (off - DTV_HVS_DLIST) / 4u);
 }
 
 static void f_wr32(void *ctx, uint32_t off, uint32_t val)
@@ -2062,6 +2093,648 @@ static void test_flip_refuses_while_a_scaled_mode_is_on(void)
 	CHECK(g.nwrites == before);
 }
 
+/* ---- The scenarios: the ring of screen buffers ----------------------------------------------- */
+
+/* The ring's lists: list i at 0x6a0 + 16 * i, ten words each. */
+#define RING_LIST(i) (0x6a0u + 16u * (i))
+
+/* The buffers of ours: each a page at least, the first two above 4 GiB, so that the address's
+ * bits 39:32 are written. */
+static const uint64_t kRingAddr[3] = {0x140000000ull, 0x2c0000000ull, 0x3c000000ull};
+
+/*
+ * What the ring's lists must be, word for word: the firmware's plane unscaled, as Pectin composes
+ * it from the same eight words (hvs_plane.hpp, Desktop: word 4 the context word, NEXT 9, the
+ * plane's END word, then the list's), with the pointer words naming the buffer.  Worked out by
+ * hand for the buffers at 0x1_40000000, 0x2_c0000000 and 0x3c000000: word 5 is 0x01992000, the
+ * firmware's, above its low byte, which is the address's bits 39:32 (1, 2, 0); word 6 is the bits
+ * 31:0 (0x40000000, 0xc0000000, 0x3c000000).  Word 0 keeps what each layout carries in it (on D0,
+ * the fixed-alpha bits), and the alpha is where each layout has it.
+ */
+static const uint32_t kRingD0[3][10] = {
+    {0x490cc007u, 0x00000000u, 0x0000fff0u, 0x0437077fu, 0xc0c0c0c0u, 0x01992001u, 0x40000000u,
+     0x00001e00u, 0x80000000u, 0x80000000u},
+    {0x490cc007u, 0x00000000u, 0x0000fff0u, 0x0437077fu, 0xc0c0c0c0u, 0x01992002u, 0xc0000000u,
+     0x00001e00u, 0x80000000u, 0x80000000u},
+    {0x490cc007u, 0x00000000u, 0x0000fff0u, 0x0437077fu, 0xc0c0c0c0u, 0x01992000u, 0x3c000000u,
+     0x00001e00u, 0x80000000u, 0x80000000u},
+};
+static const uint32_t kRingC0[3][10] = {
+    {0x4900c007u, 0x00000000u, 0x4000fff0u, 0x0437077fu, 0xc0c0c0c0u, 0x01992001u, 0x40000000u,
+     0x00001e00u, 0x80000000u, 0x80000000u},
+    {0x4900c007u, 0x00000000u, 0x4000fff0u, 0x0437077fu, 0xc0c0c0c0u, 0x01992002u, 0xc0000000u,
+     0x00001e00u, 0x80000000u, 0x80000000u},
+    {0x4900c007u, 0x00000000u, 0x4000fff0u, 0x0437077fu, 0xc0c0c0c0u, 0x01992000u, 0x3c000000u,
+     0x00001e00u, 0x80000000u, 0x80000000u},
+};
+
+/* The ring's calls, with the board's frame, on the one fake. */
+static const char *ring_set(struct dtv_hvs_scaler *sc, const uint64_t *address, uint32_t count)
+{
+	return dtv_hvs_ring_set(sc, &kOps, &g, 0x3f400000ull, BOARD_PITCH, address, count);
+}
+
+static uint32_t ring_free(const struct dtv_hvs_scaler *sc)
+{
+	return dtv_hvs_ring_free(sc, &kOps, &g);
+}
+
+static bool ring_arm(const struct dtv_hvs_scaler *sc, uint32_t i)
+{
+	return dtv_hvs_ring_arm(sc, &kOps, &g, i);
+}
+
+static uint32_t ring_running(const struct dtv_hvs_scaler *sc)
+{
+	return dtv_hvs_ring_running(sc, &kOps, &g);
+}
+
+/* That the first `count` lists are those wanted and nothing else was written: the six spare
+ * words of every stride, the lists past the count, and what follows are the board's filler. */
+static void check_ring_words(const struct fake *f, const uint32_t want[3][10], uint32_t count)
+{
+	uint32_t i, j;
+
+	for (i = 0u; i < 3u; i++) {
+		for (j = 0u; j < 16u; j++) {
+			CHECK(dl_word(f, RING_LIST(i) + j) ==
+			      (i < count && j < 10u ? want[i][j] : 0xb0b0b0b0u));
+		}
+	}
+	for (j = 0u; j < 16u; j++) {
+		CHECK(dl_word(f, 0x6d0u + j) == 0xb0b0b0b0u);
+	}
+}
+
+/* The lists of three buffers, on both layouts: thirty words, no register, no wait; and those of
+ * two, the third's place left as it was. */
+static void test_ring_set_writes_three_lists(void)
+{
+	static const uint32_t layouts[2] = {DTV_HVS_ID_D0, DTV_HVS_ID_C0};
+	struct dtv_hvs_scaler sc = {};
+	uint32_t values[8] = {};
+	uint32_t l;
+
+	for (l = 0u; l < 2u; l++) {
+		const uint32_t (*want)[10] = l == 0u ? kRingD0 : kRingC0;
+
+		board_reset(&g, layouts[l]);
+		CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+		CHECK(sc.ready && sc.ring == 3u);
+		CHECK(sc.channel == BOARD_CH && sc.original == BOARD_LIST);
+		check_ring_words(&g, want, 3u);
+		CHECK(g.nwrites == 30u); /* ten words a list, and nothing else */
+		CHECK(lptrs_writes(&g, values, BOARD_CH) == 0u);
+		CHECK(g.delays == 0u && g.slept_ms == 0u); /* no wait */
+		/* The channel is as the firmware left it. */
+		CHECK(latched(&g, BOARD_CH) == BOARD_LIST && armed(&g, BOARD_CH) == BOARD_LIST);
+		check_board_list(&g, l == 0u ? kBoardD0 : kBoardC0);
+		/* At rest, no buffer of the ring runs, and the first is free. */
+		CHECK(ring_running(&sc) == DTV_HVS_RING_NONE);
+		CHECK(ring_free(&sc) == 0u);
+		memset(&sc, 0, sizeof(sc));
+
+		board_reset(&g, layouts[l]);
+		CHECK(ring_set(&sc, kRingAddr, 2u) == NULL);
+		CHECK(sc.ring == 2u);
+		check_ring_words(&g, want, 2u);
+		CHECK(g.nwrites == 20u);
+	}
+}
+
+/* Every doubt writes nothing, and leaves no ring. */
+static void test_ring_set_refuses_and_writes_nothing(void)
+{
+	static const uint64_t two[2] = {kRingAddr[0], kRingAddr[1]};
+	struct dtv_hvs_scaler sc = {};
+	const char *why;
+	uint64_t bad[3];
+	uint32_t before;
+
+#define RING_REFUSED(addresses, n, text)                                                           \
+	do {                                                                                       \
+		const char *why_ = ring_set(&sc, (addresses), (n));                                \
+		CHECK(why_ != NULL && strstr(why_, (text)) != NULL);                               \
+		CHECK(g.nwrites == 0u);                                                            \
+		CHECK(sc.ring == 0u);                                                              \
+		memset(&sc, 0, sizeof(sc));                                                        \
+		board_reset(&g, DTV_HVS_ID_D0);                                                    \
+	} while (0)
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	RING_REFUSED(two, 0u, "2 to 3");
+	RING_REFUSED(two, 1u, "2 to 3");
+	RING_REFUSED(kRingAddr, DTV_HVS_RING_MAX + 1u, "2 to 3");
+	RING_REFUSED(kRingAddr, 0xffffffffu, "2 to 3");
+	RING_REFUSED(NULL, 3u, "no address");
+	bad[0] = 0u;
+	bad[1] = kRingAddr[1];
+	bad[2] = kRingAddr[2];
+	RING_REFUSED(bad, 3u, "zero");
+	bad[0] = kRingAddr[0];
+	bad[2] = 0x100ull << 32;
+	RING_REFUSED(bad, 3u, "40 bits");
+	bad[2] = kRingAddr[2] + 4u;
+	RING_REFUSED(bad, 3u, "aligned");
+	bad[2] = kRingAddr[2] + 4095u;
+	RING_REFUSED(bad, 3u, "aligned");
+	bad[2] = kRingAddr[0];
+	RING_REFUSED(bad, 3u, "twice");
+	bad[1] = bad[0];
+	RING_REFUSED(bad, 2u, "twice");
+	bad[1] = kRingAddr[1];
+	bad[2] = 0x3f400000ull; /* the console's frame */
+	RING_REFUSED(bad, 3u, "console's frame");
+	/* The channel, as dtv_hvs_scale() finds it. */
+	g.regs[DTV_HVS_VERSION / 4u] = 0x52u;
+	RING_REFUSED(two, 2u, "neither layout");
+	g.present = false;
+	RING_REFUSED(two, 2u, "neither layout");
+	g.regs[f_ctrl(&g, BOARD_CH) / 4u] &= 0x7fffffffu;
+	RING_REFUSED(two, 2u, "no running channel");
+	set_dl_word(&g, BOARD_LIST + 7u, 8192u);
+	RING_REFUSED(two, 2u, "pitch");
+	/* The list memory: a list of another channel reaches the ring's words -- from within
+	 * them, or from before them -- or never ends. */
+	g.regs[f_lptrs(&g, 0u) / 4u] = 0x6a8u;
+	RING_REFUSED(two, 2u, "free");
+	set_dl_word(&g, 0x698u, 0x600cc007u); /* NEXT 32, from 0x698: it reaches 0x6b8 */
+	g.regs[f_lptrs(&g, 0u) / 4u] = 0x698u;
+	RING_REFUSED(two, 2u, "free");
+	set_dl_word(&g, 0x100u, 0x40000007u); /* the other output's list: NEXT 0, no end */
+	RING_REFUSED(two, 2u, "free");
+	/* One that ends before the ring does not stand in its way, and it is kept. */
+	set_dl_word(&g, 0x698u, 0x41000007u); /* NEXT 1: the next word ends it, at 0x699 */
+	g.regs[f_lptrs(&g, 0u) / 4u] = 0x698u;
+	CHECK(ring_set(&sc, two, 2u) == NULL);
+	CHECK(sc.ring == 2u);
+	CHECK(dl_word(&g, 0x698u) == 0x41000007u && dl_word(&g, 0x699u) == 0xb0b0b0b0u);
+	memset(&sc, 0, sizeof(sc));
+	/* A list where the third buffer's would be is inside a ring of three, and past a ring of
+	 * two: the ring is then written, and the list kept. */
+	board_reset(&g, DTV_HVS_ID_D0);
+	set_dl_word(&g, 0x6c0u, 0x41000007u);
+	g.regs[f_lptrs(&g, 0u) / 4u] = 0x6c0u;
+	RING_REFUSED(kRingAddr, 3u, "free");
+	set_dl_word(&g, 0x6c0u, 0x41000007u);
+	g.regs[f_lptrs(&g, 0u) / 4u] = 0x6c0u;
+	CHECK(ring_set(&sc, two, 2u) == NULL);
+	CHECK(g.nwrites == 20u);
+	CHECK(dl_word(&g, 0x6c0u) == 0x41000007u);
+	memset(&sc, 0, sizeof(sc));
+	/* A ring written already: refused, and its lists are not written again. */
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	before = g.nwrites;
+	why = ring_set(&sc, kRingAddr, 3u);
+	CHECK(why != NULL && strstr(why, "already") != NULL);
+	CHECK(g.nwrites == before && sc.ring == 3u);
+#undef RING_REFUSED
+}
+
+/* A word that does not read back: a reason, no ring, and nothing comes of the lists that were
+ * written -- until the word answers, and the ring is written from where it stopped. */
+static void test_ring_set_a_word_that_does_not_read_back(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	const char *why;
+	uint32_t before, i, j, values[8] = {};
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	g.bad_word = RING_LIST(1) + 5u; /* the second list's address, bits 39:32 */
+	why = ring_set(&sc, kRingAddr, 3u);
+	CHECK(why != NULL && strstr(why, "read back") != NULL);
+	CHECK(sc.ring == 0u);
+	/* Two lists were written, as far as the readback went; the third was not. */
+	CHECK(g.nwrites == 20u);
+	for (i = 0u; i < 2u; i++) {
+		for (j = 0u; j < 10u; j++) {
+			CHECK(dl_word(&g, RING_LIST(i) + j) == kRingD0[i][j]);
+		}
+	}
+	for (j = 0u; j < 16u; j++) {
+		CHECK(dl_word(&g, RING_LIST(2) + j) == 0xb0b0b0b0u);
+	}
+	CHECK(lptrs_writes(&g, values, BOARD_CH) == 0u);
+	/* No ring came of it. */
+	before = g.nwrites;
+	CHECK(ring_free(&sc) == DTV_HVS_RING_NONE);
+	CHECK(!ring_arm(&sc, 0u));
+	dtv_hvs_ring_home(&sc, &kOps, &g);
+	CHECK(g.nwrites == before);
+	/* The word answers again: the ring is written, and only the third list needed a write. */
+	g.bad_word = 0u;
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	CHECK(sc.ring == 3u && g.nwrites == before + 10u);
+	check_ring_words(&g, kRingD0, 3u);
+}
+
+/* An arm is one write, of the console's channel's LPTRS alone, and no wait; the next frame
+ * takes it.  Out of the ring, or without one: false, and nothing. */
+static void test_ring_arm_writes_lptrs_once(void)
+{
+	static const uint32_t layouts[2] = {DTV_HVS_ID_D0, DTV_HVS_ID_C0};
+	struct dtv_hvs_scaler sc = {};
+	uint32_t before, delays, l;
+
+	for (l = 0u; l < 2u; l++) {
+		board_reset(&g, layouts[l]);
+		CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+		before = g.nwrites;
+		delays = g.delays;
+		CHECK(ring_arm(&sc, 0u));
+		CHECK(g.nwrites == before + 1u);
+		CHECK(g.writes[before].off == f_lptrs(&g, BOARD_CH));
+		CHECK(g.writes[before].val == RING_LIST(0));
+		CHECK(g.delays == delays && g.slept_ms == 0u);
+		CHECK(armed(&g, BOARD_CH) == RING_LIST(0));
+		CHECK(latched(&g, BOARD_CH) == BOARD_LIST); /* the frame has not started */
+		CHECK(ring_running(&sc) == DTV_HVS_RING_NONE);
+		CHECK(ring_free(&sc) == 1u);
+		CHECK(g.nwrites == before + 1u); /* the readings wrote nothing */
+		/* The next frame takes it: buffer 0 runs, and the third armed leaves the second. */
+		f_frame(&g);
+		CHECK(latched(&g, BOARD_CH) == RING_LIST(0));
+		CHECK(ring_running(&sc) == 0u);
+		CHECK(ring_arm(&sc, 2u));
+		CHECK(g.nwrites == before + 2u && g.writes[before + 1u].val == RING_LIST(2));
+		CHECK(ring_free(&sc) == 1u);
+		f_frame(&g);
+		CHECK(ring_running(&sc) == 2u);
+		/* Out of the ring: false, and nothing written. */
+		CHECK(!ring_arm(&sc, 3u));
+		CHECK(!ring_arm(&sc, 0xffffffffu));
+		CHECK(g.nwrites == before + 2u);
+		check_board_list(&g, l == 0u ? kBoardD0 : kBoardC0);
+		/* Two buffers: the third is out of it. */
+		board_reset(&g, layouts[l]);
+		memset(&sc, 0, sizeof(sc));
+		CHECK(ring_set(&sc, kRingAddr, 2u) == NULL);
+		before = g.nwrites;
+		CHECK(!ring_arm(&sc, 2u));
+		CHECK(g.nwrites == before);
+		CHECK(ring_arm(&sc, 1u));
+		CHECK(g.nwrites == before + 1u);
+		/* No ring, or no channel: nothing. */
+		memset(&sc, 0, sizeof(sc));
+		CHECK(!ring_arm(&sc, 0u));
+		sc.ring = 3u; /* a count without a channel found is no ring */
+		CHECK(!ring_arm(&sc, 0u));
+		CHECK(g.nwrites == before + 1u);
+	}
+}
+
+/* What is free: at rest every buffer is, and the first is named; one armed; one running and
+ * another armed, which leaves exactly the third; the firmware's list armed while a buffer runs;
+ * both busy with two buffers: none.  The readings write nothing. */
+static void test_ring_free_at_rest_armed_and_running(void)
+{
+	struct dtv_hvs_scaler sc = {};
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	CHECK(ring_free(&sc) == 0u); /* the firmware's list runs and is armed */
+	CHECK(ring_arm(&sc, 1u));
+	CHECK(ring_free(&sc) == 0u); /* one armed */
+	CHECK(ring_arm(&sc, 0u));
+	CHECK(ring_free(&sc) == 1u);
+	CHECK(ring_arm(&sc, 2u));
+	CHECK(ring_free(&sc) == 0u); /* the armed one alone is busy */
+	f_frame(&g);
+	CHECK(ring_running(&sc) == 2u);
+	CHECK(ring_free(&sc) == 0u); /* one running, the same one armed */
+	CHECK(ring_arm(&sc, 0u));
+	CHECK(ring_free(&sc) == 1u); /* one running, another armed: exactly the third */
+	CHECK(ring_arm(&sc, 1u));
+	CHECK(ring_free(&sc) == 0u);
+	/* The firmware's list armed, a buffer running. */
+	g.regs[f_lptrs(&g, BOARD_CH) / 4u] = BOARD_LIST;
+	CHECK(ring_free(&sc) == 0u);
+	/* Another list of the firmware's armed: no buffer of the ring is the busier for it. */
+	g.regs[f_lptrs(&g, BOARD_CH) / 4u] = 0x200u;
+	CHECK(ring_free(&sc) == 0u);
+	/* The firmware runs another list: the ring is not that channel's any more. */
+	g.regs[f_dl(&g, BOARD_CH) / 4u] = 0x200u;
+	CHECK(ring_free(&sc) == DTV_HVS_RING_NONE);
+	CHECK(ring_running(&sc) == DTV_HVS_RING_NONE);
+	/* Thirty words, five arms: the readings wrote nothing. */
+	CHECK(g.nwrites == 30u + 5u);
+	/* Two buffers, both busy: none. */
+	board_reset(&g, DTV_HVS_ID_D0);
+	memset(&sc, 0, sizeof(sc));
+	CHECK(ring_set(&sc, kRingAddr, 2u) == NULL);
+	CHECK(ring_arm(&sc, 0u));
+	f_frame(&g);
+	CHECK(ring_arm(&sc, 1u));
+	CHECK(ring_free(&sc) == DTV_HVS_RING_NONE);
+	/* Without a ring: none. */
+	memset(&sc, 0, sizeof(sc));
+	CHECK(ring_free(&sc) == DTV_HVS_RING_NONE);
+	CHECK(ring_running(&sc) == DTV_HVS_RING_NONE);
+}
+
+/*
+ * A frame starts between the two readings of a free.  LPTRS is read first: the frame makes DL
+ * name the armed list, the HVS has left the buffer that ran, and that buffer is returned, for it
+ * is really free.  Read the other way round, DL would still name it, and the answer would be the
+ * third -- none, with two buffers: the buffer believed busy a call longer.  The hook fires after
+ * the first reading of LPTRS or DL, whichever the core reads first.
+ */
+static void test_ring_free_a_frame_start_between_the_reads(void)
+{
+	struct dtv_hvs_scaler sc = {};
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	CHECK(ring_arm(&sc, 0u));
+	f_frame(&g);
+	CHECK(ring_arm(&sc, 1u));
+	/* Without the frame, 0 runs and 1 is armed: the third. */
+	CHECK(ring_free(&sc) == 2u);
+	g.frame_ch = BOARD_CH;
+	g.head_reads = 0u;
+	g.frame_after_read = 1u;
+	CHECK(ring_free(&sc) == 0u);
+	CHECK(g.frame_after_read == 0u); /* the frame started */
+	CHECK(latched(&g, BOARD_CH) == RING_LIST(1) && armed(&g, BOARD_CH) == RING_LIST(1));
+	/* The firmware's list running, a buffer armed: the frame takes it within the call, and
+	 * the two others are free as before. */
+	board_reset(&g, DTV_HVS_ID_D0);
+	memset(&sc, 0, sizeof(sc));
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	CHECK(ring_arm(&sc, 1u));
+	g.frame_ch = BOARD_CH;
+	g.head_reads = 0u;
+	g.frame_after_read = 1u;
+	CHECK(ring_free(&sc) == 0u);
+	CHECK(g.frame_after_read == 0u);
+	CHECK(latched(&g, BOARD_CH) == RING_LIST(1));
+	/* Two buffers: the one that ran is the only free one, and it is named. */
+	board_reset(&g, DTV_HVS_ID_D0);
+	memset(&sc, 0, sizeof(sc));
+	CHECK(ring_set(&sc, kRingAddr, 2u) == NULL);
+	CHECK(ring_arm(&sc, 0u));
+	f_frame(&g);
+	CHECK(ring_arm(&sc, 1u));
+	CHECK(ring_free(&sc) == DTV_HVS_RING_NONE); /* without the frame: none */
+	g.frame_ch = BOARD_CH;
+	g.head_reads = 0u;
+	g.frame_after_read = 1u;
+	CHECK(ring_free(&sc) == 0u);
+	CHECK(g.frame_after_read == 0u);
+	CHECK(latched(&g, BOARD_CH) == RING_LIST(1));
+}
+
+/* Two arms before the frame starts: the first buffer is never shown, and is free as soon as the
+ * second is armed. */
+static void test_ring_two_arms_in_a_frame_free_the_first(void)
+{
+	struct dtv_hvs_scaler sc = {};
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	CHECK(ring_arm(&sc, 0u));
+	CHECK(ring_arm(&sc, 1u));
+	CHECK(armed(&g, BOARD_CH) == RING_LIST(1));
+	CHECK(ring_free(&sc) == 0u);
+	f_frame(&g);
+	CHECK(latched(&g, BOARD_CH) == RING_LIST(1));
+	CHECK(ring_running(&sc) == 1u);
+	CHECK(ring_free(&sc) == 0u);
+}
+
+/* From a ring list to a scaled mode, to the native one and back to the ring, on both layouts:
+ * the list that runs is known for ours, so the channel is not looked for again, and the ring
+ * stays. */
+static void test_ring_to_a_scaled_mode_and_back(void)
+{
+	static const uint32_t layouts[2] = {DTV_HVS_ID_D0, DTV_HVS_ID_C0};
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	uint32_t l;
+
+	for (l = 0u; l < 2u; l++) {
+		board_reset(&g, layouts[l]);
+		CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+		CHECK(ring_arm(&sc, 0u));
+		f_frame(&g);
+		CHECK(scale(&r, &sc, 1280u, 720u) == DTV_HVS_SCALE_OK);
+		CHECK(r.from == RING_LIST(0) && r.arm.list == 0x630u && r.arm.taken);
+		CHECK(sc.ring == 3u && sc.original == BOARD_LIST);
+		CHECK(scale(&r, &sc, 0u, 0u) == DTV_HVS_SCALE_OK);
+		CHECK(r.from == 0x630u && r.arm.list == BOARD_LIST && r.arm.taken);
+		CHECK(ring_arm(&sc, 1u));
+		f_frame(&g);
+		CHECK(ring_running(&sc) == 1u);
+		CHECK(scale(&r, &sc, 1600u, 900u) == DTV_HVS_SCALE_OK);
+		CHECK(r.from == RING_LIST(1) && r.arm.list == 0x630u);
+		CHECK(ring_arm(&sc, 2u)); /* straight from a scaled list */
+		f_frame(&g);
+		CHECK(latched(&g, BOARD_CH) == RING_LIST(2));
+		CHECK(sc.ring == 3u);
+		check_ring_words(&g, l == 0u ? kRingD0 : kRingC0, 3u);
+		check_board_list(&g, l == 0u ? kBoardD0 : kBoardC0);
+	}
+}
+
+/* A scaled list armed from a ring list, and never taken: the ring list is armed again, for it is
+ * the mode the caller stays in. */
+static void test_ring_not_taken_rolls_back_to_the_ring_list(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	uint32_t values[8] = {};
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	CHECK(ring_arm(&sc, 0u));
+	f_frame(&g);
+	g.never_latches = true;
+	CHECK(scale(&r, &sc, 1280u, 720u) == DTV_HVS_SCALE_NOT_TAKEN);
+	CHECK(r.from == RING_LIST(0) && r.rolled_back && r.back.list == RING_LIST(0));
+	CHECK(lptrs_writes(&g, values, BOARD_CH) == 3u);
+	CHECK(values[0] == RING_LIST(0) && values[1] == 0x630u && values[2] == RING_LIST(0));
+	/* The HVS latches nothing: the ring list still runs, and is armed. */
+	CHECK(latched(&g, BOARD_CH) == RING_LIST(0) && armed(&g, BOARD_CH) == RING_LIST(0));
+	CHECK(sc.ring == 3u);
+}
+
+/*
+ * The firmware moved to another list: the ring's lists were built from the former one, so
+ * nothing of the ring is armed, none is free, none runs; a later scale() finds the channel again
+ * and the ring is dropped.  The same when the firmware's list sits where a third buffer's would
+ * be, past a ring of two: that place is not ours below the count.
+ */
+static void test_ring_the_firmware_moved_on(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	uint32_t before, i;
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	for (i = 0u; i < 8u; i++) {
+		set_dl_word(&g, 0x200u + i, kBoardD0[i]);
+	}
+	g.regs[f_lptrs(&g, BOARD_CH) / 4u] = 0x200u;
+	g.regs[f_dl(&g, BOARD_CH) / 4u] = 0x200u;
+	before = g.nwrites;
+	CHECK(!ring_arm(&sc, 1u));
+	CHECK(ring_free(&sc) == DTV_HVS_RING_NONE);
+	CHECK(ring_running(&sc) == DTV_HVS_RING_NONE);
+	CHECK(g.nwrites == before);
+	CHECK(scale(&r, &sc, 1600u, 900u) == DTV_HVS_SCALE_OK);
+	CHECK(sc.ready && sc.original == 0x200u && sc.ring == 0u);
+	CHECK(r.from == 0x200u);
+	/* Without the ring: nothing, not even home. */
+	CHECK(ring_free(&sc) == DTV_HVS_RING_NONE);
+	CHECK(!ring_arm(&sc, 0u));
+	before = g.nwrites;
+	dtv_hvs_ring_home(&sc, &kOps, &g);
+	CHECK(g.nwrites == before);
+	/* The ring is set again from the new list: the words are the same, and are left alone. */
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	CHECK(sc.ring == 3u && g.nwrites == before);
+	CHECK(ring_arm(&sc, 2u));
+	f_frame(&g);
+	CHECK(latched(&g, BOARD_CH) == RING_LIST(2));
+
+	/* Past a ring of two: the firmware's list where the third buffer's would be. */
+	board_reset(&g, DTV_HVS_ID_D0);
+	memset(&sc, 0, sizeof(sc));
+	CHECK(ring_set(&sc, kRingAddr, 2u) == NULL);
+	for (i = 0u; i < 8u; i++) {
+		set_dl_word(&g, RING_LIST(2) + i, kBoardD0[i]);
+	}
+	g.fw2_first = RING_LIST(2);
+	g.fw2_end = RING_LIST(2) + 8u;
+	g.regs[f_lptrs(&g, BOARD_CH) / 4u] = RING_LIST(2);
+	g.regs[f_dl(&g, BOARD_CH) / 4u] = RING_LIST(2);
+	before = g.nwrites;
+	CHECK(!ring_arm(&sc, 2u));
+	CHECK(ring_free(&sc) == DTV_HVS_RING_NONE);
+	CHECK(ring_running(&sc) == DTV_HVS_RING_NONE);
+	CHECK(g.nwrites == before);
+	CHECK(scale(&r, &sc, 0u, 0u) == DTV_HVS_SCALE_OK);
+	CHECK(sc.original == RING_LIST(2) && sc.ring == 0u);
+	CHECK(r.from == RING_LIST(2) && r.arm.list == RING_LIST(2));
+}
+
+/* The firmware's own list armed again: one write, no wait, no log. */
+static void test_ring_home(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	uint32_t before, delays;
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	CHECK(ring_arm(&sc, 1u));
+	f_frame(&g);
+	CHECK(latched(&g, BOARD_CH) == RING_LIST(1));
+	before = g.nwrites;
+	delays = g.delays;
+	dtv_hvs_ring_home(&sc, &kOps, &g);
+	CHECK(g.nwrites == before + 1u);
+	CHECK(g.writes[before].off == f_lptrs(&g, BOARD_CH));
+	CHECK(g.writes[before].val == BOARD_LIST);
+	CHECK(armed(&g, BOARD_CH) == BOARD_LIST);
+	CHECK(g.delays == delays && g.log_lines == 0u);
+	f_frame(&g);
+	CHECK(latched(&g, BOARD_CH) == BOARD_LIST);
+	CHECK(ring_running(&sc) == DTV_HVS_RING_NONE);
+	/* At rest, it is the same one write. */
+	before = g.nwrites;
+	dtv_hvs_ring_home(&sc, &kOps, &g);
+	CHECK(g.nwrites == before + 1u && g.writes[before].val == BOARD_LIST);
+	/* Without a ring: nothing. */
+	memset(&sc, 0, sizeof(sc));
+	dtv_hvs_ring_home(&sc, &kOps, &g);
+	CHECK(g.nwrites == before + 1u);
+}
+
+/*
+ * A walk of 20,000 steps -- an arm, a frame start, a free -- with a fixed seed, against a small
+ * model of what runs and what is armed.  By the fake's hook, a frame also starts between the two
+ * readings of one free in four.  A free names the first buffer the model has neither running nor
+ * armed once the call is done -- with a frame between the readings, the armed one is the only one
+ * busy, for the HVS has left the other -- and there always is one: three buffers, two at most
+ * busy.
+ */
+static uint32_t g_seed = 0x2545f491u; /* fixed: a run is like the last */
+
+static uint32_t rnd(uint32_t n)
+{
+	g_seed = g_seed * 1664525u + 1013904223u;
+	return (g_seed >> 13u) % n;
+}
+
+static void test_ring_random_walk(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	uint32_t model_running = DTV_HVS_RING_NONE; /* the firmware's list runs ... */
+	uint32_t model_armed = DTV_HVS_RING_NONE;   /* ... and is armed */
+	uint32_t step, i, free, want, bad = 0u;
+	uint32_t frees = 0u, between = 0u;
+	bool hook;
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	g.frame_ch = BOARD_CH;
+	for (step = 0u; step < 20000u; step++) {
+		g.nwrites = 0u;
+		switch (rnd(3u)) {
+		case 0u:
+			i = rnd(DTV_HVS_RING_MAX + 1u); /* the last is out of the ring */
+			if (i < DTV_HVS_RING_MAX) {
+				CHECK(ring_arm(&sc, i));
+				model_armed = i;
+				CHECK(g.nwrites == 1u);
+			} else {
+				CHECK(!ring_arm(&sc, i));
+				CHECK(g.nwrites == 0u);
+			}
+			break;
+		case 1u:
+			f_frame(&g);
+			model_running = model_armed;
+			break;
+		default:
+			/* The buffer the model says is free: neither running nor armed, the running
+			 * one excepted when a frame starts between the readings. */
+			hook = rnd(4u) == 0u;
+			want = DTV_HVS_RING_NONE;
+			for (i = 0u; i < DTV_HVS_RING_MAX; i++) {
+				if (i != model_armed && (hook || i != model_running)) {
+					want = i;
+					break;
+				}
+			}
+			g.head_reads = 0u;
+			g.frame_after_read = hook ? 1u : 0u;
+			free = ring_free(&sc);
+			CHECK(g.nwrites == 0u);
+			frees++;
+			if (hook) {
+				between++;
+				model_running = model_armed; /* the frame started in the call */
+			}
+			if (free != want) {
+				bad++;
+			}
+			break;
+		}
+		/* The model is what the HVS has. */
+		CHECK(latched(&g, BOARD_CH) ==
+		      (model_running == DTV_HVS_RING_NONE ? BOARD_LIST : RING_LIST(model_running)));
+		CHECK(armed(&g, BOARD_CH) ==
+		      (model_armed == DTV_HVS_RING_NONE ? BOARD_LIST : RING_LIST(model_armed)));
+	}
+	CHECK(bad == 0u);
+	/* Every case came up: frees, and frees with a frame between the readings. */
+	CHECK(frees > 5000u);
+	CHECK(between > 500u);
+}
+
 /* ---- The scenarios: the log ---------------------------------------------------------------- */
 
 /* One line for a snapshot, with all the brief asks of it: enabled, mode, frame counter, list
@@ -2114,6 +2787,204 @@ static void test_format_one_line_per_channel(void)
 	CHECK(g.nwrites == 0u);
 }
 
+/* ---- The scenarios: underscan destination rectangle ----------------------------------------- */
+
+/*
+ * Words of a scaled plane placed in an explicit destination rectangle, worked out by hand for a
+ * 1920x1080 output (filter at 0x690, port 1 line buffer 0x200):
+ *   90 % ({96, 54, 1728, 972}, D0): pos 0x00360060, dst 0x03cb06bf, src 0x0437077f,
+ *     HPPF 1920->1728: step 0x11c70, lost 1 -> 0x411c7061;
+ *     VPPF 1080->972:  step 0x11c70, lost 0 -> 0x411c7060.
+ *   75 % ({240, 135, 1440, 810}, C0): pos 0x008700f0, dst 0x0329059f, src 0x0437077f,
+ *     HPPF/VPPF 4/3: step 0x15554, lost 0 -> 0x41555460.
+ *   97 % ({29, 16, 1862, 1048}, D0): pos 0x0010001d, dst 0x04170745,
+ *     HPPF 1920->1862: step 0x107f8, lost 1 -> 0x4107f861;
+ *     VPPF 1080->1048: step 0x107d0, lost 0 -> 0x4107d060.
+ */
+static const uint32_t kUnderscan90D0[19] = {
+    0x520c4007u, 0x00360060u, 0x0000fff0u, 0x03cb06bfu, 0x0437077fu, 0xc0c0c0c0u, 0x01992000u,
+    0x3f400000u, 0x00001e00u, 0x00000200u, 0x411c7061u, 0x411c7060u, 0xc0c0c0c0u, 0x00000690u,
+    0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u};
+static const uint32_t kUnderscan75C0[19] = {
+    0x52004007u, 0x008700f0u, 0x4000fff0u, 0x0329059fu, 0x0437077fu, 0xc0c0c0c0u, 0x01992000u,
+    0x3f400000u, 0x00001e00u, 0x00000200u, 0x41555460u, 0x41555460u, 0xc0c0c0c0u, 0x00000690u,
+    0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u};
+static const uint32_t kUnderscan97D0[19] = {
+    0x520c4007u, 0x0010001du, 0x0000fff0u, 0x04170745u, 0x0437077fu, 0xc0c0c0c0u, 0x01992000u,
+    0x3f400000u, 0x00001e00u, 0x00000200u, 0x4107f861u, 0x4107d060u, 0xc0c0c0c0u, 0x00000690u,
+    0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u};
+/* Horizontal-only shrink (16 words, mode 4 = HPPF) and vertical-only shrink (18 words, mode 5). */
+static const uint32_t kUnderscanHD0[16] = {0x4f0c4487u, 0x00000060u, 0x0000fff0u, 0x043706bfu,
+					   0x0437077fu, 0xc0c0c0c0u, 0x01992000u, 0x3f400000u,
+					   0x00001e00u, 0x411c7061u, 0x00000690u, 0x00000690u,
+					   0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u};
+static const uint32_t kUnderscanVD0[18] = {
+    0x510c45a7u, 0x00360000u, 0x0000fff0u, 0x03cb077fu, 0x0437077fu, 0xc0c0c0c0u,
+    0x01992000u, 0x3f400000u, 0x00001e00u, 0x00000200u, 0x411c7060u, 0xc0c0c0c0u,
+    0x00000690u, 0x00000690u, 0x00000690u, 0x00000690u, 0x80000000u, 0x80000000u};
+
+static enum dtv_hvs_scale_result scale_rect(struct dtv_hvs_scale *r, struct dtv_hvs_scaler *sc,
+					    uint32_t w, uint32_t h, const struct dtv_hvs_place *dst)
+{
+	return dtv_hvs_scale_rect(r, sc, &kOps, &g, 0x3f400000ull, BOARD_PITCH, w, h, dst,
+				  F_WAIT_MS);
+}
+
+static void test_scaled_rect_words(void)
+{
+	struct dtv_hvs_place d90 = {96u, 54u, 1728u, 972u};
+	struct dtv_hvs_place d75 = {240u, 135u, 1440u, 810u};
+	struct dtv_hvs_place d97 = {29u, 16u, 1862u, 1048u};
+	struct dtv_hvs_place dh = {96u, 0u, 1728u, 1080u};
+	struct dtv_hvs_place dv = {0u, 54u, 1920u, 972u};
+	struct dtv_hvs_place bad;
+	uint32_t words[DTV_HVS_SCALED_MAX] = {};
+	uint32_t i;
+
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &d90, 1920u, 1080u, 512u,
+					0x690u) == 19u);
+	for (i = 0u; i < 19u; i++) {
+		CHECK(words[i] == kUnderscan90D0[i]);
+	}
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardC0, 1920u, 1080u, &d75, 1920u, 1080u, 512u,
+					0x690u) == 19u);
+	for (i = 0u; i < 19u; i++) {
+		CHECK(words[i] == kUnderscan75C0[i]);
+	}
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &d97, 1920u, 1080u, 512u,
+					0x690u) == 19u);
+	for (i = 0u; i < 19u; i++) {
+		CHECK(words[i] == kUnderscan97D0[i]);
+	}
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &dh, 1920u, 1080u, 512u,
+					0x690u) == 16u);
+	for (i = 0u; i < 16u; i++) {
+		CHECK(words[i] == kUnderscanHD0[i]);
+	}
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &dv, 1920u, 1080u, 512u,
+					0x690u) == 18u);
+	for (i = 0u; i < 18u; i++) {
+		CHECK(words[i] == kUnderscanVD0[i]);
+	}
+	/* A smaller mode (1280x720) upscaled into a 90 % underscan rectangle. */
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1280u, 720u, &d90, 1920u, 1080u, 512u,
+					0x690u) == 19u);
+	CHECK(words[1] == 0x00360060u && words[3] == 0x03cb06bfu && words[4] == 0x02cf04ffu);
+	/* Limits: NULL, empty, out of output, overflow on x + w, shrink > 1/3, bad filter. */
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, NULL, 1920u, 1080u, 512u,
+					0x690u) == 0u);
+	bad = (struct dtv_hvs_place){96u, 54u, 0u, 972u};
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &bad, 1920u, 1080u, 512u,
+					0x690u) == 0u);
+	bad = (struct dtv_hvs_place){200u, 54u, 1728u, 972u}; /* 200 + 1728 > 1920 */
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &bad, 1920u, 1080u, 512u,
+					0x690u) == 0u);
+	bad = (struct dtv_hvs_place){0xffffffffu, 0u, 1728u, 972u};
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &bad, 1920u, 1080u, 512u,
+					0x690u) == 0u);
+	bad = (struct dtv_hvs_place){321u, 180u, 1279u, 720u}; /* 1920 * 2 > 1279 * 3 */
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &bad, 1920u, 1080u, 512u,
+					0x690u) == 0u);
+	bad = (struct dtv_hvs_place){320u, 180u, 1280u, 719u}; /* 1080 * 2 > 719 * 3 */
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &bad, 1920u, 1080u, 512u,
+					0x690u) == 0u);
+	/* Exactly 2/3 (shrunk by one third) is the polyphase bound and passes. */
+	bad = (struct dtv_hvs_place){320u, 180u, 1280u, 720u};
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &bad, 1920u, 1080u, 512u,
+					0x690u) == 19u);
+	/* Filter past the end of list memory. */
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &d90, 1920u, 1080u, 512u,
+					DTV_HVS_DLIST_WORDS - 5u) == 0u);
+	/* Source or output past 4096. */
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1920u, 1080u, &d90, 4097u, 1080u, 512u,
+					0x690u) == 0u);
+	CHECK(dtv_hvs_build_scaled_rect(words, kBoardD0, 1921u, 1080u, &d90, 1920u, 1080u, 512u,
+					0x690u) == 0u);
+}
+
+/* Arm 90 %, drag through 97 % and 75 % (alternating slots without overwriting the running list),
+ * return to full native (firmware's list again, BGENB cleared), and verify ring handover. */
+static void test_scale_rect_underscan_and_back(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	struct dtv_hvs_place d90 = {96u, 54u, 1728u, 972u};
+	struct dtv_hvs_place d97 = {29u, 16u, 1862u, 1048u};
+	struct dtv_hvs_place d75 = {240u, 135u, 1440u, 810u};
+	struct dtv_hvs_place dfull = {0u, 0u, 1920u, 1080u};
+	uint32_t i;
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	g.bars_allowed = true;
+	CHECK(ring_set(&sc, kRingAddr, 3u) == NULL);
+	CHECK(ring_arm(&sc, 0u));
+	f_frame(&g);
+	CHECK(ring_running(&sc) == 0u);
+
+	/* Ring -> 90 % underscan: list at 0x630, BGENB set, firmware's list untouched. */
+	CHECK(scale_rect(&r, &sc, 1920u, 1080u, &d90) == DTV_HVS_SCALE_OK);
+	CHECK(r.arm.list == 0x630u && latched(&g, BOARD_CH) == 0x630u);
+	CHECK(f_ctrl1(&g) == 0x100u && ring_running(&sc) == DTV_HVS_RING_NONE);
+	for (i = 0u; i < 19u; i++) {
+		CHECK(dl_word(&g, 0x630u + i) == kUnderscan90D0[i]);
+	}
+	/* Drag to 97 %: alternates to 0x660 while 0x630 runs; BGENB stays set. */
+	CHECK(scale_rect(&r, &sc, 1920u, 1080u, &d97) == DTV_HVS_SCALE_OK);
+	CHECK(r.from == 0x630u && r.arm.list == 0x660u && f_ctrl1(&g) == 0x100u);
+	for (i = 0u; i < 19u; i++) {
+		CHECK(dl_word(&g, 0x660u + i) == kUnderscan97D0[i]);
+	}
+	/* Drag to 75 %: back to 0x630. */
+	CHECK(scale_rect(&r, &sc, 1920u, 1080u, &d75) == DTV_HVS_SCALE_OK);
+	CHECK(r.from == 0x660u && r.arm.list == 0x630u && f_ctrl1(&g) == 0x100u);
+	/* Slider back to "Off" (full rectangle): firmware's list again, BGENB cleared. */
+	CHECK(scale_rect(&r, &sc, 1920u, 1080u, &dfull) == DTV_HVS_SCALE_OK);
+	CHECK(r.arm.list == BOARD_LIST && latched(&g, BOARD_CH) == BOARD_LIST);
+	CHECK(f_ctrl1(&g) == 0u);
+	/* Ring works again immediately. */
+	CHECK(ring_arm(&sc, 1u));
+	f_frame(&g);
+	CHECK(ring_running(&sc) == 1u);
+	check_board_list(&g, kBoardD0);
+}
+
+/* Refusals write nothing; not-taken rolls back and restores BGENB. */
+static void test_scale_rect_refuses_and_not_taken(void)
+{
+	struct dtv_hvs_scaler sc = {};
+	struct dtv_hvs_scale r = {};
+	struct dtv_hvs_place d90 = {96u, 54u, 1728u, 972u};
+	struct dtv_hvs_place bad_scale = {350u, 200u, 1220u, 680u};
+	struct dtv_hvs_place bad_outside = {200u, 54u, 1728u, 972u};
+	struct dtv_hvs_place bad_empty = {96u, 54u, 0u, 972u};
+
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(scale_rect(&r, &sc, 1920u, 1080u, &bad_scale) == DTV_HVS_SCALE_REFUSED);
+	CHECK(strstr(r.why, "scale factor") != NULL && g.nwrites == 0u);
+	memset(&sc, 0, sizeof(sc));
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(scale_rect(&r, &sc, 1920u, 1080u, &bad_outside) == DTV_HVS_SCALE_REFUSED);
+	CHECK(strstr(r.why, "outside") != NULL && g.nwrites == 0u);
+	memset(&sc, 0, sizeof(sc));
+	board_reset(&g, DTV_HVS_ID_D0);
+	CHECK(scale_rect(&r, &sc, 1920u, 1080u, &bad_empty) == DTV_HVS_SCALE_REFUSED);
+	CHECK(strstr(r.why, "empty") != NULL && g.nwrites == 0u);
+	memset(&sc, 0, sizeof(sc));
+	board_reset(&g, DTV_HVS_ID_D0);
+	g.regs[f_lptrs(&g, 0u) / 4u] = 0x668u;
+	CHECK(scale_rect(&r, &sc, 1920u, 1080u, &d90) == DTV_HVS_SCALE_REFUSED);
+	CHECK(strstr(r.why, "free") != NULL && g.nwrites == 0u);
+
+	/* Not taken: rolls back to the firmware's list and clears BGENB. */
+	memset(&sc, 0, sizeof(sc));
+	board_reset(&g, DTV_HVS_ID_D0);
+	g.bars_allowed = true;
+	g.never_latches = true;
+	CHECK(scale_rect(&r, &sc, 1920u, 1080u, &d90) == DTV_HVS_SCALE_NOT_TAKEN);
+	CHECK(r.rolled_back && r.back.list == BOARD_LIST && armed(&g, BOARD_CH) == BOARD_LIST);
+	CHECK(f_ctrl1(&g) == 0u);
+}
+
 /* ---- main ----------------------------------------------------------------------------------- */
 
 int main(void)
@@ -2163,6 +3034,21 @@ int main(void)
 	test_scale_refuses_and_writes_nothing();
 	test_scale_the_firmware_moved_on();
 	test_flip_refuses_while_a_scaled_mode_is_on();
+	test_ring_set_writes_three_lists();
+	test_ring_set_refuses_and_writes_nothing();
+	test_ring_set_a_word_that_does_not_read_back();
+	test_ring_arm_writes_lptrs_once();
+	test_ring_free_at_rest_armed_and_running();
+	test_ring_free_a_frame_start_between_the_reads();
+	test_ring_two_arms_in_a_frame_free_the_first();
+	test_ring_to_a_scaled_mode_and_back();
+	test_ring_not_taken_rolls_back_to_the_ring_list();
+	test_ring_the_firmware_moved_on();
+	test_ring_home();
+	test_ring_random_walk();
+	test_scaled_rect_words();
+	test_scale_rect_underscan_and_back();
+	test_scale_rect_refuses_and_not_taken();
 	printf("%u checks, %u failed\n", checks, failures);
 	return failures != 0u ? 1 : 0;
 }

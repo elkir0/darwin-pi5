@@ -622,6 +622,34 @@ static uint32_t rx_walk(struct dtv_gem *g, uint32_t budget)
 }
 
 /*
+ * After a TSTART written while TSR.TGO was set, the Cadence GEM can ignore the doorbell and
+ * stop at the descriptor before a newly queued frame.  Once the transmitter has stopped
+ * (TSR.TGO clear), read TBQP (the descriptor it will read next) and ring TSTART again if it
+ * is short of tx_head.  After Pectin, drivers/ethernet/eth_rp1_macb.cpp, commit 032a981
+ * (MIT; originally Project Malum / Linux drivers/net/ethernet/cadence/macb_main.c).
+ */
+static void tx_restart(struct dtv_gem *g)
+{
+	uint32_t off;
+	uint32_t next;
+
+	if (!g->tx_kick_pending || (rd(g, DTV_GEM_TSR) & DTV_GEM_TSR_TGO) != 0u) {
+		return;
+	}
+	g->tx_kick_pending = false;
+	if (g->tx_head == g->tx_tail) {
+		return;
+	}
+	off = rd(g, DTV_GEM_TBQP) - lo32(g->tx_ring.bus);
+	next = (off / DTV_GEM_DESC_BYTES) & (DTV_GEM_TX_DESCS - 1u);
+	if (next != g->tx_head) {
+		wr(g, DTV_GEM_NCR, (rd(g, DTV_GEM_NCR) | DTV_GEM_NCR_TSTART) & ~DTV_GEM_NCR_THALT);
+		(void)rd(g, DTV_GEM_NCR);
+		g->stats.tx_restarts++;
+	}
+}
+
+/*
  * Reclaim what the transmitter returned, at most budget frames (eth_tx.hpp:168-177,
  * eth_rp1_macb.cpp:551-586, L/macb_main.c:1360-1383).  A transmit descriptor the GEM owns
  * has USED clear; the GEM sets it when the frame is sent, or when it gave the frame up, and
@@ -989,6 +1017,7 @@ int dtv_gem_start(struct dtv_gem *g)
 		g->tx_head = 0;
 		g->tx_tail = 0;
 		g->tx_free = DTV_GEM_TX_DESCS - 1u;
+		g->tx_kick_pending = false;
 		for (uint32_t i = 0; i < DTV_GEM_RX_DESCS; i++) {
 			struct dtv_gem_desc *d = rx_desc(g, i);
 
@@ -1041,6 +1070,7 @@ int dtv_gem_stop(struct dtv_gem *g)
 	wr(g, DTV_GEM_NCR, ncr & ~(DTV_GEM_NCR_TE | DTV_GEM_NCR_THALT));
 	(void)rd(g, DTV_GEM_NCR);
 	g->running = false;
+	g->tx_kick_pending = false;
 	atomic_store_explicit(&g->pending, 0u, memory_order_release);
 	atomic_store_explicit(&g->masked, 0u, memory_order_release);
 	return DTV_GEM_OK;
@@ -1164,6 +1194,7 @@ bool dtv_gem_poll(struct dtv_gem *g)
 	}
 	did += rx_walk(g, DTV_GEM_POLL_RX_BUDGET);
 	did += tx_walk(g, DTV_GEM_POLL_TX_BUDGET);
+	tx_restart(g);
 
 	/* The receive side's troubles: cleared here, after the refill, so the GEM resumes at
 	 * once (eth_rp1_macb.cpp:689-697). */
@@ -1277,6 +1308,7 @@ int dtv_gem_output(struct dtv_gem *g, const uint8_t *data, uint32_t len)
 	 * here, where the stack is waiting for room (eth_rp1_macb.cpp:790-791). */
 	(void)tx_walk(g, DTV_GEM_POLL_TX_BUDGET);
 	if (g->tx_free == 0) {
+		tx_restart(g);
 		g->stats.tx_dropped++;
 		say_decade(g, DTV_GEM_LOG_NO_BUFFER, "the transmit ring is full: %llu frames dropped",
 			   (unsigned long long)g->stats.tx_dropped);
@@ -1304,7 +1336,12 @@ int dtv_gem_output(struct dtv_gem *g, const uint8_t *data, uint32_t len)
 	g->tx_free--;
 
 	/* The doorbell: TSTART is a command, and the write is read back so that it is delivered
-	 * before the function returns (eth_rp1_macb.cpp:541-547). */
+	 * before the function returns (eth_rp1_macb.cpp:541-547).  The GEM can ignore TSTART
+	 * written while TSR.TGO is set; note it so tx_restart can ring again once the
+	 * transmitter stops (Pectin, commit 032a981, MIT). */
+	if ((rd(g, DTV_GEM_TSR) & DTV_GEM_TSR_TGO) != 0u) {
+		g->tx_kick_pending = true;
+	}
 	wr(g, DTV_GEM_NCR, (rd(g, DTV_GEM_NCR) | DTV_GEM_NCR_TSTART) & ~DTV_GEM_NCR_THALT);
 	(void)rd(g, DTV_GEM_NCR);
 	return DTV_GEM_OK;

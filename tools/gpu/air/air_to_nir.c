@@ -247,15 +247,24 @@ handle_slot(const struct air_val *v, bool functions)
 static struct air_val *
 fn_table_load(struct air_ctx *c, nir_def *offset)
 {
-   uint64_t keys[64];
-   struct air_val *vals[64];
-   unsigned n = 0;
+   uint64_t *keys;
+   struct air_val **vals;
+   unsigned n = 0, cap = 0;
    bool functions = false;
    hash_table_u64_foreach(c->ptr_slots, e)
       functions |= handle_slot(e.data, true);
+   /* Room for EVERY entry, and not a fixed 64: a table larger than that was cut to
+    * whatever first entries the hash's order gave, and a load at a dropped offset
+    * chose the wrong function in silence. */
+   hash_table_u64_foreach(c->ptr_slots, e)
+      cap += handle_slot(e.data, functions) ? 1u : 0u;
+   if (!cap || !offset)
+      return NULL;
+   keys = ralloc_array(c->mem_ctx, uint64_t, cap);
+   vals = ralloc_array(c->mem_ctx, struct air_val *, cap);
    hash_table_u64_foreach(c->ptr_slots, e) {
       struct air_val *v = e.data;
-      if (n < ARRAY_SIZE(keys) && handle_slot(v, functions)) {
+      if (handle_slot(v, functions)) {
          /* in order of place, so the choice is the same every time */
          unsigned at = n++;
          while (at && keys[at - 1] > e.key) {
@@ -267,8 +276,6 @@ fn_table_load(struct air_ctx *c, nir_def *offset)
          vals[at] = v;
       }
    }
-   if (!n || !offset)
-      return NULL;
    nir_def *off = nir_u2u32(&c->b, offset);
    struct air_val *chosen = vals[n - 1];
    for (unsigned i = n - 1; i-- > 0;)
@@ -422,7 +429,10 @@ air_nir_components(const struct air_type *t)
 {
    if (air_is_simd_matrix(t))
       return 2;
-   return t->kind == AIR_TYPE_VECTOR ? t->count : 1;
+   /* NIR has 1 to 5, 8 and 16 components. LLVM makes other sizes -- InstCombine reads the low half of a
+    * uint3's last lane as lane 4 of a <6 x i16> -- and one of those is held in the next size up, what is past
+    * its own lanes undefined: whatever counts lanes takes air_held_lanes. After Malum 4c33a2c, MIT. */
+   return t->kind == AIR_TYPE_VECTOR ? nir_round_up_components(t->count) : 1;
 }
 
 /* the lanes LLVM counts in a vector, which for a simdgroup matrix is more than NIR holds */
@@ -430,6 +440,24 @@ static unsigned
 air_llvm_lanes(const struct air_type *t)
 {
    return t->kind == AIR_TYPE_VECTOR ? (unsigned)t->count : 1;
+}
+
+/* the lanes of a value that hold something: LLVM's, or a thread's two of a simdgroup matrix */
+static unsigned
+air_held_lanes(const struct air_type *t)
+{
+   return air_is_simd_matrix(t) ? 2 : air_llvm_lanes(t);
+}
+
+/* `n` lanes as a value of a size NIR has, those past them undefined (air_nir_components) */
+static nir_def *
+padded_vec(struct air_ctx *c, nir_def *const *lane, unsigned n)
+{
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   unsigned size = nir_round_up_components(n);
+   for (unsigned i = 0; i < size; i++)
+      comps[i] = i < n ? lane[i] : nir_undef(&c->b, 1, lane[0]->bit_size);
+   return nir_vec(&c->b, comps, size);
 }
 
 /* The glsl type a NIR function parameter needs to carry a value of this AIR
@@ -823,7 +851,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
          for (unsigned i = 0; i < ne; i++)
             if (!(comps[i] = air_get_ssa(c, k->elems[i])))
                return NULL;
-         return air_val_ssa(c, nir_vec(&c->b, comps, ne));
+         return air_val_ssa(c, padded_vec(c, comps, ne));
       }
       struct air_val *v = air_val_agg(c, k->num_elems);
       for (unsigned i = 0; i < k->num_elems; i++)
@@ -843,7 +871,7 @@ air_constant_val(struct air_ctx *c, const struct air_constant *k)
             return air_error(c, "instruction: a vector constant of %u elements", k->num_elems), NULL;
          for (unsigned i = 0; i < ne; i++)
             comps[i] = reinterpret_float(c, et, scalar_constant(c, et, k->data[i]));
-         return air_val_ssa(c, nir_vec(&c->b, comps, ne));
+         return air_val_ssa(c, padded_vec(c, comps, ne));
       }
       struct air_val *v = air_val_agg(c, k->num_elems);
       for (unsigned i = 0; i < k->num_elems; i++)
@@ -963,10 +991,49 @@ ptr_offset(struct air_ctx *c, struct air_ptr ptr)
    return ptr.offset ? ptr.offset : nir_imm_int(&c->b, 0);
 }
 
+/* The alignment an access to a buffer or to threadgroup memory may claim: one element's. AIR says 16 for
+ * every float4, one read through a cast float pointer too (MetalPerformanceShaders' convolutions), and that
+ * one starts at any float. V3D's TMU wraps a vector at a multiple of 16 bytes, so its last words came from in
+ * front of its first (Mesa's compiler keeps to that on every version, nir_to_vir.c mem_vectorize_callback;
+ * v3dv_device.c says it of 4.2 and the board has not been asked). What the offsets themselves prove is found
+ * once they are optimised (finalize_for_gallium). After Malum 78ab025, MIT. */
+static unsigned
+element_align(unsigned align, unsigned bits)
+{
+   unsigned element = bits >= 32 ? 4 : bits > 8 ? bits / 8 : 1;
+   return align && align < element ? align : element;
+}
+
 static nir_def *air_static_value(struct air_ctx *c, const struct air_value *g, const struct air_type *type);
 static nir_def *air_static_field(struct air_ctx *c, nir_def *offset, const struct air_type *type);
 static const struct air_value *air_global_of_variable(struct air_ctx *c, nir_variable *var);
 static const struct air_value *air_global_at_scratch(struct air_ctx *c, nir_def *offset, const struct air_type *type);
+
+/* the alignment `bytes` past a place aligned to `align` (0: the element's own, as everywhere) */
+static unsigned
+align_past(unsigned align, unsigned bytes)
+{
+   return align && bytes ? MIN2(align, 1u << (ffs(bytes) - 1)) : align;
+}
+
+/* A vector of a size NIR does not have, read in fours: its own lanes and none past them, which may be
+ * another thread's or past the end of the buffer. */
+static nir_def *
+load_odd_lanes(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
+{
+   unsigned n = air_held_lanes(type), bytes = MAX2(air_nir_bit_size(c, type) / 8, 1);
+   nir_def *lane[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < n; i += 4) {
+      const struct air_type part = { .kind = AIR_TYPE_VECTOR, .elem = type->elem, .count = MIN2(n - i, 4) };
+      nir_def *v = air_load_ptr(c, i ? air_ptr_add(c, ptr, nir_imm_int(&c->b, i * bytes)) : ptr, &part,
+                                align_past(align, i * bytes));
+      if (!v)
+         return NULL;
+      for (unsigned j = 0; j < part.count; j++)
+         lane[i + j] = nir_channel(&c->b, v, j);
+   }
+   return padded_vec(c, lane, n);
+}
 
 nir_def *
 air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
@@ -975,6 +1042,10 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
    unsigned bits = air_nir_bit_size(c, type);
    if (type->kind == AIR_TYPE_POINTER)
       return air_error(c, "instruction: a pointer loaded from memory (argument buffers)"), NULL;
+   /* (a variable is a NIR value itself, padded as this one is, and a function constant has no bytes) */
+   if (air_held_lanes(type) != comps && ptr.class != AIR_PTR_VARIABLE &&
+       ptr.class != AIR_PTR_FUNCTION_CONSTANT)
+      return load_odd_lanes(c, ptr, type, align);
    if (!align)
       align = MAX2(bits / 8, 1);
 
@@ -988,14 +1059,16 @@ air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type,
    switch (ptr.class) {
    case AIR_PTR_UBO:
       res = nir_load_ubo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
-                         .align_mul = align, .align_offset = 0, .range_base = 0, .range = ~0);
+                         .align_mul = element_align(align, bits), .align_offset = 0,
+                         .range_base = 0, .range = ~0);
       break;
    case AIR_PTR_SSBO:
       res = nir_load_ssbo(&c->b, comps, bits, nir_imm_int(&c->b, ptr.binding), off,
-                          .align_mul = align, .align_offset = 0);
+                          .align_mul = element_align(align, bits), .align_offset = 0);
       break;
    case AIR_PTR_SHARED:
-      res = nir_load_shared(&c->b, comps, bits, off, .base = 0, .align_mul = align);
+      res = nir_load_shared(&c->b, comps, bits, off, .base = 0,
+                            .align_mul = element_align(align, bits));
       break;
    case AIR_PTR_SCRATCH:
       /* (a program-scope variable the static initializers alone decide: its value, see air_static_value) */
@@ -1116,11 +1189,12 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
    switch (ptr.class) {
    case AIR_PTR_SSBO:
       nir_store_ssbo(&c->b, value, nir_imm_int(&c->b, ptr.binding), off,
-                     .write_mask = BITFIELD_MASK(comps), .align_mul = align);
+                     .write_mask = BITFIELD_MASK(comps),
+                     .align_mul = element_align(align, value->bit_size));
       return true;
    case AIR_PTR_SHARED:
       nir_store_shared(&c->b, value, off, .base = 0, .write_mask = BITFIELD_MASK(comps),
-                       .align_mul = align);
+                       .align_mul = element_align(align, value->bit_size));
       return true;
    case AIR_PTR_SCRATCH:
       nir_store_scratch(&c->b, value, off, .align_mul = align,
@@ -1152,9 +1226,26 @@ air_store_ptr(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned al
    }
 }
 
+/* The first `lanes` components of `value` stored: a vector of a size NIR does not have is wider here than
+ * in memory (air_nir_components), and what follows it there is not its own to write. */
+static bool
+store_lanes(struct air_ctx *c, struct air_ptr ptr, nir_def *value, unsigned lanes, unsigned align)
+{
+   if (lanes >= value->num_components || ptr.class == AIR_PTR_VARIABLE)
+      return air_store_ptr(c, ptr, value, align);
+   unsigned bytes = MAX2(value->bit_size / 8, 1);
+   for (unsigned i = 0; i < lanes; i += 4) {
+      nir_def *part = nir_channels(&c->b, value, BITFIELD_RANGE(i, MIN2(lanes - i, 4)));
+      if (!air_store_ptr(c, i ? air_ptr_add(c, ptr, nir_imm_int(&c->b, i * bytes)) : ptr, part,
+                         align_past(align, i * bytes)))
+         return false;
+   }
+   return true;
+}
+
 /* -- metadata helpers --------------------------------------------------- */
 
-static const char *
+const char *
 md_str(const struct air_md *node, unsigned i)
 {
    if (!node || i >= node->num_ops || !node->ops[i] || node->ops[i]->kind != AIR_MD_STRING)
@@ -1162,7 +1253,7 @@ md_str(const struct air_md *node, unsigned i)
    return air_md_string(node->ops[i]);
 }
 
-static bool
+bool
 md_int(const struct air_md *node, unsigned i, uint64_t *out)
 {
    if (!node || i >= node->num_ops || !node->ops[i] || node->ops[i]->kind != AIR_MD_VALUE)
@@ -1172,18 +1263,21 @@ md_int(const struct air_md *node, unsigned i, uint64_t *out)
 }
 
 /* the index of the operand after the key, or -1 */
-static int
+int
 md_key(const struct air_md *node, const char *key)
 {
+   const size_t len = strlen(key);
    for (unsigned i = 0; i < (node ? node->num_ops : 0); i++) {
-      const char *s = md_str(node, i);
-      if (s && !strcmp(s, key))
+      /* compared where it lies: md_str copies, and a reflection asks for a dozen keys of every
+       * argument of every pipeline */
+      const struct air_md *s = node->ops[i];
+      if (s && s->kind == AIR_MD_STRING && s->len == len && !memcmp(s->str, key, len))
          return i;
    }
    return -1;
 }
 
-static bool
+bool
 md_key_int(const struct air_md *node, const char *key, uint64_t *out)
 {
    int i = md_key(node, key);
@@ -1194,7 +1288,7 @@ md_key_int(const struct air_md *node, const char *key, uint64_t *out)
  * a key whose value is itself a list, as `air.function_constant` is
  * (`!{ptr @__metal_implicit_fc_pred_6, !"bool", !"vtx_attr_has_texcoords"}`)
  */
-static const struct air_md *
+const struct air_md *
 md_key_node(const struct air_md *node, const char *key)
 {
    int i = md_key(node, key);
@@ -1204,14 +1298,14 @@ md_key_node(const struct air_md *node, const char *key)
    return node->ops[i + 1];
 }
 
-static const char *
+const char *
 md_key_str(const struct air_md *node, const char *key)
 {
    int i = md_key(node, key);
    return i >= 0 ? md_str(node, i + 1) : NULL;
 }
 
-static const struct air_named_md *
+const struct air_named_md *
 named_md(const struct air_module *m, const char *name)
 {
    for (unsigned i = 0; i < m->num_named_md; i++)
@@ -1449,20 +1543,26 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
    case AIR_SV_THREAD_POS_GRID: return nir_load_global_invocation_id(&c->b, 32);
    case AIR_SV_THREAD_POS_TG: return nir_load_local_invocation_id(&c->b);
    case AIR_SV_TG_POS_GRID: return nir_load_workgroup_id(&c->b);
-   case AIR_SV_THREADS_PER_TG: return nir_load_workgroup_size(&c->b);
+   /* the threads of THIS group and the thread's place among them, which a partial group changes:
+    * the runtime's to give (AIR_GROUP_THREADS_INPUT) */
+   case AIR_SV_THREADS_PER_TG:
+      return nir_load_kernel_input(&c->b, 3, 32, nir_imm_int(&c->b, 0),
+                                   .base = AIR_GROUP_THREADS_INPUT, .range = 12);
    case AIR_SV_TGS_PER_GRID: return nir_load_num_workgroups(&c->b);
-   case AIR_SV_THREAD_INDEX_TG: return nir_load_local_invocation_index(&c->b);
+   case AIR_SV_THREAD_INDEX_TG:
+      return nir_load_kernel_input(&c->b, 1, 32, nir_imm_int(&c->b, 0),
+                                   .base = AIR_GROUP_INDEX_INPUT, .range = 4);
    /* what the dispatch asked for, which is not the groups times their size when the last
     * groups are partial: the runtime's to give (AIR_GRID_THREADS_INPUT) */
    case AIR_SV_THREADS_PER_GRID:
       return grid_threads(c);
-   /* the threads of THIS group, which is smaller than the size at the edge of a dispatch of
-    * threads: min(size, threads - group * size) */
-   case AIR_SV_DISPATCH_THREADS_PER_TG: {
-      nir_def *size = nir_load_workgroup_size(&c->b);
-      return nir_umin(&c->b, size, nir_isub(&c->b, grid_threads(c),
-                                            nir_imul(&c->b, nir_load_workgroup_id(&c->b), size)));
-   }
+   /* what the dispatch asked for, in every group, which a piece of a grid does not compile in
+    * (nir_air.h, AIR_ASKED_THREADS_INPUT): the runtime's to give */
+   case AIR_SV_DISPATCH_THREADS_PER_TG:
+      return nir_load_kernel_input(&c->b, 3, 32, nir_imm_int(&c->b, 0),
+                                   .base = AIR_ASKED_THREADS_INPUT, .range = 12);
+   /* (the SIMD groups and the quads are the hardware's: a partial group leaves holes in them,
+    * where an Apple GPU packs its threads) */
    case AIR_SV_SIMD_LANE: return nir_load_subgroup_invocation(&c->b);
    /* a quad is four consecutive lanes of the SIMD group, as quad_shuffle and quad_broadcast take it */
    case AIR_SV_QUAD_LANE: return nir_iand_imm(&c->b, nir_load_subgroup_invocation(&c->b), 3);
@@ -1479,7 +1579,8 @@ load_sysval(struct air_ctx *c, enum air_sysval sv)
     */
    case AIR_SV_SIMDS_PER_TG: return nir_load_num_subgroups(&c->b);
    /* the quads of the threadgroup, four threads a quad as AIR_SV_QUAD_INDEX counts them:
-    * the threads rounded up to a whole quad */
+    * the threads rounded up to a whole quad. The size compiled in is the group's as it runs,
+    * so a piece of a grid counts its own threads */
    case AIR_SV_QUADS_PER_TG: {
       nir_def *size = nir_load_workgroup_size(&c->b);
       nir_def *threads = nir_imul(&c->b, nir_imul(&c->b, nir_channel(&c->b, size, 0),
@@ -3473,7 +3574,7 @@ air_eval(struct air_ctx *c, struct air_eval_env *env, const struct air_value *v,
 
 /* operand i of `node` as a number: an integer, as it always was, or (Darwin 26) a pointer to
  * a global the constructor computes from function constants */
-static bool
+bool
 md_int_or_eval(struct air_ctx *c, const struct air_md *node, unsigned i, uint64_t *out)
 {
    if (md_int(node, i, out))
@@ -3497,7 +3598,7 @@ md_int_or_eval(struct air_ctx *c, const struct air_md *node, unsigned i, uint64_
  * behind the same predicate. A predicate this cannot evaluate counts as true -- the argument
  * is then translated as it always was.
  */
-static bool
+bool
 gated_off(struct air_ctx *c, const struct air_md *node)
 {
    const struct air_md *gate = md_key_node(node, "air.function_constant");
@@ -4322,18 +4423,19 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
  * joinWarholIntoBayer selects one of two buffers, offsets into it as bytes and casts the result
  * to the vector it loads) */
 static bool
-store_through_choice(struct air_ctx *c, const struct air_val *p, nir_def *v, unsigned align)
+store_through_choice(struct air_ctx *c, const struct air_val *p, nir_def *v, unsigned lanes,
+                     unsigned align)
 {
    if (p->kind == AIR_VAL_PTR)
-      return air_store_ptr(c, p->ptr, v, align);
+      return store_lanes(c, p->ptr, v, lanes, align);
    if (p->kind != AIR_VAL_PTR_SELECT || p->num_elems != 2)
       return air_error(c, "instruction: a store to something that is not a pointer");
    struct air_split sp;
    air_split_begin(c, p->def, &sp);
-   if (!store_through_choice(c, p->elems[0], v, align))
+   if (!store_through_choice(c, p->elems[0], v, lanes, align))
       return false;
    air_split_else(c, &sp);
-   if (!store_through_choice(c, p->elems[1], v, align))
+   if (!store_through_choice(c, p->elems[1], v, lanes, align))
       return false;
    air_split_end(c, &sp);
    return true;
@@ -4355,6 +4457,18 @@ cast_pointer(struct air_ctx *c, const struct air_val *v, const struct air_type *
       return a && b ? air_val_ptr_select(c, v->def, a, b) : NULL;
    }
    return NULL;
+}
+
+/* A bitcast to or from a vector of a size NIR does not have: LLVM's lanes repacked (`<3 x i32>` to
+ * `<6 x i16>`), both sides padded. After Malum 4c33a2c, MIT. */
+static nir_def *
+bitcast_odd_lanes(struct air_ctx *c, nir_def *x, unsigned dbits, unsigned dcomps)
+{
+   /* (never more than NIR has: dcomps is under twice the lanes, which are x's own bits) */
+   unsigned need = DIV_ROUND_UP(dcomps * dbits, x->bit_size);
+   if (need > x->num_components)
+      x = nir_pad_vector(&c->b, x, nir_round_up_components(need));
+   return nir_extract_bits(&c->b, &x, 1, 0, dcomps, dbits);
 }
 
 static bool
@@ -4521,12 +4635,15 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
    case AIR_CAST_BITCAST: {
       unsigned dn = air_nir_components(dt), sn = air_nir_components(st);
       unsigned db = bits, sb = air_nir_bit_size(c, st);
-      if (dn == sn && db == sb)
+      unsigned dl = air_held_lanes(dt), sl = air_held_lanes(st);
+      if (dl == sl && db == sb)
          res = nir_mov(&c->b, x);
       else if (sn == 1 && sb == 32 && dn == 2 && db == 16)
          res = nir_unpack_32_2x16(&c->b, x);
       else if (sn == 2 && sb == 16 && dn == 1 && db == 32)
          res = nir_pack_32_2x16(&c->b, x);
+      else if ((dl != dn || sl != sn) && sl * sb == dl * db && sb >= 8 && db >= 8)
+         res = bitcast_odd_lanes(c, x, db, dn);
       else if (sn * sb == dn * db && sb >= 8 && db >= 8)
          /* any other repacking of the same bits, little-endian as above (`<2 x i32>` to
           * `<4 x half>`: 77 of MPSImage's kernels) */
@@ -4534,7 +4651,7 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
       else
          return air_error(c, "instruction: a bitcast from %u x %u bits to %u x %u bits, "
                              "which is a repacking this frontend does not do",
-                          sn, sb, dn, db);
+                          sl, sb, dl, db);
       break;
    }
    default:
@@ -4762,19 +4879,18 @@ air_value_kind_name(const struct air_value *v)
 static bool
 translate_instruction(struct air_ctx *c, const struct air_inst *in)
 {
-   /* A vector NIR has no register for: NIR's are 1 to 5, 8 and 16 components, and LLVM's are
-    * any length -- CMImaging accumulates ten coefficients in a <10 x float> phi, which
-    * nir_validate aborted on after the variables went to SSA. Refused by its length here,
-    * where it is still an instruction with a name, until a vector is padded to the next size
-    * NIR has. (A call's operand 0 is the callee, which is no vector.) */
+   /* A vector NIR has no register for. Up to 16 lanes it is padded to the next size NIR has
+    * (air_nir_components: CMImaging accumulates ten coefficients in a <10 x float> phi); a longer
+    * one is refused by its length here, where it is still an instruction with a name, before
+    * nir_validate aborts on it. (A call's operand 0 is the callee, which is no vector.) */
    const struct air_type *rt = in->base.type;
-   if (rt && rt->kind == AIR_TYPE_VECTOR && !nir_num_components_valid(rt->count) &&
+   if (rt && rt->kind == AIR_TYPE_VECTOR && rt->count > NIR_MAX_VEC_COMPONENTS &&
        !air_is_simd_matrix(rt))
       return air_error(c, "instruction: a vector of %u elements, which NIR has no register "
                           "for", (unsigned)rt->count);
    for (unsigned i = 0; i < in->num_operands; i++) {
       const struct air_type *ot = in->operands[i] ? in->operands[i]->type : NULL;
-      if (ot && ot->kind == AIR_TYPE_VECTOR && !nir_num_components_valid(ot->count) &&
+      if (ot && ot->kind == AIR_TYPE_VECTOR && ot->count > NIR_MAX_VEC_COMPONENTS &&
           !air_is_simd_matrix(ot))
          return air_error(c, "instruction: a vector of %u elements, which NIR has no register "
                              "for", (unsigned)ot->count);
@@ -4869,7 +4985,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       struct air_val *mv = air_get(c, in->operands[2]);
       if (!x || !y || !mv)
          return false;
-      unsigned n = air_nir_components(in->base.type);
+      unsigned n = air_held_lanes(in->base.type);
       nir_def *comps[NIR_MAX_VEC_COMPONENTS];
       if (n > NIR_MAX_VEC_COMPONENTS)
          return air_error(c, "instruction: a shuffle of %u components", n);
@@ -4924,7 +5040,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
             return air_error(c, "instruction: a shuffle index past its inputs");
          }
       }
-      air_set(c, &in->base, air_val_ssa(c, nir_vec(&c->b, comps, n)));
+      air_set(c, &in->base, air_val_ssa(c, padded_vec(c, comps, n)));
       return true;
    }
    case AIR_OP_EXTRACTVAL: {
@@ -5152,7 +5268,7 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
                }
             }
             if (p->kind == AIR_VAL_PTR_SELECT)
-               return store_through_choice(c, p, words, MAX2(in->align, 4));
+               return store_through_choice(c, p, words, words->num_components, MAX2(in->align, 4));
             return air_store_ptr(c, p->ptr, words, MAX2(in->align, 4));
          }
       }
@@ -5189,10 +5305,10 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
       /* through a pointer chosen at run time: a store to whichever it is, behind the choice
        * (MOVStreamIO's splitBayerIntoWarhol writes one of two buffers) */
       if (p->kind == AIR_VAL_PTR_SELECT)
-         return store_through_choice(c, p, v, in->align);
+         return store_through_choice(c, p, v, air_held_lanes(in->operands[0]->type), in->align);
       if (p->kind != AIR_VAL_PTR)
          return air_error(c, "instruction: a store to something that is not a pointer");
-      return air_store_ptr(c, p->ptr, v, in->align);
+      return store_lanes(c, p->ptr, v, air_held_lanes(in->operands[0]->type), in->align);
    }
    case AIR_OP_CALL: {
       const struct air_value *callee = in->operands[0];
@@ -6589,7 +6705,7 @@ wrap_library_function(struct air_ctx *c, const struct air_md *out_md,
    nir_builder_instr_insert(&c->b, &call->instr);
 
    struct air_ptr out = { .class = AIR_PTR_SSBO, .binding = 1, .pointee = rt };
-   if (!air_store_ptr(c, out, nir_load_var(&c->b, tmp), 16))
+   if (!store_lanes(c, out, nir_load_var(&c->b, tmp), air_held_lanes(rt), 16))
       return false;
 
    /* the generated block ends the way a translated one does: this impl is
@@ -7662,13 +7778,16 @@ run_static_initializers(struct air_ctx *c)
  * its vertices through such a pointer at offsets like 2080. A store whose buffer index is
  * not a constant counts as a store to every buffer.
  */
-/* Which textures, images and samplers the shader as translated actually reaches (nir_air.h,
- * air_resource.unused). Everything counts as reached when one index is not a constant. */
+/* Which buffers, textures, images and samplers the shader as translated actually reaches (nir_air.h,
+ * air_resource.unused). All the buffers count as reached when the index of one is not a constant,
+ * and all the rest when one of theirs is not. A buffer matters as much as a texture: SceneKit binds
+ * what a pipeline's reflection calls used, and its commonprofile_frag declares scn_frame, scn_node
+ * and more that it does not read. */
 static void
 air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
 {
-   uint64_t tex = 0, samp = 0;
-   bool dynamic = false;
+   uint64_t tex = 0, samp = 0, buffers = 0;
+   bool dynamic = false, any_buffer = false;
 
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
@@ -7692,6 +7811,15 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             const char *iname = nir_intrinsic_infos[intr->intrinsic].name;
+            if (strstr(iname, "ssbo") || strstr(iname, "ubo")) {
+               /* (a store's value comes before its buffer) */
+               const nir_src *index = &intr->src[!strncmp(iname, "store_", 6)];
+               if (nir_src_is_const(*index) && nir_src_as_uint(*index) < 64)
+                  buffers |= 1ull << nir_src_as_uint(*index);
+               else
+                  any_buffer = true;
+               continue;
+            }
             if (strncmp(iname, "image_", 6) && strncmp(iname, "bindless_image_", 15))
                continue;
             if (!strncmp(iname, "bindless_", 9) || !nir_src_is_const(intr->src[0]) ||
@@ -7701,6 +7829,18 @@ air_find_unused_resources(nir_shader *nir, struct air_shader_info *info)
                tex |= 1ull << nir_src_as_uint(intr->src[0]);
          }
       }
+   }
+   /* the runtime reads a level here when it binds the image */
+   for (unsigned i = 0; i < info->num_resources; i++) {
+      const struct air_resource *r = &info->resources[i];
+      if (r->level_from_buffer && r->level_buffer < 64)
+         buffers |= 1ull << r->level_buffer;
+   }
+   for (unsigned i = 0; i < info->num_resources && !any_buffer; i++) {
+      struct air_resource *r = &info->resources[i];
+      if ((r->kind == AIR_RESOURCE_CONSTANT_BUFFER || r->kind == AIR_RESOURCE_DEVICE_BUFFER) &&
+          r->argbuf_set == ~0u && r->index < 64)
+         r->unused = !(buffers & (1ull << r->index));
    }
    if (dynamic)
       return;

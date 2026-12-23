@@ -127,7 +127,9 @@ export DUR ROUNDS SITES MODES SOUND SOUND_FILE HALT CONSOLE CONSOLE_DEV ZONE \
 log() { # log LINE...: to stdout, to $CONSOLE_DEV when CONSOLE=1, and appended to $LOG
 	printf '%s\n' "$*"
 	if [ "$CONSOLE" = 1 ]; then
-		printf '%s\n' "$*" > "$CONSOLE_DEV" 2>/dev/null
+		# In a subshell: a session leader that opens the console makes it its own terminal, and at
+		# its end macOS takes the console from everybody, the bench's loop with them (m27-hw-227).
+		(printf '%s\n' "$*" > "$CONSOLE_DEV") 2>/dev/null
 	fi
 	printf '%s\n' "$*" >> "$LOG"
 	return 0

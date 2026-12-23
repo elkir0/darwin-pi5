@@ -47,6 +47,38 @@ static void put16(uint8_t *p, uint16_t v)
 	p[1] = (uint8_t)(v >> 8);
 }
 
+static void put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xffu);
+	p[1] = (uint8_t)((v >> 8) & 0xffu);
+	p[2] = (uint8_t)((v >> 16) & 0xffu);
+	p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+/* Pack 10-bit CIE 1931 chromaticities (0..1023) into EDID bytes 25-34. */
+static void put_chroma10(uint8_t *b, uint16_t rx, uint16_t ry, uint16_t gx, uint16_t gy,
+			 uint16_t bx, uint16_t by, uint16_t wx, uint16_t wy)
+{
+	b[25] = (uint8_t)(((rx & 3u) << 6) | ((ry & 3u) << 4) | ((gx & 3u) << 2) | (gy & 3u));
+	b[26] = (uint8_t)(((bx & 3u) << 6) | ((by & 3u) << 4) | ((wx & 3u) << 2) | (wy & 3u));
+	b[27] = (uint8_t)(rx >> 2);
+	b[28] = (uint8_t)(ry >> 2);
+	b[29] = (uint8_t)(gx >> 2);
+	b[30] = (uint8_t)(gy >> 2);
+	b[31] = (uint8_t)(bx >> 2);
+	b[32] = (uint8_t)(by >> 2);
+	b[33] = (uint8_t)(wx >> 2);
+	b[34] = (uint8_t)(wy >> 2);
+}
+
+/* Write a 13-byte raw payload into a monitor descriptor slot (0xFC name, 0xFF serial). */
+static void put_desc_raw(uint8_t *d, uint8_t tag, const uint8_t payload[13])
+{
+	memset(d, 0, 18u);
+	d[3] = tag;
+	memcpy(d + 5, payload, 13u);
+}
+
 /* The three-letter manufacturer id, packed as EDID does (bytes 8-9, big-endian). */
 static void put_mfg(uint8_t *b, const char *three)
 {
@@ -1090,6 +1122,189 @@ static void test_display_count_and_settings(void)
 	}
 }
 
+static void test_identity_and_text_descriptors(void)
+{
+	uint8_t edid[128];
+	struct dtv_edid_info info;
+	/* Real-looking Dell Display P3 monitor: DEL (0x10AC), product 0xD0F5, serial 0x31323334,
+	 * week 22 of 2024 (byte 17 = 34), 60 x 34 cm, sRGB default off, Display P3 primaries. */
+	static const uint8_t kP3[10] = {0x0fu, 0x91u, 0xaeu, 0x52u, 0x43u,
+					0xb0u, 0x26u, 0x0fu, 0x50u, 0x54u};
+	static const uint8_t kFullName[13] = {'D', 'E', 'L', 'L', ' ', 'U', '2',
+					      '7', '2', '3', 'Q', 'E', '1'};
+	static const uint8_t kSerial[13] = {'S', 'N', ' ',   '0', '0', '4', '2',
+					    ' ', ' ', 0x0au, 'X', 'Y', 'Z'};
+	static const uint8_t kSecondSerial[13] = {'I', 'G', 'N', 'O', 'R', 'E', 0x0au,
+						  ' ', ' ', ' ', ' ', ' ', ' '};
+
+	memset(edid, 0, sizeof(edid));
+	put_header(edid);
+	put_mfg(edid, "DEL");
+	put16(edid + 10, 0xd0f5u);
+	put32(edid + 12, 0x31323334u);
+	edid[16] = 22u;
+	edid[17] = 34u; /* 1990 + 34 = 2024 */
+	edid[18] = 1u;
+	edid[19] = 4u;
+	edid[21] = 60u;
+	edid[22] = 34u;
+	edid[24] = 0x02u; /* preferred timing, sRGB default bit (0x04) clear */
+	memcpy(edid + 25, kP3, sizeof(kP3));
+	put_dtd(edid + 54, 14850u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, 0x1eu);
+	put_desc_raw(edid + 72, 0xfcu, kFullName); /* 13 chars, no 0x0A */
+	put_desc_raw(edid + 90, 0xffu, kSerial);
+	put_desc_raw(edid + 108, 0xffu, kSecondSerial); /* second 0xFF must be ignored */
+	fix_checksum(edid);
+
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(info.maker_id == 0x10acu);
+	CHECK(strcmp(info.manufacturer, "DEL") == 0);
+	CHECK(info.product_code == 0xd0f5u);
+	CHECK(info.serial_number == 0x31323334u);
+	CHECK(info.week_of_manufacture == 22u);
+	CHECK(info.year_of_manufacture == 2024u);
+	CHECK(info.width_cm == 60u && info.height_cm == 34u);
+	CHECK(!info.srgb_default);
+	CHECK(info.name_present && strcmp(info.name, "DELL U2723QE1") == 0);
+	CHECK(info.serial_text_present && strcmp(info.serial_text, "SN 0042") == 0);
+	CHECK(info.chromaticity_ok);
+	/* Verify 10-bit low bits in bytes 25-26 were merged into 16.16 fixed point. */
+	CHECK(info.red_x == (696u << 6) && info.red_y == (328u << 6));
+	CHECK(info.green_x == (271u << 6) && info.green_y == (707u << 6));
+	CHECK(info.blue_x == (154u << 6) && info.blue_y == (61u << 6));
+	CHECK(info.white_x == (320u << 6) && info.white_y == (337u << 6));
+
+	/* Byte 24 bit 2 sets srgb_default; zero serial, product and missing size parse cleanly. */
+	edid[24] = 0x06u;
+	put16(edid + 10, 0u);
+	put32(edid + 12, 0u);
+	edid[21] = 0u;
+	edid[22] = 0u;
+	fix_checksum(edid);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(info.srgb_default);
+	CHECK(info.product_code == 0u && info.serial_number == 0u);
+	CHECK(info.width_cm == 0u && info.height_cm == 0u);
+
+	/* Non-printable bytes are stripped; a descriptor with only non-printable/spaces is
+	 * absent. */
+	{
+		static const uint8_t kDirtyName[13] = {'L',   'G', 0x01u, ' ', 'U', 0x7fu, 'L',
+						       0x80u, 'T', 0xffu, ' ', ' ', 0x0au};
+		static const uint8_t kJunkOnly[13] = {0x01u, 0x1fu, 0x7fu, 0x80u, 0xffu, ' ', ' ',
+						      0x0au, 'A',   'B',   'C',	  'D',	 'E'};
+		static const uint8_t kTrailingSpaces[13] = {'A', 'B', 'C', ' ', ' ', ' ', ' ',
+							    ' ', ' ', ' ', ' ', ' ', ' '};
+
+		put_desc_raw(edid + 72, 0xfcu, kDirtyName);
+		put_desc_raw(edid + 90, 0xffu, kJunkOnly);
+		put_desc_raw(edid + 108, 0xffu, kTrailingSpaces);
+		fix_checksum(edid);
+		CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+		CHECK(info.name_present && strcmp(info.name, "LG ULT") == 0);
+		/* First 0xFF yielded nothing, so the second 0xFF (no 0x0A, trailing spaces)
+		 * wins. */
+		CHECK(info.serial_text_present && strcmp(info.serial_text, "ABC") == 0);
+
+		/* Only non-printable bytes in 0xFC leaves name_present false. */
+		put_desc_raw(edid + 72, 0xfcu, kJunkOnly);
+		put_desc_raw(edid + 90, 0xffu, kJunkOnly);
+		put_desc_raw(edid + 108, 0x10u, kJunkOnly);
+		fix_checksum(edid);
+		CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+		CHECK(!info.name_present && info.name[0] == '\0');
+		CHECK(!info.serial_text_present && info.serial_text[0] == '\0');
+	}
+}
+
+static void test_chromaticity_usability(void)
+{
+	uint8_t base[128];
+	uint8_t edid[128];
+	struct dtv_edid_info info;
+	uint32_t i;
+
+	memset(base, 0, sizeof(base));
+	put_header(base);
+	put_mfg(base, "GSM");
+	base[18] = 1u;
+	base[19] = 4u;
+	/* Valid sRGB 10-bit coordinates: R(655,338) G(307,614) B(154,61) W(320,337). */
+	put_chroma10(base, 655u, 338u, 307u, 614u, 154u, 61u, 320u, 337u);
+	fix_checksum(base);
+	CHECK(dtv_edid_parse(base, sizeof(base), &info));
+	CHECK(info.chromaticity_ok);
+
+	/* Each of the 8 coordinates zeroed in turn -> unusable. */
+	for (i = 0u; i < 8u; ++i) {
+		uint16_t c[8] = {655u, 338u, 307u, 614u, 154u, 61u, 320u, 337u};
+
+		memcpy(edid, base, sizeof(edid));
+		c[i] = 0u;
+		put_chroma10(edid, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
+		fix_checksum(edid);
+		CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+		CHECK(!info.chromaticity_ok);
+	}
+
+	/* x + y > 1.0 (sum > 1024 in 10-bit) for each point -> unusable. */
+	{
+		uint16_t bad[4][8] = {
+		    {700u, 325u, 307u, 614u, 154u, 61u, 320u, 337u},
+		    {655u, 338u, 450u, 575u, 154u, 61u, 320u, 337u},
+		    {655u, 338u, 307u, 614u, 520u, 505u, 320u, 337u},
+		    {655u, 338u, 307u, 614u, 154u, 61u, 600u, 425u},
+		};
+		for (i = 0u; i < 4u; ++i) {
+			memcpy(edid, base, sizeof(edid));
+			put_chroma10(edid, bad[i][0], bad[i][1], bad[i][2], bad[i][3], bad[i][4],
+				     bad[i][5], bad[i][6], bad[i][7]);
+			fix_checksum(edid);
+			CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+			CHECK(!info.chromaticity_ok);
+		}
+	}
+
+	/* Primaries on one line (collinear: (0.1,0.1), (0.3,0.3), (0.5,0.5)) -> unusable. */
+	memcpy(edid, base, sizeof(edid));
+	put_chroma10(edid, 512u, 512u, 307u, 307u, 102u, 102u, 307u, 307u);
+	fix_checksum(edid);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(!info.chromaticity_ok);
+
+	/* Nearly collinear (area below bound: height 1/1024 over span 410/1024) -> unusable. */
+	memcpy(edid, base, sizeof(edid));
+	put_chroma10(edid, 512u, 512u, 307u, 308u, 102u, 102u, 307u, 307u);
+	fix_checksum(edid);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(!info.chromaticity_ok);
+
+	/* White point outside the triangle (past each of the 3 edges) -> unusable. */
+	{
+		uint16_t outside[4][2] = {
+		    {600u, 400u}, /* past R-G edge */
+		    {100u, 400u}, /* past G-B edge */
+		    {400u, 100u}, /* past B-R edge */
+		    {481u, 476u}, /* midpoint of R(655,338)-G(307,614), on edge */
+		};
+		for (i = 0u; i < 4u; ++i) {
+			memcpy(edid, base, sizeof(edid));
+			put_chroma10(edid, 655u, 338u, 307u, 614u, 154u, 61u, outside[i][0],
+				     outside[i][1]);
+			fix_checksum(edid);
+			CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+			CHECK(!info.chromaticity_ok);
+		}
+	}
+
+	/* Boundary x + y == 1.0 (e.g. red 680 + 344 = 1024) is still valid when W is inside. */
+	memcpy(edid, base, sizeof(edid));
+	put_chroma10(edid, 680u, 344u, 307u, 614u, 154u, 61u, 320u, 337u);
+	fix_checksum(edid);
+	CHECK(dtv_edid_parse(edid, sizeof(edid), &info));
+	CHECK(info.chromaticity_ok);
+}
+
 int main(void)
 {
 	test_parse_hdmi_monitor();
@@ -1105,6 +1320,8 @@ int main(void)
 	test_read_caps_and_refuses();
 	test_read_stops_on_a_firmware_error();
 	test_display_count_and_settings();
+	test_identity_and_text_descriptors();
+	test_chromaticity_usability();
 	printf("%u checks, %u failed\n", checks, failures);
 	return failures != 0u ? 1 : 0;
 }

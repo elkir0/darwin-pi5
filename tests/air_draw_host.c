@@ -10,12 +10,14 @@
  * against the library on the Pi.
  *
  * usage: air_draw_host [--no-clear] [--samples N] [--size N] [--resolve]
- *                      [--clear r,g,b,a]
+ *                      [--clear r,g,b,a] [--primitive N] [--indices N,N,... [--index-bits 32]]
  *                      VS.bc VSNAME FS.bc FSNAME VERTEXFORMAT VERTICES.bin
  *                      STRIDE PIXELFORMAT OUT.bin
  *
  * VS.bc and FS.bc are one function's module each (cut out of a .metallib), named by VSNAME
- * and FSNAME. The draw is a triangle strip of 4 vertices read from VERTICES.bin, fetched
+ * and FSNAME. The draw is a triangle strip of 4 vertices read from VERTICES.bin (or, with
+ * --indices, of the vertices those name, out of a buffer of 16-bit indices or of 32-bit ones;
+ * --primitive N is another MTLPrimitiveType), fetched
  * from buffer index 0 of the vertex descriptor at stride STRIDE: attribute 0 is a float4
  * (MTLVertexFormatFloat4, 31) at offset 0 and attribute 1 is VERTEXFORMAT at offset 16. The
  * target is 8x8 of PIXELFORMAT (--size N makes it NxN), cleared to 0.5 in each channel so
@@ -60,6 +62,7 @@
 #define PIXEL_Y 4u
 #define ATTRIBUTE_1_OFFSET 16u
 #define VERTICES 4u
+#define MOST_INDICES 64u
 
 #define WHY 512
 
@@ -67,6 +70,7 @@ static int usage(const char *program)
 {
 	fprintf(stderr,
 		"usage: %s [--no-clear] [--samples N] [--size N] [--resolve] [--clear r,g,b,a] "
+		"[--primitive N] [--indices N,N,... [--index-bits 32]] "
 		"VS.bc VSNAME FS.bc FSNAME VERTEXFORMAT VERTICES.bin STRIDE PIXELFORMAT OUT.bin\n",
 		program);
 	return 1;
@@ -131,6 +135,27 @@ static bool number(const char *text, unsigned *out)
 	return true;
 }
 
+/* "0,1,2" into at most MOST_INDICES numbers; how many, or 0 for a list that is not one. */
+static unsigned number_list(const char *text, uint32_t *out)
+{
+	for (unsigned count = 0; count < MOST_INDICES; text++) {
+		char *end;
+		unsigned long value;
+
+		errno = 0;
+		value = strtoul(text, &end, 0);
+		if (errno || end == text || value > UINT32_MAX)
+			return 0;
+		out[count++] = (uint32_t)value;
+		text = end;
+		if (*text == '\0')
+			return count;
+		if (*text != ',')
+			return 0;
+	}
+	return 0;
+}
+
 /* A half of an RGBA16Float texel as the float it names. */
 static float half_to_float(uint16_t half)
 {
@@ -155,6 +180,8 @@ int main(int argc, char **argv)
 	bool no_clear = false, resolve = false;
 	unsigned vertex_format, stride, pixel_format;
 	unsigned samples = 1, target_size = TARGET_SIZE;
+	unsigned primitive = PRIMITIVE_TRIANGLE_STRIP, index_bits = 16, index_count = 0;
+	uint32_t index_list[MOST_INDICES];
 	float clear_color[4] = {0.5f, 0.5f, 0.5f, 0.5f};
 	size_t vs_size, fs_size, vertices_size;
 	uint8_t *vs, *fs, *vertices_bytes;
@@ -173,6 +200,23 @@ int main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--size") == 0) {
 			if (i + 1 >= argc || !number(argv[++i], &target_size) || target_size == 0) {
 				fprintf(stderr, "--size needs a whole number above zero\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--primitive") == 0) {
+			if (i + 1 >= argc || !number(argv[++i], &primitive)) {
+				fprintf(stderr, "--primitive needs a whole number\n");
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--indices") == 0) {
+			if (i + 1 >= argc || !(index_count = number_list(argv[++i], index_list))) {
+				fprintf(stderr, "--indices needs 1 to %u numbers, N,N,...\n",
+					MOST_INDICES);
+				return 1;
+			}
+		} else if (strcmp(argv[i], "--index-bits") == 0) {
+			if (i + 1 >= argc || !number(argv[++i], &index_bits) ||
+			    (index_bits != 16 && index_bits != 32)) {
+				fprintf(stderr, "--index-bits is 16 or 32\n");
 				return 1;
 			}
 		} else if (strcmp(argv[i], "--clear") == 0) {
@@ -277,14 +321,32 @@ int main(int argc, char **argv)
 	}
 	memcpy(rwa_buffer_map(vertices), vertices_bytes, vertices_size);
 
+	struct rwa_buffer *indices = NULL;
+
+	if (index_count) {
+		indices = rwa_buffer_create(device, sizeof(index_list), why, sizeof(why));
+		if (!indices) {
+			fprintf(stderr, "rwa_buffer_create (indices): %s\n", why);
+			return 1;
+		}
+		for (unsigned i = 0; i < index_count; i++) {
+			if (index_bits == 32)
+				((uint32_t *)rwa_buffer_map(indices))[i] = index_list[i];
+			else
+				((uint16_t *)rwa_buffer_map(indices))[i] = (uint16_t)index_list[i];
+		}
+	}
+
 	const struct rwa_vertex_stream stream = {.buffer = vertices, .offset = 0};
 	const struct rwa_draw draw = {
 	    .color = &target,
 	    .color_count = 1,
 	    .clear_color = no_clear ? NULL : clear_color,
-	    .primitive = PRIMITIVE_TRIANGLE_STRIP,
+	    .primitive = primitive,
 	    .vertex_start = 0,
-	    .vertex_count = VERTICES,
+	    .vertex_count = index_count ? index_count : VERTICES,
+	    .index_buffer = indices,
+	    .index_type = index_count && index_bits == 32,
 	    .vertex_streams = &stream,
 	    .vertex_stream_count = 1,
 	};

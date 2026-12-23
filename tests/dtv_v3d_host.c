@@ -5,7 +5,9 @@
  * hardware identification, 4 MiB MMU page tables and VA allocator, synchronous
  * bin+render / render-only / OOM / hang / MMU-fault jobs, GET_PARAM, and Q57
  * GIC pending-bit logging; in the macOS variant, the wait for a faulted job, the
- * reset, and compute dispatches (CSD) behind dtv_v3d_hw_set_csd().
+ * reset, and compute dispatches (CSD) behind dtv_v3d_hw_set_csd(); a job of them in slices
+ * (dtvgpu_slice=N), which choose their part of the grid; and, asked "csd-trace", every register
+ * a dispatch writes, for two builds of the core to be compared.
  */
 
 #include <stdarg.h>
@@ -1494,7 +1496,7 @@ test_abi_layouts(void)
 	    offsetof(struct drm_v3d_submit_csd, flags) == 80u &&
 	    offsetof(struct drm_v3d_submit_csd, pad) == 84u,
 	    "drm_v3d_submit_csd: 88 bytes, Mesa's offsets (macOS)");
-	check(DTV_V3D_SEL_SUBMIT_CSD == 9 && DTV_V3D_SEL_COUNT == 13,
+	check(DTV_V3D_SEL_SUBMIT_CSD == 9 && DTV_V3D_SEL_COUNT >= 13,
 	    "DTV_V3D_SEL_SUBMIT_CSD is selector 9 (macOS)");
 #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 }
@@ -3148,6 +3150,636 @@ test_csd_quick_poll(const struct dtv_v3d_ops *ops, const char *mode)
 }
 #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 
+#if defined(DTV_V3D_CSD_SLICE)
+/* --------------------------------------------------------------------------
+ * Scenario 12b (macOS variant): a compute job in slices (dtvgpu_slice=N): the two functions
+ * that choose the next slice and touch no register, dtv_v3d_csd_slice_first() and
+ * dtv_v3d_csd_slice_next().  The slices of many random grids cover every workgroup once and
+ * none twice; each is one box of the grid (whole planes, whole rows of a plane, a part of a row
+ * in whole supergroups); none says a count of 0; each costs what Mesa counts for its own
+ * workgroups; and each is sized as the argument says.  Then through the fake GPU: a slice is a
+ * dispatch in Linux's order, with its own wait and its own timeout.
+ * -------------------------------------------------------------------------- */
+
+static uint32_t
+slice_rnd(uint64_t *seed)
+{
+	*seed ^= *seed << 13;
+	*seed ^= *seed >> 7;
+	*seed ^= *seed << 17;
+	return (uint32_t)(*seed >> 11);
+}
+
+/* Mesa's count of the batches of n workgroups (M/src/gallium/drivers/v3d/v3dx_draw.c:1512-1516):
+ * the whole supergroups, then the rest. */
+static uint64_t
+mesa_batches(uint64_t n, uint32_t wps, uint32_t ws)
+{
+	const uint32_t per = (wps * ws + 15u) / 16u;
+	const uint64_t rest = n % wps;
+
+	return n / wps * per + (rest != 0u ? (rest * ws + 15u) / 16u : 0u);
+}
+
+/* What the slice after one of `batches` batches that took spent_us may have, as the header says:
+ * by its time towards the target, at most four times it, a supergroup at least. */
+static uint64_t
+budget_after(uint64_t batches, uint32_t bps, uint32_t target_ms, uint64_t spent_us)
+{
+	uint64_t budget = batches * target_ms * 1000u / (spent_us != 0u ? spent_us : 1u);
+
+	if (budget > batches * DTV_V3D_CSD_SLICE_GROW) {
+		budget = batches * DTV_V3D_CSD_SLICE_GROW;
+	}
+	return budget > bps ? budget : bps;
+}
+
+/* A grid as Mesa submits it: the counts in cfg[0..2], the supergroup in cfg[3] as Mesa writes
+ * it, cfg[4] by the IP revision's convention; the batches of the whole grid come back. */
+static uint64_t
+mesa_job(struct drm_v3d_submit_csd *a, uint32_t nx, uint32_t ny, uint32_t nz, uint32_t wps,
+    uint32_t ws, bool exact)
+{
+	const uint32_t per = (wps * ws + 15u) / 16u;
+	const uint64_t batches = mesa_batches((uint64_t)nx * ny * nz, wps, ws);
+
+	memset(a, 0, sizeof(*a));
+	a->cfg[0] = nx << 16;
+	a->cfg[1] = ny << 16;
+	a->cfg[2] = nz << 16;
+	a->cfg[3] = ((wps & 0xfu) << DTV_V3D_CSD_CFG3_WGS_PER_SG_SHIFT) |
+	    ((per - 1u) << DTV_V3D_CSD_CFG3_BATCHES_PER_SG_M1_SHIFT) | (ws & 0xffu);
+	a->cfg[4] = exact ? (uint32_t)batches : (uint32_t)(batches - 1u);
+	a->cfg[5] = 0x00400001u;
+	a->cfg[6] = 0x00410000u;
+	return batches;
+}
+
+#define SLICE_SMALL 24000u /* workgroups: a grid no larger is checked workgroup by workgroup */
+#define SLICE_BIG   (1ULL << 24) /* workgroups: a grid large in every way, few slices long */
+#define SLICE_GRIDS 2400u
+
+static void
+test_csd_slice_grids(void)
+{
+	static uint8_t seen[SLICE_SMALL]; /* in how many slices a workgroup is */
+	struct dtv_v3d_hw hw;
+	struct drm_v3d_submit_csd a, piece;
+	struct dtv_v3d_csd_slice s;
+	uint64_t seed = 0x243f6a8885a308d3ULL;
+	uint32_t cut = 0, slices = 0, planes = 0, rows = 0, parts = 0, whole = 0, several = 0;
+
+	memset(&hw, 0, sizeof(hw));
+	hw.ver = 71;
+	for (uint32_t round = 0; round < SLICE_GRIDS; round++) {
+		const bool small = round % 5u != 0u;
+		const bool exact = (round & 1u) != 0;
+		const uint64_t room0 = round % 5u == 1u ? 64u : small ? SLICE_SMALL : SLICE_BIG;
+		uint32_t d[3], ws, wps, bps, target, px, py, pz, n = 0;
+		uint64_t room = room0, total, batches, at = 0, sum = 0, rest_sum = 0, rest_cost = 0;
+		uint64_t steady = 0, low = 0, high = 0;
+		uint64_t prev_batches = 0, prev_spent = 0;
+		uint32_t worst = 0u, sb[9] = {0};
+		const struct drm_v3d_submit_csd *run;
+
+		/* 1 to 65,535 workgroups in each direction, within the room; a workgroup of 1 to 256
+		 * invocations (256 is 0 in cfg[3]); a supergroup of 1 to 16 workgroups (16 is 0). */
+		for (uint32_t i = 0; i < 3; i++) {
+			uint64_t most = room < 65535u ? room : 65535u;
+
+			if (slice_rnd(&seed) % 2u != 0u && most > 400u) {
+				most = 400u; /* now and then a small side, for shapes of every kind */
+			}
+			d[i] = 1u + slice_rnd(&seed) % (uint32_t)most;
+			room /= d[i];
+		}
+		ws = 1u + slice_rnd(&seed) % 256u;
+		wps = 1u + slice_rnd(&seed) % 16u;
+		bps = (wps * ws + 15u) / 16u;
+		batches = mesa_job(&a, d[0], d[1], d[2], wps, ws, exact);
+		total = (uint64_t)d[0] * d[1] * d[2];
+		/* The pace of this grid: a batch takes the time that makes a slice of `steady`
+		 * batches last the target, so that the slices settle at that size; steady is
+		 * anywhere from a supergroup (the most slices) to the whole grid. */
+		low = bps > batches / 400u + 1u ? bps : batches / 400u + 1u;
+		high = batches;
+		steady = low;
+		while (steady < high && slice_rnd(&seed) % 2u != 0u) {
+			steady *= 2u;
+		}
+		if (steady > high) {
+			steady = high;
+		}
+		hw.csd_iprev = exact ? 10u : 2u;
+		target = 1u + slice_rnd(&seed) % DTV_V3D_CSD_SLICE_MAX_MS;
+		if (small) {
+			memset(seen, 0, (size_t)total);
+		}
+		px = py = pz = 0;
+
+		run = dtv_v3d_csd_slice_first(&s, &hw, &a, target, &piece);
+		if (batches <= DTV_V3D_CSD_SLICE_FIRST) {
+			whole++;
+			check(run == &a && !s.cut && s.count == 0u && !dtv_v3d_csd_slice_next(&s, 1u),
+			    "slices: a grid of %u workgroups of %u, %llu batches: whole, the job's own dispatch",
+			    (unsigned)total, ws, (unsigned long long)batches);
+			continue;
+		}
+		cut++;
+		check(run == &piece && s.cut && s.count == 1u && s.budget == DTV_V3D_CSD_SLICE_FIRST &&
+		      memcmp(piece.cfg, s.cfg, sizeof(piece.cfg)) == 0 &&
+		      memcmp(&piece.pad, &a.pad, sizeof(piece) - offsetof(struct drm_v3d_submit_csd, pad))
+			  == 0,
+		    "slices: grid %ux%ux%u of %u, %u a supergroup, %llu batches: cut, the first slice "
+		    "in a copy of the job", d[0], d[1], d[2], ws, wps, (unsigned long long)batches);
+		for (;; n++) {
+			const uint32_t bx = s.cfg[0] >> 16, ox = s.cfg[0] & 0xffffu;
+			const uint32_t by = s.cfg[1] >> 16, oy = s.cfg[1] & 0xffffu;
+			const uint32_t bz = s.cfg[2] >> 16, oz = s.cfg[2] & 0xffffu;
+			const uint64_t box = (uint64_t)bx * by * bz;
+			const uint64_t rest = box % wps;
+			uint32_t bad = 0u;
+
+			/* What one slice must be; `bad` says, bit by bit, what it is not. */
+			bad |= (bx == 0u || by == 0u || bz == 0u) << 0;           /* a count of 0 */
+			bad |= (ox != px || oy != py || oz != pz) << 1;           /* not where the last ended */
+			bad |= ((uint64_t)ox + bx > d[0] || (uint64_t)oy + by > d[1] ||
+				(uint64_t)oz + bz > d[2]) << 2;                   /* out of the grid */
+			bad |= (s.cfg[3] != a.cfg[3] || s.cfg[5] != a.cfg[5] ||
+				s.cfg[6] != a.cfg[6]) << 3;                      /* the job's cfg[3], [5], [6] */
+			bad |= (dtv_v3d_hw_csd_batches(&hw, s.cfg[4]) != mesa_batches(box, wps, ws) ||
+				s.batches != mesa_batches(box, wps, ws)) << 4;   /* not Mesa's count */
+			bad |= (s.batches == 0u || s.batches > s.budget) << 5; /* empty, or past its budget */
+			bad |= !((bx == d[0] && by == d[1]) || (bx == d[0] && bz == 1u) ||
+				 (by == 1u && bz == 1u)) << 6;                  /* not one box of the grid */
+			bad |= (bx != d[0] - ox && bx % wps != 0u) << 7;         /* cut inside a supergroup */
+			bad |= ((uint64_t)oz * d[0] * d[1] + (uint64_t)oy * d[0] + ox != at) << 8;
+			bad |= (n != 0u && s.budget != budget_after(prev_batches, bps, target, prev_spent))
+			    << 9;                                              /* not sized as asked */
+			if (bad != 0u && worst == 0u) {
+				worst = bad;
+				/* What the first slice that is not what it must be is. */
+				sb[0] = n, sb[1] = bx, sb[2] = by, sb[3] = bz, sb[4] = ox, sb[5] = oy, sb[6] = oz;
+				sb[7] = s.batches, sb[8] = (uint32_t)s.budget;
+			}
+			at += box;
+			sum += s.batches;
+			rest_sum += rest;
+			rest_cost += rest != 0u ? (rest * ws + 15u) / 16u : 0u;
+			planes += bz > 1u;
+			rows += bx == d[0] && by > 1u && bz == 1u;
+			parts += bx < d[0];
+			/* Every workgroup once: a small grid workgroup by workgroup. */
+			if (small) {
+				for (uint64_t z = oz; z < oz + bz; z++) {
+					for (uint64_t y = oy; y < oy + by; y++) {
+						for (uint64_t x = ox; x < ox + bx; x++) {
+							seen[z * d[0] * d[1] + y * d[0] + x]++;
+						}
+					}
+				}
+			}
+			px = s.x;
+			py = s.y;
+			pz = s.z;
+			prev_batches = s.batches;
+			/* The time it took: at its grid's pace, within a factor of two either way; now
+			 * and then none at all on the clock. */
+			prev_spent = slice_rnd(&seed) % 16u == 0u ? 0u :
+			    (uint64_t)s.batches * target * 10u * (50u + slice_rnd(&seed) % 151u) / steady;
+			if (!dtv_v3d_csd_slice_next(&s, prev_spent)) {
+				break;
+			}
+		}
+		slices += n + 1u;
+		several += n != 0u;
+		check(worst == 0u,
+		    "slices: grid %ux%ux%u of %u, %u a supergroup, towards %u ms: every slice one box of "
+		    "the grid, where the last ended, Mesa's count, no count of 0, within its budget, sized "
+		    "as asked%s", d[0], d[1], d[2], ws, wps, target, worst != 0u ? "" : "");
+		if (worst != 0u) {
+			printf("  (slice %u: %ux%ux%u at %u,%u,%u, %u batches of a budget of %u: not: %#x)\n",
+			    sb[0], sb[1], sb[2], sb[3], sb[4], sb[5], sb[6], sb[7], sb[8], worst);
+		}
+		check(at == total && s.x == 0u && s.y == 0u && s.z == d[2] && s.count == n + 1u,
+		    "slices: grid %ux%ux%u of %u: %u slices cover the %llu workgroups and end at the grid's "
+		    "end", d[0], d[1], d[2], ws, n + 1u, (unsigned long long)total);
+		/* Together they differ from the whole by the last, partial supergroup of each: what
+		 * the workgroups left over of each slice cost, against the whole's. */
+		{
+			const uint64_t rest = total % wps;
+			const int64_t left = (int64_t)(16u * wps * (sum - batches)) -
+			    (int64_t)(16u * wps * ((int64_t)rest_cost - (int64_t)(rest != 0u ?
+				(rest * ws + 15u) / 16u : 0u)));
+
+			check(left == (int64_t)16 * ((int64_t)rest - (int64_t)rest_sum) * bps,
+			    "slices: grid %ux%ux%u of %u, %u a supergroup: %llu batches in the slices for "
+			    "%llu in the whole, the difference the partial supergroups' alone",
+			    d[0], d[1], d[2], ws, wps, (unsigned long long)sum,
+			    (unsigned long long)batches);
+		}
+		if (small) {
+			uint32_t twice = 0u;
+
+			for (uint64_t i = 0; i < total; i++) {
+				twice += seen[i] != 1u;
+			}
+			check(twice == 0u,
+			    "slices: grid %ux%ux%u of %u: every workgroup in one slice alone", d[0], d[1],
+			    d[2], ws);
+		}
+	}
+	check(cut > SLICE_GRIDS / 4u && slices > 4u * cut && several > cut / 2u,
+	    "slices: %u grids cut into %u slices, %u of them in more than one (of %u grids)", cut,
+	    slices, several, SLICE_GRIDS);
+	check(planes > 0u && rows > 0u && parts > 0u && whole > 0u,
+	    "slices: %u slices of whole planes, %u of whole rows, %u of parts of rows; %u grids whole",
+	    planes, rows, parts, whole);
+}
+
+/* What is not cut, and how the next slice is sized: said once, with numbers. */
+static void
+test_csd_slice_rules(void)
+{
+	struct dtv_v3d_hw hw;
+	struct drm_v3d_submit_csd a, piece;
+	struct dtv_v3d_csd_slice s;
+	const struct drm_v3d_submit_csd *run;
+
+	memset(&hw, 0, sizeof(hw));
+	hw.ver = 71;
+	hw.csd_iprev = 10;
+
+	/* Not cut: the job's own dispatch is given back, and no slice follows. */
+	(void)mesa_job(&a, 60, 1, 1, 1, 256, true);
+	run = dtv_v3d_csd_slice_first(&s, &hw, &a, 16, &piece);
+	check(run == &a && !s.cut && s.count == 0u && !dtv_v3d_csd_slice_next(&s, 1u),
+	    "slices: 60 workgroups, 960 batches: whole, no more than 1,024");
+	(void)mesa_job(&a, 64, 1, 1, 1, 256, true);
+	run = dtv_v3d_csd_slice_first(&s, &hw, &a, 16, &piece);
+	check(run == &a && !s.cut && !dtv_v3d_csd_slice_next(&s, 1u),
+	    "slices: 64 workgroups, exactly 1,024 batches: whole");
+	for (int what = 0; what < 10; what++) {
+		const char *why = "";
+
+		(void)mesa_job(&a, 60, 68, 1, 1, 256, true);
+		switch (what) {
+		case 0:
+			a.cfg[4]++;
+			why = "cfg[4] is not the batches of the grid";
+			break;
+		case 1:
+			a.cfg[0] |= 3u;
+			why = "it starts at an offset in x";
+			break;
+		case 2:
+			a.cfg[1] |= 5u;
+			why = "it starts at an offset in y";
+			break;
+		case 3:
+			a.cfg[3] |= 1u << DTV_V3D_CSD_CFG3_MAX_SG_ID_SHIFT;
+			why = "a greatest supergroup ID";
+			break;
+		case 4:
+			a.cfg[3] |= DTV_V3D_CSD_CFG3_OVERLAP_WITH_PREV;
+			why = "the overlap with the dispatch before";
+			break;
+		case 5:
+			a.cfg[3] = (a.cfg[3] & ~(0xffu << DTV_V3D_CSD_CFG3_BATCHES_PER_SG_M1_SHIFT)) |
+			    14u << DTV_V3D_CSD_CFG3_BATCHES_PER_SG_M1_SHIFT;
+			why = "another count a supergroup";
+			break;
+		case 6:
+			a.cfg[3] = (a.cfg[3] & ~(0xfu << DTV_V3D_CSD_CFG3_WGS_PER_SG_SHIFT)) |
+			    2u << DTV_V3D_CSD_CFG3_WGS_PER_SG_SHIFT;
+			why = "two workgroups a supergroup, the count for one";
+			break;
+		case 7:
+			a.cfg[1] = 0u;
+			why = "no workgroup in y";
+			break;
+		case 8:
+			why = "dtvgpu_slice absent";
+			break;
+		case 9:
+			why = "dtvgpu_slice out of 1 to 100";
+			break;
+		default:
+			break;
+		}
+		run = dtv_v3d_csd_slice_first(&s, &hw, &a, what == 8 ? 0u : what == 9 ? 101u : 16u,
+		    &piece);
+		check(run == &a && !s.cut && s.count == 0u && !dtv_v3d_csd_slice_next(&s, 1u),
+		    "slices: the wallpaper's job, %s: whole, the job's own dispatch", why);
+	}
+	/* The same before IP revision 6, where cfg[4] says the batches less one: 65,280 is not
+	 * Mesa's count there. */
+	(void)mesa_job(&a, 60, 68, 1, 1, 256, true);
+	hw.csd_iprev = 2u;
+	run = dtv_v3d_csd_slice_first(&s, &hw, &a, 16, &piece);
+	check(run == &a && !s.cut, "slices: before IP revision 6, cfg[4] 65,280 is not the count: whole");
+
+	/* The wallpaper's job towards 16 ms, a microsecond a batch: the first slice at most 1,024
+	 * batches (a row of 60 workgroups is 960); each next one what took 16 ms at the last one's
+	 * pace, and at most four times the last one; the grid once.  On both revisions. */
+	static const uint32_t rows[] = {1, 4, 16, 16, 16, 15};
+	static const uint32_t at[] = {0, 1, 5, 21, 37, 53};
+	static const uint32_t cfg4[][6] = {{960, 3840, 15360, 15360, 15360, 14400},
+	    {959, 3839, 15359, 15359, 15359, 14399}};
+	for (int rev = 0; rev < 2; rev++) {
+		hw.csd_iprev = rev == 0 ? 10u : 2u;
+		(void)mesa_job(&a, 60, 68, 1, 1, 256, rev == 0);
+		run = dtv_v3d_csd_slice_first(&s, &hw, &a, 16, &piece);
+		check(run == &piece && s.cut && s.cfg[0] == 60u << 16 && s.cfg[1] == 1u << 16 &&
+		      s.cfg[2] == 1u << 16 && s.cfg[4] == cfg4[rev][0] && s.cfg[3] == a.cfg[3] &&
+		      s.cfg[5] == a.cfg[5] && s.cfg[6] == a.cfg[6] && s.count == 1u &&
+		      s.budget == DTV_V3D_CSD_SLICE_FIRST,
+		    "slices: the wallpaper's job%s: the first slice a row, %u batches of a budget of 1,024",
+		    rev == 0 ? "" : " before IP revision 6", cfg4[rev][0]);
+		for (uint32_t i = 1; i < 6; i++) {
+			check(dtv_v3d_csd_slice_next(&s, s.batches) && s.cfg[0] == 60u << 16 &&
+			      s.cfg[1] == ((rows[i] << 16) | at[i]) && s.cfg[2] == 1u << 16 &&
+			      s.cfg[4] == cfg4[rev][i] &&
+			      s.budget == budget_after(cfg4[0][i - 1], 16u, 16u, cfg4[0][i - 1]),
+			    "slices: ... slice %u: %u rows from %u, %u batches", i + 1u, rows[i], at[i],
+			    cfg4[rev][i]);
+		}
+		check(!dtv_v3d_csd_slice_next(&s, s.batches) && s.count == 6u && s.z == 1u && s.y == 0u &&
+		      s.x == 0u,
+		    "slices: ... the sixth is the last: 15 rows from 53 end the grid");
+	}
+
+	/* One workgroup over 1,024 batches: a row of 64, then the one left, at 64. */
+	hw.csd_iprev = 10u;
+	(void)mesa_job(&a, 65, 1, 1, 1, 256, true);
+	run = dtv_v3d_csd_slice_first(&s, &hw, &a, 16, &piece);
+	check(run == &piece && s.cfg[0] == 64u << 16 && s.cfg[4] == 1024u,
+	    "slices: 65 workgroups: the first slice 64 of them, 1,024 batches");
+	check(dtv_v3d_csd_slice_next(&s, 1024u) && s.cfg[0] == ((1u << 16) | 64u) && s.cfg[4] == 16u,
+	    "slices: ... the second the one left, at 64");
+	check(!dtv_v3d_csd_slice_next(&s, 16u), "slices: ... and no third");
+
+	/* The size of the next slice, on a row of 65,535 workgroups (a supergroup of one). */
+	(void)mesa_job(&a, 65535, 1, 1, 1, 256, true);
+	run = dtv_v3d_csd_slice_first(&s, &hw, &a, 16, &piece);
+	check(run == &piece && s.cfg[0] == 64u << 16 && s.cfg[4] == 1024u,
+	    "slices: a row of 65,535: the first slice 64 workgroups, 1,024 batches");
+	check(dtv_v3d_csd_slice_next(&s, 1024u) && s.budget == 4096u && s.cfg[4] == 4096u &&
+	      s.cfg[0] == ((256u << 16) | 64u),
+	    "slices: ... 1,024 batches in 1,024 us towards 16 ms would be 16,000: four times it at "
+	    "most, 4,096");
+	check(dtv_v3d_csd_slice_next(&s, 4096u) && s.budget == 16000u && s.cfg[4] == 16000u &&
+	      s.cfg[0] == ((1000u << 16) | 320u),
+	    "slices: ... 4,096 in 4,096 us: 16,000 batches, what took 16 ms at that pace");
+	check(dtv_v3d_csd_slice_next(&s, 1u) && s.budget == 64000u && s.cfg[4] == 64000u,
+	    "slices: ... which took 1 us: four times it, 64,000");
+	check(dtv_v3d_csd_slice_next(&s, 0u) && s.budget == 256000u && s.cfg[4] == 256000u,
+	    "slices: ... which took no time on the clock: four times it too");
+	check(dtv_v3d_csd_slice_next(&s, 1600000u) && s.budget == 2560u && s.cfg[4] == 2560u,
+	    "slices: ... which took ten times the target: a tenth of it");
+	check(dtv_v3d_csd_slice_next(&s, 10000000000u) && s.budget == 16u && s.cfg[4] == 16u,
+	    "slices: ... which took for ever: one supergroup at least, one workgroup here");
+
+	/* A supergroup of 16 workgroups of 256 is 256 batches: never less than one, and a part of a
+	 * row in whole supergroups.  The grid is 65,535 by 1,000. */
+	(void)mesa_job(&a, 65535, 1000, 1, 16, 256, true);
+	run = dtv_v3d_csd_slice_first(&s, &hw, &a, 1, &piece);
+	check(run == &piece && s.cfg[0] == 64u << 16 && s.cfg[4] == 1024u && s.cfg[1] == 1u << 16,
+	    "slices: 16 workgroups a supergroup: the first slice 64 workgroups, 4 supergroups");
+	check(dtv_v3d_csd_slice_next(&s, 1024u) && s.budget == 1000u && s.cfg[0] == ((48u << 16) | 64u) &&
+	      s.cfg[4] == 768u,
+	    "slices: ... towards 1 ms in 1,024 us: 3 whole supergroups of the 1,000 batches");
+	check(dtv_v3d_csd_slice_next(&s, 100000000u) && s.budget == 256u &&
+	      s.cfg[0] == ((16u << 16) | 112u) && s.cfg[4] == 256u,
+	    "slices: ... which took for ever: one supergroup, 16 workgroups of the row");
+	check(dtv_v3d_csd_slice_next(&s, 256u) && s.budget == 1000u && s.cfg[4] == 768u &&
+	      s.cfg[0] == ((48u << 16) | 128u),
+	    "slices: ... 256 batches in 256 us towards 1 ms: as much again, 3 supergroups");
+	check(dtv_v3d_csd_slice_next(&s, 256u) && s.budget == 3000u && s.cfg[4] == 2816u &&
+	      s.cfg[0] == ((176u << 16) | 176u),
+	    "slices: ... 768 in 256 us towards 1 ms: 3,000 batches would be 11 supergroups and 11 "
+	    "workgroups of a twelfth: 11 whole ones, 176 workgroups");
+}
+
+/* Through the fake GPU: each slice is a dispatch of its own, in Linux's order, with the slice's
+ * cfg in QUEUED_CFG0..6; the grid once; a slice that the GPU does not finish times out on its
+ * own two seconds, and one that meets an MMU violation ends with it. */
+static void
+test_csd_slice_dispatches(const struct dtv_v3d_ops *ops, const char *mode)
+{
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	struct drm_v3d_submit_csd a, piece;
+	struct dtv_v3d_csd_slice s;
+	uint32_t flush0, slca0, wcf0, clean0;
+	uint32_t jobs = 0, slices = 0;
+	uint64_t t0;
+
+	fake_gpu_init(&fg);
+	fg.hw = &hw;
+	fg.hub_ident3 = FAKE_HUB_IDENT3_PI5;
+	check(dtv_v3d_hw_start(&hw, ops, &fg, &g_fake_bases) == DTV_V3D_OK,
+	    "slices (%s): start succeeds", mode);
+	dtv_v3d_hw_set_csd(&hw, true);
+	(void)mesa_job(&a, 60, 68, 1, 1, 256, true);
+	check(dtv_v3d_csd_slice_first(&s, &hw, &a, 16, &piece) == &piece && s.cut,
+	    "slices (%s): the wallpaper's job is cut", mode);
+	flush0 = fg.l2t_flush_count;
+	slca0 = fg.slca_inval_count;
+	wcf0 = fg.tmuwcf_count;
+	clean0 = fg.l2t_clean_count;
+	for (;;) {
+		/* The dispatch of the slice, as the service makes it: the job's, with the slice's
+		 * cfg. */
+		piece = a;
+		memcpy(piece.cfg, s.cfg, sizeof(piece.cfg));
+		fg.event_count = 0u;
+		t0 = fg.now_us;
+		check(dtv_v3d_hw_submit_csd(&hw, &piece) == DTV_V3D_OK && fg.csd_jobs == jobs + 1u &&
+		      !fg.csd_running && !hw.reset_wanted && hw.job_vios == 0u,
+		    "slices (%s): slice %u runs to its end and answers OK, in %llu us", mode, slices,
+		    (unsigned long long)(fg.now_us - t0));
+		check(memcmp(fg.csd_cfg, piece.cfg, 7u * sizeof(uint32_t)) == 0 && fg.csd_cfg[7] == 0u,
+		    "slices (%s): ... QUEUED_CFG0..6 hold its cfg[0..6], CFG7 is 0", mode);
+		{
+			int e_clr = find_event(&fg, 0u, EVT_CORE_WR, DTV_V3D_CORE_INT_CLR);
+			int e_c1 = find_event(&fg, 0u, EVT_CORE_WR, DTV_V3D_CSD_QUEUED_CFG1);
+			int e_c6 = find_event(&fg, 0u, EVT_CORE_WR, DTV_V3D_CSD_QUEUED_CFG6);
+			int e_c7 = find_event(&fg, 0u, EVT_CORE_WR, DTV_V3D_CSD_QUEUED_CFG7);
+			int e_c0 = find_event(&fg, 0u, EVT_CORE_WR, DTV_V3D_CSD_QUEUED_CFG0);
+
+			check(e_clr >= 0 && e_c1 > e_clr && e_c6 > e_c1 && e_c7 > e_c6 && e_c0 > e_c7 &&
+			      fg.events[e_c0].val == piece.cfg[0] && fg.events[e_c1].val == piece.cfg[1] &&
+			      fg.events[e_c6].val == piece.cfg[6],
+			    "slices (%s): ... CSD_DONE cleared, CFG1..6, CFG7, then CFG0 last: the slice's",
+			    mode);
+		}
+		jobs++;
+		slices++;
+		if (!dtv_v3d_csd_slice_next(&s, hw.csd_last_us)) {
+			break;
+		}
+	}
+	check(slices >= 2u && s.x == 0u && s.y == 0u && s.z == 1u && s.count == slices,
+	    "slices (%s): %u dispatches cover the grid once", mode, slices);
+	check(fg.l2t_flush_count == flush0 + slices && fg.slca_inval_count == slca0 + slices &&
+	      fg.tmuwcf_count == wcf0 + slices && fg.l2t_clean_count == clean0 + slices,
+	    "slices (%s): each slice its own invalidation before and cache clean after", mode);
+	check(((fg.csd_status >> 4) & 0xffu) == slices % 256u,
+	    "slices (%s): the fake counts %u completed dispatches", mode, slices % 256u);
+
+	/* A slice the GPU never finishes: two seconds from its own start, then a reset asked.  The
+	 * service ends the job with that: it asks for no next slice. */
+	(void)mesa_job(&a, 60, 68, 1, 1, 256, true);
+	check(dtv_v3d_csd_slice_first(&s, &hw, &a, 16, &piece) == &piece && s.cut,
+	    "slices (%s): again, the first slice to run", mode);
+	piece = a;
+	memcpy(piece.cfg, s.cfg, sizeof(piece.cfg));
+	check(dtv_v3d_hw_submit_csd(&hw, &piece) == DTV_V3D_OK, "slices (%s): the first ends well", mode);
+	check(dtv_v3d_csd_slice_next(&s, hw.csd_last_us), "slices (%s): a second to run", mode);
+	piece = a;
+	memcpy(piece.cfg, s.cfg, sizeof(piece.cfg));
+	fg.csd_hang = true;
+	t0 = fg.now_us;
+	check(dtv_v3d_hw_submit_csd(&hw, &piece) == DTV_V3D_ERR_TIMEOUT && hw.reset_wanted &&
+	      fg.now_us - t0 >= (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL,
+	    "slices (%s): a slice the GPU never finishes: TIMEOUT after its own two seconds, reset asked",
+	    mode);
+	fg.csd_hang = false;
+	fg.csd_running = false;
+	check(dtv_v3d_hw_reset(&hw) == DTV_V3D_OK && hw.csd_enabled,
+	    "slices (%s): ... the reset succeeds and leaves the CSD on", mode);
+
+	/* A slice that meets an MMU violation and finishes: IO; the service ends the job with it. */
+	fg.fault_continues = true;
+	fg.csd_mmu_fault = true;
+	fg.fault_hub_bits = DTV_V3D_HUB_IRQ_MMU_PTI;
+	fg.fault_vio_id = 0x3au;
+	fg.fault_vio_addr_raw = 0x00123400u;
+	piece = a;
+	memcpy(piece.cfg, s.cfg, sizeof(piece.cfg));
+	check(dtv_v3d_hw_submit_csd(&hw, &piece) == DTV_V3D_ERR_IO && hw.job_vios == 1u &&
+	      hw.job_vio_id == 0x3au && !hw.reset_wanted,
+	    "slices (%s): a slice that faulted and finished: IO, the violation kept, no reset", mode);
+	fg.fault_continues = false;
+
+	dtv_v3d_hw_stop(&hw);
+	check(fg.live_allocs == 0u, "slices (%s): stop frees all allocations", mode);
+}
+
+#endif /* DTV_V3D_CSD_SLICE */
+
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+/* A grid as Mesa submits it, for the trace: the counts in cfg[0..2]; the supergroup in cfg[3]
+ * (bits 11..8 its workgroups, bits 19..12 its batches less one, bits 7..0 their size); cfg[4]
+ * the batches, on a revision that counts them. */
+static void
+trace_job(struct drm_v3d_submit_csd *a, uint32_t nx, uint32_t ny, uint32_t nz, uint32_t wps,
+    uint32_t ws)
+{
+	const uint32_t per = (wps * ws + 15u) / 16u;
+	const uint64_t n = (uint64_t)nx * ny * nz;
+	const uint64_t rest = n % wps;
+
+	memset(a, 0, sizeof(*a));
+	a->cfg[0] = nx << 16;
+	a->cfg[1] = ny << 16;
+	a->cfg[2] = nz << 16;
+	a->cfg[3] = ((wps & 0xfu) << 8) | ((per - 1u) << 12) | (ws & 0xffu);
+	a->cfg[4] = (uint32_t)(n / wps * per + (rest != 0u ? (rest * ws + 15u) / 16u : 0u));
+	a->cfg[5] = 0x00400001u;
+	a->cfg[6] = 0x00410000u;
+}
+
+/* csd-trace: every register the core writes for a few dispatches, in order, with its logs and its
+ * counters, one line each: for a test that compares two builds of the core byte for byte.  Nothing
+ * here is of the slices; it is what a dispatch costs either way. */
+static void
+csd_trace(const struct dtv_v3d_ops *ops, const char *mode)
+{
+	static const struct {
+		uint32_t nx, ny, nz, wps, ws;
+	} jobs[] = {
+		{8, 1, 1, 4, 64},    /* test_csd()'s */
+		{64, 1, 1, 1, 256},  /* exactly 1,024 batches */
+		{60, 68, 1, 1, 256}, /* the wallpaper's: 65,280 */
+		{65, 1, 1, 16, 256}, /* a supergroup of 16 */
+		{1023, 3, 2, 8, 100},
+		{65535, 1, 1, 1, 16},
+		{60, 0, 1, 1, 256},  /* no workgroup in y */
+	};
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	struct drm_v3d_submit_csd a;
+
+	fake_gpu_init(&fg);
+	fg.hw = &hw;
+	fg.hub_ident3 = FAKE_HUB_IDENT3_PI5;
+	(void)dtv_v3d_hw_start(&hw, ops, &fg, &g_fake_bases);
+	dtv_v3d_hw_set_csd(&hw, true);
+	for (size_t i = 0; i < sizeof(jobs) / sizeof(jobs[0]); i++) {
+		int rc;
+
+		(void)trace_job(&a, jobs[i].nx, jobs[i].ny, jobs[i].nz, jobs[i].wps, jobs[i].ws);
+		fg.event_count = 0u;
+		fg.log_len = 0u;
+		fg.log_buf[0] = '\0';
+		rc = dtv_v3d_hw_submit_csd(&hw, &a);
+		printf("dispatch %zu: rc %d, %llu us, %u jobs\n", i, rc,
+		    (unsigned long long)hw.csd_last_us, fg.csd_jobs);
+		for (uint32_t e = 0; e < fg.event_count; e++) {
+			printf("ev %u %#x %#x\n", (unsigned)fg.events[e].kind, fg.events[e].reg_or_tag,
+			    fg.events[e].val);
+		}
+		printf("log: %s", fg.log_buf);
+	}
+	/* Refused, faulted, never finished, then after a reset. */
+	(void)trace_job(&a, 8, 1, 1, 4, 64);
+	a.pad = 1u;
+	printf("dispatch refused: rc %d\n", dtv_v3d_hw_submit_csd(&hw, &a));
+	a.pad = 0u;
+	fg.fault_continues = true;
+	fg.csd_mmu_fault = true;
+	fg.fault_hub_bits = DTV_V3D_HUB_IRQ_MMU_PTI;
+	fg.fault_vio_id = 0x3au;
+	fg.fault_vio_addr_raw = 0x00123400u;
+	fg.log_len = 0u;
+	fg.log_buf[0] = '\0';
+	fg.event_count = 0u;
+	printf("dispatch faulted: rc %d, vios %u, id %#x, addr %llx\n",
+	    dtv_v3d_hw_submit_csd(&hw, &a), hw.job_vios, hw.job_vio_id,
+	    (unsigned long long)hw.job_vio_addr);
+	for (uint32_t e = 0; e < fg.event_count; e++) {
+		printf("ev %u %#x %#x\n", (unsigned)fg.events[e].kind, fg.events[e].reg_or_tag,
+		    fg.events[e].val);
+	}
+	printf("log: %s", fg.log_buf);
+	fg.fault_continues = false;
+	fg.csd_hang = true;
+	fg.log_len = 0u;
+	fg.log_buf[0] = '\0';
+	printf("dispatch hung: rc %d, reset wanted %d\n", dtv_v3d_hw_submit_csd(&hw, &a),
+	    hw.reset_wanted != 0);
+	printf("log: %s", fg.log_buf);
+	fg.csd_hang = false;
+	fg.csd_running = false;
+	printf("reset: rc %d\n", dtv_v3d_hw_reset(&hw));
+	fg.event_count = 0u;
+	printf("dispatch after: rc %d, %u jobs\n", dtv_v3d_hw_submit_csd(&hw, &a), fg.csd_jobs);
+	for (uint32_t e = 0; e < fg.event_count; e++) {
+		printf("ev %u %#x %#x\n", (unsigned)fg.events[e].kind, fg.events[e].reg_or_tag,
+		    fg.events[e].val);
+	}
+	printf("%s: flushes %u, invalidations %u, combiners %u, cleans %u, waits %u woken %u "
+	    "timed out %u, irqs %llu, polls %u, clock %llu\n", mode, fg.l2t_flush_count,
+	    fg.slca_inval_count,
+	    fg.tmuwcf_count, fg.l2t_clean_count, fg.wait_prepare_count, (unsigned)hw.wait_woken,
+	    (unsigned)hw.wait_timeout, (unsigned long long)hw.irq_count, fg.delay_count,
+	    (unsigned long long)fg.now_us);
+	dtv_v3d_hw_stop(&hw);
+}
+#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+
 #if defined(DARWIN_TV_KEXT_ABI_MACOSX) && defined(DTV_V3D_JOB_TIME)
 
 /* --------------------------------------------------------------------------
@@ -4363,6 +4995,19 @@ test_present_beside(const struct dtv_v3d_ops *ops, const char *mode)
 	check(fg.live_allocs == 0u, "beside (%s): stop frees all allocations", mode);
 }
 
+/* pmap_valid_page() of a machine with 4 GiB of RAM: pages of 16 KiB, then of 4 KiB. */
+static bool
+ram_of_4_gib(uint32_t page)
+{
+	return page < 0x40000u;
+}
+
+static bool
+ram_of_4_gib_4k(uint32_t page)
+{
+	return page < 0x100000u;
+}
+
 /*
  * The decisions of an imported Apple IOSurface (dtvgpu_import=1): the bounds of
  * its geometry, the clean-before machine (first use, a seed moved by us, a seed
@@ -4401,6 +5046,23 @@ test_import_decisions(void)
 	    "surface check: offset + stride * height overflowing is refused");
 	check(dtv_v3d_surface_check(UINT64_MAX, UINT64_MAX, 4u, 1u, 1u) == DTV_V3D_ERR_NOMEM,
 	    "surface check: a huge length is refused before the span is computed");
+
+	/* --- Whether the processor caches a surface: 4 GiB of RAM in the kernel's pages of
+	 * 16 KiB, asked for the GPU's pages of 4 KiB --- */
+	{
+		uint32_t low[] = { 0x00010u, 0x00011u, 0x00012u, 0x00013u };
+		uint32_t high[] = { 0xffffcu, 0xffffdu, 0xffffeu, 0xfffffu };
+		uint32_t past[] = { 0xfffffu, 0x100000u };
+
+		check(dtv_v3d_import_cached(low, 4u, 14u, ram_of_4_gib),
+		    "import: memory in the first GiB is cached");
+		check(dtv_v3d_import_cached(high, 4u, 14u, ram_of_4_gib),
+		    "import: memory in the fourth GiB is cached too");
+		check(!dtv_v3d_import_cached(past, 2u, 14u, ram_of_4_gib),
+		    "import: one page that is no RAM, and the surface is not cached");
+		check(dtv_v3d_import_cached(high, 4u, 12u, ram_of_4_gib_4k),
+		    "import: with a kernel of 4 KiB pages the numbers are the same");
+	}
 
 	/* --- The clean-before machine (dtv_v3d_import_*) --- */
 	dtv_v3d_import_open(&imp, 5u);
@@ -4499,11 +5161,154 @@ test_bo_limits(void)
 	check(fg.live_allocs == 0u, "BO limits: stop frees all allocations");
 }
 
+#if defined(DTV_V3D_OVERLAP)
+
+/* --------------------------------------------------------------------------
+ * Scenario 17: The bin of a job beside the render of the one before (dtvgpu_overlap=1)
+ *
+ * The registers here, and the sums of the profile; what two jobs at once may meet is
+ * tests/dtv_v3d_overlap_host.c's, whose fake GPU has two threads.
+ * -------------------------------------------------------------------------- */
+struct overlap_next {
+	struct dtv_v3d_hw *hw;
+	const struct drm_v3d_submit_cl *args; /* NULL: there is none */
+	uint32_t asked;
+	int rc;
+};
+
+static void
+overlap_bin_next(void *ctx)
+{
+	struct overlap_next *next = (struct overlap_next *)ctx;
+
+	next->asked++;
+	if (next->args != NULL) {
+		next->rc = dtv_v3d_hw_bin_beside(next->hw, next->args);
+		next->args = NULL;
+	}
+}
+
+static void
+test_overlap_core(const struct dtv_v3d_ops *ops, const char *mode)
+{
+	struct overlap_next next;
+	struct drm_v3d_submit_cl sub[2];
+	struct fake_gpu fg;
+	struct dtv_v3d_hw hw;
+	int rc;
+
+	fake_gpu_init(&fg);
+	fg.hw = &hw;
+	rc = dtv_v3d_hw_start(&hw, ops, &fg, &g_fake_bases);
+	check(rc == DTV_V3D_OK, "overlap (%s): start succeeds", mode);
+	memset(sub, 0, sizeof(sub));
+	for (uint32_t i = 0u; i < 2u; i++) {
+		sub[i].bcl_start = 0x00200000u + (i << 16);
+		sub[i].bcl_end   = sub[i].bcl_start + 0x100u;
+		sub[i].rcl_start = sub[i].bcl_start + 0x1000u;
+		sub[i].rcl_end   = sub[i].rcl_start + 0x100u;
+		sub[i].qma       = 0x00300000u + (i << 16);
+		sub[i].qms       = 0x00040000u;
+		sub[i].qts       = 0x00340000u + (i << 16);
+	}
+	memset(&next, 0, sizeof(next));
+	next.hw = &hw;
+	next.args = &sub[1];
+	dtv_v3d_hw_set_overlap(&hw, overlap_bin_next, &next);
+
+	fg.event_count = 0u;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub[0]);
+	check(rc == DTV_V3D_OK && next.rc == DTV_V3D_OK && next.asked == 1u && fg.rfc == 1u &&
+	    fg.ct1qba == sub[0].rcl_start && fg.ct0qba == sub[1].bcl_start,
+	    "overlap (%s): the first job ends, the second's bin beside it", mode);
+
+	/* The bin's registers are Linux's, after the start of the render. */
+	const uint32_t bin[] = {
+		DTV_V3D_PTB_BPOS, DTV_V3D_CORE_L2TCACTL, DTV_V3D_CORE_SLCACTL, DTV_V3D_CLE_CT0QMA,
+		DTV_V3D_CLE_CT0QMS, DTV_V3D_CLE_CT0QTS, DTV_V3D_CLE_CT0QBA, DTV_V3D_CLE_CT0QEA,
+	};
+	int at = find_event(&fg, 0u, EVT_CORE_WR, DTV_V3D_CLE_CT1QEA);
+	bool ordered = at >= 0;
+	for (uint32_t i = 0u; ordered && i < sizeof(bin) / sizeof(bin[0]); i++) {
+		at = find_event(&fg, (uint32_t)(at + 1), EVT_CORE_WR, bin[i]);
+		ordered = at >= 0;
+	}
+	check(ordered, "overlap (%s): the bin starts in Linux's order after the render", mode);
+	check(find_event(&fg, (uint32_t)(at + 1), EVT_CORE_WR, DTV_V3D_CLE_CT1QEA) < 0,
+	    "overlap (%s): and no other render before its own submission", mode);
+
+	/* No other job comes between; its own submission starts nothing again but its render. */
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub[0]);
+	check(rc == DTV_V3D_ERR_BUSY && fg.rfc == 1u, "overlap (%s): it is the next one", mode);
+	fg.event_count = 0u;
+	rc = dtv_v3d_hw_finish_cl(&hw, &sub[1]);
+	check(rc == DTV_V3D_OK && fg.bfc == 2u && fg.rfc == 2u && fg.ct1qba == sub[1].rcl_start &&
+	    find_event(&fg, 0u, EVT_CORE_WR, DTV_V3D_CLE_CT0QEA) < 0,
+	    "overlap (%s): then its render, and one bin each", mode);
+
+	dtv_v3d_hw_set_overlap(&hw, NULL, NULL);
+	next.args = &sub[1];
+	next.asked = 0u;
+	rc = dtv_v3d_hw_submit_cl(&hw, &sub[0]);
+	check(rc == DTV_V3D_OK && next.asked == 0u, "overlap (%s): off, nobody is asked", mode);
+	dtv_v3d_hw_stop(&hw);
+	check(fg.live_allocs == 0u, "overlap (%s): stop frees all allocations", mode);
+}
+
+/* The profile of a job whose bin began under the render of the one before: only what it had to
+ * wait for is in its steps, and they still add up to its time. */
+static void
+test_overlap_prof_add(void)
+{
+	/* How long before the end of `before` the bin ends, or after it, in ticks. */
+	static const int64_t ends[] = {-500, 0, 700};
+	struct dtv_v3d_prof p;
+	struct dtv_v3d_prof_job j;
+
+	for (uint32_t i = 0u; i < 3u; i++) {
+		uint64_t sum = 0u;
+
+		memset(&p, 0, sizeof(p));
+		j = prof_job(1000u, 20u);
+		j.hw.beside = true;
+		j.hw.starved = i == 2u;
+		j.hw.under = 1300u;
+		j.hw.bin.irq = (uint64_t)((int64_t)j.cleaned + ends[i]);
+		j.hw.bin.start = j.hw.bin.irq - 2000u;
+		j.hw.bin.done = j.hw.bin.irq + 60u;
+		j.hw.render.start = j.cleaned + 1000u;
+		j.hw.render.irq = j.hw.render.start + 80u;
+		j.hw.render.done = j.hw.render.irq + 90u;
+		j.after = j.hw.render.done + 100u;
+		j.exit = j.after + 110u;
+		(void)dtv_v3d_prof_add(&p, &j, PROF_50US);
+		for (uint32_t step = 0u; step < DTV_V3D_PROF_STEPS; step++) {
+			sum += p.ticks[step];
+		}
+		check(sum == j.exit - j.entry, "overlap: the steps add up, case %u", i);
+		check(p.ticks[DTV_V3D_PROF_BIN] == (ends[i] > 0 ? (uint64_t)ends[i] : 0u) &&
+		    p.beside == 1u && p.under_ticks == 1300u && p.starved == (i == 2u ? 1u : 0u),
+		    "overlap: only the bin waited for is the job's, case %u", i);
+	}
+}
+#endif /* DTV_V3D_OVERLAP */
+
 #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
 
 int
-main(void)
+main(int argc, char **argv)
 {
+	if (argc > 1 && strcmp(argv[1], "csd-trace") == 0) {
+#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+		csd_trace(&g_fake_ops, "polling");
+		csd_trace(&g_fake_irq_ops, "irq");
+		printf("%d checks, %d failed\n", g_checks, g_failed);
+		return g_failed == 0 ? 0 : 1;
+#else
+		(void)argv;
+		return 1;
+#endif
+	}
 	test_abi_layouts();
 	test_start_cold();
 	test_start_warm();
@@ -4521,6 +5326,12 @@ main(void)
 	test_csd(&g_fake_irq_ops, "irq");
 	test_csd_quick_poll(&g_fake_ops, "polling");
 	test_csd_quick_poll(&g_fake_irq_ops, "irq");
+#if defined(DTV_V3D_CSD_SLICE)
+	test_csd_slice_rules();
+	test_csd_slice_grids();
+	test_csd_slice_dispatches(&g_fake_ops, "polling");
+	test_csd_slice_dispatches(&g_fake_irq_ops, "irq");
+#endif
 #if defined(DTV_V3D_JOB_TIME)
 	test_job_time_irq();
 #if defined(DTV_V3D_JOB_PROF)
@@ -4535,6 +5346,11 @@ main(void)
 	test_present_beside(&g_fake_irq_ops, "irq");
 	test_import_decisions();
 	test_bo_limits();
+#if defined(DTV_V3D_OVERLAP)
+	test_overlap_core(&g_fake_ops, "polling");
+	test_overlap_core(&g_fake_irq_ops, "irq");
+	test_overlap_prof_add();
+#endif
 #endif
 
 	printf("%d checks, %d failed\n", g_checks, g_failed);

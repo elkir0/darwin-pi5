@@ -939,6 +939,243 @@ static void test_after_the_keys(void)
 	dtv_wpa2_reset(&x.s);
 }
 
+/*
+ * Delayed key installation (Project Malum, commit 0f63300, MIT): keys wait 150 ms after M4
+ * leaves; M3 repeated 1, 3 and 10 times before, during and after the wait (with the same and
+ * higher replay counters) is answered, starts the wait over (600 ms in all at most), and never
+ * installs a pairwise or group key twice.
+ */
+static void test_key_delay_and_repeats(void)
+{
+	static const unsigned counts[] = {1u, 3u, 10u};
+	struct dtv_wpa2_keys keys;
+
+	printf("== key delay: 150 ms wait, exact deadline, and M3 repeated 1, 3 and 10 times\n");
+
+	/* M3 before M1 (before the wait): ignored, nothing staged. */
+	{
+		struct session x;
+		struct dtv_wpa2_result res;
+		uint8_t pmk[32], aa[6] = {0x00, 0x0f, 0x66, 0x11, 0x22, 0x33};
+		uint8_t spa[6] = {0x00, 0x10, 0x11, 0x22, 0x33, 0x44};
+		uint8_t m3[512];
+		uint32_t m3_len;
+
+		memset(&x, 0, sizeof(x));
+		sup_init(&x.s, &x.rnd);
+		for (unsigned i = 0; i < 32u; i++) pmk[i] = (uint8_t)(i * 5u + 1u);
+		ap_init(&x.ap, pmk, aa, spa, k_test_rsn, sizeof(k_test_rsn));
+		ap_derive_ptk(&x.ap, x.s.snonce);
+		m3_len = ap_build_m3(&x.ap, m3);
+		CHECK(give(&x, m3, m3_len, &res) == DTV_WPA2_NONE);
+		CHECK(res.reply_len == 0u);
+		CHECK(!dtv_wpa2_keys_pending(&x.s));
+		CHECK(dtv_wpa2_keys_deadline(&x.s) == 0u);
+		CHECK(!dtv_wpa2_keys_tick(&x.s, 1000000u, &keys));
+		dtv_wpa2_reset(&x.s);
+	}
+
+	/* Exact 150 ms deadline starting at t = 0 and at a non-zero t0. */
+	{
+		static const uint64_t starts[] = {0u, 1000u};
+
+		for (unsigned si = 0; si < 2u; si++) {
+			struct session x;
+			struct dtv_wpa2_result res;
+			uint64_t t0 = starts[si];
+
+			session_begin(&x);
+			x.m3_len = ap_build_m3(&x.ap, x.m3);
+			CHECK(give(&x, x.m3, x.m3_len, &res) == DTV_WPA2_INSTALL_PAIRWISE);
+			CHECK(ap_verify_mic(&x.ap, res.reply, res.reply_len));
+			CHECK(dtv_wpa2_schedule_keys(&x.s, &res, t0));
+			CHECK(dtv_wpa2_keys_pending(&x.s));
+			CHECK(dtv_wpa2_keys_deadline(&x.s) == t0 + DTV_WPA2_KEY_DELAY_US);
+			/* Before the deadline: nothing released. */
+			CHECK(!dtv_wpa2_keys_tick(&x.s, t0, &keys));
+			CHECK(!dtv_wpa2_keys_tick(&x.s, t0 + 100000u, &keys));
+			CHECK(!dtv_wpa2_keys_tick(&x.s, t0 + DTV_WPA2_KEY_DELAY_US - 1u, &keys));
+			CHECK(!keys.have_tk && !keys.have_gtk);
+			/* At the exact deadline: TK and GTK released once. */
+			CHECK(dtv_wpa2_keys_tick(&x.s, t0 + DTV_WPA2_KEY_DELAY_US, &keys));
+			CHECK(keys.have_tk && keys.have_gtk);
+			CHECK(memcmp(keys.tk, x.ap.ptk + 32, 16) == 0);
+			CHECK(memcmp(keys.gtk, x.ap.gtk, 16) == 0);
+			CHECK(!dtv_wpa2_keys_pending(&x.s));
+			CHECK(dtv_wpa2_keys_deadline(&x.s) == 0u);
+			/* Never released a second time. */
+			CHECK(!dtv_wpa2_keys_tick(&x.s, t0 + DTV_WPA2_KEY_DELAY_US + 1u, &keys));
+			/* Defense-in-depth: scheduling the already-installed TK again is refused. */
+			CHECK(!dtv_wpa2_schedule_keys(&x.s, &res, t0 + 500000u));
+			CHECK(!dtv_wpa2_keys_pending(&x.s));
+			dtv_wpa2_keys_wipe(&keys);
+			dtv_wpa2_result_wipe(&res);
+			dtv_wpa2_reset(&x.s);
+		}
+	}
+
+	/* M3 repeated 1, 3, and 10 times during AND after the wait, with same and higher replay
+	 * counters. */
+	for (unsigned ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+		unsigned rep = counts[ci];
+		struct session x;
+		struct dtv_wpa2_result res;
+		uint64_t t0 = 50000u;
+		uint64_t deadline = t0 + DTV_WPA2_KEY_DELAY_US;
+		uint8_t m3_rep[512];
+		uint32_t m3_rep_len;
+
+		session_begin(&x);
+		x.m3_len = ap_build_m3(&x.ap, x.m3);
+		CHECK(give(&x, x.m3, x.m3_len, &res) == DTV_WPA2_INSTALL_PAIRWISE);
+		CHECK(dtv_wpa2_schedule_keys(&x.s, &res, t0));
+		dtv_wpa2_result_wipe(&res);
+
+		/* During the wait: every repeat gets M4, and the keys wait 150 ms from it, but
+		 * never past 600 ms from the first (the 10th repeat asks for 1150). */
+		for (unsigned i = 0; i < rep; i++) {
+			uint64_t t = t0 + (uint64_t)(i + 1u) * 100000u;
+
+			if (t >= t0 + 600000u) t = t0 + 599000u + i;
+			const uint8_t *src;
+			uint32_t slen;
+
+			if ((i & 1u) == 0u) {
+				/* Same replay counter as previous M3. */
+				src = x.m3;
+				slen = x.m3_len;
+			} else {
+				/* Higher replay counter (AP increments on retransmit). */
+				m3_rep_len = ap_build_m3(&x.ap, m3_rep);
+				memcpy(x.m3, m3_rep, m3_rep_len);
+				x.m3_len = m3_rep_len;
+				src = x.m3;
+				slen = x.m3_len;
+			}
+			CHECK(give(&x, src, slen, &res) == DTV_WPA2_REPLY_ONLY);
+			CHECK(res.reply_len > 0u && res.key_index == 0u && !res.have_gtk);
+			CHECK(ap_verify_mic(&x.ap, res.reply, res.reply_len));
+			/* Reply echoes the incoming M3's replay counter. */
+			CHECK(memcmp(res.reply + 23, src + 23, 8) == 0);
+			dtv_wpa2_result_wipe(&res);
+			CHECK(dtv_wpa2_keys_deadline(&x.s) == deadline);
+			dtv_wpa2_keys_again(&x.s, t);
+			deadline = t + 150000u < t0 + 600000u ? t + 150000u : t0 + 600000u;
+			CHECK(dtv_wpa2_keys_pending(&x.s));
+			CHECK(dtv_wpa2_keys_deadline(&x.s) == deadline);
+			CHECK(!dtv_wpa2_keys_tick(&x.s, t, &keys));
+		}
+		/* 1 us before the deadline: still waiting; at the deadline: installed once. */
+		CHECK(!dtv_wpa2_keys_tick(&x.s, deadline - 1u, &keys));
+		CHECK(dtv_wpa2_keys_tick(&x.s, deadline, &keys));
+		CHECK(keys.have_tk && keys.have_gtk);
+		CHECK(memcmp(keys.tk, x.ap.ptk + 32, 16) == 0);
+		CHECK(memcmp(keys.gtk, x.ap.gtk, 16) == 0);
+		dtv_wpa2_keys_wipe(&keys);
+
+		/* After the wait: repeat 1, 3, 10 times with higher replay counters -> M4 only,
+		 * never reinstalled. */
+		for (unsigned i = 0; i < rep; i++) {
+			m3_rep_len = ap_build_m3(&x.ap, m3_rep);
+			CHECK(give(&x, m3_rep, m3_rep_len, &res) == DTV_WPA2_REPLY_ONLY);
+			CHECK(res.reply_len > 0u && res.key_index == 0u && !res.have_gtk);
+			CHECK(ap_verify_mic(&x.ap, res.reply, res.reply_len));
+			CHECK(memcmp(res.reply + 23, m3_rep + 23, 8) == 0);
+			dtv_wpa2_result_wipe(&res);
+			dtv_wpa2_keys_again(&x.s, deadline + 1u);
+			CHECK(!dtv_wpa2_keys_pending(&x.s) && dtv_wpa2_keys_deadline(&x.s) == 0u);
+			CHECK(!dtv_wpa2_keys_tick(&x.s, deadline + 500000u, &keys));
+		}
+
+		/* Lower replay counter after the wait: refused outright. */
+		x.ap.replay -= 2u;
+		m3_rep_len = ap_build_m3(&x.ap, m3_rep);
+		CHECK(give(&x, m3_rep, m3_rep_len, &res) == DTV_WPA2_NONE);
+		CHECK(res.reply_len == 0u);
+		dtv_wpa2_result_wipe(&res);
+		dtv_wpa2_reset(&x.s);
+	}
+}
+
+/*
+ * Disconnect or new join during the 150 ms wait forgets the pending keys and wipes them; a
+ * rekey with the same GTK installs only the new PTK and leaves the GTK untouched.
+ */
+static void test_key_delay_disconnect_and_rejoin(void)
+{
+	static const uint8_t zeros[16] = {0};
+	struct session x;
+	struct dtv_wpa2_result res;
+	struct dtv_wpa2_keys keys;
+
+	printf("== key delay: disconnect or new join during the wait forgets the keys\n");
+
+	/* Disconnect (reset) during the 150 ms wait. */
+	session_begin(&x);
+	x.m3_len = ap_build_m3(&x.ap, x.m3);
+	CHECK(give(&x, x.m3, x.m3_len, &res) == DTV_WPA2_INSTALL_PAIRWISE);
+	CHECK(dtv_wpa2_schedule_keys(&x.s, &res, 10000u));
+	dtv_wpa2_result_wipe(&res);
+	CHECK(dtv_wpa2_keys_pending(&x.s));
+	dtv_wpa2_reset(&x.s);
+	CHECK(!dtv_wpa2_keys_pending(&x.s));
+	CHECK(dtv_wpa2_keys_deadline(&x.s) == 0u);
+	CHECK(memcmp(x.s.pending_tk, zeros, 16) == 0);
+	CHECK(memcmp(x.s.pending_gtk, zeros, 16) == 0);
+	CHECK(!dtv_wpa2_keys_tick(&x.s, 10000u + DTV_WPA2_KEY_DELAY_US, &keys));
+	CHECK(!dtv_wpa2_keys_tick(&x.s, 1000000u, &keys));
+
+	/* New join (re-arm) during the 150 ms wait forgets old pending keys. */
+	session_begin(&x);
+	x.m3_len = ap_build_m3(&x.ap, x.m3);
+	CHECK(give(&x, x.m3, x.m3_len, &res) == DTV_WPA2_INSTALL_PAIRWISE);
+	CHECK(dtv_wpa2_schedule_keys(&x.s, &res, 20000u));
+	dtv_wpa2_result_wipe(&res);
+	CHECK(dtv_wpa2_keys_pending(&x.s));
+	{
+		uint8_t pmk2[32], aa[6] = {0x00, 0x0f, 0x66, 0x11, 0x22, 0x33};
+		uint8_t spa[6] = {0x00, 0x10, 0x11, 0x22, 0x33, 0x44};
+
+		for (unsigned i = 0; i < 32u; i++) pmk2[i] = (uint8_t)(i * 7u + 3u);
+		CHECK(dtv_wpa2_arm(&x.s, pmk2, aa, spa, k_test_rsn, sizeof(k_test_rsn),
+				   k_test_rsn, sizeof(k_test_rsn)) == 0);
+		CHECK(!dtv_wpa2_keys_pending(&x.s));
+		CHECK(dtv_wpa2_keys_deadline(&x.s) == 0u);
+		CHECK(!dtv_wpa2_keys_tick(&x.s, 20000u + DTV_WPA2_KEY_DELAY_US, &keys));
+	}
+	dtv_wpa2_reset(&x.s);
+
+	/* Rekey with same GTK after keys are installed: delayed tick releases new PTK only, not
+	 * the already-installed GTK (KRACK). */
+	session_begin(&x);
+	x.m3_len = ap_build_m3(&x.ap, x.m3);
+	CHECK(give(&x, x.m3, x.m3_len, &res) == DTV_WPA2_INSTALL_PAIRWISE);
+	CHECK(dtv_wpa2_schedule_keys(&x.s, &res, 1000u));
+	dtv_wpa2_result_wipe(&res);
+	CHECK(dtv_wpa2_keys_tick(&x.s, 1000u + DTV_WPA2_KEY_DELAY_US, &keys));
+	CHECK(keys.have_tk && keys.have_gtk);
+	memcpy(x.tk, keys.tk, 16);
+	dtv_wpa2_keys_wipe(&keys);
+
+	memset(x.ap.anonce, 0x77, 32);
+	x.ap.replay++;
+	x.m1_len = ap_build_m1(&x.ap, x.m1);
+	CHECK(give(&x, x.m1, x.m1_len, &res) == DTV_WPA2_SEND_M2);
+	ap_derive_ptk(&x.ap, res.reply + 31);
+	dtv_wpa2_result_wipe(&res);
+	x.m3_len = ap_build_m3(&x.ap, x.m3);
+	CHECK(give(&x, x.m3, x.m3_len, &res) == DTV_WPA2_INSTALL_PAIRWISE);
+	CHECK(res.key_index != 0u && !res.have_gtk);
+	CHECK(dtv_wpa2_schedule_keys(&x.s, &res, 500000u));
+	dtv_wpa2_result_wipe(&res);
+	CHECK(!dtv_wpa2_keys_tick(&x.s, 500000u + DTV_WPA2_KEY_DELAY_US - 1u, &keys));
+	CHECK(dtv_wpa2_keys_tick(&x.s, 500000u + DTV_WPA2_KEY_DELAY_US, &keys));
+	CHECK(keys.have_tk && !keys.have_gtk);
+	CHECK(memcmp(keys.tk, x.tk, 16) != 0);
+	dtv_wpa2_keys_wipe(&keys);
+	dtv_wpa2_reset(&x.s);
+}
+
 static void test_hostile_frames(void)
 {
 	struct dtv_wpa2 s;
@@ -1060,6 +1297,8 @@ int main(void)
 	test_group_key_shapes();
 	test_many_rekeys();
 	test_after_the_keys();
+	test_key_delay_and_repeats();
+	test_key_delay_disconnect_and_rejoin();
 	test_hostile_frames();
 	test_fuzz_parser();
 	printf("%u checks, %u failed\n", checks, failures);

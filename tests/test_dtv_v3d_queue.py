@@ -21,6 +21,8 @@ import test_dtv_v3d as v3d
 TESTS = Path(__file__).resolve().parent
 ARM = "iokit/Kernel/arm"
 FILES = ("dtv_v3d_drm.h", "dtv_v3d_queue.h", "dtv_v3d_queue.c", "DtvV3DQueue.h", "DtvV3DQueue.cpp")
+# What DtvV3DQueue.h includes since the slices (dtvgpu_slice=N): the core's header, and the ABI's.
+HEADERS = ("dtv_v3d_abi.h", "dtv_v3d_hw.h")
 # The kernel's headers DtvV3DQueue.cpp includes: each is the shim on the host.
 KERNEL_HEADERS = (
     "pexpert/arm64/board_config.h",
@@ -38,7 +40,7 @@ ADDRESS = "address,undefined"
 def queue_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """The files of the queue as the patches leave them, and the shim's headers."""
     directory = tmp_path_factory.mktemp("queue")
-    for name in FILES:
+    for name in (*FILES, *HEADERS):
         content = v3d.file_of_patches(directory, f"{ARM}/{name}")
         if content is None:
             pytest.skip(f"no patch gives the kernel {name}")
@@ -120,6 +122,45 @@ def test_queue_with_threads(queue_dir: Path, tmp_path: Path, sanitizer: str) -> 
         assert checks_of(run([str(tmp_path / "threads"), "3000", "1", "10", *extra])) >= 50_000
 
 
+# What dtv_v3d_queue.h has with the overlap (dtvgpu_overlap=1): a job binned beside another.
+OVERLAP = "#define DTV_V3D_QUEUE_ROW "
+
+# What dtv_v3d_queue.h has with the slices (dtvgpu_slice=N): a job answered AGAIN.
+SLICE = "#define DTV_V3D_QUEUE_AGAIN "
+
+
+@pytest.mark.parametrize("sanitizer", ["thread", ADDRESS])
+def test_queue_with_threads_and_the_slices(queue_dir: Path, tmp_path: Path, sanitizer: str) -> None:
+    """The same threads with the long jobs cut in slices (slice=1): first the tests of the
+    slices, one at a time -- the others' jobs pass one each in turn between two, what waits for
+    the job waits for its last slice, a present passes, a close drops it, a failure in a slice
+    ends it once, a reset by another job leaves it where it was --; then the random part, where
+    a job in four is cut, with the overlap and with dtvgpu_quick=2."""
+    if SLICE not in (queue_dir / "dtv_v3d_queue.h").read_text():
+        pytest.skip("the patches do not have the slices")
+    build(queue_dir, tmp_path / "threads", sanitizer, threads=True)
+    binary = str(tmp_path / "threads")
+    for more in (["slice=1"], ["slice=1", "quick=2"], ["slice=1", "overlap=1"]):
+        for seed in ("1", "2"):
+            ran = run([binary, "3000", seed, *more])
+            assert checks_of(ran) >= 50_000
+            assert "jobs cut" in ran.stdout
+    assert checks_of(run([binary, "3000", "1", "10", "slice=1"])) >= 50_000
+
+
+@pytest.mark.parametrize("sanitizer", ["thread", ADDRESS])
+def test_queue_with_threads_and_the_overlap(
+    queue_dir: Path, tmp_path: Path, sanitizer: str
+) -> None:
+    """The same threads, the fake GPU given the next job while it runs one."""
+    if OVERLAP not in (queue_dir / "dtv_v3d_queue.h").read_text():
+        pytest.skip("the patches do not have the overlap")
+    build(queue_dir, tmp_path / "threads", sanitizer, threads=True)
+    for more in (["1"], ["2"], ["3", "quick=2"], ["1", "10"], ["2", "10", "quick=2"]):
+        ran = run([str(tmp_path / "threads"), "3000", *more, "overlap=1"])
+        assert checks_of(ran) >= 50_000
+
+
 # name: (file, what is in it, what the bug makes of it, whether the threads must see it,
 # the extra argument of the threads binary: "quick=2" for the mutations of the bit, and how
 # the bug must show: "model" (the model run fails), "watchdog" (a thread sleeps for ever:
@@ -168,8 +209,8 @@ MUTATIONS = {
     ),
     "a blocked submitter is not woken": (
         "DtvV3DQueue.cpp",
-        "\t\tdtv_v3d_kq_wake_nodes(false);\n\t\tif (job != NULL || log) {\n",
-        "\t\tif (job != NULL || log) {\n",
+        "\t\t\twake = true;\n",
+        "",
         True,
         "",
         "watchdog",
@@ -299,12 +340,119 @@ MUTATIONS = {
         "quick=2",
         "fail",
     ),
+    # The slices (dtvgpu_slice=N): the queue's side of "again".  The model has the step, and
+    # the test of it one at a time (test_again_in_turn).
+    "the slot of a job that answered again is freed": (
+        "dtv_v3d_queue.c",
+        "\t\tjob->state = DTV_V3D_QUEUE_QUEUED;\n\t\tq->running = NULL;\n",
+        "\t\tjob->state = DTV_V3D_QUEUE_QUEUED;\n\t\tq->job[job->slot] = NULL;\n"
+        "\t\tq->running = NULL;\n",
+        False,
+        "",
+        "model",
+    ),
+    "a job between two slices is served before the others": (
+        "dtv_v3d_queue.c",
+        "\t\tjob->state = DTV_V3D_QUEUE_QUEUED;\n\t\tq->running = NULL;\n",
+        "\t\tjob->state = DTV_V3D_QUEUE_QUEUED;\n\t\tjob->conn->turn = 0;\n"
+        "\t\tq->running = NULL;\n",
+        False,
+        "",
+        "model",
+    ),
+    "a job whose connection closed runs its slices still": (
+        "dtv_v3d_queue.c",
+        "\tif (!conn->closed) {\n\t\t/* The running job is its connection's head still",
+        "\tif (conn->closed || true) {\n\t\t/* The running job is its connection's head still",
+        False,
+        "",
+        "model",
+    ),
+    "the end of a slice does not move the clock of the idle time": (
+        "dtv_v3d_queue.c",
+        "\t\tq->running = NULL;\n\t\tq->last_end = now;\n\t\treturn NULL;\n",
+        "\t\tq->running = NULL;\n\t\treturn NULL;\n",
+        False,
+        "",
+        "model",
+    ),
+    "a job dropped at the end of a slice wakes nobody": (
+        "DtvV3DQueue.cpp",
+        "\t\t\twake = picked->conn->closed;\n",
+        "\t\t\twake = false;\n",
+        True,
+        "slice=1",
+        "watchdog",
+    ),
 }
+SLICE_MUTATIONS = (
+    "the slot of a job that answered again is freed",
+    "a job between two slices is served before the others",
+    "a job whose connection closed runs its slices still",
+    "the end of a slice does not move the clock of the idle time",
+    "a job dropped at the end of a slice wakes nobody",
+)
+# The same, of the overlap: "overlap=1" is what the threads are given.
+OVERLAP_MUTATIONS = {
+    "the job binned early is not the next": (
+        "dtv_v3d_queue.c",
+        "\tbest = q->early != NULL ? q->early : dtv_v3d_queue_next(q, NULL);\n",
+        "\tbest = dtv_v3d_queue_next(q, NULL);\n",
+        False,
+        "",
+        "model",
+    ),
+    "a job is binned beside one that asks for a clean": (
+        "dtv_v3d_queue.c",
+        "!q->running->lets_bin || ",
+        "",
+        False,
+        "",
+        "model",
+    ),
+    "a job that waits for another than the running one is binned early": (
+        "dtv_v3d_queue.c",
+        "\t\tif (waits != 0u) {\n\t\t\treturn true;\n",
+        "\t\tif (waits != 0u && over == NULL) {\n\t\t\treturn true;\n",
+        False,
+        "",
+        "model",
+    ),
+    "a bin goes past a present that holds the queue": (
+        "dtv_v3d_queue.c",
+        "q->early_busy = q->early != NULL && q->holds == 0u;",
+        "q->early_busy = q->early != NULL;",
+        False,
+        "",
+        "model",
+    ),
+    "the freed BOs wait for ever": (
+        "dtv_v3d_queue.c",
+        "\tif (q->row >= DTV_V3D_QUEUE_ROW) {\n",
+        "\tif (false) {\n",
+        False,
+        "",
+        "model",
+    ),
+    "a job that comes under a render is not told of": (
+        "DtvV3DQueue.cpp",
+        "\t\tnudge = dtv_v3d_kq_nudges();\n",
+        "",
+        True,
+        "overlap=1",
+        "fail",
+    ),
+}
+MUTATIONS |= OVERLAP_MUTATIONS
 
 
 @pytest.mark.parametrize("name", MUTATIONS)
 def test_a_bug_put_in_is_caught(queue_dir: Path, tmp_path: Path, name: str) -> None:
     file, right, wrong, threads, quick, how = MUTATIONS[name]
+    if name in OVERLAP_MUTATIONS and OVERLAP not in (queue_dir / "dtv_v3d_queue.h").read_text():
+        pytest.skip("the patches do not have the overlap")
+    if name in SLICE_MUTATIONS and SLICE not in (queue_dir / "dtv_v3d_queue.h").read_text():
+        pytest.skip("the patches do not have the slices")
     mutant = tmp_path / "mutant"
     shutil.copytree(queue_dir, mutant)
     source = (mutant / file).read_text()

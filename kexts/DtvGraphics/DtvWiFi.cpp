@@ -286,14 +286,19 @@ DtvWiFi::opLog(void *ctx, const char *format, va_list ap)
 	IOLogv(line, ap);
 }
 
-/* The thread's wait: until the card interrupts or us pass, whichever comes first. */
+/* The thread's wait: until the card interrupts or us pass, whichever comes first.  The core
+ * shortens us to its pending deadline (such as the 150 ms key-install delay of Project Malum,
+ * commit 0f63300, MIT) so the timer lives here in the shell and the core never sleeps. */
 void
 DtvWiFi::opWaitIrq(void *ctx, uint32_t us)
 {
 	DtvWiFi *self = static_cast<DtvWiFi *>(ctx);
 	uint64_t deadline = 0;
 
-	clock_interval_to_deadline(us * 1000u, kNanosecondScale, &deadline);
+	if (us == 0u) {
+		return;
+	}
+	clock_interval_to_deadline((uint64_t)us * 1000ull, kNanosecondScale, &deadline);
 	/* The wait is declared BEFORE the flag is read: the handler takes no lock, and one that ran
 	 * between a test and a sleep would be slept through until the deadline. */
 	assert_wait_deadline((event_t)&self->fWake, THREAD_UNINT, deadline);

@@ -76,6 +76,60 @@ void dtv_modes_picture(uint64_t surface_w, uint64_t surface_h, uint32_t rect_w, 
 	*height = rect && rect_h < surface_h ? rect_h : surface_h;
 }
 
+bool dtv_modes_underscan(uint64_t surface_w, uint64_t surface_h, uint32_t active_w,
+			 uint32_t active_h, uint32_t panel_w, uint32_t panel_h, int32_t rect_x,
+			 int32_t rect_y, uint32_t rect_w, uint32_t rect_h, struct dtv_rect *out)
+{
+	bool matches_panel, matches_active;
+	uint64_t left, right, top, bottom, dx, dy;
+
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+	}
+	if (panel_w == 0u || panel_h == 0u || rect_w == 0u || rect_h == 0u) {
+		return false;
+	}
+	matches_panel = surface_w == panel_w && surface_h == panel_h;
+	matches_active =
+	    active_w != 0u && active_h != 0u && surface_w == active_w && surface_h == active_h;
+	if (!matches_panel && !matches_active) {
+		return false;
+	}
+	if (rect_x < 0 || rect_y < 0) {
+		return false;
+	}
+	left = (uint64_t)rect_x;
+	top = (uint64_t)rect_y;
+	if (left + rect_w > panel_w || top + rect_h > panel_h) {
+		return false;
+	}
+	/* A full rectangle is the slider at "Off". */
+	if (rect_w == panel_w && rect_h == panel_h) {
+		return false;
+	}
+	/* Centred with one pixel of rounding allowed on each side: |x - (panel - size) / 2| <= 1,
+	 * which is |left - right| <= 2. */
+	right = (uint64_t)panel_w - left - rect_w;
+	bottom = (uint64_t)panel_h - top - rect_h;
+	dx = left > right ? left - right : right - left;
+	dy = top > bottom ? top - bottom : bottom - top;
+	if (dx > 2u || dy > 2u) {
+		return false;
+	}
+	/* At least 75 % of the panel in each direction, two pixels of rounding allowed. */
+	if ((uint64_t)4u * ((uint64_t)rect_w + 2u) < (uint64_t)3u * panel_w ||
+	    (uint64_t)4u * ((uint64_t)rect_h + 2u) < (uint64_t)3u * panel_h) {
+		return false;
+	}
+	if (out != NULL) {
+		out->x = (uint32_t)rect_x;
+		out->y = (uint32_t)rect_y;
+		out->width = rect_w;
+		out->height = rect_h;
+	}
+	return true;
+}
+
 bool dtv_modes_fits(uint64_t width, uint64_t height, uint64_t console_w, uint64_t console_h)
 {
 	return width >= 640u && height >= 480u && width <= console_w && height <= console_h;

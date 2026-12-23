@@ -156,6 +156,32 @@
 			<key>IOMatchCategory</key>
 			<string>DtvFan</string>
 		</dict>
+		<key>DtvHardwareReset</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvHardwareReset</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+			<key>IOMatchCategory</key>
+			<string>DtvHardwareReset</string>
+		</dict>
+		<key>DtvHevc</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvHevc</string>
+			<key>IOProviderClass</key>
+			<string>IOResources</string>
+			<key>IOResourceMatch</key>
+			<string>IOKit</string>
+			<key>IOMatchCategory</key>
+			<string>DtvHevc</string>
+		</dict>
 		<key>DtvClock</key>
 		<dict>
 			<key>CFBundleIdentifier</key>
@@ -208,7 +234,7 @@
 			<key>IOMatchCategory</key>
 			<string>AppleSMC</string>
 			<key>IOUserClientClass</key>
-			<string>DtvSMCUserClient</string>
+			<string>AppleSMCClient</string>
 		</dict>
 		<key>DtvPowerButton</key>
 		<dict>

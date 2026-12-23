@@ -1,0 +1,1270 @@
+From 0000000000000000000000000000000000000229 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Tue, 22 Dec 2026 23:48:11 -0400
+Subject: [PATCH] arm64: FCMLA, FCADD, FMLAL and unaligned atomics emulated
+ at EL0 with dtvisa= (macOS route)
+
+The Cortex-A76 has neither FEAT_FCMA, FEAT_FHM nor FEAT_LSE2, and macOS and its
+programs use them with no check: SIGILL in libBLAS's cgemm, SIGBUS on an atomic that
+is not aligned. dtvisa=1: the first two; dtvisa=2: the atomics, and LDAPUR and STLUR
+as one access. Nothing changes without the boot argument. The two ideas are Project
+Malum's (MIT, commits a278061 and e6cd5db); the code is written again.
+
+---
+ osfmk/arm64/copyio.c               |  79 ++++++++
+ osfmk/arm64/dtv_fcma.h             | 303 ++++++++++++++++++++++++++++
+ osfmk/arm64/dtv_lse2.h             | 274 +++++++++++++++++++++++++
+ osfmk/arm64/dtv_lse2_ops.h         |  65 ++++++
+ osfmk/arm64/machine_routines_asm.s |  98 +++++++++
+ osfmk/arm64/sleh.c                 | 310 +++++++++++++++++++++++++++++
+ 6 files changed, 1129 insertions(+)
+ create mode 100644 osfmk/arm64/dtv_fcma.h
+ create mode 100644 osfmk/arm64/dtv_lse2.h
+ create mode 100644 osfmk/arm64/dtv_lse2_ops.h
+
+diff --git a/osfmk/arm64/copyio.c b/osfmk/arm64/copyio.c
+index 506754c..d6b487e 100644
+--- a/osfmk/arm64/copyio.c
++++ b/osfmk/arm64/copyio.c
+@@ -37,6 +37,9 @@
+ #include <san/kasan.h>
+ #include <arm/pmap.h>
+ #include <arm64/speculation.h>
++#if DARWIN_TV_KEXT_ABI_MACOSX
++#include <arm64/dtv_lse2.h>
++#endif
+ 
+ #undef copyin
+ #undef copyout
+@@ -63,6 +66,13 @@ extern int _unprivileged_copyout_atomic64(uint64_t u64, user_addr_t dst);
+ extern int _copyin_mte_load_tag(const user_addr_t src, user_addr_t* out);
+ #endif /* HAS_MTE */
+ 
++#if DARWIN_TV_KEXT_ABI_MACOSX
++extern int _dtv_lse2_read64(user_addr_t src, uint64_t *dst);
++extern int _dtv_lse2_read128(user_addr_t src, uint64_t dst[2]);
++extern int _dtv_lse2_cas64(user_addr_t dst, uint64_t *expected, uint64_t desired);
++extern int _dtv_lse2_cas128(user_addr_t dst, uint64_t expected[2], const uint64_t desired[2]);
++#endif
++
+ extern int copyoutstr_prevalidate(const void *kaddr, user_addr_t uaddr, size_t len);
+ 
+ extern const vm_map_address_t physmap_base;
+@@ -547,6 +557,75 @@ copyout_atomic64(uint64_t value, user_addr_t user_addr)
+ 	           _copyout_atomic64(value, guarded_user_addr));
+ }
+ 
++#if DARWIN_TV_KEXT_ABI_MACOSX
++/*
++ * DarwinTV (M27): what the FEAT_LSE2 emulation (osfmk/arm64/dtv_lse2.h) does to a program's
++ * memory: copyin_atomic64() with an acquire, the same for 16 bytes, and a compare-and-swap of 8
++ * and of 16 bytes.  0: done.  EFAULT: the page could not be had.  EAGAIN: too many other writers.
++ * EINVAL: not an address of the program's map, or not aligned; trying again would not help.
++ *
++ * All the buffers are the emulation's own, on the kernel's stack, so that only the user's address
++ * is to be checked.
++ */
++#define DTV_LSE2_VALIDATE(map, user_addr, nbytes, dir)                          \
++	(copy_validate(map, user_addr, 0, nbytes,                               \
++	(dir) | COPYIO_ATOMIC | COPYIO_VALIDATE_USER_ONLY) != 0)
++
++int
++dtv_lse2_read64(uint64_t va, uint64_t *value)
++{
++	vm_map_t map = current_thread()->map;
++
++	if (__improbable(DTV_LSE2_VALIDATE(map, va, 8, COPYIO_IN))) {
++		return EINVAL;
++	}
++	user_addr_t guarded_user_addr = copy_ensure_address_space_spec(map, va);
++
++	return WRAP_COPYIO_PAN(USER_ACCESS_READ, map, _dtv_lse2_read64(guarded_user_addr, value));
++}
++
++int
++dtv_lse2_read128(uint64_t va, uint64_t value[2])
++{
++	vm_map_t map = current_thread()->map;
++
++	if (__improbable(DTV_LSE2_VALIDATE(map, va, 16, COPYIO_IN))) {
++		return EINVAL;
++	}
++	user_addr_t guarded_user_addr = copy_ensure_address_space_spec(map, va);
++
++	return WRAP_COPYIO_PAN(USER_ACCESS_READ, map, _dtv_lse2_read128(guarded_user_addr, value));
++}
++
++int
++dtv_lse2_cas64(uint64_t va, uint64_t *expected, uint64_t desired)
++{
++	vm_map_t map = current_thread()->map;
++
++	if (__improbable(DTV_LSE2_VALIDATE(map, va, 8, COPYIO_OUT))) {
++		return EINVAL;
++	}
++	user_addr_t guarded_user_addr = copy_ensure_address_space_spec(map, va);
++
++	return WRAP_COPYIO_PAN(USER_ACCESS_WRITE, map,
++	           _dtv_lse2_cas64(guarded_user_addr, expected, desired));
++}
++
++int
++dtv_lse2_cas128(uint64_t va, uint64_t expected[2], const uint64_t desired[2])
++{
++	vm_map_t map = current_thread()->map;
++
++	if (__improbable(DTV_LSE2_VALIDATE(map, va, 16, COPYIO_OUT))) {
++		return EINVAL;
++	}
++	user_addr_t guarded_user_addr = copy_ensure_address_space_spec(map, va);
++
++	return WRAP_COPYIO_PAN(USER_ACCESS_WRITE, map,
++	           _dtv_lse2_cas128(guarded_user_addr, expected, desired));
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ int
+ copyinstr(const user_addr_t user_addr, char *kernel_addr, vm_size_t nbytes, vm_size_t *lencopied)
+ {
+diff --git a/osfmk/arm64/dtv_fcma.h b/osfmk/arm64/dtv_fcma.h
+new file mode 100644
+index 0000000..386023e
+--- /dev/null
++++ b/osfmk/arm64/dtv_fcma.h
+@@ -0,0 +1,303 @@
++/*
++ * DarwinTV (M27): FCMLA, FCADD (FEAT_FCMA, Armv8.3), FMLAL, FMLAL2, FMLSL and FMLSL2 (FEAT_FHM,
++ * Armv8.2), for a core that does not have them, as the Cortex-A76.  Apple's libraries use them
++ * with no feature check: libBLAS's cgemm and zgemm are made of FCMLA.
++ *
++ * Each of these instructions does, in every lane, one FADD or one fused multiply-add, with one
++ * rounding, on operands that are only moved, negated or widened from half to single precision.
++ * None of those three loses a bit.  So integer code here arranges the operands, and one FADD or
++ * FMLA of the core does the arithmetic of all lanes, in the program's own FPCR: the rounding, the
++ * flushing of denormals, which NaN comes out and the cumulative flags of FPSR are the core's own,
++ * and no line of this file has to know them.  The trick is Project Malum's (MIT; its
++ * malum-xlate/fcma_emulate.h and fcma_fp.S, commit a278061); the code is written again.
++ *
++ * No kernel header.  tests/test_fcma.py compares every form with the instruction of the Mac it
++ * runs on: result and flags, in the 4 rounding modes, with FZ, FZ16 and DN on and off.
++ *
++ * Whoever calls dtv_fcma_lanes() at EL1 keeps interrupts off around it: see there.
++ */
++#ifndef _ARM64_DTV_FCMA_H_
++#define _ARM64_DTV_FCMA_H_
++
++#include <stdint.h>
++
++/*
++ * The encodings (Arm ARM C7.2).  Bit 30 is Q, bits 20-16, 9-5 and 4-0 are Rm, Rn and Rd.
++ * In the first three size is bits 23-22: 1 half, 2 single, 3 double precision.
++ */
++#define DTV_FCMLA_MASK		0xBF20E400u	/* rotation / 90 in bits 12-11 */
++#define DTV_FCMLA_WORD		0x2E00C400u
++#define DTV_FCADD_MASK		0xBF20EC00u	/* bit 12: 0 is #90, 1 is #270 */
++#define DTV_FCADD_WORD		0x2E00E400u
++#define DTV_FCMLA_ELT_MASK	0xBF009400u	/* rotation / 90 in bits 14-13; index H (11), L (21) */
++#define DTV_FCMLA_ELT_WORD	0x2F001000u
++#define DTV_FMLAL_MASK		0xBF60FC00u	/* bit 23: subtract */
++#define DTV_FMLAL_WORD		0x0E20EC00u
++#define DTV_FMLAL2_WORD		0x2E20CC00u
++#define DTV_FMLAL_ELT_MASK	0xBFC0B400u	/* bit 14: subtract; index H (11), L (21), M (20) */
++#define DTV_FMLAL_ELT_WORD	0x0F800000u
++#define DTV_FMLAL2_ELT_WORD	0x2F808000u
++
++enum dtv_fcma_kind {
++	DTV_FCMA_FCMLA = 0,
++	DTV_FCMA_FCADD,
++	DTV_FCMA_FMLAL,		/* the four of FEAT_FHM */
++};
++
++#define DTV_FCMA_VECTOR		0xFFu	/* no index: Vm is a vector */
++
++struct dtv_fcma_op {
++	uint8_t kind;		/* enum dtv_fcma_kind */
++	uint8_t lane;		/* of the arithmetic, log2 of its bytes: 1, 2, 3 */
++	uint8_t q;		/* 1: 128 bits, 0: 64, and the upper half of Vd is cleared */
++	uint8_t rd, rn, rm;
++	uint8_t rot;		/* FCMLA, FCADD: the rotation / 90 */
++	uint8_t index;		/* the element of Vm (FCMLA: the pair), or DTV_FCMA_VECTOR */
++	uint8_t upper;		/* FMLAL2, FMLSL2: the upper half of the sources */
++	uint8_t subtract;	/* FMLSL, FMLSL2 */
++};
++
++/* DN, FZ, RMode and FZ16: all of FPCR that changes an FADD or an FMLA.  The trap enables stay out. */
++#define DTV_FCMA_FPCR_MASK	0x03C80000u
++#define DTV_FCMA_FPCR_FZ16	0x00080000u
++#define DTV_FCMA_FPSR_MASK	0x0000009Fu	/* IDC, IXC, UFC, OFC, DZC, IOC */
++
++/* Returns 1 and fills op when instr is one of them, 0 for any other word, the reserved ones too. */
++static inline int
++dtv_fcma_decode(uint32_t instr, struct dtv_fcma_op *op)
++{
++	const uint32_t q = (instr >> 30) & 1u, size = (instr >> 22) & 3u;
++	const uint32_t h = (instr >> 11) & 1u, l = (instr >> 21) & 1u, m = (instr >> 20) & 1u;
++
++	op->q = (uint8_t)q;
++	op->rd = (uint8_t)(instr & 31u);
++	op->rn = (uint8_t)((instr >> 5) & 31u);
++	op->rm = (uint8_t)((instr >> 16) & 31u);
++	op->lane = (uint8_t)size;
++	op->rot = 0;
++	op->index = DTV_FCMA_VECTOR;
++	op->upper = 0;
++	op->subtract = 0;
++
++	if ((instr & DTV_FCMLA_MASK) == DTV_FCMLA_WORD ||
++	    (instr & DTV_FCADD_MASK) == DTV_FCADD_WORD) {
++		if (size == 0 || (size == 3 && q == 0)) {
++			return 0;	/* no byte lanes, and one double is not a pair */
++		}
++		if ((instr & DTV_FCMLA_MASK) == DTV_FCMLA_WORD) {
++			op->kind = DTV_FCMA_FCMLA;
++			op->rot = (uint8_t)((instr >> 11) & 3u);
++		} else {
++			op->kind = DTV_FCMA_FCADD;
++			op->rot = (instr & (1u << 12)) != 0 ? 3 : 1;
++		}
++		return 1;
++	}
++	if ((instr & DTV_FCMLA_ELT_MASK) == DTV_FCMLA_ELT_WORD) {
++		/* half: pair H:L, and H is reserved in the 64-bit form; single: pair H, 128 bits only */
++		if (!(size == 1 && (h == 0 || q == 1)) && !(size == 2 && l == 0 && q == 1)) {
++			return 0;
++		}
++		op->kind = DTV_FCMA_FCMLA;
++		op->rot = (uint8_t)((instr >> 13) & 3u);
++		op->index = (uint8_t)(size == 1 ? (h << 1) | l : h);
++		return 1;
++	}
++	if ((instr & DTV_FMLAL_MASK) == DTV_FMLAL_WORD ||
++	    (instr & DTV_FMLAL_MASK) == DTV_FMLAL2_WORD) {
++		op->subtract = (uint8_t)((instr >> 23) & 1u);
++	} else if ((instr & DTV_FMLAL_ELT_MASK) == DTV_FMLAL_ELT_WORD ||
++	    (instr & DTV_FMLAL_ELT_MASK) == DTV_FMLAL2_ELT_WORD) {
++		op->subtract = (uint8_t)((instr >> 14) & 1u);
++		op->index = (uint8_t)((h << 2) | (l << 1) | m);
++		op->rm &= 15u;		/* bit 20 belongs to the index */
++	} else {
++		return 0;
++	}
++	op->kind = DTV_FCMA_FMLAL;
++	op->lane = 2;
++	op->upper = (uint8_t)((instr >> 29) & 1u);
++	return 1;
++}
++
++/* Lane i, of 1 << lane bytes, of a vector register; index 0 the low 64 bits. */
++static inline uint64_t
++dtv_fcma_get(const uint64_t v[2], unsigned int lane, unsigned int i)
++{
++	const unsigned int bits = 8u << lane, at = i * bits;
++
++	return (v[at >> 6] >> (at & 63u)) & (~0ull >> (64u - bits));
++}
++
++/* The same lane of a register that is still zero there. */
++static inline void
++dtv_fcma_put(uint64_t v[2], unsigned int lane, unsigned int i, uint64_t x)
++{
++	const unsigned int at = i * (8u << lane);
++
++	v[at >> 6] |= x << (at & 63u);
++}
++
++/*
++ * Half to single precision, exact, and without a flag.  Not FCVTL: it would quiet a signalling
++ * NaN before the FMLA can see and report it, and it follows FPCR.AHP, which FMLAL does not.
++ * FPCR.FZ16 makes a denormal half a zero, and no flag tells of it.
++ */
++static inline uint32_t
++dtv_fcma_widen(uint32_t half, uint32_t fpcr)
++{
++	const uint32_t sign = (half & 0x8000u) << 16, exponent = (half >> 10) & 31u;
++	uint32_t fraction = half & 0x3FFu;
++	unsigned int up;
++
++	if (exponent == 31) {
++		return sign | 0x7F800000u | (fraction << 13);	/* the quiet bit moves with the rest */
++	}
++	if (exponent != 0) {
++		return sign | ((exponent + 127u - 15u) << 23) | (fraction << 13);
++	}
++	if (fraction == 0 || (fpcr & DTV_FCMA_FPCR_FZ16) != 0) {
++		return sign;
++	}
++	/* fraction * 2^-24: its leading one becomes the implicit bit */
++	up = (unsigned int)__builtin_clz(fraction) - 21u;
++	fraction = (fraction << up) & 0x3FFu;
++	return sign | ((127u - 14u - up) << 23) | (fraction << 13);
++}
++
++/*
++ * The operands of the one FADD or FMLA: the result is a + b for FCADD, d + a * b for the others.
++ * d, n, m: the registers Vd, Vn and Vm.  In a 64-bit form the upper halves of all three become
++ * +0.0, so the upper half of the result does too, and raises nothing.
++ */
++static inline void
++dtv_fcma_prepare(const struct dtv_fcma_op *op, uint32_t fpcr, uint64_t d[2], const uint64_t n[2],
++    const uint64_t m[2], uint64_t a[2], uint64_t b[2])
++{
++	const unsigned int lane = op->lane, lanes = (8u << op->q) >> lane;
++	const uint64_t sign = 1ull << ((8u << lane) - 1u);
++	unsigned int i;
++
++	a[0] = a[1] = b[0] = b[1] = 0;
++	if (op->q == 0) {
++		d[1] = 0;
++	}
++	if (op->kind == DTV_FCMA_FMLAL) {
++		for (i = 0; i < lanes; i++) {
++			const unsigned int from = i + (op->upper ? lanes : 0);
++			uint32_t x = (uint32_t)dtv_fcma_get(n, 1, from);
++			uint32_t y = (uint32_t)dtv_fcma_get(m, 1,
++			    op->index != DTV_FCMA_VECTOR ? op->index : from);
++
++			if (op->subtract) {
++				x ^= 0x8000u;	/* the first operand, a NaN's sign too */
++			}
++			dtv_fcma_put(a, 2, i, dtv_fcma_widen(x, fpcr));
++			dtv_fcma_put(b, 2, i, dtv_fcma_widen(y, fpcr));
++		}
++		return;
++	}
++	/*
++	 * Lanes i and i + 1 are the real and the imaginary part of a number.  Vm turned by
++	 * rot * 90 degrees is (re, im), (-im, re), (-re, -im), (im, -re).  FCADD adds that to Vn.
++	 * FCMLA multiplies it by the real part of Vn (rotations 0 and 180) or by the imaginary one
++	 * (90 and 270), so two of them, 90 degrees apart, make a complex product.
++	 */
++	for (i = 0; i < lanes; i += 2) {
++		const unsigned int from = op->index != DTV_FCMA_VECTOR ? 2u * op->index : i;
++		uint64_t re = dtv_fcma_get(m, lane, from + (op->rot & 1u));
++		uint64_t im = dtv_fcma_get(m, lane, from + (~op->rot & 1u));
++
++		if (op->rot == 1 || op->rot == 2) {
++			re ^= sign;
++		}
++		if (op->rot >= 2) {
++			im ^= sign;
++		}
++		dtv_fcma_put(b, lane, i, re);
++		dtv_fcma_put(b, lane, i + 1, im);
++		if (op->kind == DTV_FCMA_FCADD) {
++			dtv_fcma_put(a, lane, i, dtv_fcma_get(n, lane, i));
++			dtv_fcma_put(a, lane, i + 1, dtv_fcma_get(n, lane, i + 1));
++		} else {
++			const uint64_t part = dtv_fcma_get(n, lane, i + (op->rot & 1u));
++
++			dtv_fcma_put(a, lane, i, part);
++			dtv_fcma_put(a, lane, i + 1, part);
++		}
++	}
++}
++
++/*
++ * The arithmetic: v0 = d, v1 = a, v2 = b, the program's FPCR and an FPSR of 0, one instruction,
++ * and the flags it raised.  FPCR and FPSR are put back; writing FPCR is slow and it is nearly
++ * always the same, so it is written only when it differs.  All in one asm statement, so that the
++ * compiler can place nothing of its own under the program's FPCR.
++ */
++#define DTV_FCMA_ARITHMETIC(insn)				\
++	__asm__ __volatile__(					\
++	    "ldr	q0, [%[d]]			\n"	\
++	    "ldr	q1, [%[a]]			\n"	\
++	    "ldr	q2, [%[b]]			\n"	\
++	    "mrs	%[old_sr], fpsr			\n"	\
++	    "mrs	%[old_cr], fpcr			\n"	\
++	    "cmp	%[old_cr], %[cr]		\n"	\
++	    "b.eq	1f				\n"	\
++	    "msr	fpcr, %[cr]			\n"	\
++	    "1:						\n"	\
++	    "msr	fpsr, xzr			\n"	\
++	    insn "					\n"	\
++	    "mrs	%[sr], fpsr			\n"	\
++	    "msr	fpsr, %[old_sr]			\n"	\
++	    "cmp	%[old_cr], %[cr]		\n"	\
++	    "b.eq	2f				\n"	\
++	    "msr	fpcr, %[old_cr]			\n"	\
++	    "2:						\n"	\
++	    "str	q0, [%[d]]			\n"	\
++	    : [sr] "=&r"(sr), [old_sr] "=&r"(old_sr), [old_cr] "=&r"(old_cr) \
++	    : [d] "r"(d), [a] "r"(a), [b] "r"(b), [cr] "r"(cr)	\
++	    : "v0", "v1", "v2", "cc", "memory")
++
++/*
++ * d = d + a * b, or a + b for FCADD, in every lane, and returns the bits to add to FPSR.
++ *
++ * At EL1:
++ * - The vector registers are free.  The entry from EL0 has saved the program's thirty-two, FPSR
++ *   and FPCR in the thread's PCB and the return to EL0 loads them from there, so the live ones are
++ *   the kernel's, and the compiler knows from the clobber list that this uses three.
++ * - The kernel's FPCR is 0, and the vector sees to it (SANITIZE_FPCR in locore.s) on an entry
++ *   from EL0 only.  An interrupt taken here would come from EL1: its frame would keep the vector
++ *   registers, FPSR and FPCR and give them back, but its handler would run in the program's
++ *   rounding mode.  So the caller has interrupts off (ml_set_interrupts_enabled(FALSE)), which
++ *   rules out preemption too.
++ * - Nothing here can take an exception.  The three arrays are on the kernel's stack, the trap
++ *   enables of FPCR are masked out and the CPU has FP at EL1 on at all times.
++ */
++static inline uint32_t
++dtv_fcma_lanes(const struct dtv_fcma_op *op, uint32_t fpcr, uint64_t d[2], const uint64_t a[2],
++    const uint64_t b[2])
++{
++	const uint64_t cr = fpcr & DTV_FCMA_FPCR_MASK;
++	uint64_t sr, old_sr, old_cr;
++
++	if (op->kind == DTV_FCMA_FCADD) {
++		if (op->lane == 1) {
++			DTV_FCMA_ARITHMETIC("fadd v0.8h, v1.8h, v2.8h");
++		} else if (op->lane == 2) {
++			DTV_FCMA_ARITHMETIC("fadd v0.4s, v1.4s, v2.4s");
++		} else {
++			DTV_FCMA_ARITHMETIC("fadd v0.2d, v1.2d, v2.2d");
++		}
++	} else {
++		if (op->lane == 1) {
++			DTV_FCMA_ARITHMETIC("fmla v0.8h, v1.8h, v2.8h");
++		} else if (op->lane == 2) {
++			DTV_FCMA_ARITHMETIC("fmla v0.4s, v1.4s, v2.4s");
++		} else {
++			DTV_FCMA_ARITHMETIC("fmla v0.2d, v1.2d, v2.2d");
++		}
++	}
++	return (uint32_t)sr & DTV_FCMA_FPSR_MASK;
++}
++
++#endif /* _ARM64_DTV_FCMA_H_ */
+diff --git a/osfmk/arm64/dtv_lse2.h b/osfmk/arm64/dtv_lse2.h
+new file mode 100644
+index 0000000..85ff991
+--- /dev/null
++++ b/osfmk/arm64/dtv_lse2.h
+@@ -0,0 +1,274 @@
++/*
++ * DarwinTV (M27): the unaligned atomics of FEAT_LSE2 (Armv8.4), for a core that does not have it,
++ * as the Cortex-A76.  With it LDAR, STLR, LDAPR, CAS, SWP, LDADD and the rest work at any address
++ * as long as the access stays inside 16 aligned bytes, and every Mac has it; without it an
++ * unaligned one is an alignment fault, and the program dies of SIGBUS.
++ *
++ * The access becomes one access to the 8 or 16 aligned bytes around it: a read for a load, a
++ * compare-and-swap for all that write (osfmk/arm64/dtv_lse2_ops.h).  So it is atomic against every
++ * other core whatever instruction that one uses, and it is done at the program's own address, so
++ * that the page table has its say at the moment of the access.  The rules, and the idea, are
++ * Project Malum's (MIT; its malum-xlate/lse2_emulate.h, commit e6cd5db); the code is written
++ * again, and a load never writes here.
++ *
++ * Not here, and left to the kernel's ordinary answer, a SIGBUS:
++ * - an access that is not inside 16 aligned bytes: a fault on an Apple core too;
++ * - LDXR, STXR and the other exclusives, which a Mac does do unaligned: the reservation does not
++ *   outlive an exception, so no emulation of one instruction can keep it.
++ * What the core does wrong without a fault is out of reach: LDP and STP of 16 aligned bytes, and
++ * LDR and STR of unaligned ones, are atomic with FEAT_LSE2 and not promised to be without.
++ *
++ * LDAPUR and STLUR (FEAT_LRCPC2, Armv8.4) are undefined on the Cortex-A76 at any address.  They
++ * are the same accesses and are decoded here too.
++ *
++ * No kernel header.  tests/test_lse2.py compares the decoder with llvm-objdump and every
++ * instruction, at every offset, with the instruction of the Mac it runs on.
++ */
++#ifndef _ARM64_DTV_LSE2_H_
++#define _ARM64_DTV_LSE2_H_
++
++#include <stdint.h>
++
++/* The first eight are the field opc (bits 14-12) of the atomics, in its order. */
++enum dtv_lse2_kind {
++	DTV_LSE2_LDADD = 0,
++	DTV_LSE2_LDCLR,
++	DTV_LSE2_LDEOR,
++	DTV_LSE2_LDSET,
++	DTV_LSE2_LDSMAX,
++	DTV_LSE2_LDSMIN,
++	DTV_LSE2_LDUMAX,
++	DTV_LSE2_LDUMIN,
++	DTV_LSE2_SWP,
++	DTV_LSE2_CAS,
++	DTV_LSE2_STORE,		/* STLR, STLLR, STLUR */
++	DTV_LSE2_LOAD,		/* LDAR, LDLAR, LDAPR, LDAPUR */
++};
++
++struct dtv_lse2_op {
++	uint8_t kind;		/* enum dtv_lse2_kind */
++	uint8_t bytes;		/* of the access: 1, 2, 4, 8 */
++	uint8_t pair;		/* CASP of W registers: each of them holds half of the 8 bytes */
++	uint8_t unscaled;	/* LDAPUR, STLUR */
++	uint8_t extend;		/* LDAPURS: sign-extend to 32 or to 64 bits; else 0 */
++	uint8_t rs, rt, rn;	/* 31 is the zero register for rs and rt, SP for rn */
++	int16_t offset;		/* LDAPUR, STLUR: bytes */
++};
++
++/* Returns 1 and fills op when instr is one of them, 0 for any other word. */
++static inline int
++dtv_lse2_decode(uint32_t instr, struct dtv_lse2_op *op)
++{
++	const uint32_t size = instr >> 30, opc = (instr >> 22) & 3u;
++
++	op->bytes = (uint8_t)(1u << size);
++	op->pair = 0;
++	op->unscaled = 0;
++	op->extend = 0;
++	op->rs = (uint8_t)((instr >> 16) & 31u);
++	op->rt = (uint8_t)(instr & 31u);
++	op->rn = (uint8_t)((instr >> 5) & 31u);
++	op->offset = 0;
++
++	if ((instr & 0x3F208C00u) == 0x38200000u) {
++		/* LDADD, LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN; A bit 23, R bit 22 */
++		op->kind = (uint8_t)(DTV_LSE2_LDADD + ((instr >> 12) & 7u));
++	} else if ((instr & 0x3F20FC00u) == 0x38208000u) {
++		op->kind = DTV_LSE2_SWP;
++	} else if ((instr & 0x3FA07C00u) == 0x08A07C00u) {
++		op->kind = DTV_LSE2_CAS;	/* L bit 22, o0 bit 15 */
++	} else if ((instr & 0xFFA07C00u) == 0x08207C00u) {
++		/*
++		 * CASP of two W registers.  The one of two X registers is 16 bytes, which fit in 16
++		 * aligned bytes only when they are aligned: it has no unaligned form.
++		 */
++		if (((op->rs | op->rt) & 1u) != 0) {
++			return 0;	/* reserved */
++		}
++		op->kind = DTV_LSE2_CAS;
++		op->bytes = 8;
++		op->pair = 1;
++	} else if ((instr & 0x3FFF7C00u) == 0x089F7C00u) {
++		op->kind = DTV_LSE2_STORE;	/* STLR; STLLR has bit 15 clear */
++	} else if ((instr & 0x3FFF7C00u) == 0x08DF7C00u || (instr & 0x3FFFFC00u) == 0x38BFC000u) {
++		op->kind = DTV_LSE2_LOAD;	/* LDAR; LDLAR has bit 15 clear; LDAPR */
++	} else if ((instr & 0x3F200C00u) == 0x19000000u) {
++		if (opc >= 2 && size + opc >= 5) {
++			return 0;	/* a word to 32 bits, 8 bytes to anything: unallocated */
++		}
++		op->kind = opc == 0 ? DTV_LSE2_STORE : DTV_LSE2_LOAD;
++		op->unscaled = 1;
++		op->extend = opc == 2 ? 64 : opc == 3 ? 32 : 0;
++		op->offset = (int16_t)((int32_t)((instr >> 12) & 0x1FFu) - (int32_t)((instr >> 11) & 0x200u));
++	} else {
++		return 0;
++	}
++	return 1;
++}
++
++/*
++ * x: the general registers as the saved state has them, x0 to x30 and then SP.  The tag of a
++ * pointer is still in the address.
++ */
++static inline uint64_t
++dtv_lse2_address(const struct dtv_lse2_op *op, const uint64_t *x)
++{
++	return x[op->rn] + (uint64_t)(int64_t)op->offset;
++}
++
++/* Whether the access is one that a core with FEAT_LSE2 does without a fault. */
++static inline int
++dtv_lse2_inside(uint64_t va, unsigned int bytes)
++{
++	return (va & 15u) + bytes <= 16u;
++}
++
++/*
++ * The accesses to memory: 0 when done, an errno of the caller's when not.  va is aligned.  The
++ * swaps write *expected: what memory held, equal to what it was when the swap took place.
++ */
++extern int dtv_lse2_read64(uint64_t va, uint64_t *value);
++extern int dtv_lse2_read128(uint64_t va, uint64_t value[2]);
++extern int dtv_lse2_cas64(uint64_t va, uint64_t *expected, uint64_t desired);
++extern int dtv_lse2_cas128(uint64_t va, uint64_t expected[2], const uint64_t desired[2]);
++
++/* The swaps that may fail before the instruction goes back to EL0 to be tried again. */
++#define DTV_LSE2_SWAPS	64
++#define DTV_LSE2_BUSY	(-1)		/* the answer then; no errno */
++
++/* DFSC of a data abort: "unsupported exclusive or atomic access", for the caller at EL1. */
++#define DTV_LSE2_FSC_UNSUPPORTED	0x35
++
++/* The register r as an operand: 31 is the zero register. */
++static inline uint64_t
++dtv_lse2_operand(const uint64_t *x, unsigned int r)
++{
++	return r == 31 ? 0 : x[r];
++}
++
++/* What the instruction leaves in memory where it found old; only the low `bytes` bytes count. */
++static inline uint64_t
++dtv_lse2_result(const struct dtv_lse2_op *op, uint64_t old, uint64_t operand, uint64_t swap)
++{
++	/* the comparisons are done at the top of the register, where the sign is */
++	const unsigned int up = 64u - 8u * op->bytes;
++	const uint64_t a = old << up, b = operand << up;
++
++	switch (op->kind) {
++	case DTV_LSE2_LDADD:
++		return old + operand;
++	case DTV_LSE2_LDCLR:
++		return old & ~operand;
++	case DTV_LSE2_LDEOR:
++		return old ^ operand;
++	case DTV_LSE2_LDSET:
++		return old | operand;
++	case DTV_LSE2_LDSMAX:
++		return (int64_t)a > (int64_t)b ? old : operand;
++	case DTV_LSE2_LDSMIN:
++		return (int64_t)a < (int64_t)b ? old : operand;
++	case DTV_LSE2_LDUMAX:
++		return a > b ? old : operand;
++	case DTV_LSE2_LDUMIN:
++		return a < b ? old : operand;
++	case DTV_LSE2_CAS:
++		return a == b ? swap : old;
++	default:
++		return operand;		/* SWP and the stores */
++	}
++}
++
++/*
++ * The access, at va, which is inside 16 aligned bytes and has no tag.  *old: what was there.
++ * Every order is the strongest one, acquire and release; the instruction may ask for less.
++ */
++static inline int
++dtv_lse2_access(const struct dtv_lse2_op *op, uint64_t va, uint64_t operand, uint64_t swap,
++    uint64_t *old)
++{
++	const int wide = (va & 7u) + op->bytes > 8u;		/* across the middle of the 16 */
++	const uint64_t base = va & (wide ? ~15ull : ~7ull);
++	const unsigned int shift = 8u * (unsigned int)(va - base);
++	const __uint128_t mask = (__uint128_t)(~0ull >> (64u - 8u * op->bytes)) << shift;
++	uint64_t was[2] = { 0, 0 }, next[2];
++	unsigned int i;
++	int error;
++
++	if (op->kind == DTV_LSE2_LOAD) {
++		error = wide ? dtv_lse2_read128(base, was) : dtv_lse2_read64(base, &was[0]);
++		if (error == 0) {
++			*old = (uint64_t)((((__uint128_t)was[1] << 64 | was[0]) & mask) >> shift);
++		}
++		return error;
++	}
++	/*
++	 * was is a guess, 0 at first, and the swap is right with any: it either takes place, on
++	 * exactly the bytes the new ones were made from, or it reads, atomically, the next guess.
++	 */
++	for (i = 0; i < DTV_LSE2_SWAPS; i++) {
++		const __uint128_t all = (__uint128_t)was[1] << 64 | was[0];
++		const uint64_t found = (uint64_t)((all & mask) >> shift);
++		const __uint128_t put = (all & ~mask) |
++		    ((__uint128_t)dtv_lse2_result(op, found, operand, swap) << shift & mask);
++		uint64_t seen[2] = { was[0], was[1] };
++
++		next[0] = (uint64_t)put;
++		next[1] = (uint64_t)(put >> 64);
++		error = wide ? dtv_lse2_cas128(base, seen, next) :
++		    dtv_lse2_cas64(base, &seen[0], next[0]);
++		if (error != 0) {
++			return error;
++		}
++		if (seen[0] == was[0] && seen[1] == was[1]) {
++			*old = found;
++			return 0;
++		}
++		was[0] = seen[0];
++		was[1] = seen[1];
++	}
++	return DTV_LSE2_BUSY;
++}
++
++/*
++ * The whole instruction but the PC: the operands from x, the access at va, the result to x.
++ * x is untouched when the answer is not 0.
++ */
++static inline int
++dtv_lse2_emulate(const struct dtv_lse2_op *op, uint64_t *x, uint64_t va)
++{
++	/* CAS compares with Rs and stores Rt, a store has its value in Rt, the others in Rs */
++	uint64_t operand = dtv_lse2_operand(x, op->kind == DTV_LSE2_STORE ? op->rt : op->rs);
++	uint64_t swap = dtv_lse2_operand(x, op->rt), old = 0;
++	const unsigned int to = op->kind == DTV_LSE2_CAS ? op->rs : op->rt;
++	int error;
++
++	if (op->pair) {
++		operand = (uint32_t)operand | dtv_lse2_operand(x, op->rs + 1u) << 32;
++		swap = (uint32_t)swap | dtv_lse2_operand(x, op->rt + 1u) << 32;
++	}
++	error = dtv_lse2_access(op, va, operand, swap, &old);
++	if (error != 0 || op->kind == DTV_LSE2_STORE) {
++		return error;
++	}
++	if (op->pair) {
++		x[to] = (uint32_t)old;		/* to is even, so it is not 31 */
++		if (to + 1u != 31) {
++			x[to + 1u] = old >> 32;
++		}
++		return 0;
++	}
++	if (op->extend != 0) {
++		const unsigned int up = 64u - 8u * op->bytes;
++
++		old = (uint64_t)((int64_t)(old << up) >> up);
++		if (op->extend == 32) {
++			old = (uint32_t)old;
++		}
++	}
++	if (to != 31) {
++		x[to] = old;
++	}
++	return 0;
++}
++
++#endif /* _ARM64_DTV_LSE2_H_ */
+diff --git a/osfmk/arm64/dtv_lse2_ops.h b/osfmk/arm64/dtv_lse2_ops.h
+new file mode 100644
+index 0000000..e61c82c
+--- /dev/null
++++ b/osfmk/arm64/dtv_lse2_ops.h
+@@ -0,0 +1,65 @@
++/*
++ * DarwinTV (M27): the four accesses to memory that the emulation of FEAT_LSE2 is made of
++ * (osfmk/arm64/dtv_lse2.h), as assembler macros: osfmk/arm64/machine_routines_asm.s puts them in
++ * functions with a copyio recovery handler, tests/lse2_ops_host.S in plain ones, so that
++ * tests/test_lse2.py runs the instructions the kernel runs.
++ *
++ * All the addresses are aligned to the size of the access.  LSE (Armv8.1) is needed.
++ */
++#ifndef _ARM64_DTV_LSE2_OPS_H_
++#define _ARM64_DTV_LSE2_OPS_H_
++
++/* Reads of DTV_LSE2_READ128 before it gives up; each one more is another core's store. */
++#define DTV_LSE2_READS	64
++
++/* DTV_LSE2_READ64 va, value: one LDAR of 8 aligned bytes, single-copy atomic on any ARMv8. */
++.macro DTV_LSE2_READ64 va, value
++	ldar	\value, [\va]
++.endm
++
++/*
++ * DTV_LSE2_READ128 va, lo, hi, lo2, hi2, left: 16 aligned bytes as they were at one moment, into
++ * lo and hi, without a store.  left is 0 if other cores never let two reads agree.
++ *
++ * Without FEAT_LSE2 the architecture has no such read.  Two loads of 8 bytes are two accesses,
++ * and an LDXP of two X registers is promised to be one only when its STXP succeeds; a CASP is one,
++ * and is a store: it faults on a page the program may only read, and it makes a line dirty that
++ * belongs to a load.  So the read is done until two in a row give the same 16 bytes:
++ * - LDAXP is an acquire, so no half of the second read is done before both halves of the first.
++ * - Each half is single-copy atomic, so if the two reads agree and no half changed and changed
++ *   back in between, then at the moment between the two reads memory held these 16 bytes.
++ * - What is left is a first read torn by one store, and a second store, of the old value, to the
++ *   same half before the second read.  A Cortex-A76 reads an aligned pair in write-back memory
++ *   from its L1 cache in one 128-bit access, so that its reads are not torn in the first place;
++ *   that is the core's way and not a promise of the architecture, hence the second read.
++ */
++.macro DTV_LSE2_READ128 va, lo, hi, lo2, hi2, left
++	mov	\left, #DTV_LSE2_READS
++	ldaxp	\lo, \hi, [\va]
++Ldtv_lse2_read\@:
++	ldaxp	\lo2, \hi2, [\va]
++	cmp	\lo, \lo2
++	ccmp	\hi, \hi2, #0, eq
++	b.eq	Ldtv_lse2_same\@
++	mov	\lo, \lo2
++	mov	\hi, \hi2
++	sub	\left, \left, #1
++	cbnz	\left, Ldtv_lse2_read\@
++Ldtv_lse2_same\@:
++	clrex				// nothing is stored: drop the reservation
++.endm
++
++/*
++ * DTV_LSE2_CAS64 va, old, new and DTV_LSE2_CAS128 va, old, old2, new, new2: one compare-and-swap,
++ * acquire and release; old gets what memory held.  CASP wants an even register and the next one,
++ * twice.
++ */
++.macro DTV_LSE2_CAS64 va, old, new
++	casal	\old, \new, [\va]
++.endm
++
++.macro DTV_LSE2_CAS128 va, old, old2, new, new2
++	caspal	\old, \old2, \new, \new2, [\va]
++.endm
++
++#endif /* _ARM64_DTV_LSE2_OPS_H_ */
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 864fb20..aa579d7 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -35,6 +35,9 @@
+ #include <pexpert/arm64/board_config.h>
+ #include <sys/errno.h>
+ #include "assym.s"
++#if DARWIN_TV_KEXT_ABI_MACOSX
++#include <arm64/dtv_lse2_ops.h>
++#endif
+ 
+ /*
+  * Fault recovery.
+@@ -871,6 +874,101 @@ LEXT(_copyout_atomic64)
+ 	POP_FRAME
+ 	ARM64_STACK_EPILOG EXT(_copyout_atomic64)
+ 
++#if DARWIN_TV_KEXT_ABI_MACOSX
++/*
++ * DarwinTV (M27): the accesses to user memory of the FEAT_LSE2 emulation (osfmk/arm64/dtv_lse2.h),
++ * in the way of _copyin_atomic64 and _copyout_atomic64: at the user's own address, with PAN off
++ * (copyio.c), and a recovery handler.  A fault in the range is served by handle_kernel_abort() as
++ * any copyio's is, and the access done again; when it cannot be served the function returns
++ * EFAULT.  The user's values are wiped from the registers, as in _bcopyin.
++ *
++ * int _dtv_lse2_read64(user_addr_t src, uint64_t *dst)
++ */
++	.text
++	.align 2
++	.globl EXT(_dtv_lse2_read64)
++LEXT(_dtv_lse2_read64)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	COPYIO_RECOVER_RANGE 1f
++	DTV_LSE2_READ64 x0, x8
++1:
++	str		x8, [x1]
++	mov		x0, #0
++	mov		x8, xzr
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(_dtv_lse2_read64)
++
++/*
++ * int _dtv_lse2_read128(user_addr_t src, uint64_t dst[2])
++ *
++ * EAGAIN: other cores wrote there all the time, dst is not written.
++ */
++	.text
++	.align 2
++	.globl EXT(_dtv_lse2_read128)
++LEXT(_dtv_lse2_read128)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	COPYIO_RECOVER_RANGE 1f
++	DTV_LSE2_READ128 x0, x8, x9, x10, x11, x12
++1:
++	mov		x0, #EAGAIN
++	cbz		x12, 2f
++	stp		x8, x9, [x1]
++	mov		x0, #0
++2:
++	mov		x8, xzr
++	mov		x9, xzr
++	mov		x10, xzr
++	mov		x11, xzr
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(_dtv_lse2_read128)
++
++/*
++ * int _dtv_lse2_cas64(user_addr_t dst, uint64_t *expected, uint64_t desired)
++ */
++	.text
++	.align 2
++	.globl EXT(_dtv_lse2_cas64)
++LEXT(_dtv_lse2_cas64)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	ldr		x4, [x1]
++	COPYIO_RECOVER_RANGE 1f
++	DTV_LSE2_CAS64 x0, x4, x2
++1:
++	str		x4, [x1]
++	mov		x0, #0
++	mov		x2, xzr
++	mov		x4, xzr
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(_dtv_lse2_cas64)
++
++/*
++ * int _dtv_lse2_cas128(user_addr_t dst, uint64_t expected[2], const uint64_t desired[2])
++ */
++	.text
++	.align 2
++	.globl EXT(_dtv_lse2_cas128)
++LEXT(_dtv_lse2_cas128)
++	COPYIO_STACK_PROLOG
++	PUSH_FRAME
++	ldp		x4, x5, [x1]
++	ldp		x6, x7, [x2]
++	COPYIO_RECOVER_RANGE 1f
++	DTV_LSE2_CAS128 x0, x4, x5, x6, x7
++1:
++	stp		x4, x5, [x1]
++	mov		x0, #0
++	mov		x4, xzr
++	mov		x5, xzr
++	mov		x6, xzr
++	mov		x7, xzr
++	POP_FRAME
++	ARM64_STACK_EPILOG EXT(_dtv_lse2_cas128)
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ /*
+  * int _bcopyout(const char *src, user_addr_t dst, vm_size_t len)
+  */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 9d02f86..657681b 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -42,6 +42,8 @@
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ #include <arm64/dtv_jscvt.h>
+ #include <arm64/dtv_frintts.h>
++#include <arm64/dtv_fcma.h>
++#include <arm64/dtv_lse2.h>
+ 
+ /*
+  * DarwinTV (M27), dtvjscvt_fast=1: FJCVTZS handled in the EL0 synchronous vector itself
+@@ -1240,6 +1242,8 @@ enum dtv_trap_class {
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ 	DTV_TRAP_JSCVT,       /* fjcvtzs (FEAT_JSCVT) */
+ 	DTV_TRAP_FRINTTS,     /* frint32z/x, frint64z/x (FEAT_FRINTTS) */
++	DTV_TRAP_FCMA,        /* fcmla, fcadd, fmlal, fmlsl, with dtvisa=1; a run counts once */
++	DTV_TRAP_LSE2,        /* unaligned atomics, ldapur, stlur, with dtvisa=2 */
+ #endif
+ 	DTV_TRAP_UNKNOWN,     /* not emulated: becomes SIGILL */
+ 	DTV_TRAP_COUNT
+@@ -1264,6 +1268,8 @@ static const char * const dtv_trap_names[DTV_TRAP_COUNT] = {
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ 	"jscvt",
+ 	"frintts",
++	"fcma",
++	"lse2",
+ #endif
+ 	"sigill"
+ };
+@@ -1570,6 +1576,249 @@ dtv_emulate_frintts_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 	set_user_saved_state_pc(state, get_saved_state_pc(state) + 4);
+ 	return TRUE;
+ }
++
++/*
++ * DarwinTV (M27), dtvisa=: instructions every Mac has and the Cortex-A76 has not, which macOS and
++ * the programs made for it run with no feature check.  A mask, 0 when it is not given:
++ *   1  FCMLA, FCADD (FEAT_FCMA), FMLAL, FMLSL and their second halves (FEAT_FHM):
++ *      osfmk/arm64/dtv_fcma.h
++ *   2  atomics, LDAR, STLR and LDAPR at an unaligned address inside 16 aligned bytes (FEAT_LSE2),
++ *      and LDAPUR and STLUR (FEAT_LRCPC2) inside them: osfmk/arm64/dtv_lse2.h
++ * For 64-bit programs only.
++ */
++#define DTV_ISA_FCMA	1
++#define DTV_ISA_LSE2	2
++
++static int dtv_isa_state = -1;		/* -1: the boot argument is not read yet; else the mask */
++
++static boolean_t
++dtv_isa_enabled(int bit)
++{
++	if (__improbable(dtv_isa_state < 0)) {
++		int value = 0;
++
++		if (!PE_parse_boot_argn("dtvisa", &value, sizeof(value))) {
++			value = 0;
++		}
++		dtv_isa_state = value & (DTV_ISA_FCMA | DTV_ISA_LSE2);
++		if (dtv_isa_state != 0) {
++			printf("dtv: emulated at EL0:%s%s (dtvisa=%d)\n",
++			    (dtv_isa_state & DTV_ISA_FCMA) ? " fcmla, fcadd, fmlal, fmlsl;" : "",
++			    (dtv_isa_state & DTV_ISA_LSE2) ? " unaligned atomics, ldapur, stlur;" : "",
++			    dtv_isa_state);
++		}
++	}
++	return (dtv_isa_state & bit) != 0;
++}
++
++/*
++ * How many of each kind, with or without dtvtrap=1: the first of a kind names itself, and the
++ * table follows when the count of one passes 2^16, 2^24 and 2^32.  That is 28 lines at most,
++ * however long the machine is up.
++ */
++enum dtv_isa_kind {
++	DTV_ISA_KIND_FCMLA = 0,         /* the order of enum dtv_fcma_kind */
++	DTV_ISA_KIND_FCADD,
++	DTV_ISA_KIND_FMLAL,
++	DTV_ISA_KIND_LOAD,
++	DTV_ISA_KIND_STORE,
++	DTV_ISA_KIND_ATOMIC,
++	DTV_ISA_KIND_CAS,
++	DTV_ISA_KIND_COUNT
++};
++
++static const char * const dtv_isa_names[DTV_ISA_KIND_COUNT] = {
++	"fcmla", "fcadd", "fmlal", "load", "store", "atomic", "cas"
++};
++
++static uint64_t dtv_isa_counts[DTV_ISA_KIND_COUNT];
++
++static void
++dtv_isa_note(enum dtv_isa_kind kind, uint32_t instr, uint64_t pc, uint64_t count)
++{
++	const uint64_t before = os_atomic_add_orig(&dtv_isa_counts[kind], count, relaxed);
++	unsigned int bit, i;
++
++	if (__improbable(before == 0)) {
++		printf("dtv isa: first %s pc=%p instr=%08x\n", dtv_isa_names[kind], (void *)pc, instr);
++	}
++	for (bit = 16; bit <= 32; bit += 8) {
++		if (__improbable(before < (1ull << bit) && before + count >= (1ull << bit))) {
++			printf("dtv isa:");
++			for (i = 0; i < DTV_ISA_KIND_COUNT; i++) {
++				printf(" %s=%llu", dtv_isa_names[i],
++				    os_atomic_load(&dtv_isa_counts[i], relaxed));
++			}
++			printf("\n");
++		}
++	}
++}
++
++/*
++ * FCMLA, FCADD, FMLAL and FMLSL on the saved registers, as SHA-512 above.  libBLAS writes many of
++ * them in a row, so one exception goes on through those that follow, up to DTV_FCMA_RUN: they are
++ * read once, from the 4 KiB of code the first is in, which EL0 may execute as it did the first,
++ * and any other word ends the run.  Nothing in a run can fault or branch.  Under a debugger, where a
++ * step or a breakpoint may be due on the next instruction, it is one at a time.  Returns TRUE when
++ * the instruction was emulated.
++ */
++#define DTV_FCMA_RUN	32
++
++static boolean_t
++dtv_emulate_fcma_at_el0(arm_saved_state_t *state, uint32_t instr)
++{
++	thread_t thread = current_thread();
++	arm_neon_saved_state_t *ns = thread->machine.uNeon;
++	const uint64_t pc = get_saved_state_pc(state);
++	uint32_t code[DTV_FCMA_RUN], words = 1, done = 0;
++	struct dtv_fcma_op op;
++
++	if (ns == NULL || !is_saved_state64(state) || !dtv_fcma_decode(instr, &op)) {
++		return FALSE;
++	}
++	code[0] = instr;
++	if (thread->machine.DebugData == NULL && !(get_saved_state_cpsr(state) & PSR64_SS)) {
++		const uint32_t left = (uint32_t)((0x1000 - (pc & 0xFFF)) / sizeof(uint32_t));
++
++		words = left < DTV_FCMA_RUN ? left : DTV_FCMA_RUN;
++		if (words > 1 && copyin((user_addr_t)pc + sizeof(uint32_t), &code[1],
++		    (words - 1) * sizeof(uint32_t)) != 0) {
++			words = 1;
++		}
++	}
++	do {
++		const uint32_t fpcr = ns->ns_64.fpcr;
++		union dtv_q d, n, m;
++		uint64_t a[2], b[2];
++		uint32_t fpsr;
++		boolean_t interrupts;
++
++		dtv_q_read(ns, op.rd, &d);
++		dtv_q_read(ns, op.rn, &n);
++		dtv_q_read(ns, op.rm, &m);
++		dtv_fcma_prepare(&op, fpcr, d.d, n.d, m.d, a, b);
++
++		/*
++		 * The program's FPCR is in place for this one call, some twenty instructions: no
++		 * interrupt may come in it, as its handler would run with that FPCR.
++		 */
++		interrupts = ml_set_interrupts_enabled(FALSE);
++		fpsr = dtv_fcma_lanes(&op, fpcr, d.d, a, b);
++		(void)ml_set_interrupts_enabled(interrupts);
++
++		bcopy(&d.q, &ns->ns_64.v.q[op.rd], sizeof(d.q));
++		ns->ns_64.fpsr |= fpsr;
++		dtv_isa_note((enum dtv_isa_kind)op.kind, code[done], pc + done * sizeof(uint32_t), 1);
++		done++;
++	} while (done < words && dtv_fcma_decode(code[done], &op));
++
++	set_user_saved_state_pc(state, pc + done * sizeof(uint32_t));
++	return TRUE;
++}
++
++/* PAR_EL1 for an access of EL0 to va.  Interrupts are off because their handlers use AT too. */
++static uint64_t
++dtv_lse2_probe(uint64_t va, bool write)
++{
++	const boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
++	uint64_t par;
++
++	if (write) {
++		__asm__ volatile ("at s1e0w, %1\n" "isb\n" "mrs %0, par_el1" : "=r"(par) : "r"(va) : "memory");
++	} else {
++		__asm__ volatile ("at s1e0r, %1\n" "isb\n" "mrs %0, par_el1" : "=r"(par) : "r"(va) : "memory");
++	}
++	(void)ml_set_interrupts_enabled(interrupts);
++	return par;
++}
++
++enum dtv_lse2_answer {
++	DTV_LSE2_NOT_OURS,      /* the kernel's ordinary answer to the exception */
++	DTV_LSE2_RETURN,        /* back to EL0: it is done, or it is to be run again */
++	DTV_LSE2_ABORT,         /* the page is not there, or not for this access: an ordinary abort */
++};
++
++struct dtv_lse2_abort {
++	uint64_t       esr;
++	vm_offset_t    far;
++	fault_status_t code;
++	vm_prot_t      type;
++};
++
++/*
++ * An unaligned atomic of EL0 that took an alignment fault, or an LDAPUR or STLUR that was
++ * undefined, done as one access to the 8 or 16 aligned bytes around it (osfmk/arm64/dtv_lse2.h),
++ * at the program's own address:
++ * - The page is asked first, with the rights of EL0.  The alignment fault came before any look at
++ *   it, and an Apple core would now meet its translation or permission fault: a page that is not
++ *   there, that is to be copied on a write, that is read-only for a store.  *abort is that fault,
++ *   and handle_user_abort() does with it what it does with any other, be it paging in or a signal;
++ *   if it returns, the program runs the instruction again.
++ * - Then its memory type.  An atomic on memory that is not write-back is a fault of its own kind
++ *   (DFSC 0x35) or worse, and this board has programs with uncached surfaces.
++ * - The access checks the page table again, since another thread may have changed it: its fault is
++ *   served by copyio's recovery, or it returns EFAULT.  That and too much contention
++ *   run the instruction again, from EL0, where the thread can be stopped and killed.
++ */
++static enum dtv_lse2_answer
++dtv_emulate_lse2_at_el0(arm_saved_state_t *state, uint32_t instr, bool undefined,
++    struct dtv_lse2_abort *abort)
++{
++	static const enum dtv_isa_kind kinds[DTV_LSE2_LOAD + 1] = {
++		[DTV_LSE2_LDADD ... DTV_LSE2_SWP] = DTV_ISA_KIND_ATOMIC,
++		[DTV_LSE2_CAS] = DTV_ISA_KIND_CAS,
++		[DTV_LSE2_STORE] = DTV_ISA_KIND_STORE,
++		[DTV_LSE2_LOAD] = DTV_ISA_KIND_LOAD,
++	};
++	uint64_t address, va, par;
++	struct dtv_lse2_op op;
++	uint64_t *x;
++	bool write;
++
++	_Static_assert(offsetof(arm_saved_state64_t, sp) == 31 * sizeof(uint64_t),
++	    "x0 to x30 and SP are not one array");
++
++	if (!is_saved_state64(state) || !dtv_lse2_decode(instr, &op) || (undefined && !op.unscaled)) {
++		return DTV_LSE2_NOT_OURS;
++	}
++	x = &saved_state64(state)->x[0];
++	address = dtv_lse2_address(&op, x);
++	va = VM_USER_STRIP_TBI(address);
++	if ((address & TTBR_SELECTOR) != 0 || !dtv_lse2_inside(va, op.bytes)) {
++		return DTV_LSE2_NOT_OURS;
++	}
++	write = op.kind != DTV_LSE2_LOAD;
++	par = dtv_lse2_probe(va, write);
++	if ((par & PAR_F) != 0) {
++		abort->code = (fault_status_t)((par >> 1) & ISS_DA_FSC_MASK);
++		if (!is_vm_fault(abort->code)) {
++			return DTV_LSE2_NOT_OURS;
++		}
++		abort->esr = ((uint64_t)ESR_EC_DABORT_EL0 << ESR_EC_SHIFT) | ESR_IL |
++		    (write ? ISS_DA_WNR : 0) | (uint64_t)abort->code;
++		abort->far = (vm_offset_t)address;
++		abort->type = write ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
++		set_saved_state_esr(state, abort->esr);
++		set_saved_state_far(state, (register_t)address);
++		return DTV_LSE2_ABORT;
++	}
++	if ((par >> 56) != MAIR_WRITEBACK) {
++		return DTV_LSE2_NOT_OURS;
++	}
++	switch (dtv_lse2_emulate(&op, x, va)) {
++	case 0:
++		dtv_isa_note(kinds[op.kind], instr, get_saved_state_pc(state), 1);
++		dtv_trap_note(DTV_TRAP_LSE2, instr, get_saved_state_pc(state));
++		set_user_saved_state_pc(state, get_saved_state_pc(state) + 4);
++		return DTV_LSE2_RETURN;
++	case EFAULT:
++	case EAGAIN:
++	case DTV_LSE2_BUSY:
++		return DTV_LSE2_RETURN;
++	default:
++		return DTV_LSE2_NOT_OURS;       /* EINVAL: outside the program's map */
++	}
++}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /*
+@@ -1921,6 +2170,28 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		dtv_trap_note(DTV_TRAP_FRINTTS, instr, get_saved_state_pc(state) - 4);
+ 		return;
+ 	}
++	/* DarwinTV (M27): with dtvisa=, FEAT_FCMA and FEAT_FHM, then LDAPUR and STLUR as one access. */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && dtv_isa_enabled(DTV_ISA_FCMA)) {
++		uint64_t dtv_fcma_pc = get_saved_state_pc(state);
++
++		if (dtv_emulate_fcma_at_el0(state, instr)) {
++			dtv_trap_note(DTV_TRAP_FCMA, instr, dtv_fcma_pc);
++			return;
++		}
++	}
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && dtv_isa_enabled(DTV_ISA_LSE2)) {
++		struct dtv_lse2_abort abort;
++
++		switch (dtv_emulate_lse2_at_el0(state, instr, true, &abort)) {
++		case DTV_LSE2_RETURN:
++			return;
++		case DTV_LSE2_ABORT:
++			handle_user_abort(state, abort.esr, abort.far, abort.code, abort.type, NULL);
++			return;
++		case DTV_LSE2_NOT_OURS:
++			break;                  /* across 16 bytes: byte by byte, below */
++		}
++	}
+ #endif
+ 	/* DarwinTV (M0): emulate the PAC encodings the static rewrite left behind. */
+ 	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
+@@ -2618,6 +2889,35 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+ 
+ 	thread->iotier_override = THROTTLE_LEVEL_NONE; /* Reset IO tier override before handling abort from userspace */
+ 
++#if DARWIN_TV_KEXT_ABI_MACOSX && !defined(HAS_APPLE_PAC)
++	/*
++	 * DarwinTV (M27): with dtvisa=2, an unaligned atomic inside 16 aligned bytes.  Either it is
++	 * done with here, or the fault becomes the one its page has for it, and is served below.
++	 */
++	if (is_alignment_fault(fault_code) && PSR64_IS_USER64(get_saved_state_cpsr(state)) &&
++	    dtv_isa_enabled(DTV_ISA_LSE2)) {
++		enum dtv_lse2_answer answer = DTV_LSE2_RETURN;  /* the code is gone: run it again */
++		struct dtv_lse2_abort abort;
++		uint32_t instr = 0;
++
++		if (copyin((user_addr_t)get_saved_state_pc(state), &instr, sizeof(instr)) == 0) {
++			answer = dtv_emulate_lse2_at_el0(state, instr, false, &abort);
++		}
++		if (answer == DTV_LSE2_RETURN) {
++			if (thread->t_rr_state.trr_fault_state != TRR_FAULT_NONE) {
++				thread_reset_pcs_done_faulting(thread);
++			}
++			return;
++		}
++		if (answer == DTV_LSE2_ABORT) {
++			esr = abort.esr;
++			fault_addr = abort.far;
++			fault_code = abort.code;
++			fault_type = abort.type;
++		}
++	}
++#endif
++
+ 	if (!is_servicible_fault(fault_code, esr, fault_addr, pmap) &&
+ 	    thread->t_rr_state.trr_fault_state != TRR_FAULT_NONE) {
+ 		thread_reset_pcs_done_faulting(thread);
+@@ -3405,6 +3705,16 @@ handle_kernel_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_ad
+ 			return;
+ 		}
+ 		panic_with_thread_kernel_state("Unaligned kernel data abort.", state);
++#if DARWIN_TV_KEXT_ABI_MACOSX
++	} else if (recover && fault_code == (fault_status_t)DTV_LSE2_FSC_UNSUPPORTED) {
++		/*
++		 * DarwinTV (M27): an atomic or exclusive on memory that is not write-back.  The FEAT_LSE2
++		 * emulation asks for the memory type before its CASP, and another thread of the program
++		 * can put another page there in between: that must not stop the machine.
++		 */
++		handle_kernel_abort_recover(state, esr, fault_addr, thread, recover);
++		return;
++#endif
+ 	} else if (is_parity_error(fault_code)) {
+ #if defined(APPLE_ARM64_ARCH_FAMILY)
+ 		/*
+-- 
+2.52.0
+

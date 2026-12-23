@@ -129,14 +129,30 @@ def part_of_patch(patch: Path, path: str) -> bytes | None:
     return b"".join(part) if part else None
 
 
-def file_of_patches(directory: Path, path: str) -> bytes | None:
-    """The content of ``path`` as the patches leave it: None when none touches it."""
-    # One series across the directories, in the order of the numbers of the patches (their
-    # names): a directory of work in progress may sort before patches/ by its path.
-    patches = sorted(
+def all_patches() -> list[Path]:
+    """Every patch of the series, in the order of the numbers of their names."""
+    return sorted(
         (patch for patches in PATCHES for patch in patches.glob("*.patch")),
         key=lambda patch: (patch.name, str(patch)),
     )
+
+
+def patches_without_slices() -> list[Path]:
+    """The series without the patches that give the core its slices (``dtvgpu_slice``): the core
+    as it was before them."""
+    return [
+        patch
+        for patch in all_patches()
+        if b"DTV_V3D_CSD_SLICE" not in (part_of_patch(patch, SOURCES[2]) or b"")
+    ]
+
+
+def file_of_patches(directory: Path, path: str, patches: list[Path] | None = None) -> bytes | None:
+    """The content of ``path`` as the patches leave it: None when none touches it."""
+    # One series across the directories, in the order of the numbers of the patches (their
+    # names): a directory of work in progress may sort before patches/ by its path.
+    if patches is None:
+        patches = all_patches()
     if not patches:
         return None
     if not shutil.which("git"):
@@ -159,11 +175,11 @@ def file_of_patches(directory: Path, path: str) -> bytes | None:
     return (directory / path).read_bytes() if touched else None
 
 
-def sources(directory: Path) -> list[Path]:
+def sources(directory: Path, patches: list[Path] | None = None) -> list[Path]:
     """The four files of the V3D hardware core, from the patches, written flat in the directory."""
     files = []
     for path in SOURCES:
-        content = file_of_patches(directory, path)
+        content = file_of_patches(directory, path, patches)
         if content is None:
             pytest.skip(f"no patch of {[str(d) for d in PATCHES]} touches {path}")
         (directory / Path(path).name).write_bytes(content)
@@ -330,3 +346,58 @@ def test_v3d_driver_macos_variant_on_the_fake_gpu(tmp_path: Path) -> None:
     if b"#define DTV_V3D_JOB_PROF 1" in (tmp_path / "dtv_v3d_hw.h").read_bytes():
         # Where the time of a job goes (dtvgpu_prof=1, scenario 11c).
         assert checks >= 633, checks
+    if b"#define DTV_V3D_OVERLAP 1" in (tmp_path / "dtv_v3d_hw.h").read_bytes():
+        # A job binned beside the render of another (dtvgpu_overlap=1, scenario 17).
+        assert checks >= 716, checks
+    if b"#define DTV_V3D_CSD_SLICE 1" in (tmp_path / "dtv_v3d_hw.h").read_bytes():
+        # A compute job in slices (dtvgpu_slice=N, scenario 12b): said with numbers, 2,400
+        # random grids, and through the fake GPU.
+        assert checks >= 10396, checks
+
+
+def test_a_dispatch_is_written_as_before(tmp_path: Path) -> None:
+    """What a compute dispatch costs the registers, in order, with its logs and its counters: the
+    same in the core as the patches before the slices leave it and in the core as they all leave
+    it, by polling and by interrupt.  Dispatches under 1,024 batches and far over (the whole grid
+    each time: the slices are the service's), one refused, one that faulted, one never finished,
+    one after the reset.  ``dtv_v3d_host.c csd-trace`` prints one line each, and the two must be
+    the same byte for byte: without ``dtvgpu_slice`` nothing changes on the GPU."""
+    (tmp_path / "before").mkdir()
+    before = sources(tmp_path / "before", patches_without_slices())
+    assert b"DTV_V3D_CSD_SLICE" not in before[2].read_bytes()
+    (tmp_path / "after").mkdir()
+    after = sources(tmp_path / "after")
+    assert b"DTV_V3D_CSD_SLICE" in after[2].read_bytes()
+    cc = compiler()
+    traces = []
+    for name, files in (("before", before), ("after", after)):
+        binary = tmp_path / f"trace_{name}"
+        built = subprocess.run(
+            [
+                cc,
+                "-std=c11",
+                "-O1",
+                "-g",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-DDARWIN_TV_KEXT_ABI_MACOSX",
+                f"-I{files[0].parent}",
+                str(HOST_SOURCE),
+                str(files[-1]),
+                "-o",
+                str(binary),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert built.returncode == 0, built.stderr.decode(errors="replace")
+        ran = subprocess.run(
+            [str(binary), "csd-trace"], capture_output=True, check=False, timeout=300
+        )
+        assert ran.returncode == 0, ran.stdout.decode()[-2000:] + ran.stderr.decode()[-2000:]
+        traces.append(ran.stdout)
+    assert b"dispatch 2: rc 0" in traces[0] and traces[0].count(b"\nev ") > 100
+    assert traces[0] == traces[1]

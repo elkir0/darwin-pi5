@@ -253,7 +253,8 @@ void DtvFan::tick()
 	if (!fStopping && fFan.running) {
 		uint64_t deadline = 0;
 
-		clock_interval_to_deadline(1, kMillisecondScale, &deadline);
+		/* Step once a second so the 1 Hz EMA and per-second slew rate match real time. */
+		clock_interval_to_deadline(1u, kSecondScale, &deadline);
 		thread_call_enter_delayed(fTick, deadline);
 	}
 }

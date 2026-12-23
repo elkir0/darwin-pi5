@@ -173,10 +173,9 @@ void rwa_compute_destroy(struct rwa_compute *compute);
  *   - MTLTextureUsageShaderWrite on it is refused by name. Metal has no depth format a
  *     shader stores to, and Gallium has no image binding for one either, so a texture
  *     made that way could only be bound to something that would not write it.
- *   - its texels do not come back through rwa_texture_read, which refuses it by name and
- *     says so: a texel of Depth32Float_Stencil8 holds two values of two kinds, and the
- *     one answer rwa_texture_read is able to give would be whichever of them the caller
- *     did not ask for. rwa_depth_read, below, asks for an aspect.
+ *   - a copy moves one aspect of a texel of Depth32Float_Stencil8, which holds two values
+ *     of two kinds: rwa_texture_read and rwa_texture_write its depth, rwa_buffer_texture_copy
+ *     the one its options name. rwa_depth_read, below, asks for an aspect.
  *
  * Everything else about it is a texture's: the width, the mip chain, the region of a
  * write, MTLTextureUsageShaderRead for a shader that samples it (which is what Metal's
@@ -254,6 +253,36 @@ struct rwa_texture *rwa_texture_view(struct rwa_texture *of, unsigned pixel_form
 struct rwa_texture *rwa_texture_view_swizzled(struct rwa_texture *of, unsigned pixel_format,
                                               const unsigned swizzle[4], char *why,
                                               size_t why_size);
+
+/*
+ * A view of a PART of a texture, as another type: all of
+ * -newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:. The view's level 0 is
+ * the texture's `level`, its slice 0 the texture's `slice`, and a face of a cube is a slice.
+ * What comes back is a texture for every call of this file -- sampled, written by a kernel,
+ * drawn into, resolved into, copied from and to, read and written by the processor, its
+ * mipmaps made -- and every level and slice one of them is given is the view's own: nothing
+ * outside of the part is reached. The sizes a shader asks for are the part's. A view of a
+ * view is a part of the part.
+ *
+ * Metal's rules, each a NULL and a sentence: the levels and slices are inside the texture's
+ * and not none; a 2D texture, an array of them, a cube and an array of cubes are viewed as
+ * one another, a 1D texture as an array of them and back, a multisample one likewise, a 3D
+ * one as itself alone; one slice for a type that is no array, six for each cube, whose
+ * faces are square.
+ *
+ * rwa_texture_view and rwa_texture_view_swizzled are this over all of the texture.
+ */
+struct rwa_texture_range {
+	unsigned pixel_format;      /* MTLPixelFormat */
+	unsigned type;              /* MTLTextureType */
+	unsigned level, levels;
+	unsigned slice, slices;
+	unsigned swizzle[4];        /* MTLTextureSwizzle, the identity being {2, 3, 4, 5} */
+};
+
+struct rwa_texture *rwa_texture_view_range(struct rwa_texture *of,
+                                           const struct rwa_texture_range *range, char *why,
+                                           size_t why_size);
 struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
 					     const struct rwa_texture_shape *shape,
 					     int surface_id, unsigned offset,
@@ -263,6 +292,10 @@ struct rwa_texture *rwa_texture_from_surface(struct rwa_device *device,
  * Pixels in and out, which is -replaceRegion:... and -getBytes:... on the Metal side. The
  * region is given in texels and `stride` in bytes per row of the caller's memory; a stride
  * of 0 means tightly packed. 0, or -1 and a sentence.
+ *
+ * Of a depth and stencil texture they give and take the depth, 4 bytes a texel, and leave the
+ * stencil as it is, as Apple's driver does; a depth format's texels are its own bytes and a
+ * Stencil8's one byte each.
  */
 int rwa_texture_write(struct rwa_texture *texture, unsigned level, unsigned layer,
 		      const unsigned origin[3], const unsigned size[3], const void *bytes,
@@ -272,8 +305,8 @@ int rwa_texture_read(struct rwa_texture *texture, unsigned level, unsigned layer
 		     size_t stride, char *why, size_t why_size);
 
 /*
- * What a depth/stencil texture holds, by aspect, which is the reading rwa_texture_read
- * cannot give.
+ * What a depth/stencil texture holds, by aspect, both at once if asked: rwa_texture_read
+ * gives one, in the format's own bytes.
  *
  * `depth` takes one float per texel and `stencil` one byte per texel, both tightly
  * packed in the region's own row-major order, and either may be NULL. An aspect the
@@ -519,6 +552,18 @@ int rwa_module_argbufs(struct rwa_device *device, const void *bitcode, size_t si
 		       unsigned *count, char *why, size_t why_size);
 
 /*
+ * What the function `entry` takes, as MTLRenderPipelineReflection and its compute sister tell
+ * it: air_reflect.h has the structure. Read from the module's metadata with the constants
+ * registered for these bytes (rwa_constants_register), without a device and without translating
+ * anything, so it takes no lock but the registration's. NULL and a sentence when it cannot be
+ * read. The result keeps no pointer into the bitcode and lives until rwa_reflection_free.
+ */
+struct air_reflection;
+struct air_reflection *rwa_module_reflect(const void *bitcode, size_t size, const char *entry,
+					  char *why, size_t why_size);
+void rwa_reflection_free(struct air_reflection *reflection);
+
+/*
  * THE ENCODER, which is these three calls and no object: an encoder's whole state is
  * (destination buffer, destination offset), which the caller passes to each one, so
  * -setArgumentBuffer:offset: is a driver-side assignment and nothing happens here until
@@ -673,14 +718,31 @@ int rwa_texture_copy(struct rwa_texture *src, unsigned src_slice, unsigned src_l
  * nothing recorded, when only the processor could do it. */
 int rwa_texture_copy_out(struct rwa_texture *src, struct rwa_texture *surface, char *why,
 			 size_t why_size);
+/* The same when `surface` holds `src` as the last copy out of it left it, untouched since: with a
+ * kernel that asks which part of a surface is written (dtvfbdamage), only what was drawn in `src`
+ * since that copy is copied, which may be nothing, and everything otherwise. */
+int rwa_texture_copy_out_changed(struct rwa_texture *src, struct rwa_texture *surface, char *why,
+				 size_t why_size);
+/* The lock seed of IOSurface `surface_id` was moved to `seed` by the caller, which locked it to say
+ * that the GPU has drawn in it and wrote nothing (dtvdrm.h, dtvdrm_surface_seed()). Any thread. */
+void rwa_surface_seed(struct rwa_device *device, uint32_t surface_id, uint32_t seed);
 int rwa_buffer_copy(struct rwa_buffer *src, size_t src_offset, struct rwa_buffer *dst,
 		    size_t dst_offset, size_t size, char *why, size_t why_size);
 int rwa_buffer_fill(struct rwa_buffer *dst, size_t offset, size_t size, uint8_t value, char *why,
 		    size_t why_size);
+/* `options` are MTLBlitOption's bits, which say what the rows of a depth and stencil texture hold:
+ * its depth, 4 bytes a texel, or with STENCIL_FROM_DEPTH_STENCIL its stencil, 1 byte. The other
+ * aspect of a written texel is kept. (They follow an int, where the arm64 convention of Apple's
+ * platforms leaves four bytes before a pointer: a library built before them finds the rest where
+ * it was.) */
+enum {
+	RWA_BLIT_DEPTH_FROM_DEPTH_STENCIL = 1,
+	RWA_BLIT_STENCIL_FROM_DEPTH_STENCIL = 2,
+};
 int rwa_buffer_texture_copy(struct rwa_buffer *buffer, size_t offset, size_t bytes_per_row,
 			    size_t bytes_per_image, struct rwa_texture *texture, unsigned slice,
 			    unsigned level, const unsigned origin[3], const unsigned size[3],
-			    int to_texture, char *why, size_t why_size);
+			    int to_texture, unsigned options, char *why, size_t why_size);
 int rwa_texture_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size);
 
 /* A render pass's load actions alone, for a pass that draws nothing (air_metal.c). */
@@ -807,6 +869,71 @@ int rwa_gpu_stats(struct rwa_gpu_stats *out);
  * Both zero when the cache is off and in a build without it. Takes no lock and makes no
  * kernel call, so a driver may ask from any thread. */
 void rwa_shader_cache_stats(uint64_t *hits, uint64_t *misses);
+
+/* The translations of a shader into the driver's own form since the process started, and the time
+ * each kind took: those the disk gave (dtvmetal_aircache=1, or RWA_AIR_CACHE=1 on the Mac, beside
+ * dtvmetal_cache=1), and those made, with a cache or without. One found in the process's own
+ * memory is in neither. Each one looked for on the disk is a hit or a miss of
+ * rwa_shader_cache_stats too. Takes no lock, so a driver may ask from any thread. */
+struct rwa_translation_stats {
+	uint64_t disk, disk_ns;
+	uint64_t made, made_ns;
+};
+void rwa_translation_stats(struct rwa_translation_stats *out);
+
+/*
+ * SMALL DRAWS NARROWED TO WHERE THEY LAND (air_bounds.h). A tile renderer loads and stores every
+ * tile inside its draws' scissors. For a draw of a few triangles with a wide scissor, or with none,
+ * rwa_render_draw works out on the processor where the vertices land and sets that rectangle as the
+ * scissor: the picture is the same and the job touches fewer tiles. RWA_BOUNDS=0 in the
+ * environment, or dtvmetal_bounds=0 in the boot arguments, turns it off.
+ *
+ * What became of a draw: narrowed, or why it kept the scissor it came with.
+ */
+enum rwa_bounds {
+	RWA_BOUNDS_NARROWED,
+	RWA_BOUNDS_COVERED,    /* the pass draws as wide already, or clears */
+	RWA_BOUNDS_SMALL,      /* the caller's own rectangle is a few tiles, or empty */
+	RWA_BOUNDS_PRIMITIVE,  /* points, lines, or triangles filled with lines */
+	RWA_BOUNDS_MANY,       /* more vertices than are worth it, instances counted */
+	RWA_BOUNDS_STAGE,      /* the vertex stage has something that is not followed */
+	RWA_BOUNDS_BUFFER,     /* a buffer it reads is not mapped */
+	RWA_BOUNDS_GPU_WROTE,  /* the GPU was given one of them to write */
+	RWA_BOUNDS_READ,       /* it reads outside a buffer */
+	RWA_BOUNDS_CLOSE,      /* a rounding decides a choice of the stage, or a whole number */
+	RWA_BOUNDS_LONG,       /* a loop of too many turns */
+	RWA_BOUNDS_NOWHERE,    /* a vertex is not surely in front of the eye, or cannot be placed */
+	RWA_BOUNDS_WIDE,       /* the vertices' rectangle is about the caller's */
+	RWA_BOUNDS_COUNT
+};
+const char *rwa_bounds_name(enum rwa_bounds how);
+
+/* The draws since the process started: all of them, by what became of them, and the time spent on
+ * those whose vertices were worked out. All zero with the switch off. Takes no lock, so a driver
+ * may ask from any thread. */
+struct rwa_bounds_stats {
+	uint64_t draws, ns;
+	uint64_t by[RWA_BOUNDS_COUNT];
+};
+void rwa_bounds_stats(struct rwa_bounds_stats *out);
+
+/* A vertex's clip-space position without its depth, as the processor works it out, and how far the
+ * GPU's own may be from each of the three. */
+struct rwa_bounds_vertex {
+	float x, y, w;
+	float x_off, y_off, w_off;
+};
+
+/* The last draw of this device, for the tests: under the same serialisation as the draws. */
+struct rwa_bounds_last {
+	enum rwa_bounds how;
+	const char *stage;             /* what is not followed of the vertex stage, or NULL */
+	unsigned caller[4];            /* x, y, width, height: what the draw could touch before */
+	unsigned rectangle[4];         /* and the scissor it was given, when narrowed */
+	unsigned count;                /* the vertices worked out, 0 when none was */
+	struct rwa_bounds_vertex vertex[64];
+};
+void rwa_bounds_last(const struct rwa_device *device, struct rwa_bounds_last *out);
 
 /* With RWA_PROBE's bit 0 set: the samples the last of the first 256 draws passed (all ones:
  * not counted). Bit 1 draws with an opaque white fragment stage (air_metal.c, the probes). */
@@ -1022,11 +1149,9 @@ struct rwa_vertex_layout {
  * end.
  *
  * It is in the SHAPE because that is where Metal puts it -- blend state is compiled into
- * the pipeline, not set on the encoder -- with ONE exception that is therefore refused:
- * the four factors that read Metal's BLEND COLOUR
- * (-setBlendColorRed:green:blue:alpha:) are encoder state, this contract has nowhere to
- * carry it, and the driver's own setter is a stub. See the refusal list at
- * rwa_render_create.
+ * the pipeline, not set on the encoder -- with ONE exception: the colour that four of the
+ * factors read (-setBlendColorRed:green:blue:alpha:) is the encoder's, and comes with each
+ * draw (rwa_draw.blend_color).
  */
 struct rwa_color_blend {
 	unsigned blending_enabled;               /* isBlendingEnabled */
@@ -1271,15 +1396,6 @@ void rwa_depth_stencil_destroy(struct rwa_depth_stencil *state);
  * blend fields were added to end, so each is a sentence with the caller's own words in
  * it:
  *
- *   - MTLBlendFactorBlendColor, OneMinusBlendColor, BlendAlpha and OneMinusBlendAlpha
- *     (11-14). Gallium has all four (PIPE_BLENDFACTOR_CONST_COLOR and friends) and so
- *     does the hardware; what nothing here has is the COLOUR. Metal keeps it on the
- *     encoder, -setBlendColorRed:green:blue:alpha:, so it is not pipeline state and not
- *     in this shape -- and the driver's own setter is a stub that drops it. Honouring
- *     them would blend against the zero a Gallium context starts with, which is
- *     "multiply by nothing": the layer would vanish instead of failing. Serving them is
- *     one float[4] in rwa_draw and one call to set_blend_color, on the day something
- *     asks.
  *   - MTLBlendFactorSource1Color, OneMinusSource1Color, Source1Alpha and
  *     OneMinusSource1Alpha (15-18): dual-source blending, where the second factor comes
  *     from a SECOND fragment output at [[color(0), index(1)]]. Neither this contract nor
@@ -1441,10 +1557,10 @@ void rwa_render_times(const struct rwa_render *render, double ms[RWA_RENDER_TIME
  * nothing to bound it against: the shader reads its own buffer with it, and reading past
  * that buffer is the application's business, exactly as it is in Metal.
  *
- * Primitive restart is not in this contract because it is not in Metal: there is no
- * restart index anywhere in MTLRenderCommandEncoder, so 0xFFFF is an ordinary index
- * here, and Gallium's `primitive_restart` stays off. A driver ported from GL would get
- * that backwards.
+ * Primitive restart is not a field of this contract because Metal gives no choice of it:
+ * a line strip or a triangle strip is always cut at an index of all ones (0xFFFF, or
+ * 0xFFFFFFFF for 32-bit indices), and the library does that by itself. In a list of
+ * points, lines or triangles such an index is a vertex like another.
  */
 struct rwa_vertex_stream {
 	struct rwa_buffer *buffer;   /* NULL: nothing bound at this index */
@@ -1597,6 +1713,11 @@ struct rwa_draw {
 	unsigned fill_mode;
 	unsigned depth_clamp;
 	float depth_bias, depth_slope_scale, depth_bias_clamp;
+
+	/* -setBlendColorRed:green:blue:alpha:, which MTLBlendFactorBlendColor, BlendAlpha and
+	 * their one-minus forms read. All zero is what an encoder starts with. At the END of the
+	 * struct, so that nothing before it moves. */
+	float blend_color[4];
 };
 
 /* One argument of a pipeline's vertex or fragment function, as Metal's reflection lists them. */

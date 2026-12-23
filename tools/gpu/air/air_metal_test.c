@@ -1332,20 +1332,31 @@ run_depth(const char *path, const char *func, const char *colorspec, const char 
       return 1;
    }
 
-   /* The depth texture is refused by rwa_texture_read by name, and that refusal is part
-    * of the contract rather than an accident, so it is shown here: a caller that asks
-    * for a depth texel the colour way is told which call to use instead.
+   /* The depth texture is written and read as Metal does it, in rows of its depth alone (4 bytes a
+    * texel for Depth32Float_Stencil8 too, 2 for Depth16Unorm), and rwa_depth_read says the same.
     */
    {
-      uint8_t ignored[TEX * TEX * 8];
-      const unsigned extent[3] = { TEX, TEX, 1 };
-      char refusal[WHY] = "";
-      int rc = rwa_texture_read(zt, 0, 0, origin, extent, ignored, 0, refusal,
-                                sizeof(refusal));
-      printf("air_metal_test: rwa_texture_read of the depth attachment %s: %s\n",
-             rc == 0 ? "RETURNED 0, which it must not" : "is refused", refusal);
-      if (rc == 0)
+      const unsigned extent[3] = { TEX, TEX, 1 }, bytes = zformat == 250 ? 2 : 4;
+      uint8_t in[TEX * TEX * 4], out[TEX * TEX * 4];
+      float depth[TEX * TEX];
+      bool same = true;
+      for (unsigned i = 0; i < TEX * TEX; i++) {
+         const uint16_t unorm = (uint16_t)(i * 4096);
+         const float value = (float)i / 16.0f;
+         memcpy(in + i * bytes, bytes == 2 ? (const void *)&unorm : (const void *)&value, bytes);
+      }
+      if (rwa_texture_write(zt, 0, 0, origin, extent, in, 0, why, sizeof(why)) != 0 ||
+          rwa_texture_read(zt, 0, 0, origin, extent, out, 0, why, sizeof(why)) != 0 ||
+          rwa_depth_read(zt, 0, 0, origin, extent, depth, NULL, why, sizeof(why)) != 0) {
+         printf("air_metal_test: the depth attachment's texels: %s\n", why);
          return 1;
+      }
+      for (unsigned i = 0; i < TEX * TEX; i++)
+         same = same && depth[i] == (bytes == 2 ? (float)(i * 4096) / 65535.0f : (float)i / 16.0f);
+      if (!same || memcmp(in, out, TEX * TEX * bytes) != 0) {
+         printf("air_metal_test: the depth attachment does not hold the depths written into it\n");
+         return 1;
+      }
    }
 
    /* The fragment stage's buffers, filled per step below, and its textures, made the
@@ -5576,12 +5587,16 @@ enum {
    BF_ZERO = 0, BF_ONE = 1, BF_SRC_COLOR = 2, BF_INV_SRC_COLOR = 3,
    BF_SRC_ALPHA = 4, BF_INV_SRC_ALPHA = 5, BF_DST_COLOR = 6, BF_INV_DST_COLOR = 7,
    BF_DST_ALPHA = 8, BF_INV_DST_ALPHA = 9, BF_SRC_ALPHA_SAT = 10,
-   BF_BLEND_COLOR = 11, BF_SRC1_COLOR = 15, BF_PAST_END = 19,
+   BF_BLEND_COLOR = 11, BF_INV_BLEND_COLOR = 12, BF_BLEND_ALPHA = 13, BF_INV_BLEND_ALPHA = 14,
+   BF_SRC1_COLOR = 15, BF_PAST_END = 19,
    BO_ADD = 0, BO_SUB = 1, BO_RSUB = 2, BO_MIN = 3, BO_MAX = 4, BO_PAST_END = 5,
    CWM_NONE = 0x0, CWM_A = 0x1, CWM_B = 0x2, CWM_G = 0x4, CWM_R = 0x8,
    CWM_GB = 0x6, CWM_RA = 0x9, CWM_GBA = 0x7, CWM_RGB = 0xe, CWM_ALL = 0xf,
    MTL_BGRA8_UNORM = 80,
 };
+
+/* the encoder's blend colour in every draw of this mode (-setBlendColorRed:green:blue:alpha:) */
+static const float blend_colour[4] = { 0.25f, 0.5f, 0.125f, 0.75f };
 
 static float
 blend_min(float a, float b)
@@ -5621,6 +5636,10 @@ metal_factor(unsigned f, unsigned channel, const float src[4], const float dst[4
    case BF_INV_DST_ALPHA: return 1.0f - dst[3];
    case BF_SRC_ALPHA_SAT:
       return channel < 3 ? blend_min(src[3], 1.0f - dst[3]) : 1.0f;
+   case BF_BLEND_COLOR:     return blend_colour[channel];
+   case BF_INV_BLEND_COLOR: return 1.0f - blend_colour[channel];
+   case BF_BLEND_ALPHA:     return blend_colour[3];
+   case BF_INV_BLEND_ALPHA: return 1.0f - blend_colour[3];
    default:
       *modelled = false;
       return 0.0f;
@@ -5633,10 +5652,6 @@ metal_factor(unsigned f, unsigned channel, const float src[4], const float dst[4
  * (src/util/blend.h -- the plain factors run 1..10 and their one-minus forms are those
  * numbers with 0x10 set, so ZERO is 0x11), and a Metal number landing in this table is
  * the mistake this library's table exists to prevent.
- *
- * The two constant-colour factors answer 0 and their inverses 1, because that is what a
- * Gallium context holds before anyone calls set_blend_color -- which nothing here does,
- * and which is why the library refuses Metal's BlendColor factors outright.
  */
 static float
 gallium_factor(unsigned pf, unsigned channel, const float src[4], const float dst[4],
@@ -5651,15 +5666,15 @@ gallium_factor(unsigned pf, unsigned channel, const float src[4], const float ds
    case 4:    return dst[3];                                       /* DST_ALPHA */
    case 5:    return dc;                                           /* DST_COLOR */
    case 6:    return channel < 3 ? blend_min(src[3], 1.0f - dst[3]) : 1.0f;
-   case 7:    return 0.0f;                                         /* CONST_COLOR */
-   case 8:    return 0.0f;                                         /* CONST_ALPHA */
+   case 7:    return blend_colour[channel];                        /* CONST_COLOR */
+   case 8:    return blend_colour[3];                              /* CONST_ALPHA */
    case 0x11: return 0.0f;                                         /* ZERO */
    case 0x12: return 1.0f - sc;                                    /* INV_SRC_COLOR */
    case 0x13: return 1.0f - src[3];                                /* INV_SRC_ALPHA */
    case 0x14: return 1.0f - dst[3];                                /* INV_DST_ALPHA */
    case 0x15: return 1.0f - dc;                                    /* INV_DST_COLOR */
-   case 0x17: return 1.0f;                                         /* INV_CONST_COLOR */
-   case 0x18: return 1.0f;                                         /* INV_CONST_ALPHA */
+   case 0x17: return 1.0f - blend_colour[channel];                 /* INV_CONST_COLOR */
+   case 0x18: return 1.0f - blend_colour[3];                       /* INV_CONST_ALPHA */
    default:
       /* 0 and 0x0b..0x10 and 0x16 are no enumerator at all, and 9, 10, 0x19, 0x1a are
        * dual-source factors reading a second output that does not exist here. Both are
@@ -5928,6 +5943,13 @@ run_blend(const char *path, const char *func)
         BLEND_ON(BF_SRC_ALPHA_SAT, BF_ZERO, BO_ADD, BF_ONE, BF_ZERO, BO_ADD, CWM_ALL),
         false },
 
+      { "BlendColor and OneMinusBlendColor", MTL_RGBA32_FLOAT, 1, 1,
+        BLEND_ON(BF_BLEND_COLOR, BF_INV_BLEND_COLOR, BO_ADD, BF_BLEND_COLOR, BF_INV_BLEND_COLOR,
+                 BO_ADD, CWM_ALL), false },
+      { "OneMinusBlendAlpha and BlendAlpha", MTL_RGBA32_FLOAT, 1, 1,
+        BLEND_ON(BF_INV_BLEND_ALPHA, BF_BLEND_ALPHA, BO_ADD, BF_INV_BLEND_ALPHA, BF_BLEND_ALPHA,
+                 BO_ADD, CWM_ALL), false },
+
       /* THE WRITE MASKS, and the point of this group is the two that are NOT palindromes
        * under a bit reversal. A suite built out of All and None alone would pass with the
        * nibble backwards.
@@ -5977,9 +5999,6 @@ run_blend(const char *path, const char *func)
       /* AND WHAT MUST BE REFUSED BY NAME. Every one of these would otherwise draw
        * something.
        */
-      { "MTLBlendFactorBlendColor, whose colour is encoder state", MTL_RGBA32_FLOAT, 1, 1,
-        BLEND_ON(BF_BLEND_COLOR, BF_INV_SRC_ALPHA, BO_ADD, BF_ONE, BF_INV_SRC_ALPHA,
-                 BO_ADD, CWM_ALL), true },
       { "MTLBlendFactorSource1Color: dual-source, with no second output in the contract",
         MTL_RGBA32_FLOAT, 1, 1,
         BLEND_ON(BF_SRC1_COLOR, BF_INV_SRC_ALPHA, BO_ADD, BF_ONE, BF_INV_SRC_ALPHA,
@@ -6185,6 +6204,7 @@ run_blend(const char *path, const char *func)
                           .sampler_count = nsamp },
             .primitive = 4,                /* MTLPrimitiveTypeTriangleStrip */
             .vertex_start = 0, .vertex_count = 4,
+            .blend_color = { blend_colour[0], blend_colour[1], blend_colour[2], blend_colour[3] },
          };
          if (rwa_render_draw(render, &draw, why, sizeof(why)) != 0) {
             printf("blend: FAIL  rwa_render_draw: %s\n", why);

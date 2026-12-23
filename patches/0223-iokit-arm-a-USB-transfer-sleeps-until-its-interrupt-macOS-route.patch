@@ -1,0 +1,406 @@
+From 0000000000000000000000000000000000000223 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 15:37:30 -0400
+Subject: [PATCH] iokit/arm: a USB transfer sleeps until its interrupt (macOS
+ route)
+
+The thread that waits for a disk transfer looked at the event ring every 10 us,
+then every 100 us, for as long as the disk took.  It now looks three times, then
+sleeps until the controller's interrupt, for 2 ms at most.
+
+The interrupt went missing at first: an event is on the ring a moment before its
+interrupt, a look that takes it in that moment writes the Event Handler Busy flag
+down too early, the flag stays up and the controller holds the next interrupts
+back.  The wait writes it down again before it sleeps, then looks at the ring
+once more.  Three interrupts missing in a row turn the waits back to polling.
+dtvusb_sleep=0 polls from the start.
+
+On the board, reads of 1 MiB on an SSD: the same 190 MB/s, with 14 % of the
+processor in use in place of 28 % (m27-hw-138 against m27-hw-139).
+---
+ iokit/Kernel/arm/DtvXHCI.cpp |  96 ++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_xhci.c  | 117 +++++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_xhci.h  |  24 +++++++
+ 3 files changed, 237 insertions(+)
+
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index da781f5..fa4b0ab 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -82,6 +82,20 @@ static volatile bool dtv_xhci_stop_flag;
+ static volatile SInt64 dtv_xhci_irq_hits[DTV_XHCI_MAX_HC];
+ static volatile SInt64 dtv_xhci_irq_total;
+ static uint32_t dtv_xhci_irq_event;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The waits of a transfer sleep until the controller's interrupt (dtvusb_sleep=0: they poll, as
++ * before).  dtv_xhci_irq_proved is set once the interrupt of the first command was taken.
++ */
++#define DTV_XHCI_NAP_MS 2u
++static uint32_t dtv_xhci_nap_event[DTV_XHCI_MAX_HC];
++static bool dtv_xhci_irq_proved[DTV_XHCI_MAX_HC];
++/*
++ * Set while a disk request holds the controller: its own waits take the events, so the interrupt
++ * leaves the driver's thread alone, and dtv_xhci_request_end() wakes it when there is work for it.
++ */
++static volatile bool dtv_xhci_in_request[DTV_XHCI_MAX_HC];
++#endif
+ 
+ static LCK_GRP_DECLARE(dtv_xhci_lck_grp, "dtv_xhci");
+ static LCK_MTX_DECLARE(dtv_xhci_hc_lock0, &dtv_xhci_lck_grp);
+@@ -111,6 +125,14 @@ static void dtv_xhci_rp1_isr(void *ctx, uint32_t vec __unused)
+ 		dtv_xhci_ack_irq(&dtv_xhci_states[idx]);
+ 		OSIncrementAtomic64(&dtv_xhci_irq_hits[idx]);
+ 		OSIncrementAtomic64(&dtv_xhci_irq_total);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		/* The count is seen before the flag is read: see dtv_xhci_request_end(). */
++		__asm__ volatile("dmb ish" ::: "memory");
++		thread_wakeup((event_t)&dtv_xhci_nap_event[idx]);
++		if (dtv_xhci_in_request[idx]) {
++			return;
++		}
++#endif
+ 		thread_wakeup((event_t)&dtv_xhci_irq_event);
+ 	}
+ }
+@@ -339,10 +361,69 @@ static void __attribute__((format(printf, 2, 3))) dtv_xhci_kern_log(void *ctx __
+ 	va_end(ap);
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++static uint32_t dtv_xhci_kern_irq_count(void *ctx)
++{
++	const struct dtv_xhci_hc_ctx *hc = (const struct dtv_xhci_hc_ctx *)ctx;
++
++	return (uint32_t)OSAddAtomic64(0, &dtv_xhci_irq_hits[hc->index]);
++}
++
++/*
++ * Sleep until an interrupt after the count `seen`, for DTV_XHCI_NAP_MS at most.  The caller holds
++ * the controller's mutex, so there is one sleeper on each event.
++ */
++static enum dtv_xhci_nap dtv_xhci_kern_irq_wait(void *ctx, uint32_t seen)
++{
++	const struct dtv_xhci_hc_ctx *hc = (const struct dtv_xhci_hc_ctx *)ctx;
++	uint64_t deadline = 0;
++
++	if (!dtv_xhci_irq_proved[hc->index] || !ml_get_interrupts_enabled()) {
++		return DTV_XHCI_NAP_POLL;
++	}
++	clock_interval_to_deadline(DTV_XHCI_NAP_MS, kMillisecondScale, &deadline);
++	assert_wait_deadline((event_t)&dtv_xhci_nap_event[hc->index], THREAD_UNINT, deadline);
++	if (dtv_xhci_kern_irq_count(ctx) != seen) {
++		clear_wait(current_thread(), THREAD_AWAKENED);
++		return DTV_XHCI_NAP_WOKEN;
++	}
++	return thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT ? DTV_XHCI_NAP_OVER
++								      : DTV_XHCI_NAP_WOKEN;
++}
++
++/* A disk request begins; the caller holds the controller's mutex. */
++static uint32_t dtv_xhci_request_begin(uint32_t idx)
++{
++	dtv_xhci_in_request[idx] = true;
++	return dtv_xhci_states[idx].other_events;
++}
++
++/*
++ * It ends, the mutex still held.  The thread has work when the request took an event that was not
++ * its own, or when an interrupt came after its last look at the ring.  The flag goes down before
++ * the count is read, and the interrupt raises the count before it reads the flag: one of the two
++ * wakes the thread.
++ */
++static void dtv_xhci_request_end(uint32_t idx, uint32_t other_events)
++{
++	const struct dtv_xhci *hc = &dtv_xhci_states[idx];
++
++	dtv_xhci_in_request[idx] = false;
++	__asm__ volatile("dmb ish" ::: "memory");
++	if (hc->other_events != other_events || !dtv_xhci_irq_proved[idx] ||
++	    (uint32_t)OSAddAtomic64(0, &dtv_xhci_irq_hits[idx]) != hc->irq_seen) {
++		thread_wakeup((event_t)&dtv_xhci_irq_event);
++	}
++}
++
++#endif
+ static const struct dtv_xhci_ops dtv_xhci_kern_ops = {
+     dtv_xhci_kern_rd32,	    dtv_xhci_kern_wr32,		 dtv_xhci_kern_dma_alloc,
+     dtv_xhci_kern_dma_free, dtv_xhci_kern_dma_to_device, dtv_xhci_kern_dma_from_device,
+     dtv_xhci_kern_delay_us, dtv_xhci_kern_now_us,	 dtv_xhci_kern_log,
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++    dtv_xhci_kern_irq_count, dtv_xhci_kern_irq_wait,
++#endif
+ };
+ 
+ /* --------------------------------------------------------------------------
+@@ -572,6 +653,7 @@ int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks,
+ {
+ 	lck_mtx_t *mtx;
+ 	uint32_t ratio;
++	uint32_t other;
+ 	int rc;
+ 
+ 	if (unit != 0u || !dtv_msd_ready) {
+@@ -595,11 +677,13 @@ int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks,
+ 		lck_mtx_unlock(mtx);
+ 		return EINVAL;
+ 	}
++	other = dtv_xhci_request_begin(dtv_msd_hc_idx);
+ 	if (is_write) {
+ 		rc = dtv_usb_msd_write512(&dtv_msd_state, lba * ratio, nblocks * ratio, kbuf);
+ 	} else {
+ 		rc = dtv_usb_msd_read512(&dtv_msd_state, lba * ratio, nblocks * ratio, kbuf);
+ 	}
++	dtv_xhci_request_end(dtv_msd_hc_idx, other);
+ 	lck_mtx_unlock(mtx);
+ 	return rc == DTV_MSD_OK ? 0 : -rc;
+ }
+@@ -607,6 +691,7 @@ int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks,
+ int dtv_usb_disk_flush(uint32_t unit)
+ {
+ 	lck_mtx_t *mtx;
++	uint32_t other;
+ 	int rc;
+ 
+ 	if (unit != 0u || !dtv_msd_ready) {
+@@ -618,7 +703,9 @@ int dtv_usb_disk_flush(uint32_t unit)
+ 		lck_mtx_unlock(mtx);
+ 		return ENODEV;
+ 	}
++	other = dtv_xhci_request_begin(dtv_msd_hc_idx);
+ 	rc = dtv_usb_msd_flush(&dtv_msd_state);
++	dtv_xhci_request_end(dtv_msd_hc_idx, other);
+ 	lck_mtx_unlock(mtx);
+ 	return rc == DTV_MSD_OK ? 0 : -rc;
+ }
+@@ -1117,6 +1204,15 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 				      (unsigned long long)OSAddAtomic64(0, &dtv_xhci_irq_hits[i]),
+ 				      (unsigned)rp1_usb_vecs[i], (unsigned)intid);
+ 				irq_bound++;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				uint32_t sleeps = 1u;
++
++				PE_parse_boot_argn("dtvusb_sleep", &sleeps, sizeof(sleeps));
++				dtv_xhci_irq_proved[i] =
++				    sleeps != 0u && OSAddAtomic64(0, &dtv_xhci_irq_hits[i]) != 0;
++				IOLog("dtv xhci[%u]: the waits of a transfer %s\n", (unsigned)i,
++				      dtv_xhci_irq_proved[i] ? "sleep until the interrupt" : "poll");
++#endif
+ 			} else {
+ 				IOLog("dtv xhci[%u]: NO OP command ok (DMA verified)\n",
+ 				      (unsigned)i);
+diff --git a/iokit/Kernel/arm/dtv_xhci.c b/iokit/Kernel/arm/dtv_xhci.c
+index 8b01ff8..07d97a3 100644
+--- a/iokit/Kernel/arm/dtv_xhci.c
++++ b/iokit/Kernel/arm/dtv_xhci.c
+@@ -25,6 +25,11 @@
+ #define DTV_XHCI_RECOVERY_US 10000u    /* U/§9.2.6.2: TRSTRCY, 10 ms after a port reset */
+ #define DTV_XHCI_POWER_US 20000u       /* a bound of ours between port power and connect */
+ #define DTV_XHCI_STEP_US 100u	       /* the delay between two polls of a wait */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#define DTV_XHCI_QUICK_POLLS 20u /* the first polls of a wait, 10 us apart */
++#define DTV_XHCI_QUICK_IRQ 3u	 /* the same when the wait can then sleep */
++#define DTV_XHCI_LATE_RUN 3u	 /* late interrupts in a row before the waits poll again */
++#endif
+ 
+ #define DTV_XHCI_TRB_BYTES 16u
+ #define DTV_XHCI_ALL_ONES 0xffffffffu
+@@ -861,6 +866,7 @@ static void handle_event(struct dtv_xhci *x, const uint32_t ev[4])
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		for (uint32_t i = 0; i < DTV_XHCI_HID_MAX; i++) {
+ 			if (x->hid[i].present && slot == x->hid[i].slot && ep == x->hid[i].dci) {
++				x->other_events++;
+ 				on_hid_report(x, i, ptr, cc, DTV_XHCI_EVT_LEN(ev[2]));
+ 				break;
+ 			}
+@@ -868,6 +874,9 @@ static void handle_event(struct dtv_xhci *x, const uint32_t ev[4])
+ #endif
+ 		break;
+ 	case DTV_XHCI_TRB_PORT_EVT: /* X/§6.4.2.3: Port ID in 31:24 of the first word */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		x->other_events++;
++#endif
+ 		on_port(x, ev[0] >> 24);
+ 		break;
+ 	default:
+@@ -919,6 +928,106 @@ static int drain(struct dtv_xhci *x)
+ 	return n;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * Before a sleep: may the controller interrupt for the next event?  It does not while its Event
++ * Handler Busy flag is up (X/§4.17.2), and drain() takes the flag down only when it found an
++ * event.  An event is on the ring a moment before its interrupt: when a poll takes it in that
++ * moment, the flag goes up after drain() took it down, and stays up.  So take it down again, wait
++ * until the write has reached the controller, and look at the ring once more: true when an event
++ * is there, which came while the flag was up.
++ */
++static bool rearm(struct dtv_xhci *x)
++{
++	uint64_t erdp = x->event.bus + (uint64_t)DTV_XHCI_TRB_BYTES * x->event_deq;
++	const uint32_t *t = (const uint32_t *)x->event.va + 4u * x->event_deq;
++
++	ir_wr(x, DTV_XHCI_ERDP_LO, lo32(erdp) | DTV_XHCI_ERDP_EHB);
++	ir_wr(x, DTV_XHCI_ERDP_HI, hi32(erdp));
++	(void)ir_rd(x, DTV_XHCI_ERDP_LO);
++	from_device(x, t, DTV_XHCI_TRB_BYTES);
++	return (t[3] & DTV_XHCI_TRB_CYCLE) == x->event_cycle;
++}
++
++/* May a wait sleep until the interrupt?  Not once the interrupts have come late too often. */
++static bool can_sleep(const struct dtv_xhci *x)
++{
++	return x->ops->irq_count != NULL && x->ops->irq_wait != NULL &&
++	       x->irq_late_run < DTV_XHCI_LATE_RUN;
++}
++
++/* An event was on the ring when a nap ended without its interrupt. */
++static void irq_was_late(struct dtv_xhci *x)
++{
++	x->irq_late++;
++	x->irq_late_run++;
++	if (x->irq_late_run == DTV_XHCI_LATE_RUN) {
++		x->ops->log(x->ctx, "dtv xhci: %u interrupts missing in a row, the waits poll\n",
++			    x->irq_late_run);
++	} else if ((x->irq_late & (x->irq_late - 1u)) == 0u) {
++		x->ops->log(x->ctx, "dtv xhci: an event without its interrupt (%u so far)\n",
++			    x->irq_late);
++	}
++}
++
++/*
++ * Handle events until *flag is true, within timeout_us.  The clock bounds the wait; a count of
++ * the turns does when the clock stands still.  The port an attach call works on losing its
++ * device ends the wait at once.
++ *
++ * A few quick looks, then a sleep until the interrupt when the caller's ops have one.  The
++ * ring alone says whether the work is done: a lost interrupt costs one nap.  irq_seen is read
++ * before the ring, so an event that comes after the look at the ring ends the sleep at once.
++ */
++static int wait_flag(struct dtv_xhci *x, const bool *flag, uint32_t timeout_us)
++{
++	uint64_t start = now_us(x);
++	uint64_t last = start;
++	uint32_t polls = timeout_us / DTV_XHCI_STEP_US + DTV_XHCI_QUICK_POLLS + 1u;
++	uint32_t still = 0; /* turns in a row at the same time */
++	enum dtv_xhci_nap nap = DTV_XHCI_NAP_POLL;
++	uint32_t i;
++
++	for (i = 0;; i++) {
++		uint32_t step = i < DTV_XHCI_QUICK_POLLS ? 10u : DTV_XHCI_STEP_US;
++		bool sleeps = can_sleep(x);
++		uint64_t now;
++		int n;
++
++		if (sleeps) {
++			x->irq_seen = x->ops->irq_count(x->ctx);
++		}
++		n = drain(x);
++		if (nap == DTV_XHCI_NAP_WOKEN) {
++			x->irq_late_run = 0;
++		} else if (nap == DTV_XHCI_NAP_OVER && n > 0) {
++			irq_was_late(x);
++		}
++		nap = DTV_XHCI_NAP_POLL;
++		if (*flag) {
++			return DTV_XHCI_OK;
++		}
++		if (x->attach_lost) {
++			return DTV_XHCI_ENODEVICE;
++		}
++		now = now_us(x);
++		still = now == last ? still + 1u : 0u;
++		last = now;
++		if (still >= polls || now - start >= timeout_us) {
++			return DTV_XHCI_ETIMEDOUT;
++		}
++		if (sleeps && i >= DTV_XHCI_QUICK_IRQ) {
++			if (rearm(x)) {
++				continue;
++			}
++			nap = x->ops->irq_wait(x->ctx, x->irq_seen);
++		}
++		if (nap == DTV_XHCI_NAP_POLL) {
++			x->ops->delay_us(x->ctx, step);
++		}
++	}
++}
++#else
+ /*
+  * Handle events until *flag is true, within timeout_us; bounded by the clock and by the
+  * number of polls, as wait_reg.  The port an attach call works on losing its device ends
+@@ -946,6 +1055,7 @@ static int wait_flag(struct dtv_xhci *x, const bool *flag, uint32_t timeout_us)
+ 		x->ops->delay_us(x->ctx, step);
+ 	}
+ }
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ /* ---- Commands and control transfers ---------------------------------------------------- */
+ 
+@@ -1550,6 +1660,13 @@ void dtv_xhci_ack_irq(struct dtv_xhci *x)
+ 	}
+ 	op_wr(x, DTV_XHCI_USBSTS, DTV_XHCI_STS_EINT);
+ 	ir_wr(x, DTV_XHCI_IMAN, ir_rd(x, DTV_XHCI_IMAN) | DTV_XHCI_IMAN_IP);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * The write is posted: read it back, or it could reach the controller after the caller has
++	 * counted this interrupt, and take away the pending bit of the next event with it.
++	 */
++	(void)ir_rd(x, DTV_XHCI_IMAN);
++#endif
+ }
+ 
+ int dtv_xhci_poll(struct dtv_xhci *x)
+diff --git a/iokit/Kernel/arm/dtv_xhci.h b/iokit/Kernel/arm/dtv_xhci.h
+index 3ec4034..4e0f109 100644
+--- a/iokit/Kernel/arm/dtv_xhci.h
++++ b/iokit/Kernel/arm/dtv_xhci.h
+@@ -273,6 +273,15 @@ extern "C" {
+ #endif
+ /* clang-format on */
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* How a sleep in a wait ended. */
++enum dtv_xhci_nap {
++	DTV_XHCI_NAP_POLL = 0, /* it did not sleep: no interrupt to wait for here and now */
++	DTV_XHCI_NAP_WOKEN,    /* there was an interrupt */
++	DTV_XHCI_NAP_OVER,     /* there was none: the caller looks at the ring all the same */
++};
++
++#endif
+ struct dtv_xhci_ops {
+ 	uint32_t (*rd32)(void *ctx, uint32_t off);	     /* off from the MMIO base */
+ 	void (*wr32)(void *ctx, uint32_t off, uint32_t val); /* 64-bit registers: low then high */
+@@ -292,6 +301,15 @@ struct dtv_xhci_ops {
+ 	void (*delay_us)(void *ctx, uint32_t us);
+ 	uint64_t (*now_us)(void *ctx);
+ 	void (*log)(void *ctx, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * Both or neither.  irq_count is how many interrupts of this controller were taken;
++	 * irq_wait sleeps until there was one after the count `seen`, for a short while at most.
++	 * Without them, or when irq_wait answers POLL, a wait is a loop over delay_us.
++	 */
++	uint32_t (*irq_count)(void *ctx);
++	enum dtv_xhci_nap (*irq_wait)(void *ctx, uint32_t seen);
++#endif
+ };
+ 
+ /* One DMA allocation: its CPU address, its bus address and its size. */
+@@ -417,6 +435,12 @@ struct dtv_xhci {
+ 	/* The one command in flight. */
+ 	bool cmd_pending;
+ 	bool cmd_done;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	uint32_t irq_seen;     /* irq_count before the last drain of a wait */
++	uint32_t irq_late;     /* events found by a look at the ring, their interrupt not taken */
++	uint32_t irq_late_run; /* the same, in a row */
++	uint32_t other_events; /* events that were for the thread of the driver: ports, HID */
++#endif
+ 	uint64_t cmd_trb;
+ 	uint32_t cmd_cc;
+ 	uint32_t cmd_slot;
+-- 
+2.52.0
+

@@ -1,0 +1,1930 @@
+From 0000000000000000000000000000000000000231 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Wed, 23 Dec 2026 04:22:21 -0400
+Subject: [PATCH] iokit: a job is binned while the GPU renders the one before
+ (macOS route)
+
+The V3D has a thread for the lists of a frame's tiles (the bin) and one that draws them
+(the render), and Linux gives each its own queue.  Ours ran a job to its end before the
+next began: under a film, 0.6 ms of bin after 2.6 ms of render, five times a frame.
+
+With dtvgpu_overlap=1 (and dtvgpu_queue=1) the worker, which waits for a render, gives the
+binner the next job of the queue, if that job waits for no other: no in_sync_bcl, no
+surface it shares with one that is not over, no flush of the caches on either side.  The
+order of the renders does not change.  The overflow memory is marked with the job it is
+of; a bin that finds none waits for the end of the render.  An MMU violation is told to
+the job whose client it is.  After a reset, the job binned early is binned again.
+
+Without the argument the registers are read and written in the same order as before.
+Tests: tests/test_dtv_v3d_overlap.py, tests/test_dtv_v3d_queue.py, tests/test_dtv_v3d.py.
+---
+ iokit/Kernel/arm/DtvV3D.cpp      | 138 +++++-
+ iokit/Kernel/arm/DtvV3DQueue.cpp |  72 ++-
+ iokit/Kernel/arm/DtvV3DQueue.h   |  21 +-
+ iokit/Kernel/arm/dtv_v3d_hw.c    | 816 ++++++++++++++++++++++++-------
+ iokit/Kernel/arm/dtv_v3d_hw.h    | 118 ++++-
+ iokit/Kernel/arm/dtv_v3d_queue.c | 126 ++++-
+ iokit/Kernel/arm/dtv_v3d_queue.h |  50 +-
+ 7 files changed, 1145 insertions(+), 196 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 34f36d1..e0a6f61 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -964,6 +964,7 @@ dtv_v3d_log_prof(const struct dtv_v3d_client *c, const struct dtv_v3d_prof *p)
+ 	};
+ 	const uint64_t jobs = (uint64_t)p->cl + p->csd;
+ 	char text[DTV_V3D_PROF_STEPS * 32];
++	char beside[80] = "";
+ 	uint64_t ns = 0;
+ 	size_t at = 0;
+ 
+@@ -972,14 +973,19 @@ dtv_v3d_log_prof(const struct dtv_v3d_client *c, const struct dtv_v3d_prof *p)
+ 		at += (size_t)snprintf(text + at, sizeof(text) - at, "%s %llu.%llu ", steps[i],
+ 		    DTV_V3D_TENTHS(ns / 1000u, jobs));
+ 	}
++	if (p->beside != 0u) { /* the overlap (dtvgpu_overlap=1): none of it is in a step */
++		absolutetime_to_nanoseconds(p->under_ticks, &ns);
++		(void)snprintf(beside, sizeof(beside), " | beside %u under %llu us starved %u",
++		    p->beside, (unsigned long long)(ns / 1000u), p->starved);
++	}
+ 	absolutetime_to_nanoseconds(p->last_exit - p->since, &ns);
+ 	IOLog("dtv gpu: prof %s %d: %u cl %u csd in %llu ms | %sus a job | "
+ 	    "before_kb %llu.%llu after_kb %llu.%llu nobin %u noirq %u | "
+-	    "hist %u/%u/%u/%u/%u/%u/%u/%u\n", c->name, c->pid, p->cl, p->csd,
++	    "hist %u/%u/%u/%u/%u/%u/%u/%u%s\n", c->name, c->pid, p->cl, p->csd,
+ 	    (unsigned long long)(ns / 1000000u), text,
+ 	    DTV_V3D_TENTHS(p->before_bytes >> 10, jobs), DTV_V3D_TENTHS(p->after_bytes >> 10, jobs),
+ 	    p->no_bin, p->no_irq, p->hist[0], p->hist[1], p->hist[2], p->hist[3], p->hist[4],
+-	    p->hist[5], p->hist[6], p->hist[7]);
++	    p->hist[5], p->hist[6], p->hist[7], beside);
+ }
+ 
+ /*
+@@ -1271,6 +1277,14 @@ class DtvV3D : public IOService
+ 	void countJob(int rc);
+ 	void profJob(DtvV3DUserClient *client, struct dtv_v3d_prof_job *job);
+ 	uint64_t           fProfEnd;            /* the end of the last job (the queue's worker) */
++	/*
++	 * The overlap (dtvgpu_overlap=1), the queue's worker alone: it has kept fJobLock from
++	 * the job before, as the GPU has the bin of the next; and what binBeside() cleaned for
++	 * that one, the imports and the bytes.
++	 */
++	bool               fJobKept;
++	uint32_t           fEarlyImports;
++	uint64_t           fEarlyFlushed;
+ 	int runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+ 	    const uint32_t *handles, uint32_t count, uint64_t entry);
+ 	void resetGpu(void);
+@@ -1278,6 +1292,9 @@ class DtvV3D : public IOService
+ 	void giveBack(DtvV3DUserClient *client, bool freed);
+ 	static int queueRun(void *ctx, struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job);
+ 	static void queueReap(void *ctx);
++	static void queueNudge(void *ctx);
++	static void binBeside(void *ctx);
++	bool keepForNext(void);
+ 	static const struct dtv_v3d_kq_ops kQueueOps;
+ 	uint32_t findAppleImportLocked(DtvV3DUserClient *client, uint32_t surface_id);
+ 	IOReturn importAppleSurface(DtvV3DUserClient *client,
+@@ -1638,6 +1655,7 @@ DtvV3D::start(IOService *provider)
+ 		 * asked: without dtvgpu_queue=1 each runs in its caller's thread, as ever. */
+ 		uint32_t queue = 0;
+ 		uint32_t quick = 0;
++		uint32_t overlap = 0;
+ 		PE_parse_boot_argn("dtvgpu_queue", &queue, sizeof(queue));
+ 		/* Fewer wake-ups and a finer poll around each job, only when asked: 1 polls
+ 		 * the cache clean finely (dtv_v3d_hw_set_quick_poll), 2 wakes only the
+@@ -1667,6 +1685,18 @@ DtvV3D::start(IOService *provider)
+ 		if (queue == 1u && !dtv_v3d_queue_on) {
+ 			IOLog("dtv gpu: no job queue: its lock or its thread could not be made\n");
+ 		}
++		/* The bin of a job beside the render of the one before, only when asked: absent or
++		 * 0, a job starts when the one before is over, as ever. */
++		fJobKept = false;
++		PE_parse_boot_argn("dtvgpu_overlap", &overlap, sizeof(overlap));
++		if (overlap == 1u && dtv_v3d_queue_on) {
++			dtv_v3d_hw_set_overlap(&dtv_v3d_hw_state, DtvV3D::binBeside, this);
++			dtv_v3d_kq_set_overlap(true);
++			IOLog("dtv gpu: overlap on (dtvgpu_overlap=1): a job is binned while the "
++			    "one before renders\n");
++		} else if (overlap == 1u) {
++			IOLog("dtv gpu: no overlap: dtvgpu_overlap=1 needs dtvgpu_queue=1\n");
++		}
+ 	}
+ 	{
+ 		/* What the jobs write is followed only when the display asks for it (the kext
+@@ -2725,6 +2755,7 @@ DtvV3D::runCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args,
+ 	const bool prof = dtv_v3d_hw_state.prof_on;
+ 	struct dtv_v3d_prof_job job;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	bool early = false;     /* its bin was begun beside the job before (binBeside()) */
+ 	bool first_import = false;
+ 	int rc;
+ 
+@@ -2733,25 +2764,35 @@ DtvV3D::runCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args,
+ 		job.entry = entry;
+ 		job.copied = mach_absolute_time();
+ 	}
++	if (!fJobKept) /* else this thread has it since that job */
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockLock(fJobLock);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	if (dtv_v3d_queue_on) {
++	if (dtv_v3d_queue_on && !fJobKept) {
+ 		bool ready;
+ 
+ 		IOLockLock(fBoLock);
+ 		ready = gpuReady();
+ 		IOLockUnlock(fBoLock);
+ 		if (!ready) {
++			/* A bin that failed beside the job before has an answer of its own. */
++			rc = dtv_v3d_hw_is_early(&dtv_v3d_hw_state, args) ?
++			    dtv_v3d_hw_finish_cl(&dtv_v3d_hw_state, args) : DTV_V3D_ERR_IO;
+ 			IOLockUnlock(fJobLock);
+-			return DTV_V3D_ERR_IO;
++			return rc;
+ 		}
+ 	}
++	/* Not any more after a reset, gpuReady()'s among them: the job then begins again. */
++	early = dtv_v3d_hw_is_early(&dtv_v3d_hw_state, args);
++	if (early) {
++		imports = fEarlyImports;
++		flushed = fEarlyFlushed;
++	}
+ 	if (prof) {
+ 		job.locked = mach_absolute_time();
+ 	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-	if (count > 0) {
++	if (count > 0 && !early) {
+ 		flushed = flushImports(client, handles, count, &imports);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		/* The Apple IOSurfaces among them, by the clean-before machine. */
+@@ -2763,6 +2804,9 @@ DtvV3D::runCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args,
+ 		job.cleaned = mach_absolute_time();
+ 		job.before_bytes = flushed;
+ 	}
++	if (early) {
++		rc = dtv_v3d_hw_finish_cl(&dtv_v3d_hw_state, args);
++	} else
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	rc = dtv_v3d_hw_submit_cl(&dtv_v3d_hw_state, args);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -2830,6 +2874,12 @@ DtvV3D::runCL(DtvV3DUserClient *client, const struct drm_v3d_submit_cl *args,
+ 	irqs = dtv_v3d_hw_state.irq_count;
+ 	woken = dtv_v3d_hw_state.wait_woken;
+ 	timed_out = dtv_v3d_hw_state.wait_timeout;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (dtv_v3d_queue_on) {
++		fJobKept = keepForNext();
++	}
++	if (!fJobKept)
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockUnlock(fJobLock);
+ 
+ 	if (jobtime) {
+@@ -3087,8 +3137,8 @@ DtvV3D::queueRun(void *ctx, struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job
+ 	rc = job->csd ?
+ 	    me->runCSD(conn->client, &job->args.csd, job->handles, job->count, entry) :
+ 	    me->runCL(conn->client, &job->args.cl, job->handles, job->count, entry);
+-	/* The GPU was blocked, and is no more. */
+-	if (__atomic_load_n(&dtv_v3d_orphans, __ATOMIC_RELAXED) &&
++	/* The GPU was blocked, and is no more.  Not with fJobLock kept: after the next job. */
++	if (!me->fJobKept && __atomic_load_n(&dtv_v3d_orphans, __ATOMIC_RELAXED) &&
+ 	    !__atomic_load_n(&dtv_v3d_blocked, __ATOMIC_RELAXED)) {
+ 		me->giveBack(NULL, false);
+ 	}
+@@ -3110,6 +3160,79 @@ DtvV3D::queueReap(void *ctx)
+ 	((DtvV3D *)ctx)->giveBack(NULL, true);
+ }
+ 
++/* A job came that may be binned beside the one the worker runs: it may sleep until the end of
++ * that one's render (dtv_v3d_wait_irq()). */
++void
++DtvV3D::queueNudge(void *ctx __unused)
++{
++	dtv_v3d_hw_nudge(&dtv_v3d_hw_state);
++	thread_wakeup((event_t)&dtv_v3d_wait_event);
++}
++
++/*
++ * With dtvgpu_overlap=1, in the worker, from the wait for the render of a job (runCL()): the
++ * next job of the queue goes to the binner, if it may.  What a job has done before it starts is
++ * done here: the flush that the maps left to the MMU, which Linux does beside a render too
++ * (dtv_v3d_hw_flush_pending()), and the caches of its surfaces, none of which is the render's.
++ * fJobLock held.
++ */
++void
++DtvV3D::binBeside(void *ctx)
++{
++	DtvV3D *me = (DtvV3D *)ctx;
++	struct dtv_v3d_kq_conn *conn = NULL;
++	struct dtv_v3d_kq_job *job = dtv_v3d_kq_early(&conn);
++	uint32_t apple = 0;
++	bool ready;
++
++	if (job == NULL) {
++		return;
++	}
++	IOLockLock(me->fBoLock);
++	ready = !dtv_v3d_blocked && dtv_v3d_hw_flush_pending(&dtv_v3d_hw_state) == DTV_V3D_OK;
++	IOLockUnlock(me->fBoLock);
++	if (!ready) {
++		return; /* it is begun in its turn, after the reset that gpuReady() does */
++	}
++	me->fEarlyImports = 0;
++	me->fEarlyFlushed = 0;
++	if (job->count > 0) {
++		me->fEarlyFlushed = me->flushImports(conn->client, job->handles, job->count,
++		    &me->fEarlyImports);
++		me->fEarlyFlushed += me->flushAppleImports(conn->client, job->handles, job->count,
++		    &apple, false);
++	}
++	(void)dtv_v3d_hw_bin_beside(&dtv_v3d_hw_state, &job->args.cl);
++}
++
++/*
++ * The end of a CL job, fJobLock held: whether the worker keeps it for the next one, whose bin
++ * the GPU has still.  fJobLock is never free with a job on the core: a present that takes it, a
++ * BO given back and a reset of theirs find the core idle, as without the overlap; a copy
++ * beside the jobs, which has let it go, sees a reset of the worker's in reset_count, as ever.
++ */
++bool
++DtvV3D::keepForNext(void)
++{
++	const struct dtv_v3d_beside *beside = &dtv_v3d_hw_state.beside;
++
++	if (beside->jobs == 0u) {
++		return false;
++	}
++	if (dtv_v3d_kq_beside(dtv_v3d_hw_bin_runs(&dtv_v3d_hw_state), beside->us * 1000u,
++	    beside->starved != 0u)) {
++		return true;
++	}
++	/* Over already, or a present waits: it passes after this bin, before its render. */
++	dtv_v3d_hw_finish_bin(&dtv_v3d_hw_state);
++	if (dtv_v3d_hw_state.reset_wanted) {
++		IOLockLock(fBoLock);
++		resetGpu();
++		IOLockUnlock(fBoLock);
++	}
++	return false;
++}
++
+ /* Under fBoLock and the queue's lock: the job is in the queue, as number seq. */
+ static void
+ dtv_v3d_queue_stamp(const struct dtv_v3d_kq_job *job, uint64_t seq)
+@@ -3125,6 +3248,7 @@ const struct dtv_v3d_kq_ops DtvV3D::kQueueOps = {
+ 	DtvV3D::queueRun,
+ 	DtvV3D::queueReap,
+ 	dtv_v3d_queue_stamp,
++	DtvV3D::queueNudge,
+ };
+ 
+ /* A failed job of conn is told once, as kIOReturnIOError whatever it was: the waits have
+diff --git a/iokit/Kernel/arm/DtvV3DQueue.cpp b/iokit/Kernel/arm/DtvV3DQueue.cpp
+index 0a129a5..7868b12 100644
+--- a/iokit/Kernel/arm/DtvV3DQueue.cpp
++++ b/iokit/Kernel/arm/DtvV3DQueue.cpp
+@@ -22,6 +22,7 @@ static void                        *dtv_v3d_kq_ctx;
+ static bool                         dtv_v3d_kq_stopping;
+ static bool                         dtv_v3d_kq_running;
+ static uint32_t                     dtv_v3d_kq_quick;
++static bool                         dtv_v3d_kq_overlap; /* dtvgpu_overlap=1 */
+ 
+ /*
+  * Two events.  Work: the worker sleeps on it, woken by a submission, by a BO freed, by a hold
+@@ -105,12 +106,19 @@ static void
+ dtv_v3d_kq_log_stats(const struct dtv_v3d_queue_stats *s)
+ {
+ 	uint64_t depth10 = s->submitted != 0u ? s->depth_sum * 10u / s->submitted : 0u;
++	char overlap[128] = "";
+ 
++	if (dtv_v3d_kq_overlap) {
++		(void)snprintf(overlap, sizeof(overlap), "; %llu binned beside another, %llu us "
++		    "under its render, %llu waited for memory", (unsigned long long)s->early,
++		    (unsigned long long)(s->early_time / 1000u),
++		    (unsigned long long)s->early_starved);
++	}
+ 	IOLog("dtv gpu: queue: %llu jobs, depth %llu.%llu on average, %u at most; the GPU idle "
+-	    "%llu us with a job ready; %llu waits for a place\n",
++	    "%llu us with a job ready; %llu waits for a place%s\n",
+ 	    (unsigned long long)s->ended, (unsigned long long)(depth10 / 10u),
+ 	    (unsigned long long)(depth10 % 10u), s->depth_max,
+-	    (unsigned long long)(s->idle / 1000u), (unsigned long long)s->full_waits);
++	    (unsigned long long)(s->idle / 1000u), (unsigned long long)s->full_waits, overlap);
+ }
+ 
+ /* fQueueLock held.  seq is the last job submitted when the wait began. */
+@@ -278,6 +286,7 @@ dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx, uint32_t quick)
+ 	dtv_v3d_kq_ops = ops;
+ 	dtv_v3d_kq_ctx = ctx;
+ 	dtv_v3d_kq_quick = quick;
++	dtv_v3d_kq_overlap = false;
+ 	dtv_v3d_kq_waiters = NULL;
+ 	nanoseconds_to_absolutetime(DTV_V3D_KQ_SPIN_NS, &dtv_v3d_kq_spin_ticks);
+ 	dtv_v3d_kq_stopping = false;
+@@ -294,6 +303,51 @@ dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx, uint32_t quick)
+ 	return true;
+ }
+ 
++void
++dtv_v3d_kq_set_overlap(bool on)
++{
++	IOLockLock(fQueueLock);
++	dtv_v3d_kq_overlap = on;
++	IOLockUnlock(fQueueLock);
++}
++
++struct dtv_v3d_kq_job *
++dtv_v3d_kq_early(struct dtv_v3d_kq_conn **conn)
++{
++	struct dtv_v3d_queue_job *job = NULL;
++
++	IOLockLock(fQueueLock);
++	if (dtv_v3d_kq_overlap) {
++		job = dtv_v3d_queue_take_early(&dtv_v3d_kq);
++	}
++	if (job != NULL) {
++		*conn = (struct dtv_v3d_kq_conn *)job->conn;
++	}
++	IOLockUnlock(fQueueLock);
++	return (struct dtv_v3d_kq_job *)job;
++}
++
++bool
++dtv_v3d_kq_beside(bool runs, uint64_t ns, bool starved)
++{
++	bool on;
++
++	IOLockLock(fQueueLock);
++	dtv_v3d_kq.stats.early++;
++	dtv_v3d_kq.stats.early_time += ns;
++	dtv_v3d_kq.stats.early_starved += starved ? 1u : 0u;
++	on = runs && dtv_v3d_queue_keep_early(&dtv_v3d_kq);
++	IOLockUnlock(fQueueLock);
++	return on;
++}
++
++/* fQueueLock held.  Whether the job that runs could have another's bin beside it by now. */
++static bool
++dtv_v3d_kq_nudges(void)
++{
++	return dtv_v3d_kq_overlap && dtv_v3d_queue_early(&dtv_v3d_kq) != NULL;
++}
++
+ /* Every connection has left (each holds the service): the worker has nothing left to run. */
+ void
+ dtv_v3d_kq_stop(void)
+@@ -385,13 +439,18 @@ dtv_v3d_kq_submit(struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job, bool
+     uint64_t *seq)
+ {
+ 	IOReturn ret = kIOReturnSuccess;
++	bool nudge = false;
+ 
++	if (!job->csd) {
++		dtv_v3d_queue_job_cl(&job->q, &job->args.cl);
++	}
+ 	IOLockLock(fQueueLock);
+ 	*seq = dtv_v3d_queue_submit(&dtv_v3d_kq, &conn->q, &job->q, dtv_v3d_kq_now_ns());
+ 	if (*seq != 0u) {
+ 		dtv_v3d_kq_ops->stamp(job, *seq);
+ 		dtv_v3d_kq_wake(&dtv_v3d_kq_work);
+ 		dtv_v3d_kq_done_waiting(conn, waiting);
++		nudge = dtv_v3d_kq_nudges();
+ 	} else if (conn->q.closed) {
+ 		ret = kIOReturnNotOpen;
+ 		dtv_v3d_kq_done_waiting(conn, waiting);
+@@ -403,6 +462,9 @@ dtv_v3d_kq_submit(struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job, bool
+ 		}
+ 	}
+ 	IOLockUnlock(fQueueLock);
++	if (nudge) {
++		dtv_v3d_kq_ops->nudge(dtv_v3d_kq_ctx);
++	}
+ 	return ret;
+ }
+ 
+@@ -590,9 +652,15 @@ dtv_v3d_kq_hold(void)
+ void
+ dtv_v3d_kq_let_go(void)
+ {
++	bool nudge;
++
+ 	IOLockLock(fQueueLock);
+ 	dtv_v3d_queue_let_go(&dtv_v3d_kq);
+ 	dtv_v3d_kq_wake(&dtv_v3d_kq_work);
++	nudge = dtv_v3d_kq_nudges();
+ 	IOLockUnlock(fQueueLock);
++	if (nudge) {
++		dtv_v3d_kq_ops->nudge(dtv_v3d_kq_ctx);
++	}
+ }
+ #endif /* BCM2712 && DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/DtvV3DQueue.h b/iokit/Kernel/arm/DtvV3DQueue.h
+index 5dae8f3..ee66bfc 100644
+--- a/iokit/Kernel/arm/DtvV3DQueue.h
++++ b/iokit/Kernel/arm/DtvV3DQueue.h
+@@ -35,7 +35,7 @@ struct dtv_v3d_kq_job {
+ 	} args;
+ };
+ 
+-/* The first two are the worker's, called without a lock and never two at once. */
++/* The first two are the worker's, called without a lock of this file and never two at once. */
+ struct dtv_v3d_kq_ops {
+ 	/* Run the job on the GPU and wait for it: 0 or an errno of enum dtv_v3d_status. */
+ 	int  (*run)(void *ctx, struct dtv_v3d_kq_conn *conn, struct dtv_v3d_kq_job *job);
+@@ -45,6 +45,9 @@ struct dtv_v3d_kq_ops {
+ 	/* The job is queued as number seq: note it on the BOs it names.  Under fBoLock and
+ 	 * fQueueLock, before the worker or a close can end the job and free it. */
+ 	void (*stamp)(const struct dtv_v3d_kq_job *job, uint64_t seq);
++	/* With the overlap: a job came, or a present let go, that has the worker's thread look
++	 * again for one to bin beside the job it runs.  By any thread, fBoLock held or not. */
++	void (*nudge)(void *ctx);
+ };
+ 
+ /* What dtv_v3d_kq_wait() waits for the end of. */
+@@ -68,8 +71,22 @@ enum dtv_v3d_kq_what {
+ bool dtv_v3d_kq_start(const struct dtv_v3d_kq_ops *ops, void *ctx, uint32_t quick);
+ void dtv_v3d_kq_stop(void);
+ 
++/*
++ * The overlap (dtvgpu_overlap=1), off at the start: a job's bin runs beside the render of the
++ * one before.  Both functions after it are for ops->run() alone, about the job it runs.
++ * early() is the job to bin now, the next one from then on, or NULL (dtv_v3d_queue_early()).
++ * beside() says, once the render is over, what that bin came to: its time by then, whether it
++ * waited for memory, and whether it `runs` still.  True: it does and the worker goes on to its
++ * job at once, with all that run() holds for the GPU.  False, for one that runs: a present
++ * waits, and run() waits for the bin before it lets go of the GPU.
++ */
++void dtv_v3d_kq_set_overlap(bool on);
++struct dtv_v3d_kq_job *dtv_v3d_kq_early(struct dtv_v3d_kq_conn **conn);
++bool dtv_v3d_kq_beside(bool runs, uint64_t ns, bool starved);
++
+ void dtv_v3d_kq_open(struct dtv_v3d_kq_conn *conn, class DtvV3DUserClient *client);
+-/* The queued jobs of conn are dropped and its running one waited for.  May be called again. */
++/* The queued jobs of conn are dropped, its running one and one binned early waited for.  May be
++ * called again. */
+ void dtv_v3d_kq_close(struct dtv_v3d_kq_conn *conn);
+ void dtv_v3d_kq_leave(struct dtv_v3d_kq_conn *conn);
+ 
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 5a5b71b..994ae43 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -20,6 +20,9 @@
+ #define DTV_TFU_TIMEOUT_US          100000u  /* 100 ms TFU copy and reset bound */
+ #define DTV_IRQ_WAIT_TIMEOUT_US     2000u    /* 2 ms safety timeout per IRQ wait */
+ #define DTV_JOB_SPIN_POLLS          200u     /* fast-path short polls before 1 ms sleeps */
++
++/* The interrupts of the binner's thread. */
++#define DTV_V3D_BIN_IRQS            (DTV_V3D_CORE_IRQ_FLDONE | DTV_V3D_CORE_IRQ_OUTOMEM)
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ /* A job that met an MMU violation may still finish; it gets the job timeout of
+  * Linux's scheduler, no more, before the GPU is reset: L/drivers/gpu/drm/v3d/v3d_sched.c:892 */
+@@ -839,13 +842,11 @@ dtv_v3d_stamp(const struct dtv_v3d_hw *hw)
+ 	return hw->prof_on ? hw->ops->now_ticks(hw->ctx) : 0u;
+ }
+ 
+-/* The thread saw a run of the GPU done; irq_ticks is of its last wait, if it waited. */
++/* The thread saw a run of the GPU done; irq is the stamp of its last wait, if it waited. */
+ static inline void
+-dtv_v3d_stage_done(struct dtv_v3d_hw *hw, struct dtv_v3d_stage *stage)
++dtv_v3d_stage_done(struct dtv_v3d_hw *hw, struct dtv_v3d_stage *stage, uint64_t irq)
+ {
+ 	if (hw->prof_on) {
+-		const uint64_t irq = hw->irq_ticks;
+-
+ 		/* The handler stamps on another CPU: outside the run, it is no end of it. */
+ 		stage->done = dtv_v3d_stamp(hw);
+ 		stage->irq = irq >= stage->start && irq <= stage->done ? irq : 0u;
+@@ -884,7 +885,12 @@ dtv_v3d_hw_irq(struct dtv_v3d_hw *hw)
+ 	if ((core_pending | hub_pending) != 0u) {
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		if (hw->prof_on && core_pending != 0u) { /* the hub's is a TFU job's */
+-			hw->irq_ticks = now;
++			if ((core_pending & DTV_V3D_BIN_IRQS) != 0u) {
++				hw->irq_bin_ticks = now;
++			}
++			if ((core_pending & ~DTV_V3D_BIN_IRQS) != 0u) {
++				hw->irq_ticks = now;
++			}
+ 		}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 		hw->ops->barrier(hw->ctx);
+@@ -916,9 +922,19 @@ dtv_v3d_wait_irq(struct dtv_v3d_hw *hw, bool is_hub, uint32_t bits)
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if (hw->prof_on && !is_hub) { /* a present's TFU job may wait beside a core job */
+ 		hw->irq_ticks = 0u;
++		hw->irq_bin_ticks = 0u;
+ 	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	hw->ops->wait_prepare(hw->ctx, DTV_IRQ_WAIT_TIMEOUT_US);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (!is_hub && hw->bin_asked &&
++	    __atomic_load_n(&hw->nudges, __ATOMIC_ACQUIRE) != hw->nudges_seen) {
++		/* A job came since the render's wait looked for one to bin: its wake-up may
++		 * have been before the line above. */
++		hw->ops->wait_cancel(hw->ctx);
++		return;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	if (is_hub) {
+ 		hub_wr(hw, DTV_V3D_HUB_INT_MSK_CLR, bits);
+@@ -1284,6 +1300,13 @@ dtv_v3d_clean_caches(struct dtv_v3d_hw *hw)
+ 	return DTV_V3D_OK;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* Two of the clients below that serve one stage of a CL job only (dtv_v3d_cl_blame()). */
++#define DTV_V3D_AXI_PTB             0x38u
++#define DTV_V3D_AXI_TLB             0x40u
++#define DTV_V3D_AXI_TLB_END         0x60u
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ static const char *
+ dtv_v3d_v71_client_name(uint32_t axi_id)
+ {
+@@ -1323,6 +1346,9 @@ dtv_v3d_check_hub_errors(struct dtv_v3d_hw *hw)
+ 	if ((hub_sts & err_bits) == 0u) {
+ 		return DTV_V3D_OK;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	hw->seen_vio = (hub_sts & mmu_bits) != 0u;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	hub_wr(hw, DTV_V3D_HUB_INT_CLR, hub_sts & err_bits);
+ 
+@@ -1336,6 +1362,8 @@ dtv_v3d_check_hub_errors(struct dtv_v3d_hw *hw)
+ 		 * L/drivers/gpu/drm/v3d/v3d_irq.c:202 */
+ 		hub_wr(hw, DTV_V3D_MMU_CTL, hub_rd(hw, DTV_V3D_MMU_CTL));
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		hw->seen_vio_addr = vio_addr;
++		hw->seen_vio_id = vio_id & 0x7fu;
+ 		if (hw->job_vios++ == 0u) {
+ 			hw->job_vio_addr = vio_addr;
+ 			hw->job_vio_id = vio_id & 0x7fu;
+@@ -1432,37 +1460,60 @@ dtv_v3d_q57_log_once(struct dtv_v3d_hw *hw, const struct dtv_v3d_q57_snap *snap)
+ 	    snap->pending_bits[3], snap->pending_bits[4]);
+ }
+ 
+-int
+-dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args)
+-{
+-	uint64_t deadline_us;
+-	struct dtv_v3d_q57_snap q57;
+-	int rc;
+-	uint64_t start_us, bin_done_us;
+-#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	/*
+-	 * An MMU violation does not end the wait: the job is still on the GPU, and a
+-	 * return now would let the caller free the BOs it reads and start the next job
+-	 * over it (m27-desk-5, logs/uart_20261218-094012.log: the render thread stayed at
+-	 * the same address through the 78 render timeouts that followed). The job is waited for, at most
+-	 * DTV_FAULT_GRACE_US more, and the submission then answers ERR_IO; a job that
+-	 * does not end asks for a reset (reset_wanted).
+-	 */
+-	bool faulted = false;
+-#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++/* --------------------------------------------------------------------------
++ * CL jobs, in stages
++ *
++ * A job goes to the binner (the core's thread CT0), which writes the lists of its tiles,
++ * then to the renderer (CT1), which reads them. dtv_v3d_hw_submit_cl() takes one job
++ * through both. With the overlap (the boot argument dtvgpu_overlap=1) the binner is given
++ * the next job while the renderer has this one, as Linux runs a queue for each
++ * (L/drivers/gpu/drm/v3d/v3d_sched.c:851-900): the one thread that waits for the render
++ * asks its caller for that job (hw->bin_next), which dtv_v3d_hw_bin_beside() starts, and
++ * follows both. The render's end ends the submission; dtv_v3d_hw_finish_cl() then does what
++ * is left of the other job. hw->front is the job of the submission, hw->early the other.
++ * -------------------------------------------------------------------------- */
+ 
+-	if (hw == NULL || !hw->started || args == NULL) {
+-		return DTV_V3D_ERR_INVAL;
++/* What the render of cl was the last to read is free again. */
++static void
++dtv_v3d_overflow_release(struct dtv_v3d_hw *hw, const struct dtv_v3d_cl *cl)
++{
++	for (uint32_t i = 0u; i < DTV_V3D_OVERFLOW_COUNT; i++) {
++		if (hw->overflow[i].user == cl->user) {
++			hw->overflow[i].user = 0u;
++		}
+ 	}
+-#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	/* Before any refusal: a job refused is not told the violation of the one before. */
+-	hw->job_vios = 0u;
+-	hw->job_vio_id = 0u;
+-	hw->job_vio_addr = 0u;
+-	if (hw->prof_on) {
+-		memset(&hw->prof, 0, sizeof(hw->prof));
++}
++
++/*
++ * An overflow BO for the bin of cl, or NULL: the first that no job has. The lists of a job's
++ * tiles are in its BOs until its render ends, so the bin beside that render gets others
++ * (Linux gives a BO back with the render's job, no sooner: unref_list,
++ * L/drivers/gpu/drm/v3d/v3d_irq.c:74).
++ */
++static struct dtv_v3d_overflow_bo *
++dtv_v3d_overflow_take(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
++	for (uint32_t i = 0u; i < DTV_V3D_OVERFLOW_COUNT; i++) {
++		if (hw->overflow[i].user == 0u) {
++			hw->overflow[i].user = cl->user;
++			cl->overflow_used++;
++			return &hw->overflow[i];
++		}
+ 	}
+-#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	return NULL;
++}
++
++static void
++dtv_v3d_overflow_feed(struct dtv_v3d_hw *hw, const struct dtv_v3d_overflow_bo *ov)
++{
++	core_wr(hw, DTV_V3D_PTB_BPOA, ov->gpu_offset);
++	core_wr(hw, DTV_V3D_PTB_BPOS, DTV_V3D_OVERFLOW_BYTES);
++}
++
++/* What is refused before anything is started. */
++static int
++dtv_v3d_cl_check(const struct drm_v3d_submit_cl *args)
++{
+ 	if (args->pad != 0u) {
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
+@@ -1475,197 +1526,614 @@ dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args
+ 	if (args->rcl_start == args->rcl_end) {
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
++	return DTV_V3D_OK;
++}
+ 
+-	memset(&q57, 0, sizeof(q57));
+-	hw->overflow_used = 0u;
+-	start_us = hw->ops->now_us(hw->ctx);
+-	deadline_us = start_us + (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL;
+-	hw->last_bin_us = 0u;
+-	hw->last_render_us = 0u;
+-	bin_done_us = start_us;
++static void
++dtv_v3d_cl_init(struct dtv_v3d_hw *hw, uint32_t which, const struct drm_v3d_submit_cl *args)
++{
++	struct dtv_v3d_cl *cl = &hw->cl[which];
+ 
+-	/* --- Bin stage (optional: skipped when bcl_start == bcl_end) --- */
+-	if (args->bcl_start != args->bcl_end) {
+-		uint32_t polls = 0u;
++	memset(cl, 0, sizeof(*cl));
++	cl->args = args;
++	cl->user = which + 1u;
++	dtv_v3d_overflow_release(hw, cl);
++	cl->step = DTV_V3D_CL_BINNED; /* a job without a bin list */
++	cl->binned_us = hw->ops->now_us(hw->ctx);
++	cl->start_us = cl->binned_us;
++	cl->deadline_us = cl->start_us + (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL;
++}
+ 
+-		/* Clear previous overflow allocation, then invalidate caches.
+-		 * L/drivers/gpu/drm/v3d/v3d_sched.c:243-246 */
+-		core_wr(hw, DTV_V3D_PTB_BPOS, 0u);
+-		dtv_v3d_invalidate_caches(hw);
++/* cl leaves the GPU, with rc. */
++static void
++dtv_v3d_cl_over(struct dtv_v3d_cl *cl, int rc)
++{
++	cl->rc = rc;
++	cl->step = DTV_V3D_CL_OVER;
++}
+ 
+-		/* Program bin registers in Linux's order; CT0QEA starts the job.
+-		 * L/drivers/gpu/drm/v3d/v3d_sched.c:265-275 */
+-		if (args->qma != 0u) {
+-			core_wr(hw, DTV_V3D_CLE_CT0QMA, args->qma);
+-			core_wr(hw, DTV_V3D_CLE_CT0QMS, args->qms);
+-		}
+-		if (args->qts != 0u) {
+-			core_wr(hw, DTV_V3D_CLE_CT0QTS, DTV_V3D_CLE_CT0QTS_EN | args->qts);
+-		}
+-		core_wr(hw, DTV_V3D_CLE_CT0QBA, args->bcl_start);
+-		hw->ops->barrier(hw->ctx);
++/* What the caller reads of its job is that of cl. */
++static void
++dtv_v3d_cl_publish(struct dtv_v3d_hw *hw, const struct dtv_v3d_cl *cl)
++{
++	hw->overflow_used = cl->overflow_used;
++	hw->last_bin_us = cl->bin_us;
++	hw->last_render_us = cl->render_us;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-		hw->prof.bin.start = dtv_v3d_stamp(hw);
++	hw->job_vios = cl->vios;
++	hw->job_vio_id = cl->vio_id;
++	hw->job_vio_addr = cl->vio_addr;
++	if (hw->prof_on) {
++		const uint32_t no_irq = hw->prof.no_irq; /* counted as they come */
++
++		hw->prof = cl->prof;
++		hw->prof.no_irq = no_irq;
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-		core_wr(hw, DTV_V3D_CLE_CT0QEA, args->bcl_end);
++}
+ 
+-		for (;;) {
+-			uint32_t csts;
+-			uint32_t bin_bits;
++static void
++dtv_v3d_cl_bin_start(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
++	const struct drm_v3d_submit_cl *args = cl->args;
++
++	/* Clear previous overflow allocation, then invalidate caches.
++	 * L/drivers/gpu/drm/v3d/v3d_sched.c:243-246 */
++	core_wr(hw, DTV_V3D_PTB_BPOS, 0u);
++	dtv_v3d_invalidate_caches(hw);
++
++	/* Program bin registers in Linux's order; CT0QEA starts the job.
++	 * L/drivers/gpu/drm/v3d/v3d_sched.c:265-275 */
++	if (args->qma != 0u) {
++		core_wr(hw, DTV_V3D_CLE_CT0QMA, args->qma);
++		core_wr(hw, DTV_V3D_CLE_CT0QMS, args->qms);
++	}
++	if (args->qts != 0u) {
++		core_wr(hw, DTV_V3D_CLE_CT0QTS, DTV_V3D_CLE_CT0QTS_EN | args->qts);
++	}
++	core_wr(hw, DTV_V3D_CLE_CT0QBA, args->bcl_start);
++	hw->ops->barrier(hw->ctx);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	cl->prof.bin.start = dtv_v3d_stamp(hw);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	cl->step = DTV_V3D_CL_BIN;
++	core_wr(hw, DTV_V3D_CLE_CT0QEA, args->bcl_end);
++}
+ 
++/* The bin of cl needs more than the whole pool: it is lost, and the binner still in it. */
++static void
++dtv_v3d_cl_exhausted(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
++	hw->ops->log(hw->ctx,
++	    "dtv gpu: binner OOM pool exhausted (%u/%u)\n",
++	    cl->overflow_used, DTV_V3D_OVERFLOW_COUNT);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-			if (dtv_v3d_check_hub_errors(hw) != DTV_V3D_OK && !faulted) {
+-				faulted = true;
+-				deadline_us = dtv_v3d_fault_deadline(hw, deadline_us);
+-			}
+-#else
+-			rc = dtv_v3d_check_hub_errors(hw);
+-			if (rc != DTV_V3D_OK) {
+-				return rc;
+-			}
++	/* the binner still waits for memory */
++	hw->reset_wanted = true;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	dtv_v3d_cl_over(cl, DTV_V3D_ERR_NOMEM);
++}
+ 
+-			csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
+-			bin_bits = csts &
+-			    (DTV_V3D_CORE_IRQ_OUTOMEM | DTV_V3D_CORE_IRQ_FLDONE);
+-			if (bin_bits != 0u) {
+-				core_wr(hw, DTV_V3D_CORE_INT_CLR, bin_bits);
+-
+-				if ((bin_bits & DTV_V3D_CORE_IRQ_OUTOMEM) != 0u) {
+-					struct dtv_v3d_overflow_bo *ov;
+-
+-					if (hw->overflow_used >= DTV_V3D_OVERFLOW_COUNT) {
+-						hw->ops->log(hw->ctx,
+-						    "dtv gpu: binner OOM pool exhausted (%u/%u)\n",
+-						    hw->overflow_used, DTV_V3D_OVERFLOW_COUNT);
++/* The binner's interrupts among csts, for cl, whose bin it has; `beside` is under the
++ * render of another job. */
++static void
++dtv_v3d_cl_bin_step(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl, uint32_t csts, bool beside)
++{
++	const uint32_t bin_bits = csts & DTV_V3D_BIN_IRQS;
++
++	if (bin_bits == 0u) {
++		return;
++	}
++	core_wr(hw, DTV_V3D_CORE_INT_CLR, bin_bits);
++
++	if ((bin_bits & DTV_V3D_CORE_IRQ_OUTOMEM) != 0u) {
++		const struct dtv_v3d_overflow_bo *ov = dtv_v3d_overflow_take(hw, cl);
++
++		if (ov != NULL) {
++			dtv_v3d_overflow_feed(hw, ov);
++		} else if (beside) {
++			/* The render has the others: dtv_v3d_cl_render_over() gives this bin one of
++			 * them. The binner stays where it is until then. */
++			cl->starved = true;
++		} else {
++			dtv_v3d_cl_exhausted(hw, cl);
++			return;
++		}
++	}
++
++	if ((bin_bits & DTV_V3D_CORE_IRQ_FLDONE) != 0u) {
++		cl->binned_us = hw->ops->now_us(hw->ctx);
++		cl->bin_us = cl->binned_us - cl->start_us;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-						/* the binner still waits for memory */
+-						hw->reset_wanted = true;
++		dtv_v3d_stage_done(hw, &cl->prof.bin, hw->irq_bin_ticks);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-						return DTV_V3D_ERR_NOMEM;
+-					}
+-					ov = &hw->overflow[hw->overflow_used++];
+-					core_wr(hw, DTV_V3D_PTB_BPOA, ov->gpu_offset);
+-					core_wr(hw, DTV_V3D_PTB_BPOS, DTV_V3D_OVERFLOW_BYTES);
+-				}
++		cl->starved = false; /* the binner may ask before it needs it (v3d_irq.c:56-60) */
++		cl->step = DTV_V3D_CL_BINNED;
++	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	cl->prof.starved = cl->prof.starved || cl->starved;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++}
++
++/* Between two looks at the GPU: until one of the core's interrupts `bits`, or a while. */
++static void
++dtv_v3d_cl_pause(struct dtv_v3d_hw *hw, uint32_t bits, uint32_t *polls)
++{
++	if (dtv_v3d_use_irq(hw)) {
++		dtv_v3d_wait_irq(hw, false, bits);
++	} else {
++		(*polls)++;
++		hw->ops->delay_us(hw->ctx, *polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++	}
++}
+ 
+-				if ((bin_bits & DTV_V3D_CORE_IRQ_FLDONE) != 0u) {
+-					bin_done_us = hw->ops->now_us(hw->ctx);
+-					hw->last_bin_us = bin_done_us - start_us;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-					dtv_v3d_stage_done(hw, &hw->prof.bin);
++/*
++ * An MMU violation does not end the wait: the job is still on the GPU, and a
++ * return now would let the caller free the BOs it reads and start the next job
++ * over it (m27-desk-5, logs/uart_20261218-094012.log: the render thread stayed at
++ * the same address through the 78 render timeouts that followed). The job is waited for, at most
++ * DTV_FAULT_GRACE_US more, and the submission then answers ERR_IO; a job that
++ * does not end asks for a reset (reset_wanted).
++ */
++static void
++dtv_v3d_cl_fault(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
++	if (hw->seen_vio && cl->vios++ == 0u) {
++		cl->vio_addr = hw->seen_vio_addr;
++		cl->vio_id = hw->seen_vio_id;
++	}
++	if (!cl->faulted) {
++		cl->faulted = true;
++		cl->deadline_us = dtv_v3d_fault_deadline(hw, cl->deadline_us);
++	}
++}
++
++/*
++ * The error dtv_v3d_check_hub_errors() has just found, told to cl or, with the bin of
++ * another job beside its render, to the one of the two that the MMU's client is of: only a
++ * bin writes through the PTB, only a render through the TLB. The others serve both (the
++ * command lists, the shaders' L2T, the MMU itself; L/drivers/gpu/drm/v3d/v3d_irq.c:188-198), and
++ * the GMP names nobody: both are told then, as neither can be believed.
++ */
++static void
++dtv_v3d_cl_blame(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl, struct dtv_v3d_cl *bin)
++{
++	const bool ptb = hw->seen_vio && hw->seen_vio_id == DTV_V3D_AXI_PTB;
++	const bool tlb = hw->seen_vio && hw->seen_vio_id >= DTV_V3D_AXI_TLB &&
++	    hw->seen_vio_id < DTV_V3D_AXI_TLB_END;
++
++	if (bin == NULL || !ptb) {
++		dtv_v3d_cl_fault(hw, cl);
++	}
++	if (bin != NULL && !tlb) {
++		dtv_v3d_cl_fault(hw, bin);
++		bin->culprit = bin->culprit || ptb;
++	}
++}
++
++/* The job beside the render that the binner has, one that has failed in it included; or
++ * NULL. */
++static struct dtv_v3d_cl *
++dtv_v3d_cl_binning(const struct dtv_v3d_hw *hw)
++{
++	return hw->early != NULL && hw->early->step != DTV_V3D_CL_BINNED ? hw->early : NULL;
++}
++
++/*
++ * The render of cl has room beside it: hw->bin_next is asked for a job, at its start and
++ * each time dtv_v3d_hw_nudge() said that one came. Not beside a job that met an error, which
++ * may end in a reset, nor beside one that asks for the caches to be cleaned at its end: the
++ * L2T is not flushed (the bin's start) while it is being cleaned
++ * (L/drivers/gpu/drm/v3d/v3d_gem.c:190-203, cache_clean_lock).
++ */
++static void
++dtv_v3d_cl_ask(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
++	uint32_t nudges;
++
++	hw->bin_asked = false;
++	if (hw->bin_next == NULL || hw->early != NULL || cl->faulted ||
++	    (cl->args->flags & DRM_V3D_SUBMIT_CL_FLUSH_CACHE) != 0u) {
++		return;
++	}
++	/* Before the question: a job that comes during it is asked for again. */
++	nudges = __atomic_load_n(&hw->nudges, __ATOMIC_ACQUIRE);
++	if (!cl->asked || nudges != hw->nudges_seen) {
++		cl->asked = true;
++		hw->nudges_seen = nudges;
++		hw->bin_next(hw->bin_next_ctx);
++	}
++	hw->bin_asked = hw->early == NULL;
++}
++
++/* The bin beside the render has its own end when an MMU violation holds it: past its delay it
++ * has failed, and the reset it needs waits for the end of the render, which goes on.  Not one
++ * that waits for that render's memory: nothing says that it would not end. */
++static void
++dtv_v3d_cl_bin_late(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *bin)
++{
++	if (bin->step == DTV_V3D_CL_BIN && bin->faulted && !bin->starved &&
++	    hw->ops->now_us(hw->ctx) >= bin->deadline_us) {
++		dtv_v3d_log_cle_state(hw, "bin timeout after an mmu violation, beside a render");
++		dtv_v3d_cl_over(bin, DTV_V3D_ERR_TIMEOUT);
++	}
++}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-					break;
+-				}
+-			}
+ 
+-			if (hw->ops->now_us(hw->ctx) >= deadline_us) {
++/* cl has nothing on the GPU past the time it had. */
++static void
++dtv_v3d_cl_timeout(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl, const char *reason,
++    const char *faulted_reason)
++{
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-				dtv_v3d_log_cle_state(hw, faulted ?
+-				    "bin timeout after an mmu violation" : "bin timeout");
+-				hw->reset_wanted = true;
++	dtv_v3d_log_cle_state(hw, cl->faulted ? faulted_reason : reason);
++	hw->reset_wanted = true;
+ #else
+-				dtv_v3d_log_cle_state(hw, "bin timeout");
++	(void)faulted_reason;
++	dtv_v3d_log_cle_state(hw, reason);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-				return DTV_V3D_ERR_TIMEOUT;
+-			}
+-			if (dtv_v3d_use_irq(hw)) {
+-				dtv_v3d_wait_irq(hw, false,
+-				    DTV_V3D_CORE_IRQ_FLDONE | DTV_V3D_CORE_IRQ_OUTOMEM);
+-			} else {
+-				polls++;
+-				hw->ops->delay_us(hw->ctx,
+-				    polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
+-			}
++	dtv_v3d_cl_over(cl, DTV_V3D_ERR_TIMEOUT);
++}
++
++/* The bin of cl, alone on the GPU, to its end. */
++static void
++dtv_v3d_cl_bin_wait(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
++	uint32_t polls = 0u;
++
++	while (cl->step == DTV_V3D_CL_BIN) {
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (dtv_v3d_check_hub_errors(hw) != DTV_V3D_OK) {
++			dtv_v3d_cl_blame(hw, cl, NULL);
++		}
++#else
++		const int rc = dtv_v3d_check_hub_errors(hw);
++		if (rc != DTV_V3D_OK) {
++			dtv_v3d_cl_over(cl, rc);
++			return;
++		}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
++		dtv_v3d_cl_bin_step(hw, cl, core_rd(hw, DTV_V3D_CORE_INT_STS), false);
++		if (cl->step != DTV_V3D_CL_BIN) {
++			return;
+ 		}
++		if (hw->ops->now_us(hw->ctx) >= cl->deadline_us) {
++			dtv_v3d_cl_timeout(hw, cl, "bin timeout",
++			    "bin timeout after an mmu violation");
++			return;
++		}
++		dtv_v3d_cl_pause(hw, DTV_V3D_BIN_IRQS, &polls);
+ 	}
++}
+ 
+-	/* --- Render stage --- */
++static void
++dtv_v3d_cl_render_start(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
+ 	/* Invalidate caches, then program CT1QBA and CT1QEA (starts render).
+ 	 * L/drivers/gpu/drm/v3d/v3d_sched.c:304,325-326 */
+ 	dtv_v3d_invalidate_caches(hw);
+-	core_wr(hw, DTV_V3D_CLE_CT1QBA, args->rcl_start);
++	core_wr(hw, DTV_V3D_CLE_CT1QBA, cl->args->rcl_start);
+ 	hw->ops->barrier(hw->ctx);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	hw->prof.render.start = dtv_v3d_stamp(hw);
++	cl->prof.render.start = dtv_v3d_stamp(hw);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-	core_wr(hw, DTV_V3D_CLE_CT1QEA, args->rcl_end);
++	cl->step = DTV_V3D_CL_RENDER;
++	core_wr(hw, DTV_V3D_CLE_CT1QEA, cl->args->rcl_end);
++}
+ 
+-	{
+-		uint32_t polls = 0u;
+-		for (;;) {
+-			uint32_t csts;
++/* The renderer has read the last of cl's tile lists: a bin that waited for the memory of
++ * them goes on. */
++static void
++dtv_v3d_cl_render_over(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
++	const uint64_t now = hw->ops->now_us(hw->ctx);
+ 
++	cl->render_us = now - cl->binned_us;
++	cl->step = DTV_V3D_CL_RENDERED;
++	dtv_v3d_overflow_release(hw, cl);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-			if (dtv_v3d_check_hub_errors(hw) != DTV_V3D_OK && !faulted) {
+-				faulted = true;
+-				deadline_us = dtv_v3d_fault_deadline(hw, deadline_us);
+-			}
+-#else
+-			rc = dtv_v3d_check_hub_errors(hw);
+-			if (rc != DTV_V3D_OK) {
+-				return rc;
++	dtv_v3d_stage_done(hw, &cl->prof.render, hw->irq_ticks);
++	if (hw->early != NULL) {
++		struct dtv_v3d_cl *bin = hw->early;
++
++		hw->beside.jobs = 1u;
++		hw->beside.us = (bin->step == DTV_V3D_CL_BIN ? now : bin->binned_us) - bin->start_us;
++		hw->beside.starved = bin->prof.starved ? 1u : 0u;
++		if (hw->prof_on) {
++			const struct dtv_v3d_stage *stage = &bin->prof.bin;
++
++			bin->prof.under = (bin->step == DTV_V3D_CL_BIN ? dtv_v3d_stamp(hw) :
++			    stage->irq != 0u ? stage->irq : stage->done) - stage->start;
++		}
++		if (bin->step == DTV_V3D_CL_BIN && bin->starved) {
++			const struct dtv_v3d_overflow_bo *ov = dtv_v3d_overflow_take(hw, bin);
++
++			/* None when the bin has them all by itself. The binner does not ask
++			 * twice (L/drivers/gpu/drm/v3d/v3d_irq.c:112-116). */
++			bin->starved = false;
++			if (ov != NULL) {
++				dtv_v3d_overflow_feed(hw, ov);
++			} else {
++				dtv_v3d_cl_exhausted(hw, bin);
+ 			}
++		}
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++}
+ 
+-			csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
+-			if ((csts & DTV_V3D_CORE_IRQ_FRDONE) != 0u) {
+-				/* Capture Q57 GIC pending state BEFORE clearing CTL_INT_CLR
+-				 * so level-sensitive SPI lines are still asserted. */
+-				if (!hw->q57_logged) {
+-					dtv_v3d_q57_capture(hw, csts, &q57);
+-				}
+-				core_wr(hw, DTV_V3D_CORE_INT_CLR, DTV_V3D_CORE_IRQ_FRDONE);
+-				hw->last_render_us = hw->ops->now_us(hw->ctx) - bin_done_us;
+-#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-				dtv_v3d_stage_done(hw, &hw->prof.render);
+-#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-				break;
+-			}
++/* The render of cl to its end, with the bin of another job beside it if one comes. */
++static void
++dtv_v3d_cl_render_wait(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl, struct dtv_v3d_q57_snap *q57)
++{
++	uint32_t polls = 0u;
+ 
+-			if (hw->ops->now_us(hw->ctx) >= deadline_us) {
++	while (cl->step == DTV_V3D_CL_RENDER) {
++		uint32_t bits = DTV_V3D_CORE_IRQ_FRDONE;
++		uint32_t csts;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-				dtv_v3d_log_cle_state(hw, faulted ?
+-				    "render timeout after an mmu violation" : "render timeout");
+-				hw->reset_wanted = true;
++		struct dtv_v3d_cl *bin;
++
++		dtv_v3d_cl_ask(hw, cl);
++		bin = dtv_v3d_cl_binning(hw);
++		if (bin != NULL) {
++			/* The ends first, then the errors: one that came before an end seen here
++			 * is told now, and not later to the job that is left. */
++			csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
++			if (dtv_v3d_check_hub_errors(hw) != DTV_V3D_OK) {
++				dtv_v3d_cl_blame(hw, cl, bin);
++			}
++			if (bin->step == DTV_V3D_CL_BIN) {
++				dtv_v3d_cl_bin_step(hw, bin, csts, true);
++				dtv_v3d_cl_bin_late(hw, bin);
++			}
++			if (bin->step == DTV_V3D_CL_BIN) {
++				bits |= DTV_V3D_BIN_IRQS;
++			}
++		} else {
++			if (dtv_v3d_check_hub_errors(hw) != DTV_V3D_OK) {
++				dtv_v3d_cl_blame(hw, cl, NULL);
++			}
++			csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
++		}
+ #else
+-				dtv_v3d_log_cle_state(hw, "render timeout");
++		const int rc = dtv_v3d_check_hub_errors(hw);
++		if (rc != DTV_V3D_OK) {
++			dtv_v3d_cl_over(cl, rc);
++			return;
++		}
++		csts = core_rd(hw, DTV_V3D_CORE_INT_STS);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-				return DTV_V3D_ERR_TIMEOUT;
+-			}
+-			if (dtv_v3d_use_irq(hw)) {
+-				dtv_v3d_wait_irq(hw, false, DTV_V3D_CORE_IRQ_FRDONE);
+-			} else {
+-				polls++;
+-				hw->ops->delay_us(hw->ctx,
+-				    polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
++
++		if ((csts & DTV_V3D_CORE_IRQ_FRDONE) != 0u) {
++			/* Capture Q57 GIC pending state BEFORE clearing CTL_INT_CLR
++			 * so level-sensitive SPI lines are still asserted. */
++			if (!hw->q57_logged) {
++				dtv_v3d_q57_capture(hw, csts, q57);
+ 			}
++			core_wr(hw, DTV_V3D_CORE_INT_CLR, DTV_V3D_CORE_IRQ_FRDONE);
++			dtv_v3d_cl_render_over(hw, cl);
++			return;
+ 		}
++		if (hw->ops->now_us(hw->ctx) >= cl->deadline_us) {
++			dtv_v3d_cl_timeout(hw, cl, "render timeout",
++			    "render timeout after an mmu violation");
++			return;
++		}
++		dtv_v3d_cl_pause(hw, bits, &polls);
+ 	}
++}
+ 
++/* What follows the render of cl. */
++static void
++dtv_v3d_cl_end(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl, const struct dtv_v3d_q57_snap *q57)
++{
+ 	/* --- Optional cache clean --- */
+-	if ((args->flags & DRM_V3D_SUBMIT_CL_FLUSH_CACHE) != 0u) {
+-		rc = dtv_v3d_clean_caches(hw);
++	if ((cl->args->flags & DRM_V3D_SUBMIT_CL_FLUSH_CACHE) != 0u) {
++		const int rc = dtv_v3d_clean_caches(hw);
++
+ 		if (rc != DTV_V3D_OK) {
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 			hw->reset_wanted = true;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-			return rc;
++			dtv_v3d_cl_over(cl, rc);
++			return;
+ 		}
+ 	}
+ 
+ 	/* Log Q57 once after the first completed job. */
+-	dtv_v3d_q57_log_once(hw, &q57);
++	dtv_v3d_q57_log_once(hw, q57);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	if (faulted) {
++	if (hw->early != NULL && hw->early->step == DTV_V3D_CL_OVER) {
++		/* the binner is still in the bin that failed beside this render */
++		hw->reset_wanted = true;
++	}
++	if (cl->faulted) {
+ 		/* finished, after a violation it may have read past */
+-		return DTV_V3D_ERR_IO;
++		dtv_v3d_cl_over(cl, DTV_V3D_ERR_IO);
++		return;
+ 	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+-	return DTV_V3D_OK;
++	dtv_v3d_cl_over(cl, DTV_V3D_OK);
++}
++
++/* What is left of cl, from the step it is at. */
++static int
++dtv_v3d_cl_run(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
++	struct dtv_v3d_q57_snap q57;
++
++	memset(&q57, 0, sizeof(q57));
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	hw->front = cl;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	dtv_v3d_cl_bin_wait(hw, cl);
++	if (cl->step == DTV_V3D_CL_BINNED) {
++		dtv_v3d_cl_render_start(hw, cl);
++		dtv_v3d_cl_render_wait(hw, cl, &q57);
++	}
++	if (cl->step == DTV_V3D_CL_RENDERED) {
++		dtv_v3d_cl_end(hw, cl, &q57);
++	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	hw->front = NULL;
++	hw->bin_asked = false;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	dtv_v3d_cl_publish(hw, cl);
++	return cl->rc;
++}
++
++int
++dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args)
++{
++	int rc;
++
++	if (hw == NULL || !hw->started || args == NULL) {
++		return DTV_V3D_ERR_INVAL;
++	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* Before any refusal: a job refused is not told the violation of the one before. */
++	hw->job_vios = 0u;
++	hw->job_vio_id = 0u;
++	hw->job_vio_addr = 0u;
++	memset(&hw->beside, 0, sizeof(hw->beside));
++	if (hw->prof_on) {
++		memset(&hw->prof, 0, sizeof(hw->prof));
++	}
++	if (hw->early != NULL) {
++		return DTV_V3D_ERR_BUSY; /* that job is the next, and the binner may have it */
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++	rc = dtv_v3d_cl_check(args);
++	if (rc != DTV_V3D_OK) {
++		return rc;
++	}
++	dtv_v3d_cl_init(hw, 0u, args);
++	if (args->bcl_start != args->bcl_end) {
++		dtv_v3d_cl_bin_start(hw, &hw->cl[0]);
++	}
++	return dtv_v3d_cl_run(hw, &hw->cl[0]);
+ }
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
++void
++dtv_v3d_hw_set_overlap(struct dtv_v3d_hw *hw, void (*bin_next)(void *ctx), void *ctx)
++{
++	hw->bin_next_ctx = ctx;
++	hw->bin_next = bin_next;
++}
++
++void
++dtv_v3d_hw_nudge(struct dtv_v3d_hw *hw)
++{
++	(void)__atomic_add_fetch(&hw->nudges, 1u, __ATOMIC_RELEASE);
++}
++
++int
++dtv_v3d_hw_bin_beside(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args)
++{
++	uint32_t which;
++	int rc;
++
++	if (hw == NULL || args == NULL || hw->front == NULL ||
++	    hw->front->step != DTV_V3D_CL_RENDER || hw->early != NULL ||
++	    args->bcl_start == args->bcl_end) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	rc = dtv_v3d_cl_check(args);
++	if (rc != DTV_V3D_OK) {
++		return rc; /* its own submission says so */
++	}
++	/* An error so far is the render's, whatever its client: not to be told to both. */
++	if (dtv_v3d_check_hub_errors(hw) != DTV_V3D_OK) {
++		dtv_v3d_cl_blame(hw, hw->front, NULL);
++		return DTV_V3D_ERR_IO;
++	}
++	which = hw->front == &hw->cl[0] ? 1u : 0u;
++	dtv_v3d_cl_init(hw, which, args);
++	hw->early = &hw->cl[which];
++	hw->early->prof.beside = true;
++	dtv_v3d_cl_bin_start(hw, hw->early);
++	return DTV_V3D_OK;
++}
++
++bool
++dtv_v3d_hw_is_early(const struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args)
++{
++	return hw->early != NULL && hw->early->args == args;
++}
++
++bool
++dtv_v3d_hw_bin_runs(const struct dtv_v3d_hw *hw)
++{
++	return hw->early != NULL && hw->early->step == DTV_V3D_CL_BIN;
++}
++
++/* The time cl may take begins now: what it spent beside the render of another, or waiting for
++ * its turn, was not its own. */
++static void
++dtv_v3d_cl_alone(struct dtv_v3d_hw *hw, struct dtv_v3d_cl *cl)
++{
++	const uint64_t now = hw->ops->now_us(hw->ctx);
++
++	cl->deadline_us = now + (cl->faulted ? DTV_FAULT_GRACE_US :
++	    (uint64_t)DTV_V3D_SUBMIT_TIMEOUT_MS * 1000ULL);
++	if (cl->step == DTV_V3D_CL_BINNED) {
++		cl->binned_us = now;
++	}
++}
++
++void
++dtv_v3d_hw_finish_bin(struct dtv_v3d_hw *hw)
++{
++	if (dtv_v3d_hw_bin_runs(hw)) {
++		dtv_v3d_cl_alone(hw, hw->early);
++		dtv_v3d_cl_bin_wait(hw, hw->early);
++	}
++}
++
++int
++dtv_v3d_hw_finish_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args)
++{
++	struct dtv_v3d_cl *cl;
++
++	if (hw == NULL || args == NULL || !dtv_v3d_hw_is_early(hw, args)) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	cl = hw->early;
++	hw->early = NULL;
++	memset(&hw->beside, 0, sizeof(hw->beside));
++	if (hw->prof_on) {
++		memset(&hw->prof, 0, sizeof(hw->prof));
++	}
++	dtv_v3d_cl_alone(hw, cl);
++	return dtv_v3d_cl_run(hw, cl);
++}
++
++/*
++ * The GPU is reset, so nothing of a job is on it any more. The job binned beside another is
++ * forgotten: its lists were in the overflow BOs or half written, and its submission begins
++ * again from its bin, which reads its bin list and writes all the rest anew (Linux's
++ * scheduler runs its unfinished jobs again too: L/drivers/gpu/drm/v3d/v3d_sched.c:770-771). But
++ * one whose own bin is at fault has failed: it would only do it again.
++ */
++static void
++dtv_v3d_cl_forget(struct dtv_v3d_hw *hw)
++{
++	for (uint32_t i = 0u; i < DTV_V3D_OVERFLOW_COUNT; i++) {
++		hw->overflow[i].user = 0u;
++	}
++	if (hw->early == NULL || hw->early->step == DTV_V3D_CL_OVER) {
++		return;
++	}
++	if (hw->early->culprit) {
++		dtv_v3d_cl_over(hw->early, DTV_V3D_ERR_IO);
++	} else {
++		hw->early = NULL;
++	}
++}
++
+ /* --------------------------------------------------------------------------
+  * GPU reset after a job the GPU did not finish (V3D 7.1)
+  * L/drivers/gpu/drm/v3d/v3d_gem.c:113-152 (v3d_reset_sms, v3d_reset),
+@@ -1691,6 +2159,7 @@ dtv_v3d_hw_reset(struct dtv_v3d_hw *hw)
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
+ 	hw->reset_wanted = false;
++	dtv_v3d_cl_forget(hw);
+ 	/* Atomic: a present beside the jobs reads the count from another thread (DtvV3D.cpp). */
+ 	(void)__atomic_add_fetch(&hw->reset_count, 1ULL, __ATOMIC_RELEASE);
+ 
+@@ -1917,7 +2386,7 @@ dtv_v3d_hw_submit_csd(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_csd *ar
+ 			hw->ops->delay_us(hw->ctx, polls <= DTV_JOB_SPIN_POLLS ? 10u : 1000u);
+ 		}
+ 	}
+-	dtv_v3d_stage_done(hw, &hw->prof.render);
++	dtv_v3d_stage_done(hw, &hw->prof.render, hw->irq_ticks);
+ 	hw->csd_last_us = hw->ops->now_us(hw->ctx) - t0;
+ 
+ 	/* The shader's TMU writes reach memory before anything reads them: Linux's
+@@ -1973,7 +2442,20 @@ dtv_v3d_prof_add(struct dtv_v3d_prof *p, const struct dtv_v3d_prof_job *j, uint6
+ 	p->ticks[DTV_V3D_PROF_COPYIN] += j->copied - j->entry;
+ 	p->ticks[DTV_V3D_PROF_LOCK] += j->locked - j->copied;
+ 	p->ticks[DTV_V3D_PROF_BEFORE] += j->cleaned - j->locked;
+-	if (bin->start != 0u) {
++	if (j->hw.beside) {
++		/* The bin began under the render of the job before: what is of it in that job's
++		 * time is not counted twice, only what this one had to wait for, if anything. */
++		const uint64_t from = j->cleaned;
++		const uint64_t end = bin_end > from ? bin_end : from;
++		const uint64_t done = bin->done > from ? bin->done : from;
++
++		p->ticks[DTV_V3D_PROF_BIN] += end - from;
++		p->ticks[DTV_V3D_PROF_BINWAKE] += done - end;
++		p->ticks[DTV_V3D_PROF_KICK] += render->start - done;
++		p->under_ticks += j->hw.under;
++		p->beside++;
++		p->starved += j->hw.starved ? 1u : 0u;
++	} else if (bin->start != 0u) {
+ 		p->ticks[DTV_V3D_PROF_KICK] += bin->start - j->cleaned;
+ 		p->ticks[DTV_V3D_PROF_BIN] += bin_end - bin->start;
+ 		p->ticks[DTV_V3D_PROF_BINWAKE] += bin->done - bin_end;
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index c731264..26e9b8f 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -440,6 +440,7 @@ struct dtv_v3d_overflow_bo {
+ 	struct dtv_v3d_contig mem;
+ 	uint32_t              gpu_offset;
+ 	bool                  mapped;
++	uint32_t              user; /* the job whose tile lists are in it (dtv_v3d_cl.user), or 0 */
+ };
+ 
+ /*
+@@ -470,6 +471,9 @@ struct dtv_v3d_job_prof {
+ 	struct dtv_v3d_stage render; /* the render, or the dispatch of a CSD job */
+ 	uint32_t             no_irq; /* waits ended by the safety timeout */
+ 	bool                 csd;
++	bool                 beside;  /* binned beside the render of the job before */
++	bool                 starved; /* ... and that bin waited for the end of the render */
++	uint64_t             under;   /* ... and its time by the end of the render */
+ };
+ 
+ /* A whole submission: each stamp ends the step named, from the one before. */
+@@ -514,11 +518,62 @@ struct dtv_v3d_prof {
+ 	uint32_t csd;
+ 	uint32_t no_bin;
+ 	uint32_t no_irq;
++	uint32_t beside;       /* jobs binned beside the one before */
++	uint32_t starved;      /* of them, the bins that waited for memory */
++	uint64_t under_ticks;  /* the time of those bins under the renders: it was saved */
+ 	uint32_t hist[DTV_V3D_PROF_CLASSES];
+ };
+ 
++/*
++ * The core may bin a job beside the render of the one before (the boot argument
++ * dtvgpu_overlap=1): dtv_v3d_hw_set_overlap(), dtv_v3d_hw_bin_beside(),
++ * dtv_v3d_hw_finish_cl().
++ */
++#define DTV_V3D_OVERLAP 1
++
++/* What the bin beside the render of the last job came to: all 0 without one. */
++struct dtv_v3d_beside {
++	uint32_t jobs;    /* 1 with one */
++	uint32_t starved; /* 1 when it waited for that job's overflow memory */
++	uint64_t us;      /* its time on the GPU by the end of the render */
++};
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
++/* Where a CL job is. */
++enum dtv_v3d_cl_step {
++	DTV_V3D_CL_NONE = 0,
++	DTV_V3D_CL_BIN,      /* on the binner */
++	DTV_V3D_CL_BINNED,   /* binned, or without a bin list: to be rendered */
++	DTV_V3D_CL_RENDER,   /* on the renderer */
++	DTV_V3D_CL_RENDERED,
++	DTV_V3D_CL_OVER,     /* with its status */
++};
++
++/* A CL job, from its bin to its end. The core has room for two: the one that renders, and one
++ * that is binned meanwhile. */
++struct dtv_v3d_cl {
++	const struct drm_v3d_submit_cl *args; /* the caller's, kept until the job is over */
++	enum dtv_v3d_cl_step step;
++	int                  rc;            /* once OVER */
++	uint32_t             user;          /* its mark on the overflow BOs */
++	uint32_t             overflow_used; /* how many it has had */
++	uint64_t             start_us;
++	uint64_t             deadline_us;
++	uint64_t             binned_us;     /* its render is timed from here */
++	uint64_t             bin_us;
++	uint64_t             render_us;
++	bool                 starved;       /* the binner waits for memory a render still reads */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	bool                 asked;         /* hw->bin_next was asked for a job beside it */
++	bool                 faulted;       /* it met an error of the hub */
++	bool                 culprit;       /* ... that only its bin can have made */
++	uint32_t             vios;          /* its MMU violations, and the first one */
++	uint32_t             vio_id;
++	uint64_t             vio_addr;
++	struct dtv_v3d_job_prof prof;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++};
++
+ struct dtv_v3d_hw {
+ 	const struct dtv_v3d_ops *ops;
+ 	void                     *ctx;
+@@ -540,7 +595,8 @@ struct dtv_v3d_hw {
+ 	struct dtv_v3d_contig     pt;
+ 	struct dtv_v3d_contig     scratch;
+ 	struct dtv_v3d_overflow_bo overflow[DTV_V3D_OVERFLOW_COUNT];
+-	uint32_t                  overflow_used;
++	uint32_t                  overflow_used; /* by the last CL job */
++	struct dtv_v3d_cl         cl[2]; /* the second for the job binned beside another */
+ 	/*
+ 	 * The time of the last CL job (dtv_v3d_hw_submit_cl), for a diagnostic of the
+ 	 * caller (DtvV3D.cpp, dtvgpu_jobtime): last_bin_us from its start to FLDONE,
+@@ -639,6 +695,7 @@ struct dtv_v3d_hw {
+ 	 */
+ 	bool                      prof_on;
+ 	uint64_t                  irq_ticks;
++	uint64_t                  irq_bin_ticks; /* the same, of the binner's interrupts */
+ 	struct dtv_v3d_job_prof   prof;
+ 	/*
+ 	 * The fine poll of the cache clean (the boot argument dtvgpu_quick=1), off
+@@ -646,6 +703,22 @@ struct dtv_v3d_hw {
+ 	 * clean's two waits wait 1 us instead of 10.
+ 	 */
+ 	bool                      quick_poll;
++	/*
++	 * The overlap of two CL jobs, off while bin_next is NULL (dtv_v3d_hw_set_overlap()):
++	 * the job of the submission that waits, the one binned beside its render or already
++	 * binned and next to run, and what the last render had beside it.
++	 */
++	void                    (*bin_next)(void *ctx);
++	void                     *bin_next_ctx;
++	struct dtv_v3d_cl        *front;
++	struct dtv_v3d_cl        *early;
++	struct dtv_v3d_beside     beside;
++	uint32_t                  nudges;      /* of dtv_v3d_hw_nudge(): from other threads */
++	uint32_t                  nudges_seen; /* when bin_next was last asked */
++	bool                      bin_asked;   /* the wait may be ended by a nudge */
++	bool                      seen_vio;    /* the last error of the hub was the MMU's, ... */
++	uint32_t                  seen_vio_id; /* ... of this client, at this address */
++	uint64_t                  seen_vio_addr;
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ };
+ 
+@@ -683,7 +756,9 @@ void dtv_v3d_hw_set_irq_mode(struct dtv_v3d_hw *hw, bool enable);
+ int dtv_v3d_hw_mmu_flush(struct dtv_v3d_hw *hw);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ /* The flush the maps and unmaps since the last one left (defer_flush), if any.  Under the
+- * lock that serializes them, with no job of the core running. */
++ * lock that serializes them, with no job of the core running, or before the bin of one
++ * beside the render of another: Linux flushes under a render too, at each overflow BO and at
++ * each BO it maps (L/drivers/gpu/drm/v3d/v3d_irq.c:77, L/drivers/gpu/drm/v3d/v3d_mmu.c:146). */
+ int dtv_v3d_hw_flush_pending(struct dtv_v3d_hw *hw);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+@@ -708,6 +783,45 @@ int dtv_v3d_hw_get_param(struct dtv_v3d_hw *hw, struct drm_v3d_get_param *param)
+ int dtv_v3d_hw_submit_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
++/*
++ * The overlap (the boot argument dtvgpu_overlap=1), off with NULL, as at start. While a job
++ * renders, the thread in dtv_v3d_hw_submit_cl() or dtv_v3d_hw_finish_cl() calls bin_next(ctx),
++ * once and again after each dtv_v3d_hw_nudge(), until it has called dtv_v3d_hw_bin_beside()
++ * for a job. Never beside a job that asked for the caches to be cleaned after it, nor beside
++ * one that met an MMU violation.
++ */
++void dtv_v3d_hw_set_overlap(struct dtv_v3d_hw *hw, void (*bin_next)(void *ctx), void *ctx);
++
++/* From any thread: a job came that might be binned. The caller then wakes the thread that
++ * sleeps in ops->wait_block. */
++void dtv_v3d_hw_nudge(struct dtv_v3d_hw *hw);
++
++/*
++ * In bin_next() only: put the bin of args on the GPU beside the render that is there. args
++ * stays the caller's until dtv_v3d_hw_finish_cl(), and is the next job to be submitted.
++ * That nothing its bin reads is written by that render, or by any job that has not ended, is
++ * the caller's to know. Not 0: nothing was started, and the job is submitted in its turn.
++ */
++int dtv_v3d_hw_bin_beside(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args);
++
++/*
++ * Whether args is the job that was binned beside the last one, and is to be finished:
++ * dtv_v3d_hw_finish_cl() is then its submission, with the answers of
++ * dtv_v3d_hw_submit_cl(). A reset of the GPU forgets the bin, and the job is submitted
++ * whole; but one whose own bin was at fault (an MMU violation of the binner's own unit, a
++ * bin that did not end, more overflow memory than there is) is still finished, with its error.
++ */
++bool dtv_v3d_hw_is_early(const struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args);
++int dtv_v3d_hw_finish_cl(struct dtv_v3d_hw *hw, const struct drm_v3d_submit_cl *args);
++
++/*
++ * Whether the binner is in that job still, with the render before it over: the GPU is then
++ * not idle, and the caller either keeps what it holds for a job until the end of this one, or
++ * waits for the bin alone with dtv_v3d_hw_finish_bin(), which may leave reset_wanted set.
++ */
++bool dtv_v3d_hw_bin_runs(const struct dtv_v3d_hw *hw);
++void dtv_v3d_hw_finish_bin(struct dtv_v3d_hw *hw);
++
+ /*
+  * Reset the GPU after a submission it did not finish (hw->reset_wanted): every
+  * interrupt masked, the SMS reset of V3D 7.1, then what the reset cleared
+diff --git a/iokit/Kernel/arm/dtv_v3d_queue.c b/iokit/Kernel/arm/dtv_v3d_queue.c
+index 5cc10cc..864428d 100644
+--- a/iokit/Kernel/arm/dtv_v3d_queue.c
++++ b/iokit/Kernel/arm/dtv_v3d_queue.c
+@@ -58,6 +58,14 @@ dtv_v3d_queue_job_key(struct dtv_v3d_queue_job *job, uint32_t key)
+ 	job->key[job->nkeys++] = key;
+ }
+ 
++void
++dtv_v3d_queue_job_cl(struct dtv_v3d_queue_job *job, const struct drm_v3d_submit_cl *cl)
++{
++	job->lets_bin = (cl->flags & DRM_V3D_SUBMIT_CL_FLUSH_CACHE) == 0u;
++	job->bins_early = job->lets_bin && cl->in_sync_bcl == 0u &&
++	    cl->bcl_start != cl->bcl_end;
++}
++
+ static bool
+ dtv_v3d_queue_names(const struct dtv_v3d_queue_job *job, uint32_t key)
+ {
+@@ -205,26 +213,38 @@ dtv_v3d_queue_submit(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn,
+ 	return job->seq;
+ }
+ 
+-struct dtv_v3d_queue_job *
+-dtv_v3d_queue_pick(struct dtv_v3d_queue *q, uint64_t now)
++/* Whether job waits for another than `over`, which is NULL or the running one. */
++static bool
++dtv_v3d_queue_waits(const struct dtv_v3d_queue_job *job, const struct dtv_v3d_queue_job *over)
+ {
+-	struct dtv_v3d_queue_job *best = NULL;
+-	const struct dtv_v3d_queue_job *oldest = NULL;
+-	uint64_t ready;
++	const struct dtv_v3d_queue_job *head = job->conn->head;
+ 
+-	if (q->running != NULL || q->holds != 0u) {
+-		return NULL;
++	if (head != job && (over == NULL || head != over || over->next != job)) {
++		return true;
+ 	}
+-	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS; i++) {
+-		struct dtv_v3d_queue_job *job = q->job[i];
++	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS / 64u; i++) {
++		uint64_t waits = job->waits[i];
+ 
+-		if (job == NULL) {
+-			continue;
++		if (over != NULL && over->slot / 64u == i) {
++			waits &= ~(1ULL << (over->slot % 64u));
+ 		}
+-		if (oldest == NULL || job->seq < oldest->seq) {
+-			oldest = job;
++		if (waits != 0u) {
++			return true;
+ 		}
+-		if (job->conn->head != job || (job->waits[0] | job->waits[1]) != 0u) {
++	}
++	return false;
++}
++
++/* The next job when none runs, or once `over`, the running one, has ended. */
++static struct dtv_v3d_queue_job *
++dtv_v3d_queue_next(const struct dtv_v3d_queue *q, const struct dtv_v3d_queue_job *over)
++{
++	struct dtv_v3d_queue_job *best = NULL;
++
++	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS; i++) {
++		struct dtv_v3d_queue_job *job = q->job[i];
++
++		if (job == NULL || job == over || dtv_v3d_queue_waits(job, over)) {
+ 			continue;
+ 		}
+ 		/* The connection served the longest ago; two never served, the first come. */
+@@ -233,21 +253,82 @@ dtv_v3d_queue_pick(struct dtv_v3d_queue *q, uint64_t now)
+ 			best = job;
+ 		}
+ 	}
++	return best;
++}
++
++struct dtv_v3d_queue_job *
++dtv_v3d_queue_pick(struct dtv_v3d_queue *q, uint64_t now)
++{
++	struct dtv_v3d_queue_job *best;
++	const struct dtv_v3d_queue_job *oldest = NULL;
++	uint64_t ready;
++
++	if (q->running != NULL || (q->holds != 0u && !q->early_busy)) {
++		return NULL;
++	}
++	best = q->early != NULL ? q->early : dtv_v3d_queue_next(q, NULL);
+ 	if (best == NULL) {
+ 		return NULL;
+ 	}
++	for (uint32_t i = 0; i < DTV_V3D_QUEUE_JOBS; i++) {
++		if (q->job[i] != NULL && (oldest == NULL || q->job[i]->seq < oldest->seq)) {
++			oldest = q->job[i];
++		}
++	}
+ 	/* The oldest waits for nothing (dtv_v3d_queue.h): a job was ready since it came, or
+ 	 * since the last one ended.  The time a present held the queue counts too. */
+ 	ready = oldest->submitted > q->last_end ? oldest->submitted : q->last_end;
+-	if (now > ready) {
++	if (now > ready && !q->early_busy) {
+ 		q->stats.idle += now - ready;
+ 	}
++	q->row = q->early_busy ? q->row + 1u : 0u;
++	q->early = NULL;
++	q->early_busy = false;
+ 	best->state = DTV_V3D_QUEUE_RUNNING;
+ 	best->conn->turn = ++q->turns;
+ 	q->running = best;
+ 	return best;
+ }
+ 
++struct dtv_v3d_queue_job *
++dtv_v3d_queue_early(const struct dtv_v3d_queue *q)
++{
++	struct dtv_v3d_queue_job *job;
++
++	if (q->running == NULL || !q->running->lets_bin || q->early != NULL || q->holds != 0u) {
++		return NULL;
++	}
++	if (q->row >= DTV_V3D_QUEUE_ROW) {
++		for (const struct dtv_v3d_queue_conn *c = q->conns; c != NULL; c = c->next) {
++			if (c->bo_head != NULL) {
++				return NULL;
++			}
++		}
++	}
++	job = dtv_v3d_queue_next(q, q->running);
++	/* A surface it shares with the running job makes it wait for that one's render. */
++	if (job == NULL || !job->bins_early || (job->waits[0] | job->waits[1]) != 0u) {
++		return NULL;
++	}
++	return job;
++}
++
++struct dtv_v3d_queue_job *
++dtv_v3d_queue_take_early(struct dtv_v3d_queue *q)
++{
++	struct dtv_v3d_queue_job *job = dtv_v3d_queue_early(q);
++
++	q->early = job != NULL ? job : q->early;
++	return job;
++}
++
++bool
++dtv_v3d_queue_keep_early(struct dtv_v3d_queue *q)
++{
++	q->early_busy = q->early != NULL && q->holds == 0u;
++	return q->early_busy;
++}
++
+ /* The job leaves its slot, and nothing waits for it any more. */
+ static void
+ dtv_v3d_queue_vacate(struct dtv_v3d_queue *q, const struct dtv_v3d_queue_job *job)
+@@ -330,6 +411,18 @@ dtv_v3d_queue_cancel(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *conn)
+ 		job->next = NULL;
+ 		job = next;
+ 	}
++	if (job != NULL && job == q->early) {
++		/* The GPU may have its bin, which reads its BOs: it runs too, right after. */
++		if (conn->head == NULL) {
++			conn->head = job;
++		} else {
++			conn->head->next = job;
++		}
++		conn->tail = job;
++		next = job->next;
++		job->next = NULL;
++		job = next;
++	}
+ 	for (; job != NULL; job = next) {
+ 		next = job->next;
+ 		job->next = NULL;
+@@ -369,6 +462,9 @@ dtv_v3d_queue_freer(const struct dtv_v3d_queue *q)
+ 	if (q->running != NULL || q->holds != 0u || q->keep_bos) {
+ 		return NULL;
+ 	}
++	if (q->early_busy) {
++		return NULL; /* the GPU is not idle: the next job is on its binner */
++	}
+ 	for (struct dtv_v3d_queue_conn *c = q->conns; c != NULL; c = c->next) {
+ 		if (c->bo_head != NULL && dtv_v3d_queue_conn_ended(c, c->bo_head->after)) {
+ 			return c;
+diff --git a/iokit/Kernel/arm/dtv_v3d_queue.h b/iokit/Kernel/arm/dtv_v3d_queue.h
+index 31ac55a..9b024d7 100644
+--- a/iokit/Kernel/arm/dtv_v3d_queue.h
++++ b/iokit/Kernel/arm/dtv_v3d_queue.h
+@@ -15,6 +15,12 @@
+  * its connection, and those its mask of slots names, all of them submitted before it.  So
+  * the job of the smallest number in the queue waits for nothing, and as long as one job is
+  * queued and none runs, dtv_v3d_queue_pick() finds one.
++ *
++ * The overlap (the boot argument dtvgpu_overlap=1).  The GPU may bin a job while it renders the
++ * one before.  dtv_v3d_queue_early() answers the job that pick() would take next were the
++ * running one over, or nothing: never another one, so the order of the renders is the same.
++ * From then on that job is the next, whatever comes.  Its bin must read nothing that a job
++ * before it still has to write (dtv_v3d_queue_job_cl()).
+  */
+ 
+ #ifndef DTV_V3D_QUEUE_H
+@@ -23,6 +29,8 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++#include "dtv_v3d_drm.h"
++
+ #if defined(__cplusplus)
+ extern "C" {
+ #endif
+@@ -45,6 +53,12 @@ extern "C" {
+  * it waits for every job before it that names one, and those after it wait for it.
+  */
+ #define DTV_V3D_QUEUE_KEYS          32u
++/*
++ * With the overlap the GPU may never be idle between two jobs, and the freed BOs are given back
++ * only then: after so many jobs in a row with the bin of the next one past their end, while
++ * there are such BOs, the next job is not binned early.
++ */
++#define DTV_V3D_QUEUE_ROW           8u
+ 
+ /* The status of a job dropped with its connection; the hardware core's are 0 and below. */
+ #define DTV_V3D_QUEUE_CANCELLED     1
+@@ -66,6 +80,8 @@ struct dtv_v3d_queue_job {
+ 	uint32_t                   key[DTV_V3D_QUEUE_KEYS];
+ 	bool                       every_key;   /* more surfaces than key[] holds */
+ 	bool                       waited;      /* its submitter waits, takes its status and its memory */
++	bool                       bins_early;  /* its bin may run under the render of another ... */
++	bool                       lets_bin;    /* ... and that of another under its own */
+ 	enum dtv_v3d_queue_state   state;
+ 	int                        status;      /* once ENDED */
+ };
+@@ -98,6 +114,9 @@ struct dtv_v3d_queue_stats {
+ 	uint64_t depth_sum;     /* of the depths each submission left */
+ 	uint64_t full_waits;    /* submissions that waited for a place */
+ 	uint64_t idle;          /* time without a job while one was ready, on the caller's clock */
++	uint64_t early;         /* jobs binned under the render of the one before, ... */
++	uint64_t early_time;    /* ... the time of their bins there, on the caller's clock, ... */
++	uint64_t early_starved; /* ... and those that waited there for memory */
+ 	uint32_t depth_max;
+ };
+ 
+@@ -105,6 +124,9 @@ struct dtv_v3d_queue {
+ 	struct dtv_v3d_queue_job  *job[DTV_V3D_QUEUE_JOBS];
+ 	struct dtv_v3d_queue_conn *conns;
+ 	struct dtv_v3d_queue_job  *running;
++	struct dtv_v3d_queue_job  *early;       /* the next, decided while `running` runs, or NULL */
++	bool                       early_busy;  /* the GPU has its bin, `running` over or not */
++	uint32_t                   row;         /* jobs in a row that ended so */
+ 	uint64_t                   last_seq;
+ 	uint64_t                   turns;
+ 	uint64_t                   tickets;
+@@ -125,6 +147,16 @@ void dtv_v3d_queue_leave(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn *con
+  * and as often as the caller likes. */
+ void dtv_v3d_queue_job_init(struct dtv_v3d_queue_job *job, bool waited);
+ void dtv_v3d_queue_job_key(struct dtv_v3d_queue_job *job, uint32_t key);
++/*
++ * The job is this CL: what the overlap may do with it.  Its bin may run early when it has one
++ * and userspace gave it nothing to wait for (in_sync_bcl): Mesa's v3d names a sync object
++ * there when the bin reads what a render or a compute job may have written (v3dx_draw.c,
++ * v3d_job.c), and Linux then has the bin wait, and only then
++ * (L/drivers/gpu/drm/v3d/v3d_submit.c:985).  A job that asks for the caches to be cleaned at its
++ * end has shaders that write to memory: another's bin might read it, and its own bin, run
++ * again after a reset, would write it twice.  It overlaps with none, on either side.
++ */
++void dtv_v3d_queue_job_cl(struct dtv_v3d_queue_job *job, const struct drm_v3d_submit_cl *cl);
+ 
+ /*
+  * Whether conn may submit now: under the bounds, and with a place left over for each
+@@ -152,6 +184,21 @@ uint64_t dtv_v3d_queue_submit(struct dtv_v3d_queue *q, struct dtv_v3d_queue_conn
+ /* The next job, RUNNING from then on; NULL when none is queued, one runs or a present holds. */
+ struct dtv_v3d_queue_job *dtv_v3d_queue_pick(struct dtv_v3d_queue *q, uint64_t now);
+ 
++/*
++ * The overlap.  The job whose bin may run beside the running one, which renders: the one that
++ * pick() would take next, if it waits for no job at all but that one, by its connection's
++ * order alone, and if both may (dtv_v3d_queue_job_cl()); NULL otherwise, and when a present
++ * holds the queue.  take_early() makes it the next job for good.
++ */
++struct dtv_v3d_queue_job *dtv_v3d_queue_early(const struct dtv_v3d_queue *q);
++struct dtv_v3d_queue_job *dtv_v3d_queue_take_early(struct dtv_v3d_queue *q);
++/*
++ * The running job is about to end with that job's bin on the GPU.  True: the GPU goes on to it
++ * at once, no present and no freed BO comes between.  False: a present holds the queue, and the
++ * caller first waits for the bin.
++ */
++bool dtv_v3d_queue_keep_early(struct dtv_v3d_queue *q);
++
+ /*
+  * The running job has ended with status (0: well).  Returns it when its memory is the
+  * caller's again, NULL when its submitter waits for it (it is ENDED, and the submitter's).
+@@ -166,7 +213,8 @@ bool dtv_v3d_queue_abandon(struct dtv_v3d_queue_job *job);
+ /*
+  * A connection closes: nothing more is submitted, its queued jobs are dropped and nothing
+  * waits for them any more, its freed BOs are forgotten (the caller gives back all it has
+- * once its running job, if any, has ended).  Returns the dropped jobs whose memory is the
++ * once its running job, if any, and the one binned beside a render, if it is its own, have
++ * ended).  Returns the dropped jobs whose memory is the
+  * caller's, linked by next; those waited for are ENDED, CANCELLED, and their submitters'.
+  */
+ struct dtv_v3d_queue_job *dtv_v3d_queue_cancel(struct dtv_v3d_queue *q,
+-- 
+2.52.0
+

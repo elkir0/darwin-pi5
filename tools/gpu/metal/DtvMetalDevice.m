@@ -115,6 +115,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import "glcoreir.h"   /* GLCoreIR -> AIR, for OpenGL-over-Metal's functions (dtvgl=1) */
 #import "gldrawable.h" /* what an OpenGL context attached to a window draws into (dtvgl=1) */
+#import "DtvMetalReflection.h" /* what a pipeline's functions take, for SceneKit */
 #include <mach/mach_time.h>
 #include <pthread.h>              /* rw_thread_say: which thread held the context, which waited (Q183) */
 #include <stdio.h>
@@ -127,6 +128,7 @@
 static void rw_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 @class DtvMetalWork;
 static void rw_say_sync_inputs(DtvMetalWork *work);
+static void rw_blend_text(char *out, size_t size, MTLRenderPipelineDescriptor *descriptor);
 static void rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, size_t width,
 				  size_t height, bool in);
 /* dtvmetal_dtrace: the number a texture prints as, given by -[DtvMetalTexture dtvTraceId] the
@@ -279,6 +281,7 @@ static bool rw_reads_framebuffer(id base, id values);
 #define MESA(fn, ...) ({ rw_pipe_enter(); __typeof__(mesa.fn(__VA_ARGS__)) rw_r_ = mesa.fn(__VA_ARGS__); rw_pipe_leave(); rw_r_; })
 #define MESA_VOID(fn, ...) do { rw_pipe_enter(); mesa.fn(__VA_ARGS__); rw_pipe_leave(); } while (0)
 #include <os/lock.h>
+#include <os/log.h>              /* where the lines go when Apple's Sandbox refuses the console */
 #include <mach/mach.h>
 #include <dlfcn.h>
 #include <ptrauth.h>             /* a return address without its signature, for dladdr */
@@ -319,6 +322,7 @@ extern kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry
 #include "ctrace.h"                 /* what a traced dispatch's texels hold (dtvmetal_ctrace=N) */
 #include "drawable.h"
 #include "follow.h"                 /* when a texture over a buffer looks at it again, pure C */
+#include "gpu_memory.h"             /* the memory the GPU may hold, for the two size answers, pure C */
 #include "import.h"                 /* the import decisions of dtvgpu_import=1, pure C */
 #include "rw_depth_air.h"           /* rw_depth.metal: the fragment shader of a pipeline that draws depth alone */
 #include "rw_null_air.h"            /* rw_null.metal: the generic uber shader's stand-in (rw_generic_mode) */
@@ -326,6 +330,7 @@ extern kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry
 #include "stats.h"                  /* the per-second counters of dtvmetal_stats=N, pure C */
 #include "heap_account.h"     /* a heap's accounting of its size: the free ranges, pure C */
 #include "stitchable.h"    /* the [[stitchable]] reflection of dtvmetal_ci= (end of file) */
+#include "ycbcr_target.h"  /* both planes of a Y'CbCr surface as one render target (dtvmetal_ycbcr=1) */
 
 /*
  * ctrace.h decodes a texel by MTLPixelFormat's NUMBER, because it has no Metal headers to read
@@ -438,6 +443,9 @@ _Static_assert((int)MTLBlendOperationAdd == 0 && (int)MTLBlendOperationSubtract 
 		   (int)MTLBlendOperationReverseSubtract == 2 &&
 		   (int)MTLBlendOperationMin == 3 && (int)MTLBlendOperationMax == 4,
 	       "MTLBlendOperation is not the identity air_metal.c's table states it is");
+_Static_assert((int)MTLBlitOptionDepthFromDepthStencil == RWA_BLIT_DEPTH_FROM_DEPTH_STENCIL &&
+		   (int)MTLBlitOptionStencilFromDepthStencil == RWA_BLIT_STENCIL_FROM_DEPTH_STENCIL,
+	       "MTLBlitOption's bits are not air_metal.h's");
 _Static_assert((int)MTLColorWriteMaskNone == 0 && (int)MTLColorWriteMaskAlpha == 1 &&
 		   (int)MTLColorWriteMaskBlue == 2 && (int)MTLColorWriteMaskGreen == 4 &&
 		   (int)MTLColorWriteMaskRed == 8 && (int)MTLColorWriteMaskAll == 0xf,
@@ -500,14 +508,87 @@ static void ensure_function_encoder(void);
 static void ensure_stitchable(void);   /* dtvmetal_ci=: the [[stitchable]] reflection */
 static BOOL rw_stitchable_enabled(void);
 
+/*
+ * Where this process's lines go, besides stderr: the console, which is the kernel's log and the bench's UART. Apple's
+ * Sandbox refuses /dev/console to WindowServer and to every sandboxed app, and under the strict profile the window
+ * server's lines were nowhere at all (m27-hw-195: a wallpaper left half black, and no word on why). Such a process gets
+ * a pipe instead, and a thread that hands each line to the system's log: `log show --predicate 'subsystem ==
+ * "com.darwintv.metal"'`. The writing end never blocks and never raises SIGPIPE: a line may be lost, a frame may not.
+ */
+static void *
+rw_lines_to_the_log(void *reading)
+{
+	int fd = (int)(intptr_t)reading;
+	os_log_t log = os_log_create("com.darwintv.metal", "driver");
+	char line[1000];
+	size_t held = 0;
+	ssize_t got;
+
+	pthread_setname_np("dtvmetal.log");
+	while ((got = read(fd, line + held, sizeof(line) - 1 - held)) > 0 || (got < 0 && errno == EINTR)) {
+		char *start = line, *end;
+		if (got < 0) {
+			continue;
+		}
+		held += (size_t)got;
+		line[held] = '\0';
+		while ((end = strchr(start, '\n')) != NULL) {
+			*end = '\0';
+			os_log(log, "%{public}s", start);
+			start = end + 1;
+		}
+		held -= (size_t)(start - line);
+		if (held == sizeof(line) - 1) {   /* longer than a line may be: said in pieces */
+			os_log(log, "%{public}s", start);
+			held = 0;
+		}
+		memmove(line, start, held);
+	}
+	close(fd);
+	return NULL;
+}
+
+static int
+rw_console_open(void)
+{
+	int ends[2], fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+	pthread_t thread;
+
+	if (fd >= 0 || isatty(STDERR_FILENO) || pipe(ends) != 0) {
+		return fd;
+	}
+	for (int i = 0; i < 2; i++) {
+		(void)fcntl(ends[i], F_SETFD, FD_CLOEXEC);
+	}
+	(void)fcntl(ends[1], F_SETFL, O_NONBLOCK);
+	(void)fcntl(ends[1], F_SETNOSIGPIPE, 1);
+	if (pthread_create(&thread, NULL, rw_lines_to_the_log, (void *)(intptr_t)ends[0]) != 0) {
+		close(ends[0]);
+		close(ends[1]);
+		return -1;
+	}
+	pthread_detach(thread);
+	return ends[1];
+}
+
+static int
+rw_console(void)
+{
+	static int console = -1;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{ console = rw_console_open(); });
+	return console;
+}
+
 static void
 rw_print(const char *fmt, ...)
 {
 	static char who[96];
 	va_list ap;
 
-	static int console = -2;
-	char line[512];
+	int console = rw_console();
+	char line[704];   /* (stats+ is the longest: RW_STATS_LINE_MAX, its two tails and `who`) */
 	int at;
 
 	if (who[0] == '\0') {
@@ -516,9 +597,6 @@ rw_print(const char *fmt, ...)
 	}
 	/* to the console as well as stderr: a daemon's stderr (backboardd's, where CoreAnimation draws)
 	 * goes nowhere under launchd, and the console is the kernel's log */
-	if (console == -2) {
-		console = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
-	}
 	at = snprintf(line, sizeof(line), "%s: ", who);
 	va_start(ap, fmt);
 	vsnprintf(line + at, sizeof(line) - (size_t)at, fmt, ap);
@@ -640,9 +718,8 @@ static struct {
 					      const char *, struct rwa_compute_info *, char *,
 					      size_t);
 	void (*compute_destroy)(struct rwa_compute *);
-	struct rwa_texture *(*texture_view)(struct rwa_texture *, unsigned, char *, size_t);
-	struct rwa_texture *(*texture_view_swizzled)(struct rwa_texture *, unsigned,
-						     const unsigned *, char *, size_t);
+	struct rwa_texture *(*texture_view_range)(struct rwa_texture *, const struct rwa_texture_range *, char *,
+						  size_t);
 	struct rwa_texture *(*texture_create)(struct rwa_device *,
 					      const struct rwa_texture_shape *, char *, size_t);
 	int (*texture_write)(struct rwa_texture *, unsigned, unsigned, const unsigned[3],
@@ -675,11 +752,12 @@ static struct {
 	int (*buffer_copy)(struct rwa_buffer *, size_t, struct rwa_buffer *, size_t, size_t, char *, size_t);
 	int (*buffer_fill)(struct rwa_buffer *, size_t, size_t, uint8_t, char *, size_t);
 	int (*buffer_texture_copy)(struct rwa_buffer *, size_t, size_t, size_t, struct rwa_texture *, unsigned,
-				   unsigned, const unsigned[3], const unsigned[3], int, char *, size_t);
+				   unsigned, const unsigned[3], const unsigned[3], int, unsigned, char *, size_t);
 	int (*generate_mipmaps)(struct rwa_texture *, char *, size_t);
 	int (*module_argbufs)(struct rwa_device *, const void *, size_t, const char *,
 			      struct rwa_argbuf_layout *, unsigned, unsigned *, char *,
 			      size_t);
+	struct dtv_reflection_calls reflection;   /* neither needs the lock of MESA() */
 	int (*argbuf_encode_buffer)(struct rwa_buffer *, size_t, unsigned,
 				    struct rwa_buffer *, size_t, char *, size_t);
 	int (*argbuf_encode_texture)(struct rwa_buffer *, size_t, unsigned,
@@ -711,6 +789,9 @@ static struct {
 	void (*buffer_wait)(struct rwa_buffer *, int);
 	/* dtvmetal_fence=1 (rw_fence_mode): not required, and without one of them it stays off */
 	int (*texture_copy_out)(struct rwa_texture *, struct rwa_texture *, char *, size_t);   /* (dtvmetal_gpuout) */
+	/* dtvfbdamage: not required, the surfaces are then copied whole, out and to the screen */
+	int (*texture_copy_out_changed)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
+	void (*surface_seed)(struct rwa_device *, uint32_t, uint32_t);
 	int (*queued)(const struct rwa_device *);
 	struct rwa_fence *(*flush_fence)(struct rwa_device *, char *, size_t);
 	int (*fence_wait)(struct rwa_fence *, char *, size_t);
@@ -730,6 +811,12 @@ static struct {
 	 * started, for the second line's tail. Looked up but NOT required, like
 	 * gpu_stats: a library too old to have it leaves the tail saying "cache -". */
 	void (*shader_cache_stats)(uint64_t *, uint64_t *);
+	/* rwa_bounds_stats: the small draws narrowed, for the end of the second line. Looked up
+	 * but NOT required either: that line then ends before them. */
+	void (*bounds_stats)(struct rwa_bounds_stats *);
+	/* rwa_translation_stats: the shaders translated and those the disk gave, after it; NULL
+	 * in an older library */
+	void (*translation_stats)(struct rwa_translation_stats *);
 } mesa;
 
 #ifndef DTV_AIR_LIBRARY   /* (tests/metal_queue_host.m has its own) */
@@ -787,7 +874,11 @@ mesa_available(void)
 		}
 	}
 	if (!isatty(STDERR_FILENO)) {
-		setenv("MESA_LOG_FILE", "/dev/console", 0);
+		char pipe_name[32];
+		int fd = rw_console();
+		bool tty = fd >= 0 && isatty(fd);
+		snprintf(pipe_name, sizeof(pipe_name), "/dev/fd/%d", fd);
+		setenv("MESA_LOG_FILE", fd < 0 || tty ? "/dev/console" : pipe_name, 0);
 	}
 	/* boot-args dtvmetal_sync=1 and dtvmetal_white=1: the library's probes (RWA_PROBE, air_metal.c) -- the
 	 * samples each draw passed, and an opaque white fragment stage in place of every pipeline's */
@@ -822,11 +913,10 @@ mesa_available(void)
 	*(void **)&mesa.compute_create = dlsym(mesa.handle, "rwa_compute_create");
 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
 	*(void **)&mesa.texture_create = dlsym(mesa.handle, "rwa_texture_create");
-	*(void **)&mesa.texture_view = dlsym(mesa.handle, "rwa_texture_view");
-	/* rwa_texture_view_swizzled: looked up but NOT required, like depth_read below -- a
-	 * library without it is older than this driver, and a swizzled view is then refused by
-	 * name where it is asked for rather than answered with one that reads wrong colours. */
-	*(void **)&mesa.texture_view_swizzled = dlsym(mesa.handle, "rwa_texture_view_swizzled");
+	/* looked up but NOT required, like depth_read below -- a library without it is older than
+	 * this driver, and a view is then refused by name where it is asked for rather than
+	 * answered with one of other texels. */
+	*(void **)&mesa.texture_view_range = dlsym(mesa.handle, "rwa_texture_view_range");
 	*(void **)&mesa.texture_write = dlsym(mesa.handle, "rwa_texture_write");
 	*(void **)&mesa.texture_read = dlsym(mesa.handle, "rwa_texture_read");
 	*(void **)&mesa.depth_read = dlsym(mesa.handle, "rwa_depth_read");
@@ -853,6 +943,8 @@ mesa_available(void)
 	*(void **)&mesa.buffer_texture_copy = dlsym(mesa.handle, "rwa_buffer_texture_copy");
 	*(void **)&mesa.generate_mipmaps = dlsym(mesa.handle, "rwa_texture_generate_mipmaps");
 	*(void **)&mesa.module_argbufs = dlsym(mesa.handle, "rwa_module_argbufs");
+	*(void **)&mesa.reflection.read = dlsym(mesa.handle, "rwa_module_reflect");
+	*(void **)&mesa.reflection.free = dlsym(mesa.handle, "rwa_reflection_free");
 	*(void **)&mesa.argbuf_encode_buffer = dlsym(mesa.handle, "rwa_argbuf_encode_buffer");
 	*(void **)&mesa.argbuf_encode_texture = dlsym(mesa.handle, "rwa_argbuf_encode_texture");
 	*(void **)&mesa.argbuf_encode_sampler = dlsym(mesa.handle, "rwa_argbuf_encode_sampler");
@@ -876,6 +968,8 @@ mesa_available(void)
 	*(void **)&mesa.draw_wait = dlsym(mesa.handle, "rwa_draw_wait");
 	*(void **)&mesa.buffer_wait = dlsym(mesa.handle, "rwa_buffer_wait");
 	*(void **)&mesa.texture_copy_out = dlsym(mesa.handle, "rwa_texture_copy_out");
+	*(void **)&mesa.texture_copy_out_changed = dlsym(mesa.handle, "rwa_texture_copy_out_changed");
+	*(void **)&mesa.surface_seed = dlsym(mesa.handle, "rwa_surface_seed");
 	*(void **)&mesa.queued = dlsym(mesa.handle, "rwa_queued");
 	*(void **)&mesa.flush_fence = dlsym(mesa.handle, "rwa_flush_fence");
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
@@ -889,6 +983,8 @@ mesa_available(void)
 	*(void **)&mesa.gpu_stats = dlsym(mesa.handle, "rwa_gpu_stats");
 	/* the disk cache's totals for the second line's tail: looked up but not required (air_metal.h) */
 	*(void **)&mesa.shader_cache_stats = dlsym(mesa.handle, "rwa_shader_cache_stats");
+	*(void **)&mesa.bounds_stats = dlsym(mesa.handle, "rwa_bounds_stats");
+	*(void **)&mesa.translation_stats = dlsym(mesa.handle, "rwa_translation_stats");
 	/* the lock on the library's Gallium context, handed to it: with it a render pipeline is
 	 * made outside the lock and the translation does not hold up the draws (air_metal.h) */
 	*(void **)&mesa.set_pipe_lock = dlsym(mesa.handle, "rwa_set_pipe_lock");
@@ -1008,6 +1104,44 @@ rw_stats_run_begin(uint64_t t0)
 	rw_stats_away(&rw_counters, (t0 - rw_stats_run_end) * tb.numer / tb.denom);
 }
 
+/* " | bounds N of M, T us": of the M draws since the last line, the N given where they land for a
+ * scissor, and the time that took (rwa_bounds, air_metal.h). Under rw_stats_print_lock. */
+static const char *
+rw_stats_bounds(char *text, size_t size)
+{
+	static struct rwa_bounds_stats last;
+	struct rwa_bounds_stats now;
+
+	text[0] = 0;
+	if (mesa.bounds_stats != NULL) {
+		mesa.bounds_stats(&now);
+		snprintf(text, size, " | bounds %llu of %llu, %llu us",
+			 now.by[RWA_BOUNDS_NARROWED] - last.by[RWA_BOUNDS_NARROWED],
+			 now.draws - last.draws, (now.ns - last.ns) / 1000);
+		last = now;
+	}
+	return text;
+}
+
+/* " | air N from disk X ms, M made Y ms": the shaders translated since the last line, and those
+ * whose translation the disk gave (rwa_translation_stats). Under rw_stats_print_lock. */
+static const char *
+rw_stats_translations(char *text, size_t size)
+{
+	static struct rwa_translation_stats last;
+	struct rwa_translation_stats now;
+
+	text[0] = 0;
+	if (mesa.translation_stats != NULL) {
+		mesa.translation_stats(&now);
+		snprintf(text, size, " | air %llu from disk %llu ms, %llu made %llu ms",
+			 now.disk - last.disk, (now.disk_ns - last.disk_ns) / 1000000,
+			 now.made - last.made, (now.made_ns - last.made_ns) / 1000000);
+		last = now;
+	}
+	return text;
+}
+
 /* Count one command buffer's run and, when at least the period has passed since the
  * last line, print it. Called at the end of -dtvRunWork, outside the context lock,
  * next to rw_say_slow_buffer: the same clock (mach_absolute_time) and the same t0,
@@ -1023,7 +1157,7 @@ rw_stats_end_run(unsigned draws, unsigned dispatches, unsigned blits, uint64_t t
 	struct rw_cache_stats cache_now = { 0 };
 	const struct rw_cache_stats *cache = NULL;
 	uint64_t now, elapsed_ns;
-	char text[RW_STATS_LINE_MAX + 1];
+	char text[RW_STATS_LINE_MAX + 1], bounds[80], translations[120];
 
 	if (period == 0) {
 		return;
@@ -1062,7 +1196,8 @@ rw_stats_end_run(unsigned draws, unsigned dispatches, unsigned blits, uint64_t t
 	/* the second line, right after the first (stats.h): where the run's processor time
 	 * went, which the first line's counters do not name */
 	rw_stats_format2(text, sizeof(text), &line);
-	rw_print("%s\n", text);
+	rw_print("%s%s%s\n", text, rw_stats_bounds(bounds, sizeof(bounds)),
+		 rw_stats_translations(translations, sizeof(translations)));
 	os_unfair_lock_unlock(&rw_stats_print_lock);
 }
 
@@ -1466,6 +1601,7 @@ rw_function_handle(id device, NSArray *linked, id function)
 @interface DtvMetalCommandBuffer : _MTLCommandBuffer
 - (instancetype)initWithDtvQueue:(DtvMetalCommandQueue *)queue;
 - (void)recordWork:(DtvMetalWork *)work;
+- (NSUInteger)dtvWorkCount;
 - (id)device;
 @end
 
@@ -1584,6 +1720,7 @@ rw_bisect_within(void)
 	unsigned _bisectGroup;          /* boot-arg metal_bisect: which group of pipelines it is in (its label's hash) */
 	char _names[128];               /* "vertex/fragment" function names, for boot-arg metal_sync's log */
 	char _traceLabel[96];           /* the descriptor's label, for the lines that name a draw's pipeline */
+	char _traceBlend[256];          /* and what it does with each target, for the trace of the draws */
 }
 - (instancetype)initWithDtvDevice:(DtvMetalDevice *)device
 			   render:(struct rwa_render *)render
@@ -1684,6 +1821,8 @@ rw_bisect_within(void)
 	unsigned fromSlice, fromLevel, fromOrigin[3], blitSize[3], toSlice, toLevel, toOrigin[3];
 	size_t fromOffset, toOffset, blitBytes, bytesPerRow, bytesPerImage;
 	uint8_t fillValue;
+	unsigned blitOptions;           /* MTLBlitOption, of a copy between a buffer and a texture */
+	float blendColor[4];            /* the encoder's at the draw (rwa_draw.blend_color) */
 }
 - (void)retainResources;
 /* the textures the GPU writes for this work, into out[RW_MAX_BUFFERS]; how many */
@@ -1776,6 +1915,8 @@ struct rw_back;   /* a write-back to come (dtvmetal_fence) */
 static void rw_back_wait_for_others(uint64_t key, const void *by);
 /* rw_pipe_enter, with none of them to come (dtvmetal_gpuout) */
 static void rw_back_enter(uint64_t key, const void *by);
+/* what a texture over a plane of a surface is over (0 for a surface without planes), for both */
+static uint64_t rw_back_key(IOSurfaceRef surface, NSUInteger plane);
 
 @interface DtvMetalTexture : _MTLResource {
 	DtvMetalDevice *_owner;
@@ -1796,6 +1937,7 @@ static void rw_back_enter(uint64_t key, const void *by);
 	struct rw_follow _follow;  /* what was known of the buffer when it was last looked at */
 	unsigned _copiedStable;
 	uint32_t _copiedSeed;      /* the surface's seed when last copied: a writer that locked it changes it */
+	BOOL _copiedByGPU;         /* and the GPU made that copy, out to the surface: nobody has looked at it since */
 	/* an IMPORTED surface (dtvgpu_import=1, the kernel took it as a BO): the GPU draws into
 	 * the surface itself, and the surface's seed must move once the pixels are complete or
 	 * the kext's dtvPresent() skips the frame (import.h's order) */
@@ -1811,18 +1953,34 @@ static void rw_back_enter(uint64_t key, const void *by);
 	struct rwa_texture *_out;
 	uint32_t _outSeed;
 	BOOL _outOrdered, _outOff;
+	BOOL _shown;        /* dtvmetal_early: the display takes this surface ... */
+	unsigned _asked;    /* ... asked at the 1st, 2nd, 4th ... frame until it does */
 	/* made from a heap (-[DtvMetalHeap newTextureWithDescriptor:]): the heap, retained, where
 	 * its bytes sit in the heap's accounting, and what they account. nil for an ordinary one */
 	DtvMetalHeap *_heap;
 	NSUInteger _heapOffset, _heapSize;
-	/* a view (-newTextureViewWithPixelFormat:...): the texture it views, retained; nil otherwise */
+	/* a view (-newTextureViewWithPixelFormat:...): the texture it views, retained; nil otherwise. Of a view of a
+	 * view, the first texture, whose memory it all is: what that one is a copy of is taken in and written back
+	 * through it */
 	DtvMetalTexture *_viewRoot;
+	/* and the texture it was asked of, retained, with where in it the view starts (-parentTexture) */
+	DtvMetalTexture *_viewOf;
+	NSUInteger _viewLevel, _viewSlice;
+	/* the run in which another texture over the same surface was used too (rw_this_run): the processor writes
+	 * the surface in that one, as for any two (-dtvOrderCopiesOut:) */
+	unsigned _sharedRun;
 }
 - (instancetype)initWithDtvDevice:(DtvMetalDevice *)device
 			  texture:(struct rwa_texture *)texture
 			    shape:(const struct rwa_texture_shape *)shape;
 /* the texture a draw into this one is written back through: itself, or the copied texture a view views */
 - (DtvMetalTexture *)dtvWriteBackTexture;
+/* what this run drew into the same surface, or buffer, through another texture, written back before this one is
+ * looked at */
+- (void)dtvTakeInOthers;
+- (BOOL)dtvSharedInThisRun;
+/* the texture whose memory this is: the first one a view views, or itself */
+- (DtvMetalTexture *)dtvRoot;
 - (void)copyFromSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (void)copyFromBuffer:(id)buffer offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row;
 - (void)writeBackToSurface;
@@ -1834,6 +1992,9 @@ static void rw_back_enter(uint64_t key, const void *by);
 - (BOOL)dtvOrderCopyOut;
 - (void)dtvCopyOutFailed:(const char *)why;
 - (BOOL)dtvCopyOutDone;
+/* dtvmetal_early: whether the frame ordered into the surface may be swapped before it is there, and that it will be */
+- (BOOL)dtvMayLeaveEarly;
+- (void)dtvLeavesEarly;
 - (void)dtvForgetCopyOut;
 /* the IOSurface -writeBackToSurface writes, or NULL (dtvmetal_async keeps it in use until then) */
 - (IOSurfaceRef)dtvWrittenSurface;
@@ -1842,9 +2003,8 @@ static void rw_back_enter(uint64_t key, const void *by);
 - (IOSurfaceRef)dtvImportedSurface;
 /* the swizzle a view was made with; set once at creation, the identity everywhere else */
 - (void)dtvSetSwizzle:(MTLTextureSwizzleChannels)swizzle;
-/* a view of the whole texture in another format and with a swizzle, through the compiler
- * library: the identity swizzle goes through rwa_texture_view, as every caller before
- * swizzles had it, and any other through rwa_texture_view_swizzled */
+/* a view of some levels and slices of the texture, as another type, in another format and with a
+ * swizzle, through the compiler library's rwa_texture_view_range */
 - (id)dtvTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
 			     levels:(NSRange)levels
@@ -1868,12 +2028,23 @@ static void rw_back_enter(uint64_t key, const void *by);
 - (void)dtvWaitForWriteBack:(BOOL)written;
 @property (readonly) struct rwa_texture *mesaTexture;
 /* Not part of MTLTexture: the depth or stencil aspect of this texture, one float and one
- * byte per texel. Metal's own -getBytes: has no aspect to name and the compiler library
- * refuses a depth texture through it by name, so a caller that wants to know what a depth
- * buffer holds asks for an aspect here instead. Either pointer may be NULL. */
+ * byte per texel. Metal's own -getBytes: has no aspect to name and gives the depth of a texture
+ * that has both, so a caller that wants the stencil too asks here. Either pointer may be NULL. */
 - (BOOL)dtvReadDepth:(float *)depth
 		 stencil:(uint8_t *)stencil
 	      fromRegion:(MTLRegion)region;
+@end
+
+/* Both planes of a Y'CbCr surface as one render target (dtvmetal_ycbcr=1), as the program sees it. It has no texture of
+ * the library's: an encoder that draws into it, or samples it, uses the target's picture (rw_ycbcr_target). */
+@interface DtvMetalYCbCrTexture : DtvMetalTexture {
+@public
+	DtvYCbCrTarget *_target;   /* nil for a surface that cannot be one: nothing is drawn into it */
+	IOSurfaceRef _surface;
+}
+- (instancetype)initWithDtvDevice:(DtvMetalDevice *)device
+		       descriptor:(MTLTextureDescriptor *)descriptor
+			  surface:(IOSurfaceRef)surface;
 @end
 
 @interface DtvMetalSampler : _MTLSamplerState {
@@ -2146,11 +2317,41 @@ rw_gpuout_mode(void)
 	return mode;
 }
 
+/* Boot-arg dtvmetal_ycbcr=1: WindowServer may draw into both planes of a Y'CbCr surface as one target (ycbcr_target.h). */
+static bool
+rw_ycbcr_mode(void)
+{
+	static bool on;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *at;
+
+		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		     (at = strstr(args, "dtvmetal_ycbcr=")) != NULL && (at == args || at[-1] == ' ') && at[15] == '1';
+	});
+	return on;
+}
+
+static BOOL
+rw_supports_ycbcr_formats_12(id self, SEL _cmd)
+{
+	(void)self; (void)_cmd;
+	RW_ONCE("dtvmetal_ycbcr=1: the planes of a Y'CbCr surface may be one render target\n");
+	return YES;
+}
+
 @implementation DtvMetalDevice
 
 + (void)load
 {
 	ensure_spi(self);
+	if (rw_ycbcr_mode()) {
+		/* what SkyLight asks before it makes such a target; without the argument, _MTLDevice's own answer, NO */
+		(void)class_addMethod(self, sel_getUid("supportsYCBCRFormats12"), (IMP)rw_supports_ycbcr_formats_12, "B16@0:8");
+	}
 }
 
 /* Whether a boot-arg that lists programs ("arg=name,name") names this one: 1 yes, 0 no, -1 no such argument. */
@@ -2704,6 +2905,56 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 	return converted;
 }
 
+/* A Y'CbCr target has no alpha, and an Apple GPU blends with 1 for it, whatever was drawn or cleared; the picture that
+ * stands for it has one, which no factor must read. */
+static void
+rw_blend_without_alpha(struct rwa_color_blend *blend)
+{
+	unsigned *factors[] = { &blend->source_rgb_blend_factor, &blend->destination_rgb_blend_factor };
+
+	for (unsigned i = 0; i < 2; i++) {
+		if (*factors[i] == MTLBlendFactorDestinationAlpha) {
+			*factors[i] = MTLBlendFactorOne;
+		} else if (*factors[i] == MTLBlendFactorOneMinusDestinationAlpha ||
+		           *factors[i] == MTLBlendFactorSourceAlphaSaturated) {
+			*factors[i] = MTLBlendFactorZero;
+		}
+	}
+}
+
+/* A pipeline of a fragment shader of this driver's own, over the whole of an attachment (DtvYCbCrDevice). */
+- (id)dtvOwnPipeline:(const void *)air length:(size_t)length entry:(const char *)entry format:(unsigned)format
+{
+	struct rwa_render_shape shape = { .sample_count = 1, .color_count = 1, .color_blend_count = 8 };
+	struct rwa_render_info info = { 0 };
+	struct rwa_render *render;
+	char why[512] = "there is no compiler library";
+
+	shape.color_format[0] = format;
+	for (unsigned i = 0; i < 8; i++) {
+		shape.color_blend[i].write_mask = 0xf;
+	}
+	if (_mesa == NULL || mesa.render_create == NULL) {
+		render = NULL;
+	} else if (mesa.set_pipe_lock != NULL) {
+		render = mesa.render_create(_mesa, NULL, 0, NULL, air, length, entry, &shape, &info, why, sizeof(why));
+	} else {
+		render = MESA(render_create, _mesa, NULL, 0, NULL, air, length, entry, &shape, &info, why, sizeof(why));
+	}
+	if (render == NULL) {
+		RW_AGAIN("%s is refused: %s\n", entry, why);
+		return nil;
+	}
+	MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+
+	[descriptor setLabel:[NSString stringWithUTF8String:entry]];
+	[[[descriptor colorAttachments] objectAtIndexedSubscript:0] setPixelFormat:(MTLPixelFormat)format];
+	id made = [[DtvMetalRenderPipeline alloc] initWithDtvDevice:self render:render info:&info descriptor:descriptor];
+
+	[descriptor release];
+	return made;
+}
+
 /*
  * The render pipeline, by the same rule as the compute one: both of _MTLDevice's entry points
  * go through its nil -compiler, so a driver that leaves them alone gets nil and no reason.
@@ -2742,25 +2993,31 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 	id vertex = [descriptor vertexFunction];
 	id fragment = [descriptor fragmentFunction];
 
-	/* A pipeline with no fragment function draws depth alone: a shadow map (Chess). Gallium wants a fragment
-	 * shader, so it gets one that does nothing (rw_depth.metal). With a colour to write it would be a mistake. */
+	/* A pipeline with no fragment function: Metal accepts it, and nothing is written to the
+	 * colour (Mesa's v3dv adds a no-op fragment shader for the same case, v3dv_pipeline.c).
+	 * Gallium wants a fragment shader, so it gets one that does nothing (rw_depth.metal).
+	 * With no colour attachment the pass draws depth alone -- a shadow map (Chess) -- and
+	 * keeps the path it has had; with one, it is built with the colour write masks off and
+	 * blending off (below), so the attachment is drawn into and nothing lands in it. */
 	BOOL depth_alone = fragment == nil && vertex != nil;
 	for (NSUInteger i = 0; depth_alone && i < 8; i++) {
 		depth_alone = (NSUInteger)[[[descriptor colorAttachments] objectAtIndexedSubscript:i] pixelFormat] == 0;
 	}
-	if (fragment == nil && !depth_alone) {
-		return [self fail:error with:@"the descriptor has no fragment function but has a colour "
-					     @"attachment, and nothing would write it"];
+	if (fragment == nil && vertex == nil) {
+		return [self fail:error with:@"the descriptor names no vertex function and no fragment "
+					     @"function"];
 	}
+	/* a colour attachment and no fragment function to write it: nothing is written to it */
+	BOOL colour_unwritten = fragment == nil && !depth_alone;
 	if ((fragment != nil && ![fragment respondsToSelector:bitcode]) ||
 	    (vertex != nil && ![vertex respondsToSelector:bitcode])) {
 		return [self fail:error with:@"a function in this descriptor does not answer "
 					     @"bitcodeData, so its AIR cannot be read"];
 	}
-	NSData *fragment_air = depth_alone ?
+	NSData *fragment_air = fragment == nil ?
 	    [NSData dataWithBytesNoCopy:(void *)rw_depth_air length:rw_depth_air_len freeWhenDone:NO] : rw_function_air(fragment);
-	const char *fragment_entry = depth_alone ? "rw_depth_fragment" : [[fragment name] UTF8String];
-	if (!depth_alone && rw_generic_mode() == 2 &&
+	const char *fragment_entry = fragment == nil ? "rw_depth_fragment" : [[fragment name] UTF8String];
+	if (fragment != nil && rw_generic_mode() == 2 &&
 	    rw_is_generic(objc_getAssociatedObject(fragment, &rw_key_base), objc_getAssociatedObject(fragment, &rw_key_values))) {
 		static unsigned stood_in;
 		if (++stood_in <= 4 || stood_in % 50 == 0) {
@@ -2839,7 +3096,11 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 		MTLRenderPipelineColorAttachmentDescriptor *attachment =
 		    [[descriptor colorAttachments] objectAtIndexedSubscript:i];
 		unsigned format = attachment != nil ? (unsigned)[attachment pixelFormat] : 0;
+		bool planes = rw_ycbcr_mode() && dtv_ycbcr_format(format) != NULL;
 
+		if (planes) {
+			format = DTV_YCBCR_PICTURE;   /* what such a target is drawn in */
+		}
 		shape.color_format[i] = format;
 		if (format != 0) {
 			shape.color_count = i + 1;
@@ -2866,6 +3127,19 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 		shape.color_blend[i].destination_alpha_blend_factor =
 		    (unsigned)[attachment destinationAlphaBlendFactor];
 		shape.color_blend[i].write_mask = (unsigned)[attachment writeMask];
+		if (planes) {
+			rw_blend_without_alpha(&shape.color_blend[i]);
+		}
+	}
+	if (colour_unwritten) {
+		/* No fragment function writes the colour: every mask off and blending with
+		 * them, so the attachment is drawn into and nothing lands in it. This is
+		 * what Metal does with such a pipeline, and what the fixed function is
+		 * left doing behind v3dv's no-op fragment shader. */
+		for (unsigned i = 0; i < 8; i++) {
+			shape.color_blend[i].write_mask = 0;   /* MTLColorWriteMaskNone */
+			shape.color_blend[i].blending_enabled = 0;
+		}
 	}
 	shape.color_blend_count = 8;
 	/*
@@ -3116,20 +3390,85 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 	return made;
 }
 
+/*
+ * A pipeline's reflection, read in its functions' AIR (DtvMetalReflection.h), autoreleased. As on
+ * Apple's driver there is one only when the options ask for it: MTLPipelineOptionBindingInfo or
+ * MTLPipelineOptionBufferTypeInfo, and either brings the types of the buffers with it.
+ */
+#define RW_REFLECTION_OPTIONS (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo)
+
+static bool
+rw_reflection_wanted(NSUInteger options)
+{
+	if ((options & RW_REFLECTION_OPTIONS) == 0) {
+		return false;
+	}
+	if (mesa.reflection.read == NULL || mesa.reflection.free == NULL) {
+		RW_ONCE("libdtv-air.dylib has no rwa_module_reflect: it is older than this driver, "
+			"and pipelines have no reflection\n");
+		return false;
+	}
+	return true;
+}
+
+static struct dtv_reflected_function
+rw_reflected(id function)
+{
+	return (struct dtv_reflected_function){
+		.air = function != nil ? rw_function_air(function) : nil,
+		.name = [function name],
+	};
+}
+
+static id
+rw_render_reflection(id descriptor, NSUInteger options)
+{
+	char why[256] = "";
+
+	if (!rw_reflection_wanted(options)) {
+		return nil;
+	}
+	id made = dtv_render_reflection(&mesa.reflection, rw_reflected([descriptor vertexFunction]),
+					rw_reflected([descriptor fragmentFunction]),
+					[descriptor vertexDescriptor], why, sizeof(why));
+	if (made == nil) {
+		RW_ONCE("render pipeline %s has no reflection: %s\n",
+			[[descriptor label] UTF8String] ?: "(no label)", why);
+	}
+	return made;
+}
+
+static id
+rw_compute_reflection(id function, MTLStageInputOutputDescriptor *stage_in, NSUInteger options)
+{
+	char why[256] = "";
+
+	if (!rw_reflection_wanted(options)) {
+		return nil;
+	}
+	id made = dtv_compute_reflection(&mesa.reflection, rw_reflected(function), stage_in, why,
+					 sizeof(why));
+	if (made == nil) {
+		RW_ONCE("compute pipeline %s has no reflection: %s\n",
+			[[function name] UTF8String] ?: "(no name)", why);
+	}
+	return made;
+}
+
 - (id)newRenderPipelineStateWithDescriptor:(id)descriptor
 				   options:(NSUInteger)options
 				reflection:(id *)reflection
 				     error:(NSError **)error
 {
-	(void)options;
 	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 	if (reflection != NULL) {
-		/* Metal's compiler's reflection is nil here, except for a pipeline built
-		 * from GLCoreIR: that one answers the converter's plugin return data
+		/* A pipeline built from GLCoreIR answers the converter's plugin return data
 		 * (glcoreir.m), which AppleMetalOpenGLRenderer reads back out of the
-		 * reflection object (gldDictionaryFromPluginReturnData). */
+		 * reflection object (gldDictionaryFromPluginReturnData), whatever the options.
+		 * Any other answers what its functions' AIR says they take. */
 		id gl = state != nil ? objc_getAssociatedObject(state, &rw_key_glcoreir) : nil;
-		*reflection = gl != nil ? [[gl retain] autorelease] : nil;
+		*reflection = gl != nil ? [[gl retain] autorelease] :
+			      state != nil ? rw_render_reflection(descriptor, options) : nil;
 	}
 	return state;
 }
@@ -3583,15 +3922,14 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 }
 
 /* The Darwin 16 form, which takes a reflection object (MTLBufferBinding) instead of
- * descriptors. Declined by name: every reflection object in this process comes from
- * Metal's own compiler, which is nil here (docs/metal.md 10.7), so an application that
- * has one did not get it from us and this driver has nothing to read out of it. */
+ * descriptors. Declined by name: a pipeline's reflection here has such objects
+ * (DtvMetalReflection.h), with the ids of the members, but an encoder needs the layout of
+ * the function's own module, which the object does not name. */
 - (id)newArgumentEncoderWithBufferBinding:(id)binding
 {
 	(void)binding;
-	rw_print("-newArgumentEncoderWithBufferBinding: takes a reflection "
-	         "object, and reflection on this port needs Metal's own compiler, which is "
-	         "nil; ask a function for an encoder (-newArgumentEncoderWithBufferIndex:) or "
+	rw_print("-newArgumentEncoderWithBufferBinding: is not implemented on this port; "
+	         "ask a function for an encoder (-newArgumentEncoderWithBufferIndex:) or "
 	         "describe the set with MTLArgumentDescriptors\n");
 	return nil;
 }
@@ -3727,12 +4065,17 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 				 reflection:(id *)reflection
 				      error:(NSError **)error
 {
-	(void)options;
+	id state = [self pipelineForFunction:[descriptor computeFunction] descriptor:descriptor
+				       error:error];
+
 	if (reflection != NULL) {
-		*reflection = nil;   /* reflection needs Metal's compiler; saying nil is honest */
+		*reflection = state != nil ?
+		    rw_compute_reflection([descriptor computeFunction],
+					  [descriptor respondsToSelector:@selector(stageInputDescriptor)] ?
+					      [descriptor stageInputDescriptor] : nil,
+					  options) : nil;
 	}
-	return [self pipelineForFunction:[descriptor computeFunction] descriptor:descriptor
-				  error:error];
+	return state;
 }
 
 - (id)newComputePipelineStateWithDescriptor:(id)descriptor error:(NSError **)error
@@ -3754,6 +4097,38 @@ rw_glcoreir_air(id function, NSData *air, BOOL fragment, id descriptor, NSData *
 
 	if (handler != NULL) {
 		handler(state, error);
+	}
+	[state release];
+}
+
+/* The two with options, of a function alone. Metal's own synchronous one builds a descriptor and
+ * comes back to this device; its asynchronous one goes to the compiler like the others. */
+- (id)newComputePipelineStateWithFunction:(id)function
+				  options:(NSUInteger)options
+			       reflection:(id *)reflection
+				    error:(NSError **)error
+{
+	id state = [self newComputePipelineStateWithFunction:function error:error];
+
+	if (reflection != NULL) {
+		*reflection = state != nil ? rw_compute_reflection(function, nil, options) : nil;
+	}
+	return state;
+}
+
+- (void)newComputePipelineStateWithFunction:(id)function
+				    options:(NSUInteger)options
+			  completionHandler:(void (^)(id, id, NSError *))handler
+{
+	NSError *error = nil;
+	id reflection = nil;
+	id state = [self newComputePipelineStateWithFunction:function
+						    options:options
+						 reflection:&reflection
+						      error:&error];
+
+	if (handler != NULL) {
+		handler(state, reflection, error);
 	}
 	[state release];
 }
@@ -3972,13 +4347,38 @@ rw_wrapper_enabled(void)
 
 - (BOOL)hasUnifiedMemory { return YES; }   /* one memory on this SoC, shared with the CPU */
 
-/* Nothing here tracks allocation yet, and two of these are read by applications deciding how
- * much to allocate, so they answer a figure that is plausible for this phone rather than 0,
- * which would read as "allocate nothing". That they are not measured is the point of this
- * comment. */
-- (uint64_t)recommendedMaxWorkingSetSize { return 512ULL << 20; }
+/*
+ * The memory the GPU may really hold, read once: the dtvgpu_mem= boot argument when it is
+ * there (MiB, the unit the kernel's own quota reads it in, patch 0201), else an eighth of the
+ * machine's memory, never under 512 MiB and never over 4 GiB (gpu_memory.h, checked on the
+ * host). Two of these are read by applications deciding how much to allocate, so they answer
+ * that figure rather than 0, which would read as "allocate nothing". -currentAllocatedSize
+ * stays 0: nothing here tracks allocation yet.
+ */
+static uint64_t
+rw_gpu_memory_size(void)
+{
+	static uint64_t size;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t args_size = sizeof(args) - 1;
+		uint64_t memsize = 0;
+		size_t memsize_size = sizeof(memsize);
+
+		if (sysctlbyname("kern.bootargs", args, &args_size, NULL, 0) != 0) {
+			args[0] = '\0';
+		}
+		(void)sysctlbyname("hw.memsize", &memsize, &memsize_size, NULL, 0);
+		size = rw_gpu_memory_bytes(args, memsize);
+	});
+	return size;
+}
+
+- (uint64_t)recommendedMaxWorkingSetSize { return rw_gpu_memory_size(); }
 - (uint64_t)currentAllocatedSize         { return 0; }
-- (uint64_t)sharedMemorySize             { return 512ULL << 20; }
+- (uint64_t)sharedMemorySize             { return rw_gpu_memory_size(); }
 - (uint64_t)dedicatedMemorySize          { return 0; }   /* none: the memory is shared */
 - (uint64_t)maxBufferLengthInternal      { return 256ULL << 20; }
 
@@ -4201,6 +4601,9 @@ rw_msaa_said_here(void)
 		rw_print("a drawable's texture needs the compiler library\n");
 		return nil;
 	}
+	if (rw_ycbcr_mode() && dtv_ycbcr_format((unsigned)[d pixelFormat]) != NULL) {
+		return [[DtvMetalYCbCrTexture alloc] initWithDtvDevice:self descriptor:d surface:(IOSurfaceRef)s];
+	}
 	memset(&shape, 0, sizeof(shape));
 	shape.pixel_format = (unsigned)[d pixelFormat];
 	shape.type = (unsigned)[d textureType];
@@ -4234,7 +4637,7 @@ rw_msaa_said_here(void)
 		}
 		if (copy != nil && [copy isKindOfClass:[DtvMetalTexture class]]) {
 			/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
-			rw_back_wait_for_others(IOSurfaceGetID((IOSurfaceRef)s), copy);
+			rw_back_wait_for_others(rw_back_key((IOSurfaceRef)s, p), copy);
 			[(DtvMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s plane:p];
 			RW_AGAIN("a surface the GPU cannot take as it is, copied instead (%s)\n", why);
 			return copy;
@@ -5263,8 +5666,16 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
  * once the GPU has ended, on the waiter's thread (rw_waiter_queue), while the next ones are encoded. Until then the
  * surface is older than the copy, and whoever needs the surface itself waits (-dtvWaitForWriteBacks). One entry for
  * each written texture of each command buffer: what it is a copy of, and the texture. What a texture is over is an
- * IOSurface's number, or a buffer's address (rw_back_key).
+ * IOSurface's number and the plane, or a buffer's address (rw_back_key). The planes of a surface share no pixel: with
+ * the number alone, a draw into luma and chroma at once, which is how WindowServer draws a recording, was one into
+ * two textures over the same pixels, and the GPU was waited for between any two such draws.
  */
+static uint64_t
+rw_back_key(IOSurfaceRef surface, NSUInteger plane)
+{
+	return (uint64_t)plane << 32 | IOSurfaceGetID(surface);
+}
+
 struct rw_back {
 	uint64_t key;
 	const void *by;      /* the texture object that was drawn into */
@@ -5441,19 +5852,33 @@ rw_out_say(const char *reason, IOSurfaceRef surface, const char *detail)
 	}
 }
 
-/* The seed moves, as after a lock to write, and nothing else happens. */
+/* The seed moves, as after a lock to write, and nothing else happens. The kernel is told that this move was no
+ * writer's (dtvfbdamage), when no other lock came between the two looks at the seed. */
 static BOOL
-rw_out_move_seed(IOSurfaceRef surface)
+rw_out_move_seed(IOSurfaceRef surface, struct rwa_device *device)
 {
+	const uint32_t before = IOSurfaceGetSeed(surface);
+
 	for (IOSurfaceLockOptions how = kIOSurfaceLockAvoidSync;; how = 0) {
 		if (IOSurfaceLock(surface, how, NULL) == kIOReturnSuccess) {
 			IOSurfaceUnlock(surface, how, NULL);
+			const uint32_t after = IOSurfaceGetSeed(surface);
+			if (mesa.surface_seed != NULL && device != NULL && after == before + 1) {
+				mesa.surface_seed(device, IOSurfaceGetID(surface), after);
+			}
 			return YES;
 		}
 		if (how == 0) {
 			return NO;
 		}
 	}
+}
+
+/* the slices one element of a MTLTextureType is: a cube has six faces */
+static unsigned
+rw_type_faces(unsigned type)
+{
+	return type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray ? 6 : 1;
 }
 
 @implementation DtvMetalTexture
@@ -5528,6 +5953,7 @@ rw_out_move_seed(IOSurfaceRef surface)
 		CFRelease(_importedSurface);
 	}
 	[_viewRoot release];
+	[_viewOf release];
 	[super dealloc];
 }
 
@@ -5696,7 +6122,7 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 {
 	/* the context's lock before the surface's, here and in -writeBackToSurface; and the seed before the pixels: a
 	 * writer that begins meanwhile (its lock moves the seed, and keeps nobody of this process out) has them read again */
-	rw_back_enter(IOSurfaceGetID(surface), self);
+	rw_back_enter(rw_back_key(surface, plane), self);
 	uint32_t seed = IOSurfaceGetSeed(surface);
 	BOOL locked = IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess;
 	struct rw_plane from;
@@ -5705,8 +6131,13 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 		size_t row_bytes = rw_surface_row_bytes(from.element, _shape.width, from.row);
 		uint64_t h = rw_surface_hash(from.base, from.row, _shape.height, row_bytes);
 
-		if (_copiedFrom != NULL && h == _copiedHash) {
+		/* The first look after the GPU's copy out, when no writer has said a word since: the surface is this
+		 * texture's image, and the look only learns its sum, for the next ones. Taking it in cost 15 to 20 ms a
+		 * frame wherever one surface waits more than 100 ms for its next frame (m27-hw-206), and made
+		 * the next copy out one of the whole texture. */
+		if (_copiedFrom != NULL && (h == _copiedHash || (_copiedByGPU && seed == _copiedSeed))) {
 			_copiedStable++;
+			_copiedHash = h;
 		} else {
 			/* dtvmetal_stats: only a copy that really happened counts. The clock
 			 * starts after rw_surface_hash returned, so the hash's own time --
@@ -5735,6 +6166,7 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 	}
 	_copiedAt = mach_absolute_time();
 	_copiedSeed = seed;
+	_copiedByGPU = NO;
 	rw_pipe_leave();
 }
 
@@ -5764,7 +6196,7 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 		return YES;
 	}
 	if (_copiedFrom != NULL || _importedSurface != NULL) {
-		back->key = IOSurfaceGetID(_copiedFrom != NULL ? _copiedFrom : _importedSurface);
+		back->key = rw_back_key(_copiedFrom != NULL ? _copiedFrom : _importedSurface, _plane);
 		back->imported = _copiedFrom == NULL;
 		return YES;
 	}
@@ -5876,7 +6308,7 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 		if (to != NULL && !ours) {
 			struct rwa_texture *again = NULL;
 
-			if (rw_out_move_seed(_copiedFrom)) {
+			if (rw_out_move_seed(_copiedFrom, [(DtvMetalDevice *)_owner mesaDevice])) {
 				seed = IOSurfaceGetSeed(_copiedFrom);
 				again = [self dtvImportCopied:detail size:sizeof(detail)];
 			}
@@ -5888,7 +6320,11 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 		}
 		_out = to;
 	}
-	if (_out == NULL || MESA(texture_copy_out, _texture, _out, detail, sizeof(detail)) != 0) {
+	/* The surface is this texture's image as its last copy left it: only what was drawn since is copied. */
+	BOOL changed = ours && _copiedSeed == seed && mesa.texture_copy_out_changed != NULL;
+	if (_out == NULL ||
+	    (changed ? MESA(texture_copy_out_changed, _texture, _out, detail, sizeof(detail))
+	             : MESA(texture_copy_out, _texture, _out, detail, sizeof(detail))) != 0) {
 		_outOff = YES;
 		rw_out_say("the GPU does not take it: ", _copiedFrom, detail);
 		[self dtvForgetCopyOut];
@@ -5953,10 +6389,11 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 		rw_out_say("somebody else wrote it meanwhile (this frame only)", _copiedFrom, "");
 		return NO;
 	}
-	BOOL ours = rw_out_move_seed(_copiedFrom);
+	BOOL ours = rw_out_move_seed(_copiedFrom, [(DtvMetalDevice *)_owner mesaDevice]);
 	_copiedSeed = IOSurfaceGetSeed(_copiedFrom);
 	_copiedAt = mach_absolute_time();
 	_copiedHash = 0;   /* not known, and to be read only if the surface has to be looked at */
+	_copiedByGPU = ours;
 	pthread_mutex_lock(&rw_back_lock);
 	struct rw_out *out = rw_out_of(surface);
 	out->ours = ours;
@@ -5967,6 +6404,29 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 				 rw_stats_ns_since(t_copy));
 	}
 	return YES;
+}
+
+static BOOL rw_display_shows(uint32_t surface);
+
+- (BOOL)dtvMayLeaveEarly
+{
+	if (!_outOrdered || _copiedFrom == NULL) {
+		return NO;
+	}
+	if (!_shown && (++_asked & (_asked - 1)) == 0) {
+		_shown = rw_display_shows(IOSurfaceGetID(_copiedFrom));
+	}
+	return _shown;
+}
+
+/* The seed moves now, and again when the frame is there: the display takes a surface with the seed it knows for the
+ * picture it has (dtvPresent). */
+- (void)dtvLeavesEarly
+{
+	if (IOSurfaceGetSeed(_copiedFrom) == _outSeed &&
+	    rw_out_move_seed(_copiedFrom, [(DtvMetalDevice *)_owner mesaDevice])) {
+		_outSeed = IOSurfaceGetSeed(_copiedFrom);
+	}
 }
 
 /* The imported IOSurface this texture draws into (dtvgpu_import=1), retained. */
@@ -6006,10 +6466,9 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 	if (!rw_import_end_may_move_seed(&_importEnd)) {
 		return NO;
 	}
-	if (IOSurfaceLock(_importedSurface, kIOSurfaceLockAvoidSync, NULL) != kIOReturnSuccess) {
+	if (!rw_out_move_seed(_importedSurface, [(DtvMetalDevice *)_owner mesaDevice])) {
 		return NO;
 	}
-	IOSurfaceUnlock(_importedSurface, kIOSurfaceLockAvoidSync, NULL);
 	rw_import_end_seed_moved(&_importEnd);
 	return YES;
 }
@@ -6117,6 +6576,7 @@ rw_take_xr_image(const uint8_t *bytes, size_t stride, unsigned width, unsigned h
 					      rw_surface_row_bytes(to.element, _shape.width, to.row));
 	}
 	_copiedSeed = IOSurfaceGetSeed(_copiedFrom);
+	_copiedByGPU = NO;
 	_copiedAt = mach_absolute_time();
 }
 
@@ -6225,8 +6685,62 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 	rw_follow_forget(&_follow);
 }
 
+/*
+ * What the command buffer that is being run (on this thread) has drawn into so far, and not written back: its own
+ * -dtvWritten list as it grows. The write-backs are made at the end of the run, once for all the draws; but another
+ * texture over the same surface is a copy of its own, and what reads it later in the same buffer has to see what was
+ * drawn. After Project Malum 07dc61b, MIT, whose copies had the same trouble.
+ */
+static __thread NSMutableArray *rw_run_written;
+
+- (void)dtvTakeInOthers
+{
+	struct rw_back mine, theirs;
+	NSMutableArray *found = nil;
+
+	if ([rw_run_written count] == 0 || ![self dtvBack:&mine]) {
+		return;
+	}
+	for (DtvMetalTexture *other in rw_run_written) {
+		if ([other dtvRoot] != self && [other dtvBack:&theirs] && theirs.key == mine.key) {
+			if (found == nil) {
+				found = [NSMutableArray array];
+			}
+			[found addObject:other];
+		}
+	}
+	if (found == nil) {
+		return;
+	}
+	RW_ONCE("a command buffer drew into a surface through one texture and goes on with another: written back in "
+		"between\n");
+	char why[512] = { 0 };
+
+	if (mesa.finish != NULL && MESA(finish, [_owner mesaDevice], why, sizeof(why)) != 0) {
+		rw_print("the drawing into a surface that another texture is over did not finish: %s\n", why);
+		return;
+	}
+	_sharedRun = rw_this_run;
+	for (DtvMetalTexture *other in found) {
+		other->_sharedRun = rw_this_run;
+		[other writeBackToSurface];
+		(void)[other dtvFinishImportedSurface];
+		[rw_run_written removeObjectIdenticalTo:other];
+	}
+}
+
+- (BOOL)dtvSharedInThisRun { return _sharedRun != 0 && _sharedRun == rw_this_run; }
+
 - (struct rwa_texture *)mesaTexture
 {
+	if (_viewRoot != nil) {
+		/* a view is over the memory of the texture it views, and that one takes in what it is a copy of */
+		(void)[_viewRoot mesaTexture];
+		return _texture;
+	}
+	if (rw_run_written != nil && (_copiedFrom != NULL || _copiedFromBuffer != nil || _importedSurface != NULL)) {
+		[self dtvTakeInOthers];
+	}
 	if ((_copiedFromBuffer != nil || _copiedFrom != NULL) && rw_back_of(self)) {
 		return _texture;   /* dtvmetal_fence: what this is a copy of is older */
 	}
@@ -6262,12 +6776,17 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 - (NSUInteger)usage                { return _shape.usage; }
 - (BOOL)isFramebufferOnly          { return NO; }
 - (BOOL)allowGPUOptimizedContents  { return NO; }
-- (id)parentTexture                { return nil; }
-- (NSUInteger)parentRelativeLevel  { return 0; }
-- (NSUInteger)parentRelativeSlice  { return 0; }
-- (id)buffer                       { return nil; }
-- (NSUInteger)bufferOffset         { return 0; }
-- (NSUInteger)bufferBytesPerRow    { return 0; }
+/* What a view was asked of, a view itself where it was, and where in it this one starts: Metal's answers, like
+ * the buffer's below, are an M4's (macOS 27.0.1). A texture with memory of its own has no parent. */
+- (id)parentTexture                { return _viewOf; }
+- (NSUInteger)parentRelativeLevel  { return _viewLevel; }
+- (NSUInteger)parentRelativeSlice  { return _viewSlice; }
+/* The buffer a texture was made on, which its views answer too. This driver's texture is a copy of the buffer's
+ * bytes, taken again when they change and written back; the application's is over them. */
+- (id)buffer                       { return [self dtvRoot]->_copiedFromBuffer; }
+- (NSUInteger)bufferOffset         { return [self dtvRoot]->_bufferOffset; }
+- (NSUInteger)bufferBytesPerRow    { return [self dtvRoot]->_bufferRow; }
+- (DtvMetalTexture *)dtvRoot       { return _viewRoot != nil ? _viewRoot : self; }
 - (id)iosurface                    { return nil; }
 - (NSUInteger)iosurfacePlane       { return 0; }
 /* MTLStorageModeShared, except for a multisample texture, which Metal does not allow to be
@@ -6404,13 +6923,13 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 	return YES;
 }
 
-/* A view of a texture is another texture over the same memory: the whole texture, in
- * another format, with the identity swizzle -- the four-argument call below. */
+/* A view of a texture is another texture over the same memory: here all of its levels and slices,
+ * a cube's being its faces, in another format. */
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 {
 	return [self newTextureViewWithPixelFormat:format textureType:_shape.type
 					    levels:NSMakeRange(0, MAX(_shape.mip_levels, 1u))
-					    slices:NSMakeRange(0, MAX(_shape.array_length, 1u))];
+					    slices:NSMakeRange(0, MAX(_shape.array_length, 1u) * [self numFaces])];
 }
 
 /*
@@ -6418,10 +6937,12 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
  * REQUIRE: 27 methods with no answer anywhere in this chain before this section. The same
  * three kinds as everywhere else -- served, true by construction, or refused out loud.
  *
- * The two view calls serve a second texture over the first one's memory, in another format
- * and with a swizzle, through the compiler library's rwa_texture_view and
- * rwa_texture_view_swizzled; what they do not serve -- a view of part of a texture, or as
- * another type -- is said out loud where it is asked for.
+ * The two view calls serve a second texture over a part of the first one's memory, as another
+ * type, in another format and with a swizzle, through the compiler library's
+ * rwa_texture_view_range, which refuses what Metal does.
+ *
+ * A view asked for without a swizzle keeps its parent's, and one given replaces it: a view of a
+ * BGRA view as BGRA reads BGRA again, not RGBA (measured on an M4, macOS 27.0.1).
  */
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
@@ -6430,9 +6951,7 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 {
 	return [self dtvTextureViewWithPixelFormat:format textureType:type levels:levels
 						     slices:slices
-						    swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,
-							       MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
-							       MTLTextureSwizzleAlpha)];
+						    swizzle:_swizzle];
 }
 - (id)newTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
@@ -6445,54 +6964,69 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 						    swizzle:swizzle];
 }
 
-/* The one body both view calls share. The identity swizzle is today's behaviour exactly --
- * rwa_texture_view, the call every caller before swizzles had -- and any other swizzle goes
- * through rwa_texture_view_swizzled, which a library too old to have is refused by name
- * rather than answered with a view that reads the wrong colours. */
+/* A view that is not made, and why: once for each reason. Metal's own checks end the program there. */
+static void
+rw_say_no_view(const char *why)
+{
+	static NSMutableSet *said;
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+	NSString *reason = [NSString stringWithUTF8String:why];
+	BOOL first = NO;
+
+	os_unfair_lock_lock(&lock);
+	if (said == nil) {
+		said = [NSMutableSet new];
+	}
+	if (reason != nil && [said count] < 64 && ![said containsObject:reason]) {
+		[said addObject:reason];
+		first = YES;
+	}
+	os_unfair_lock_unlock(&lock);
+	if (first) {
+		rw_print("no texture view: %s\n", why);
+	}
+}
+
+/* The one body both view calls share. */
 - (id)dtvTextureViewWithPixelFormat:(NSUInteger)format
 			textureType:(NSUInteger)type
 			     levels:(NSRange)levels
 			     slices:(NSRange)slices
 			    swizzle:(MTLTextureSwizzleChannels)swizzle
 {
-	/* The whole texture in another format (the window server's _sRGB views of its BGRA8
-	 * layers); a view of some of its levels or slices, or as another type, is not one this
-	 * library makes yet, and is said. */
 	char why[256] = "";
+	/* (a number that does not fit is one no texture has, and stays one) */
+	const struct rwa_texture_range range = {
+		.pixel_format = (unsigned)MIN(format, (NSUInteger)UINT_MAX),
+		.type = (unsigned)MIN(type, (NSUInteger)UINT_MAX),
+		.level = (unsigned)MIN(levels.location, (NSUInteger)UINT_MAX),
+		.levels = (unsigned)MIN(levels.length, (NSUInteger)UINT_MAX),
+		.slice = (unsigned)MIN(slices.location, (NSUInteger)UINT_MAX),
+		.slices = (unsigned)MIN(slices.length, (NSUInteger)UINT_MAX),
+		.swizzle = { (unsigned)swizzle.red, (unsigned)swizzle.green, (unsigned)swizzle.blue,
+			     (unsigned)swizzle.alpha },
+	};
 	struct rwa_texture *view;
-	bool identity = swizzle.red == MTLTextureSwizzleRed &&
-			swizzle.green == MTLTextureSwizzleGreen &&
-			swizzle.blue == MTLTextureSwizzleBlue &&
-			swizzle.alpha == MTLTextureSwizzleAlpha;
 
-	if (type != _shape.type || levels.location != 0 || slices.location != 0) {
-		RW_ONCE("a texture view of part of a texture, or as another type, is not "
-			"implemented; the whole texture is viewed\n");
+	if (mesa.texture_view_range == NULL) {
+		rw_say_no_view("this compiler library has no rwa_texture_view_range, so it is older than "
+			       "this driver");
+		return nil;
 	}
-	if (identity) {
-		if (mesa.texture_view == NULL ||
-		    (view = MESA(texture_view, _texture, (unsigned)format, why, sizeof(why))) == NULL) {
-			RW_AGAIN("no texture view: %s\n", why);
-			return nil;
-		}
-	} else {
-		unsigned channels[4] = { (unsigned)swizzle.red, (unsigned)swizzle.green,
-					 (unsigned)swizzle.blue, (unsigned)swizzle.alpha };
-
-		if (mesa.texture_view_swizzled == NULL) {
-			RW_AGAIN("no swizzled texture view: this compiler library has no "
-				 "rwa_texture_view_swizzled, so it is older than this driver\n");
-			return nil;
-		}
-		if ((view = MESA(texture_view_swizzled, _texture, (unsigned)format, channels, why,
-				 sizeof(why))) == NULL) {
-			RW_AGAIN("no texture view: %s\n", why);
-			return nil;
-		}
+	if ((view = MESA(texture_view_range, _texture, &range, why, sizeof(why))) == NULL) {
+		rw_say_no_view(why);
+		return nil;
 	}
+	/* what the application is told of it: the size of its first level, its own levels and slices */
 	struct rwa_texture_shape shape = _shape;
 
-	shape.pixel_format = (unsigned)format;
+	shape.pixel_format = range.pixel_format;
+	shape.type = range.type;
+	shape.width = MAX(_shape.width >> range.level, 1u);
+	shape.height = MAX(_shape.height >> range.level, 1u);
+	shape.depth = MAX(_shape.depth >> range.level, 1u);
+	shape.mip_levels = range.levels;
+	shape.array_length = range.slices / rw_type_faces(range.type);
 	{
 		DtvMetalTexture *made = [[DtvMetalTexture alloc] initWithDtvDevice:_owner
 								      texture:view
@@ -6501,19 +7035,18 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 		/* A view draws into the same memory: if the root is an imported surface,
 		 * the view is too, and the run's end moves its seed as well. */
 		[made dtvSetImportedSurface:_importedSurface];
-		made->_viewRoot = [(_viewRoot != nil ? _viewRoot : self) retain];
+		made->_viewRoot = [[self dtvRoot] retain];
+		made->_viewOf = [self retain];
+		made->_viewLevel = levels.location;
+		made->_viewSlice = slices.location;
 		return made;
 	}
 }
 - (id)newSharedTextureHandle { return nil; }   /* nothing here is shared between processes */
 
 /* Served out of the shape this texture was made with, which is the only place that
- * knowledge exists: a cube is six faces (MTLTextureTypeCube is 3, CubeArray is 4),
- * everything else is one. */
-- (NSUInteger)numFaces
-{
-	return (_shape.type == 3 || _shape.type == 4) ? 6 : 1;
-}
+ * knowledge exists: a cube is six faces, everything else is one. */
+- (NSUInteger)numFaces { return rw_type_faces(_shape.type); }
 /* The swizzle this texture's channels are read with. A texture made from a descriptor has
  * the identity -- nothing reorders its channels, so red reads as red -- and a view answers
  * the one it was made with, which is what the GPU applies when it samples that view.
@@ -6536,16 +7069,16 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 	return (unsigned int)_swizzle.red | (unsigned int)_swizzle.green << 8 |
 	       (unsigned int)_swizzle.blue << 16 | (unsigned int)_swizzle.alpha << 24;
 }
-/* Nothing here is a view, so every texture is its own root, and nil is what Apple's own
- * resource answers for one that was allocated rather than derived. */
-- (id)rootResource { return nil; }
+/* What this texture was made from: the texture a view was asked of, the buffer a texture was made on, and nil
+ * for one with memory of its own (or a surface's), which is what Metal answers. After Project Malum a3da585, MIT. */
+- (id)rootResource { return _viewOf != nil ? _viewOf : _copiedFromBuffer; }
 
 /*
  * True by construction, and each is a sentence about this driver rather than a shrug:
  *
- *   - nothing aliases: each texture is its own allocation of the compiler library's -- a heap
- *     accounts sizes but shares no memory -- and -makeAliasable does nothing, so "does this
- *     overlap that" is NO for every pair, for certain;
+ *   - nothing aliases: the question is about a heap's memory given twice (-makeAliasable, which does
+ *     nothing here: a heap accounts sizes but shares no memory). A view and what it views do share
+ *     theirs, and Metal's own answer for those two is NO as well (measured on an M4, macOS 27.0.1);
  *   - nothing is compressed: the library allocates surfaces with no lossless-compression
  *     metadata, so there is no compression and nothing to feed back;
  *   - nothing is sparse: there is no tail, so its size and its first mipmap are zero;
@@ -6580,18 +7113,20 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
  * the only thing in Metal that sets this. */
 - (NSUInteger)rotation { return 0; }
 /*
- * The identifier an argument buffer would hold for this texture. This driver has no
- * argument buffers -- the device answers no to every tier of them -- and the compiler
- * library hands out no bindless handle, so there is no identifier to give; zero is the one
- * value that cannot be mistaken for a resource, and it is said once because a caller that
- * asks is a caller that was about to write it into a buffer a shader reads.
+ * The identifier a Metal 3 application writes into an argument buffer itself, with no encoder.
+ * Argument buffers are served here through MTLArgumentEncoder alone: the encoder records which
+ * texture is at which id of which buffer, the draw or the dispatch binds what was recorded, and
+ * no shader reads the bytes (DtvMetalArgumentEncoder, at the end of this file). The compiler
+ * library has no bindless handle for a shader to follow, so there is no identifier to give; zero
+ * is the one value that cannot be mistaken for a resource, and it is said once because a caller
+ * that asks is about to write it into a buffer a shader reads.
  */
 - (MTLResourceID)gpuResourceID
 {
 	MTLResourceID resourceID = { 0 };
 
-	RW_ONCE("a GPU resource ID was asked of a texture; this driver has no "
-		"argument buffers and no bindless handles, so it answers zero\n");
+	RW_ONCE("a GPU resource ID was asked of a texture; this driver has no bindless "
+		"handles, and argument buffers only through an encoder, so it answers zero\n");
 	return resourceID;
 }
 - (NSUInteger)gpuHandle { return 0; }
@@ -6604,6 +7139,101 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 - (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
 
 @end
+
+@implementation DtvMetalYCbCrTexture
+
+- (instancetype)initWithDtvDevice:(DtvMetalDevice *)device
+		       descriptor:(MTLTextureDescriptor *)descriptor
+			  surface:(IOSurfaceRef)surface
+{
+	const struct rwa_texture_shape shape = {
+		.pixel_format = (unsigned)[descriptor pixelFormat],
+		.type = (unsigned)[descriptor textureType],
+		.width = (unsigned)[descriptor width],
+		.height = (unsigned)[descriptor height],
+		.depth = 1,
+		.array_length = 1,
+		.mip_levels = 1,
+		.sample_count = 1,
+		.usage = (unsigned)[descriptor usage],
+	};
+	char why[256] = "";
+
+	self = [super initWithDtvDevice:device texture:NULL shape:&shape];
+	if (self == nil) {
+		return nil;
+	}
+	_target = [[DtvYCbCrTarget alloc] initWithDevice:(id)device surface:surface descriptor:descriptor why:why
+						    size:sizeof(why)];
+	if (surface != NULL) {
+		_surface = (IOSurfaceRef)CFRetain(surface);
+	}
+	if (_target == nil) {
+		/* a texture all the same: SkyLight ends WindowServer when it gets none */
+		RW_AGAIN("nothing will be drawn into a recording's surface: %s\n", why);
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[_target release];
+	if (_surface != NULL) {
+		CFRelease(_surface);
+	}
+	[super dealloc];
+}
+
+- (id)iosurface { return (id)_surface; }
+
+/* Bytes and views are of one format, which this has not; no GPU gives them of such a texture either. */
+- (void)dtvRefuse
+{
+	RW_ONCE("a render target of two planes was asked for its bytes or for a view, which it has not\n");
+}
+- (void)dtvWriteRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+	     withBytes:(const void *)bytes bytesPerRow:(NSUInteger)stride
+{
+	(void)region; (void)level; (void)slice; (void)bytes; (void)stride;
+	[self dtvRefuse];
+}
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)stride bytesPerImage:(NSUInteger)image
+      fromRegion:(MTLRegion)region mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+{
+	(void)bytes; (void)stride; (void)image; (void)region; (void)level; (void)slice;
+	[self dtvRefuse];
+}
+- (BOOL)dtvReadDepth:(float *)depth stencil:(uint8_t *)stencil fromRegion:(MTLRegion)region
+{
+	(void)depth; (void)stencil; (void)region;
+	[self dtvRefuse];
+	return NO;
+}
+- (id)dtvTextureViewWithPixelFormat:(NSUInteger)format textureType:(NSUInteger)type levels:(NSRange)levels
+			     slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle
+{
+	(void)format; (void)type; (void)levels; (void)slices; (void)swizzle;
+	[self dtvRefuse];
+	return nil;
+}
+
+@end
+
+static DtvMetalYCbCrTexture *
+rw_ycbcr_texture(id texture)
+{
+	return texture != nil && rw_ycbcr_mode() && [texture isKindOfClass:[DtvMetalYCbCrTexture class]] ? texture : nil;
+}
+
+/* What a draw or a dispatch samples for `texture`: itself, or the picture of a target of two planes, with the surface
+ * loaded into it by this command buffer first. */
+static id
+rw_ycbcr_sampled(id texture, id commandBuffer)
+{
+	DtvMetalYCbCrTexture *planes = rw_ycbcr_texture(texture);
+
+	return planes == nil ? texture : [planes->_target pictureToSample:commandBuffer];
+}
 
 @implementation DtvMetalSampler
 
@@ -6947,6 +7577,7 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 		uint32_t h = 2166136261u;
 
 		snprintf(_traceLabel, sizeof(_traceLabel), "%s", text[0] != '\0' ? text : "-");
+		rw_blend_text(_traceBlend, sizeof(_traceBlend), descriptor);
 
 		for (const char *c = text; *c; c++) {
 			h = (h ^ (uint8_t)*c) * 16777619u;
@@ -7561,7 +8192,7 @@ rw_async_mode(void)
 static BOOL rw_waits_scheduled;
 
 static BOOL
-rw_commit_waits(void)
+rw_compositor(void)
 {
 	static BOOL compositor;
 	static dispatch_once_t once;
@@ -7569,8 +8200,72 @@ rw_commit_waits(void)
 	dispatch_once(&once, ^{
 		compositor = strcmp(getprogname(), "WindowServer") == 0;
 	});
-	return rw_async_mode() == 2 && !compositor &&
+	return compositor;
+}
+
+static BOOL
+rw_commit_waits(void)
+{
+	return rw_async_mode() == 2 && !rw_compositor() &&
 	    !__atomic_load_n(&rw_waits_scheduled, __ATOMIC_RELAXED);
+}
+
+/*
+ * dtvmetal_early=1: A FRAME OF THE SCREEN IS SWAPPED WHILE THE GPU DRAWS IT. WindowServer ends a frame with
+ * -commitAndWaitUntilSubmitted, swaps, and begins the next one; that call lasted until the GPU had drawn, so the
+ * processor and the GPU worked in turns, 30 ms a frame, 10 of them the GPU's (m27-hw-200). Submitted is what the call
+ * asks for. It is enough here too when what comes after orders itself: with dtvfbring the framebuffer's thread waits for
+ * the jobs that name the surface before it copies it, and ends no swap whose surface could then be drawn again too soon
+ * (dtv_fbring.h). Nobody else waits so: a surface that a program reads, a capture say, is still written when the call
+ * returns. The framebuffer lists the last surfaces it was given, and only those may leave early.
+ */
+static BOOL
+rw_early_mode(void)
+{
+	static BOOL on;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		char args[1024] = "";
+		size_t size = sizeof(args) - 1;
+		const char *at;
+
+		on = rw_compositor() && sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		    (at = strstr(args, "dtvmetal_early=")) != NULL && (at == args || at[-1] == ' ') && at[15] == '1';
+		if (on) {
+			rw_print("dtvmetal_early=1: a frame of the screen is swapped once it is submitted\n");
+		}
+	});
+	return on;
+}
+
+/* Whether the display was given this surface lately (DtvShownSurfaces: 32-bit identifiers). */
+static BOOL
+rw_display_shows(uint32_t surface)
+{
+	static io_service_t display;
+	static dispatch_once_t once;
+	BOOL shown = NO;
+
+	dispatch_once(&once, ^{
+		display = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("DtvMobileFramebuffer"));
+	});
+	CFTypeRef list = display == IO_OBJECT_NULL ? NULL :
+	    IORegistryEntryCreateCFProperty(display, CFSTR("DtvShownSurfaces"), kCFAllocatorDefault, 0);
+	if (list != NULL) {
+		if (CFGetTypeID(list) == CFDataGetTypeID()) {
+			const uint8_t *bytes = CFDataGetBytePtr((CFDataRef)list);
+
+			for (CFIndex at = 0; at + 4 <= CFDataGetLength((CFDataRef)list); at += 4) {
+				uint32_t one;
+
+				memcpy(&one, bytes + at, sizeof(one));
+				shown = shown || (one == surface && one != 0);
+			}
+		}
+		CFRelease(list);
+	}
+	return shown;
 }
 
 static dispatch_queue_t
@@ -7702,11 +8397,15 @@ rw_say_unbound(DtvMetalWork *work, const char *why)
 	NSMutableArray *_signals;       /* { event, value } pairs, set once the work is done */
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
 	/* dtvmetal_async (above): left once the work has run; when -commit handed it over, and by whom;
-	 * the surfaces the run writes back, in use (IOSurfaceIncrementUseCount) from -commit to then */
+	 * the surfaces behind every texture the recorded work names, in use (IOSurfaceIncrementUseCount)
+	 * from the recording of the work to the buffer's completion (-dtvSurfacesDone) */
 	dispatch_group_t _ran;
+	dispatch_group_t _left;   /* dtvmetal_early: as _ran, or sooner (-dtvLeave) */
+	BOOL _hasLeft;
 	uint64_t _committedAt;
 	uint64_t _committer;
 	NSMutableArray *_inUse;
+	uint64_t _number;         /* dtvmetal_ycbcr: -dtvNumber, 0 until it is asked */
 }
 
 + (void)load
@@ -7834,6 +8533,9 @@ rw_say_unbound(DtvMetalWork *work, const char *why)
 	[_completed release];
 	[_signals release];
 	[_queue release];
+	if (_left != nil) {
+		dispatch_release(_left);
+	}
 	if (_ran != nil) {
 		dispatch_release(_ran);
 	}
@@ -7915,8 +8617,60 @@ rw_say_unbound(DtvMetalWork *work, const char *why)
 
 - (void)recordWork:(DtvMetalWork *)work
 {
+	if (work->blit != 0 && (rw_ycbcr_texture(work->blitFrom) != nil || rw_ycbcr_texture(work->blitTo) != nil)) {
+		RW_ONCE("a copy from or into a render target of two planes is left out: it has no one format\n");
+		return;
+	}
 	[work retainResources];
 	[_work addObject:work];
+	[self dtvHoldSurfacesOf:work];
+}
+
+/* What a target of two planes asks of the buffer that draws into it (DtvYCbCrBuffer). */
+- (uint64_t)dtvNumber
+{
+	static _Atomic uint64_t last;
+
+	if (_number == 0) {
+		_number = atomic_fetch_add(&last, 1) + 1;
+	}
+	return _number;
+}
+
+- (NSUInteger)dtvWorkCount { return [_work count]; }
+
+- (void)dtvMoveWorkFrom:(NSUInteger)from before:(NSUInteger)to
+{
+	NSUInteger count = [_work count];
+
+	if (to >= from || from >= count) {
+		return;
+	}
+	NSArray *moved = [_work subarrayWithRange:NSMakeRange(from, count - from)];
+
+	[_work removeObjectsInRange:NSMakeRange(from, count - from)];
+	[_work insertObjects:moved atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(to, count - from)]];
+}
+
+- (BOOL)dtvWritesSurface:(IOSurfaceRef)surface since:(NSUInteger)since
+{
+	for (NSUInteger i = since; i < [_work count]; i++) {
+		id targets[RW_MAX_BUFFERS] = { nil };
+		unsigned count = [(DtvMetalWork *)[_work objectAtIndex:i] dtvWrittenTextures:targets];
+
+		for (unsigned k = 0; k < count; k++) {
+			if ([targets[k] isKindOfClass:[DtvMetalTexture class]] &&
+			    [[(DtvMetalTexture *)targets[k] dtvWriteBackTexture] dtvWrittenSurface] == surface) {
+				return YES;
+			}
+		}
+	}
+	return NO;
+}
+
+- (id)dtvOwnPass:(MTLRenderPassDescriptor *)descriptor
+{
+	return [self renderCommandEncoderWithDescriptor:descriptor];
 }
 
 - (void)enqueue { }
@@ -7959,12 +8713,12 @@ rw_run_blit(DtvMetalWork *w, char *why, size_t size)
 		return mesa.buffer_texture_copy != NULL &&
 		       MESA(buffer_texture_copy, [w->blitFrom mesaBuffer], w->fromOffset, w->bytesPerRow, w->bytesPerImage,
 						[w->blitTo mesaTexture], w->toSlice, w->toLevel, w->toOrigin, w->blitSize, 1,
-						why, size) == 0;
+						w->blitOptions, why, size) == 0;
 	case RW_BLIT_TO_BUFFER:
 		return mesa.buffer_texture_copy != NULL &&
 		       MESA(buffer_texture_copy, [w->blitTo mesaBuffer], w->toOffset, w->bytesPerRow, w->bytesPerImage,
 						[w->blitFrom mesaTexture], w->fromSlice, w->fromLevel, w->fromOrigin,
-						w->blitSize, 0, why, size) == 0;
+						w->blitSize, 0, w->blitOptions, why, size) == 0;
 	case RW_BLIT_MIPMAPS:
 		return mesa.generate_mipmaps != NULL && MESA(generate_mipmaps, [w->blitTo mesaTexture], why, size) == 0;
 	}
@@ -7977,7 +8731,7 @@ static void
 rw_take_caller_bytes(id object, unsigned commit)
 {
 	if ([object isKindOfClass:[DtvMetalTexture class]]) {
-		object = [(DtvMetalTexture *)object dtvCopiedBuffer];
+		object = [[(DtvMetalTexture *)object dtvRoot] dtvCopiedBuffer];
 	}
 	if ([object isKindOfClass:[DtvMetalBuffer class]]) {
 		[(DtvMetalBuffer *)object dtvTakeCallerBytesForCommit:commit];
@@ -7998,9 +8752,13 @@ rw_take_caller_bytes(id object, unsigned commit)
 	}
 	_ran = dispatch_group_create();
 	dispatch_group_enter(_ran);
+	if (rw_early_mode()) {
+		_left = dispatch_group_create();
+		dispatch_group_enter(_left);
+	}
 	(void)__atomic_add_fetch(&rw_runs_in_flight, 1, __ATOMIC_RELAXED);
 	[self dtvTakeCallerBytes];
-	[self dtvSurfacesInUse];
+	/* (the surfaces are already in use from -recordWork:) */
 	_committedAt = mach_absolute_time();
 	(void)pthread_threadid_np(NULL, &_committer);
 	_status = RW_CB_COMMITTED;
@@ -8010,7 +8768,7 @@ rw_take_caller_bytes(id object, unsigned commit)
 		RW_ONCE("dtvmetal_async: the first command buffer is committed by %s\n", rw_thread_say(who, sizeof(who)));
 	}
 	/* (asked before the run, which empties both lists) */
-	BOOL wait = _inUse != nil && [_scheduled count] == 0 && rw_commit_waits();
+	BOOL wait = [self dtvWritesSurface] && [_scheduled count] == 0 && rw_commit_waits();
 
 	/* the block retains this buffer until its work has run and its handlers are handed over */
 	dispatch_async(rw_submit_queue(), ^{
@@ -8035,9 +8793,20 @@ rw_take_caller_bytes(id object, unsigned commit)
  * before the slot and the handlers, so a handler's own -waitUntilCompleted does not wait for itself. */
 - (void)dtvRan
 {
+	[self dtvLeave];
 	if (_ran != nil) {
 		(void)__atomic_sub_fetch(&rw_runs_in_flight, 1, __ATOMIC_RELEASE);
 		dispatch_group_leave(_ran);
+	}
+}
+
+/* dtvmetal_early: whoever sent -commitAndWaitUntilSubmitted goes on. On the submission thread, before the run is handed
+ * to the waiter's, or at the end of the run: once. */
+- (void)dtvLeave
+{
+	if (_left != nil && !_hasLeft) {
+		_hasLeft = YES;
+		dispatch_group_leave(_left);
 	}
 }
 
@@ -8096,32 +8865,73 @@ rw_take_caller_bytes(id object, unsigned commit)
 }
 
 /*
- * dtvmetal_async: the IOSurfaces this buffer's run will write back (its colour attachments, blit
- * destinations and kernels' images made over a surface) are in use from -commit until they are written -- what a GPU
- * driver of Apple's says of a surface an unfinished command buffer renders to, and what a surface
- * pool asks (IOSurfaceIsInUse) before it hands a surface out again for the next frame.
+ * The IOSurfaces behind every texture a recorded work names -- bound to sample, or drawn
+ * into -- are in use from the recording of the work until the command buffer completes: what
+ * a GPU driver of Apple's says of a surface an unfinished command buffer reads or renders
+ * to, and what a surface pool asks (IOSurfaceIsInUse) before it hands a surface back to its
+ * producer. A video frame shown out of order is the case this holds: the producer may not
+ * take the surface back while a recorded draw still samples it, and the copy a texture is
+ * made of is taken when the draw RUNS, not when it is recorded. Each surface is held once,
+ * however many of the buffer's works name it; -dtvSurfacesDone gives the counts back before
+ * the completed handlers run, and -dealloc does when the buffer is dropped.
  */
-- (void)dtvSurfacesInUse
+- (void)dtvHoldSurfaceOf:(id)object
+{
+	IOSurfaceRef surfaces[2];
+	unsigned n = 0;
+
+	if (![object isKindOfClass:[DtvMetalTexture class]]) {
+		return;
+	}
+	/* the surface the texture is a copy of or imported over, and the same through the
+	 * texture a view views (dtvWriteBackTexture) */
+	surfaces[n++] = [(DtvMetalTexture *)object dtvWrittenSurface];
+	surfaces[n++] = [[(DtvMetalTexture *)object dtvWriteBackTexture] dtvWrittenSurface];
+	for (unsigned i = 0; i < n; i++) {
+		IOSurfaceRef surface = surfaces[i];
+
+		if (surface == NULL ||
+		    (_inUse != nil && [_inUse indexOfObjectIdenticalTo:(id)surface] != NSNotFound)) {
+			continue;
+		}
+		if (_inUse == nil) {
+			_inUse = [[NSMutableArray alloc] init];
+		}
+		[_inUse addObject:(id)surface];
+		IOSurfaceIncrementUseCount(surface);
+	}
+}
+
+/* Every texture field of the work: what is sampled, and what is drawn or cleared into. */
+- (void)dtvHoldSurfacesOf:(DtvMetalWork *)work
+{
+	for (unsigned i = 0; i < work->textureCount && i < RW_MAX_BUFFERS; i++) {
+		[self dtvHoldSurfaceOf:work->textures[i]];
+	}
+	for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
+		[self dtvHoldSurfaceOf:work->color[i]];
+	}
+	[self dtvHoldSurfaceOf:work->depth];
+	[self dtvHoldSurfaceOf:work->blitFrom];
+	[self dtvHoldSurfaceOf:work->blitTo];
+}
+
+/* dtvmetal_async=2: whether this buffer writes a surface back, which is what makes -commit
+ * wait for it. The surfaces themselves are already in use from -recordWork:. */
+- (BOOL)dtvWritesSurface
 {
 	for (DtvMetalWork *work in _work) {
 		id targets[RW_MAX_BUFFERS] = { nil };
 		unsigned count = [work dtvWrittenTextures:targets];
 
 		for (unsigned i = 0; i < count; i++) {
-			IOSurfaceRef surface;
-
-			if (![targets[i] isKindOfClass:[DtvMetalTexture class]] ||
-			    (surface = [[(DtvMetalTexture *)targets[i] dtvWriteBackTexture] dtvWrittenSurface]) == NULL ||
-			    (_inUse != nil && [_inUse indexOfObjectIdenticalTo:(id)surface] != NSNotFound)) {
-				continue;
+			if ([targets[i] isKindOfClass:[DtvMetalTexture class]] &&
+			    [[(DtvMetalTexture *)targets[i] dtvWriteBackTexture] dtvWrittenSurface] != NULL) {
+				return YES;
 			}
-			if (_inUse == nil) {
-				_inUse = [[NSMutableArray alloc] init];
-			}
-			[_inUse addObject:(id)surface];
-			IOSurfaceIncrementUseCount(surface);
 		}
 	}
+	return NO;
 }
 
 - (void)dtvSurfacesDone
@@ -8136,12 +8946,17 @@ rw_take_caller_bytes(id object, unsigned commit)
 /* dtvmetal_async: -waitUntilCompleted and (mode 2) -waitUntilScheduled wait for the run first. */
 - (void)dtvWaitRan:(const char *)what
 {
-	if (_ran == nil) {
+	[self dtvWait:_ran for:what];
+}
+
+- (void)dtvWait:(dispatch_group_t)end for:(const char *)what
+{
+	if (end == nil) {
 		return;
 	}
 	uint64_t t0 = mach_absolute_time();
 
-	dispatch_group_wait(_ran, DISPATCH_TIME_FOREVER);
+	dispatch_group_wait(end, DISPATCH_TIME_FOREVER);
 	mach_timebase_info_data_t tb;
 	mach_timebase_info(&tb);
 	uint64_t ms = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000000ull;
@@ -8632,7 +9447,7 @@ rw_ctrace_after(DtvMetalWork *work, struct rw_ctrace *seen, int rc, uint64_t mic
 #define RW_DTRACE_MIN_HEIGHT 100u          /* ... is an icon, and is not watched */
 
 static int rw_dtrace_level(void);
-static bool rw_dtrace_dump(void);
+static int rw_dtrace_dump(void);
 static void rw_dtrace_copies_check(void);
 
 /*
@@ -9259,7 +10074,7 @@ rw_dtrace_dump_image(const struct rw_dtrace_image *image, struct rwa_texture *te
 	if (!rw_dtrace_dump() || texture == NULL || image->texels == NULL || !image->stats.decoded) {
 		return NULL;
 	}
-	if (written >= RW_DTRACE_DUMPS) {
+	if (written >= (unsigned)rw_dtrace_dump()) {
 		return NULL;
 	}
 	if ((image->width < RW_DTRACE_MIN_WIDTH || image->height < RW_DTRACE_MIN_HEIGHT) &&
@@ -9549,6 +10364,62 @@ rw_dtrace_targets(void)
 	}
 }
 
+/* What a pipeline does with each colour target it has: format, blend factors and operations, mask. */
+static void
+rw_blend_text(char *out, size_t size, MTLRenderPipelineDescriptor *descriptor)
+{
+	size_t at = 0;
+
+	out[0] = '\0';
+	for (unsigned i = 0; i < 8; i++) {
+		MTLRenderPipelineColorAttachmentDescriptor *a =
+		    [[descriptor colorAttachments] objectAtIndexedSubscript:i];
+
+		if (a == nil || [a pixelFormat] == MTLPixelFormatInvalid) {
+			continue;
+		}
+		rw_ct_add(out, size, &at, " %u:f%u", i, (unsigned)[a pixelFormat]);
+		if ([a isBlendingEnabled]) {
+			rw_ct_add(out, size, &at, " %u/%u op %u, %u/%u op %u",
+			          (unsigned)[a sourceRGBBlendFactor],
+			          (unsigned)[a destinationRGBBlendFactor],
+			          (unsigned)[a rgbBlendOperation],
+			          (unsigned)[a sourceAlphaBlendFactor],
+			          (unsigned)[a destinationAlphaBlendFactor],
+			          (unsigned)[a alphaBlendOperation]);
+		}
+		rw_ct_add(out, size, &at, " mask 0x%x", (unsigned)[a writeMask]);
+	}
+}
+
+/* The first indices of an indexed draw, and the last. */
+static void
+rw_dtrace_indices(DtvMetalWork *work)
+{
+	const size_t size = work->indexType == MTLIndexTypeUInt32 ? 4 : 2;
+	const size_t length = [work->indexBuffer length];
+	const uint8_t *bytes = [work->indexBuffer contents];
+
+	rw_dtrace_add("  indices of %zu bytes +%zu:", size, (size_t)work->indexBufferOffset);
+	for (unsigned i = 0; i < work->vertexCount; i++) {
+		const size_t at = work->indexBufferOffset + i * size;
+		uint32_t index = 0;
+
+		if (i == 24 && work->vertexCount > 32) {
+			rw_dtrace_add(" ...");
+			i = work->vertexCount - 8;
+			continue;
+		}
+		if (bytes == NULL || at + size > length) {
+			rw_dtrace_add(" (past its %zu bytes)", length);
+			break;
+		}
+		memcpy(&index, bytes + at, size);
+		rw_dtrace_add(" %u", index);
+	}
+	rw_dtrace_add("\n");
+}
+
 /*
  * One draw, before it goes: the block in the file -- its pipeline and the pipeline's two
  * functions, its target, its clear, its viewport, scissor and vertex counts, and for each source
@@ -9607,6 +10478,15 @@ rw_dtrace_draw(DtvMetalWork *work, struct rwa_texture *const *colour,
 		rw_dtrace_add(" scissor -");
 	}
 	rw_dtrace_add(" vertices %u x %u\n", work->vertexCount, work->instanceCount);
+	rw_dtrace_add("  primitive %u start %u base vertex %d instance %u cull %u winding %u fill %u "
+	              "depth %s%s blend%s\n",
+	              work->primitive, work->vertexStart, work->baseVertex, work->baseInstance,
+	              work->cullMode, work->winding, work->fillMode, work->depth != nil ? "yes" : "no",
+	              work->depthStencilState != nil ? " with a state" : "",
+	              ((DtvMetalRenderPipeline *)work->render)->_traceBlend);
+	if (work->indexBuffer != nil) {
+		rw_dtrace_indices(work);
+	}
 	for (unsigned i = 0; i < work->colorCount && i < 8; i++) {
 		if (work->color[i] != nil) {
 			rw_dtrace_target_note(work->color[i], colour[i], work->colorLevel[i],
@@ -9658,13 +10538,14 @@ rw_dtrace_draw(DtvMetalWork *work, struct rwa_texture *const *colour,
 		free(image.texels);
 	}
 	for (unsigned i = 0; i < work->vertexBufferCount && i < 4; i++) {
-		char floats[320];
+		/* (level 2: the whole of a small path, which is what a draw of one goes wrong by) */
+		char floats[2400];
 
 		if (work->vertexBuffers[i] == nil) {
 			continue;
 		}
 		rw_dtrace_floats(floats, sizeof(floats), work->vertexBuffers[i],
-		                 work->vertexBufferOffsets[i], 24);
+		                 work->vertexBufferOffsets[i], rw_dtrace_level() >= 2 ? 160 : 24);
 		rw_dtrace_add("  vbuf %u +%zu: %s\n", i, work->vertexBufferOffsets[i], floats);
 	}
 	for (unsigned i = 0; i < work->count && i < 4; i++) {
@@ -9821,7 +10702,7 @@ rw_dtrace_level(void)
 
 /* dtvmetal_dtrace_dump=1: the images themselves, beside the lines. Off unless asked for, since
  * it writes up to 16 MiB a draw. */
-static bool
+static int
 rw_dtrace_dump(void)
 {
 	static int enabled = -1;
@@ -9831,10 +10712,14 @@ rw_dtrace_dump(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		enabled = 0;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
 		    (at = strstr(args, "dtvmetal_dtrace_dump=")) != NULL &&
-		    (at == args || at[-1] == ' ') &&
-		    at[strlen("dtvmetal_dtrace_dump=")] == '1';
+		    (at == args || at[-1] == ' ')) {
+			long most = strtol(at + strlen("dtvmetal_dtrace_dump="), NULL, 10);
+
+			enabled = most == 1 ? (int)RW_DTRACE_DUMPS : (int)MIN(MAX(most, 0L), 9999L);
+		}
 	}
 	return enabled;
 }
@@ -9881,7 +10766,15 @@ rw_dtrace_dump(void)
 		}
 	}
 	_status = RW_CB_COMMITTED;
+	/* noted as the next work begins, since a work's own targets are not yet drawn while it takes its textures in */
+	DtvMetalWork *before = nil;
+
+	rw_run_written = [[NSMutableArray alloc] init];
 	for (DtvMetalWork *work in _work) {
+		if (before != nil) {
+			rw_run_wrote(before);
+		}
+		before = work;
 		/* dtvmetal_stats: the start of this item in the run, for a draw's setup
 		 * counter (stats.h) -- one clock read an item when the counters are on,
 		 * one test of a static when they are off */
@@ -10017,6 +10910,9 @@ rw_dtrace_dump(void)
 			}
 		}
 	}
+	if (before != nil) {
+		rw_run_wrote(before);
+	}
 	if (_fenced) {
 		[self dtvLeaveToWaiter];
 		goto done;
@@ -10064,7 +10960,7 @@ rw_dtrace_dump(void)
 	 * draws into the screen, three copies (logs/uart_20261218-110212.log, +374.130). In the order of
 	 * their last draws, so that of two textures over one surface the one drawn last still wins. */
 	{
-		NSArray *written = [self dtvWritten];
+		NSArray *written = rw_run_written;
 		bool drewIntoImport = false;
 
 		if ([self dtvOrderCopiesOut:written] &&
@@ -10089,6 +10985,8 @@ rw_dtrace_dump(void)
 	_status = RW_CB_SCHEDULED;   /* submitted; the fence below is what makes it completed */
 done:
 	rw_this_run = 0;
+	[rw_run_written release];
+	rw_run_written = nil;
 	rw_destroy_left();
 	/* the draw and clear paths reach the running buffer through this pointer: it is cleared on
 	 * every way out of the run, an error's included */
@@ -10117,25 +11015,22 @@ done:
 	[self dtvDeliverHandlers];
 }
 
-/* The textures this buffer wrote that are written back, each ONCE, in the order of their last draws. */
-- (NSArray *)dtvWritten
+/* The textures a work of this run wrote that are written back: the list has each ONCE, in the order of their last
+ * draws. */
+static void
+rw_run_wrote(DtvMetalWork *work)
 {
-	NSMutableArray *written = [NSMutableArray array];
+	id targets[RW_MAX_BUFFERS] = { nil };
+	unsigned count = [work dtvWrittenTextures:targets];
 
-	for (DtvMetalWork *work in _work) {
-		id targets[RW_MAX_BUFFERS] = { nil };
-		unsigned count = [work dtvWrittenTextures:targets];
+	for (unsigned i = 0; i < count; i++) {
+		if ([targets[i] isKindOfClass:[DtvMetalTexture class]]) {
+			DtvMetalTexture *t = [(DtvMetalTexture *)targets[i] dtvWriteBackTexture];
 
-		for (unsigned i = 0; i < count; i++) {
-			if ([targets[i] isKindOfClass:[DtvMetalTexture class]]) {
-				DtvMetalTexture *t = [(DtvMetalTexture *)targets[i] dtvWriteBackTexture];
-
-				[written removeObjectIdenticalTo:t];
-				[written addObject:t];
-			}
+			[rw_run_written removeObjectIdenticalTo:t];
+			[rw_run_written addObject:t];
 		}
 	}
-	return written;
 }
 
 /* dtvmetal_gpuout: the GPU ordered to write back the surfaces it can. Not one that two textures of this buffer are
@@ -10149,7 +11044,7 @@ done:
 	}
 	for (DtvMetalTexture *texture in written) {
 		IOSurfaceRef surface = [texture dtvWrittenSurface];
-		BOOL alone = surface != NULL;
+		BOOL alone = surface != NULL && ![texture dtvSharedInThisRun];
 
 		for (DtvMetalTexture *other in written) {
 			alone = alone && (other == texture || [other dtvWrittenSurface] == NULL ||
@@ -10162,11 +11057,29 @@ done:
 	return ordered;
 }
 
+/* dtvmetal_early: all this buffer leaves behind is in surfaces of the display, by copies the GPU has been ordered. */
+- (BOOL)dtvMayLeaveEarly:(NSArray *)written
+{
+	BOOL shown = NO;
+
+	for (DtvMetalTexture *texture in written) {
+		struct rw_back back;
+
+		if ([texture dtvBack:&back]) {
+			if (![texture dtvMayLeaveEarly]) {
+				return NO;
+			}
+			shown = YES;
+		}
+	}
+	return shown;
+}
+
 /* dtvmetal_fence: the end of the run, with the context's lock: the work submitted, and what is left to do given to
  * the waiter's thread. */
 - (void)dtvLeaveToWaiter
 {
-	NSArray *written = [self dtvWritten];
+	NSArray *written = rw_run_written;
 	NSString *failed = nil;
 	struct rwa_fence *fence = NULL, *out = NULL;
 	unsigned run = rw_this_run;
@@ -10195,6 +11108,15 @@ done:
 			[texture dtvTakeReading];
 			noted = rw_back_add(back) && noted;
 		}
+	}
+	if (_left != nil && failed == nil && out != NULL && [self dtvMayLeaveEarly:written]) {
+		RW_ONCE("dtvmetal_early: the first frame of the screen leaves before it is drawn\n");
+		for (DtvMetalTexture *texture in written) {
+			if ([texture dtvWrittenSurface] != NULL) {
+				[texture dtvLeavesEarly];
+			}
+		}
+		[self dtvLeave];
 	}
 	/* the block retains this buffer and the textures until the end */
 	dispatch_async(rw_waiter_queue(), ^{
@@ -10609,6 +11531,7 @@ rw_bisect_skipped_group(void)
 		.vertex_buffer_table_count = work->vertexBufferCount,
 		.fragment_buffer_table = fragment_table,
 		.fragment_buffer_table_count = work->count,
+		.blend_color = { work->blendColor[0], work->blendColor[1], work->blendColor[2], work->blendColor[3] },
 		.cull_mode = work->cullMode,
 		.winding = work->winding,
 		.fill_mode = work->fillMode,
@@ -10980,7 +11903,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	[self commit];
 	if (rw_async_mode() >= 2 || rw_fence_mode([_queue device])) {
 		RW_ONCE("dtvmetal_async: the first -commitAndWaitUntilSubmitted waits for its buffer's run\n");
-		[self dtvWaitRan:"commitAndWaitUntilSubmitted"];
+		[self dtvWait:_left != nil ? _left : _ran for:"commitAndWaitUntilSubmitted"];
 	}
 	return YES;
 }
@@ -11028,6 +11951,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	 * variable blur renders its pyramid into levels 1, 2, ... of one texture (rwa_draw.color_level) */
 	unsigned _colorLevel[8], _colorSlice[8];
 	/* where each attachment is resolved to at the end of the pass (endEncoding), or nil */
+	id _depthView;   /* _depth, when it is a view this encoder made */
 	id _resolveTo[8];
 	unsigned _resolveLevel[8], _resolveSlice[8];
 	float _clearColor[8][4];
@@ -11036,6 +11960,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	id _indirect;                   /* the next draw's arguments are here (an indirect draw) */
 	NSUInteger _indirectOffset;
 	unsigned _cullMode, _winding, _fillMode, _depthClamp;   /* raster state, Metal's enums */
+	float _blendColor[4];
 	float _depthBias[3];
 	id _depth;
 	id _depthStencilState;
@@ -11062,6 +11987,13 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	unsigned _vertexBufferCount, _fragmentBufferCount;
 	unsigned _fragmentTextureCount, _fragmentSamplerCount;
 	BOOL _complained;
+	/* dtvmetal_ycbcr: the attachments that are targets of two planes, each drawn as its picture, retained, which
+	 * the end of the pass stores; whether one has none; as far as the draws reach; and where the pass's works begin */
+	DtvMetalYCbCrTexture *_planes[8];
+	id _picture[8];
+	BOOL _anyPlanes, _planesCleared[8], _planesLost;
+	MTLScissorRect _reach;
+	NSUInteger _firstWork;
 }
 
 - (instancetype)initWithDtvCommandBuffer:(DtvMetalCommandBuffer *)commandBuffer
@@ -11120,6 +12052,15 @@ rw_say_sync_inputs(DtvMetalWork *work)
 			_clearColor[i][3] = (float)c.alpha;
 			_clearMask |= 1u << i;
 		}
+		if (rw_ycbcr_texture(texture) != nil) {
+			_planes[i] = [texture retain];
+			_picture[i] = [[_planes[i]->_target picture] retain];
+			_color[i] = _picture[i];
+			_planesCleared[i] = (_clearMask >> i) & 1u;
+			_planesLost = _planesLost || _picture[i] == nil;
+			_anyPlanes = YES;
+			_firstWork = [commandBuffer dtvWorkCount];
+		}
 	}
 	/*
 	 * The depth/stencil attachment, which is two descriptors over one texture: for
@@ -11144,7 +12085,21 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		         "different textures; one texture carries both aspects here, so this "
 		         "pass is encoded with neither\n");
 	} else {
+		MTLRenderPassAttachmentDescriptor *at = ztex != nil ? (MTLRenderPassAttachmentDescriptor *)za
+		                                                    : (MTLRenderPassAttachmentDescriptor *)sa;
+
 		_depth = ztex != nil ? ztex : stex;
+		if ([at level] != 0 || [at slice] != 0) {
+			/* the library draws into the first level and slice of a depth attachment: a view that
+			 * starts at the ones named (a cascade of shadow maps is the slices of one array) */
+			_depthView = [_depth newTextureViewWithPixelFormat:[_depth pixelFormat]
+							       textureType:[(id<MTLTexture>)_depth sampleCount] > 1
+							                       ? MTLTextureType2DMultisample
+							                       : MTLTextureType2D
+								    levels:NSMakeRange([at level], 1)
+								    slices:NSMakeRange([at slice], 1)];
+			_depth = _depthView;
+		}
 		if (ztex != nil && [za loadAction] == MTLLoadActionClear) {
 			_clearDepth = (float)[za clearDepth];
 			_clearsDepth = YES;
@@ -11239,7 +12194,11 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	if (index >= RW_MAX_BUFFERS) {
 		return;
 	}
-	_fragmentTextures[index] = texture;
+	if (_anyPlanes && texture != nil && texture == _planes[0]) {
+		_fragmentTextures[index] = _picture[0];   /* its own target: as it is, for the pixel that is drawn */
+	} else {
+		_fragmentTextures[index] = rw_ycbcr_sampled(texture, _commandBuffer);
+	}
 	if (index + 1 > _fragmentTextureCount) {
 		_fragmentTextureCount = (unsigned)index + 1;
 	}
@@ -11318,7 +12277,10 @@ rw_say_sync_inputs(DtvMetalWork *work)
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
 {
-	(void)r; (void)g; (void)b; (void)a;
+	_blendColor[0] = r;
+	_blendColor[1] = g;
+	_blendColor[2] = b;
+	_blendColor[3] = a;
 }
 
 - (void)recordDraw:(NSUInteger)primitive
@@ -11331,6 +12293,9 @@ rw_say_sync_inputs(DtvMetalWork *work)
      instanceCount:(NSUInteger)instances
       baseInstance:(NSUInteger)baseInstance
 {
+	if (_planesLost) {
+		return;   /* a recording misses what this pass draws; -endEncoding says so */
+	}
 	DtvMetalWork *work = [[DtvMetalWork alloc] init];
 
 	if (_pipeline == nil || (_colorCount == 0 && _depth == nil)) {
@@ -11400,6 +12365,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	work->baseInstance = (unsigned)baseInstance;
 	work->indirectBuffer = _indirect;
 	work->indirectOffset = (size_t)_indirectOffset;
+	memcpy(work->blendColor, _blendColor, sizeof(_blendColor));
 	work->cullMode = _cullMode;
 	work->winding = _winding;
 	work->fillMode = _fillMode;
@@ -11434,6 +12400,51 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	_clearsDepth = NO;
 	_clearsStencil = NO;
 	_drew = YES;
+	if (_anyPlanes) {
+		[self dtvReach];
+	}
+}
+
+/* A draw into a target of two planes: how far it may reach, which is all that is loaded and stored for it. */
+- (void)dtvReach
+{
+	const NSUInteger width = [_color[0] width], height = [_color[0] height];
+	const NSUInteger x = _hasScissor ? MIN(_scissor[0], width) : 0, y = _hasScissor ? MIN(_scissor[1], height) : 0;
+	const NSUInteger right = _hasScissor ? MIN((NSUInteger)_scissor[0] + _scissor[2], width) : width;
+	const NSUInteger bottom = _hasScissor ? MIN((NSUInteger)_scissor[1] + _scissor[3], height) : height;
+
+	if (right <= x || bottom <= y) {
+		return;
+	}
+	if (_reach.width == 0) {
+		_reach = (MTLScissorRect){ x, y, right - x, bottom - y };
+		return;
+	}
+	const NSUInteger left = MIN(_reach.x, x), top = MIN(_reach.y, y);
+
+	_reach = (MTLScissorRect){ left, top, MAX(_reach.x + _reach.width, right) - left,
+				   MAX(_reach.y + _reach.height, bottom) - top };
+}
+
+/* The end of a pass over targets of two planes: what was drawn into their pictures goes to the surfaces. */
+- (void)dtvStorePlanes
+{
+	for (unsigned i = 0; i < 8; i++) {
+		const MTLScissorRect all = { 0, 0, [_picture[i] width], [_picture[i] height] };
+
+		if (_planes[i] != nil &&
+		    (_picture[i] == nil ||
+		     ((_planesCleared[i] || _reach.width != 0) &&
+		      ![_planes[i]->_target store:_picture[i] in:(id)_commandBuffer box:_planesCleared[i] ? all : _reach
+					  cleared:_planesCleared[i] first:_firstWork]))) {
+			RW_AGAIN("a recording misses a pass of WindowServer's: its surface could not be drawn into\n");
+		}
+		[_picture[i] release];
+		[_planes[i] release];
+		_picture[i] = nil;
+		_planes[i] = nil;
+	}
+	_anyPlanes = _planesLost = NO;
 }
 
 - (void)drawPrimitives:(NSUInteger)primitive
@@ -11876,6 +12887,8 @@ rw_say_sync_inputs(DtvMetalWork *work)
 {
 	(void)resources; (void)count; (void)after; (void)before;
 }
+/* What a draw samples and the pass draws to is not a matter of order but of place: it is in the tile
+ * buffer until the job ends. v3d ends the job before such a draw, asked or not (Mesa patch 0027). */
 - (void)textureBarrier { }
 - (void)updateFence:(id)fence afterStages:(NSUInteger)stages
 {
@@ -12471,7 +13484,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)endEncoding
 {
 	/* a pass that drew nothing still clears what it said it clears */
-	if (!_drew && (_clearMask != 0 || _clearsDepth || _clearsStencil)) {
+	if (!_drew && !_planesLost && (_clearMask != 0 || _clearsDepth || _clearsStencil)) {
 		DtvMetalWork *work = [[DtvMetalWork alloc] init];
 
 		work->clearOnly = YES;
@@ -12521,6 +13534,14 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[w release];
 		[to release];
 		_resolveTo[i] = nil;
+	}
+	if (_anyPlanes) {
+		[self dtvStorePlanes];
+	}
+	if (_depthView != nil) {   /* (the works that draw into it retain it) */
+		_depth = nil;
+		[_depthView release];
+		_depthView = nil;
 	}
 	[super endEncoding];
 }
@@ -12587,7 +13608,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
        destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin options:(NSUInteger)options
 {
-	(void)options;
+	(void)options;   /* as in Apple's driver: a depth and stencil texture gives both, whatever they name */
 	[self copyFromTexture:source sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin
 		   sourceSize:sourceSize toTexture:destination destinationSlice:destinationSlice
 	     destinationLevel:destinationLevel destinationOrigin:destinationOrigin];
@@ -12613,7 +13634,8 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 - (void)copyFromTexture:(id)source toTexture:(id)destination
 {
 	NSUInteger levels = MIN([source mipmapLevelCount], [destination mipmapLevelCount]);
-	NSUInteger slices = MIN(MAX([source arrayLength], 1u), MAX([destination arrayLength], 1u));
+	NSUInteger slices = MIN(MAX([source arrayLength], 1u) * [source numFaces],
+				MAX([destination arrayLength], 1u) * [destination numFaces]);
 
 	[self copyFromTexture:source sourceSlice:0 sourceLevel:0 toTexture:destination destinationSlice:0
 	     destinationLevel:0 sliceCount:slices levelCount:MAX(levels, 1u)];
@@ -12649,6 +13671,16 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
     sourceBytesPerImage:(NSUInteger)bytesPerImage sourceSize:(MTLSize)size toTexture:(id)destination
        destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
 {
+	[self copyFromBuffer:source sourceOffset:sourceOffset sourceBytesPerRow:bytesPerRow sourceBytesPerImage:bytesPerImage
+		  sourceSize:size toTexture:destination destinationSlice:slice destinationLevel:level
+	   destinationOrigin:origin options:MTLBlitOptionNone];
+}
+
+- (void)copyFromBuffer:(id)source sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)bytesPerRow
+    sourceBytesPerImage:(NSUInteger)bytesPerImage sourceSize:(MTLSize)size toTexture:(id)destination
+       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
+		options:(NSUInteger)options
+{
 	DtvMetalWork *w = [[DtvMetalWork alloc] init];
 
 	w->blit = RW_BLIT_TO_TEXTURE;
@@ -12665,24 +13697,24 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 	w->toOrigin[0] = (unsigned)origin.x;
 	w->toOrigin[1] = (unsigned)origin.y;
 	w->toOrigin[2] = (unsigned)origin.z;
+	w->blitOptions = (unsigned)options;
 	[self record:w];
-}
-
-- (void)copyFromBuffer:(id)source sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)bytesPerRow
-    sourceBytesPerImage:(NSUInteger)bytesPerImage sourceSize:(MTLSize)size toTexture:(id)destination
-       destinationSlice:(NSUInteger)slice destinationLevel:(NSUInteger)level destinationOrigin:(MTLOrigin)origin
-		options:(NSUInteger)options
-{
-	(void)options;
-	[self copyFromBuffer:source sourceOffset:sourceOffset sourceBytesPerRow:bytesPerRow sourceBytesPerImage:bytesPerImage
-		  sourceSize:size toTexture:destination destinationSlice:slice destinationLevel:level
-	   destinationOrigin:origin];
 }
 
 - (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
 	   sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id)destination
       destinationOffset:(NSUInteger)offset destinationBytesPerRow:(NSUInteger)bytesPerRow
 destinationBytesPerImage:(NSUInteger)bytesPerImage
+{
+	[self copyFromTexture:source sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size
+		     toBuffer:destination destinationOffset:offset destinationBytesPerRow:bytesPerRow
+	     destinationBytesPerImage:bytesPerImage options:MTLBlitOptionNone];
+}
+
+- (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
+	   sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id)destination
+      destinationOffset:(NSUInteger)offset destinationBytesPerRow:(NSUInteger)bytesPerRow
+destinationBytesPerImage:(NSUInteger)bytesPerImage options:(NSUInteger)options
 {
 	DtvMetalWork *w = [[DtvMetalWork alloc] init];
 
@@ -12700,18 +13732,8 @@ destinationBytesPerImage:(NSUInteger)bytesPerImage
 	w->toOffset = offset;
 	w->bytesPerRow = bytesPerRow;
 	w->bytesPerImage = bytesPerImage;
+	w->blitOptions = (unsigned)options;
 	[self record:w];
-}
-
-- (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)slice sourceLevel:(NSUInteger)level
-	   sourceOrigin:(MTLOrigin)origin sourceSize:(MTLSize)size toBuffer:(id)destination
-      destinationOffset:(NSUInteger)offset destinationBytesPerRow:(NSUInteger)bytesPerRow
-destinationBytesPerImage:(NSUInteger)bytesPerImage options:(NSUInteger)options
-{
-	(void)options;
-	[self copyFromTexture:source sourceSlice:slice sourceLevel:level sourceOrigin:origin sourceSize:size
-		     toBuffer:destination destinationOffset:offset destinationBytesPerRow:bytesPerRow
-	     destinationBytesPerImage:bytesPerImage];
 }
 
 - (void)generateMipmapsForTexture:(id)texture
@@ -12822,7 +13844,7 @@ rw_blit_unknown(id self, SEL sel, ...)
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		return;
 	}
-	_textures[index] = texture;
+	_textures[index] = rw_ycbcr_sampled(texture, _commandBuffer);
 	if (index + 1 > _highestTexture) {
 		_highestTexture = (unsigned)index + 1;
 	}

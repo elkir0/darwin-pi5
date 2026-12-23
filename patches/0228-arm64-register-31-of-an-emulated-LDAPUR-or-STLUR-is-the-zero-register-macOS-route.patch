@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000228 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Tue, 22 Dec 2026 23:48:01 -0400
+Subject: [PATCH] arm64: register 31 of an emulated LDAPUR or STLUR is the
+ zero register (macOS route)
+
+ss->x[31] is SP: stlur wzr stored the stack pointer's bits, and ldapur xzr wrote SP.
+A load narrower than 8 bytes also left the upper bytes of an uninitialised word of
+the kernel's stack in the register: ldapur w2 clears them.
+
+---
+ osfmk/arm64/sleh.c | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index e0ff98d..9d02f86 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1728,7 +1728,7 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 		unsigned width = 1u << size;
+ 		int64_t simm9 = (int64_t)(instr >> 12) & 0x1FF;
+ 		uint64_t address;
+-		uint64_t value;
++		uint64_t value = 0;	/* a load narrower than 8 bytes clears the rest */
+ 		int rt = instr & 0x1F;
+ 
+ 		if (simm9 >= 0x100) {
+@@ -1741,7 +1741,7 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 		}
+ 		if (opc == 0) {
+ 			cls = DTV_TRAP_STLUR;
+-			value = ss->x[rt];
++			value = rt == 31 ? 0 : ss->x[rt];	/* 31 is xzr here, and SP in x[] */
+ 			if (copyout(&value, (user_addr_t)address, width) != KERN_SUCCESS) {
+ 				dtv_trap_fault(cls, instr, pc, address);
+ 				return FALSE;
+@@ -1761,7 +1761,9 @@ dtv_emulate_pac_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 					value &= 0xFFFFFFFFull;
+ 				}
+ 			}
+-			ss->x[rt] = value;
++			if (rt != 31) {
++				ss->x[rt] = value;
++			}
+ 		}
+ 		break;
+ 	}
+-- 
+2.52.0
+

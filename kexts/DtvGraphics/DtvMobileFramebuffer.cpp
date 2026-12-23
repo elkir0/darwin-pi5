@@ -22,6 +22,7 @@
  */
 #include "IOMobileFramebufferLegacy.h"
 
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMapTypes.h>
 #include <IOKit/IOService.h>
@@ -43,7 +44,13 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 
+#include "DtvEdidOps.h"
+#include "DtvHdmiRange.h"
 #include "DtvHvsScale.h"
+#include "dtv_edid.h"
+#include "dtv_fbdamage.h"
+#include "dtv_fbring.h"
+#include "dtv_ident.h"
 #include "dtv_modes.h"
 #include "DtvIOSurface.h" /* class IOSurface, declared with Apple's mangled names */
 
@@ -190,7 +197,33 @@ int dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, u
 /* Wait for the GPU jobs queued by now that name src's memory (dtvgpu_queue=1; else 0 at
  * once): 0, or a BSD errno (ETIMEDOUT) when they have not ended in timeout_ms.  May sleep. */
 int dtv_v3d_wait_surface(IOMemoryDescriptor *src, uint32_t timeout_ms);
+/* The same copy into a buffer of ours instead of the console's frame (dtvfbring): the buffer is
+ * made known once, for good, then named by its index.  With kPresentBeside the GPU's jobs run
+ * beside the copy instead of after it.  0 or a BSD errno.  May sleep. */
+int dtv_v3d_present_target(uint32_t index, IOMemoryDescriptor *dst, uint32_t stride,
+    uint32_t width, uint32_t height);
+int dtv_v3d_present_to(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
+    uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
+    uint64_t *copy_ns);
+/* dtvfbdamage, as dtv_v3d_kernel.h and dtv_v3d_damage.h have them.  What the GPU's jobs queued by
+ * now write in src since the last call for it, in texels, with the moves of its lock seed that the
+ * GPU's driver made (bit i: the move to seed - i); known is 0 when it may be anything.  And the
+ * copy of dtv_v3d_present_to of at most two rectangles of the frame, not of the rest. */
+struct dtv_v3d_rect {
+	uint32_t x0, y0, x1, y1;
+};
+struct dtv_v3d_damage {
+	uint32_t known;
+	struct dtv_v3d_rect rect;
+	uint32_t seed;
+	uint64_t seeds;
+};
+int dtv_v3d_take_damage(IOMemoryDescriptor *src, struct dtv_v3d_damage *out);
+int dtv_v3d_present_part(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
+    uint32_t stride, uint32_t width, uint32_t height, const struct dtv_v3d_rect *part,
+    uint32_t parts, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns);
 }
+enum { kPresentBeside = 1u };
 
 class DtvMobileFramebuffer;
 /* The retire timer's action (on the family's work loop) and the layer 0 present. */
@@ -207,9 +240,18 @@ void dtvCostSay(void);
 void dtvAnnounceDisplayMode(DtvMobileFramebuffer *display);
 /* dtvfbmodes: the modes read from the boot arguments, a switch, and the test of the plane. */
 void dtvModesStart(void);
+void dtvUnderscanStart(DtvMobileFramebuffer *);
 IOReturn dtvModesSwitchGated(OSObject *owner, void *mode, void *, void *, void *);
 void dtvModesTestSchedule(DtvMobileFramebuffer *display);
 void dtvModesStop(void);
+/* dtvfbring: the buffers made at the start, a frame given to be copied into one, the screen back
+ * on the console's frame, the display's stop. */
+void dtvRingStart(DtvMobileFramebuffer *display);
+bool dtvRingUsable(void);
+void dtvRingGive(IOSurface *surface, IOMemoryDescriptor *desc, uint64_t offset, uint32_t stride,
+    uint32_t width, uint32_t height);
+void dtvRingToConsole(void);
+void dtvRingStop(void);
 /* The swap engine's pieces shared by both forms of swap_begin_gated, and dtvswapexact's. */
 bool dtvCleanQueue(DtvMobileFramebuffer *self);
 uint8_t *dtvTakeHead(DtvMobileFramebuffer *self);
@@ -296,6 +338,15 @@ volatile bool gModesTestStop;
  * size the HVS refused last. */
 struct { int32_t x, y; uint32_t w, h; } gPictureRect;
 uint32_t gRefusedW, gRefusedH;
+/* dtvfbmodes=2, or dtvfbmodes=1 dtvunderscan=1: System Settings > Displays > Underscan slider. */
+bool gUnderscanOn;
+bool gUnderscanActive;
+struct dtv_rect gUnderscanRect;
+uint32_t gUnderscanSrcW, gUnderscanSrcH;
+struct dtv_rect gUnderscanRefused;
+uint32_t gUnderscanRefusedSrcW, gUnderscanRefusedSrcH;
+uint32_t gUnderscanArmSeq;
+bool gUnderscanLogPending;
 enum { kModesTestAtMs = 60000, kModesTestHoldMs = 5000, kModesTestRestores = 3 };
 
 /* The two power states registered with registerPowerDriver(), as APD does: off, on. */
@@ -400,6 +451,65 @@ uint64_t gCostGpuClean;
 uint64_t gCostGpuWait;
 uint64_t gCostGpuCopy;
 uint32_t gCostGpuN;
+
+/* dtvfbring=1|2, read once in start_hardware, off by default (it needs dtvfbgpu=1): the console's
+ * mode is shown from three buffers of ours in turn instead of the console's frame.  A thread
+ * copies a frame into a buffer the HVS neither scans nor has armed, draws the cursor on it, and
+ * the HVS takes it at its next frame: nothing is written where the panel reads, and WindowServer
+ * does not wait for the copy (dtv_fbring.h says why it may).  2: the GPU's jobs run beside the
+ * copy too.  A smaller mode of dtvfbmodes, a frame the GPU cannot copy whole and any failure
+ * go back to the console's frame, which is written as it always was.
+ *
+ * Locking: the family's gate, like all that presents.  The thread takes it to choose a buffer and
+ * to show one, and copies without it: the frame's surface is retained and the buffer nobody's. */
+enum { kRingBuffers = 3, kRingWaitsMax = 200, kRingBlackAfter = 3, kRingDrawMs = 10000 };
+struct DtvRingFrame {
+	IOSurface *surface;       /* retained and prepared until its copy is over */
+	IOMemoryDescriptor *desc; /* its memory, retained */
+	uint64_t offset;
+	uint32_t stride, width, height;
+	uint64_t givenAt;
+	uint64_t number;          /* dtvfbdamage: the frame's, else 0 */
+};
+struct DtvRingStep { /* what the thread keeps from one hold of the gate to the next */
+	DtvRingFrame frame;
+	int buffer;          /* the one to copy into, -1: none is free yet */
+	uint32_t waits;      /* milliseconds waited for one */
+	int error;           /* the GPU's, a BSD errno */
+	bool copied;         /* by the GPU, or by the processor after it */
+	uint64_t clean, wait, copy; /* nanoseconds */
+	bool drawn;          /* dtvfbdamage: the GPU's jobs in it had ended when its copy began */
+	uint32_t rects;      /* the pieces to copy, 0: the buffer holds the frame */
+	struct dtv_fbdamage_rect rect[DTV_FBDAMAGE_RECTS];
+};
+uint32_t gRingArg;
+bool gRingOn;
+IOBufferMemoryDescriptor *gRingMemory[kRingBuffers];
+uint8_t *gRingBytes[kRingBuffers];
+struct dtv_fbring gRing;
+DtvRingFrame gRingFrame[DTV_FBRING_FRAMES];
+thread_call_t gRingCall;
+IOService *gRingService;    /* the framebuffer, for DtvShownSurfaces */
+int gRingFront = -1;        /* the buffer shown or armed last, -1: the console's frame */
+uint32_t gRingShown;        /* frames shown from the ring */
+uint32_t gCostRingShown, gCostRingReplaced, gCostRingForgotten, gCostRingWaits;
+uint32_t gCostRingEarly;    /* frames the GPU still drew when they were given */
+uint32_t gLogRingLate;      /* frames given up on */
+uint64_t gCostRingAge;      /* from given to armed */
+/* Whether WindowServer keeps what dtv_fbring.h rests on: the surfaces of the last frames given,
+ * only compared, and how many frames came in the surface of the frame just before (it would have
+ * been drawn while it was shown, and copied), of two before, of three before, or in another. */
+enum { kRingPast = 3 };
+const void *gRingPast[kRingPast];
+uint32_t gCostRingAgain[kRingPast + 1];
+/* dtvfbdamage=1|2, read with dtvfbring, off by default: only the part of a frame that the buffer
+ * does not hold yet is copied (dtv_fbdamage.h).  2: the buffer is then compared whole with the
+ * frame, by the processor, which is slow: to prove it on the board, not for every day.  Under the
+ * family's gate, but for the thread's copy, which has its rectangles in its step. */
+uint32_t gFbDamage;
+struct dtv_fbdamage gDamage;
+uint32_t gDamageWrong;      /* the comparisons that found a difference */
+uint64_t gCostPixels;       /* the pixels copied for the frames shown */
 
 /* Q168: the last surface actually copied, with its ID, its lock/unlock seeds and the sum
  * of the 1024 sampled pixels — a present carrying all of them again is unchanged, so its
@@ -1073,6 +1183,10 @@ DtvMobileFramebuffer::__kexthdr_slot_365(uint64_t a1, uint64_t a2, uint64_t, uin
 	return 0;
 }
 
+/* Parsed EDID block 0 for dtvfbident=1: file-static to keep the ~2 KiB struct off the kernel
+ * stack during start_hardware(). */
+static struct dtv_edid_info gIdentEdid;
+
 /* Announce one 1280x800 60 Hz mode on the display service, as AppleParavirtDisplay's
  * createDisplayAttributes() does (L9b section 4; in 27 the same keys, set as properties
  * before hotPlug_notify(1)): the properties are set on the service itself with setProperty,
@@ -1094,61 +1208,87 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 		sizeW = 60;
 		sizeH = 34;
 	}
+	/* dtvfbpid=1 (night lot A, Q182): the ProductID of a built-in panel in the form SkyLight
+	 * 27.x decodes — a 64-bit number whose low byte is 'A' and whose next bytes are the ASCII
+	 * decimal digits, little-endian; a plain number falls back to "Using Gestalt Model ID"
+	 * (yzddMr6's OnePlus Pad port, NativeGopDisplay.cpp and board-header.py, BSD-2-Clause-Patent:
+	 * the idea, the code is ours).  "A1" keeps our product number 1. */
+	uint32_t fbpid = 0;
+	bool fbpidOn = PE_parse_boot_argn("dtvfbpid", &fbpid, sizeof(fbpid)) && fbpid == 1;
+	/* dtvfbident=1: read EDID block 0 before registerService() so macOS gets the monitor's own
+	 * maker, product, serial, name, size and colours; absent or 0 keeps today's values bit for
+	 * bit. */
+	int fbident = 0;
+	bool fbidentOn = PE_parse_boot_argn("dtvfbident", &fbident, sizeof(fbident)) && fbident == 1;
+	const struct dtv_edid_info *edidPtr = nullptr;
+	if (fbidentOn) {
+		uint8_t raw[DTV_EDID_BLOCK_BYTES];
+		size_t rawLen = 0u;
+		int rc = dtv_edid_read(dtvEdidOps(), nullptr, raw, sizeof(raw), &rawLen);
+		if (rc != DTV_EDID_OK || rawLen < DTV_EDID_BLOCK_BYTES) {
+			IOLog("DtvMobileFramebuffer: dtvfbident=1: no EDID (rc %d), keeping defaults\n",
+			    rc);
+		} else if (!dtv_edid_parse(raw, rawLen, &gIdentEdid)) {
+			IOLog("DtvMobileFramebuffer: dtvfbident=1: EDID refused (header %s, checksum %s), "
+			    "keeping defaults\n", gIdentEdid.header_ok ? "ok" : "BAD",
+			    gIdentEdid.checksum_ok[0] ? "ok" : "BAD");
+		} else {
+			edidPtr = &gIdentEdid;
+		}
+	}
+	struct dtv_display_ident ident;
+	dtv_ident_choose(&ident, edidPtr, fbidentOn, fbpidOn, sizeW, sizeH);
+	sizeW = ident.width_cm;
+	sizeH = ident.height_cm;
 	/* DisplayAttributes, APD's keys with our values (L9b): product, sRGB chromaticity in
 	 * 16.16 fixed point, size in cm (29x18, a 13.3-inch 16:10 panel), native format and
 	 * precise aspect ratio 1280*65536/800 = 104857. */
 	OSDictionary *attrs = OSDictionary::withCapacity(12);
 	if (attrs != nullptr) {
-		OSDictionary *product = OSDictionary::withCapacity(6);
+		OSDictionary *product = OSDictionary::withCapacity(8);
 		if (product != nullptr) {
-			dtvDictSetString(product, "ManufacturerID", "DTV");
+			dtvDictSetString(product, "ManufacturerID", ident.manufacturer);
+			if (ident.has_legacy_manufacturer_id) {
+				dtvDictSetNumber(product, "LegacyManufacturerID",
+				    ident.legacy_manufacturer_id, 32);
+			}
 			/* A non-zero product and serial (ours to choose, not a hardware
 			 * fact): with 0/0 WindowServer named the display "Unknown" and
 			 * MenuBarAgent refused every Control Center item with "Unknown
-			 * Display ID" (desk lot D, m27-mu-37).
-			 * dtvfbpid=1 (night lot A, Q182): the ProductID of a built-in panel in the
-			 * form SkyLight 27.x decodes — a 64-bit number whose low byte is 'A' and
-			 * whose next bytes are the ASCII decimal digits, little-endian; a plain
-			 * number falls back to "Using Gestalt Model ID" (yzddMr6's OnePlus Pad
-			 * port, NativeGopDisplay.cpp and board-header.py, BSD-2-Clause-Patent:
-			 * the idea, the code is ours).  "A1" keeps our product number 1. */
-			uint32_t fbpid = 0;
-			if (PE_parse_boot_argn("dtvfbpid", &fbpid, sizeof(fbpid)) && fbpid == 1) {
-				static const uint8_t pid[] = { 'A', '1' };
-				uint64_t packed = 0;
-				for (unsigned i = 0; i < sizeof(pid); i++) {
-					packed |= (uint64_t)pid[i] << (8 * i);
-				}
-				dtvDictSetNumber(product, "ProductID", packed, 64);
+			 * Display ID" (desk lot D, m27-mu-37). */
+			dtvDictSetNumber(product, "ProductID", ident.product_id, ident.product_id_bits);
+			if (fbpidOn) {
 				IOLog("DtvMobileFramebuffer: ProductAttributes ProductID %#llx (\"A1\", "
-				    "64 bits, dtvfbpid=1)\n", (unsigned long long)packed);
-			} else {
-				dtvDictSetNumber(product, "ProductID", 1, 32);
+				    "64 bits, dtvfbpid=1)\n", (unsigned long long)ident.product_id);
 			}
-			dtvDictSetNumber(product, "SerialNumber", 1, 32);
-			dtvDictSetString(product, "ProductName", "DarwinTV Display");
-			dtvDictSetNumber(product, "WeekOfManufacture", 1, 32);
-			dtvDictSetNumber(product, "YearOfManufacture", 2026, 32);
+			dtvDictSetNumber(product, "SerialNumber", ident.serial_number, 32);
+			if (ident.has_alphanumeric_serial) {
+				dtvDictSetString(product, "AlphanumericSerialNumber",
+				    ident.alphanumeric_serial);
+			}
+			dtvDictSetString(product, "ProductName", ident.product_name);
+			dtvDictSetNumber(product, "WeekOfManufacture", ident.week_of_manufacture, 32);
+			dtvDictSetNumber(product, "YearOfManufacture", ident.year_of_manufacture, 32);
 			attrs->setObject("ProductAttributes", product);
 			product->release();
 		}
 		OSDictionary *chroma = OSDictionary::withCapacity(4);
 		if (chroma != nullptr) {
-			static const struct {
+			const struct {
 				const char *key;
-				uint32_t x, y, gamma;
+				struct dtv_ident_point pt;
 			} points[4] = {
-				{ "Red", 41943, 21626, 13932 }, /* 0.64, 0.33, 0.2126 */
-				{ "Green", 19660, 39321, 46871 }, /* 0.30, 0.60, 0.7152 */
-				{ "Blue", 9830, 3932, 4731 }, /* 0.15, 0.06, 0.0722 */
-				{ "DefaultWhitePoint", 20493, 21561, 65536 }, /* 0.3127, 0.329, 1.0 */
+				{ "Red", ident.red },
+				{ "Green", ident.green },
+				{ "Blue", ident.blue },
+				{ "DefaultWhitePoint", ident.white },
 			};
 			for (unsigned i = 0; i < 4; i++) {
 				OSDictionary *p = OSDictionary::withCapacity(3);
 				if (p != nullptr) {
-					dtvDictSetNumber(p, "X", points[i].x, 32);
-					dtvDictSetNumber(p, "Y", points[i].y, 32);
-					dtvDictSetNumber(p, "Gamma", points[i].gamma, 32);
+					dtvDictSetNumber(p, "X", points[i].pt.x, 32);
+					dtvDictSetNumber(p, "Y", points[i].pt.y, 32);
+					dtvDictSetNumber(p, "Gamma", points[i].pt.gamma, 32);
 					chroma->setObject(points[i].key, p);
 					p->release();
 				}
@@ -1156,8 +1296,18 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 			attrs->setObject("Chromaticity", chroma);
 			chroma->release();
 		}
+		if (ident.publish_top_white_point) {
+			OSDictionary *wp = OSDictionary::withCapacity(3);
+			if (wp != nullptr) {
+				dtvDictSetNumber(wp, "X", ident.white.x, 32);
+				dtvDictSetNumber(wp, "Y", ident.white.y, 32);
+				dtvDictSetNumber(wp, "Gamma", ident.white.gamma, 32);
+				attrs->setObject("DefaultWhitePoint", wp);
+				wp->release();
+			}
+		}
 		dtvDictSetBool(attrs, "SupportsStandby", true);
-		dtvDictSetBool(attrs, "DefaultColorSpaceIsSRGB", true);
+		dtvDictSetBool(attrs, "DefaultColorSpaceIsSRGB", ident.default_color_space_is_srgb);
 		dtvDictSetNumber(attrs, "ContinuousFrequencySupport", 3, 32);
 		dtvDictSetNumber(attrs, "MaxHorizontalImageSize", sizeW, 32);
 		dtvDictSetNumber(attrs, "MaxVerticalImageSize", sizeH, 32);
@@ -1166,6 +1316,16 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 		dtvDictSetNumber(attrs, "PreciseAspectRatio", (uint32_t)(((uint64_t)modeW << 16) / modeH), 32);
 		self->setProperty("DisplayAttributes", attrs);
 		attrs->release();
+	}
+	if (ident.from_edid) {
+		IOLog("DtvMobileFramebuffer: dtvfbident=1: %s (0x%04x) product %#llx (%u-bit) "
+		    "name \"%s\" week %u year %u %ux%u cm chroma=%s srgb=%s\n",
+		    ident.manufacturer, ident.legacy_manufacturer_id,
+		    (unsigned long long)ident.product_id, ident.product_id_bits,
+		    ident.product_name, ident.week_of_manufacture, ident.year_of_manufacture,
+		    ident.width_cm, ident.height_cm,
+		    ident.chromaticity_from_edid ? "edid" : "srgb",
+		    ident.default_color_space_is_srgb ? "yes" : "no");
 	}
 	/* Transport. */
 	OSDictionary *transport = OSDictionary::withCapacity(2);
@@ -1227,6 +1387,12 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 		*(uint32_t *)(data + 0x18) = mode.height * (60u << 16);
 		*(uint32_t *)(data + 0x28) = mode.height;
 		*(uint32_t *)(data + 0x38) = 60u << 16;
+		if (gUnderscanOn) {
+			/* After Project Malum, docs/OVERSCAN.md, MIT: field 76 (0x4c) of the 0x50-byte
+			 * IOAVVideoTimingData is 1 (overscan), so IOAVVideoTimingElement publishes
+			 * IsOverscanned and System Settings > Displays shows the Underscan slider. */
+			*(uint32_t *)(data + 0x4c) = 1u;
+		}
 		IOAVVideoTimingElement *t = IOAVVideoTimingElement::withData(
 		    (const IOAVVideoTimingData *)data, (IOAVStandardType)2, (IOAVVideoTimingStandard)4);
 		if (t == nullptr) {
@@ -1315,6 +1481,14 @@ dtvAnnounceDisplayMode(DtvMobileFramebuffer *self)
 		}
 		IOLog("DtvMobileFramebuffer: display identity IOMFBUUID d77d15b0-0001-4000-8000-000000000001"
 		    " (16 bytes, dtvfbuuid=1)\n");
+	} else if (gUnderscanOn) {
+		/* An external display needs an identity: at its start SkyLight asks it for its uniqueId, which
+		 * CoreAnimation takes from IOMFBUUID, and treats one that has none as unplugged (m27-hw-215:
+		 * "Display 1 setEnabled:0", a virtual display instead and no desktop; m27-hw-216, with it:
+		 * the desktop). */
+		self->setProperty("IOMFBUUID", "D77D15B0-0001-4000-8000-000000000001");
+		IOLog("DtvMobileFramebuffer: display identity IOMFBUUID D77D15B0-0001-4000-8000-000000000001"
+		    " (36-character string, dtvunderscan=1)\n");
 	}
 	/* The container CoreBrightness matches a display by, the same value as a string, apart
 	 * (dtvfbcontainer=1): with both properties m27-mu-44/45 had the panel disabled
@@ -1449,6 +1623,15 @@ DtvMobileFramebuffer::__kexthdr_slot_409(uint64_t a1, uint64_t a2, uint64_t, uin
 		      "cursor image is blended at macOS's position over the console frame"
 		    : "no memory for the cursor buffers, cursor plane off");
 	}
+	/* One composited layer beside the cursor's. Without this QuartzCore gives a film that nothing
+	 * covers to a plane of the display (layer 2, m27-hw-189: "swap layers 0x5 surface0 no"), and
+	 * this driver shows layer 0 and the cursor: the film played and nobody saw it. */
+	if (OSDictionary *layers = OSDictionary::withCapacity(2)) {
+		dtvDictSetNumber(layers, "MaxNumLayers", 1, 32);
+		dtvDictSetNumber(layers, "FullFrameRequired", 0, 32);
+		setProperty("IOMFBNumLayers", layers);
+		layers->release();
+	}
 	/* The retire timer of the swap engine: 16 ms on the family's work loop, the classic
 	 * timerEventSource(OSObject*, Action) form (APD's choice is the block form). */
 	gRetireTimer = IOTimerEventSource::timerEventSource(this, &dtvRetireAction);
@@ -1470,7 +1653,10 @@ DtvMobileFramebuffer::__kexthdr_slot_409(uint64_t a1, uint64_t a2, uint64_t, uin
 	 * APD's createDisplayAttributes() then hotPlug_notify(1) (slot 382) do: this runs before
 	 * registerService(), so the properties exist when WindowServer matches, and
 	 * hotPlug_notify writes this+0x1dc0 = 1, which get_digital_out_state (292) returns. */
+	dtvHdmiRangeStart();
 	dtvModesStart();
+	dtvUnderscanStart(this);
+	dtvRingStart(this);
 	dtvAnnounceDisplayMode(this);
 	dtv_iomfb_hotPlug_notify(this, 1); /* IOMobileFramebufferLegacy::hotPlug_notify(1) */
 	dtvModesTestSchedule(this);
@@ -1492,6 +1678,7 @@ DtvMobileFramebuffer::__kexthdr_slot_410(uint64_t a1, uint64_t a2, uint64_t, uin
 		gRetireTimer = nullptr;
 	}
 	gPresentedSwap = nullptr;
+	dtvRingStop();
 	dtvModesStop();
 	if (gConsoleMap != nullptr) {
 		gConsoleMap->release();
@@ -1621,6 +1808,12 @@ dtvRetireAction(OSObject *owner, IOTimerEventSource * /*sender*/)
 	DtvMobileFramebuffer *self = static_cast<DtvMobileFramebuffer *>(owner);
 	uint8_t *bytes = (uint8_t *)self;
 	uint8_t *cur = *(uint8_t **)(bytes + kFB_CurrentSwap);
+	if (cur != nullptr && !dtv_fbring_may_complete(&gRing)) {
+		/* dtvfbring: the frame before this one is still being copied, and WindowServer may
+		 * draw in its surface once this swap completes. */
+		gRetireTimer->setTimeoutUS(500);
+		return;
+	}
 	if (gSwapExact != 0) {
 		/* dtvswapexact's checks of the tick: the swap in the slot is the one taken for it,
 		 * and how late the tick came (16 ms asked; the family's work loop under TCG). */
@@ -1844,11 +2037,12 @@ dtvSwapBeginExact(DtvMobileFramebuffer *self)
 		uint8_t *cur = *(uint8_t **)(bytes + kFB_CurrentSwap);
 		uint8_t *head = *(uint8_t **)(bytes + kFB_QueueFirst);
 		if (cur != nullptr && gFbCursor && cur == gPresentedSwap && head != nullptr
-		    && (*(uint32_t *)(head + kSwap_LayerMask) & 1) == 0) {
+		    && (*(uint32_t *)(head + kSwap_LayerMask) & 1) == 0
+		    && dtv_fbring_may_complete(&gRing)) {
 			/* dtvfbcursor: a cursor-only swap waits behind the frame in the slot, whose
-			 * pixels are already on the console (dtvPresent copies at take): that frame
-			 * completes now instead of at its tick, which under TCG comes seconds late,
-			 * so the cursor swap is not held. */
+			 * pixels are already on the console (dtvPresent copies at take) or on their
+			 * way to a buffer (dtvfbring): that frame completes now instead of at its
+			 * tick, which under TCG comes seconds late, so the cursor swap is not held. */
 			if (dtvSwapLogDue(&gLogCursorEarly)) {
 				IOLog("DtvMobileFramebuffer: cursor swap %u waits behind presented swap %u: "
 				    "that one completes early (event %u)\n", dtvSwapID(head), dtvSwapID(cur),
@@ -1958,15 +2152,46 @@ dtvCostSay(void)
 		} else {
 			gpu[0] = '\0';
 		}
+		/* dtvfbdamage: how much of a frame its copy took, in the mean of the ring's. */
+		char share[24] = "";
+		uint64_t whole = (uint64_t)gCostRingShown * gDamage.width * gDamage.height;
+		if (gFbDamage != 0 && whole != 0) {
+			uint64_t tenths = gCostPixels * 1000 / whole;
+			snprintf(share, sizeof(share), " share %llu.%llu%%",
+			    (unsigned long long)(tenths / 10), (unsigned long long)(tenths % 10));
+		}
 		IOLog("DtvMobileFramebuffer: cost over %llu ms: %u presents, each map %llu us grid %llu "
 		    "us copy %llu us unmap %llu us; swap held %llu us, then %llu us to the next frame "
-		    "(longest %u us)%s\n", (unsigned long long)(us / 1000), n,
+		    "(longest %u us)%s%s\n", (unsigned long long)(us / 1000), n,
 		    (unsigned long long)(dtvCostMicros(gCostMap) / n),
 		    (unsigned long long)(dtvCostMicros(gCostGrid) / n),
 		    (unsigned long long)(dtvCostMicros(gCostCopy) / n),
 		    (unsigned long long)(dtvCostMicros(gCostUnmap) / n),
 		    (unsigned long long)(dtvCostMicros(gCostHeld) / n),
-		    (unsigned long long)(dtvCostMicros(gCostAway) / n), gCostAwayMax, gpu);
+		    (unsigned long long)(dtvCostMicros(gCostAway) / n), gCostAwayMax, gpu, share);
+		/* dtvfbring, a line of its own (the log cuts a longer one): the frames shown, those a
+		 * newer one or a change of mode put aside, the milliseconds waited for a free buffer,
+		 * a frame's way from its swap to the HVS, and the surfaces they came in. */
+		if (gCostRingShown != 0) {
+			IOLog("DtvMobileFramebuffer: ring: %u shown, %u given early, %u replaced, %u forgotten, %u ms for a "
+			    "buffer, armed after %llu us; surface of 1 before %u, 2 before %u, 3 before %u, "
+			    "other %u\n", gCostRingShown, gCostRingEarly, gCostRingReplaced, gCostRingForgotten,
+			    gCostRingWaits,
+			    (unsigned long long)(dtvCostMicros(gCostRingAge) / gCostRingShown),
+			    gCostRingAgain[0], gCostRingAgain[1], gCostRingAgain[2],
+			    gCostRingAgain[kRingPast]);
+		}
+		/* dtvfbdamage: the frames given whose damage was known, and why it was not for the
+		 * others; then the same of the copies. */
+		if (gFbDamage != 0) {
+			const uint32_t *f = gDamage.frames;
+			const uint32_t *c = gDamage.copies;
+			IOLog("DtvMobileFramebuffer: damage: known for %u frames, not by the driver for %u, "
+			    "new surface %u, processor %u; copies of it %u, whole for a new buffer %u, an old "
+			    "one %u; %u wrong\n", f[DTV_FBDAMAGE_PART], f[DTV_FBDAMAGE_DRIVER],
+			    f[DTV_FBDAMAGE_SURFACE], f[DTV_FBDAMAGE_WRITTEN], c[DTV_FBDAMAGE_PART],
+			    c[DTV_FBDAMAGE_BUFFER], c[DTV_FBDAMAGE_OLD], gDamageWrong);
+		}
 	}
 	gCostSince = now;
 	gCostPresents = 0;
@@ -1974,6 +2199,13 @@ dtvCostSay(void)
 	gCostAwayMax = 0;
 	gCostGpuClean = gCostGpuWait = gCostGpuCopy = 0;
 	gCostGpuN = 0;
+	gCostRingEarly = 0;
+	gCostRingShown = gCostRingReplaced = gCostRingForgotten = gCostRingWaits = 0;
+	gCostRingAge = 0;
+	bzero(gCostRingAgain, sizeof(gCostRingAgain));
+	gCostPixels = 0;
+	bzero(gDamage.frames, sizeof(gDamage.frames));
+	bzero(gDamage.copies, sizeof(gDamage.copies));
 }
 
 /* One frame's swap per 1/60 s, which paces WindowServer like a vsync.  The period runs from the
@@ -2035,6 +2267,23 @@ dtvPresent(IOSurface *surface)
 	/* Wire the surface for CPU access around a read-only map of its memory descriptor. */
 	surface->prepare();
 	IOMemoryDescriptor *desc = surface->getMemoryDescriptor();
+	/* A frame the GPU still draws (the Metal driver's dtvmetal_early=1 swaps it once it is submitted): the
+	 * ring's thread waits for it, not this gate.  Its pixels say nothing yet, so it is never "the same". */
+	if (desc != nullptr && dtvRingUsable() && format == 0x42475241u /* 'BGRA' */ &&
+	    surfaceWidth >= gActiveW && surfaceHeight >= gActiveH &&
+	    baseOffset + (copyHeight - 1) * bytesPerRow + 4 * copyWidth <= (uint64_t)desc->getLength() &&
+	    dtv_v3d_wait_surface(desc, 0) != 0) {
+		gLastSurface = nullptr;
+		dtvRingGive(surface, desc, baseOffset, (uint32_t)bytesPerRow, (uint32_t)copyWidth,
+		    (uint32_t)copyHeight);
+		gCostRingEarly++;
+		if (gFbCost != 0) {
+			gCostPresents++;
+			gCostCopy += mach_absolute_time() - tStart;
+			dtvCostSay();
+		}
+		return;
+	}
 	IOMemoryMap *map = desc != nullptr ? desc->map(kIOMapReadOnly) : nullptr;
 	if (map == nullptr) {
 		surface->complete();
@@ -2124,6 +2373,21 @@ dtvPresent(IOSurface *surface)
 	 * copy runs without a kernel mapping of the 8 MB.  (A surface of another size than the mode,
 	 * or of another format, keeps the processor's copy below: the kernel copies a whole
 	 * frame from its first texel.) */
+	if (dtvRingUsable() && format == 0x42475241u /* 'BGRA' */ && surfaceWidth >= gActiveW &&
+	    surfaceHeight >= gActiveH) {
+		/* dtvfbring: the thread copies it, shows it and lets go of the surface. */
+		map->release();
+		dtvRingGive(surface, desc, baseOffset, (uint32_t)bytesPerRow, (uint32_t)copyWidth,
+		    (uint32_t)copyHeight);
+		if (gFbCost != 0) {
+			gCostPresents++;
+			gCostMap += tMapped - tStart;
+			gCostGrid += tGrid - tMapped;
+			gCostCopy += mach_absolute_time() - tGrid;
+			dtvCostSay();
+		}
+		return;
+	}
 	bool gpuDone = false;
 	int gpuErr = 0;
 	uint64_t gpuClean = 0, gpuWait = 0, gpuCopy = 0;
@@ -2206,6 +2470,9 @@ dtvPresent(IOSurface *surface)
 		}
 	}
 	uint64_t tCopied = mach_absolute_time();
+	if (gPresentCopied) {
+		dtvRingToConsole(); /* the frame is there: the panel too */
+	}
 	if (map != nullptr) {
 		map->release();
 	}
@@ -2300,7 +2567,15 @@ dtvCursorNote(const uint8_t *req, uint32_t layerMask)
 	int32_t y = 0;
 	memcpy(&x, req + kSwap_Layer1X, sizeof(x));
 	memcpy(&y, req + kSwap_Layer1Y, sizeof(y));
-	if (gActiveW != (uint32_t)gConsoleVideo.v_width || gActiveH != (uint32_t)gConsoleVideo.v_height) {
+	if (gUnderscanActive) {
+		/* WindowServer gives layer 1's origin in panel pixels for scaled modes (m27-hw-108);
+		 * we assume it reports the same panel coordinates when the Underscan slider is in
+		 * use, mapped into the underscan rectangle on the panel (to be checked on the
+		 * board).  The cursor is blended into the picture, so the HVS scales both together. */
+		x = dtv_modes_to_picture(x, (int32_t)gUnderscanRect.x, gUnderscanRect.width, gActiveW);
+		y = dtv_modes_to_picture(y, (int32_t)gUnderscanRect.y, gUnderscanRect.height, gActiveH);
+	} else if (gActiveW != (uint32_t)gConsoleVideo.v_width ||
+	    gActiveH != (uint32_t)gConsoleVideo.v_height) {
 		/* The origin is the panel's; the image is drawn in the picture, which the HVS scales,
 		 * the cursor with it. */
 		x = dtv_modes_to_picture(x, gPictureRect.x, gPictureRect.w, gActiveW);
@@ -2333,7 +2608,26 @@ dtvCursorNote(const uint8_t *req, uint32_t layerMask)
 	return imageChanged || moved || was != gCursorVisible;
 }
 
-/* Put back the console pixels the drawn cursor covered. */
+/* The frame the panel shows, or shows next: the console's, or a buffer of dtvfbring's, which has
+ * the console's size and pitch. */
+static uint8_t *
+dtvShownFrame(void)
+{
+	return gRingFront >= 0 ? gRingBytes[gRingFront] : (uint8_t *)gConsoleMap->getAddress();
+}
+
+/* What the cursor covers of that frame, for the next copy into its buffer. */
+static void
+dtvCursorCovers(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+	const struct dtv_fbdamage_rect rect = { x0, y0, x1, y1 };
+
+	if (gRingFront >= 0) {
+		dtv_fbdamage_cursor(&gDamage, (uint32_t)gRingFront, &rect);
+	}
+}
+
+/* Put back the pixels the drawn cursor covered. */
 void
 dtvCursorErase(void)
 {
@@ -2341,7 +2635,7 @@ dtvCursorErase(void)
 		gCursorSaveValid = false;
 		return;
 	}
-	uint8_t *dst = (uint8_t *)gConsoleMap->getAddress();
+	uint8_t *dst = dtvShownFrame();
 	uint64_t rowBytes = gConsoleVideo.v_rowBytes;
 	for (uint32_t row = 0; row < gCursorSaveH; row++) {
 		/* One aligned 32-bit store per pixel through a volatile pointer, never memcpy: the
@@ -2356,6 +2650,7 @@ dtvCursorErase(void)
 		}
 	}
 	gCursorSaveValid = false;
+	dtvCursorCovers(0, 0, 0, 0);
 }
 
 /* Blend the cursor image over the console at macOS's position, clipped to the mode, keeping
@@ -2379,7 +2674,7 @@ dtvCursorDraw(void)
 	if (x0 >= x1 || y0 >= y1) {
 		return;
 	}
-	uint8_t *dst = (uint8_t *)gConsoleMap->getAddress();
+	uint8_t *dst = dtvShownFrame();
 	uint64_t rowBytes = gConsoleVideo.v_rowBytes;
 	gCursorSaveX = (uint32_t)x0;
 	gCursorSaveY = (uint32_t)y0;
@@ -2411,7 +2706,9 @@ dtvCursorDraw(void)
 			d[col] = out;
 		}
 	}
+	__asm__ volatile("dsb sy" ::: "memory"); /* out of the write buffers, to the panel */
 	gCursorSaveValid = true;
+	dtvCursorCovers((uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1);
 }
 
 /* After a swap: a rewritten frame has no cursor on it any more (draw it again over the new
@@ -2430,15 +2727,17 @@ dtvCursorShow(bool frameCopied, bool cursorChanged)
 
 /* --- dtvfbmodes: several modes on one signal ---------------------------------------------- */
 
-/* The modes, before they are announced.  dtvfbmodes=1 without dtvfbmode=1 changes nothing: the
- * mode announced then is not the console's, and there is nothing to scale from. */
+/* The modes, before they are announced.  dtvfbmodes=1 (or 2, with the Underscan slider) without
+ * dtvfbmode=1 changes nothing: the mode announced then is not the console's, and there is nothing
+ * to scale from. */
 void
 dtvModesStart(void)
 {
 	uint32_t modes = 0;
 	int fbmode = 0;
 
-	if (!PE_parse_boot_argn("dtvfbmodes", &modes, sizeof(modes)) || modes != 1) {
+	if (!PE_parse_boot_argn("dtvfbmodes", &modes, sizeof(modes)) ||
+	    (modes != 1 && modes != 2)) {
 		return;
 	}
 	if (!PE_parse_boot_argn("dtvfbmode", &fbmode, sizeof(fbmode)) || fbmode != 1 || !gHaveConsole ||
@@ -2456,6 +2755,69 @@ dtvModesStart(void)
 		IOLog("dtvfbmodes: mode ID %u: %ux%u%s\n", gModes.mode[i].id, gModes.mode[i].width,
 		    gModes.mode[i].height, i == 0 ? ", the console's" : ", scaled by the HVS");
 	}
+}
+
+/* dtvunderscan=1, or dtvfbmodes=2 without dtvunderscan=0 (off by default): mark every timing element
+ * overscanned and the display external, so that macOS shows the Underscan slider and obeys it, and
+ * follow its centred destination rectangle with the HVS scaler.  dtvAnnounceDisplayMode() gives the
+ * display its identity.  Needs the modes: without them, log once and change nothing. */
+void
+dtvUnderscanStart(DtvMobileFramebuffer *self)
+{
+	uint32_t modes = 0;
+	uint32_t underscan;
+
+	/* The two in one argument: the everyday boot line has no room for another. */
+	(void)PE_parse_boot_argn("dtvfbmodes", &modes, sizeof(modes));
+	underscan = modes == 2 ? 1 : 0;
+	(void)PE_parse_boot_argn("dtvunderscan", &underscan, sizeof(underscan));
+	if (underscan != 1) {
+		return;
+	}
+	if (!gModesOn) {
+		IOLog("dtvunderscan: off: it needs dtvfbmodes=1\n");
+		return;
+	}
+	gUnderscanOn = true;
+	/* Without it WindowServer takes the display for a built-in panel, saves the slider's value and
+	 * never insets the picture (m27-hw-212): QuartzCore 27.2.1 insets an external display alone
+	 * (CA::WindowServer::Display::update_geometry). */
+	self->setProperty("external", true);
+	IOLog("dtvunderscan: on (timing elements marked overscanned, the display external)\n");
+}
+
+static bool
+dtvUnderscanSameRect(const struct dtv_rect *a, const struct dtv_rect *b)
+{
+	return a->x == b->x && a->y == b->y && a->width == b->width && a->height == b->height;
+}
+
+static void
+dtvUnderscanReset(void)
+{
+	gUnderscanActive = false;
+	gUnderscanRect = {};
+	gUnderscanSrcW = gUnderscanSrcH = 0;
+	gUnderscanRefused = {};
+	gUnderscanRefusedSrcW = gUnderscanRefusedSrcH = 0;
+	gUnderscanArmSeq = 0;
+	gUnderscanLogPending = false;
+}
+
+static void
+dtvUnderscanSay(const char *what, uint32_t srcW, uint32_t srcH, const struct dtv_hvs_scale *r)
+{
+	if (r->result == DTV_HVS_SCALE_REFUSED) {
+		IOLog("dtvunderscan: %s: %ux%u: REFUSED, nothing written: %s\n", what, srcW, srcH,
+		    r->why != nullptr ? r->why : "?");
+		return;
+	}
+	IOLog("dtvunderscan: %s: %ux%u shown %ux%u at %u,%u: ch%u list 0x%03x -> 0x%03x, LACT "
+	    "0x%03x, FRCNT %u -> %u, CTRL1 %#x -> %#x: %s%s\n", what, srcW, srcH, r->place.width,
+	    r->place.height, r->place.x, r->place.y, r->channel, r->from, r->arm.list, r->arm.lact,
+	    r->frcnt, r->arm.frcnt1, r->ctrl1_was, r->ctrl1, r->arm.taken ? "taken" : "not taken",
+	    !r->rolled_back ? "" : r->back.taken ? ", the list before it is back"
+	                                         : ", the list before it is armed again, not seen back");
 }
 
 /* One line of what the HVS was asked, and what it did. */
@@ -2490,16 +2852,11 @@ dtvModesArm(const char *what, const struct dtv_mode *mode)
 	return result;
 }
 
-/* The mode the HVS now shows: frames go to its rectangle from now on. */
+/* The console's frame, whole, to black.  Aligned 32-bit stores, never memset: it is mapped as
+ * device memory (dtvCursorErase). */
 static void
-dtvModesActive(const struct dtv_mode *mode)
+dtvConsoleBlack(void)
 {
-	gActiveID = mode->id;
-	gActiveW = mode->width;
-	gActiveH = mode->height;
-	/* The whole frame to black: what the mode before left would show scaled wrongly now, or
-	 * around the picture at the next switch.  Aligned 32-bit stores, never memset: the console
-	 * is mapped as device memory (dtvCursorErase). */
 	uint8_t *dst = (uint8_t *)gConsoleMap->getAddress();
 	for (uint32_t y = 0; y < (uint32_t)gConsoleVideo.v_height; y++) {
 		volatile uint32_t *row = (volatile uint32_t *)(dst + (uint64_t)y * gConsoleVideo.v_rowBytes);
@@ -2507,9 +2864,102 @@ dtvModesActive(const struct dtv_mode *mode)
 			row[x] = 0;
 		}
 	}
+}
+
+/* The mode the HVS now shows: frames go to its rectangle from now on. */
+static void
+dtvModesActive(const struct dtv_mode *mode)
+{
+	dtvUnderscanReset();
+	gActiveID = mode->id;
+	gActiveW = mode->width;
+	gActiveH = mode->height;
+	/* The whole frame to black: what the mode before left would show scaled wrongly now, or
+	 * around the picture at the next switch. */
+	dtvConsoleBlack();
+	/* The HVS scans the console's frame now: no frame on its way to the ring is shown. */
+	dtv_fbring_forget(&gRing);
+	dtv_fbdamage_break(&gDamage);
+	gRingFront = -1;
 	/* The next frame is copied whatever it holds, and the cursor has no pixels to put back. */
 	gLastSurface = nullptr;
 	gCursorSaveValid = false;
+}
+
+/* Follow an underscan destination rectangle for a swap of srcW x srcH.  Returns true when the
+ * swap is handled as underscan (already active, refused, or newly armed); false when the
+ * rectangle equals the mode's own aspect-fitted placement so the normal mode path runs. */
+static bool
+dtvUnderscanFollow(uint32_t srcW, uint32_t srcH, const struct dtv_rect *rect)
+{
+	struct dtv_hvs_place nat = {};
+
+	if (dtv_hvs_place(&nat, srcW, srcH, (uint32_t)gConsoleVideo.v_width,
+	    (uint32_t)gConsoleVideo.v_height) &&
+	    nat.x == rect->x && nat.y == rect->y && nat.width == rect->width &&
+	    nat.height == rect->height) {
+		return false;
+	}
+	if (gUnderscanActive && srcW == gUnderscanSrcW && srcH == gUnderscanSrcH &&
+	    dtvUnderscanSameRect(&gUnderscanRect, rect)) {
+		if (gUnderscanLogPending) {
+			IOLog("dtvunderscan: settled %ux%u in %ux%u at %u,%u (%u steps)\n", srcW, srcH,
+			    rect->width, rect->height, rect->x, rect->y, gUnderscanArmSeq);
+			gUnderscanLogPending = false;
+		}
+		gUnderscanArmSeq = 0;
+		return true;
+	}
+	if (srcW == gUnderscanRefusedSrcW && srcH == gUnderscanRefusedSrcH &&
+	    dtvUnderscanSameRect(&gUnderscanRefused, rect)) {
+		return true;
+	}
+	struct dtv_hvs_place dst = { rect->x, rect->y, rect->width, rect->height };
+	struct dtv_hvs_scale r;
+	enum dtv_hvs_scale_result result = dtvHvsScaleRect(&r,
+	    (uint64_t)(gConsoleVideo.v_baseAddr & ~0xfffULL), (uint32_t)gConsoleVideo.v_rowBytes,
+	    srcW, srcH, &dst);
+	if (result != DTV_HVS_SCALE_OK) {
+		dtvUnderscanSay("underscan", srcW, srcH, &r);
+		gUnderscanRefused = *rect;
+		gUnderscanRefusedSrcW = srcW;
+		gUnderscanRefusedSrcH = srcH;
+		return true;
+	}
+	/* The slider moved: the same picture, already in the console's frame, in another rectangle. */
+	const bool moved = gUnderscanActive && srcW == gUnderscanSrcW && srcH == gUnderscanSrcH;
+	gUnderscanRefused = {};
+	gUnderscanRefusedSrcW = gUnderscanRefusedSrcH = 0;
+	gRefusedW = gRefusedH = 0;
+	gUnderscanActive = true;
+	gUnderscanRect = *rect;
+	gUnderscanSrcW = srcW;
+	gUnderscanSrcH = srcH;
+	gActiveW = srcW;
+	gActiveH = srcH;
+	gActiveID = UINT32_MAX;
+	for (uint32_t i = 0; i < gModes.count; i++) {
+		if (gModes.mode[i].width == srcW && gModes.mode[i].height == srcH) {
+			gActiveID = gModes.mode[i].id;
+		}
+	}
+	if (!moved) {
+		/* The HVS scans the console's frame from now on, as for a mode (dtvModesActive). */
+		dtvConsoleBlack();
+		dtv_fbring_forget(&gRing);
+		dtv_fbdamage_break(&gDamage);
+		gRingFront = -1;
+		gLastSurface = nullptr;
+		gCursorSaveValid = false;
+	}
+	if (gUnderscanArmSeq == 0) {
+		dtvUnderscanSay("underscan", srcW, srcH, &r);
+		gUnderscanLogPending = false;
+	} else {
+		gUnderscanLogPending = true;
+	}
+	gUnderscanArmSeq++;
+	return true;
 }
 
 /* Before a frame is copied: the HVS scaled to the picture macOS drew, whatever it asked for
@@ -2525,13 +2975,24 @@ dtvModesFollow(const uint8_t *req, IOSurface *surface)
 		return;
 	}
 	memcpy(&gPictureRect, req + kSwap_Layer0Dest, sizeof(gPictureRect));
+	if (gUnderscanOn) {
+		struct dtv_rect rect = {};
+		uint64_t sw = surface->getWidth();
+		uint64_t sh = surface->getHeight();
+
+		if (dtv_modes_underscan(sw, sh, gActiveW, gActiveH, (uint32_t)gConsoleVideo.v_width,
+		    (uint32_t)gConsoleVideo.v_height, gPictureRect.x, gPictureRect.y, gPictureRect.w,
+		    gPictureRect.h, &rect) && dtvUnderscanFollow((uint32_t)sw, (uint32_t)sh, &rect)) {
+			return;
+		}
+	}
 	dtv_modes_picture(surface->getWidth(), surface->getHeight(), gPictureRect.w, gPictureRect.h,
 	    &width, &height);
 	if (!dtv_modes_fits(width, height, gConsoleVideo.v_width, gConsoleVideo.v_height)) {
 		return;
 	}
 	struct dtv_mode mode = { UINT32_MAX, (uint32_t)width, (uint32_t)height, 0 };
-	if ((mode.width == gActiveW && mode.height == gActiveH) ||
+	if ((!gUnderscanActive && mode.width == gActiveW && mode.height == gActiveH) ||
 	    (mode.width == gRefusedW && mode.height == gRefusedH)) {
 		return;
 	}
@@ -2568,7 +3029,7 @@ dtvModesSwitchGated(OSObject *owner, void *arg, void *, void *, void *)
 		IOLog("dtvfbmodes: ID %u asked while dtvfbmodes_test has the plane: refused\n", mode->id);
 		return kIOReturnBusy;
 	}
-	if (mode->id == gActiveID) {
+	if (mode->id == gActiveID && !gUnderscanActive) {
 		return kIOReturnSuccess; /* WindowServer sets the mode it finds, at its start */
 	}
 	enum dtv_hvs_scale_result result = dtvModesArm("switch", mode);
@@ -2594,13 +3055,17 @@ dtvModesTestBeginGated(OSObject *, void *arg, void *, void *, void *)
 {
 	const struct dtv_mode *mode = static_cast<const struct dtv_mode *>(arg);
 
-	if (gModesTestStop || gConsoleMap == nullptr || gActiveID != DTV_MODES_NATIVE_ID) {
+	if (gModesTestStop || gConsoleMap == nullptr || gActiveID != DTV_MODES_NATIVE_ID ||
+	    gUnderscanActive) {
 		IOLog("dtvfbmodes: test: not run: the display is stopped or not in the console's mode\n");
 		return kIOReturnNotReady;
 	}
 	if (dtvModesArm("test", mode) != DTV_HVS_SCALE_OK) {
 		return kIOReturnIOError;
 	}
+	dtv_fbring_forget(&gRing); /* frames go to the console's until the test ends */
+	dtv_fbdamage_break(&gDamage);
+	gRingFront = -1;
 	gModesTesting = true;
 	return kIOReturnSuccess;
 }
@@ -2674,10 +3139,458 @@ void
 dtvModesStop(void)
 {
 	gModesTestStop = true;
-	if (gModesOn && (gActiveID != DTV_MODES_NATIVE_ID || gModesTesting)) {
+	if (gModesOn && (gActiveID != DTV_MODES_NATIVE_ID || gModesTesting || gUnderscanActive)) {
 		(void)dtvModesArm("stop", &gModes.mode[0]);
 	}
 	gModesTesting = false;
+	dtvUnderscanReset();
+}
+
+/* --- dtvfbring: three buffers and a flip --------------------------------------------------- */
+
+/* The frame's surface let go: what dtvPresent and dtvRingGive took of it. */
+static void
+dtvRingLetGo(DtvRingFrame *frame)
+{
+	frame->desc->release();
+	frame->surface->complete();
+	frame->surface->release();
+	frame->surface = nullptr;
+}
+
+/* dtvfbdamage: the number of a frame about to be given to the ring, and what is written in its
+ * surface since the last time.  Now, not when its copy begins: a job for a later frame may be in
+ * the surface by then, and its damage would be taken with this one's and be missing from its own.
+ * The kernel counts a job from the moment it is queued, so nothing is waited for here: the frame
+ * may still be drawn, and only has to be before it is copied. */
+static uint64_t
+dtvDamageGive(IOSurface *surface, IOMemoryDescriptor *desc)
+{
+	/* (before the kernel is asked, in this order: dtv_fbdamage_give) */
+	uint32_t lockSeed = surface->getLockSeed();
+	uint32_t unlockSeed = surface->getUnlockSeed();
+	struct dtv_v3d_damage damage = {};
+	struct dtv_fbdamage_written written = {};
+	struct dtv_fbdamage_surface given = {};
+
+	if (gFbDamage == 0) {
+		return 0;
+	}
+	given.object = (uint64_t)(uintptr_t)surface;
+	given.id = surface->getSurfaceID();
+	given.width = (uint32_t)surface->getWidth();
+	given.height = (uint32_t)surface->getHeight();
+	given.stride = (uint32_t)surface->getBytesPerRow();
+	given.format = surface->getPixelFormat();
+	given.offset = surface->getBaseOffset();
+	if (dtv_v3d_take_damage(desc, &damage) == 0 && damage.known != 0) {
+		written.known = true;
+		written.rect = { damage.rect.x0, damage.rect.y0, damage.rect.x1, damage.rect.y1 };
+		written.seed = damage.seed;
+		written.seeds = damage.seeds;
+	}
+	return dtv_fbdamage_give(&gDamage, &given, lockSeed, unlockSeed, &written);
+}
+
+/* Whether a frame goes to the ring: in the console's own mode, and not under dtvfbmodes_test or
+ * dtvunderscan, whose scaled lists scan the console's frame. */
+bool
+dtvRingUsable(void)
+{
+	return gRingOn && !gModesTesting && !gUnderscanActive &&
+	    gActiveW == (uint32_t)gConsoleVideo.v_width &&
+	    gActiveH == (uint32_t)gConsoleVideo.v_height;
+}
+
+/* DtvShownSurfaces: the last surfaces the ring was given.  The Metal driver swaps these before they are drawn, and
+ * no other (dtvmetal_early).  One that is gone stays in it until as many others came: should its number go to a
+ * surface of the same program that somebody else reads, that one could be read before it is drawn. */
+static void
+dtvRingSayShown(uint32_t surfaceID)
+{
+	static uint32_t shown[kRingPast];
+
+	for (uint32_t i = 0; i < kRingPast; i++) {
+		if (shown[i] == surfaceID) {
+			return;
+		}
+	}
+	for (uint32_t i = kRingPast - 1; i > 0; i--) {
+		shown[i] = shown[i - 1];
+	}
+	shown[0] = surfaceID;
+	if (gRingService != nullptr) {
+		gRingService->setProperty("DtvShownSurfaces", shown, sizeof(shown));
+	}
+}
+
+/* A frame for the thread: retained here, prepared by the caller, let go when its copy is over. */
+void
+dtvRingGive(IOSurface *surface, IOMemoryDescriptor *desc, uint64_t offset, uint32_t stride,
+    uint32_t width, uint32_t height)
+{
+	uint64_t number = dtvDamageGive(surface, desc);
+	bool replaced = false;
+	bool wake = false;
+	uint32_t place = dtv_fbring_put(&gRing, &replaced, &wake);
+	uint32_t past = 0;
+
+	while (past < kRingPast && gRingPast[past] != surface) {
+		past++;
+	}
+	gCostRingAgain[past]++;
+	if (past == kRingPast) {
+		dtvRingSayShown(surface->getSurfaceID());
+	}
+	for (uint32_t i = kRingPast - 1; i > 0; i--) {
+		gRingPast[i] = gRingPast[i - 1];
+	}
+	gRingPast[0] = surface;
+	if (replaced) {
+		dtvRingLetGo(&gRingFrame[place]);
+		gCostRingReplaced++;
+	}
+	surface->retain();
+	desc->retain();
+	gRingFrame[place] = { surface, desc, offset, stride, width, height, mach_absolute_time(),
+	    number };
+	if (wake) {
+		thread_call_enter(gRingCall);
+	}
+}
+
+/* The panel back on the console's frame, whose pixels are the ones to see. */
+void
+dtvRingToConsole(void)
+{
+	dtv_fbring_forget(&gRing); /* one still on its way is older than those */
+	dtv_fbdamage_break(&gDamage);
+	if (gRingFront < 0) {
+		return;
+	}
+	gRingFront = -1;
+	gCursorSaveValid = false; /* its pixels are the buffer's */
+	dtvHvsRingHome();
+}
+
+/* A picture of the panel's size, a word at a time: the kernel's memcpy may fault on memory mapped
+ * write-combined or as a device's (dtvCursorErase). */
+static void
+dtvRingCopyWords(uint8_t *dst, const uint8_t *src, uint32_t stride, uint32_t width, uint32_t height)
+{
+	for (uint32_t y = 0; y < height; y++) {
+		volatile uint32_t *to = (volatile uint32_t *)(dst + (uint64_t)y * gConsoleVideo.v_rowBytes);
+		const volatile uint32_t *from = (const volatile uint32_t *)(src + (uint64_t)y * stride);
+		for (uint32_t x = 0; x < width; x++) {
+			to[x] = from[x];
+		}
+	}
+}
+
+/* No more ring: every frame goes to the console's from the next one on.  buffer: the newest whole
+ * picture, or -1; the console gets it, for WindowServer may send no other frame for minutes. */
+static void
+dtvRingGiveUp(const char *why, int error, int buffer)
+{
+	IOLog("DtvMobileFramebuffer: dtvfbring: off: %s (%d), after %u frames: the console's frame "
+	    "again\n", why, error, gRingShown);
+	gRingOn = false;
+	if (buffer >= 0) {
+		dtvRingCopyWords((uint8_t *)gConsoleMap->getAddress(), gRingBytes[buffer],
+		    (uint32_t)gConsoleVideo.v_rowBytes, (uint32_t)gConsoleVideo.v_width,
+		    (uint32_t)gConsoleVideo.v_height);
+	}
+	dtvRingToConsole();
+	gLastSurface = nullptr; /* the next frame is copied, whatever it holds */
+}
+
+/* The gate held: the next frame to copy and a buffer for it. */
+static IOReturn
+dtvRingTakeGated(OSObject *, void *arg, void *, void *, void *)
+{
+	DtvRingStep *step = static_cast<DtvRingStep *>(arg);
+	uint32_t place = 0;
+
+	if (!dtv_fbring_take(&gRing, &place)) {
+		return kIOReturnNotReady;
+	}
+	step->frame = gRingFrame[place];
+	step->buffer = gRingOn ? dtvHvsRingFree() : -1;
+	if (step->buffer >= 0 && gFbDamage != 0) {
+		step->rects = dtv_fbdamage_begin(&gDamage, (uint32_t)step->buffer, step->frame.number,
+		    step->rect);
+	}
+	return kIOReturnSuccess;
+}
+
+/* The gate held: the frame copied is shown, with the cursor where it is now. */
+static IOReturn
+dtvRingShowGated(OSObject *, void *arg, void *, void *, void *)
+{
+	DtvRingStep *step = static_cast<DtvRingStep *>(arg);
+	bool show = dtv_fbring_done(&gRing);
+
+	dtvRingLetGo(&step->frame);
+	gCostRingWaits += step->waits;
+	/* Shown or not.  A frame copied while it was drawn is not known to be there whole: the next
+	 * one in this buffer is copied whole. */
+	if (step->copied && step->drawn) {
+		dtv_fbdamage_filled(&gDamage, (uint32_t)step->buffer, step->frame.number);
+	}
+	if (!show || !dtvRingUsable()) {
+		gCostRingForgotten++;
+		return kIOReturnSuccess;
+	}
+	if (!step->copied) {
+		dtvRingGiveUp(step->buffer < 0 ? "no buffer came free" : "no copy", step->error,
+		    gRingFront);
+		return kIOReturnSuccess;
+	}
+	int before = gRingFront;
+	gRingFront = step->buffer;
+	gCursorSaveValid = false;
+	dtvCursorDraw();
+	__asm__ volatile("dsb sy" ::: "memory"); /* every pixel, before the HVS may read */
+	if (!dtvHvsRingArm((uint32_t)step->buffer)) {
+		gRingFront = before;
+		dtvRingGiveUp("the HVS runs a list that is not ours", 0, step->buffer);
+		return kIOReturnSuccess;
+	}
+	gCostRingAge += mach_absolute_time() - step->frame.givenAt;
+	gCostRingShown++;
+	gCostPixels += step->error != 0 ? (uint64_t)gDamage.width * gDamage.height
+	    : dtv_fbdamage_area(&step->rect[0]) + dtv_fbdamage_area(&step->rect[1]);
+	if (step->error == 0) {
+		gGpuPresents++;
+		gCostGpuClean += step->clean;
+		gCostGpuWait += step->wait;
+		gCostGpuCopy += step->copy;
+		gCostGpuN++;
+	}
+	if (++gRingShown == kRingBlackAfter) {
+		dtvConsoleBlack(); /* no longer scanned: what the boot left is not shown again */
+	}
+	return kIOReturnSuccess;
+}
+
+/* The processor's copy, when the GPU's failed: the bounds are dtvPresent's. */
+static bool
+dtvRingCopyByProcessor(const DtvRingFrame *frame, uint8_t *dst)
+{
+	IOMemoryMap *map = frame->desc->map(kIOMapReadOnly);
+
+	if (map == nullptr) {
+		return false;
+	}
+	dtvRingCopyWords(dst, (const uint8_t *)map->getAddress() + frame->offset, frame->stride,
+	    frame->width, frame->height);
+	map->release();
+	return true;
+}
+
+/* The GPU's copy of the frame into its buffer: of what the buffer has not, or of all of it. */
+static int
+dtvRingCopyByGpu(DtvRingStep *step, bool whole)
+{
+	const DtvRingFrame *frame = &step->frame;
+	const uint32_t flags = gRingArg == 2 ? kPresentBeside : 0;
+	struct dtv_v3d_rect part[DTV_FBDAMAGE_RECTS];
+
+	if (whole) {
+		return dtv_v3d_present_to((uint32_t)step->buffer, flags, frame->desc, frame->offset,
+		    frame->stride, frame->width, frame->height, &step->clean, &step->wait, &step->copy);
+	}
+	if (step->rects == 0) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < DTV_FBDAMAGE_RECTS; i++) {
+		part[i] = { step->rect[i].x0, step->rect[i].y0, step->rect[i].x1, step->rect[i].y1 };
+	}
+	return dtv_v3d_present_part((uint32_t)step->buffer, flags, frame->desc, frame->offset,
+	    frame->stride, frame->width, frame->height, part, DTV_FBDAMAGE_RECTS, &step->clean,
+	    &step->wait, &step->copy);
+}
+
+/* dtvfbdamage=2: whether the buffer is the frame, every pixel, before a cursor is drawn on it.  The
+ * first difference is said: 8 of them, then one by power of ten.  (A surface that is drawn again
+ * while it is compared, which WindowServer should not do, would be one too.) */
+static bool
+dtvDamageRight(const DtvRingStep *step)
+{
+	const DtvRingFrame *frame = &step->frame;
+	const struct dtv_fbdamage_rect *r = step->rect;
+	IOMemoryMap *map = frame->desc->map(kIOMapReadOnly);
+	uint32_t wrong = 0, atX = 0, atY = 0, has = 0, wants = 0;
+
+	if (map == nullptr) {
+		return true; /* (not known) */
+	}
+	for (uint32_t y = 0; y < frame->height; y++) {
+		/* a word at a time (dtvRingCopyWords); the panel shows no alpha */
+		const volatile uint32_t *to = (const volatile uint32_t *)(gRingBytes[step->buffer] +
+		    (uint64_t)y * gConsoleVideo.v_rowBytes);
+		const volatile uint32_t *from = (const volatile uint32_t *)(
+		    (const uint8_t *)map->getAddress() + frame->offset + (uint64_t)y * frame->stride);
+		for (uint32_t x = 0; x < frame->width; x++) {
+			uint32_t a = to[x], b = from[x];
+			if (((a ^ b) & 0x00ffffffu) != 0 && wrong++ == 0) {
+				atX = x;
+				atY = y;
+				has = a;
+				wants = b;
+			}
+		}
+	}
+	map->release();
+	if (wrong == 0) {
+		return true;
+	}
+	uint32_t n = ++gDamageWrong;
+	if (n <= 8 || n == 10 || n == 100 || n == 1000 || n == 10000) {
+		IOLog("DtvMobileFramebuffer: dtvfbdamage=2: frame %llu in buffer %d: %u pixels wrong, the "
+		    "first at %u,%u: %#x for %#x; copied %u,%u..%u,%u and %u,%u..%u,%u (%u in all)\n",
+		    (unsigned long long)frame->number, step->buffer, wrong, atX, atY, has, wants, r[0].x0,
+		    r[0].y0, r[0].x1, r[0].y1, r[1].x0, r[1].y0, r[1].x1, r[1].y1, n);
+	}
+	return false;
+}
+
+/* The thread: one frame after the other, until there is none. */
+static void
+dtvRingRun(thread_call_param_t param0, thread_call_param_t)
+{
+	DtvMobileFramebuffer *self = static_cast<DtvMobileFramebuffer *>(param0);
+	IOWorkLoop *loop = self->getWorkLoop();
+	DtvRingStep step = {};
+
+	while (loop->runAction(&dtvRingTakeGated, self, &step) == kIOReturnSuccess) {
+		if (step.buffer < 0 && gRingOn && step.waits < kRingWaitsMax) {
+			step.waits++; /* the HVS takes the one armed at its next frame */
+			IOSleep(1);
+			continue;
+		}
+		if (step.buffer >= 0) {
+			/* what the GPU still has to draw in it (dtvPresent); past ten seconds, as it is */
+			step.drawn = dtv_v3d_wait_surface(step.frame.desc, kRingDrawMs) == 0;
+			if (!step.drawn) {
+				uint32_t n = ++gLogRingLate;
+				if (n <= 8 || n == 100 || n == 1000 || n == 10000) {
+					IOLog("DtvMobileFramebuffer: dtvfbring: a frame was not drawn in %u "
+					    "ms, shown as it is (%u in all)\n", (uint32_t)kRingDrawMs, n);
+				}
+			}
+			step.error = dtvRingCopyByGpu(&step, gFbDamage == 0);
+			if (step.error == 0 && gFbDamage == 2 && step.drawn && !dtvDamageRight(&step)) {
+				step.error = dtvRingCopyByGpu(&step, true); /* the next copy starts right */
+			}
+			step.copied = step.error == 0 ||
+			    dtvRingCopyByProcessor(&step.frame, gRingBytes[step.buffer]);
+			if (step.error != 0) {
+				uint32_t n = ++gLogGpuFail;
+				if (n <= 8 || n == 100 || n == 1000 || n == 10000) {
+					IOLog("DtvMobileFramebuffer: dtvfbring: the GPU refused or failed "
+					    "(%d), the processor copies (%u in all)\n", step.error, n);
+				}
+			}
+		}
+		loop->runAction(&dtvRingShowGated, self, &step);
+		step = {};
+	}
+}
+
+/* The buffers, one piece each and write-combined, for the GPU to write and the HVS to scan:
+ * neither is coherent with the processor's caches (DtvHvs::makeBuffer has the reasons). */
+static const char *
+dtvRingMakeBuffers(uint64_t *phys)
+{
+	uint32_t pitch = (uint32_t)gConsoleVideo.v_rowBytes;
+	uint32_t width = (uint32_t)gConsoleVideo.v_width;
+	uint32_t height = (uint32_t)gConsoleVideo.v_height;
+	mach_vm_size_t bytes = round_page((mach_vm_size_t)pitch * height);
+
+	for (uint32_t i = 0; i < kRingBuffers; i++) {
+		IOByteCount length = 0;
+		IOMemoryMap *map = nullptr; /* kept, like the buffer */
+
+		gRingMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
+		    kIOMemoryHostPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
+		    bytes, (mach_vm_address_t)0xffffffffull);
+		if (gRingMemory[i] == nullptr) {
+			return "no memory for a buffer";
+		}
+		phys[i] = gRingMemory[i]->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+		map = gRingMemory[i]->map(kIOMapWriteCombineCache);
+		if (phys[i] == 0 || map == nullptr || length < bytes) {
+			return "a buffer is not one piece";
+		}
+		gRingBytes[i] = (uint8_t *)map->getAddress();
+		for (mach_vm_size_t word = 0; word < bytes / 4; word++) {
+			((volatile uint32_t *)gRingBytes[i])[word] = 0;
+		}
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (uint32_t i = 0; i < kRingBuffers; i++) {
+		if (dtv_v3d_present_target(i, gRingMemory[i], pitch, width, height) != 0) {
+			return "the GPU does not take a buffer";
+		}
+	}
+	return nullptr;
+}
+
+/* In start_hardware.  A panic does nothing of it: the kernel writes no text on the console's frame
+ * once WindowServer draws, so the last picture stays, as without the ring (m27-hw-167). */
+void
+dtvRingStart(DtvMobileFramebuffer *self)
+{
+	uint64_t phys[kRingBuffers] = {};
+	const char *why = nullptr;
+
+	if (!PE_parse_boot_argn("dtvfbring", &gRingArg, sizeof(gRingArg)) || gRingArg < 1 ||
+	    gRingArg > 2 || gRingOn) {
+		return;
+	}
+	if (!PE_parse_boot_argn("dtvfbdamage", &gFbDamage, sizeof(gFbDamage)) || gFbDamage > 2) {
+		gFbDamage = 0;
+	}
+	dtv_fbdamage_init(&gDamage, (uint32_t)gConsoleVideo.v_width, (uint32_t)gConsoleVideo.v_height);
+	if (gFbGpu == 0 || !gHaveConsole || gConsoleMap == nullptr) {
+		why = "it needs dtvfbgpu=1 and the console's frame";
+	} else if (gRingCall == nullptr &&
+	    (gRingCall = thread_call_allocate(&dtvRingRun, self)) == nullptr) {
+		why = "no thread";
+	} else if (gRingMemory[0] != nullptr) {
+		why = "its buffers were made once already"; /* the GPU keeps them for good */
+	} else {
+		why = dtvRingMakeBuffers(phys);
+	}
+	if (why == nullptr) {
+		why = dtvHvsRingSet((uint64_t)(gConsoleVideo.v_baseAddr & ~0xfffULL),
+		    (uint32_t)gConsoleVideo.v_rowBytes, phys, kRingBuffers);
+	}
+	if (why != nullptr) {
+		gFbDamage = 0;
+		IOLog("DtvMobileFramebuffer: dtvfbring=%u: off: %s\n", gRingArg, why);
+		return;
+	}
+	gRingService = self;
+	gRingOn = true;
+	IOLog("DtvMobileFramebuffer: dtvfbring=%u: frames are copied to three buffers in turn (%#llx "
+	    "%#llx %#llx) and flipped to%s\n", gRingArg, phys[0], phys[1], phys[2],
+	    gRingArg == 2 ? ", beside the GPU's jobs" : "");
+	if (gFbDamage != 0) {
+		IOLog("DtvMobileFramebuffer: dtvfbdamage=%u: only what changed is copied%s\n", gFbDamage,
+		    gFbDamage == 2 ? ", and each buffer compared with its frame (slow)" : "");
+	}
+}
+
+/* The display stops (the gate held): the thread, which may wait for the gate now, finds no ring and
+ * lets its frames go.  The buffers stay: the GPU knows them for good. */
+void
+dtvRingStop(void)
+{
+	gRingOn = false;
+	dtvRingToConsole();
 }
 
 /* --- the nine pure slots ------------------------------------------------------------------ */

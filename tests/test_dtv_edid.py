@@ -75,10 +75,12 @@ EXPECTED_SCENARIOS = [
     "test_read_caps_and_refuses",
     "test_read_stops_on_a_firmware_error",
     "test_display_count_and_settings",
+    "test_identity_and_text_descriptors",
+    "test_chromaticity_usability",
 ]
 
 # Checks the suite runs today: it may only grow.
-MIN_CHECKS = 451
+MIN_CHECKS = 510
 
 
 def compiler() -> str:

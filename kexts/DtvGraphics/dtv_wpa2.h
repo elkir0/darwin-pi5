@@ -41,6 +41,10 @@
  *        counter strictly increasing across the handshakes (M/; kept); the key ids of ours, so
  *        that a retransmitted M3 is answered without installing again (M/ installs on every
  *        M3); the MICs compared in constant time.
+ *   M/   Project Malum, commit 0f63300, malum-kext/wifi_native_wpa2.hpp, MIT: after M4 is handed
+ *        to the radio, the new keys wait 150 ms (DTV_WPA2_KEY_DELAY_US) so M4 leaves unencrypted;
+ *        a repeated M3 during the wait sends M4 again and starts the wait over, 600 ms in all at
+ *        most (ours), and a disconnect or new join wipes the pending keys.
  */
 
 #ifndef DTV_WPA2_H
@@ -65,6 +69,8 @@ extern "C" {
 #define DTV_WPA2_EAPOL_MAX 512u  /* an EAPOL-Key frame larger than this is refused unread (M/ "eapol_bytes > 512") */
 #define DTV_WPA2_REPLY_MAX (14u + 4u + 95u + DTV_WPA2_RSN_IE_MAX) /* M/ kMaxReplyBytes = 14+4+95+kRsnIeMax */
 #define DTV_WPA2_KDE_MAX 256u    /* the unwrapped key data at most (M/ aes_key_unwrap cipher_len > 256 refused) */
+#define DTV_WPA2_KEY_DELAY_US 150000u /* M/0f63300 kKeyDelayUs: keys wait 150 ms so M4 leaves in the clear */
+#define DTV_WPA2_KEY_WAIT_MAX_US 600000u /* and no longer than this after the first M4 (ours) */
 
 /* The frame: an Ethernet frame (IEEE 802.3), type EAPOL (0x888e), then the EAPOL header and the
  * EAPOL-Key body (IEEE 802.11-2020 Table 12-6; the offsets are M/ build_eapol_reply). */
@@ -176,6 +182,20 @@ struct dtv_wpa2_result {
 	uint8_t eapol_version;	    /* the EAPOL version the authenticator used, answered in kind */
 };
 
+/* Keys released by dtv_wpa2_keys_tick() once DTV_WPA2_KEY_DELAY_US has elapsed after M4 was
+ * handed to the radio (Project Malum, commit 0f63300, MIT).  Wiped by the caller once consumed
+ * (dtv_wpa2_keys_wipe). */
+struct dtv_wpa2_keys {
+	bool have_tk;
+	bool have_gtk;
+	uint8_t tk[DTV_WPA2_KEY_BYTES];
+	uint8_t gtk[DTV_WPA2_KEY_BYTES];
+	uint8_t rsc[DTV_WPA2_REPLAY_BYTES];
+	uint8_t key_index;
+	uint8_t gtk_id;
+	uint8_t gtk_index;
+};
+
 /* The state; the caller allocates it and zeroes it before dtv_wpa2_init(). */
 struct dtv_wpa2 {
 	const struct dtv_wpa2_ops *ops;
@@ -203,6 +223,24 @@ struct dtv_wpa2 {
 	uint8_t rsn_ie[DTV_WPA2_RSN_IE_MAX]; /* ours, of the association request: M2 carries it */
 	uint16_t beacon_ie_len;
 	uint8_t beacon_ie[DTV_WPA2_RSN_IE_MAX]; /* the access point's: M3 must carry the same */
+	/* Delayed key installation after M4 leaves (Project Malum, commit 0f63300, MIT): the
+	 * core holds the deadline and staged keys; the shell's tick releases them at
+	 * keys_deadline_us so there is no sleep in the core. */
+	bool keys_pending;
+	uint64_t keys_started_us; /* the first M4 */
+	uint64_t keys_deadline_us;
+	uint8_t pending_tk[DTV_WPA2_KEY_BYTES];
+	uint8_t pending_gtk[DTV_WPA2_KEY_BYTES];
+	uint8_t pending_rsc[DTV_WPA2_REPLAY_BYTES];
+	uint8_t pending_key_index;
+	uint8_t pending_gtk_id;
+	uint8_t pending_gtk_index;
+	bool pending_have_gtk;
+	/* Keys already installed in the radio: never installed a second time (KRACK). */
+	bool tk_installed;
+	uint8_t installed_tk[DTV_WPA2_KEY_BYTES];
+	bool gtk_installed;
+	uint8_t installed_gtk[DTV_WPA2_KEY_BYTES];
 };
 
 /* ---- The API ------------------------------------------------------------------------------------
@@ -242,6 +280,41 @@ void dtv_wpa2_reset(struct dtv_wpa2 *s);
 
 /* Wipes a result: the caller's duty once it has sent the reply and installed the key. */
 void dtv_wpa2_result_wipe(struct dtv_wpa2_result *r);
+
+/*
+ * Stages the keys of a DTV_WPA2_INSTALL_PAIRWISE result to be installed DTV_WPA2_KEY_DELAY_US
+ * after now_us, when M4 has been handed to the radio (Project Malum, commit 0f63300, MIT).
+ * Never schedules a pairwise key already installed (KRACK).  Returns true when keys are waiting
+ * to be installed.
+ */
+bool dtv_wpa2_schedule_keys(struct dtv_wpa2 *s, const struct dtv_wpa2_result *r, uint64_t now_us);
+
+/*
+ * M4 was handed to the radio again, for an M3 that came again: the keys that wait, if any, wait
+ * DTV_WPA2_KEY_DELAY_US from now, and DTV_WPA2_KEY_WAIT_MAX_US from the first M4 at most.  An
+ * access point that lost the first M4 asks again after 100 ms: without this the second would
+ * have only 50 ms to leave.
+ */
+void dtv_wpa2_keys_again(struct dtv_wpa2 *s, uint64_t now_us);
+
+/*
+ * Called by the shell's tick at now_us: when keys are waiting and their deadline has come,
+ * copies the keys to install into *out, marks them installed, wipes the staging
+ * state, and returns true.  Returns false before the deadline or when nothing waits.
+ */
+bool dtv_wpa2_keys_tick(struct dtv_wpa2 *s, uint64_t now_us, struct dtv_wpa2_keys *out);
+
+/* Records a group key installed directly (from G1), so it is never installed a second time. */
+void dtv_wpa2_note_gtk_installed(struct dtv_wpa2 *s, const uint8_t gtk[DTV_WPA2_KEY_BYTES]);
+
+/* Whether keys are staged and waiting for their deadline. */
+bool dtv_wpa2_keys_pending(const struct dtv_wpa2 *s);
+
+/* The microsecond deadline at which pending keys become due (0 when none wait). */
+uint64_t dtv_wpa2_keys_deadline(const struct dtv_wpa2 *s);
+
+/* Wipes a dtv_wpa2_keys struct after the caller has installed its keys. */
+void dtv_wpa2_keys_wipe(struct dtv_wpa2_keys *k);
 
 /* Whether the supplicant holds a PMK (the handshakes may run). */
 bool dtv_wpa2_armed(const struct dtv_wpa2 *s);

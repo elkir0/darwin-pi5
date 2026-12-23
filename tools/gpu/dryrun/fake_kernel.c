@@ -15,6 +15,9 @@
  * or writes it too early stops the program, with a line that names the BO. A job does not say
  * which it only reads, and the processor may read those too: rwa_dryrun_only_read() does.
  *
+ * DTV_FAKE_DAMAGE=1 makes it a kernel that wants to know what a job writes in the surfaces it
+ * names (dtvfbdamage): fake_kernel.h, rwa_dryrun_surface_written().
+ *
  * SPDX-License-Identifier: MIT
  */
 
@@ -81,8 +84,10 @@ struct fake_bo {
 
 /* The one IOSurface the dry-run bench can import: a 1920x1080 BGRA frame, the
  * size of the loader's. Any other ID is refused with kIOReturnNotFound, as the
- * board's kernel refuses a surface its kext cannot look up. */
-#define FAKE_SURFACE_ID 42u
+ * board's kernel refuses a surface its kext cannot look up. (The IDs of a Mac's
+ * own surfaces are small and used again: 42 was one of a test's, now and then,
+ * and the bench then took a surface that the test had not given.) */
+#define FAKE_SURFACE_ID 0xdf000001u
 #define FAKE_SURFACE_WIDTH 1920u
 #define FAKE_SURFACE_HEIGHT 1080u
 #define FAKE_SURFACE_SIZE (1920ull * 1080ull * 4ull)
@@ -98,6 +103,10 @@ struct fake_surface {
 	/* the kernel's: struct dtv_v3d_import */
 	uint32_t known_seed;
 	bool cpu_dirty, job_since;
+	/* what the jobs said that they write (DTV_FAKE_DAMAGE), as rwa_dryrun_surface_written() */
+	int written;
+	uint32_t rect[4];
+	uint32_t own_seed;
 };
 static struct fake_surface g_surfaces[16];
 static unsigned g_surface_count, g_imports, g_surface_jobs;
@@ -127,6 +136,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_changed = PTHREAD_COND_INITIALIZER;
 
 static int g_queue;	  /* DTV_FAKE_QUEUE */
+static bool g_damage;	  /* DTV_FAKE_DAMAGE: the kernel is told what a job writes */
 static bool g_reads_free; /* DTV_FAKE_READS: the processor may read what a job uses */
 static uint32_t g_seed;
 static struct fake_job g_jobs[FAKE_QUEUE_JOBS]; /* job seq is at seq % FAKE_QUEUE_JOBS */
@@ -243,6 +253,30 @@ unsigned rwa_dryrun_surface_jobs(void)
 	return __atomic_load_n(&g_surface_jobs, __ATOMIC_RELAXED);
 }
 
+int rwa_dryrun_surface_written(unsigned id, unsigned rect[4])
+{
+	int written = 0;
+
+	pthread_mutex_lock(&g_lock);
+	struct fake_surface *s = find_surface(id);
+	if (s) {
+		written = s->written;
+		memcpy(rect, s->rect, sizeof(s->rect));
+		s->written = 0;
+	}
+	pthread_mutex_unlock(&g_lock);
+	return written;
+}
+
+unsigned rwa_dryrun_surface_seed(unsigned id)
+{
+	pthread_mutex_lock(&g_lock);
+	const struct fake_surface *s = find_surface(id);
+	unsigned seed = s ? s->own_seed : 0;
+	pthread_mutex_unlock(&g_lock);
+	return seed;
+}
+
 static struct fake_bo *find_bo(uint32_t handle)
 {
 	if (handle == 0 || handle > g_bo_count || !g_bos[handle - 1u].alive)
@@ -268,6 +302,10 @@ static int32_t get_param(struct drm_v3d_get_param *param)
 {
 	if (param->pad != 0)
 		return kIOReturnBadArgument;
+	if (param->param == DTV_V3D_PARAM_DAMAGE && g_damage) {
+		param->value = 1;
+		return kIOReturnSuccess;
+	}
 	for (size_t i = 0; i < sizeof(g_params) / sizeof(g_params[0]); i++) {
 		if (g_params[i].param == param->param) {
 			param->value = g_params[i].value;
@@ -451,10 +489,70 @@ static void surfaces_after(const uint32_t *handles, uint32_t count, bool failed)
 	}
 }
 
+/*
+ * What a job writes in the surfaces that it names: anywhere, or what its extension claims, which
+ * is held to more here than in the kernel: every claim is of a BO of the job, once, every surface
+ * has one, and a rectangle lies in its rows and in the BO.
+ */
+static int32_t surfaces_written(const uint32_t *handles, uint32_t count, uint32_t flags,
+				uint64_t extension)
+{
+	const struct dtv_v3d_damage_ext *ext = NULL;
+
+	if (flags & DRM_V3D_SUBMIT_EXTENSION) {
+		ext = (const struct dtv_v3d_damage_ext *)(uintptr_t)extension;
+		if (!g_damage || !ext)
+			return fault("it has an extension, which the board's kernel refuses");
+		if (ext->next != 0 || ext->id != DTV_V3D_EXT_ID_DAMAGE || ext->flags != 0 ||
+		    ext->pad != 0 || ext->count > DTV_V3D_DAMAGE_CLAIMS_MAX)
+			return fault("its extension %#x is not as the kernel takes it", ext->id);
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		struct fake_surface *s = find_surface(g_bos[handles[i] - 1u].surface_id);
+		const struct dtv_v3d_damage_claim *claims =
+		    ext ? (const struct dtv_v3d_damage_claim *)(uintptr_t)ext->claims : NULL;
+		const struct dtv_v3d_damage_claim *claim = NULL;
+
+		for (uint32_t c = 0; ext && c < ext->count; c++) {
+			if (claims[c].handle == handles[i] && claim)
+				return fault("it claims BO %u twice", handles[i]);
+			if (claims[c].handle == handles[i])
+				claim = &claims[c];
+		}
+		if (!s)
+			continue;
+		if (ext && !claim)
+			return fault("it says nothing of surface %u", s->id);
+		if (!claim || claim->writes == DTV_V3D_WRITES_EVERYWHERE) {
+			s->written = 2;
+			continue;
+		}
+		if (claim->writes == DTV_V3D_WRITES_NOTHING)
+			continue;
+		if (claim->x0 >= claim->x1 || claim->y0 >= claim->y1 || claim->x1 > claim->stride ||
+		    claim->offset + (uint64_t)claim->y1 * claim->stride > s->size)
+			return fault("its rectangle of surface %u is not in it", s->id);
+		if (s->written == 0) {
+			memcpy(s->rect, (uint32_t[4]){claim->x0, claim->y0, claim->x1, claim->y1},
+			       sizeof(s->rect));
+			s->written = 1;
+			continue;
+		}
+		s->rect[0] = claim->x0 < s->rect[0] ? claim->x0 : s->rect[0];
+		s->rect[1] = claim->y0 < s->rect[1] ? claim->y0 : s->rect[1];
+		s->rect[2] = claim->x1 > s->rect[2] ? claim->x1 : s->rect[2];
+		s->rect[3] = claim->y1 > s->rect[3] ? claim->y1 : s->rect[3];
+	}
+	return kIOReturnSuccess;
+}
+
 static int32_t submit_cl(const struct drm_v3d_submit_cl *job)
 {
 	int32_t kr = check_handles(job->bo_handles, job->bo_handle_count);
 
+	if (kr == kIOReturnSuccess)
+		kr = surfaces_written((const uint32_t *)(uintptr_t)job->bo_handles,
+				      job->bo_handle_count, job->flags, job->extensions);
 	if (kr != kIOReturnSuccess)
 		return kr;
 	if (job->rcl_start == job->rcl_end)
@@ -699,6 +797,16 @@ static int32_t call_method_locked(uint32_t selector, const uint64_t *input, uint
 		in_size =
 		    selector == DTV_V3D_SEL_SUBMIT_CL_QUEUED ? sizeof(arg.cl) : sizeof(arg.csd);
 		break;
+	case DTV_V3D_SEL_SURFACE_SEED: {
+		struct fake_surface *s =
+		    input && input_cnt == 2 ? find_surface((uint32_t)input[0]) : NULL;
+		if (!g_damage)
+			return kIOReturnUnsupported;
+		if (!s)
+			return kIOReturnNotFound;
+		s->own_seed = (uint32_t)input[1];
+		return kIOReturnSuccess;
+	}
 	case DTV_V3D_SEL_WAIT_SEQ:
 		if (!g_queue)
 			return kIOReturnUnsupported;
@@ -761,6 +869,9 @@ static int32_t call_method_locked(uint32_t selector, const uint64_t *input, uint
 		break;
 	case DTV_V3D_SEL_SUBMIT_CSD:
 		kr = check_handles(arg.csd.bo_handles, arg.csd.bo_handle_count);
+		if (kr == kIOReturnSuccess)
+			kr = surfaces_written((const uint32_t *)(uintptr_t)arg.csd.bo_handles,
+					      arg.csd.bo_handle_count, 0, 0);
 		break;
 	case DTV_V3D_SEL_SUBMIT_CL_QUEUED:
 		kr = submit_cl(&arg.cl);
@@ -769,6 +880,9 @@ static int32_t call_method_locked(uint32_t selector, const uint64_t *input, uint
 		break;
 	case DTV_V3D_SEL_SUBMIT_CSD_QUEUED:
 		kr = check_handles(arg.csd.bo_handles, arg.csd.bo_handle_count);
+		if (kr == kIOReturnSuccess)
+			kr = surfaces_written((const uint32_t *)(uintptr_t)arg.csd.bo_handles,
+					      arg.csd.bo_handle_count, 0, 0);
 		if (kr == kIOReturnSuccess)
 			kr = queue_job_locked(arg.csd.bo_handles, arg.csd.bo_handle_count, output);
 		break;
@@ -848,6 +962,8 @@ __attribute__((constructor)) static void install_fake_kernel(void)
 {
 	const char *queue = getenv("DTV_FAKE_QUEUE"), *seed = getenv("DTV_FAKE_SEED");
 	g_reads_free = getenv("DTV_FAKE_READS") != NULL;
+	const char *damage = getenv("DTV_FAKE_DAMAGE");
+	g_damage = damage && atoi(damage) != 0;
 
 	g_queue = queue ? atoi(queue) : 0;
 	g_seed = seed ? (uint32_t)strtoul(seed, NULL, 0) : 1u;

@@ -12,6 +12,8 @@
  *
  *   metal_queue_host FILE.metallib bytes          the bytes the processor touches inside a run
  *   metal_queue_host FILE.metallib swap           a frame as WindowServer ends it
+ *   metal_queue_host FILE.metallib early          ... and dtvmetal_early=1: which frames leave before
+ *                                                 they are drawn
  *   metal_queue_host FILE.metallib fence          dtvmetal_fence=1: who waits for what, and errors
  *   metal_queue_host FILE.metallib commit         ... and what -commit itself waits for
  *   metal_queue_host FILE.metallib gpuout         dtvmetal_gpuout=1: the GPU writes the surfaces
@@ -44,6 +46,35 @@ static int test_sysctlbyname(const char *name, void *old, size_t *size, void *ne
 	return 0;
 }
 
+/* The framebuffer's service and the surfaces it says it was given (DtvShownSurfaces). */
+#include <IOKit/IOKitLib.h>
+static uint32_t shown_surfaces[4];
+static unsigned shown_asked;
+
+static io_service_t test_matching(mach_port_t port, CFDictionaryRef match)
+{
+	CFTypeRef name = CFDictionaryGetValue(match, CFSTR("IOProviderClass"));
+	bool ours = name != NULL && CFEqual(name, CFSTR("DtvMobileFramebuffer"));
+
+	if (ours) {
+		CFRelease(match);
+		return (io_service_t)1;
+	}
+	return IOServiceGetMatchingService(port, match);
+}
+
+static CFTypeRef test_property(io_registry_entry_t entry, CFStringRef key, CFAllocatorRef allocator,
+			       IOOptionBits options)
+{
+	if (entry != (io_registry_entry_t)1) {
+		return IORegistryEntryCreateCFProperty(entry, key, allocator, options);
+	}
+	shown_asked++;
+	return CFEqual(key, CFSTR("DtvShownSurfaces"))
+		   ? CFDataCreate(allocator, (const UInt8 *)shown_surfaces, sizeof(shown_surfaces))
+		   : NULL;
+}
+
 /* The GPU's end held back: rwa_fence_wait returns only while the gate is open. */
 struct rwa_fence;
 static int (*real_fence_wait)(struct rwa_fence *, char *, size_t);
@@ -59,6 +90,7 @@ static void (^meanwhile)(void);
 static int meanwhile_waits; /* waits still to come before it; 0: at the order */
 static int (*real_finish)(struct rwa_device *, char *, size_t);
 static int (*real_copy_out)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
+static int (*real_copy_out_changed)(struct rwa_texture *, struct rwa_texture *, char *, size_t);
 
 static void a_wait(void)
 {
@@ -74,16 +106,25 @@ static int watched_finish(struct rwa_device *of, char *why, size_t size)
 	return real_finish(of, why, size);
 }
 
-static int watched_copy_out(struct rwa_texture *from, struct rwa_texture *to, char *why,
-			    size_t size)
+static int somebody_else(int rc)
 {
-	int rc = real_copy_out(from, to, why, size);
-
 	if (meanwhile != NULL && meanwhile_waits == 0) {
 		meanwhile();
 		meanwhile = NULL;
 	}
 	return rc;
+}
+
+static int watched_copy_out(struct rwa_texture *from, struct rwa_texture *to, char *why,
+			    size_t size)
+{
+	return somebody_else(real_copy_out(from, to, why, size));
+}
+
+static int watched_copy_out_changed(struct rwa_texture *from, struct rwa_texture *to, char *why,
+				    size_t size)
+{
+	return somebody_else(real_copy_out_changed(from, to, why, size));
 }
 
 static int gated_fence_wait(struct rwa_fence *fence, char *why, size_t size)
@@ -130,6 +171,10 @@ static void *test_dlsym(void *handle, const char *name)
 		*(void **)&real_copy_out = dlsym(handle, name);
 		return real_copy_out != NULL ? (void *)watched_copy_out : NULL;
 	}
+	if (strcmp(name, "rwa_texture_copy_out_changed") == 0) {
+		*(void **)&real_copy_out_changed = dlsym(handle, name);
+		return real_copy_out_changed != NULL ? (void *)watched_copy_out_changed : NULL;
+	}
 	if (strcmp(name, "rwa_reading_create") == 0 && getenv("TEST_NO_READING") != NULL) {
 		return (void *)no_reading;
 	}
@@ -138,8 +183,12 @@ static void *test_dlsym(void *handle, const char *name)
 
 #define sysctlbyname test_sysctlbyname
 #define dlsym test_dlsym
+#define IOServiceGetMatchingService test_matching
+#define IORegistryEntryCreateCFProperty test_property
 #define DTV_AIR_LIBRARY getenv("TEST_AIR_LIBRARY")
 #include "DtvMetalDevice.m"
+#undef IORegistryEntryCreateCFProperty
+#undef IOServiceGetMatchingService
 #undef sysctlbyname
 #undef dlsym
 
@@ -165,6 +214,7 @@ static struct {
 			unsigned char);
 	void (*wrote)(unsigned);
 	unsigned (*held)(void), (*imports)(void), (*surface_jobs)(void);
+	unsigned (*surface_seed)(unsigned);
 } fake;
 
 static void check(BOOL ok, const char *what)
@@ -392,6 +442,107 @@ static void check_swap(void)
 	       waits);
 	check(late == 0, "a frame is in its surface when it is swapped");
 	CFRelease(surface);
+}
+
+/*
+ * dtvmetal_early=1: the call returns with the GPU still drawing when all the buffer leaves behind is in
+ * surfaces the display takes, and lasts until the end for any other. `early`: what the arguments ask.
+ */
+static uint32_t held_seed; /* the surface's seed when the call returned or was given up on ... */
+static uint32_t held_told; /* and the one the kernel was told last */
+static BOOL held_use;	   /* ... and whether it was in use */
+
+static BOOL leaves_early(id<MTLCommandBuffer> work, IOSurfaceRef seen)
+{
+	__block BOOL back = NO;
+	dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+
+	gate(true);
+	dispatch_async(dispatch_get_global_queue(0, 0), ^{
+	  (void)[(id<WindowServerFlush>)work commitAndWaitUntilSubmitted];
+	  dispatch_semaphore_signal(returned);
+	});
+	back = dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 300000000)) == 0;
+	held_seed = IOSurfaceGetSeed(seen);
+	held_told = fake.surface_seed != NULL ? fake.surface_seed(IOSurfaceGetID(seen)) : 0;
+	held_use = IOSurfaceIsInUse(seen);
+	gate(false);
+	if (!back) {
+		dispatch_semaphore_wait(returned, DISPATCH_TIME_FOREVER);
+	}
+	return back;
+}
+
+static IOSurfaceRef surface(void);
+static id<MTLTexture> over(IOSurfaceRef s);
+static void recolor(IOSurfaceRef s, uint8_t color);
+
+/* a buffer that clears one texture, or two */
+static id<MTLCommandBuffer> frame_of(id<MTLTexture> one, id<MTLTexture> two)
+{
+	id<MTLCommandBuffer> work = [queue commandBuffer];
+
+	for (int i = 0; i < (two != nil ? 2 : 1); i++) {
+		MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+
+		pass.colorAttachments[0].texture = i == 0 ? one : two;
+		pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+		pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+		[[work renderCommandEncoderWithDescriptor:pass] endEncoding];
+	}
+	return work;
+}
+
+static void check_early(BOOL early)
+{
+	IOSurfaceRef screen = surface(), capture = surface();
+	id<MTLTexture> front = over(screen), copy = over(capture);
+	id<MTLCommandBuffer> work;
+
+	recolor(screen, 1);
+	recolor(capture, 2);
+	work = frame_of(front, nil);
+	check(!leaves_early(work, screen), "a surface the display was never given is waited for");
+	check(work.status == MTLCommandBufferStatusCompleted, "to the end");
+	shown_surfaces[2] = IOSurfaceGetID(screen);
+	work = frame_of(front, nil);
+	check(leaves_early(work, screen) == early, "one it was given is swapped while the GPU draws");
+	check(done(work), "and is drawn");
+	check(leaves_early(frame_of(front, nil), screen) == early, "again, and nobody asks the display again");
+	check(shown_asked == (early ? 2 : 0), "(asked once more after a no, never after a yes)");
+	check(!leaves_early(frame_of(copy, nil), capture), "a capture is waited for");
+	check(!leaves_early(frame_of(front, copy), screen), "with a frame of the screen beside it too");
+
+	/* the seed, by which the display knows a frame it has already */
+	uint32_t before = IOSurfaceGetSeed(screen);
+
+	work = frame_of(front, nil);
+	held_told = 0;
+	(void)leaves_early(work, screen);
+	const char *damage = getenv("DTV_FAKE_DAMAGE");
+	const BOOL follows = damage != NULL && strcmp(damage, "1") == 0;
+	check(!early || !follows || held_told == held_seed, "the kernel is told of the first move");
+	check((held_seed != before) == early && held_use,
+	      "the seed has moved when the frame is swapped, and the surface is in use");
+	check(done(work), "the frame ends");
+	usleep(20000);
+	check(IOSurfaceGetSeed(screen) != held_seed && !IOSurfaceIsInUse(screen),
+	      "and the seed has moved again");
+	check(!follows || fake.surface_seed(IOSurfaceGetID(screen)) == IOSurfaceGetSeed(screen),
+	      "and the kernel is told of that too");
+
+	/* two frames under way over two surfaces, as the display has them */
+	shown_surfaces[1] = IOSurfaceGetID(capture);
+	id<MTLTexture> back = over(capture);
+	unsigned gone = 0;
+
+	for (int n = 0; n < 40; n++) {
+		work = frame_of(n % 2 ? front : back, nil);
+		gone += [(id<WindowServerFlush>)work commitAndWaitUntilSubmitted];
+	}
+	check(gone == 40 && done(work), "forty frames in a row end");
+	CFRelease(screen);
+	CFRelease(capture);
 }
 
 /* ---- dtvmetal_fence ----------------------------------------------------------------------------
@@ -1022,7 +1173,13 @@ static void check_gpuout(void)
 
 		check(work.status == MTLCommandBufferStatusCompleted && shows(s, BY_GPU),
 		      "the GPU writes the surface, and the processor does not");
-		check(IOSurfaceGetSeed(s) != seed && !IOSurfaceIsInUse(s), "the seed says so");
+		/* (and a kernel that follows what is written is told that this move is the driver's) */
+		const char *damage = getenv("DTV_FAKE_DAMAGE");
+		const BOOL follows = damage != NULL && strcmp(damage, "1") == 0;
+		check(IOSurfaceGetSeed(s) != seed && !IOSurfaceIsInUse(s) &&
+			  (fake.surface_seed == NULL ||
+			   fake.surface_seed(IOSurfaceGetID(s)) == (follows ? IOSurfaceGetSeed(s) : 0)),
+		      "the seed says so");
 		check(fake.surface_jobs() == 1 && fake.held() == 1, "with one job");
 		imports = fake.imports();
 		(void)draw_once(a, from);
@@ -1049,6 +1206,37 @@ static void check_gpuout(void)
 		      "two over one surface are not ordered");
 	}
 	check(fake.held() == 0, "the textures gone, the surface is given back");
+
+	/* a frame that comes late: nobody has written the surface since the GPU's copy, so it is not taken
+	 * in again. (The fake GPU leaves BY_GPU in the surface, which would show in the texture.) */
+	@autoreleasepool {
+		MTLTextureDescriptor *shape = [MTLTextureDescriptor
+		    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+						 width:WIDTH
+						height:HEIGHT
+					     mipmapped:NO];
+		shape.usage = MTLTextureUsageRenderTarget;
+		id<MTLTexture> a = over(s);
+		/* a draw that reads `a` is a look at its surface */
+		id<MTLTexture> look = [[device newTextureWithDescriptor:shape] autorelease];
+
+		write_all(s, 0x33);
+		(void)draw_once(a, from);
+		usleep(120000);
+		(void)draw_once(look, a);
+		check(texture_holds(a, 0x33) && shows(s, BY_GPU),
+		      "what only the GPU wrote is not taken in again");
+		memset(IOSurfaceGetBaseAddress(s), 0x46, IOSurfaceGetBytesPerRow(s) * HEIGHT);
+		fake.wrote(IOSurfaceGetID(s));
+		usleep(120000);
+		(void)draw_once(look, a);
+		check(texture_holds(a, 0x46), "a write without a lock is found by the next look");
+		write_all(s, 0x33);
+		(void)draw_once(a, from);
+		write_all(s, 0x47);
+		(void)draw_once(look, a);
+		check(texture_holds(a, 0x47), "and one with a lock at once");
+	}
 
 	/* memory that may be taken away, and back */
 	@autoreleasepool {
@@ -1158,6 +1346,9 @@ int main(int argc, char **argv)
 	if (argc < 3) {
 		return 2;
 	}
+	if (strcmp(argv[2], "early") == 0) {
+		setprogname("WindowServer"); /* the only program the argument is for */
+	}
 	@autoreleasepool {
 		NSError *error = nil;
 
@@ -1176,6 +1367,7 @@ int main(int argc, char **argv)
 		*(void **)&fake.held = dlsym(mesa.handle, "rwa_dryrun_surfaces_held");
 		*(void **)&fake.imports = dlsym(mesa.handle, "rwa_dryrun_imports");
 		*(void **)&fake.surface_jobs = dlsym(mesa.handle, "rwa_dryrun_surface_jobs");
+		*(void **)&fake.surface_seed = dlsym(mesa.handle, "rwa_dryrun_surface_seed");
 		id<MTLLibrary> library =
 		    [device newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
 
@@ -1203,6 +1395,8 @@ int main(int argc, char **argv)
 			check_fence();
 		} else if (strcmp(argv[2], "swap") == 0) {
 			check_swap();
+		} else if (strcmp(argv[2], "early") == 0) {
+			check_early(strstr(getenv("TEST_BOOT_ARGS"), "dtvmetal_early=1") != NULL);
 		} else if (strcmp(argv[2], "commit") == 0) {
 			check_commit();
 		} else if (strcmp(argv[2], "gpuout") == 0) {

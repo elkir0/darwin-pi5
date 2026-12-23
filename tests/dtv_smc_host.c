@@ -229,7 +229,8 @@ static void test_enumerate_like_the_daemon(void)
 	uint8_t result = 0u;
 	bool ended = false;
 
-	CHECK(DTV_SMC_RESULT_NO_KEY == 0xb8u); /* the byte libSMC turns into -4, not Malum's 0x84 */
+	CHECK(DTV_SMC_RESULT_PAST_END == 0xb8u); /* the byte libSMC turns into -4 */
+	CHECK(DTV_SMC_RESULT_NO_KEY == 0x84u);   /* what a Mac says of a key it does not have */
 
 	fake_reset(&f, &s);
 	for (i = 0u; i < 64u; i++) {

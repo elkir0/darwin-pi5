@@ -197,6 +197,9 @@ for pair in \
     DtvPowerButton:IOHIDDevice \
     DtvUSBHIDPointer:IOHIDEventDriver \
     DtvFan:IOService \
+    DtvHardwareReset:IOService \
+    DtvHevc:IOService \
+    DtvHevcUserClient:IOUserClient \
     DtvClock:IOService \
     DtvSysInfo:IOService \
     DtvEdid:IOService \

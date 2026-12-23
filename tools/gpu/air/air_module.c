@@ -1652,8 +1652,9 @@ read_instruction(struct reader *r, const struct air_bs_entry *e, struct air_bloc
       if (!in->target_ids)
          return fail(r, "no memory for a phi of %u incoming values", n);
       for (unsigned i = 0; i < n; i++) {
-         int64_t rel = decode_signed(take(&rc));
-         in->operand_ids[i] = (uint32_t)((int64_t)r->num_values - rel);
+         /* (unsigned: a hostile offset can be INT64_MIN) */
+         uint64_t rel = decode_signed(take(&rc));
+         in->operand_ids[i] = (uint32_t)(r->num_values - rel);
          in->target_ids[i] = take(&rc);
       }
       if (more(&rc))

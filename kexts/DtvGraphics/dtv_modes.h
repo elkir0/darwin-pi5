@@ -54,6 +54,10 @@ const struct dtv_mode *dtv_modes_find(const struct dtv_modes *table, uint32_t id
  */
 const struct dtv_mode *dtv_modes_asked(const struct dtv_modes *table, uint64_t a, uint64_t b);
 
+struct dtv_rect {
+	uint32_t x, y, width, height;
+};
+
 /*
  * What macOS does with the modes, both seen on the board (m27-hw-108, m27-hw-109).  For most sizes
  * it asks the display for nothing: it composes at the size chosen and hands a smaller surface over,
@@ -65,6 +69,19 @@ const struct dtv_mode *dtv_modes_asked(const struct dtv_modes *table, uint64_t a
  */
 void dtv_modes_picture(uint64_t surface_w, uint64_t surface_h, uint32_t rect_w, uint32_t rect_h,
 		       uint64_t *width, uint64_t *height);
+
+/*
+ * Whether a swap is an Underscan slider rectangle (System Settings > Displays > Underscan; after
+ * Project Malum, docs/OVERSCAN.md, MIT).  WindowServer goes on drawing at the console's or active
+ * mode's size and hands over a smaller destination rectangle, centred on the panel and at least
+ * 75 % of it in each direction; a full rectangle is the slider at "Off", and a top-left corner
+ * rectangle (a timing of the table) is not centred and stays a mode's picture.  One pixel of
+ * rounding is allowed on each side of the centre, and two pixels on the 75 % bound.  True and
+ * *out filled when it is an underscan; false and *out zeroed otherwise.
+ */
+bool dtv_modes_underscan(uint64_t surface_w, uint64_t surface_h, uint32_t active_w,
+			 uint32_t active_h, uint32_t panel_w, uint32_t panel_h, int32_t rect_x,
+			 int32_t rect_y, uint32_t rect_w, uint32_t rect_h, struct dtv_rect *out);
 
 /* True when width x height is a desktop's picture on a console of console_w x console_h: not
  * larger, and not smaller than 640x480, the least a desktop is offered at. */

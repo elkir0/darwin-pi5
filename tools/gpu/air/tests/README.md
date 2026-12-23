@@ -64,3 +64,16 @@ into one `.metallib` per fragment and draws them with `v3d-dryrun` (`V3D_DEBUG=s
   the loops Mesa's loop analysis proves bounded, rolled with the cap on every loop
 - `caploopbuf.ll` — fragment shader whose loop trip count is read from a buffer: keeps its
   cap either way
+
+From Project Malum's `tests/graphics/air-unit/` (MIT licence, Copyright (c) 2026 cam396), with further
+kernels written for darwin-pi5 (MIT licence). Each file holds several kernels, which
+`tests/air_kernels.py: assemble_kernels` assembles one module at a time:
+
+- `buffer_alignment.ll` (commit 78ab025) — `float4`s copied through float pointers that AIR calls 16-byte
+  aligned, 20 bytes apart and 16 bytes apart, in device, constant and threadgroup memory: the V3D wraps a
+  vector at a multiple of 16 bytes, so only the second kind may stay one access. Run by
+  `tests/test_air_alignment.py`
+- `odd_vectors.ll` (commit 4c33a2c) — vectors of 6, 7, 9 and 12 lanes, which NIR does not have: loads, stores,
+  shuffles, bitcasts, constants, a phi, a lane chosen at run time, a pointer to one of two buffers; `wide_17`
+  has more lanes than NIR's longest vector and is refused by name. Run by `tests/test_air_odd_vectors.py`,
+  which also gives the file to this Mac's own GPU

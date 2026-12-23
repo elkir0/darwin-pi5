@@ -969,7 +969,7 @@ void DtvHdmiAudio::systemWillShutdown(IOOptionBits specifier)
 
 /* --- DtvHdmiAudioUserClient -------------------------------------------------------------------- */
 
-/* The same locking as DtvWiFiUserClient and DtvSMCUserClient: one call at a time on one
+/* The same locking as DtvWiFiUserClient and AppleSMCClient: one call at a time on one
  * connection.  The open itself is the gate: only a driver in mode 3 with the audio block up
  * accepts a client, so a plug-in that opens in any other mode fails here and stays silent. */
 bool DtvHdmiAudioUserClient::start(IOService *provider)

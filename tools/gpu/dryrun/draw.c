@@ -4,8 +4,8 @@
  * the fake kernel (fake_kernel.c); V3D_DEBUG prints them.
  *
  * Usage: v3d-dryrun FILE.metallib VERTEX FRAGMENT [--constants-vertex "0=1 3=0"]
- *                   [--constants-fragment "..."] [--format N] [--draws N] [--vary-config]
- *                   [--configs FILE]
+ *                   [--constants-fragment "..."] [--format N[,M]] [--draws N] [--vary-config]
+ *                   [--configs FILE] [--sample-target INDEX]
  *
  * Exits 0 when the draw reached the kernel and passed its checks; otherwise 1, with a
  * sentence on stderr. Writes no file of its own (the disk cache, off unless
@@ -14,6 +14,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -74,11 +75,14 @@ static const char g_usage[] =
     "  --constants-vertex \"0=1 3=0\"    the vertex function's constants, INDEX=VALUE: whole\n"
     "                                  numbers (a float is given as its bits, 0x3f800000)\n"
     "  --constants-fragment \"...\"      the fragment function's\n"
-    "  --format N                      the target's MTLPixelFormat (default: 80, BGRA8Unorm)\n"
+    "  --format N[,M]                  the target's MTLPixelFormat (default: 80, BGRA8Unorm), and\n"
+    "                                  that of a second target\n"
     "  --draws N                       draw N times into the target, waited for once; the number\n"
     "                                  of jobs the GPU gets for it is printed (default: 1)\n"
+    "  --sample-target INDEX           the fragment function's texture INDEX is the target itself\n"
     "  --vary-config                   before draw i, write a per-draw pattern into the fragment\n"
-    "                                  stage's buffer 0 (byte k = i*31 + k*7 + 13, 64 bytes), so a\n"
+    "                                  stage's buffer 0 (byte k = i*31 + k*7 + 13, 64 bytes), so "
+    "a\n"
     "                                  shader with a run-time configuration makes a different\n"
     "                                  variant at each draw\n"
     "  --configs FILE                  one draw for each line of FILE, which is what the fragment\n"
@@ -307,8 +311,23 @@ static bool parse_number(const char *text, char **end, uint64_t max, uint64_t *v
 	return *end != text && errno == 0 && *value <= max;
 }
 
-/* "0=1 3=0", handed to the library for the stage's module. A constant that is not named is
- * undefined there, as in Metal; with no list at all, every constant is zero. */
+/* The bytes of a constant in hexadecimal, as a "fcvals" line of the Metal plug-in has them. */
+static bool parse_bytes(const char *text, char **end, struct rwa_constant *constant)
+{
+	unsigned count = 0, byte;
+
+	while (count < sizeof(constant->bytes) && isxdigit((unsigned char)text[0]) &&
+	       isxdigit((unsigned char)text[1]) && sscanf(text, "%2x", &byte) == 1) {
+		constant->bytes[count++] = (uint8_t)byte;
+		text += 2;
+	}
+	*end = (char *)text;
+	constant->size = count;
+	return count > 0;
+}
+
+/* "0=1 3=0", or "0=x0403" for bytes, handed to the library for the stage's module. A constant that
+ * is not named is undefined there, as in Metal; with no list at all, every constant is zero. */
 static bool register_constants(const struct stage *stage)
 {
 	static const char spaces[] = " \t\n";
@@ -320,14 +339,20 @@ static bool register_constants(const struct stage *stage)
 
 	for (const char *p = stage->constants + strspn(stage->constants, spaces); *p;
 	     p += strspn(p, spaces)) {
+		struct rwa_constant constant = {.size = 8};
 		uint64_t index, value;
 		char *end;
+		bool good = parse_number(p, &end, UINT32_MAX, &index) && *end == '=';
 
-		if (!parse_number(p, &end, UINT32_MAX, &index) || *end != '=' ||
-		    !parse_number(end + 1, &end, UINT64_MAX, &value) ||
-		    (*end && !strchr(spaces, *end))) {
+		if (good && end[1] == 'x') {
+			good = parse_bytes(end + 2, &end, &constant);
+		} else if (good) {
+			good = parse_number(end + 1, &end, UINT64_MAX, &value);
+			memcpy(constant.bytes, &value, sizeof(value));
+		}
+		if (!good || (*end && !strchr(spaces, *end))) {
 			complain("the constants of %s, \"%s\": expected INDEX=VALUE, whole "
-				 "numbers, at \"%s\"",
+				 "numbers or xBYTES, at \"%s\"",
 				 stage->name, stage->constants, p);
 			free(values);
 			return false;
@@ -341,9 +366,8 @@ static bool register_constants(const struct stage *stage)
 			return false;
 		}
 		values = next;
-		values[count] = (struct rwa_constant){.index = (unsigned)index, .size = 8};
-		memcpy(values[count].bytes, &value, sizeof(value));
-		count++;
+		constant.index = (unsigned)index;
+		values[count++] = constant;
 	}
 	rwa_constants_register(stage->bitcode, stage->size, values, count);
 	free(values);
@@ -352,8 +376,8 @@ static bool register_constants(const struct stage *stage)
 
 /* 0 to go on, or the program's exit code plus one. */
 static int parse_command_line(int argc, char **argv, const char **path, struct stage *vertex,
-			      struct stage *fragment, unsigned *format, unsigned *draws,
-			      bool *vary_config, const char **configs)
+			      struct stage *fragment, unsigned formats[2], unsigned *draws,
+			      bool *vary_config, const char **configs, int *sample_target)
 {
 	const char *names[3];
 	unsigned count = 0;
@@ -389,22 +413,38 @@ static int parse_command_line(int argc, char **argv, const char **path, struct s
 		} else if (!strcmp(arg, "--format") && value) {
 			uint64_t number;
 			char *end;
-			if (!parse_number(value, &end, UINT32_MAX, &number) || *end) {
-				complain("--format takes the number of an MTLPixelFormat, not "
-					 "\"%s\"",
-					 value);
+			uint64_t second = 0;
+			if (!parse_number(value, &end, UINT32_MAX, &number) ||
+			    (*end == ',' &&
+			     (!parse_number(end + 1, &end, UINT32_MAX, &second) || second == 0)) ||
+			    *end) {
+				complain(
+				    "--format takes the number of an MTLPixelFormat, or two with a "
+				    "comma, not \"%s\"",
+				    value);
 				return 2;
 			}
-			*format = (unsigned)number;
+			formats[0] = (unsigned)number;
+			formats[1] = (unsigned)second;
 		} else if (!strcmp(arg, "--draws") && value) {
 			uint64_t number;
 			char *end;
 			if (!parse_number(value, &end, MAX_DRAWS, &number) || *end || number == 0) {
-				complain("--draws takes a number from 1 to %u, not \"%s\"", MAX_DRAWS,
-					 value);
+				complain("--draws takes a number from 1 to %u, not \"%s\"",
+					 MAX_DRAWS, value);
 				return 2;
 			}
 			*draws = (unsigned)number;
+		} else if (!strcmp(arg, "--sample-target") && value) {
+			uint64_t number;
+			char *end;
+			if (!parse_number(value, &end, MAX_TEXTURES - 1, &number) || *end) {
+				complain(
+				    "--sample-target takes a texture index up to %u, not \"%s\"",
+				    MAX_TEXTURES - 1, value);
+				return 2;
+			}
+			*sample_target = (int)number;
 		} else {
 			complain("%s is not an option, or lacks its value", arg);
 			return 2;
@@ -532,20 +572,23 @@ static bool make_buffers(struct rwa_device *device, unsigned count,
  * fragment stage's buffer 0 -- the run-time configuration a CoreAnimation-like shader reads --
  * so that every draw makes a different variant; the fake kernel runs nothing, so no job is
  * reading the buffer while the processor writes it. With `configs`, `draws` of them, what is
- * written is the draw's own. */
+ * written is the draw's own. With a sample_target that is not negative, the fragment stage's
+ * texture of that index is the first target. */
 static bool draw(struct rwa_device *device, const struct stage *vertex,
-		 const struct stage *fragment, unsigned format, unsigned draws, bool vary_config,
-		 const uint8_t *configs, char *why, size_t why_size)
+		 const struct stage *fragment, const unsigned formats[2], unsigned draws,
+		 bool vary_config, const uint8_t *configs, int sample_target, char *why,
+		 size_t why_size)
 {
 	struct rwa_buffer *vertex_buffers[MAX_BUFFERS] = {0}, *fragment_buffers[MAX_BUFFERS] = {0};
 	struct rwa_texture *vertex_textures[MAX_TEXTURES] = {0};
 	struct rwa_texture *fragment_textures[MAX_TEXTURES] = {0};
 	struct rwa_sampler *samplers[MAX_SAMPLERS];
 	struct rwa_render_info info = {0};
+	const unsigned color_count = formats[1] ? 2 : 1;
 
 	const struct rwa_render_shape pipeline_shape = {
-	    .color_format = {format},
-	    .color_count = 1,
+	    .color_format = {formats[0], formats[1]},
+	    .color_count = color_count,
 	    .sample_count = 1,
 	};
 	struct rwa_render *pipeline = rwa_render_create(
@@ -570,8 +613,8 @@ static bool draw(struct rwa_device *device, const struct stage *vertex,
 	for (unsigned i = 1; i < MAX_SAMPLERS; i++)
 		samplers[i] = samplers[0];
 
-	const struct rwa_texture_shape target_shape = {
-	    .pixel_format = format,
+	struct rwa_texture_shape target_shape = {
+	    .pixel_format = formats[0],
 	    .type = TEXTURE_TYPE_2D,
 	    .width = TARGET_WIDTH,
 	    .height = TARGET_HEIGHT,
@@ -581,13 +624,20 @@ static bool draw(struct rwa_device *device, const struct stage *vertex,
 	    .sample_count = 1,
 	    .usage = TEXTURE_USAGE_READ_AND_TARGET,
 	};
-	struct rwa_texture *target = rwa_texture_create(device, &target_shape, why, why_size);
-	if (!target)
-		return false;
+	struct rwa_texture *targets[2] = {0};
+	for (unsigned i = 0; i < color_count; i++) {
+		target_shape.pixel_format = formats[i];
+		targets[i] = rwa_texture_create(device, &target_shape, why, why_size);
+		if (!targets[i])
+			return false;
+	}
+
+	if (sample_target >= 0)
+		fragment_textures[sample_target] = targets[0];
 
 	const struct rwa_draw call = {
-	    .color = &target,
-	    .color_count = 1,
+	    .color = targets,
+	    .color_count = color_count,
 	    .vertex = {.buffers = vertex_buffers,
 		       .buffer_count = MAX_BUFFERS,
 		       .textures = vertex_textures,
@@ -622,14 +672,15 @@ static bool draw(struct rwa_device *device, const struct stage *vertex,
 int main(int argc, char **argv)
 {
 	struct stage vertex = {0}, fragment = {0};
-	unsigned format = PIXEL_FORMAT_BGRA8_UNORM, draws = 1;
+	unsigned formats[2] = {PIXEL_FORMAT_BGRA8_UNORM, 0}, draws = 1;
 	bool vary_config = false;
+	int sample_target = -1;
 	const char *path = NULL, *configs_path = NULL;
 	uint8_t *configs = NULL;
 	char why[512] = "";
 
-	int done = parse_command_line(argc, argv, &path, &vertex, &fragment, &format, &draws,
-				      &vary_config, &configs_path);
+	int done = parse_command_line(argc, argv, &path, &vertex, &fragment, formats, &draws,
+				      &vary_config, &configs_path, &sample_target);
 	if (done)
 		return done - 1;
 	if (configs_path) {
@@ -653,8 +704,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	bool drawn =
-	    draw(device, &vertex, &fragment, format, draws, vary_config, configs, why, sizeof(why));
+	bool drawn = draw(device, &vertex, &fragment, formats, draws, vary_config, configs,
+			  sample_target, why, sizeof(why));
 	if (!drawn)
 		complain("%s", why);
 

@@ -62,32 +62,50 @@ def write_profile(directory: Path, name: str, text: str) -> None:
 
 
 # What the daily profile changed since that lot, on purpose: no list of programs any more
-# (dtvmetal_auto), what WindowServer keeps of the GPU, and fewer debug lines.
+# (dtvmetal_auto), what WindowServer keeps of the GPU, fewer debug lines, and no measure of the
+# swap queue (dtvswapexact), whose place in the line other arguments need.
 DAILY_REMOVED = (
     "dtvmetal_procs",
     "dtvmetal_apple2",
     "dtvmetal_mac2",
     "dtvmetal_ci",
     "dtvmetal_apple5",
+    "dtvswapexact",
 )
 DAILY_ADDED = (
     "dtvgpu_reserve=512",
     "dtvgpu_mem=1536",
     "dtvgpu_queue=1",
+    "dtvgpu_quick=3",
+    "dtvgpu_slice=8",
     "dtvmetal_auto=31",
     "dtvmetal_fence=1",
+    "dtvmetal_early=1",
+    "dtvmetal_aircache=1",
+    "dtvmetal_ycbcr=1",
     "dtvgpu_import=1",
     "dtvmetal_gpuout=1",
     "dtvmetal_wrapper=1",
     "dtvfbpace=1",
+    "dtvfbring=2",
+    "dtvfbdamage=1",
+    "dtvhdmirange=1",
+    "dtvfbident=1",
+    "dtvhevc=1",
+    "dtvisa=3",
     "dtvquiet=1",
+    "dtvpower=3",
 )
+# The same argument with another value: the list of resolutions with the Underscan slider.
+DAILY_CHANGED = {"dtvfbmodes=1": "dtvfbmodes=2"}
 
 
 def test_daily_is_the_manifest_line_with_the_known_changes() -> None:
     tokens = render_profile("daily").split()
     before = dedup_keeping_last(MANIFEST_111_LINE).split()
-    kept = [token for token in before if token.partition("=")[0] not in DAILY_REMOVED]
+    kept = [
+        DAILY_CHANGED.get(token, token) for token in before if name_of(token) not in DAILY_REMOVED
+    ]
     assert len(before) - len(kept) == len(DAILY_REMOVED)
     assert [token for token in tokens if token not in DAILY_ADDED] == kept
     assert sorted(token for token in tokens if token in DAILY_ADDED) == sorted(DAILY_ADDED)
@@ -424,7 +442,11 @@ def test_diff_against_the_manifest_of_m27_hw_111(
     }
     assert less == set(DAILY_ADDED)
     assert more == set(DAILY_REMOVED)
-    assert "different" not in out
+    different = [line for line in out.splitlines() if line.startswith("different: ")]
+    assert different == [
+        f"different: {name_of(old)}: profile has {new!r}, the line has {old!r}"
+        for old, new in DAILY_CHANGED.items()
+    ]
 
 
 # --- check -----------------------------------------------------------------------

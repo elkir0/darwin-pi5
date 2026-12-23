@@ -272,6 +272,13 @@ extern "C" {
 #define DTV_CYW_WLC_SET_INFRA 20u
 #define DTV_CYW_WLC_GET_BSSID 23u
 #define DTV_CYW_WLC_SET_SSID 26u
+/* Frame retry limits (Project Malum, commit c565e2c, MIT): 15 tries instead of the firmware's
+ * default 7 (short) and 6 (long). */
+#define DTV_CYW_WLC_GET_SRL 31u
+#define DTV_CYW_WLC_SET_SRL 32u
+#define DTV_CYW_WLC_GET_LRL 33u
+#define DTV_CYW_WLC_SET_LRL 34u
+#define DTV_CYW_FRAME_TRIES 15u
 #define DTV_CYW_WLC_DISASSOC 52u
 #define DTV_CYW_WLC_SET_RADIO 11u /* M/cyw43455_link.cpp set_radio_power */
 #define DTV_CYW_WLC_SET_WSEC 134u
@@ -285,16 +292,19 @@ extern "C" {
 /* The event the firmware sends its scan results in (M/cyw43455_scan.hpp). */
 #define DTV_CYW_EVENT_ESCAN_RESULT 69u
 #define DTV_CYW_EVENT_STATUS_SUCCESS 0u
+#define DTV_CYW_EVENT_STATUS_ABORTED 4u /* M/85ae010 kEventAborted: stopped on purpose, no retry */
 #define DTV_CYW_EVENT_STATUS_PARTIAL 8u /* one result of many */
 #define DTV_CYW_EVENT_HEADER 72u	/* 14 Ethernet + 10 Broadcom + 48 event message */
 #define DTV_CYW_EVENT_MESSAGE 48u	/* struct brcmf_event_msg_be (L/fweh.h) */
 #define DTV_CYW_EVENT_ETHERTYPE 0x886cu /* Broadcom ILP */
 #define DTV_CYW_EVENT_SUBTYPE_VENDOR 0x8001u
 
-/* ---- The station: the firmware events of the link (M/cyw43455_station.hpp lines 11-18) ------ */
+/* ---- The station: the firmware events of the link (M/cyw43455_station.hpp; M/85ae010) ------- */
 #define DTV_CYW_EVENT_SET_SSID 0u	/* association done (or failed: status != 0) */
+#define DTV_CYW_EVENT_AUTH 3u		/* authentication step (M/85ae010 kAuthEvent) */
 #define DTV_CYW_EVENT_DEAUTH 5u		/* the AP deauthenticated us */
 #define DTV_CYW_EVENT_DEAUTH_IND 6u	/* deauthentication indication */
+#define DTV_CYW_EVENT_ASSOC 7u		/* association step (M/85ae010 kAssocEvent) */
 #define DTV_CYW_EVENT_DISASSOC_IND 12u	/* disassociation indication */
 #define DTV_CYW_EVENT_LINK 16u		/* the link went up or down (flags bit 0: up) */
 #define DTV_CYW_EVENT_PSK_SUP 46u	/* the firmware's own supplicant (absent in 7.45.265) */
@@ -304,6 +314,16 @@ extern "C" {
 #define DTV_CYW_JOIN_SSID_LEN_OFF 0u	/* le32: the SSID's length */
 #define DTV_CYW_JOIN_SSID_OFF 4u	/* 32 bytes: the SSID */
 #define DTV_CYW_JOIN_SCAN_TYPE_OFF 36u	/* 0xff: the default scan type */
+/* Dwell and probe parameters of the search inside the join (Project Malum, commit 85ae010, MIT):
+ * stay 150 ms active on the single known channel so a 102 ms beacon is heard even if a probe is
+ * lost. */
+#define DTV_CYW_JOIN_NPROBES_OFF 40u	    /* le32: probes per channel (3) */
+#define DTV_CYW_JOIN_ACTIVE_MS_OFF 44u	    /* le32: active dwell, ms (150) */
+#define DTV_CYW_JOIN_PASSIVE_MS_OFF 48u	    /* le32: passive dwell, ms (250) */
+#define DTV_CYW_JOIN_HOME_MS_OFF 52u	    /* le32: home channel dwell (0xffffffff: default) */
+#define DTV_CYW_JOIN_NPROBES 3u
+#define DTV_CYW_JOIN_ACTIVE_MS 150u
+#define DTV_CYW_JOIN_PASSIVE_MS 250u
 #define DTV_CYW_JOIN_BSSID_OFF 56u	/* 6 bytes: the BSSID */
 #define DTV_CYW_JOIN_CHANSPEC_COUNT_OFF 64u /* le32: one chanspec follows */
 #define DTV_CYW_JOIN_CHANSPEC_OFF 68u	/* le16: the chanspec */
@@ -411,7 +431,9 @@ enum dtv_cyw43455_refusal {
 #define DTV_CYW_POLL_US 100000u		   /* the safety net under the interrupt */
 
 /* ---- The station's bounds -------------------------------------------------------------------- */
-#define DTV_CYW_JOIN_TIMEOUT_US 5000000u  /* the association to complete (M/: bounded waits) */
+#define DTV_CYW_JOIN_TIMEOUT_US 6000000u      /* one association attempt (matches 6 s retry window) */
+#define DTV_CYW_JOIN_RETRY_MAX 3u	      /* M/85ae010: three tries in all per join */
+#define DTV_CYW_JOIN_RETRY_WINDOW_US 6000000u /* M/85ae010: retries only in the first 6 s */
 #define DTV_CYW_HANDSHAKE_TIMEOUT_US 5000000u /* the four-way handshake to complete */
 #define DTV_CYW_REJOIN_TRIES 3u	  /* a bounded rejoin: three tries, then it waits */
 #define DTV_CYW_REJOIN_PAUSE_US 1000000u  /* the first pause; it doubles at each try */
@@ -636,6 +658,8 @@ struct dtv_cyw43455 {
 	/* the MAC and the country, as the firmware took them */
 	uint8_t mac[6];
 	char country[3];
+	/* the frame retry limits read back from the firmware (M/c565e2c; 0 if unknown) */
+	uint32_t short_tries, long_tries;
 	bool stopping;
 	struct dtv_cyw43455_stats stats;
 	uint8_t decade_bad_header, decade_bad_glom, decade_truncated, decade_io_errors;
@@ -655,12 +679,21 @@ struct dtv_cyw43455 {
 	uint8_t join_bssid[6];
 	uint8_t join_channel;
 	int16_t join_rssi;
+	/* the join in progress, for retries without rescanning (Project Malum, commit 85ae010,
+	 * MIT): up to DTV_CYW_JOIN_RETRY_MAX tries within DTV_CYW_JOIN_RETRY_WINDOW_US, never
+	 * once the handshake has begun. */
+	uint8_t join_request[DTV_CYW_JOIN_BYTES];
+	uint8_t join_attempts;
+	bool join_retry_pending;
+	bool handshake_began;
+	uint64_t join_began_us;
 	/* the handshakes and the keys the firmware holds */
 	struct dtv_wpa2 wpa2;
 	bool wpa2_ready;    /* init done */
 	bool m2_sent;	    /* M2 went out and no M3 came: the passphrase is not proved right */
 	bool pairwise_key;  /* slot 0 is set */
 	uint8_t group_keys; /* bit n: slot n is set, 1 to 3 */
+	uint32_t eapol_ignored; /* EAPOL frames ignored by the supplicant (M/0f63300) */
 	/* what the card brought, kept by the receive path for service(); the counts run free */
 	struct dtv_cyw43455_inbox {
 		uint16_t len; /* an EAPOL frame's length; 0: an event */

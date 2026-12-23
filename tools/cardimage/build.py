@@ -73,6 +73,18 @@ def detach(device: str) -> None:
     )
 
 
+def _populate_boot_volume(source: Path, mount: Path) -> None:
+    """Copy ``source`` into ``mount``, remove macOS mount junk, and keep Spotlight out."""
+    shutil.copytree(source, mount, dirs_exist_ok=True, symlinks=False)
+    # macOS adds these when it mounts a FAT volume; the firmware must not see them.
+    for name in JUNK:
+        shutil.rmtree(mount / name, ignore_errors=True)
+    for apple_double in list(mount.rglob("._*")):
+        apple_double.unlink()
+    # Keep Spotlight from indexing the boot card whenever macOS mounts it.
+    (mount / ".metadata_never_index").write_bytes(b"")
+
+
 def make_boot_volume(source: Path, out: Path, label: str = DEFAULT_LABEL) -> None:
     """A FAT32 volume of ``out``'s size holding what ``source`` holds, and nothing else."""
     device = ""
@@ -83,12 +95,7 @@ def make_boot_volume(source: Path, out: Path, label: str = DEFAULT_LABEL) -> Non
         _run(["newfs_msdos", "-F", "32", "-v", label, "-S", str(SECTOR_SIZE), device])
         _run(["diskutil", "mount", "-mountPoint", str(mount), device])
         mounted = True
-        shutil.copytree(source, mount, dirs_exist_ok=True, symlinks=False)
-        # macOS adds these when it mounts a FAT volume; the firmware must not see them.
-        for name in JUNK:
-            shutil.rmtree(mount / name, ignore_errors=True)
-        for apple_double in list(mount.rglob("._*")):
-            apple_double.unlink()
+        _populate_boot_volume(source, mount)
         _run(["diskutil", "unmount", device])
         mounted = False
         _run(["fsck_msdos", "-n", device])

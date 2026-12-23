@@ -28,18 +28,18 @@ If you know of an earlier one, open an issue and this sentence will change.
 Apple has not published macOS 27's kernel source. The newest tag is `xnu-12377.121.6`, the macOS 26 generation.
 This repository makes that kernel run macOS 27's userland on a board Apple never supported:
 
-- **207 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
+- **218 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
   explained in [`docs/patches.md`](docs/patches.md).
 - **A board configuration for the BCM2712**: GIC-400, the architectural timer, PL011, PCIe and the RP1, USB (xHCI), SD card,
   four cores by PSCI.
 - **No pointer authentication on the Cortex-A76**: Apple's PAC instructions are rewritten as pages come in, after their
   signature has been checked ([ADR 0023](docs/decisions/0023-whole-system-on-apfs-apple-security-pac-after-validation.md)).
 - **Apple's own kexts on top**, linked against our kernel by a prelinker of ours ([`tools/prelink/`](tools/prelink/)).
-- **A driver for the V3D 7.1 GPU**, in the kernel, for Mesa.
+- **A driver for the V3D 7.1 GPU**, in the kernel, for Mesa, and one for the chip's HEVC decoder, in our display kext.
 
 Because it is source, you can read it, change it, add a `printf` and rebuild it in a couple of minutes on a Mac.
 
-## Where it stands (22 December 2026, afternoon)
+## Where it stands (23 December 2026, afternoon)
 
 | | On a real Pi 5 (4 GB) |
 |---|---|
@@ -48,18 +48,21 @@ Because it is source, you can read it, change it, add a `printf` and rebuild it 
 | Clock and Control Center in the menu bar, icons of folders and disks | works |
 | Four cores | works |
 | USB keyboard and mouse | works |
-| Speed | the cores run at 1,500 to 2,400 MHz following the load (the firmware's minimum before 20 December); a moved window changes 49 to 55 times a second on a fresh desktop, 26 to 30 with several glass windows open; at rest the processor is 85 to 95 % idle |
+| Speed | the cores run at 1,500 to 2,400 MHz following the load (the firmware's minimum before 20 December); a moved window changes 47 to 54 times a second, over the bare desktop or over a Finder window; at rest the processor is 85 to 95 % idle |
 | Ethernet | works, kept to the local network by a guard of ours |
+| Restart and Shut Down | restart the board, and turn it off |
 | Fan, power button, real-time clock | works; the clock is read, and written at a limited rate (the write was never tried on the board) |
 | Wi-Fi | hears the networks of both bands; **joining one is tested only against a fake card** |
 | NVMe | used under QEMU; **no disk tried on the board yet** |
 | Chess | works, drawn in 3D by the GPU, about 6 images a second during a game (it draws when its pieces move) |
 | Sensors, `diskutil`, speech voices | temperature and fan speed where macOS looks for them; disks are listed and mounted |
-| Apple's applications | Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor open and draw; Maps draws, without maps; QuickTime Player shows a movie it is given; Preview shows a PNG and a HEIC; OpenGL draws in a window on the GPU: Grapher shows its 3D and 2D documents, the heaviest tried at 4.3 images a second; no program has to be named at boot any more. Icons that macOS composes anew come out as noise |
-| The web | **works in part, and browsing freely is not safe**: Safari reaches only the sites of a list, through a relay ([`docs/web-access.md`](docs/web-access.md)); a canvas animates at 60 images a second, JavaScript's floats and sorting take about 250 ms on our test page; whole-number arithmetic is slow, twice as fast as it was (one instruction the Pi's processor lacks, computed by the kernel); WebGL 1 and 2 draw, a simple animation at 58 images a second; a CSS animation of 24 boxes runs at 43 to 45 from a new Safari, translucent boxes at 21 to 23 (about 6 before); the first second is slow, while shaders compile ([`ROADMAP.md`](ROADMAP.md)) |
-| Resolutions | 1920x1080, and five smaller sizes down to 1024x768, scaled by the display hardware (changed by a program; System Settings not tried) |
-| A Mac's security | **on request, not the everyday profile yet**: with Apple's six security modules, Sandbox and AMFI among them, and System Integrity Protection on, the session opens, Safari opens and WebKit runs in its sandbox, without WebGL; 56 of the 59 checks of [`tools/bench/secparity`](tools/bench/secparity/README.md) give what a Mac gives ([what is still missing](docs/security-debt.md)) |
-| Metal features | heaps, texture views with a swizzle, and 4x MSAA (offered only to programs named at boot) |
+| Apple's applications | Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor open and draw; Maps draws, without maps; QuickTime Player shows a movie it is given; Preview shows a PNG and a HEIC; OpenGL draws in a window on the GPU: Grapher shows its 3D and 2D documents, the heaviest tried at 4.3 images a second; SceneKit and SpriteKit draw, Music opens; the desktop's widgets and the icons that macOS composes anew are right |
+| Films | HEVC is decoded by the Pi's own decoder, for every program that plays through VideoToolbox, Safari and QuickTime Player included: 368 images a second in 1920x1080, 85 in 3840x2160, each the same as the software decoder's; of a film at 60 images a second in Safari, 47 to 49 are seen; other formats are decoded by the processor |
+| The web | **works in part, and browsing freely is not safe**: Safari reaches only the sites of a list, through a relay ([`docs/web-access.md`](docs/web-access.md)); a canvas animates at 60 images a second, JavaScript's floats and sorting take about 250 ms on our test page; whole-number arithmetic is slow, twice as fast as it was (one instruction the Pi's processor lacks, computed by the kernel); WebGL 1 and 2 draw, a simple animation at 58 images a second, and at 49 to 50 beside long compute jobs; a CSS animation of 24 boxes runs at 43 to 45 from a new Safari, translucent boxes at 21 to 23 (about 6 before); the first second is slow, while shaders compile ([`ROADMAP.md`](ROADMAP.md)) |
+| Resolutions | 1920x1080, and five smaller sizes down to 1024x768, scaled by the display hardware; the one chosen in a session is kept over a restart (changed by a program; System Settings not tried) |
+| A television that crops its edges | macOS's Underscan slider shrinks the desktop, and its value is kept over a restart; the picture is a little soft from a move of the slider to the next restart (tried on a capture dongle, not on a television yet) |
+| A Mac's security | **on request, not the everyday profile yet**: with Apple's six security modules, Sandbox and AMFI among them, and System Integrity Protection on, the session opens, Safari opens, WebKit runs in its sandbox and the GPU draws WebGL at 57 images a second; 45 minutes of applications and WebGL went without a crash; 56 of the 59 checks of [`tools/bench/secparity`](tools/bench/secparity/README.md) give what a Mac gives ([what is still missing](docs/security-debt.md)) |
+| Metal features | heaps, texture views with a swizzle, and 4x MSAA (offered only to programs named at boot); compute grids of any size, barriers in partial groups included; a long compute job runs in slices, so the desktop keeps moving; groups of more than 256 threads are refused |
 | Sound, Bluetooth, App Store, Apple ID | apps play on HDMI, 48 kHz stereo, when the screen says it has sound, and the volume acts (recorded by a capture dongle, not tried on a television yet); the rest not there |
 
 The drivers for the board's devices are recent, each behind a boot argument that is off by default
@@ -90,12 +93,12 @@ Raspberry Pi 5 firmware
 |---|---|
 | [`patches/`](patches/) | the kernel: the series on Apple's XNU |
 | [`bootloader/`](bootloader/) | the bare-metal loader |
-| [`kexts/`](kexts/) | our drivers: display, USB disk and input, Ethernet, Wi-Fi, NVMe, fan, power button, sensors |
+| [`kexts/`](kexts/) | our drivers: display, HEVC decoder, USB disk and input, Ethernet, Wi-Fi, NVMe, fan, power button, sensors |
 | [`tools/gpu/`](tools/gpu/) | Metal plug-in, AIR to NIR compiler, Mesa patches, a dry run of the GPU on a Mac |
 | [`tools/`](tools/) | device tree, prelinker, PAC rewriter, root image, trust cache |
 | [`docs/`](docs/) | facts with their sources, open questions, decisions, research notes |
 | [`hil_tools/`](hil_tools/) | the bench: power, serial console, HDMI captures |
-| [`tests/`](tests/) | about 2,900 tests that run without a board |
+| [`tests/`](tests/) | about 3,800 tests that run without a board |
 
 ## Try it
 
@@ -120,7 +123,7 @@ recipe of [`configs/macos-27/lab/README.md`](configs/macos-27/lab/README.md), wh
   translates Apple's own kernel binary. It does more (Wi-Fi, NVMe, Bluetooth, Xcode), has an installer and has been tried
   on more boards. **If you want to use macOS on a Pi 5 today, go there.** Several fixes here and the device logic of our
   Ethernet, Wi-Fi, NVMe, fan and power button drivers come from it, and the Wi-Fi from Cosmo's
-  [Pectin](https://github.com/Cosmo/pectin) through it.
+  [Pectin](https://github.com/Cosmo/pectin) through it. What we find that helps them goes back as pull requests.
 - [HakiOS](https://github.com/oosexgang/hakios-xnu-kernel): the AIR to NIR compiler and the Metal plug-in started there.
 - [ios-sweet](https://github.com/dipa-studio/ios-sweet), [UniXNU](https://github.com/UniXNU/UniXNU) and
   [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos), which runs macOS on an XNU built from source

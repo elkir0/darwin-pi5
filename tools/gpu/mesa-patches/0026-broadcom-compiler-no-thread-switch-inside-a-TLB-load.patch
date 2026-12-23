@@ -1,0 +1,111 @@
+From: DarwinTV <darwintv@local>
+Date: Tue, 22 Dec 2026 19:40:00 -0400
+Subject: [PATCH] broadcom/compiler: no thread switch inside a TLB load
+
+A colour is loaded from the TLB in one to four words, an ldtlb each.  When a
+shader runs out of registers the first word may be spilled where it is
+defined, and the spill switches threads before the second one is read.
+Another thread of the QPU may then load from the TLB too, and what this one
+reads next is not the rest of its load: whole groups of pixels got a wrong
+colour, not the same ones each time.
+
+Seen with a large shader that reads two render targets (RG16F and RGBA16F)
+and spills 156 temporaries: the words were read on each side of a spill.
+
+Read all the words of a load first, unpack them after, and refuse to spill a
+word that another follows.
+
+Generated-by: LLM
+---
+diff --git a/src/broadcom/compiler/nir_to_vir.c b/src/broadcom/compiler/nir_to_vir.c
+--- a/src/broadcom/compiler/nir_to_vir.c
++++ b/src/broadcom/compiler/nir_to_vir.c
+@@ -2897,22 +2897,35 @@
+                 uint32_t conf = tlb_read_config(c, FRAG_RESULT_DATA0 + rt,
+                                                 num_components);
+ 
++                /* Take all the words of the load one after the other, before
++                 * anything uses them: no thread switch may come between two
++                 * of them, and a spill is one (see collect_spill_costs()).
++                 */
++                const bool is_f32 = c->fs_key->f32_color_rb & (1 << rt);
++                const int num_words =
++                        is_f32 ? num_components : (num_components > 2 ? 2 : 1);
++                struct qreg words[V3D_MAX_SAMPLES][4];
+                 for (int i = 0; i < num_samples; i++) {
+-                        struct qreg r, g, b, a;
+-                        if (c->fs_key->f32_color_rb & (1 << rt)) {
+-                                r = conf != 0xffffffff && i == 0?
++                        for (int j = 0; j < num_words; j++) {
++                                words[i][j] =
++                                        conf != 0xffffffff && i == 0 && j == 0 ?
+                                         vir_TLBU_READ(c, conf) :
+                                         vir_TLB_READ(c);
+-                                if (num_components >= 2)
+-                                        g = vir_TLB_READ(c);
+-                                if (num_components >= 3)
+-                                        b = vir_TLB_READ(c);
+-                                if (num_components >= 4)
+-                                        a = vir_TLB_READ(c);
++                        }
++                }
++
++                for (int i = 0; i < num_samples; i++) {
++                        struct qreg r, g, b, a;
++                        if (is_f32) {
++                                r = words[i][0];
++                                if (num_components >= 2)
++                                        g = words[i][1];
++                                if (num_components >= 3)
++                                        b = words[i][2];
++                                if (num_components >= 4)
++                                        a = words[i][3];
+                         } else {
+-                                struct qreg rg = conf != 0xffffffff && i == 0 ?
+-                                        vir_TLBU_READ(c, conf) :
+-                                        vir_TLB_READ(c);
++                                struct qreg rg = words[i][0];
+                                 r = vir_FMOV(c, rg);
+                                 vir_set_unpack(c->defs[r.index], 0,
+                                                V3D_QPU_UNPACK_L);
+@@ -2921,7 +2934,7 @@
+                                                V3D_QPU_UNPACK_H);
+ 
+                                 if (num_components > 2) {
+-                                    struct qreg ba = vir_TLB_READ(c);
++                                    struct qreg ba = words[i][1];
+                                     b = vir_FMOV(c, ba);
+                                     vir_set_unpack(c->defs[b.index], 0,
+                                                    V3D_QPU_UNPACK_L);
+diff --git a/src/broadcom/compiler/vir_register_allocate.c b/src/broadcom/compiler/vir_register_allocate.c
+--- a/src/broadcom/compiler/vir_register_allocate.c
++++ b/src/broadcom/compiler/vir_register_allocate.c
+@@ -346,6 +346,28 @@
+                         if (inst->qpu.sig.ldvary) {
+                                 assert(inst->dst.file == QFILE_TEMP);
+                                 BITSET_CLEAR(c->spillable, inst->dst.index);
++                        }
++
++                        /* Refuse to spill a word of a TLB load that is not
++                         * the last one: the thread switch of the spill would
++                         * come before the next word is read, and what is left
++                         * of the load does not survive it. Another thread of
++                         * the QPU may load from the TLB in between.
++                         *
++                         * The words of a load follow each other (see
++                         * vir_emit_tlb_color_read()), and an ldtlbu starts
++                         * another load.
++                         */
++                        if ((inst->qpu.sig.ldtlb || inst->qpu.sig.ldtlbu) &&
++                            inst->dst.file == QFILE_TEMP &&
++                            inst->link.next != &block->instructions) {
++                                struct qinst *next =
++                                        list_entry(inst->link.next,
++                                                   struct qinst, link);
++                                if (next->qpu.sig.ldtlb) {
++                                        BITSET_CLEAR(c->spillable,
++                                                     inst->dst.index);
++                                }
+                         }
+ 
+                         if (inst->is_last_thrsw)

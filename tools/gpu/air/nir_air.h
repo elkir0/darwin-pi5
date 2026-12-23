@@ -178,6 +178,22 @@ struct air_varying {
  * whole groups, or with the count it was given for one that is not (Metal's
  * -dispatchThreads:threadsPerThreadgroup:, whose last groups are partial). */
 #define AIR_GRID_THREADS_INPUT 0x7b00
+/* The threads of the group a thread is in, a uvec3 (Metal's [[threads_per_threadgroup]]), and
+ * the thread's index among them ([[thread_index_in_threadgroup]]): kernel inputs a runtime
+ * replaces too. In a last group that is partial, an Apple GPU gives the size of the group as it
+ * is there and counts its threads by that size, without holes (measured on an M4,
+ * tests/guest/grid_guest.m); the size the dispatch asked for is the other argument,
+ * [[dispatch_threads_per_threadgroup]]. */
+#define AIR_GROUP_THREADS_INPUT 0x7b10
+#define AIR_GROUP_INDEX_INPUT 0x7b20
+/* The threads a dispatch asked a group for, a uvec3 (Metal's [[dispatch_threads_per_threadgroup]]):
+ * a kernel input at this .base that a runtime replaces. It is the size compiled in for a dispatch
+ * of whole groups and for one whose kernel runs whole groups guarded on the thread count, and in
+ * the piece of a grid that a kernel with a barrier is cut into it is not: a piece's groups have
+ * the size of the piece, smaller at an edge, and the size that was asked for is the dispatch's
+ * (air_metal.c, compute_state_for). The imageblock is laid out by it too: a block is as wide as
+ * the dispatch asked, in every piece. */
+#define AIR_ASKED_THREADS_INPUT 0x7b30
 /* A post-tessellation vertex function's subdivision: the patch is drawn as an N x N grid of
  * quads (N^2 triangles for a triangle patch), N a kernel input at this .base that a runtime
  * folds in when it compiles, and [[position_in_patch]] is the grid point the vertex index

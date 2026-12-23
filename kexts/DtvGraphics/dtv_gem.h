@@ -400,6 +400,7 @@ struct dtv_gem_stats {
 	uint64_t tx_bytes;
 	uint64_t tx_dropped;	  /* no descriptor free, the interface closed, a bad length */
 	uint64_t tx_errors;	  /* the GEM refused or mangled a frame */
+	uint64_t tx_restarts;	  /* TSTART re-rung after a doorbell missed while TGO was set */
 	uint64_t bus_errors;	  /* HRESP: the bus did not answer a DMA transfer */
 	uint64_t interrupts;	  /* the hard handler's calls */
 	uint64_t polls;	  /* the thread's drains */
@@ -433,6 +434,7 @@ struct dtv_gem {
 	uint32_t tx_tail;		/* the oldest the GEM has not returned */
 	uint32_t tx_free;		/* descriptors free to fill */
 	uint32_t tx_clean;		/* descriptors filled whose data is not cleaned yet */
+	bool tx_kick_pending;		/* TSTART was written while TSR.TGO was set and may be lost */
 	uint8_t mac[6];
 	bool promiscuous; /* the stack asked for every frame: NCFGR.CAF */
 

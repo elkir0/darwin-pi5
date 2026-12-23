@@ -122,13 +122,31 @@ struct dtv_edid_info {
 	bool header_ok; /* the base block's 8-byte header */
 	uint8_t blocks; /* the blocks present in the buffer, at most DTV_EDID_MAX_BLOCKS */
 	bool checksum_ok[DTV_EDID_MAX_BLOCKS];
+	uint16_t maker_id;    /* bytes 8-9, big-endian (macOS LegacyManufacturerID) */
 	char manufacturer[4]; /* the three letters, NUL-terminated */
 	uint16_t product_code;
+	uint32_t serial_number; /* bytes 12-15, little-endian */
+	uint8_t week_of_manufacture;
+	uint16_t year_of_manufacture; /* byte 17 + 1990 */
 	uint8_t version;
 	uint8_t revision;
+	uint8_t width_cm;  /* byte 21; 0 = unknown */
+	uint8_t height_cm; /* byte 22; 0 = unknown */
+	bool srgb_default; /* byte 24, bit 2: sRGB is the default colour space */
+	uint32_t red_x;	   /* CIE 1931 chromaticity (bytes 25-34), 16.16 fixed point */
+	uint32_t red_y;
+	uint32_t green_x;
+	uint32_t green_y;
+	uint32_t blue_x;
+	uint32_t blue_y;
+	uint32_t white_x;
+	uint32_t white_y;
+	bool chromaticity_ok;	 /* primaries and white point are usable */
 	uint8_t extension_count; /* byte 126 of the base block, as it says */
 	char name[DTV_EDID_NAME_CHARS + 1u];
 	bool name_present;
+	char serial_text[DTV_EDID_NAME_CHARS + 1u];
+	bool serial_text_present;
 	struct dtv_edid_dtd dtds[DTV_EDID_MAX_DTDS];
 	uint32_t dtd_count;
 	struct dtv_edid_mode modes[DTV_EDID_MAX_MODES];

@@ -63,6 +63,7 @@ EXPECTED_SCENARIOS = [
     "scenario_stop_in_flight",
     "scenario_cache_rules",
     "scenario_unmask_race",
+    "scenario_missed_tstart",
 ]
 
 # Checks the suite runs today: it may only grow.

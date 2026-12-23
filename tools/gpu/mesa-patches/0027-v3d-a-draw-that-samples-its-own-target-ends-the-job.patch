@@ -1,0 +1,101 @@
+From: DarwinTV <darwintv@local>
+Date: Tue, 22 Dec 2026 20:20:00 -0400
+Subject: [PATCH] v3d: a draw that samples its own target ends the job first
+
+Patch 0015 keeps one job for the draws of one framebuffer, whatever they
+sample.  A draw that samples the framebuffer it draws to then read the
+texture as it was before the job, since what the job drew is still in the
+tile buffer.  Two render passes with the same targets share a job too, so an
+application that did all that Metal asks of it got old pixels.
+
+Before that patch the job was submitted by accident: v3d->job was not set, so
+V3D_FLUSH_NOT_CURRENT_JOB took it for another one.
+
+Leave the job aside when a shader of the draw samples a level the job has
+drawn to, and only then.  A target the job has not written, a depth buffer it
+only tests for one, does not end it.
+
+Found by reading and reproduced by a dry run: eight draws that each sample
+their target went in one job, and take eight with this patch.
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3d_job.c b/src/gallium/drivers/v3d/v3d_job.c
+--- a/src/gallium/drivers/v3d/v3d_job.c
++++ b/src/gallium/drivers/v3d/v3d_job.c
+@@ -423,6 +423,46 @@
+ 
+         struct hash_entry *entry = _mesa_hash_table_search(v3d->jobs, &key);
+         return entry ? entry->data : NULL;
++}
++
++/**
++ * Whether the shader samples a level of a texture that the job has drawn to.
++ * What it drew is in the tile buffer, or not even drawn yet: the texture unit
++ * reads memory, where it is only once the job has ended.
++ */
++static bool
++v3d_shader_samples_target(struct v3d_context *v3d, struct v3d_job *job,
++                          struct v3d_uncompiled_shader *shader)
++{
++        if (!shader)
++                return false;
++
++        const struct shader_info *info = &shader->base.ir.nir->info;
++        struct v3d_texture_stateobj *tex = &v3d->tex[info->stage];
++        unsigned i;
++
++        BITSET_FOREACH_SET(i, info->textures_used, tex->num_textures) {
++                struct pipe_sampler_view *view = tex->textures[i];
++                if (!view || view->target == PIPE_BUFFER)
++                        continue;
++
++                for (int rt = 0; rt <= job->nr_cbufs; rt++) {
++                        const bool is_zs = rt == job->nr_cbufs;
++                        struct pipe_surface *surf =
++                                is_zs ? &job->zsbuf : &job->cbufs[rt];
++                        const uint32_t drawn =
++                                is_zs ? PIPE_CLEAR_DEPTHSTENCIL :
++                                        PIPE_CLEAR_COLOR0 << rt;
++
++                        if (surf->texture == view->texture &&
++                            (job->store & drawn) &&
++                            surf->level >= view->u.tex.first_level &&
++                            surf->level <= view->u.tex.last_level)
++                                return true;
++                }
++        }
++
++        return false;
+ }
+ 
+ /**
+@@ -434,14 +474,24 @@
+  * continue for another one, and submits it: a frontend that sets the
+  * framebuffer for each draw got one job a draw, with a load and a store of
+  * the whole framebuffer in each.
++ *
++ * But a draw that samples what this very job drew must not continue it. The
++ * job is then left aside, and submitted when the draw's inputs are checked.
+  */
+ void
+ v3d_resume_job_for_fbo(struct v3d_context *v3d)
+ {
+-        if (!v3d->job &&
+-            v3d_find_job(v3d, v3d->framebuffer.nr_cbufs,
+-                         &v3d->framebuffer.cbufs[0],
+-                         &v3d->framebuffer.zsbuf)) {
++        if (v3d->job)
++                return;
++
++        struct v3d_job *job = v3d_find_job(v3d, v3d->framebuffer.nr_cbufs,
++                                           &v3d->framebuffer.cbufs[0],
++                                           &v3d->framebuffer.zsbuf);
++
++        if (job &&
++            !v3d_shader_samples_target(v3d, job, v3d->prog.bind_vs) &&
++            !v3d_shader_samples_target(v3d, job, v3d->prog.bind_gs) &&
++            !v3d_shader_samples_target(v3d, job, v3d->prog.bind_fs)) {
+                 v3d_get_job_for_fbo(v3d);
+         }
+ }

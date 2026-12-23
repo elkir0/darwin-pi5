@@ -23,6 +23,7 @@ The core must also compile alone, strictly, as C11.
 from __future__ import annotations
 
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -74,6 +75,17 @@ def compiler() -> str:
         if name and shutil.which(name):
             return name
     pytest.skip("no host C compiler: install clang")
+
+
+def test_the_client_has_the_name_the_sandbox_allows() -> None:
+    """Apple's Sandbox profiles allow ``(iokit-user-client-class "AppleSMCClient")``.  Under another
+    name the open was refused, and PerfPowerServices, which stops counting keys only on the
+    answer "no such key", counted to 2^32."""
+    personalities = plistlib.loads((KEXT / "Info.plist").read_bytes())["IOKitPersonalities"]
+    smc = [p for p in personalities.values() if p.get("IOClass") == "AppleSMC"]
+    assert [p["IOUserClientClass"] for p in smc] == ["AppleSMCClient"]
+    source = (KEXT / "DtvSMC.cpp").read_text()
+    assert re.search(r"OSDefineMetaClassAndStructors\w*\(\s*AppleSMCClient\s*,", source)
 
 
 def test_smc_core_compiles_standalone(tmp_path: Path) -> None:

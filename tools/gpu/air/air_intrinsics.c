@@ -310,10 +310,46 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       return true;
    }
 
+   /* air.{fast_,}frexp.<type>(x, ptr exp): Metal's frexp(x, thread int &exp) returns the
+    * mantissa and stores the exponent through its second argument -- a pointer, so not one
+    * of the numbers the families below read. The exponent is a 32-bit integer whatever the
+    * mantissa's type (Apple's compiler emits air.frexp.f16 over an i32 alloca, and
+    * air.frexp.v4f32 over a <4 x i32> one), and the pointer may be null, which
+    * air_store_ptr already answers as a no-op. Computed at 32 bits and rounded back once,
+    * as the inverse hyperbolics below are: both drivers behind this library lower
+    * nir_frexp_sig/nir_frexp_exp themselves (nir_to_tgsi.c runs nir_lower_frexp, and so
+    * does vir.c after nir_lower_bit_size), and the lowering's own comment asks for 32. */
+   if (!strcmp(op, "fast_frexp") || !strcmp(op, "frexp")) {
+      *handled = true;
+      if (argc != 2)
+         return air_error(c, "intrinsic: air.%s with %u arguments, not 2", op, argc);
+      nir_def *x = air_get_ssa(c, in->operands[1]);
+      struct air_val *p = air_get(c, in->operands[2]);
+      if (!x || !p)
+         return false;
+      if (p->kind != AIR_VAL_PTR)
+         return air_error(c, "intrinsic: air.%s whose second argument is not a pointer it "
+                             "can store through", op);
+      nir_def *x32 = nir_f2f32(&c->b, x);
+      nir_def *sig = nir_frexp_sig(&c->b, x32);
+      nir_def *exp = nir_frexp_exp(&c->b, x32);
+      if (!air_store_ptr(c, p->ptr, exp, 0))
+         return false;
+      air_set(c, &in->base, air_val_ssa(c, nir_f2fN(&c->b, sig, x->bit_size)));
+      return true;
+   }
+
    nir_def *a[4] = { 0 };
    for (unsigned i = 0; i < argc && i < 4; i++)
       if (!(a[i] = air_get_ssa(c, in->operands[1 + i])))
          return false;
+
+   /* A vector of a size NIR does not have is held in a wider one, the rest undefined (air_nir_components):
+    * every other operation here works lane by lane, these three read them all. */
+   const struct air_type *at = argc ? in->operands[1]->type : NULL;
+   if (at && at->kind == AIR_TYPE_VECTOR && air_nir_components(at) > at->count &&
+       (!strcmp(op, "dot") || !strcmp(op, "all") || !strcmp(op, "any")))
+      return air_error(c, "intrinsic: air.%s of a vector of %u elements", op, (unsigned)at->count);
 
    bool is_float = air_type_is_float(air_type_scalar(in->base.type));
    /* the sign of an integer operation is the last-but-one part: air.min.s.i32 */
@@ -344,14 +380,21 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        * Truncate, then step one away from zero if the remainder reaches a
        * half. Not trunc(x + copysign(0.5, x)): that addition rounds for an x
        * just under a half and answers 1 where the answer is 0. x - trunc(x)
-       * is exact for every float, so this needs no magnitude guard, and it
-       * keeps the sign of a negative zero. Checked bit-exact against C's
-       * roundf over the halves, the sub-halves, both zeros and 2^24.
+       * is exact for every float, so this needs no magnitude guard. Checked
+       * bit-exact against C's roundf over the halves, the sub-halves and 2^24.
+       *
+       * One thing is not C's: Apple's GPUs answer +0.0 for a negative number
+       * that rounds to zero, and for -0.0 (rint, trunc and ceil keep the
+       * sign). Measured on an M1 and an M5 Max by Pectin and Malum, 2026-12.
+       * A comparison and not an addition of 0.0, which NIR folds away; a NaN
+       * is not below a half and stays one.
        */
       nir_def *t = nir_ftrunc(&c->b, a[0]);
       nir_def *d = nir_fabs(&c->b, nir_fsub(&c->b, a[0], t));
       r = nir_bcsel(&c->b, nir_fge_imm(&c->b, d, 0.5),
                     nir_fadd(&c->b, t, nir_fsign(&c->b, a[0])), t);
+      r = nir_bcsel(&c->b, nir_flt_imm(&c->b, nir_fabs(&c->b, a[0]), 0.5),
+                    nir_imm_floatN_t(&c->b, 0.0, a[0]->bit_size), r);
    } else if (!strcmp(op, "fast_rint") || !strcmp(op, "rint")) {
       r = nir_fround_even(&c->b, a[0]);
    } else if (!strcmp(op, "fast_trunc") || !strcmp(op, "trunc")) {
@@ -733,10 +776,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
               !strcmp(op, "get_group_id") || !strcmp(op, "get_num_groups")) {
       /* OpenCL's names for the grid, one dimension at a time (the camera pipeline's
        * CMImaging kernels ask get_local_size(0) and (1)): the sysval's component,
-       * at the width the call returns */
+       * at the width the call returns. get_local_size is the group's as it runs, the size
+       * compiled in; get_global_size is the grid's threads, as [[threads_per_grid]] is: the groups
+       * times that size only where groups divide the grid (nir_air.h, AIR_GRID_THREADS_INPUT) */
       nir_def *v = !strcmp(op, "get_local_size") ? nir_load_workgroup_size(&c->b)
                  : !strcmp(op, "get_global_size")
-                    ? nir_imul(&c->b, nir_load_num_workgroups(&c->b), nir_load_workgroup_size(&c->b))
+                    ? nir_load_kernel_input(&c->b, 3, 32, nir_imm_int(&c->b, 0),
+                                            .base = AIR_GRID_THREADS_INPUT, .range = 12)
                  : !strcmp(op, "get_local_id") ? nir_load_local_invocation_id(&c->b)
                  : !strcmp(op, "get_global_id") ? nir_load_global_invocation_id(&c->b, 32)
                  : !strcmp(op, "get_group_id") ? nir_load_workgroup_id(&c->b)
@@ -2717,12 +2763,21 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
  *
  * Threadgroup memory laid out a pixel per thread of the group's x by y, each pixel
  * imageblock_pixel_bytes of the layout the shader declares, from c->imageblock_base (nir_air.h).
- * The group's width is the workgroup size the runtime compiles the kernel for, so it folds.
+ * The group's width is the size the dispatch asked for (nir_air.h, AIR_ASKED_THREADS_INPUT),
+ * which the runtime folds: the size compiled in, and in a piece of a grid the size that was
+ * asked for still, so that a block lies the same way in every piece of one dispatch.
  */
+static nir_def *
+asked_group_size(struct air_ctx *c)
+{
+   return nir_load_kernel_input(&c->b, 3, 32, nir_imm_int(&c->b, 0),
+                                .base = AIR_ASKED_THREADS_INPUT, .range = 12);
+}
+
 static nir_def *
 imageblock_pixel_offset(struct air_ctx *c, nir_def *x, nir_def *y)
 {
-   nir_def *w = nir_channel(&c->b, nir_load_workgroup_size(&c->b), 0);
+   nir_def *w = nir_channel(&c->b, asked_group_size(c), 0);
    nir_def *pix = nir_iadd(&c->b, nir_imul(&c->b, y, w), x);
    return nir_iadd_imm(&c->b, nir_imul_imm(&c->b, pix, c->info->imageblock_pixel_bytes),
                        c->imageblock_base);
@@ -2808,10 +2863,11 @@ imageblock_slice_write(struct air_ctx *c, const struct air_inst *in, const struc
    nir_def *dst = air_get_ssa(c, in->operands[6]);
    if (!origin || !size || !dst)
       return false;
-   /* a size left undefined is the whole block: the group's x by y (CMImaging's write) */
+   /* a size left undefined is the whole block: the group's x by y as it was asked for
+    * (CMImaging's write; imageblock_pixel_offset) */
    const struct air_constant *sk = air_value_as_constant(in->operands[5]);
    if (sk && (sk->ckind == AIR_CONST_UNDEF || sk->ckind == AIR_CONST_POISON))
-      size = nir_trim_vector(&c->b, nir_load_workgroup_size(&c->b), 2);
+      size = nir_trim_vector(&c->b, asked_group_size(c), 2);
    struct air_level_place lp;
    if (!level_place(c, in->operands[7], &lp))
       return air_error(c, "intrinsic: air.%s to a mip level the shader computes", n->part[0]);
@@ -3573,12 +3629,12 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
    if (!strcmp(n.part[0], "imageblock_data"))
       return imageblock_data(c, in);
    /* air.get_imageblock_width / _height: the block is the threadgroup's, a pixel a thread
-    * (imageblock_pixel_offset lays it out so), so its size is the group's x and y (Portrait's
-    * backgroundReplacement writes the block out by them) */
+    * (imageblock_pixel_offset lays it out so), so its size is the group's x and y as the dispatch
+    * asked for them (Portrait's backgroundReplacement writes the block out by them) */
    if (!strcmp(n.part[0], "get_imageblock_width") || !strcmp(n.part[0], "get_imageblock_height")) {
       if (c->nir->info.stage != MESA_SHADER_COMPUTE)
          return air_error(c, "intrinsic: air.%s outside a kernel", n.part[0]);
-      nir_def *size = nir_channel(&c->b, nir_load_workgroup_size(&c->b),
+      nir_def *size = nir_channel(&c->b, asked_group_size(c),
                                   !strcmp(n.part[0], "get_imageblock_height"));
       air_set(c, &in->base, air_val_ssa(c, nir_u2uN(&c->b, size, air_nir_bit_size(c, in->base.type))));
       return true;

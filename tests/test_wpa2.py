@@ -60,6 +60,8 @@ EXPECTED_CASES = [
     "== a GTK of another length, or with the pairwise key's id: not taken",
     '== 600 group keys: the index never says "set nothing"',
     "== a bad MIC once the keys are set, and no entropy for a new handshake",
+    "== key delay: 150 ms wait, exact deadline, and M3 repeated 1, 3 and 10 times",
+    "== key delay: disconnect or new join during the wait forgets the keys",
     "== hostile frames: short, long, wrong lengths",
     "== fuzz: 200000 frames over the parser",
 ]

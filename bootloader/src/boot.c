@@ -47,6 +47,7 @@
 #include "board.h"
 #include "boot_args.h"
 #include "counter.h"
+#include "entropy.h"
 #include "fdt.h"
 #include "payload.h"
 #include "pl011.h"
@@ -136,7 +137,8 @@ static uint64_t virtual_counter(void)
 }
 
 /* Nothing here is a proper entropy source: the goal is a seed that differs
- * from boot to boot and from board to board, mixed into XNU's early random. */
+ * from boot to boot and from board to board, mixed into XNU's early random. The
+ * board's generator is mixed in after it (entropy.c). */
 static void random_seed(uint8_t *seed, uint64_t dtb)
 {
 	uint64_t state = virtual_counter() ^ ((uint64_t)(uintptr_t)seed << 17) ^ (dtb >> 3) ^
@@ -323,6 +325,9 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 			fail("ADT random-seed is not 256 bytes");
 		}
 		random_seed(seed, dtb);
+		pl011_puts(PL011_BASE, "random:  ");
+		pl011_puts(PL011_BASE, entropy_name(entropy_mix_board(seed, RANDOM_SEED_SIZE)));
+		pl011_puts(PL011_BASE, "\n");
 	}
 	{
 		/* Empty, so that the kernel withholds nothing, unless the window was

@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000224 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 15:37:30 -0400
+Subject: [PATCH] arm64: the four SHA-512 instructions, emulated for a program
+ (macOS route)
+
+The Cortex-A76 has no FEAT_SHA512.  Apple's own libraries ask for the feature and
+do without; a program made for Apple's processors may not ask, and died of
+SIGILL.  sha512h, sha512h2, sha512su0 and sha512su1 are computed like the four of
+SHA-3, under the same boot argument, dtvsha3=1.
+
+On the board (m27-hw-140) the four give the answers of an Apple processor.
+---
+ osfmk/arm64/dtv_sha512.h | 108 +++++++++++++++++++++++++++++++++++++++
+ osfmk/arm64/sleh.c       |  43 +++++++++++++++-
+ 2 files changed, 150 insertions(+), 1 deletion(-)
+ create mode 100644 osfmk/arm64/dtv_sha512.h
+
+diff --git a/osfmk/arm64/dtv_sha512.h b/osfmk/arm64/dtv_sha512.h
+new file mode 100644
+index 0000000..28285e7
+--- /dev/null
++++ b/osfmk/arm64/dtv_sha512.h
+@@ -0,0 +1,108 @@
++/*
++ * DarwinTV: sha512h, sha512h2, sha512su0 and sha512su1 (FEAT_SHA512, Armv8.2) in integer
++ * arithmetic, for a core that does not have them, as the Cortex-A76.  Apple's own libraries
++ * ask for the feature before they use the four; a program made for Apple's cores may not.
++ *
++ * All four work on two 64-bit lanes, with the functions of FIPS 180-4.  sha512h and sha512h2
++ * do two rounds: the low lane is computed from the high lane they have just produced.
++ * sha512su0 and sha512su1 make two words of the message schedule.  Both lanes are computed
++ * before out is written, so out may be the same array as d, n or m.  No kernel header and no
++ * vector type: tests/test_sha512.py compares the four with the instructions of the Mac it runs
++ * on, and a whole SHA-512 made of them with hashlib.
++ */
++#ifndef _ARM64_DTV_SHA512_H_
++#define _ARM64_DTV_SHA512_H_
++
++#include <stdint.h>
++
++/* the four encodings (Arm ARM C7.2): base | rm << 16 | rn << 5 | rd, and their masks */
++#define DTV_SHA512H_WORD	0xCE608000u
++#define DTV_SHA512H2_WORD	0xCE608400u
++#define DTV_SHA512SU1_WORD	0xCE608800u
++#define DTV_SHA512SU0_WORD	0xCEC08000u
++#define DTV_SHA512_3REG_MASK	0xFFE0FC00u	/* sha512h, sha512h2, sha512su1: rm, rn, rd free */
++#define DTV_SHA512_SU0_MASK	0xFFFFFC00u	/* sha512su0: rn, rd free; no rm field */
++
++static inline uint64_t
++dtv_sha512_ror(uint64_t x, unsigned k)
++{
++	return (x >> k) | (x << (64 - k));
++}
++
++static inline uint64_t
++dtv_sha512_ch(uint64_t x, uint64_t y, uint64_t z)
++{
++	return (x & y) ^ (~x & z);
++}
++
++static inline uint64_t
++dtv_sha512_maj(uint64_t x, uint64_t y, uint64_t z)
++{
++	return (x & y) ^ (x & z) ^ (y & z);
++}
++
++/* the big sigmas of FIPS 180-4 */
++static inline uint64_t
++dtv_sha512_S0(uint64_t x)
++{
++	return dtv_sha512_ror(x, 28) ^ dtv_sha512_ror(x, 34) ^ dtv_sha512_ror(x, 39);
++}
++
++static inline uint64_t
++dtv_sha512_S1(uint64_t x)
++{
++	return dtv_sha512_ror(x, 14) ^ dtv_sha512_ror(x, 18) ^ dtv_sha512_ror(x, 41);
++}
++
++/* the small sigmas of FIPS 180-4 */
++static inline uint64_t
++dtv_sha512_s0(uint64_t x)
++{
++	return dtv_sha512_ror(x, 1) ^ dtv_sha512_ror(x, 8) ^ (x >> 7);
++}
++
++static inline uint64_t
++dtv_sha512_s1(uint64_t x)
++{
++	return dtv_sha512_ror(x, 19) ^ dtv_sha512_ror(x, 61) ^ (x >> 6);
++}
++
++/*
++ * instr: the instruction word; only its class is decoded, the register fields select the
++ * operands in the caller.  d: the destination register's old value, an operand of all four.
++ * n, m: the source registers.  out: the result, index 0 the low 64 bits; it may be the same
++ * array as d, n or m.  Returns 1 when instr is one of the four and out holds the result,
++ * 0 otherwise, leaving out untouched.
++ */
++static inline int
++dtv_sha512(uint32_t instr, const uint64_t d[2], const uint64_t n[2], const uint64_t m[2],
++    uint64_t out[2])
++{
++	uint64_t o0, o1;
++
++	if ((instr & DTV_SHA512_3REG_MASK) == DTV_SHA512H_WORD) {
++		/* sha512h: the high lane is this round's T1, the low lane the next round's */
++		o1 = d[1] + dtv_sha512_S1(m[1]) + dtv_sha512_ch(m[1], n[0], n[1]);
++		o0 = d[0] + dtv_sha512_S1(m[0] + o1) +
++		    dtv_sha512_ch(m[0] + o1, m[1], n[0]);
++	} else if ((instr & DTV_SHA512_3REG_MASK) == DTV_SHA512H2_WORD) {
++		/* sha512h2: the high lane is the new a = T1 + T2, the low lane the next one */
++		o1 = d[1] + dtv_sha512_S0(m[0]) + dtv_sha512_maj(n[0], m[0], m[1]);
++		o0 = d[0] + dtv_sha512_S0(o1) + dtv_sha512_maj(o1, m[0], m[1]);
++	} else if ((instr & DTV_SHA512_3REG_MASK) == DTV_SHA512SU1_WORD) {
++		/* sha512su1: add sigma1 of n and m to the partial sums in d */
++		o0 = d[0] + dtv_sha512_s1(n[0]) + m[0];
++		o1 = d[1] + dtv_sha512_s1(n[1]) + m[1];
++	} else if ((instr & DTV_SHA512_SU0_MASK) == DTV_SHA512SU0_WORD) {
++		/* sha512su0: add sigma0 of the next word to each lane of d */
++		o0 = d[0] + dtv_sha512_s0(d[1]);
++		o1 = d[1] + dtv_sha512_s0(n[0]);
++	} else {
++		return 0;
++	}
++	out[0] = o0;
++	out[1] = o1;
++	return 1;
++}
++
++#endif /* _ARM64_DTV_SHA512_H_ */
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 2ce8145..e0ff98d 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -38,6 +38,7 @@
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
+ #include <arm64/dtv_pac.h>
++#include <arm64/dtv_sha512.h>
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ #include <arm64/dtv_jscvt.h>
+ #include <arm64/dtv_frintts.h>
+@@ -1235,6 +1236,7 @@ enum dtv_trap_class {
+ 	DTV_TRAP_PSTATE,      /* mrs/msr of the S3_3_c4_c2_5/6/7 state */
+ 	DTV_TRAP_SB,          /* sb, the speculation barrier (FEAT_SB) */
+ 	DTV_TRAP_SHA3,        /* eor3, bcax, rax1, xar, with dtvsha3=1 */
++	DTV_TRAP_SHA512,      /* sha512h, sha512h2, sha512su0, sha512su1, with dtvsha3=1 */
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ 	DTV_TRAP_JSCVT,       /* fjcvtzs (FEAT_JSCVT) */
+ 	DTV_TRAP_FRINTTS,     /* frint32z/x, frint64z/x (FEAT_FRINTTS) */
+@@ -1258,6 +1260,7 @@ static const char * const dtv_trap_names[DTV_TRAP_COUNT] = {
+ 	"mrs/msr state",
+ 	"sb",
+ 	"sha3",
++	"sha512",
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ 	"jscvt",
+ 	"frintts",
+@@ -1383,6 +1386,11 @@ dtv_trap_note(enum dtv_trap_class cls, uint32_t instr, uint64_t pc)
+  * `1100 1110 011 rm 100011 rn rd` and xar is `1100 1110 100 rm imm6 rn rd`;
+  * eor3 answers n ^ m ^ a, bcax n ^ (m & ~a), and the two others work a 64-bit
+  * lane at a time: rax1 answers n ^ rol(m, 1) and xar ror(n ^ m, imm6).
++ *
++ * DarwinTV (M27): the same boot argument covers sha512h, sha512h2, sha512su0
++ * and sha512su1 (FEAT_SHA512), which the A76 lacks too: its
++ * ID_AA64ISAR0_EL1.SHA2 is 1, SHA-256 only.  Apple's libcorecrypto asks for the
++ * feature and does without; this is for a program that does not ask.
+  */
+ union dtv_q {
+ 	uint128_t q;
+@@ -1399,7 +1407,7 @@ dtv_sha3_enabled(void)
+ 
+ 		dtv_sha3_state = PE_parse_boot_argn("dtvsha3", &value, sizeof(value)) && value ? 2 : 1;
+ 		if (dtv_sha3_state == 2) {
+-			printf("dtv: eor3, bcax, rax1 and xar of FEAT_SHA3 emulated at EL0 (dtvsha3=1)\n");
++			printf("dtv: eor3, bcax, rax1, xar of FEAT_SHA3 and sha512h, sha512h2, sha512su0, sha512su1 of FEAT_SHA512 emulated at EL0 (dtvsha3=1)\n");
+ 		}
+ 	}
+ 	return dtv_sha3_state == 2;
+@@ -1463,6 +1471,33 @@ dtv_emulate_sha3_at_el0(arm_saved_state_t *state, uint32_t instr)
+ 	return TRUE;
+ }
+ 
++/*
++ * sha512h, sha512h2, sha512su0 and sha512su1 on the saved registers, with the
++ * operations of osfmk/arm64/dtv_sha512.h.  The destination's old value is an
++ * operand of all four.  Returns TRUE when the instruction was emulated.
++ */
++static boolean_t
++dtv_emulate_sha512_at_el0(arm_saved_state_t *state, uint32_t instr)
++{
++	arm_neon_saved_state_t *ns = current_thread()->machine.uNeon;
++	union dtv_q nd, md, dd;
++	uint64_t out[2];
++	unsigned int rd = instr & 0x1F, rn = (instr >> 5) & 0x1F, rm = (instr >> 16) & 0x1F;
++
++	if (ns == NULL || !is_saved_state64(state)) {
++		return FALSE;
++	}
++	dtv_q_read(ns, rd, &dd);
++	dtv_q_read(ns, rn, &nd);
++	dtv_q_read(ns, rm, &md);
++	if (!dtv_sha512(instr, dd.d, nd.d, md.d, out)) {
++		return FALSE;
++	}
++	bcopy(out, &ns->ns_64.v.q[rd], sizeof(out));
++	set_user_saved_state_pc(state, get_saved_state_pc(state) + 4);
++	return TRUE;
++}
++
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ static int dtv_jscvt_fast_state;	/* 0: the boot argument is not read yet, 1: off, 2: on */
+ 
+@@ -1868,6 +1903,12 @@ handle_uncategorized(arm_saved_state_t *state)
+ 		dtv_trap_note(DTV_TRAP_SHA3, instr, get_saved_state_pc(state) - 4);
+ 		return;
+ 	}
++	/* DarwinTV (M27): with dtvsha3=1, the SHA-512 group a core without FEAT_SHA512 takes as undefined. */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && dtv_sha3_enabled() &&
++	    dtv_emulate_sha512_at_el0(state, instr)) {
++		dtv_trap_note(DTV_TRAP_SHA512, instr, get_saved_state_pc(state) - 4);
++		return;
++	}
+ #if DARWIN_TV_KEXT_ABI_MACOSX
+ 	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && dtv_emulate_jscvt_at_el0(state, instr)) {
+ 		dtv_trap_note(DTV_TRAP_JSCVT, instr, get_saved_state_pc(state) - 4);
+-- 
+2.52.0
+

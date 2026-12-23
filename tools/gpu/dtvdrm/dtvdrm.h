@@ -53,6 +53,15 @@ int dtvdrm_open_fb(int fd, struct dtv_v3d_fb *fb_out);
 int dtvdrm_surface_import_unsupported(void);
 
 /*
+ * Tell the kernel that this driver moved the lock seed of the imported IOSurface `surface_id` to
+ * `seed`, to say that it drew in it, and wrote nothing by the processor (DTV_V3D_SEL_SURFACE_SEED).
+ * Returns 0, or -1: EIO from a kernel that does not want to know (no dtvfbdamage, or an older one),
+ * ENOENT for a surface that is not imported. Nothing depends on it but the part of a frame that is
+ * copied to the screen.
+ */
+int dtvdrm_surface_seed(int fd, uint32_t surface_id, uint32_t seed);
+
+/*
  * The GPU's totals since the process started, for a caller's per-second line
  * (dtvmetal_stats in the Metal plug-in, rwa_gpu_stats in libdtv-air): how many
  * SUBMIT_CL and SUBMIT_CSD calls reached the kernel, how many of them failed, and

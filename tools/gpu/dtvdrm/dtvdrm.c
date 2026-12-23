@@ -6,8 +6,10 @@
  */
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <mach/error.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -48,6 +50,7 @@ typedef uint32_t IOOptionBits;
 #define kIOReturnIOError (err_system(0x38) | err_sub(0) | 0x2ca)
 #define kIOReturnTimeout (err_system(0x38) | err_sub(0) | 0x2d6)
 #define kIOReturnUnsupported (err_system(0x38) | err_sub(0) | 0x2c7)
+#define kIOReturnNotFound (err_system(0x38) | err_sub(0) | 0x2f0)
 #define kIOMapAnywhere 0x00000001u
 
 extern CFMutableDictionaryRef IOServiceMatching(const char *name);
@@ -526,6 +529,52 @@ static void log_unsupported_request_once_locked(unsigned long request)
 	fprintf(stderr, "dtvdrm: unsupported ioctl request 0x%lx\n", request);
 }
 
+/*
+ * A Sandbox can refuse pipe() and /dev/null and still let this library read its own folder:
+ * WebKit's GPU process (com.apple.WebKit.GPUProcess.sb). The library's file, else a folder above
+ * it: each is a key of its own, and one a connection has already is passed over. Returns -1 when
+ * none is left.
+ */
+static int own_file_fd(struct stat *st_out)
+{
+	static const char here; /* an address of this library */
+	char path[PATH_MAX];
+	Dl_info info;
+
+	if (dladdr(&here, &info) == 0 || info.dli_fname == NULL ||
+	    strlcpy(path, info.dli_fname, sizeof(path)) >= sizeof(path)) {
+		errno = ENOENT;
+		return -1;
+	}
+	for (;;) {
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+		if (fd >= 0 && fstat(fd, st_out) == 0) {
+			bool taken = false;
+
+			pthread_mutex_lock(&g_lock);
+			for (size_t i = 0; i < DTVDRM_MAX_CONNS; i++) {
+				if (g_conns[i].in_use && g_conns[i].st_dev == st_out->st_dev &&
+				    g_conns[i].st_ino == st_out->st_ino)
+					taken = true;
+			}
+			pthread_mutex_unlock(&g_lock);
+			if (!taken)
+				return fd;
+		}
+		if (fd >= 0)
+			close(fd);
+
+		char *slash = strrchr(path, '/');
+
+		if (slash == NULL || slash == path) {
+			errno = EMFILE;
+			return -1;
+		}
+		*slash = '\0';
+	}
+}
+
 static int alloc_key_fd(struct stat *st_out)
 {
 	int pfd[2];
@@ -541,6 +590,9 @@ static int alloc_key_fd(struct stat *st_out)
 		fd = pfd[0];
 		(void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 	} else {
+		fd = own_file_fd(st_out);
+		if (fd >= 0)
+			return fd;
 		fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
 	}
 
@@ -697,7 +749,7 @@ static void job_queued(int fd, uint64_t seq, uint64_t bo_handles, uint32_t bo_ha
 
 /* --- Public DarwinTV API --- */
 
-int dtvdrm_open(void)
+static int open_connection(void)
 {
 	pthread_mutex_lock(&g_lock);
 	const struct dtvdrm_kernel_ops *ops = g_ops;
@@ -782,6 +834,19 @@ int dtvdrm_open(void)
 	return fd;
 }
 
+int dtvdrm_open(void)
+{
+	/* one at a time: a key is chosen before the connection that takes it is recorded */
+	static pthread_mutex_t opening = PTHREAD_MUTEX_INITIALIZER;
+
+	pthread_mutex_lock(&opening);
+	int fd = open_connection();
+	int saved = errno;
+	pthread_mutex_unlock(&opening);
+	errno = saved;
+	return fd;
+}
+
 int dtvdrm_close(int fd)
 {
 	pthread_mutex_lock(&g_lock);
@@ -831,6 +896,31 @@ int dtvdrm_queued(int fd)
 	int queued = c && c->queued;
 	pthread_mutex_unlock(&g_lock);
 	return queued;
+}
+
+int dtvdrm_surface_seed(int fd, uint32_t surface_id, uint32_t seed)
+{
+	pthread_mutex_lock(&g_lock);
+	const struct dtvdrm_conn *c = find_conn_locked(fd);
+	if (!c) {
+		pthread_mutex_unlock(&g_lock);
+		errno = EBADF;
+		return -1;
+	}
+	const struct dtvdrm_kernel_ops *ops = g_ops;
+	uint32_t io_conn = c->io_conn;
+	pthread_mutex_unlock(&g_lock);
+
+	const uint64_t in[2] = {surface_id, seed};
+	uint64_t t0 = mach_absolute_time();
+	int32_t kr = ops->call_method(io_conn, DTV_V3D_SEL_SURFACE_SEED, in, 2, NULL, 0, NULL, NULL,
+				      NULL, NULL);
+	dtvdrm_counted(&g_other_calls, &g_other_ns, t0);
+	if (kr != kIOReturnSuccess) {
+		errno = kr == kIOReturnNotFound ? ENOENT : ioreturn_to_errno(kr);
+		return -1;
+	}
+	return 0;
 }
 
 int dtvdrm_get_version(int fd, uint32_t *version_out)

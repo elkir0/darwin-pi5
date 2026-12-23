@@ -58,6 +58,41 @@
 #define F_CLM_BYTES 2676u			 /* the 7.45.265 CLM's size (M/cyw43455_firmware.cpp) */
 #define F_RX_QUEUE 256u
 #define F_STARTUP_US 12000000u			 /* what the whole bring-up may take */
+#define F_WIRE_MAX 128u
+#define F_TIMED_MAX 32u
+#define F_OUTCOMES_MAX 8u
+
+enum wire_kind {
+	WIRE_M2 = 1,
+	WIRE_M4 = 2,
+	WIRE_G2 = 3,
+	WIRE_KEY_PTK = 4,
+	WIRE_KEY_GTK = 5,
+	WIRE_JOIN = 6,
+	WIRE_DISASSOC = 7,
+};
+
+struct wire_event {
+	enum wire_kind kind;
+	uint64_t at_us;
+	uint8_t detail;
+};
+
+struct fake_timed {
+	bool active;
+	uint64_t at_us;
+	uint8_t frame[DTV_CYW_BUF_RX];
+	uint32_t len;
+};
+
+struct fake_join_outcome {
+	uint32_t status;
+	uint32_t delay_ms;
+	uint32_t step_type;
+	uint32_t step_status;
+	uint32_t step_reason;
+	bool send_early_m1;
+};
 
 static unsigned int checks;
 static unsigned int failures;
@@ -135,6 +170,9 @@ struct fake {
 	uint32_t vector_written; /* the reset vector written at the backplane's address 0 */
 	uint8_t event_msgs[16];
 	uint32_t radio_value;
+	uint32_t retry_srl, retry_lrl; /* firmware short/long retry limits (defaults 7 and 6) */
+	bool scenario_refuse_retries;
+	bool scenario_refuse_retries_get;
 	/* the peer's counters */
 	uint32_t escans_started, clm_bytes_seen, clm_chunks;
 	uint32_t data_frames_rx;
@@ -212,6 +250,15 @@ struct fake {
 	uint32_t ap_last_m2_len;
 	uint8_t ap_last_m4[512];
 	uint32_t ap_last_m4_len;
+	/* wire timeline, timed events and scripted join outcomes */
+	struct wire_event wire[F_WIRE_MAX];
+	uint32_t wire_count;
+	struct fake_timed timed[F_TIMED_MAX];
+	struct fake_join_outcome join_outcomes[F_OUTCOMES_MAX];
+	uint32_t join_outcome_head, join_outcome_tail;
+	uint32_t ap_join_cmds;
+	bool ap_join_failed;
+	uint8_t ap_last_join_req[DTV_CYW_JOIN_BYTES];
 	/* the statistics the test checks */
 	uint32_t cmds, cmd52, cmd53, block_transfers, byte_transfers;
 	uint32_t tcm_writes, tcm_reads;
@@ -357,6 +404,17 @@ static void fake_irq_disarm(void *ctx)
 }
 
 static void card_appear(void);
+static void timed_events_deliver(void);
+
+static void wire_record(enum wire_kind kind, uint8_t detail)
+{
+	if (g.wire_count < F_WIRE_MAX) {
+		g.wire[g.wire_count].kind = kind;
+		g.wire[g.wire_count].at_us = g.now;
+		g.wire[g.wire_count].detail = detail;
+		g.wire_count++;
+	}
+}
 
 static void fake_sleep(void *ctx, uint32_t us)
 {
@@ -366,6 +424,7 @@ static void fake_sleep(void *ctx, uint32_t us)
 	g.idle_since = g.now;
 	g_accesses = 0;
 	card_appear();
+	timed_events_deliver();
 }
 
 static uint64_t fake_now(void *ctx)
@@ -459,13 +518,23 @@ static int fake_board_mac(void *ctx, uint8_t mac[6])
 	return 0;
 }
 
-/* The wait of the thread: the card's interrupt, or the timeout. */
+/* The wait of the thread: the card's interrupt, or the timeout (or the next scheduled event). */
 static void fake_wait_irq(void *ctx, uint32_t us)
 {
 	(void)ctx;
 	if (!g.irq_pending) {
-		g.now += us;
+		uint64_t target = g.now + us;
+
+		for (uint32_t i = 0; i < F_TIMED_MAX; i++) {
+			if (g.timed[i].active && g.timed[i].at_us < target) {
+				target = g.timed[i].at_us;
+			}
+		}
+		if (target > g.now) {
+			g.now = target;
+		}
 		card_appear();
+		timed_events_deliver();
 	}
 	g.irq_pending = 0;
 	g.idle_since = g.now;
@@ -1394,6 +1463,39 @@ static void queue_push(const uint8_t *frame, uint32_t len)
 	queue_push_padded(frame, len, padded);
 }
 
+static void timed_push(uint64_t at_us, const uint8_t *frame, uint32_t len)
+{
+	if (at_us <= g.now) {
+		queue_push(frame, len);
+		return;
+	}
+	for (uint32_t i = 0; i < F_TIMED_MAX; i++) {
+		if (!g.timed[i].active) {
+			g.timed[i].active = true;
+			g.timed[i].at_us = at_us;
+			memcpy(g.timed[i].frame, frame, len);
+			g.timed[i].len = len;
+			return;
+		}
+	}
+	strict("the fake's timed event queue overflows");
+}
+
+static void timed_events_deliver(void)
+{
+	for (uint32_t i = 0; i < F_TIMED_MAX; i++) {
+		if (g.timed[i].active && g.timed[i].at_us <= g.now) {
+			g.timed[i].active = false;
+			/* Stamp current dongle credit/flow at actual transmit time. */
+			if (g.timed[i].len >= DTV_CYW_SDPCM_HEADER) {
+				g.timed[i].frame[8] = g.hold_flow ? 1u << 2 : 0u;
+				g.timed[i].frame[9] = g.credit;
+			}
+			queue_push(g.timed[i].frame, g.timed[i].len);
+		}
+	}
+}
+
 /* Builds an SDPCM frame of a channel: header, payload; the credit and the flow are the peer's. */
 static uint32_t sdpcm_frame(uint8_t *out, uint8_t channel, const uint8_t *payload, uint32_t len)
 {
@@ -2000,6 +2102,7 @@ static bool ap_take_data(const uint8_t *payload, uint32_t len)
 	 * §12.7.2 Table 12-7); a mask that omits SECURE would let M4 through (KRACK). */
 	if ((key_info & 0x13cfu) == 0x010au) {
 		g.ap_m2_received++;
+		wire_record(WIRE_M2, eth[30]);
 		if (g.ap_ignore_m2) {
 			return true; /* the attack scenarios: the AP does not answer */
 		}
@@ -2030,6 +2133,7 @@ static bool ap_take_data(const uint8_t *payload, uint32_t len)
 	/* M4: desc_v2, pairwise, mic, secure; no ack, no install, no encrypted. */
 	if ((key_info & 0x13cfu) == 0x030au) {
 		g.ap_m4_received++;
+		wire_record(WIRE_M4, eth[30]);
 		memcpy(g.ap_last_m4, eth, eth_len < sizeof(g.ap_last_m4) ? eth_len
 							     : sizeof(g.ap_last_m4));
 		g.ap_last_m4_len = eth_len;
@@ -2043,6 +2147,7 @@ static bool ap_take_data(const uint8_t *payload, uint32_t len)
 	/* G2: desc_v2, mic, secure; no pairwise, no ack, no install, no encrypted. */
 	if ((key_info & 0x13cfu) == 0x0302u) {
 		g.ap_g2_received++;
+		wire_record(WIRE_G2, eth[30]);
 		if (!ap_verify_mic(eth, eth_len)) {
 			strict("the AP refused G2's MIC");
 		}
@@ -2233,12 +2338,78 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 				if (load_le32(value + 64) != 1u || load_le16(value + 68) != 0x1006u) {
 					strict("a join on the chanspec %04x", load_le16(value + 68));
 				}
-				if (g.ap_joined) {
+				if (load_le32(value + 40) != DTV_CYW_JOIN_NPROBES ||
+				    load_le32(value + 44) != DTV_CYW_JOIN_ACTIVE_MS ||
+				    load_le32(value + 48) != DTV_CYW_JOIN_PASSIVE_MS ||
+				    load_le32(value + 52) != 0xffffffffu) {
+					strict("a join with unexpected dwell parameters (%u, %u, %u, %08x)",
+					       load_le32(value + 40), load_le32(value + 44),
+					       load_le32(value + 48), load_le32(value + 52));
+				}
+				if (g.ap_joined && !g.ap_join_failed) {
 					strict("a join while the firmware is in a network");
 				}
+				g.ap_join_cmds++;
+				memcpy(g.ap_last_join_req, value, DTV_CYW_JOIN_BYTES);
+				wire_record(WIRE_JOIN, (uint8_t)g.ap_join_cmds);
 				g.ap_joined = true;
+				g.ap_join_failed = false;
 				g.ap_have_ptk = false;
 				g.ap_anonce[0]++;
+				if (g.join_outcome_head != g.join_outcome_tail) {
+					struct fake_join_outcome o =
+					    g.join_outcomes[g.join_outcome_head % F_OUTCOMES_MAX];
+					uint8_t ev[DTV_CYW_BUF_RX];
+					uint64_t at = g.now + (uint64_t)o.delay_ms * 1000u;
+
+					g.join_outcome_head++;
+					send_response(command, id, NULL, 0);
+					if (o.send_early_m1) {
+						uint32_t m1l = ap_eapol_frame(
+						    ev, 0x008au, g.ap_anonce, NULL, 0u, false,
+						    g_w.mac);
+
+						timed_push(g.now + 1000u, ev, m1l);
+						g.ap_m1_sent++;
+					}
+					if (o.step_type != 0u) {
+						uint64_t step_at =
+						    at > g.now + 1000u ? at - 1000u : g.now;
+						uint32_t sl = ap_event_frame(
+						    ev, o.step_type, o.step_status, o.step_reason,
+						    0u);
+
+						timed_push(step_at, ev, sl);
+					}
+					if (o.status == DTV_CYW_EVENT_STATUS_SUCCESS) {
+						uint32_t l = ap_event_frame(
+						    ev, DTV_CYW_EVENT_SET_SSID, 0u, 0u, 0u);
+
+						timed_push(at, ev, l);
+						l = ap_event_frame(ev, DTV_CYW_EVENT_LINK, 0u, 0u,
+								   1u);
+						timed_push(at, ev, l);
+						g.ap_associated = true;
+						if (!g.ap_delay_m1) {
+							l = ap_eapol_frame(ev, 0x008au,
+									   g.ap_anonce, NULL, 0u,
+									   false, g_w.mac);
+							timed_push(at, ev, l);
+							g.ap_m1_sent++;
+						}
+					} else {
+						uint32_t l = ap_event_frame(
+						    ev, DTV_CYW_EVENT_SET_SSID, o.status, 0u, 0u);
+
+						g.ap_join_failed = true;
+						timed_push(at, ev, l);
+					}
+					return;
+				}
+				if (g.ap_assoc_status != DTV_CYW_EVENT_STATUS_SUCCESS &&
+				    g.ap_assoc_status != 0xffffffffu) {
+					g.ap_join_failed = true;
+				}
 				if (!g.ap_early) send_response(command, id, NULL, 0);
 				/* The association completes: SET_SSID then M1.  The
 				 * supplicant's address is the core's MAC, which the
@@ -2283,6 +2454,8 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 					g.ap_keys_installed++;
 					g.key_set[index] = true;
 					memcpy(g.key[index], value + 8, 16u);
+					wire_record(index == 0u ? WIRE_KEY_PTK : WIRE_KEY_GTK,
+						    (uint8_t)index);
 				}
 				send_response(command, id, NULL, 0);
 				return;
@@ -2301,6 +2474,32 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 		send_response(command, id, NULL, 0);
 		return;
 	}
+	if (command == DTV_CYW_WLC_SET_SRL || command == DTV_CYW_WLC_SET_LRL) {
+		if (g.scenario_refuse_retries) {
+			g.status_refuse = 0xffffffe9u; /* -23: ENOTSUP */
+			send_response(command, id, NULL, 0);
+			return;
+		}
+		if (set && data_len >= 4u) {
+			if (command == DTV_CYW_WLC_SET_SRL) {
+				g.retry_srl = load_le32(data);
+			} else {
+				g.retry_lrl = load_le32(data);
+			}
+		}
+		send_response(command, id, NULL, 0);
+		return;
+	}
+	if (command == DTV_CYW_WLC_GET_SRL || command == DTV_CYW_WLC_GET_LRL) {
+		if (g.scenario_refuse_retries_get) {
+			g.status_refuse = 0xffffffe9u;
+			send_response(command, id, NULL, 0);
+			return;
+		}
+		store_le32(value, command == DTV_CYW_WLC_GET_SRL ? g.retry_srl : g.retry_lrl);
+		send_response(command, id, value, 4u);
+		return;
+	}
 	if (command == DTV_CYW_WLC_UP || command == DTV_CYW_WLC_SET_RADIO ||
 	    command == DTV_CYW_WLC_SET_INFRA) {
 		if (set && data_len >= 4u && command == DTV_CYW_WLC_SET_RADIO) {
@@ -2315,7 +2514,9 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 			strict("a disassociation from no network");
 		}
 		g.ap_disassoc++;
+		wire_record(WIRE_DISASSOC, 0u);
 		g.ap_joined = false;
+		g.ap_join_failed = false;
 		g.ap_associated = false;
 		g.ap_handshake_done = false;
 		send_response(command, id, NULL, 0);
@@ -2466,6 +2667,8 @@ static void fake_reset(void)
 	}
 	/* the board: everything idle */
 	g.bp_window = DTV_CYW_BP_ENUM_BASE;
+	g.retry_srl = 7u; /* CYW43455 firmware defaults (Project Malum, commit c565e2c) */
+	g.retry_lrl = 6u;
 	/* the cores, at the addresses the 43455 has them (M/wifi_bcm43455.cpp logs them) */
 	g.cr4.base = 0x18408000u;
 	g.cr4.wrapper = 0x18409000u;
@@ -2852,6 +3055,9 @@ static void scenario_firmware(void)
 	CHECK(log_count("MAC d8:3a:dd:11:22:34") == 1u);
 	CHECK(log_count("country FR (dtvwifi_country)") == 1u);
 	CHECK(log_count("CLM loaded") == 1u);
+	CHECK(g.retry_srl == DTV_CYW_FRAME_TRIES && g.retry_lrl == DTV_CYW_FRAME_TRIES);
+	CHECK(g_w.short_tries == DTV_CYW_FRAME_TRIES && g_w.long_tries == DTV_CYW_FRAME_TRIES);
+	CHECK(log_count("frame retry limits: short=15 long=15") == 1u);
 	/* the 43455's flow control was set before F2 carried frames */
 	CHECK(g.f2_watermark_set && g.mesbusy_set && g.devctl_set);
 	CHECK(fake_irq_armed == 1u && !fake_irq_masked);
@@ -3464,11 +3670,15 @@ static void scenario_networks(void)
 		}
 		CHECK(station_network(&b) == t[i].want);
 	}
-	/* the chanspec in the 5 GHz band (the 2.4 GHz one is checked at each join of the fake) */
+	/* the chanspec in the 5 GHz band and dwell parameters (Project Malum, commit 85ae010) */
 	b.band_5g = 1;
 	b.channel = 44;
 	station_pack_join(&g_w, request, &b);
 	CHECK(load_le16(request + 68) == (0xc000u | 0x1000u | 44u));
+	CHECK(load_le32(request + 40) == DTV_CYW_JOIN_NPROBES);
+	CHECK(load_le32(request + 44) == DTV_CYW_JOIN_ACTIVE_MS);
+	CHECK(load_le32(request + 48) == DTV_CYW_JOIN_PASSIVE_MS);
+	CHECK(load_le32(request + 52) == 0xffffffffu);
 }
 
 static void scenario_handshake_attacks(void)
@@ -3569,6 +3779,17 @@ static void scenario_rejoin(void)
 	CHECK(link_now().rejoins == 3u && link_now().joins == 4u);
 	CHECK(link_now().refusal == DTV_CYW_REFUSED_TIMEOUT);
 	check_out();
+
+	/* nor does an access point that is silent after M2 end it at once: the passphrase was right
+	 * a moment ago */
+	g.ap_assoc_status = 0u;
+	CHECK(station_up());
+	g.ap_ignore_m2 = true;
+	ap_send_link_down();
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 2000u));
+	CHECK(link_now().rejoins == 6u && link_now().refusal == DTV_CYW_REFUSED_MIC);
+	check_out();
+	g.ap_ignore_m2 = false;
 
 	/* a link that was steady has its three tries back; a leave ends the wait at once */
 	g.ap_assoc_status = 0u;
@@ -3744,6 +3965,402 @@ static void scenario_threads(void)
 	check_out();
 }
 
+/*
+ * Repair 2 (Project Malum, commit c565e2c, MIT): 15 frame retries (short and long) set after
+ * the firmware starts; a firmware that refuses is logged and not fatal.
+ */
+static void scenario_retry_limits(void)
+{
+	/* Normal boot: short and long retry limits raised from 7/6 to 15/15. */
+	fake_reset();
+	core_init();
+	CHECK(dtv_cyw43455_identify(&g_w) == DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_download(&g_w, NULL) == DTV_CYW43455_OK);
+	CHECK(g.retry_srl == 15u && g.retry_lrl == 15u);
+	CHECK(g_w.short_tries == 15u && g_w.long_tries == 15u);
+	CHECK(log_count("frame retry limits: short=15 long=15") == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* Firmware refuses SET_SRL and SET_LRL: logged, not fatal, defaults 7 and 6 remain. */
+	fake_reset();
+	g.scenario_refuse_retries = true;
+	core_init();
+	CHECK(dtv_cyw43455_identify(&g_w) == DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_download(&g_w, NULL) == DTV_CYW43455_OK);
+	CHECK(g.retry_srl == 7u && g.retry_lrl == 6u);
+	CHECK(g_w.short_tries == 7u && g_w.long_tries == 6u);
+	CHECK(log_count("short retry limit 15 refused") == 1u);
+	CHECK(log_count("long retry limit 15 refused") == 1u);
+	CHECK(log_count("frame retry limits: short=7 long=6") == 1u);
+	g.in_startup = false;
+	CHECK(run_until(scan_done, 2000u));
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* Firmware refuses both SET and GET: still not fatal, limits recorded as 0 (-1 logged). */
+	fake_reset();
+	g.scenario_refuse_retries = true;
+	g.scenario_refuse_retries_get = true;
+	core_init();
+	CHECK(dtv_cyw43455_identify(&g_w) == DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_download(&g_w, NULL) == DTV_CYW43455_OK);
+	CHECK(g_w.short_tries == 0u && g_w.long_tries == 0u);
+	CHECK(log_count("frame retry limits: short=-1 long=-1") == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/* Helper: builds a fresh M3 with the current AP PTK and incremented replay counter, queued at
+ * at_us (or immediately if at_us <= g.now). */
+static void ap_schedule_m3_repeat(uint64_t at_us, bool new_replay)
+{
+	uint8_t frame[DTV_CYW_BUF_RX];
+	uint32_t len;
+
+	if (!new_replay) {
+		timed_push(at_us, g.ap_last_m3, g.ap_last_m3_len);
+		g.ap_m3_sent++;
+		return;
+	}
+	/* Rebuild M3 with incremented replay counter (same PTK, same GTK). */
+	{
+		uint8_t kde[24] = {0xdd, 0x16, 0x00, 0x0f, 0xac, 0x01, 0x01, 0x00};
+		uint8_t plain[64 + 24];
+		uint32_t plain_len = 0;
+		uint8_t wrapped[64 + 24 + 8];
+		uint32_t wrapped_len;
+
+		memcpy(plain, g.ap_rsn_ie, g.ap_rsn_ie_len);
+		plain_len = g.ap_rsn_ie_len;
+		memcpy(kde + 8, g.ap_gtk, 16u);
+		memcpy(plain + plain_len, kde, 24u);
+		plain_len += 24u;
+		plain[plain_len++] = 0xddu;
+		plain[plain_len++] = 0u;
+		while (plain_len % 8u != 0u) plain[plain_len++] = 0u;
+		wrapped_len = t_key_wrap(g.ap_ptk + 16, plain, plain_len, wrapped, sizeof(wrapped));
+		g.ap_replay++;
+		len = ap_eapol_frame(frame, 0x13cau, g.ap_anonce, wrapped, wrapped_len, true,
+				     g_w.mac);
+		memcpy(g.ap_last_m3, frame, len);
+		g.ap_last_m3_len = len;
+		timed_push(at_us, frame, len);
+		g.ap_m3_sent++;
+	}
+}
+
+/*
+ * Repair 1 (Project Malum, commit 0f63300, MIT): M4 leaves before keys are installed, keys
+ * wait 150 ms, M3 repeated 1/3/10 times during and after the wait (with same and higher replay
+ * counters) sends M4 again, starts the wait over and never reinstalls
+ * keys, and a disconnect or new join during the wait forgets the keys.
+ */
+static void scenario_key_delay(void)
+{
+	static const unsigned counts[] = {1u, 3u, 10u};
+
+	/* 0. M3 arriving before M1 (before the wait): ignored, logged, zero keys installed. */
+	station_bring_up();
+	g.ap_delay_m1 = true;
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_KEYS, 50u));
+	{
+		uint8_t dummy_snonce[32];
+
+		memset(dummy_snonce, 0x33, sizeof(dummy_snonce));
+		ap_derive_ptk(dummy_snonce, g_w.mac);
+		ap_send_m3(g_w.mac);
+		station_passes(5u);
+		CHECK(g.ap_m4_received == 0u && g.ap_keys_installed == 0u);
+		CHECK(!dtv_wpa2_keys_pending(&g_w.wpa2));
+		CHECK(log_count("EAPOL frame ignored") == 1u);
+	}
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* 1. Exact order on the wire (M4 -> 150 ms -> PTK -> GTK) and exact timestamp. */
+	station_bring_up();
+	g.wire_count = 0u;
+	CHECK(station_up());
+	{
+		int m4_idx = -1, ptk_idx = -1, gtk_idx = -1;
+
+		for (uint32_t i = 0; i < g.wire_count; i++) {
+			if (g.wire[i].kind == WIRE_M4 && m4_idx < 0) m4_idx = (int)i;
+			if (g.wire[i].kind == WIRE_KEY_PTK && ptk_idx < 0) ptk_idx = (int)i;
+			if (g.wire[i].kind == WIRE_KEY_GTK && gtk_idx < 0) gtk_idx = (int)i;
+		}
+		CHECK(m4_idx >= 0 && ptk_idx > m4_idx && gtk_idx > ptk_idx);
+		CHECK(g.wire[ptk_idx].at_us - g.wire[m4_idx].at_us == DTV_WPA2_KEY_DELAY_US);
+		CHECK(g.wire[gtk_idx].at_us >= g.wire[ptk_idx].at_us);
+	}
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* 2. M3 repeated 1, 3, and 10 times during AND after the 150 ms wait, with incrementing
+	 * replay counters: every repeat gets M4, and the keys install once, 150 ms after the
+	 * last. */
+	for (unsigned ci = 0; ci < sizeof(counts) / sizeof(counts[0]); ci++) {
+		unsigned rep = counts[ci];
+
+		station_bring_up();
+		g.wire_count = 0u;
+		CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+		/* Run until M4 #1 is sent; keys must NOT be installed yet. */
+		for (unsigned p = 0; p < 50u && g.ap_m4_received == 0u; p++) {
+			CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+		}
+		CHECK(g.ap_m4_received == 1u && g.ap_keys_installed == 0u);
+		CHECK(link_now().state == DTV_CYW_LINK_KEYS && !g_w.associated);
+		CHECK(dtv_wpa2_keys_pending(&g_w.wpa2));
+
+		/* Schedule rep repeats of M3 during the remaining 150 ms wait (each spaced 4 ms
+		 * apart so every repeat arrives on its own wake before t_m4 + 150 ms). */
+		for (unsigned i = 0; i < rep; i++) {
+			ap_schedule_m3_repeat(g.now + (uint64_t)(i + 1u) * 4000u, (i & 1u) != 0u);
+		}
+		CHECK(station_until(DTV_CYW_LINK_UP, 100u));
+		CHECK(g.ap_m4_received == 1u + rep);
+		CHECK(g.ap_keys_installed == 2u);
+		/* The first PTK installation came AFTER all in-wait M4s, and 150 ms after the last. */
+		{
+			uint64_t ptk_at = 0u, m4_at = 0u;
+			unsigned m4_before_ptk = 0u;
+
+			for (uint32_t i = 0; i < g.wire_count; i++) {
+				if (g.wire[i].kind == WIRE_KEY_PTK) {
+					ptk_at = g.wire[i].at_us;
+					break;
+				}
+				if (g.wire[i].kind == WIRE_M4) {
+					m4_before_ptk++;
+					m4_at = g.wire[i].at_us;
+				}
+			}
+			CHECK(ptk_at == m4_at + DTV_WPA2_KEY_DELAY_US);
+			CHECK(m4_before_ptk == 1u + rep);
+		}
+
+		/* Now repeat M3 rep times AFTER the wait with higher replay counters: all
+		 * answered with M4, ZERO additional key installations (KRACK). */
+		for (unsigned i = 0; i < rep; i++) {
+			ap_schedule_m3_repeat(g.now, true);
+			station_passes(2u);
+		}
+		CHECK(g.ap_m4_received == 1u + 2u * rep);
+		CHECK(g.ap_keys_installed == 2u);
+		CHECK(link_now().state == DTV_CYW_LINK_UP);
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+
+	/* 3. Disconnect (leave) during the 150 ms wait forgets the keys. */
+	station_bring_up();
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	for (unsigned p = 0; p < 50u && g.ap_m4_received == 0u; p++) {
+		CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+	}
+	CHECK(g.ap_m4_received == 1u && g.ap_keys_installed == 0u);
+	CHECK(dtv_wpa2_keys_pending(&g_w.wpa2));
+	CHECK(dtv_cyw43455_leave(&g_w) == 0);
+	CHECK(station_until(DTV_CYW_LINK_IDLE, 10u));
+	station_passes(10u); /* well past 150 ms */
+	CHECK(g.ap_keys_installed == 0u);
+	CHECK(!dtv_wpa2_keys_pending(&g_w.wpa2));
+	check_out();
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* 4. AP deauth during the 150 ms wait forgets the keys. */
+	station_bring_up();
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	for (unsigned p = 0; p < 50u && g.ap_m4_received == 0u; p++) {
+		CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+	}
+	CHECK(g.ap_m4_received == 1u && g.ap_keys_installed == 0u);
+	ap_send_deauth();
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 10u));
+	station_passes(10u);
+	CHECK(g.ap_keys_installed == 0u);
+	check_out();
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* 5. New join during the 150 ms wait forgets the old keys and installs only the new
+	 * association's keys after its own 150 ms wait. */
+	station_bring_up();
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	for (unsigned p = 0; p < 50u && g.ap_m4_received == 0u; p++) {
+		CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+	}
+	CHECK(g.ap_m4_received == 1u && g.ap_keys_installed == 0u);
+	{
+		uint8_t first_tk[16];
+
+		memcpy(first_tk, g.ap_ptk + 32, 16);
+		CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+		CHECK(station_until(DTV_CYW_LINK_UP, 100u));
+		CHECK(g.ap_keys_installed == 2u); /* only the second join's keys installed */
+		CHECK(memcmp(g.key[0], first_tk, 16) != 0);
+		CHECK(memcmp(g.key[0], g.ap_ptk + 32, 16) == 0);
+	}
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+static void push_outcome(uint32_t status, uint32_t delay_ms, uint32_t step_type,
+			 uint32_t step_status, uint32_t step_reason, bool early_m1)
+{
+	struct fake_join_outcome *o = &g.join_outcomes[g.join_outcome_tail % F_OUTCOMES_MAX];
+
+	o->status = status;
+	o->delay_ms = delay_ms;
+	o->step_type = step_type;
+	o->step_status = step_status;
+	o->step_reason = step_reason;
+	o->send_early_m1 = early_m1;
+	g.join_outcome_tail++;
+}
+
+/*
+ * Repair 3 (Project Malum, commit 85ae010, MIT): failed join retried without rescanning up to
+ * 3 tries in all and only in the first 6 seconds; password/security refusal (handshake began)
+ * and aborted join are NOT retried; failed step, status and elapsed ms are logged; join dwell
+ * stays 150 ms active on the channel.
+ */
+static void scenario_join_retry(void)
+{
+	uint32_t scans_before;
+
+	/* 1. Not found (100 ms), then auth failed + assoc failed (5300 ms, total 5400 ms < 6 s),
+	 * then succeeds (200 ms): 3 tries, 0 extra scans, AUTH and SET_SSID steps logged. */
+	station_bring_up();
+	scans_before = g.escans_started;
+	push_outcome(3u, 100u, 0u, 0u, 0u, false);
+	push_outcome(1u, 5300u, DTV_CYW_EVENT_AUTH, 5u, 0u, false);
+	push_outcome(0u, 200u, 0u, 0u, 0u, false);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_UP, 200u));
+	CHECK(g.ap_join_cmds == 3u);
+	CHECK(g.escans_started == scans_before); /* retried without rescanning */
+	/* AUTH and ASSOC bits were enabled in event_msgs. */
+	CHECK((g.event_msgs[DTV_CYW_EVENT_AUTH / 8u] & (1u << (DTV_CYW_EVENT_AUTH % 8u))) != 0u);
+	CHECK((g.event_msgs[DTV_CYW_EVENT_ASSOC / 8u] & (1u << (DTV_CYW_EVENT_ASSOC % 8u))) != 0u);
+	/* Dwell parameters in the join request: 3 probes, 150 ms active, 250 ms passive. */
+	CHECK(load_le32(g.ap_last_join_req + 40) == 3u);
+	CHECK(load_le32(g.ap_last_join_req + 44) == 150u);
+	CHECK(load_le32(g.ap_last_join_req + 48) == 250u);
+	CHECK(load_le32(g.ap_last_join_req + 52) == 0xffffffffu);
+	/* Log says which step failed, with status and ms since join began. */
+	CHECK(log_count("join step auth (status=5 reason=0 try=2 ms=") == 1u);
+	CHECK(log_count("join step set_ssid failed (status=3 reason=0 try=1 ms=") == 1u);
+	CHECK(log_count("join step set_ssid failed (status=1 reason=0 try=2 ms=") == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* 2. Stops at 3 tries even when a 4th would succeed, and logs ASSOC step failure. */
+	station_bring_up();
+	scans_before = g.escans_started;
+	push_outcome(3u, 100u, 0u, 0u, 0u, false);
+	push_outcome(1u, 100u, DTV_CYW_EVENT_ASSOC, 2u, 12u, false);
+	push_outcome(3u, 100u, 0u, 0u, 0u, false);
+	push_outcome(0u, 100u, 0u, 0u, 0u, false);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 100u));
+	CHECK(link_now().refusal == DTV_CYW_REFUSED_ASSOCIATION);
+	CHECK(g.ap_join_cmds == 3u);
+	CHECK(g.escans_started == scans_before);
+	CHECK(log_count("join step assoc (status=2 reason=12 try=2 ms=") == 1u);
+	CHECK(log_count("again=0)") == 1u);
+	check_out();
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* 3. Stops at 6 seconds: try 1 fails at 3500 ms (< 6 s -> retries), try 2 fails at
+	 * +3000 ms (6500 ms >= 6 s -> stops at 2 tries, does NOT send try 3). */
+	station_bring_up();
+	scans_before = g.escans_started;
+	push_outcome(1u, 3500u, 0u, 0u, 0u, false);
+	push_outcome(1u, 3000u, 0u, 0u, 0u, false);
+	push_outcome(0u, 100u, 0u, 0u, 0u, false);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 200u));
+	CHECK(link_now().refusal == DTV_CYW_REFUSED_ASSOCIATION);
+	CHECK(g.ap_join_cmds == 2u);
+	CHECK(g.escans_started == scans_before);
+	check_out();
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* 4. Exact 6000 ms boundary: try 1 fails at 6000 ms (>= 6000 ms -> no retry). */
+	station_bring_up();
+	push_outcome(3u, 6000u, 0u, 0u, 0u, false);
+	push_outcome(0u, 100u, 0u, 0u, 0u, false);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 200u));
+	CHECK(g.ap_join_cmds == 1u);
+	check_out();
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* 5. Aborted join (status=4): not retried. */
+	station_bring_up();
+	push_outcome(DTV_CYW_EVENT_STATUS_ABORTED, 100u, 0u, 0u, 0u, false);
+	push_outcome(0u, 100u, 0u, 0u, 0u, false);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 50u));
+	CHECK(g.ap_join_cmds == 1u);
+	check_out();
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* 6. No retry after a handshake began:
+	 * (a) early M1 arrived before SET_SSID failure -> handshake_began blocks retry;
+	 * (b) wrong password (M2 sent, AP deauths) -> 1 join only, no retry;
+	 * (c) other ciphers in M3 than in the beacon -> no retry. */
+	station_bring_up();
+	push_outcome(1u, 100u, 0u, 0u, 0u, true);
+	push_outcome(0u, 100u, 0u, 0u, 0u, false);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 50u));
+	CHECK(g.ap_join_cmds == 1u);
+	CHECK(g.ap_m2_received == 1u);
+	check_out();
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	{
+		uint8_t wrong[32];
+
+		memset(wrong, 0x77, sizeof(wrong));
+		station_bring_up();
+		g.ap_expect_mic_refusal = true;
+		g.ap_deauth_on_mic = true;
+		CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), wrong) == 0);
+		CHECK(station_until(DTV_CYW_LINK_REFUSED, 50u));
+		CHECK(link_now().refusal == DTV_CYW_REFUSED_MIC);
+		CHECK(g.ap_join_cmds == 1u && link_now().rejoins == 0u);
+		check_out();
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+
+	/* (c) RSN downgrade mismatch during handshake -> 1 join only, no retry. */
+	{
+		static const uint8_t tkip_rsn[] = {48, 20, 1, 0, 0, 0x0f, 0xac, 2, 1, 0, 0,
+						   0x0f, 0xac, 2, 1, 0, 0, 0x0f, 0xac, 2, 0, 0};
+
+		station_bring_up();
+		g.ap_m3_rsn_override = true;
+		memcpy(g.ap_m3_rsn, tkip_rsn, sizeof(tkip_rsn));
+		g.ap_m3_rsn_len = sizeof(tkip_rsn);
+		CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+		CHECK(station_until(DTV_CYW_LINK_REFUSED, 50u));
+		CHECK(link_now().refusal == DTV_CYW_REFUSED_RSN_MISMATCH);
+		CHECK(g.ap_join_cmds == 1u && link_now().rejoins == 0u);
+		check_out();
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+
+	/* 7. Leave during a failing join cancels retry cleanly. */
+	station_bring_up();
+	push_outcome(3u, 500u, 0u, 0u, 0u, false);
+	push_outcome(0u, 100u, 0u, 0u, 0u, false);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	station_passes(2u);
+	CHECK(dtv_cyw43455_leave(&g_w) == 0);
+	CHECK(station_until(DTV_CYW_LINK_IDLE, 10u));
+	station_passes(20u);
+	CHECK(g.ap_join_cmds == 1u && link_now().state == DTV_CYW_LINK_IDLE);
+	check_out();
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
 int main(void)
 {
 	printf("== identify: the host, the pins, the card and the chip\n");
@@ -3792,6 +4409,12 @@ int main(void)
 	scenario_requests();
 	printf("== the station: other threads\n");
 	scenario_threads();
+	printf("== frame retry limits: 15 tries, and firmware refusal is not fatal\n");
+	scenario_retry_limits();
+	printf("== the station: M4 leaves 150 ms before keys, repeats, and disconnect during wait\n");
+	scenario_key_delay();
+	printf("== the station: failed join retried up to 3 tries in 6 s, never after handshake\n");
+	scenario_join_retry();
 	free(g.bp);
 	free(g.tcm);
 	printf("%u checks, %u failed\n", checks, failures);

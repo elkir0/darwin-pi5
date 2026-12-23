@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000225 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 22 Dec 2026 17:47:31 -0400
+Subject: [PATCH] security: our Metal driver, for the Sandbox profiles that map
+ Apple's (macOS route)
+
+WebKit's profiles let a program map a graphics driver from
+/System/Library/Extensions only, on the sealed volume.  Ours is in
+/Library/GPUBundles, which they let it read: under Apple's Sandbox Safari had no
+WebGL.
+
+When the Sandbox policy refuses to map a file of our driver with execution, it is
+asked the same question about a file of Apple's in /System/Library/Extensions,
+and that answer counts.  A file of our driver is root's, restricted by System
+Integrity Protection and in the trust cache.  The other policies are asked once
+about the real file, and their refusals stand.  dtvgpudriver=0 turns it off.
+---
+ security/conf/files          |   1 +
+ security/mac_dtv_gpudriver.c | 185 +++++++++++++++++++++++++++++++++++
+ security/mac_file.c          |  25 +++++
+ 3 files changed, 211 insertions(+)
+ create mode 100644 security/mac_dtv_gpudriver.c
+
+diff --git a/security/conf/files b/security/conf/files
+index d6c072c..8de498e 100644
+--- a/security/conf/files
++++ b/security/conf/files
+@@ -13,6 +13,7 @@ security/mac_data.c					optional config_macf
+ security/mac_dtv_rootless.c				optional config_macf
+ security/mac_dtv_quarantine.c				optional config_macf
+ security/mac_dtv_amfi.c					optional config_macf
++security/mac_dtv_gpudriver.c				optional config_macf
+ security/mac_label.c					optional config_macf
+ security/mac_necp.c					optional config_macf
+ security/mac_process.c					optional config_macf
+diff --git a/security/mac_dtv_gpudriver.c b/security/mac_dtv_gpudriver.c
+new file mode 100644
+index 0000000..7f40038
+--- /dev/null
++++ b/security/mac_dtv_gpudriver.c
+@@ -0,0 +1,185 @@
++/*
++ * mac_dtv_gpudriver.c: our Metal driver, for the Sandbox profiles that let a program map Apple's.
++ *
++ * A Sandbox profile of macOS names the places a program may map code from.  A Mac's graphics driver is in
++ * /System/Library/Extensions, on the sealed volume, and that is the only place of a driver WebKit's two
++ * profiles name (com.apple.WebKit.GPUProcess.sb, com.apple.WebProcess.sb).  Ours cannot be there: it is in
++ * /Library/GPUBundles, the folder Metal reads too, which those profiles let the program read but not map.
++ * So under Apple's Sandbox (ADR 0023) Safari had no WebGL.
++ *
++ * What is answered here, and nothing else: when the Sandbox policy refuses to map a file of our driver with
++ * execution, it is asked the same question about a file of Apple's in /System/Library/Extensions, and that
++ * answer counts.  A program whose profile gives it no graphics driver on a Mac has none here either.
++ *
++ * "A file of our driver" is a regular file that
++ *   - is under /Library/GPUBundles/DtvMetal.bundle/Contents/;
++ *   - is root's and carries SF_RESTRICTED (System Integrity Protection: root itself cannot change it);
++ *   - is signed by a code directory of the trust cache (a platform binary, as AMFI judged it);
++ * and the mapping is private, not writable, of a file not opened for writing.
++ *
++ * Every other policy (AMFI, AppleSystemPolicy, EndpointSecurity, ...) is asked once about the real file, and
++ * its refusal stands.  The Sandbox still reports its first refusal in the log.
++ *
++ * Switch: the boot argument dtvgpudriver=0 leaves the Sandbox's first answer.  Each answer changed prints a
++ * line, eight at most.
++ */
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/mman.h>
++#include <sys/vnode.h>
++#include <sys/stat.h>
++#include <sys/file_internal.h>
++#include <sys/kauth.h>
++#include <sys/codesign.h>
++#include <kern/zalloc.h>
++#include <pexpert/pexpert.h>
++#include <libkern/OSAtomic.h>
++#include <security/mac_internal.h>
++
++extern const struct fileops vnops;      /* bsd/vfs/vfs_vnops.c */
++
++int dtv_gpudriver_check_mmap(struct mac_policy_conf *mpc, struct ucred *cred, struct fileglob *fg,
++    int prot, int flags, uint64_t offset, int *maxprot, int refusal);
++
++#define DTV_GPUDRIVER_POLICY   "Sandbox"
++#define DTV_GPUDRIVER_OURS     "/Library/GPUBundles/DtvMetal.bundle/Contents/"
++#define DTV_GPUDRIVER_APPLES   "/System/Library/Extensions/IOGPUFamily.kext/Contents/Info.plist"
++#define DTV_GPUDRIVER_LINES    8
++
++static int dtv_gpudriver_state = -1;    /* -1 unread, 0 off, 1 on */
++static SInt32 dtv_gpudriver_lines;
++
++static bool
++dtv_gpudriver_enabled(void)
++{
++	if (dtv_gpudriver_state < 0) {
++		int v = 1;
++
++		(void)PE_parse_boot_argn("dtvgpudriver", &v, sizeof(v));
++		dtv_gpudriver_state = (v != 0);
++	}
++	return dtv_gpudriver_state != 0;
++}
++
++static void
++dtv_gpudriver_say(const char *what)
++{
++	char name[MAXCOMLEN + 1] = "";
++
++	if (OSAddAtomic(1, &dtv_gpudriver_lines) < DTV_GPUDRIVER_LINES) {
++		proc_selfname(name, sizeof(name));
++		printf("dtv: the Metal driver and %s[%d]'s Sandbox: %s\n", name, proc_selfpid(), what);
++	}
++}
++
++/*
++ * NULL for a file of our driver, else what it lacks; *under says whether it is in the driver's folder at all.
++ */
++static const char *
++dtv_gpudriver_lacks(struct fileglob *fg, bool *under)
++{
++	struct vnode_attr va;
++	vnode_t vp;
++	char *path;
++	int len = MAXPATHLEN;
++
++	*under = false;
++	if (FILEGLOB_DTYPE(fg) != DTYPE_VNODE || (vp = (vnode_t)fg_get_data(fg)) == NULLVP) {
++		return "not a file";
++	}
++	path = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_ZERO);
++	*under = vn_getpath(vp, path, &len) == 0 &&
++	    strncmp(path, DTV_GPUDRIVER_OURS, sizeof(DTV_GPUDRIVER_OURS) - 1) == 0;
++	zfree(ZV_NAMEI, path);
++	if (!*under) {
++		return "another folder";
++	}
++	if ((fg->fg_flag & FWRITE) != 0) {
++		return "opened for writing";
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_type);
++	VATTR_WANTED(&va, va_uid);
++	VATTR_WANTED(&va, va_flags);
++	if (vnode_getattr(vp, &va, vfs_context_kernel()) != 0 || !VATTR_IS_SUPPORTED(&va, va_type) ||
++	    !VATTR_IS_SUPPORTED(&va, va_uid) || !VATTR_IS_SUPPORTED(&va, va_flags)) {
++		return "no attributes";
++	}
++	if (va.va_type != VREG) {
++		return "not a regular file";
++	}
++	if (va.va_uid != 0) {
++		return "not root's";
++	}
++	if ((va.va_flags & SF_RESTRICTED) == 0) {
++		return "not restricted";
++	}
++	if (!csfg_get_platform_binary(fg)) {
++		return "not in the trust cache";
++	}
++	return NULL;
++}
++
++/*
++ * The answer of a policy that refused `refusal` to the mapping mac_file_check_mmap() asks about: the same,
++ * or the Sandbox's own about Apple's file when the mapped file is our driver.
++ */
++int
++dtv_gpudriver_check_mmap(struct mac_policy_conf *mpc, struct ucred *cred, struct fileglob *fg,
++    int prot, int flags, uint64_t offset, int *maxprot, int refusal)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	struct fileglob *apples;
++	const char *lacks;
++	vnode_t vp = NULLVP;
++	bool under;
++	int asked;
++	int error;
++
++	if (refusal == 0 || (prot & PROT_EXEC) == 0 || strcmp(mpc->mpc_name, DTV_GPUDRIVER_POLICY) != 0 ||
++	    !dtv_gpudriver_enabled()) {
++		return refusal;
++	}
++	lacks = dtv_gpudriver_lacks(fg, &under);
++	if (lacks == NULL && ((prot & PROT_WRITE) != 0 || (flags & MAP_PRIVATE) == 0)) {
++		lacks = "a writable or shared mapping";
++	}
++	if (lacks != NULL) {
++		if (under) {
++			dtv_gpudriver_say(lacks);
++		}
++		return refusal;
++	}
++
++	/* A file reference of the kernel's own: opened, asked about, closed. */
++	if (vnode_open(DTV_GPUDRIVER_APPLES, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0) {
++		dtv_gpudriver_say("no file of Apple's to ask about");
++		return refusal;
++	}
++	apples = fg_alloc_init(ctx);
++	apples->fg_flag = FREAD;
++	apples->fg_ops = &vnops;
++	fg_set_data(apples, vp);
++
++	asked = *maxprot;
++	error = mpc->mpc_ops->mpo_file_check_mmap(cred, apples, NULL, prot, flags, offset, &asked);
++
++	(void)vnode_put(vp);
++	(void)fg_drop(FG_NOPROC, apples);
++
++	if (error != 0) {
++		dtv_gpudriver_say("its profile allows no graphics driver");
++		return refusal;
++	}
++	*maxprot &= asked;
++	dtv_gpudriver_say("allowed, as Apple's own driver is");
++	return 0;
++}
++
++#endif /* defined(DARWIN_TV_KEXT_ABI_MACOSX) */
+diff --git a/security/mac_file.c b/security/mac_file.c
+index 4019395..a5dad39 100644
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -161,6 +161,12 @@ mac_file_check_library_validation(struct proc *proc,
+ 	return error;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* mac_dtv_gpudriver.c */
++extern int dtv_gpudriver_check_mmap(struct mac_policy_conf *mpc, struct ucred *cred, struct fileglob *fg,
++    int prot, int flags, uint64_t offset, int *maxprot, int refusal);
++#endif
++
+ /*
+  * On some platforms, VM_PROT_READ implies VM_PROT_EXECUTE. If that is true,
+  * both prot and maxprot will have VM_PROT_EXECUTE set after file_check_mmap
+@@ -178,7 +184,26 @@ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+ 	int maxp;
+ 
+ 	maxp = *maxprot;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* MAC_CHECK(), with the Sandbox's refusal of our Metal driver looked at again (mac_dtv_gpudriver.c) */
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_file_check_mmap != NULL) {
++			int before = maxp;
++
++			MAC_CHECK_CALL(file_check_mmap, mpc);
++			int __step_err = mpc->mpc_ops->mpo_file_check_mmap(cred, fg, NULL, prot, flags, offset, &maxp);
++			MAC_CHECK_RSLT(file_check_mmap, mpc);
++			if (__step_err != 0) {
++				maxp = before;
++				__step_err = dtv_gpudriver_check_mmap(mpc, cred, fg, prot, flags, offset, &maxp, __step_err);
++			}
++			error = mac_error_select(__step_err, error);
++		}
++	});
++#else
+ 	MAC_CHECK(file_check_mmap, cred, fg, NULL, prot, flags, offset, &maxp);
++#endif
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+ 	}
+-- 
+2.52.0
+

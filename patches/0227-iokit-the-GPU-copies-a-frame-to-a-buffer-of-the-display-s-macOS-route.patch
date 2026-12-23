@@ -1,0 +1,805 @@
+From 0000000000000000000000000000000000000227 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Tue, 22 Dec 2026 22:42:36 -0400
+Subject: [PATCH] iokit: the GPU copies a frame to a buffer of the display's
+ (macOS route)
+
+The display driver turns through up to three buffers of its own and flips the
+screen between them.  The GPU's copy of a frame had one destination, the console's
+frame, and held the GPU's job lock for the whole copy (5.3 ms), so no drawing job
+ran meanwhile.
+
+A buffer of the display's is made known once (dtv_v3d_present_target), then named by
+its index (dtv_v3d_present_to).  With DTV_V3D_PRESENT_BESIDE the job lock is released,
+and the job queue's worker let go, once the source is mapped and the MMU flushed: the
+drawing jobs run beside the copy, which keeps the present's lock alone, as the copy
+of dtvfbgpu=2 does, so two uses of the TFU never meet (copySurface takes that lock
+too).  A job's timeout may reset the GPU during the copy: the TFU's counter starts
+again then and could pass for the end of our job, so the reset count is read before
+the copy and compared after it, and a copy a reset crossed fails with EIO.
+
+The copy into the console's frame is as it was.  Test: tests/test_dtv_v3d_driver.py.
+
+---
+ config/Private.arm64.darwintv.exports |   6 +-
+ iokit/Kernel/arm/DtvV3D.cpp           | 439 +++++++++++++++++++++++---
+ iokit/Kernel/arm/dtv_v3d_hw.c         |   3 +-
+ iokit/Kernel/arm/dtv_v3d_hw.h         |  19 +-
+ iokit/Kernel/arm/dtv_v3d_kernel.h     |  41 +++
+ 5 files changed, 450 insertions(+), 58 deletions(-)
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 556b0a5..b4c4736 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -531,8 +531,12 @@ _dtv_platform_blob
+ # The kernel C API that lets our kext have the GPU copy a frame into the console's frame
+ # (iokit/Kernel/arm/DtvV3D.cpp, compiled under DARWIN_TV_KEXT_ABI_MACOSX) -- one call per
+ # present, behind the boot argument dtvfbgpu=1, which answers 0 or an errno and leaves the
+-# processor's copy to the caller on an errno.  (No colon in these comment lines.)
++# processor's copy to the caller on an errno.  The same copy into a buffer of the display's
++# (made known once by dtv_v3d_present_target, then named by its index to dtv_v3d_present_to,
++# which may let the GPU's jobs run beside it).  (No colon in these comment lines.)
+ _dtv_v3d_present
++_dtv_v3d_present_target
++_dtv_v3d_present_to
+ _dtv_v3d_wait_surface
+ 
+ # The kernel C API that finds the first NVMe controller for our kext (iokit/Kernel/arm/DtvNVMePCI.cpp
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 5f643e5..22db08a 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -1185,6 +1185,33 @@ dtv_v3d_register_surface_ops(const struct dtv_v3d_surface_ops *ops)
+ static char        dtv_v3d_jobtime_name[DTV_V3D_JOBTIME_NAME];
+ static uint32_t    dtv_v3d_jobtime_max;
+ static uint32_t    dtv_v3d_jobtime_logged; /* lines printed (fJobLock) */
++
++/*
++ * A destination of the presents, in GPU addresses: where a frame's first texel goes and the
++ * largest frame that fits, which the console's frame is (fFbInfo) or a buffer of the
++ * display's (struct dtv_v3d_present_target).
++ */
++struct dtv_v3d_present_dst {
++	uint32_t gpu;      /* the first texel: a mapping's, 64-byte aligned */
++	uint32_t stride;   /* bytes from one row to the next */
++	uint32_t width;    /* the largest frame, in texels of 4 bytes */
++	uint32_t height;
++};
++
++/*
++ * The buffers of the display's that are destinations of the presents (dtv_v3d_kernel.h:
++ * dtv_v3d_present_target(), dtv_v3d_present_to()).  A slot is written once, under
++ * fPresentLock, which every present holds from before it reads its destination to after its
++ * blit; nothing is removed: the mapping, the retain and the wiring last until the service's
++ * free().  fBoLock alone is around the map, as every other one.
++ */
++struct dtv_v3d_present_target {
++	IOMemoryDescriptor *memory;    /* retained and wired for good */
++	uint64_t length;               /* bytes of the descriptor, a whole number of 4 KiB pages */
++	struct dtv_v3d_present_dst dst;
++	bool in_use;
++};
++static struct dtv_v3d_present_target dtv_v3d_present_targets[DTV_V3D_PRESENT_TARGETS];
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ class DtvV3D : public IOService
+@@ -1215,7 +1242,9 @@ class DtvV3D : public IOService
+ 	uint64_t           fPresents;
+ 	uint64_t           fPresentFailed;
+ 	uint32_t           fPresentMode;        /* dtvfbgpu: 0 off, 1 under fJobLock, 2 beside the core */
+-	IOLock            *fPresentLock;        /* the source table, and the TFU of =2 */
++	IOLock            *fPresentLock;        /* the source table, the buffers of the display's,
++	                                        * and the TFU: alone for =2 and for a copy beside the
++	                                        * jobs, with fJobLock otherwise */
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	void setupFramebuffer(void);
+@@ -1276,8 +1305,14 @@ class DtvV3D : public IOService
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	int copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64_t *tfu_ns);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	int present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint32_t width,
+-	    uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns);
++	int present(const struct dtv_v3d_present_dst *dst, uint32_t flags, IOMemoryDescriptor *src,
++	    uint64_t offset, uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns,
++	    uint64_t *wait_ns, uint64_t *copy_ns);
++	int presentTo(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
++	    uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns,
++	    uint64_t *wait_ns, uint64_t *copy_ns);
++	int presentTarget(uint32_t index, IOMemoryDescriptor *dst, uint32_t stride, uint32_t width,
++	    uint32_t height);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOReturn waitBO(DtvV3DUserClient *client, struct drm_v3d_wait_bo *args);
+ 	IOReturn openFB(struct dtv_v3d_fb *out);
+@@ -1549,8 +1584,10 @@ DtvV3D::start(IOService *provider)
+ 	}
+ 	/*
+ 	 * dtvfbgpu=1: DtvMobileFramebuffer's frames are copied to the console by the GPU's
+-	 * TFU (DtvV3D::present), under fJobLock like every other job.  =2: the same, and the
+-	 * TFU may run while a bin or render job is on the core (Linux runs the TFU in a queue
++	 * TFU (DtvV3D::present), under fJobLock like every other job; a present to a buffer of
++	 * the display's may ask to run beside them instead (DTV_V3D_PRESENT_BESIDE: fJobLock and
++	 * the queue's worker are let go before the blit, fPresentLock kept).  =2: the same, and
++	 * the TFU may run while a bin or render job is on the core (Linux runs the TFU in a queue
+ 	 * of its own).  Off without it, and a bad value is off.
+ 	 */
+ 	fPresents = 0;
+@@ -1671,8 +1708,26 @@ DtvV3D::free(void)
+ 		fCoreIntid = 0;
+ 	}
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+-	/* The sources the present's table holds are released before the GPU stops. */
++	/* The sources the present's table holds, and the buffers of the display's that are its
++	 * destinations, are released before the GPU stops: the descriptors they hold, wired,
++	 * must not outlive it. */
+ 	dtv_v3d_hw_sources_release(&dtv_v3d_hw_state, &dtv_v3d_source_ops, NULL);
++	for (uint32_t i = 0; i < DTV_V3D_PRESENT_TARGETS; i++) {
++		struct dtv_v3d_present_target *slot = &dtv_v3d_present_targets[i];
++
++		if (slot->in_use) {
++			if (fBoLock != NULL) {
++				IOLockLock(fBoLock);
++				(void)dtv_v3d_hw_unmap_bo(&dtv_v3d_hw_state, slot->dst.gpu,
++				    (uint32_t)(slot->length >> DTV_V3D_PAGE_SHIFT));
++				IOLockUnlock(fBoLock);
++			}
++			(void)slot->memory->complete(kIODirectionNone);
++			slot->memory->release();
++			slot->memory = NULL;
++			slot->in_use = false;
++		}
++	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	dtv_v3d_hw_stop(&dtv_v3d_hw_state);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -2836,7 +2891,8 @@ DtvV3D::runCSD(DtvV3DUserClient *client, const struct drm_v3d_submit_csd *args,
+ 	return rc;
+ }
+ 
+-/* The reset after a job the GPU did not finish. fJobLock and fBoLock held. */
++/* The reset after a job the GPU did not finish. fJobLock and fBoLock held, never fPresentLock:
++ * a copy beside the jobs holds that one through its blit, and sees the reset in reset_count. */
+ void
+ DtvV3D::resetGpu(void)
+ {
+@@ -3071,7 +3127,10 @@ DtvV3D::queueWaitSurface(uint32_t key, bool unknown_all, uint64_t timeout_ns)
+ /*
+  * Whole-frame 1:1 copy between two single-plane 32-bit surfaces using the
+  * V3D 7.1 TFU. Serializes against CL submissions via fJobLock and against BO
+- * mapping changes via fBoLock (always fJobLock -> fBoLock).
++ * mapping changes via fBoLock (always fJobLock -> fBoLock), and against the
++ * presents via fPresentLock (the macOS variant): the TFU is theirs too, and
++ * that lock is the one a present holds from its source's mapping to after its
++ * blit (fJobLock -> fPresentLock -> fBoLock).
+  */
+ int
+ DtvV3D::copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64_t *tfu_ns)
+@@ -3164,6 +3223,12 @@ DtvV3D::copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64
+ 	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockLock(fJobLock);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* The TFU is the presents' too: fPresentLock keeps two copies from meeting. */
++	if (fPresentLock != NULL) {
++		IOLockLock(fPresentLock);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ 	IOLockLock(fBoLock);
+ 	rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, src_pfns, src_npages, &src_gpu);
+@@ -3233,6 +3298,11 @@ DtvV3D::copySurface(DtvSurface *src, DtvSurface *dst, uint64_t *flush_ns, uint64
+ 		IOLockUnlock(fBoLock);
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (fPresentLock != NULL) {
++		IOLockUnlock(fPresentLock);
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	IOLockUnlock(fJobLock);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if (dtv_v3d_queue_on) {
+@@ -3283,24 +3353,41 @@ dtv_v3d_first_page(IOMemoryDescriptor *md)
+  * way, one slot for each, resolved again under the GPU lock when the physical address is
+  * not the slot's (malum-kext/v3d_display_mapping.hpp:8-31, MIT).
+  *
+- * Lock order: fJobLock (mode 1 only) -> fPresentLock -> fBoLock, as copySurface() takes
+- * fJobLock -> fBoLock.  fBoLock is held for the table only, never for the clean or the
+- * job.
++ * Lock order: fJobLock (mode 1 only, and for a copy beside the jobs only until the source
++ * is mapped) -> fPresentLock -> fBoLock, as copySurface() takes fJobLock -> fPresentLock ->
++ * fBoLock.  fBoLock is held for the table and the maps only, never for the clean or the
++ * job; fPresentLock from before the source is looked up to after the blit, so that two uses
++ * of the TFU never meet and the table is still while a present reads it.
++ *
++ * Why a copy may run without fJobLock (DTV_V3D_PRESENT_BESIDE): the source is held by the
++ * table and by the call, the buffers of the display's are never unmapped, and the table is
++ * changed only under fPresentLock; the page tables of other BOs may change and the MMU be
++ * flushed while the TFU runs, which only makes it walk again.  A reset, which rewrites them
++ * and the TFU with them, is made under fJobLock and fBoLock, never fPresentLock: the copy
++ * sees it in reset_count.
+  * -------------------------------------------------------------------------- */
+ 
+ #define DTV_V3D_LOG_PRESENT_FAILS   32       /* failure lines a boot, then one by decade */
+ #define DTV_V3D_LOG_PRESENT_TOTALS  100000u  /* a line of totals every so many presents */
+ 
+ static volatile SInt32 dtv_v3d_present_fail_logged;
++static volatile SInt32 dtv_v3d_target_logged; /* the line of the first frame to a buffer */
+ 
+ /*
+- * One frame copied by the TFU into the console's frame: the framebuffer BO (handle 1),
+- * mapped once at start, which the caller cannot name another way.  0, or an errno of
+- * enum dtv_v3d_status; on an errno the destination may hold anything, and the caller
+- * copies by the processor.
++ * One frame copied by the TFU into dst, or into the console's frame when dst is NULL: the
++ * framebuffer BO (handle 1), mapped once at start, which the caller cannot name another
++ * way.  0, or an errno of enum dtv_v3d_status; on an errno the destination may hold
++ * anything, and the caller copies by the processor.
+  *
+  * dtvfbgpu=1: under fJobLock, as every job, so the TFU never meets a bin or render job,
+- * a map, an unmap or a reset.
++ * a map, an unmap or a reset.  Unless flags asks DTV_V3D_PRESENT_BESIDE: everything up to
++ * the source's mapping and the MMU's flush is as above, then fJobLock is released and the
++ * queue's worker let go, before the blit; fPresentLock is kept to the end of the blit.
++ * The jobs of the core then run beside the copy, and one that times out may reset the GPU
++ * during it, under fJobLock and fBoLock.  The TFU's counter starts again then and could
++ * look like the end of our job: reset_count is read under fJobLock before the copy starts
++ * and compared after the blit; different, the copy failed (ERR_IO), whatever the blit
++ * said, and nothing more is reset for it.
+  * dtvfbgpu=2: fJobLock stays with the render jobs.  fPresentLock serializes the
+  * presents with each other and with the table, fBoLock the maps and unmaps with every
+  * other one, and the MMU registers are read back before the job, as a reset rewrites
+@@ -3312,20 +3399,27 @@ static volatile SInt32 dtv_v3d_present_fail_logged;
+  *
+  * The source is cached RAM and the GPU is not coherent: its lines are cleaned to the
+  * point of coherency before the copy, over the rows copied only.  The destination is
+- * the console's frame, which the processor draws the cursor on right after: the TFU's
+- * job is waited for here, so the copy is complete when this returns 0.
++ * the console's frame, which the processor draws the cursor on right after, or a buffer
++ * of the display's, whose content is the caller's: the TFU's job is waited for here, so
++ * the copy is complete when this returns 0.
+  */
+ int
+-DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint32_t width,
+-    uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns)
++DtvV3D::present(const struct dtv_v3d_present_dst *dst, uint32_t flags, IOMemoryDescriptor *src,
++    uint64_t offset, uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns,
++    uint64_t *wait_ns, uint64_t *copy_ns)
+ {
+ 	uint64_t t0, t1;
+ 	uint64_t src_len, need, clean_bytes = 0, clean_us = 0, copy_us = 0;
++	uint64_t resets = 0;
+ 	uint32_t src_gpu = 0, npages = 0;
++	uint32_t dst_gpu, dst_stride, dst_width, dst_height;
+ 	bool hit = false;
+ 	bool ready = true;
+ 	bool reset = false;
+ 	bool last = false;
++	bool beside, moved = false;
++	bool job_held = false;     /* this thread holds fJobLock */
++	bool worker_held = false;  /* the queue's worker is held for this thread */
+ 	int rc;
+ 
+ 	if (clean_ns != NULL) {
+@@ -3340,11 +3434,26 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	if (fPresentMode == 0u || fPresentLock == NULL) {
+ 		return DTV_V3D_ERR_UNSUPPORTED;
+ 	}
+-	if (!fHasFb) {
+-		return DTV_V3D_ERR_NOTFOUND;
++	if (dst == NULL) {
++		if (!fHasFb) {
++			return DTV_V3D_ERR_NOTFOUND;
++		}
++		dst_gpu = fFbInfo.offset;
++		dst_stride = fFbInfo.stride;
++		dst_width = fFbInfo.width;
++		dst_height = fFbInfo.height;
++	} else {
++		dst_gpu = dst->gpu;
++		dst_stride = dst->stride;
++		dst_width = dst->width;
++		dst_height = dst->height;
+ 	}
++	if ((flags & ~(uint32_t)DTV_V3D_PRESENT_BESIDE) != 0u) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	beside = (flags & DTV_V3D_PRESENT_BESIDE) != 0u && fPresentMode == 1u;
+ 	if (src == NULL || stride == 0u || width == 0u || height == 0u ||
+-	    width > fFbInfo.width || height > fFbInfo.height ||
++	    width > dst_width || height > dst_height ||
+ 	    (uint64_t)stride < (uint64_t)width * 4ULL || (stride & 3u) != 0u ||
+ 	    (stride / 4u) > 0xffffu || (offset & 63u) != 0u) {
+ 		return DTV_V3D_ERR_INVAL;
+@@ -3375,9 +3484,11 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	if (dtv_v3d_queue_on) {
+ 		(void)queueWaitSurface(dtv_v3d_first_page(src), true, UINT64_MAX);
+ 		dtv_v3d_kq_hold();
++		worker_held = true;
+ 	}
+ 	if (fPresentMode == 1u) {
+ 		IOLockLock(fJobLock);
++		job_held = true;
+ 	}
+ 	IOLockLock(fPresentLock);
+ 	t1 = mach_absolute_time();
+@@ -3391,11 +3502,13 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	    (fPresentMode == 2u && !dtv_v3d_hw_tfu_may_run_beside_core(&dtv_v3d_hw_state))) {
+ 		/* A reset is under way, or the MMU is not as this driver left it: not now. */
+ 		IOLockUnlock(fPresentLock);
+-		if (fPresentMode == 1u) {
++		if (job_held) {
+ 			IOLockUnlock(fJobLock);
+-			if (dtv_v3d_queue_on) {
+-				dtv_v3d_kq_let_go();
+-			}
++			job_held = false;
++		}
++		if (worker_held) {
++			dtv_v3d_kq_let_go();
++			worker_held = false;
+ 		}
+ 		(void)src->complete(kIODirectionNone);
+ 		src->release();
+@@ -3416,9 +3529,29 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	}
+ 	IOLockUnlock(fBoLock);
+ 	if (rc == DTV_V3D_OK) {
++		if (beside) {
++			/* fJobLock is still held, so no reset is under way: the count is read here,
++			 * once, and tells after the blit whether one came.  Then the jobs are let
++			 * to the core: fJobLock, and the worker, which takes it again and again. */
++			resets = __atomic_load_n(&dtv_v3d_hw_state.reset_count, __ATOMIC_ACQUIRE);
++			IOLockUnlock(fJobLock);
++			job_held = false;
++			if (worker_held) {
++				dtv_v3d_kq_let_go();
++				worker_held = false;
++			}
++		}
+ 		rc = dtv_v3d_hw_present_blit(&dtv_v3d_hw_state, &dtv_v3d_source_ops, NULL, src,
+-		    offset, src_gpu, stride, width, height, fFbInfo.offset, fFbInfo.stride,
++		    offset, src_gpu, stride, width, height, dst_gpu, dst_stride,
+ 		    &clean_bytes, &clean_us, &copy_us);
++		if (beside &&
++		    resets != __atomic_load_n(&dtv_v3d_hw_state.reset_count, __ATOMIC_ACQUIRE)) {
++			/* A job of the core reset the GPU during the copy: what the blit read of
++			 * the TFU is not the end of our job.  Nothing more is reset for it: the
++			 * GPU was. */
++			moved = true;
++			rc = DTV_V3D_ERR_IO;
++		}
+ 	}
+ 
+ 	fPresents++;
+@@ -3432,25 +3565,31 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 		/* The TFU did not come back from its own reset: the GPU is reset as submitCL()
+ 		 * resets it, under fJobLock (which waits for a job of the core to end) and
+ 		 * fBoLock (fPresentLock again, as the table is read under it).  With =1 this
+-		 * thread holds fJobLock since the beginning, and an IOLock is not recursive. */
+-		if (fPresentMode != 1u) {
++		 * thread holds fJobLock since the beginning, and an IOLock is not recursive;
++		 * for a copy beside the jobs it was let go, and is taken again, the worker held
++		 * first. */
++		if (!job_held) {
++			if (dtv_v3d_queue_on) {
++				dtv_v3d_kq_hold();
++				worker_held = true;
++			}
+ 			IOLockLock(fJobLock);
++			job_held = true;
+ 		}
+ 		IOLockLock(fPresentLock);
+ 		IOLockLock(fBoLock);
+ 		resetGpu();
+ 		IOLockUnlock(fBoLock);
+ 		IOLockUnlock(fPresentLock);
+-		if (fPresentMode != 1u) {
+-			IOLockUnlock(fJobLock);
+-		}
+ 	}
+ 
+-	if (fPresentMode == 1u) {
++	if (job_held) {
+ 		IOLockUnlock(fJobLock);
+-		if (dtv_v3d_queue_on) {
+-			dtv_v3d_kq_let_go();
+-		}
++		job_held = false;
++	}
++	if (worker_held) {
++		dtv_v3d_kq_let_go();
++		worker_held = false;
+ 	}
+ 	(void)src->complete(kIODirectionNone);
+ 	src->release();
+@@ -3471,7 +3610,8 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 		    "%llu bytes cleaned, the GPU %s%s\n",
+ 		    (unsigned long long)fPresents, rc,
+ 		    rc == DTV_V3D_ERR_TIMEOUT ? "the TFU did not finish" :
+-		    rc == DTV_V3D_ERR_IO ? "an MMU violation or an uncleanable source" :
++		    rc == DTV_V3D_ERR_IO ? (moved ? "the GPU was reset during the copy" :
++		    "an MMU violation or an uncleanable source") :
+ 		    rc == DTV_V3D_ERR_NOMEM ? "no mapping for the source" : "refused",
+ 		    dtv_v3d_hw_state.tfu_vios != 0u ? " (mmu violations)" : "",
+ 		    hit ? "found in" : "new to", (unsigned long long)clean_bytes,
+@@ -3490,28 +3630,142 @@ DtvV3D::present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	return rc;
+ }
+ 
+-extern "C" int
+-dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint32_t width,
+-    uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns)
++/*
++ * The buffer index of the display's becomes a destination of the presents, for good: what
++ * dtv_v3d_kernel.h says of dtv_v3d_present_target().  The descriptor is retained and wired
++ * here, as a present's source is, and its pages are mapped with the calls of the source
++ * table and of setupFramebuffer(): the page numbers by dtv_v3d_source_ops.pfns, the place
++ * in the page table by dtv_v3d_hw_map_bo() under fBoLock.  Without the job queue the map
++ * flushes the MMU at once (dtv_v3d_flush_after_map); with it the flush is left wanted, and
++ * the next job's gpuReady() or the next present's dtv_v3d_hw_flush_pending(), under
++ * fBoLock, does it before the core or the TFU runs.  The slot is written under fPresentLock,
++ * which every present holds while it reads the table.
++ *
++ * 0, or an errno of enum dtv_v3d_status: ERR_NOTFOUND while the presents are off (nothing
++ * can be a destination then), ERR_INVAL for what the header refuses, ERR_BUSY when the index
++ * is taken, ERR_NOMEM when the descriptor cannot be wired, has no page the GPU can map or
++ * finds no place in the GPU's address space, and the map's own errno.  On an errno nothing
++ * is kept.
++ */
++int
++DtvV3D::presentTarget(uint32_t index, IOMemoryDescriptor *dst, uint32_t stride, uint32_t width,
++    uint32_t height)
+ {
+-	DtvV3D *svc = dtv_v3d_service;
+-	uint64_t clean = 0, wait = 0, copy = 0;
++	struct dtv_v3d_present_target *slot;
++	uint64_t length, need;
++	uint32_t npages, gpu = 0;
++	uint32_t *pfns;
+ 	int rc;
+ 
+-	if (clean_ns != NULL) {
+-		*clean_ns = 0;
++	if (fPresentMode == 0u || fPresentLock == NULL) {
++		return DTV_V3D_ERR_NOTFOUND;
+ 	}
+-	if (wait_ns != NULL) {
+-		*wait_ns = 0;
++	need = (uint64_t)stride * (uint64_t)height;
++	if (index >= DTV_V3D_PRESENT_TARGETS || dst == NULL || width == 0u || height == 0u ||
++	    width > DTV_V3D_TFU_MAX_DIM || height > DTV_V3D_TFU_MAX_DIM ||
++	    (uint64_t)stride < (uint64_t)width * 4ULL || (stride & 63u) != 0u ||
++	    (stride / 4u) > 0xffffu || need > DTV_V3D_MAX_BO_BYTES) {
++		return DTV_V3D_ERR_INVAL;
+ 	}
+-	if (copy_ns != NULL) {
+-		*copy_ns = 0;
++	length = (uint64_t)dst->getLength();
++	if (length < need || length > DTV_V3D_MAX_BO_BYTES ||
++	    (length & (DTV_V3D_PAGE_SIZE - 1u)) != 0u) {
++		return DTV_V3D_ERR_INVAL;
+ 	}
+-	__asm__ volatile("dmb ishld" ::: "memory");
+-	if (svc == NULL || !dtv_v3d_hw_state.started) {
++	npages = (uint32_t)(length >> DTV_V3D_PAGE_SHIFT);
++
++	dst->retain();
++	if (dst->prepare(kIODirectionNone) != kIOReturnSuccess) {
++		dst->release();
++		return DTV_V3D_ERR_NOMEM;
++	}
++	rc = DTV_V3D_ERR_NOMEM;
++	pfns = dtv_v3d_source_ops.alloc_pages(NULL, npages);
++	if (pfns != NULL && dtv_v3d_source_ops.pfns(NULL, dst, npages, pfns)) {
++		/* Given here only: until the slot says so, the index is nobody's. */
++		IOLockLock(fPresentLock);
++		slot = &dtv_v3d_present_targets[index];
++		if (slot->in_use) {
++			rc = DTV_V3D_ERR_BUSY;
++		} else {
++			IOLockLock(fBoLock);
++			rc = dtv_v3d_hw_map_bo(&dtv_v3d_hw_state, pfns, npages, &gpu);
++			IOLockUnlock(fBoLock);
++			if (rc == DTV_V3D_OK) {
++				slot->memory = dst;
++				slot->length = length;
++				slot->dst.gpu = gpu;
++				slot->dst.stride = stride;
++				slot->dst.width = width;
++				slot->dst.height = height;
++				slot->in_use = true;
++			}
++		}
++		IOLockUnlock(fPresentLock);
++	}
++	if (pfns != NULL) {
++		dtv_v3d_source_ops.free_pages(NULL, pfns, npages);
++	}
++	if (rc != DTV_V3D_OK) {
++		(void)dst->complete(kIODirectionNone);
++		dst->release();
++	}
++	return rc;
++}
++
++/*
++ * A present to the buffer index of the display's (dtv_v3d_kernel.h: dtv_v3d_present_to()):
++ * its destination taken out of the table under fPresentLock, as every present holds that
++ * lock from before it reads the table to after its blit, then present().  The first copy
++ * to a buffer says how many there are, and whether the jobs run beside.  0, or an errno
++ * of enum dtv_v3d_status: ERR_INVAL for a flag that is not known or an index past the
++ * table, ERR_NOTFOUND for an index that was never given (nor could be: the presents are
++ * off), then present()'s.
++ */
++int
++DtvV3D::presentTo(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
++    uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
++    uint64_t *copy_ns)
++{
++	struct dtv_v3d_present_dst dst;
++	uint32_t targets = 0;
++	bool first = false;
++	int rc;
++
++	if ((flags & ~(uint32_t)DTV_V3D_PRESENT_BESIDE) != 0u ||
++	    index >= DTV_V3D_PRESENT_TARGETS) {
++		return DTV_V3D_ERR_INVAL;
++	}
++	if (fPresentMode == 0u || fPresentLock == NULL) {
+ 		return DTV_V3D_ERR_NOTFOUND;
+ 	}
+-	rc = svc->present(src, offset, stride, width, height, &clean, &wait, &copy);
++	bzero(&dst, sizeof(dst));
++	IOLockLock(fPresentLock);
++	for (uint32_t i = 0; i < DTV_V3D_PRESENT_TARGETS; i++) {
++		targets += dtv_v3d_present_targets[i].in_use;
++	}
++	rc = dtv_v3d_present_targets[index].in_use ? DTV_V3D_OK : DTV_V3D_ERR_NOTFOUND;
++	if (rc == DTV_V3D_OK) {
++		dst = dtv_v3d_present_targets[index].dst;
++		/* One line a boot, as the first frame goes to a buffer of the display's. */
++		first = OSIncrementAtomic(&dtv_v3d_target_logged) == 0;
++	}
++	IOLockUnlock(fPresentLock);
++	if (first) {
++		IOLog("dtv gpu: present: frames go to %u buffer%s of the display's%s\n", targets,
++		    targets == 1u ? "" : "s",
++		    (flags & DTV_V3D_PRESENT_BESIDE) != 0u ? ", beside the GPU's jobs" : "");
++	}
++
++	return rc != DTV_V3D_OK ? rc :
++	    present(&dst, flags, src, offset, stride, width, height, clean_ns, wait_ns, copy_ns);
++}
++
++/* What the presents answer a driver (dtv_v3d_kernel.h): the BSD errno of a status of enum
++ * dtv_v3d_status. */
++static int
++dtv_v3d_present_errno(int rc)
++{
+ 	switch (rc) {
+ 	case DTV_V3D_OK:
+ 		break;
+@@ -3528,11 +3782,92 @@ dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint3
+ 	case DTV_V3D_ERR_NOTFOUND:
+ 		rc = ENODEV;
+ 		break;
++	case DTV_V3D_ERR_BUSY:
++		rc = EBUSY;
++		break;
+ 	case DTV_V3D_ERR_IO:
+ 	default:
+ 		rc = EIO;
+ 		break;
+ 	}
++	return rc;
++}
++
++/* What dtv_v3d_kernel.h says: the console's frame, and no flag. */
++extern "C" int
++dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride, uint32_t width,
++    uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns, uint64_t *copy_ns)
++{
++	DtvV3D *svc = dtv_v3d_service;
++	uint64_t clean = 0, wait = 0, copy = 0;
++	int rc;
++
++	if (clean_ns != NULL) {
++		*clean_ns = 0;
++	}
++	if (wait_ns != NULL) {
++		*wait_ns = 0;
++	}
++	if (copy_ns != NULL) {
++		*copy_ns = 0;
++	}
++	__asm__ volatile("dmb ishld" ::: "memory");
++	if (svc == NULL || !dtv_v3d_hw_state.started) {
++		return DTV_V3D_ERR_NOTFOUND;
++	}
++	rc = dtv_v3d_present_errno(svc->present(NULL, 0u, src, offset, stride, width, height,
++	    &clean, &wait, &copy));
++	if (clean_ns != NULL) {
++		*clean_ns = clean;
++	}
++	if (wait_ns != NULL) {
++		*wait_ns = wait;
++	}
++	if (copy_ns != NULL) {
++		*copy_ns = copy;
++	}
++	return rc;
++}
++
++/* What dtv_v3d_kernel.h says.  No lock is held while the descriptor is wired. */
++extern "C" int
++dtv_v3d_present_target(uint32_t index, IOMemoryDescriptor *dst, uint32_t stride, uint32_t width,
++    uint32_t height)
++{
++	DtvV3D *svc = dtv_v3d_service;
++
++	__asm__ volatile("dmb ishld" ::: "memory");
++	if (svc == NULL || !dtv_v3d_hw_state.started) {
++		return ENODEV;
++	}
++	return dtv_v3d_present_errno(svc->presentTarget(index, dst, stride, width, height));
++}
++
++/* What dtv_v3d_kernel.h says. */
++extern "C" int
++dtv_v3d_present_to(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
++    uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
++    uint64_t *copy_ns)
++{
++	DtvV3D *svc = dtv_v3d_service;
++	uint64_t clean = 0, wait = 0, copy = 0;
++	int rc;
++
++	if (clean_ns != NULL) {
++		*clean_ns = 0;
++	}
++	if (wait_ns != NULL) {
++		*wait_ns = 0;
++	}
++	if (copy_ns != NULL) {
++		*copy_ns = 0;
++	}
++	__asm__ volatile("dmb ishld" ::: "memory");
++	if (svc == NULL || !dtv_v3d_hw_state.started) {
++		return ENODEV;
++	}
++	rc = dtv_v3d_present_errno(svc->presentTo(index, flags, src, offset, stride, width, height,
++	    &clean, &wait, &copy));
+ 	if (clean_ns != NULL) {
+ 		*clean_ns = clean;
+ 	}
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index 613f068..5a5b71b 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -1691,7 +1691,8 @@ dtv_v3d_hw_reset(struct dtv_v3d_hw *hw)
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
+ 	hw->reset_wanted = false;
+-	hw->reset_count++;
++	/* Atomic: a present beside the jobs reads the count from another thread (DtvV3D.cpp). */
++	(void)__atomic_add_fetch(&hw->reset_count, 1ULL, __ATOMIC_RELEASE);
+ 
+ 	/* Nothing fires while the core goes away: every source masked, the
+ 	 * pending ones cleared (v3d_irq_disable). */
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index e27547b..c731264 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -352,6 +352,13 @@ extern "C" {
+  * buffers the same way, one slot for each (malum-kext/v3d_display_mapping.hpp:8-31, MIT).
+  */
+ #define DTV_V3D_PRESENT_SOURCES     4u
++/*
++ * The buffers of the display's that are destinations of the presents, mapped once for good
++ * and never unmapped while the service lives (DtvV3D.cpp).  The same number as
++ * dtv_v3d_kernel.h gives the drivers that send frames to them: DtvV3D.cpp includes both
++ * headers, so a difference between the two does not compile.
++ */
++#define DTV_V3D_PRESENT_TARGETS     3u
+ /*
+  * The BO handles of all the clients together, 0 excluded (DtvV3D.cpp's table).  The desktop
+  * of macOS 27 alone holds 824 at once (icons and WindowServer, m27-hw-35), so 1,024 left no
+@@ -360,11 +367,11 @@ extern "C" {
+ #define DTV_V3D_MAX_BOS             8192u
+ /*
+  * Every mapping there can be at once -- the handles, the binner's overflow BOs, the sources
+- * of the presents -- and one more free range than mappings: the free list cannot overflow,
+- * which would lose GPU address space until the next boot.
++ * of the presents, the buffers of the display's -- and one more free range than mappings:
++ * the free list cannot overflow, which would lose GPU address space until the next boot.
+  */
+ #define DTV_V3D_VA_MAX_RANGES       (DTV_V3D_MAX_BOS + DTV_V3D_OVERFLOW_COUNT + \
+-	DTV_V3D_PRESENT_SOURCES + 1u)
++	DTV_V3D_PRESENT_SOURCES + DTV_V3D_PRESENT_TARGETS + 1u)
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ enum dtv_v3d_status {
+@@ -375,6 +382,7 @@ enum dtv_v3d_status {
+ 	DTV_V3D_ERR_UNSUPPORTED = -4,
+ 	DTV_V3D_ERR_IO = -5,
+ 	DTV_V3D_ERR_NOTFOUND = -6,
++	DTV_V3D_ERR_BUSY = -7, /* the shell's alone: a destination of the presents already taken */
+ };
+ 
+ struct dtv_v3d_contig {
+@@ -564,6 +572,8 @@ struct dtv_v3d_hw {
+ 	 * anything else is submitted, under the locks that keep the page table still.
+ 	 */
+ 	bool                      reset_wanted;
++	/* Counted under the caller's locks; a present beside the jobs compares it from another
++	 * thread (DtvV3D::present), so it is read and counted atomically. */
+ 	uint64_t                  reset_count;
+ 	/*
+ 	 * The CSD (compute shaders), off unless the boot argument dtvgpu_csd=1 asks
+@@ -767,7 +777,8 @@ int dtv_v3d_hw_tfu_copy(struct dtv_v3d_hw *hw, uint32_t src_gpu, uint32_t src_st
+ struct dtv_v3d_tfu_blit {
+ 	uint32_t src_gpu;            /* the source's first texel, 64-byte aligned */
+ 	uint32_t src_stride_bytes;
+-	uint32_t dst_gpu;            /* the console frame's first texel, 64-byte aligned */
++	uint32_t dst_gpu;            /* the destination's first texel, 64-byte aligned: the console
++				      * frame's, or a buffer of the display's */
+ 	uint32_t dst_stride_bytes;
+ 	uint32_t width;
+ 	uint32_t height;
+diff --git a/iokit/Kernel/arm/dtv_v3d_kernel.h b/iokit/Kernel/arm/dtv_v3d_kernel.h
+index f009f2f..5c54cef 100644
+--- a/iokit/Kernel/arm/dtv_v3d_kernel.h
++++ b/iokit/Kernel/arm/dtv_v3d_kernel.h
+@@ -47,6 +47,47 @@ int dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride,
+     uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
+     uint64_t *copy_ns);
+ 
++/*
++ * The buffers of the display's as destinations of the same copy (the kext
++ * DtvMobileFramebuffer's ring, dtvfbring): up to DTV_V3D_PRESENT_TARGETS of them, each
++ * made known once, for good, by dtv_v3d_present_target() and then named by its index to
++ * dtv_v3d_present_to().  DTV_V3D_PRESENT_BESIDE is a flag of dtv_v3d_present_to(): the
++ * GPU's jobs run beside the copy instead of after it.
++ */
++#define DTV_V3D_PRESENT_TARGETS 3u
++#define DTV_V3D_PRESENT_BESIDE  1u  /* flag: the GPU's jobs run beside the copy */
++
++/*
++ * Make dst the destination index, for good: nothing takes it back.  A frame of at most
++ * width x height texels of 4 bytes goes to it from its first texel, stride bytes apart.
++ * dst is retained, wired here and mapped in the GPU once, and is never written to by this
++ * service: the caller owns its content and guarantees that no dirty cache line of the
++ * processor covers it.  Returns 0, or a BSD errno: ENODEV when the GPU service is not
++ * started or dtvfbgpu is off; EINVAL for an index past DTV_V3D_PRESENT_TARGETS, a null dst,
++ * a zero width or height, a stride under width * 4 bytes or not a multiple of 64 bytes or
++ * over 0xffff texels, a width or a height over the TFU's, a size over the largest BO the
++ * service maps, a descriptor shorter than stride * height or whose length is not a whole
++ * number of 4 KiB pages; EBUSY when the index is taken; ENOMEM when dst cannot be wired,
++ * has no page the GPU can map or finds no place in the GPU's address space.  On an errno
++ * nothing is kept: neither the retain, the wiring nor a mapping.  May sleep: never from an
++ * interrupt or a spinlock.
++ */
++int dtv_v3d_present_target(uint32_t index, IOMemoryDescriptor *dst, uint32_t stride,
++    uint32_t width, uint32_t height);
++
++/*
++ * dtv_v3d_present() with the destination index instead of the console's frame: the frame is
++ * copied into that buffer from its first texel, within the width and height it was given.
++ * With DTV_V3D_PRESENT_BESIDE the GPU's jobs run beside the copy (dtvfbgpu=1): a job's
++ * timeout may then reset the GPU during it, and the copy fails with EIO, the destination
++ * being then anything, as after any errno.  The other answers are dtv_v3d_present()'s, and
++ * EINVAL for a flag that is not known or a frame larger than the buffer; ENODEV for an index
++ * that was never given.  clean_ns, wait_ns and copy_ns say what they say there.  May sleep.
++ */
++int dtv_v3d_present_to(uint32_t index, uint32_t flags, IOMemoryDescriptor *src, uint64_t offset,
++    uint32_t stride, uint32_t width, uint32_t height, uint64_t *clean_ns, uint64_t *wait_ns,
++    uint64_t *copy_ns);
++
+ /*
+  * Before the processor reads the frame src holds (as for dtv_v3d_present): wait for the
+  * GPU jobs queued by now that name it (dtvgpu_queue=1), timeout_ms at most.  Returns 0 when
+
+-- 
+2.52.0

@@ -959,6 +959,11 @@ void dtv_wpa2_reset(struct dtv_wpa2 *s)
 	wipe(s->last_replay, sizeof(s->last_replay));
 	wipe(s->rsn_ie, sizeof(s->rsn_ie));
 	wipe(s->beacon_ie, sizeof(s->beacon_ie));
+	wipe(s->pending_tk, sizeof(s->pending_tk));
+	wipe(s->pending_gtk, sizeof(s->pending_gtk));
+	wipe(s->pending_rsc, sizeof(s->pending_rsc));
+	wipe(s->installed_tk, sizeof(s->installed_tk));
+	wipe(s->installed_gtk, sizeof(s->installed_gtk));
 	zero_b(s->aa, sizeof(s->aa));
 	zero_b(s->spa, sizeof(s->spa));
 	s->armed = false;
@@ -969,6 +974,15 @@ void dtv_wpa2_reset(struct dtv_wpa2 *s)
 	s->rsn_ie_len = 0;
 	s->beacon_ie_len = 0;
 	s->gtk_key_id = 0;
+	s->keys_pending = false;
+	s->keys_started_us = 0;
+	s->keys_deadline_us = 0;
+	s->pending_key_index = 0;
+	s->pending_gtk_id = 0;
+	s->pending_gtk_index = 0;
+	s->pending_have_gtk = false;
+	s->tk_installed = false;
+	s->gtk_installed = false;
 	/* last_key_index survives a reset: a key id is never reused inside one association,
 	 * so that a late frame of an old handshake cannot pass for a new key. */
 }
@@ -979,6 +993,124 @@ void dtv_wpa2_result_wipe(struct dtv_wpa2_result *r)
 		return;
 	}
 	wipe(r, sizeof(*r));
+}
+
+/*
+ * Delayed key installation after M4 leaves (Project Malum, commit 0f63300, MIT): the radio
+ * encrypts a frame when it goes on the air, not when handed over, so installing the new keys
+ * right after M4 can encrypt M4 itself.  The keys wait DTV_WPA2_KEY_DELAY_US (150 ms) from
+ * the last M4 sent.
+ */
+bool dtv_wpa2_schedule_keys(struct dtv_wpa2 *s, const struct dtv_wpa2_result *r, uint64_t now_us)
+{
+	if (s == NULL || r == NULL || !s->armed || r->action != DTV_WPA2_INSTALL_PAIRWISE ||
+	    r->key_index == 0u) {
+		return false;
+	}
+	if (s->tk_installed && ct_equal(s->installed_tk, r->key, DTV_WPA2_KEY_BYTES)) {
+		return false; /* KRACK: never install a pairwise key already in use */
+	}
+	copy_b(s->pending_tk, r->key, DTV_WPA2_KEY_BYTES);
+	s->pending_key_index = r->key_index;
+	if (r->have_gtk && r->gtk_index != 0u &&
+	    (!s->gtk_installed || !ct_equal(s->installed_gtk, r->gtk, DTV_WPA2_KEY_BYTES))) {
+		copy_b(s->pending_gtk, r->gtk, DTV_WPA2_KEY_BYTES);
+		copy_b(s->pending_rsc, r->rsc, DTV_WPA2_REPLAY_BYTES);
+		s->pending_gtk_id = r->gtk_id;
+		s->pending_gtk_index = r->gtk_index;
+		s->pending_have_gtk = true;
+	} else {
+		wipe(s->pending_gtk, sizeof(s->pending_gtk));
+		wipe(s->pending_rsc, sizeof(s->pending_rsc));
+		s->pending_gtk_id = 0;
+		s->pending_gtk_index = 0;
+		s->pending_have_gtk = false;
+	}
+	s->keys_started_us = now_us;
+	s->keys_deadline_us = now_us + DTV_WPA2_KEY_DELAY_US;
+	s->keys_pending = true;
+	return true;
+}
+
+void dtv_wpa2_keys_again(struct dtv_wpa2 *s, uint64_t now_us)
+{
+	uint64_t deadline = now_us + DTV_WPA2_KEY_DELAY_US;
+
+	if (s == NULL || !s->armed || !s->keys_pending) {
+		return;
+	}
+	if (deadline - s->keys_started_us > DTV_WPA2_KEY_WAIT_MAX_US) {
+		deadline = s->keys_started_us + DTV_WPA2_KEY_WAIT_MAX_US;
+	}
+	s->keys_deadline_us = deadline;
+}
+
+bool dtv_wpa2_keys_tick(struct dtv_wpa2 *s, uint64_t now_us, struct dtv_wpa2_keys *out)
+{
+	if (out != NULL) {
+		zero_b((uint8_t *)out, sizeof(*out));
+	}
+	if (s == NULL || out == NULL || !s->armed || !s->keys_pending) {
+		return false;
+	}
+	if (now_us < s->keys_deadline_us) {
+		return false;
+	}
+	if (!s->tk_installed || !ct_equal(s->installed_tk, s->pending_tk, DTV_WPA2_KEY_BYTES)) {
+		copy_b(out->tk, s->pending_tk, DTV_WPA2_KEY_BYTES);
+		out->key_index = s->pending_key_index;
+		out->have_tk = true;
+		copy_b(s->installed_tk, s->pending_tk, DTV_WPA2_KEY_BYTES);
+		s->tk_installed = true;
+	}
+	if (s->pending_have_gtk &&
+	    (!s->gtk_installed || !ct_equal(s->installed_gtk, s->pending_gtk, DTV_WPA2_KEY_BYTES))) {
+		copy_b(out->gtk, s->pending_gtk, DTV_WPA2_KEY_BYTES);
+		copy_b(out->rsc, s->pending_rsc, DTV_WPA2_REPLAY_BYTES);
+		out->gtk_id = s->pending_gtk_id;
+		out->gtk_index = s->pending_gtk_index;
+		out->have_gtk = true;
+		copy_b(s->installed_gtk, s->pending_gtk, DTV_WPA2_KEY_BYTES);
+		s->gtk_installed = true;
+	}
+	wipe(s->pending_tk, sizeof(s->pending_tk));
+	wipe(s->pending_gtk, sizeof(s->pending_gtk));
+	wipe(s->pending_rsc, sizeof(s->pending_rsc));
+	s->pending_key_index = 0;
+	s->pending_gtk_id = 0;
+	s->pending_gtk_index = 0;
+	s->pending_have_gtk = false;
+	s->keys_pending = false;
+	s->keys_started_us = 0;
+	s->keys_deadline_us = 0;
+	return out->have_tk || out->have_gtk;
+}
+
+void dtv_wpa2_note_gtk_installed(struct dtv_wpa2 *s, const uint8_t gtk[DTV_WPA2_KEY_BYTES])
+{
+	if (s == NULL || gtk == NULL || !s->armed) {
+		return;
+	}
+	copy_b(s->installed_gtk, gtk, DTV_WPA2_KEY_BYTES);
+	s->gtk_installed = true;
+}
+
+bool dtv_wpa2_keys_pending(const struct dtv_wpa2 *s)
+{
+	return s != NULL && s->armed && s->keys_pending;
+}
+
+uint64_t dtv_wpa2_keys_deadline(const struct dtv_wpa2 *s)
+{
+	return dtv_wpa2_keys_pending(s) ? s->keys_deadline_us : 0u;
+}
+
+void dtv_wpa2_keys_wipe(struct dtv_wpa2_keys *k)
+{
+	if (k == NULL) {
+		return;
+	}
+	wipe(k, sizeof(*k));
 }
 
 bool dtv_wpa2_armed(const struct dtv_wpa2 *s)

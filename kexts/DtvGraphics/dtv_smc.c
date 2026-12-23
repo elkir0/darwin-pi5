@@ -14,7 +14,7 @@
  * NOT ported: Malum's plumbing (hand-made vtables, kpi_*), its IOHID thermal sensors, its
  * current/voltage keys, and two of its constants, which this Mac's libSMC contradicts:
  *
- *   - The result byte for "no such key / index past the end".  Malum answers 0x84; this
+ *   - The result byte for an index past the end.  Malum answers 0x84; this
  *     libSMC turns only 0xb8 into -4 in SMCGetKeyFromIndex (disassembly of
  *     /usr/lib/libSMC.dylib arm64e, _SMCGetKeyFromIndex at 0x1958CCFD4:
  *     0x1958CD08C ldrb w8,[sp,#0x28] -- the result byte; 0x1958CD094 cmp w8,#0xb8;
@@ -414,8 +414,8 @@ int dtv_smc_handle(struct dtv_smc_state *s, const uint8_t *req, size_t req_bytes
 	case DTV_SMC_CMD_GET_INDEX:
 		k = key_at(data32, fan_present);
 		if (k == NULL) {
-			result =
-			    DTV_SMC_RESULT_NO_KEY; /* 0xb8: libSMC answers -4, and the loop ends */
+			/* 0xb8: libSMC answers -4, and the loop ends */
+			result = DTV_SMC_RESULT_PAST_END;
 		} else {
 			put_u32(ans + DTV_SMC_OFF_KEY, k->code);
 			result = DTV_SMC_RESULT_OK;

@@ -108,8 +108,8 @@ def program(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
     metal = ["xcrun", "--sdk", "macosx", "metal"]
     (out / "shaders.metal").write_text(SHADERS)
     command(*metal, out / "shaders.metal", "-o", out / "shaders.metallib")
-    # the plug-in's two embedded shaders, as scripts/build-metal-macos.sh makes them
-    for name in ("rw_null", "rw_depth"):
+    # the plug-in's embedded shaders, as scripts/build-metal-macos.sh makes them
+    for name in ak.PLUGIN_SHADERS:
         air = out / f"{name}.air"
         command(*metal, "-std=metal3.0", "-c", METAL_DIR / f"{name}.metal", "-o", air)
         data = air.read_bytes()
@@ -126,6 +126,8 @@ def program(tmp_path_factory: pytest.TempPathFactory) -> list[str]:
         *(word for name in frameworks for word in ("-framework", name)),
         ak.ROOT / "tests" / "metal_queue_host.m",
         *(METAL_DIR / f"{name}.m" for name in ("drawable", "stitchable", "glcoreir", "gldrawable")),
+        METAL_DIR / "ycbcr_target.m",
+        METAL_DIR / "DtvMetalReflection.m",
         *("-o", out / "metal_queue_host"),
     )
     return [str(out / "metal_queue_host"), str(out / "shaders.metallib")]
@@ -253,13 +255,31 @@ def test_a_frame_is_in_its_surface_when_it_is_swapped(
     passed(run(program, "swap", queue=queue, boot=boot), 2)
 
 
+@pytest.mark.parametrize("queue", [1, 2])
+@pytest.mark.parametrize("early", ["", " dtvmetal_early=1"])
+@pytest.mark.parametrize("damage", ["0", "1"])
+def test_a_frame_of_the_screen_leaves_before_it_is_drawn(
+    program: list[str], queue: int, early: str, damage: str
+) -> None:
+    """dtvmetal_early=1: WindowServer's call returns once the frame is submitted, for the surfaces
+    the display says it was given and no other. The GPU's end is held back to see it."""
+    boot = FENCE.replace("3", "2", 1) + GPU_OUT + early
+    env = {"DTV_FAKE_READS": "1", "DTV_FAKE_DAMAGE": damage}
+    passed(run(program, "early", queue=queue, boot=boot, **env), 15)
+
+
 @pytest.mark.parametrize("queue", [0, 1, 2])
 @pytest.mark.parametrize("boot", ["dtvmetal_async=0", "dtvmetal_async=2", FENCE])
-def test_the_gpu_writes_the_surfaces_back(program: list[str], queue: int, boot: str) -> None:
+@pytest.mark.parametrize("damage", ["0", "1"])
+def test_the_gpu_writes_the_surfaces_back(
+    program: list[str], queue: int, boot: str, damage: str
+) -> None:
     """dtvmetal_gpuout=1: the job, the import kept and given back, the caches the kernel is told
-    of, what the GPU cannot take, a copy that fails, and who else uses the surface meanwhile."""
-    done = run(program, "gpuout", queue=queue, boot=boot + GPU_OUT, DTV_FAKE_READS="1")
-    passed(done, 21 if queue == 0 else 31 if "fence" in boot else 27)
+    of, what the GPU cannot take, a copy that fails, and who else uses the surface meanwhile; with
+    a kernel that asks what is written (dtvfbdamage), and without."""
+    env = {"DTV_FAKE_READS": "1", "DTV_FAKE_DAMAGE": damage}
+    done = run(program, "gpuout", queue=queue, boot=boot + GPU_OUT, **env)
+    passed(done, 24 if queue == 0 else 34 if "fence" in boot else 30)
 
 
 @pytest.mark.parametrize("queue", [1, 2])

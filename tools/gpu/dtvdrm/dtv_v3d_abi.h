@@ -135,6 +135,15 @@ enum dtv_v3d_selector {
 	 * probe: kIOReturnSuccess when the queue is on, and no report.
 	 */
 	DTV_V3D_SEL_WAIT_SEQ = 12,
+	/*
+	 * two scalars in: the ID of a surface this connection has imported, and a
+	 * value of its lock seed (IOSurfaceGetSeed()). The move of the seed to that
+	 * value was made by the caller, by a lock and an unlock around nothing, to
+	 * say that the GPU drew in the surface: the processor wrote nothing. Only on
+	 * a kernel whose DTV_V3D_PARAM_DAMAGE is 1; the others answer
+	 * kIOReturnUnsupported or kIOReturnBadArgument.
+	 */
+	DTV_V3D_SEL_SURFACE_SEED = 13,
 	DTV_V3D_SEL_COUNT
 };
 
@@ -159,6 +168,49 @@ struct dtv_v3d_import_surface {
 	uint32_t offset;     /* out: its address in the GPU address space */
 	uint32_t pad;        /* zero */
 	uint64_t size;       /* out: bytes of the BO: the surface's memory, rounded up to 4 KiB */
+};
+
+/*
+ * What a render job writes in the imported surfaces it names (dtvfbdamage=1), so that the
+ * display copies only that part of a frame. DTV_V3D_PARAM_DAMAGE, asked with
+ * DTV_V3D_SEL_GET_PARAM, is 1 when the kernel wants it; a kernel that does not know the
+ * parameter refuses it, and must then not be given the extension, for it refuses the job.
+ * Without the extension, as with an older library, and for every compute job, each surface
+ * named is taken for written everywhere.
+ *
+ * The extension goes with DRM_V3D_SUBMIT_EXTENSION in the flags of struct drm_v3d_submit_cl and
+ * its address in `extensions`, alone there. Both numbers are far from Linux's, which count from
+ * 0 (enum drm_v3d_param) and 1 (DRM_V3D_EXT_ID_*).
+ */
+#define DTV_V3D_PARAM_DAMAGE      0x64747600u
+#define DTV_V3D_EXT_ID_DAMAGE     0x64747601u
+#define DTV_V3D_DAMAGE_CLAIMS_MAX 64u /* more: the job must go without the extension */
+
+/* dtv_v3d_damage_claim.writes; any other value is "everywhere" too. */
+#define DTV_V3D_WRITES_NOTHING    0u
+#define DTV_V3D_WRITES_RECT       1u
+#define DTV_V3D_WRITES_EVERYWHERE 2u
+
+/* One BO of the job. Several of the same handle add up; a surface without any is written
+ * everywhere. */
+struct dtv_v3d_damage_claim {
+	uint32_t handle;
+	uint32_t writes; /* DTV_V3D_WRITES_* */
+	/* The image written, which has to be the surface's own: its first byte in the BO, and
+	 * the bytes from one row to the next. */
+	uint32_t offset;
+	uint32_t stride;
+	uint32_t x0, x1; /* bytes from the start of a row, the end not included */
+	uint32_t y0, y1; /* rows */
+};
+
+struct dtv_v3d_damage_ext {
+	uint64_t next;  /* the three fields of struct drm_v3d_extension: 0, */
+	uint32_t id;    /* DTV_V3D_EXT_ID_DAMAGE */
+	uint32_t flags; /* and 0 */
+	uint64_t claims; /* the address of `count` struct dtv_v3d_damage_claim */
+	uint32_t count;
+	uint32_t pad;   /* zero */
 };
 
 /* 'BGRA' as an OSType (the IOSurface format of the display, `fmt 0x42475241` in

@@ -68,6 +68,8 @@ EXPECTED_SCENARIOS = [
     "test_unread_register",
     "test_timers_survive_the_wrap",
     "test_sample_is_the_registry_view",
+    "test_ema_smoothing",
+    "test_slew_rate",
 ]
 
 # Checks the suite runs today: it may only grow.

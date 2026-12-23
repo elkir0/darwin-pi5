@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DarwinTV <darwintv@local>
+Date: Wed, 23 Dec 2026 01:30:00 -0400
+Subject: [PATCH] v3d: the array size of a view is its own
+
+A sampler view or an image view can start at a layer and end before the last
+one, and v3d_setup_texture_shader_state() gives the TMU that range. But the
+uniform that answers textureSize() and imageSize() was the array_size of the
+resource: Metal's get_array_size() on a view of 4 slices of 12 said 12.
+
+It is now last_layer - first_layer + 1, in cubes for an array of cubes. An
+image view does not say its target, so the resource's still chooses the unit
+there, as before: an array of cubes viewed as a 2D array counts in cubes.
+
+Generated-by: LLM
+---
+diff --git a/src/gallium/drivers/v3d/v3d_uniforms.c b/src/gallium/drivers/v3d/v3d_uniforms.c
+--- a/src/gallium/drivers/v3d/v3d_uniforms.c
++++ b/src/gallium/drivers/v3d/v3d_uniforms.c
+@@ -72,11 +72,14 @@
+                                 texture->u.tex.first_level);
+         case QUNIFORM_TEXTURE_ARRAY_SIZE:
+                 assert(texture->target != PIPE_BUFFER);
++                /* The layers of the view, which can be some of the resource's. */
++                const uint32_t layers = texture->u.tex.last_layer -
++                                        texture->u.tex.first_layer + 1;
+                 if (texture->target != PIPE_TEXTURE_CUBE_ARRAY) {
+-                        return texture->texture->array_size;
++                        return layers;
+                 } else {
+-                        assert(texture->texture->array_size % 6 == 0);
+-                        return texture->texture->array_size / 6;
++                        assert(layers % 6 == 0);
++                        return layers / 6;
+                 }
+         case QUNIFORM_TEXTURE_LEVELS:
+                 assert(texture->target != PIPE_BUFFER);
+@@ -113,12 +116,12 @@
+                                 image->base.u.tex.level);
+         case QUNIFORM_IMAGE_ARRAY_SIZE:
+                 assert(image->base.resource->target != PIPE_BUFFER);
+-                if (image->base.resource->target != PIPE_TEXTURE_CUBE_ARRAY) {
+-                        return image->base.resource->array_size;
+-                } else {
+-                        assert(image->base.resource->array_size % 6 == 0);
+-                        return image->base.resource->array_size / 6;
+-                }
++                const uint32_t image_layers = image->base.u.tex.last_layer -
++                                              image->base.u.tex.first_layer + 1;
++                if (image->base.resource->target != PIPE_TEXTURE_CUBE_ARRAY)
++                        return image_layers;
++                else
++                        return image_layers / 6;
+         default:
+                 UNREACHABLE("Bad texture size field");
+         }

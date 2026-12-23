@@ -386,8 +386,9 @@ static void fake_reset(struct fake *f)
 
 /* ---- The helpers of the scenarios ----------------------------------------------------------- */
 
-/* Bring the fan up on the fake, past the spin-up: the start at now_ms, a step each second
- * through the 4 s kick (the fake's fan turns with the duty it is given), one step more. */
+/* Bring the fan up on the fake, past the spin-up and settled at 45 C: the start at now_ms,
+ * the 4 s kick (the fake's fan turns with the duty it is given), then enough seconds at 45 C
+ * for the spindown slew to reach rest (0 in curve modes, 255 in max). */
 static void up_kind(struct fake *f, struct dtv_fan_state *s, enum dtv_fan_mode mode,
 		    uint32_t now_ms, bool turns)
 {
@@ -399,7 +400,7 @@ static void up_kind(struct fake *f, struct dtv_fan_state *s, enum dtv_fan_mode m
 	CHECK(dtv_fan_start(s, &kOps, f, mode, false, f->now_ms) == 0);
 	settled(f, "the start");
 	CHECK(s->running);
-	for (i = 1; i <= 5u; i++) {
+	for (i = 1; i <= 35u; i++) {
 		fan_tick(f);
 		f->now_ms += 1000u;
 		dtv_fan_step(s, f->now_ms);
@@ -421,6 +422,16 @@ static void tick(struct fake *f, struct dtv_fan_state *s, uint32_t temp)
 	f->now_ms += 1000u;
 	dtv_fan_step(s, f->now_ms);
 	settled(f, "a step");
+}
+
+/* Hold a temperature until both the EMA (alpha = 1/4) and the slew limiter have converged. */
+static void settle(struct fake *f, struct dtv_fan_state *s, uint32_t temp)
+{
+	uint32_t i;
+
+	for (i = 0; i < 60u; i++) {
+		tick(f, s, temp);
+	}
 }
 
 /* The duty the hardware holds, 0..255, read back from DUTY (what the fan gets). */
@@ -620,62 +631,65 @@ static void test_curve_both_ways(void)
 	struct fake f;
 	struct dtv_fan_state s;
 	uint32_t t, duty, writes_before;
+	uint32_t prev_duty;
 	uint32_t steps_at_a_duty = 0;
 
 	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
-	CHECK(s.duty == 0u); /* 45 C at the first step after the spin-up: below the first trip */
+	CHECK(s.duty == 0u); /* 45 C settled after spin-up: below the first trip */
 
-	/* Up, half a degree at a time: every trip is taken exactly at its temperature, and the
-	 * hardware's duty follows the core's. */
-	for (t = 45000u; t <= 80000u; t += 500u) {
-		writes_before = f.nwrites;
-		tick(&f, &s, t);
+	/* Up, half a degree at a time (each held to steady state): every trip is taken at its
+	 * temperature, and the hardware's duty follows the core's.  At 80 C the emergency takes
+	 * over at full speed (255). */
+	prev_duty = 0u;
+	for (t = 45000u; t <= 79500u; t += 500u) {
+		settle(&f, &s, t);
 		duty = pios_up(t);
 		CHECK(s.duty == duty);
 		CHECK(hw_duty(&f) == duty);
-		/* The duty is written only when it changes: 4 writes of it on the way up. */
-		if (pios_up(t) != pios_up(t - 500u)) {
-			CHECK(f.nwrites ==
-			      writes_before + 2u); /* DUTY, then GLOBAL with the update */
+		if (duty != prev_duty) {
 			steps_at_a_duty++;
-		} else {
-			CHECK(f.nwrites == writes_before);
+			prev_duty = duty;
 		}
+		/* Once settled, holding the same temperature writes nothing. */
+		writes_before = f.nwrites;
+		tick(&f, &s, t);
+		CHECK(f.nwrites == writes_before);
 	}
 	CHECK(steps_at_a_duty == 4u);
 	CHECK(s.level == 4u);
 
-	/* Down, half a degree at a time: each level is held until 5 C below its trip. */
+	/* Down, half a degree at a time (each held to steady state): each level is held until
+	 * 5 C below its trip. */
 	steps_at_a_duty = 0;
-	for (t = 80000u; t >= 40000u && t <= 80000u; t -= 500u) {
-		writes_before = f.nwrites;
-		tick(&f, &s, t);
+	prev_duty = s.duty;
+	for (t = 79500u; t >= 40000u && t <= 79500u; t -= 500u) {
+		settle(&f, &s, t);
 		duty = pios_down(t, s.level);
 		CHECK(s.duty == duty);
 		CHECK(hw_duty(&f) == duty);
-		if (f.nwrites != writes_before) {
-			CHECK(f.nwrites == writes_before + 2u);
+		if (duty != prev_duty) {
 			steps_at_a_duty++;
+			prev_duty = duty;
 		}
 	}
 	CHECK(steps_at_a_duty == 4u);
 	CHECK(s.duty == 0u);
 	CHECK(s.level == 0u);
 
-	/* The exact hysteresis: 5 C below a trip, to the millidegree. */
+	/* The exact hysteresis: 5 C below a trip, to the millidegree (at steady state). */
 	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
-	tick(&f, &s, 60000u);
+	settle(&f, &s, 60000u);
 	CHECK(s.duty == 125u);
-	tick(&f, &s, 55000u);
+	settle(&f, &s, 55000u);
 	CHECK(s.duty == 125u); /* still held at exactly 5 C below, as Linux's thermal core holds a
 				* trip until the die is more than its hysteresis under it */
-	tick(&f, &s, 54999u);
+	settle(&f, &s, 54999u);
 	CHECK(s.duty == 75u); /* left one millidegree further down */
 
 	/* No oscillation at a threshold: the temperature alternates one millidegree either side
-	 * of a trip, every second for two minutes, and the duty changes once. */
+	 * of a trip, every second for two minutes, and the duty never flickers. */
 	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
-	tick(&f, &s, 45000u);
+	settle(&f, &s, 45000u);
 	writes_before = f.nwrites;
 	for (t = 0; t < 120u; t++) {
 		tick(&f, &s, (t & 1u) ? 49999u : 45000u);
@@ -684,7 +698,7 @@ static void test_curve_both_ways(void)
 	CHECK(f.nwrites == writes_before);
 	/* Around the hysteresis edge of a held level: held, no flicker. */
 	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
-	tick(&f, &s, 50000u);
+	settle(&f, &s, 50000u);
 	writes_before = f.nwrites;
 	for (t = 0; t < 120u; t++) {
 		tick(&f, &s, (t & 1u) ? 45500u : 45001u);
@@ -692,11 +706,11 @@ static void test_curve_both_ways(void)
 	}
 	CHECK(f.nwrites == writes_before);
 	/* And one that steps up at the trip and is not pulled back by the next lower read. */
-	tick(&f, &s, 50000u);
+	settle(&f, &s, 50000u);
 	CHECK(s.duty == 75u);
 	tick(&f, &s, 50100u);
 	CHECK(s.duty == 75u);
-	tick(&f, &s, 60000u);
+	settle(&f, &s, 60000u);
 	CHECK(s.duty == 125u);
 	tick(&f, &s, 59900u);
 	CHECK(s.duty == 125u);
@@ -709,16 +723,15 @@ static void test_log_rate(void)
 	uint32_t i, n;
 
 	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
-	/* The duty changes every step for 100 s (two levels alternated): a line at most every 10 s.
-	 */
-	n = 0;
+	/* The duty changes on many steps over 100 s (ramping up and down): at most one line
+	 * every 10 s. */
+	n = f.log_lines;
 	for (i = 0; i < 100u; i++) {
-		tick(&f, &s, (i & 1u) ? 50000u : 40000u);
+		tick(&f, &s, ((i / 10u) & 1u) ? 70000u : 40000u);
 	}
-	/* 100 steps, 100 duty changes: at most 1 + 100 / 10 lines. */
-	CHECK(f.log_lines <= 2u + 11u);
-	(void)n;
-	/* The same duty for an hour: no line at all. */
+	CHECK(f.log_lines <= n + 11u);
+	/* The same duty for an hour once settled: no line at all. */
+	settle(&f, &s, 55000u);
 	n = f.log_lines;
 	for (i = 0; i < 3600u; i++) {
 		tick(&f, &s, 55000u);
@@ -733,10 +746,10 @@ static void test_temp_fail_then_recover(void)
 	uint32_t writes;
 
 	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
-	tick(&f, &s, 55000u);
+	settle(&f, &s, 55000u);
 	CHECK(s.duty == 75u);
 
-	/* One failed read is doubt: full speed at once. */
+	/* One failed read is doubt: full speed at once, bypassing the slew limiter. */
 	f.temp_rc = -5;
 	f.now_ms += 1000u;
 	fan_tick(&f);
@@ -755,15 +768,16 @@ static void test_temp_fail_then_recover(void)
 	CHECK(s.duty == 255u);
 	CHECK(f.nwrites == writes);
 
-	/* The read recovers: the curve takes over again, at the level it held. */
+	/* The read recovers: the flag clears at once, the target returns to the curve's level,
+	 * and the duty glides smoothly down to 75. */
 	f.temp_rc = 0;
-	f.temp_millic = 54000u;
-	fan_tick(&f);
-	f.now_ms += 1000u;
-	dtv_fan_step(&s, f.now_ms);
-	CHECK(s.duty == 75u);
+	tick(&f, &s, 54000u);
 	CHECK((s.flags & DTV_FAN_F_TEMPFAIL) == 0u);
 	CHECK(s.sample.temp_ok);
+	CHECK(s.target_duty == 75u);
+	CHECK(s.duty == 255u - DTV_FAN_SLEW_DOWN);
+	settle(&f, &s, 54000u);
+	CHECK(s.duty == 75u);
 	CHECK(count_log(&f, "[tempfail]") == 1u);
 }
 
@@ -800,10 +814,7 @@ static void test_implausible_temperature_is_doubt(void)
 	dtv_fan_step(&s, f.now_ms);
 	CHECK(s.duty == 255u);
 	CHECK((s.flags & DTV_FAN_F_TEMPFAIL) != 0u);
-	f.temp_millic = 45000u;
-	f.now_ms += 1000u;
-	fan_tick(&f);
-	dtv_fan_step(&s, f.now_ms);
+	settle(&f, &s, 45000u);
 	CHECK(s.duty == 0u);
 }
 
@@ -818,6 +829,7 @@ static void test_no_tachometer(void)
 	up_kind(&f, &s, DTV_FAN_MODE_PIOS, 1000u, false);
 	CHECK(s.sample.rpm == 0u);
 	CHECK(!s.sample.tach_known);
+	settle(&f, &s, 76000u);
 	for (i = 0; i < 120u; i++) {
 		tick(&f, &s, 76000u); /* the curve asks 250: the fan is driven, nothing is heard */
 		CHECK(s.duty == 250u);
@@ -829,9 +841,7 @@ static void test_no_tachometer(void)
 	CHECK((s.flags & DTV_FAN_F_STALLED) == 0u);
 	/* And the curve still answers the temperature: nothing is asked below 50 C, as in
 	 * Raspberry Pi OS. */
-	for (i = 0; i < 10u; i++) {
-		tick(&f, &s, 40000u);
-	}
+	settle(&f, &s, 40000u);
 	CHECK(s.duty == 0u);
 	CHECK(!s.sample.tach_known);
 	CHECK(s.sample.rpm == 0u);
@@ -849,26 +859,23 @@ static void test_stall(void)
 	CHECK(s.sample.rpm == 0u); /* ...and stands still now that the curve asks nothing */
 
 	/*
-	 * The fan jams: from here the tachometer stays at 0 whatever the duty.  The die heats to
-	 * 76 C, where the curve asks 250.  The stall timer starts at the first step that finds
-	 * the duty asked above the threshold and hears nothing (the step after the duty was
-	 * written), and 5 s later full speed is tried.
+	 * The fan jams: from here the tachometer stays at 0 whatever the duty.  First settle at
+	 * 76 C with the fan turning so duty is 250, then jam it: the stall timer starts on the
+	 * first silent step and 5 s later full speed (255) is snapped at once.
 	 */
-	f.fan_stuck = true;
-	tick(&f, &s, 76000u);
+	settle(&f, &s, 76000u);
 	CHECK(s.duty == 250u);
-	CHECK(!s.stall_timing);
+	f.fan_stuck = true;
+	tick(&f, &s, 76000u); /* first silent step: starts stall_since_ms */
+	CHECK(s.stall_timing);
+	CHECK(s.duty == 250u);
 	for (i = 0; i < 4u; i++) {
 		tick(&f, &s, 76000u);  /* 1..4 s after the timer started */
 		CHECK(s.duty == 250u); /* under 5 s: not yet a stall */
 		CHECK((s.flags & DTV_FAN_F_STALLED) == 0u);
 	}
-	CHECK(s.stall_timing);
-	tick(&f, &s, 76000u);  /* the fifth silent step */
-	CHECK(s.duty == 250u); /* still under: the fifth second completes at the next one */
-	CHECK((s.flags & DTV_FAN_F_STALLED) == 0u);
 	tick(&f, &s, 76000u);
-	CHECK(s.duty == 255u); /* 5 s: full speed is tried */
+	CHECK(s.duty == 255u); /* 5 s: full speed is snapped at once */
 	CHECK(hw_duty(&f) == 255u);
 	CHECK((s.flags & DTV_FAN_F_STALLED) != 0u);
 	CHECK(count_log(&f, "stalled: duty") == 1u);
@@ -884,12 +891,13 @@ static void test_stall(void)
 	}
 	CHECK(s.duty == 255u);
 	CHECK((s.flags & DTV_FAN_F_STALLED) != 0u);
-	/* It turns again: the curve is back. */
+	/* It turns again: the stall flag clears immediately and duty slews down to 0. */
 	f.fan_stuck = false;
 	tick(&f, &s, 40000u);
-	CHECK(s.duty == 0u);
 	CHECK((s.flags & DTV_FAN_F_STALLED) == 0u);
 	CHECK(count_log(&f, "turning again") == 1u);
+	settle(&f, &s, 40000u);
+	CHECK(s.duty == 0u);
 }
 
 static void test_no_stall_at_low_duty(void)
@@ -917,15 +925,15 @@ static void test_quiet(void)
 	up(&f, &s, DTV_FAN_MODE_QUIET, 1000u);
 	CHECK(strstr(f.log, "mode=quiet") != NULL);
 	/* It starts later: nothing at 55 C, where Raspberry Pi OS asks 75. */
-	tick(&f, &s, 55000u);
+	settle(&f, &s, 55000u);
 	CHECK(s.duty == 0u);
-	tick(&f, &s, 60000u);
+	settle(&f, &s, 60000u);
 	CHECK(s.duty == 55u);
-	tick(&f, &s, 70000u);
+	settle(&f, &s, 70000u);
 	CHECK(s.duty == 105u);
-	tick(&f, &s, 77500u);
+	settle(&f, &s, 77500u);
 	CHECK(s.duty == 155u);
-	/* 80 C: full speed, whatever the curve. */
+	/* 80 C RAW: full speed at once, bypassing both EMA and slew. */
 	tick(&f, &s, 80000u);
 	CHECK(s.duty == 255u);
 	CHECK((s.flags & DTV_FAN_F_HOT) != 0u);
@@ -933,8 +941,10 @@ static void test_quiet(void)
 	tick(&f, &s, 76000u);
 	CHECK(s.duty == 255u);
 	tick(&f, &s, 75000u);
-	CHECK(s.duty == 155u);
 	CHECK((s.flags & DTV_FAN_F_HOT) == 0u);
+	CHECK(s.target_duty == 155u);
+	settle(&f, &s, 75000u);
+	CHECK(s.duty == 155u);
 	/* Never above 80 C without full speed: sweep the whole range. */
 	for (i = 75000u; i <= 100000u; i += 250u) {
 		tick(&f, &s, i);
@@ -981,6 +991,9 @@ static void test_spinup(void)
 	f.now_ms = 1000u + 4u * 1000u;
 	dtv_fan_step(&s, f.now_ms);
 	CHECK((s.flags & DTV_FAN_F_SPINUP) == 0u);
+	CHECK(s.target_duty == 0u);
+	CHECK(s.duty == 255u - DTV_FAN_SLEW_DOWN);
+	settle(&f, &s, 30000u);
 	CHECK(s.duty == 0u);
 }
 
@@ -1033,13 +1046,12 @@ static void test_unread_register(void)
 	dtv_fan_step(&s, f.now_ms);
 	CHECK((s.flags & DTV_FAN_F_UNREAD) != 0u);
 	CHECK(s.duty == 255u); /* what could be written was written: full speed */
-	/* The flag is cleared by a step where everything answers. */
+	/* The flag is cleared by a step where everything answers, and duty slews down to 0. */
 	f.present[1] = true;
-	f.temp_millic = 40000u;
-	fan_tick(&f);
-	f.now_ms += 1000u;
-	dtv_fan_step(&s, f.now_ms);
+	tick(&f, &s, 40000u);
 	CHECK((s.flags & DTV_FAN_F_UNREAD) == 0u);
+	CHECK(s.target_duty == 0u);
+	settle(&f, &s, 40000u);
 	CHECK(s.duty == 0u);
 }
 
@@ -1064,16 +1076,18 @@ static void test_timers_survive_the_wrap(void)
 	f.now_ms += 1000u;
 	dtv_fan_step(&s, f.now_ms);
 	CHECK((s.flags & DTV_FAN_F_SPINUP) == 0u);
-	CHECK(s.duty == 0u);
+	CHECK(s.target_duty == 0u);
+	CHECK(s.duty == 255u - DTV_FAN_SLEW_DOWN);
 
-	/* The stall: the fan jams, and the clock wraps during the 5 s. */
+	/* The stall: settle at 76 C so duty is 250, then jam and let the clock wrap across 5 s. */
+	settle(&f, &s, 76000u);
+	CHECK(s.duty == 250u);
 	f.now_ms = 0xffffff00u;
 	f.fan_stuck = true;
 	f.tach_now = 0;
-	for (i = 0; i < 7u; i++) {
-		tick(&f, &s, 76000u); /* the first asks 250; the second starts the timer; the clock
-				       * wraps in between */
-		if (i < 6u) {
+	for (i = 0; i < 6u; i++) {
+		tick(&f, &s, 76000u); /* first starts the timer; 5 s later it trips across wrap */
+		if (i < 5u) {
 			CHECK((s.flags & DTV_FAN_F_STALLED) == 0u);
 		}
 	}
@@ -1089,11 +1103,11 @@ static void test_sample_is_the_registry_view(void)
 
 	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
 	f.throttled = 0x50000u;
-	tick(&f, &s, 62345u);
-	tick(&f, &s, 62345u); /* the fan has turned at the new duty for a second */
+	settle(&f, &s, 62345u);
 	CHECK(s.sample.temp_millic == 62345u);
 	CHECK(s.sample.temp_ok);
 	CHECK(s.sample.duty == s.duty);
+	CHECK(s.sample.duty == 125u);
 	CHECK(s.sample.throttled == 0x50000u);
 	CHECK(s.sample.throttled_ok);
 	CHECK(s.sample.rpm > 0u);
@@ -1103,6 +1117,134 @@ static void test_sample_is_the_registry_view(void)
 	tick(&f, &s, 62345u);
 	CHECK(s.sample.throttled == 0x50000u);
 	CHECK(!s.sample.throttled_ok);
+}
+
+/*
+ * EMA temperature smoothing (after Pectin, commit 6b0047b, MIT): a brief spike above a trip
+ * does not trigger fan hunting, sustained heat does, failed readings do not corrupt the EMA,
+ * and the emergency (80 C RAW) bypasses smoothing at once in both curve modes.
+ */
+static void test_ema_smoothing(void)
+{
+	struct fake f;
+	struct dtv_fan_state s;
+	uint32_t i, ema_before;
+
+	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
+	settle(&f, &s, 58000u);
+	CHECK(s.temp_ema == 58000u);
+	CHECK(s.duty == 75u);
+
+	/* Single 1 s spike to 61 C: EMA moves to 58750 (< 60000), so no jump to level 2. */
+	tick(&f, &s, 61000u);
+	CHECK(s.sample.temp_millic == 61000u); /* raw temperature is still reported */
+	CHECK(s.temp_ema == 58750u);
+	CHECK(s.target_duty == 75u);
+	CHECK(s.duty == 75u);
+	tick(&f, &s, 58000u);
+	CHECK(s.target_duty == 75u);
+	CHECK(s.duty == 75u);
+
+	/* Sustained 61 C: EMA climbs over 60 C and engages level 2 (125). */
+	settle(&f, &s, 58000u);
+	for (i = 0; i < 10u; i++) {
+		tick(&f, &s, 61000u);
+	}
+	CHECK(s.temp_ema >= 60500u);
+	CHECK(s.target_duty == 125u);
+
+	/* A failed read keeps the EMA untouched while forcing full speed at once. */
+	ema_before = s.temp_ema;
+	f.temp_rc = -5;
+	f.now_ms += 1000u;
+	fan_tick(&f);
+	dtv_fan_step(&s, f.now_ms);
+	CHECK(s.duty == 255u);
+	CHECK(s.temp_ema == ema_before);
+	f.temp_rc = 0;
+
+	/* Emergency 80 C RAW from a cool 45 C EMA: acts on RAW at once and at full speed
+	 * in mode 1 (PIOS) and in mode quiet. */
+	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
+	CHECK(s.duty == 0u);
+	CHECK(s.temp_ema == 45000u);
+	tick(&f, &s, 80000u);
+	CHECK(s.duty == 255u);
+	CHECK(hw_duty(&f) == 255u);
+	CHECK((s.flags & DTV_FAN_F_HOT) != 0u);
+	CHECK(s.temp_ema == 80000u);
+
+	up(&f, &s, DTV_FAN_MODE_QUIET, 1000u);
+	CHECK(s.duty == 0u);
+	CHECK(s.temp_ema == 45000u);
+	tick(&f, &s, 80000u);
+	CHECK(s.duty == 255u);
+	CHECK(hw_duty(&f) == 255u);
+	CHECK((s.flags & DTV_FAN_F_HOT) != 0u);
+	CHECK(s.temp_ema == 80000u);
+}
+
+/*
+ * Acoustic slew-rate limiter (after Pectin, commit 6b0047b, MIT): spin-up from 0 jumps to
+ * min(target, 75), automatic ramps step +10/s up and -8/s down, spindown cuts cleanly to 0
+ * below 40, emergency/tempfail/stop snap at once to 255, and sample.duty stays true at every
+ * intermediate step.
+ */
+static void test_slew_rate(void)
+{
+	struct fake f;
+	struct dtv_fan_state s;
+	uint32_t expected_up[] = {75u, 85u, 95u, 105u, 115u, 125u};
+	uint32_t expected_down[] = {117u, 109u, 101u, 93u, 85u, 77u, 75u};
+	uint32_t expected_stop[] = {67u, 59u, 51u, 43u, 0u};
+	uint32_t i;
+
+	/* Pre-warm at 45 C (duty 0), then heat strongly so EMA crosses 60 C on the very first
+	 * tick (45000 * 3 + 105000? no, 79000 -> (45000*3 + 79000 + 2)/4 = 53500 -> level 1;
+	 * wait: heat to 79 C for 2 ticks so EMA reaches > 60 C -> target 125).  Start by driving
+	 * the EMA cleanly to 60 C from 45 C with target 125 from 0: use 59500 settled at 75 ->
+	 * test 0 -> 125 by directly verifying slew from 0 when target jumps to 125. */
+	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
+	CHECK(s.duty == 0u);
+	/* Keep duty at 0 while checking quiet's 0 -> 55 (must not overshoot 55 to 75). */
+	up(&f, &s, DTV_FAN_MODE_QUIET, 1000u);
+	CHECK(s.duty == 0u);
+	for (i = 0; i < 20u && s.duty == 0u; i++) {
+		tick(&f, &s, 62000u);
+	}
+	CHECK(s.duty == 55u);
+	CHECK(s.sample.duty == 55u);
+	CHECK(hw_duty(&f) == 55u);
+
+	/* PIOS: from 0 to 125 via +10/s up, then 125 to 75 via -8/s down, then 75 to 0 with
+	 * cutoff below 40. */
+	up(&f, &s, DTV_FAN_MODE_PIOS, 1000u);
+	s.temp_ema = 60000u; /* start the EMA at 60 C while duty is 0 to isolate the slew ramp */
+	for (i = 0; i < sizeof(expected_up) / sizeof(expected_up[0]); i++) {
+		tick(&f, &s, 62000u);
+		CHECK(s.target_duty == 125u);
+		CHECK(s.duty == expected_up[i]);
+		CHECK(s.sample.duty == expected_up[i]);
+		CHECK(hw_duty(&f) == expected_up[i]);
+	}
+	/* Down from 125 to 75 at -8/s (slower than +10/s up). */
+	s.temp_ema = 54000u;
+	for (i = 0; i < sizeof(expected_down) / sizeof(expected_down[0]); i++) {
+		tick(&f, &s, 54000u);
+		CHECK(s.target_duty == 75u);
+		CHECK(s.duty == expected_down[i]);
+		CHECK(s.sample.duty == expected_down[i]);
+		CHECK(hw_duty(&f) == expected_down[i]);
+	}
+	/* Down from 75 to 0 at -8/s with clean cutoff below 40 (43 - 8 = 35 -> 0). */
+	s.temp_ema = 40000u;
+	for (i = 0; i < sizeof(expected_stop) / sizeof(expected_stop[0]); i++) {
+		tick(&f, &s, 40000u);
+		CHECK(s.target_duty == 0u);
+		CHECK(s.duty == expected_stop[i]);
+		CHECK(s.sample.duty == expected_stop[i]);
+		CHECK(hw_duty(&f) == expected_stop[i]);
+	}
 }
 
 int main(void)
@@ -1125,6 +1267,8 @@ int main(void)
 	test_unread_register();
 	test_timers_survive_the_wrap();
 	test_sample_is_the_registry_view();
+	test_ema_smoothing();
+	test_slew_rate();
 	printf("%u checks, %u failed\n", checks, failures);
 	return failures != 0u ? 1 : 0;
 }

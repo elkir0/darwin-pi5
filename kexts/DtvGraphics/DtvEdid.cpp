@@ -26,6 +26,7 @@
  * strings keep at least one constant in __TEXT: ld -kext -segaddr asserts when __TEXT is
  * empty (ADR 0020).
  */
+#include "DtvEdidOps.h"
 #include "DtvPlatform.h"
 #include "dtv_edid.h"
 
@@ -50,8 +51,6 @@ class DtvEdid : public IOService
 	struct dtv_edid_info fEdid;
 
 	static void tickTrampoline(thread_call_param_t param0, thread_call_param_t param1);
-	static int fwProperty(void *ctx, uint32_t tag, void *value, uint32_t bytes);
-	static void logCore(void *ctx, const char *fmt, ...);
 	void tick();
 	void logParsed();
 	void publish(bool parsed);
@@ -73,7 +72,7 @@ OSDefineMetaClassAndStructors(DtvEdid, IOService);
  * are displays 2 and 7) is asked, as Project Malum's vc_mailbox.cpp does, and its answer given in
  * the first tag's layout.
  */
-int DtvEdid::fwProperty(void *ctx, uint32_t tag, void *value, uint32_t bytes)
+static int dtvEdidFwProperty(void *ctx, uint32_t tag, void *value, uint32_t bytes)
 {
 	(void)ctx;
 	if (tag != DTV_EDID_TAG_GET_EDID_BLOCK || bytes < 136u) {
@@ -114,7 +113,7 @@ int DtvEdid::fwProperty(void *ctx, uint32_t tag, void *value, uint32_t bytes)
 }
 
 /* The core's lines, each already beginning with "DtvEdid: ". */
-void DtvEdid::logCore(void *ctx, const char *fmt, ...)
+static void dtvEdidLogCore(void *ctx, const char *fmt, ...)
 {
 	va_list ap;
 	char line[256];
@@ -124,6 +123,13 @@ void DtvEdid::logCore(void *ctx, const char *fmt, ...)
 	vsnprintf(line, sizeof(line), fmt, ap);
 	va_end(ap);
 	IOLog("%s", line);
+}
+
+const struct dtv_edid_ops *dtvEdidOps(void)
+{
+	static const struct dtv_edid_ops kOps = {dtvEdidFwProperty, dtvEdidLogCore};
+
+	return &kOps;
 }
 
 /* --- The log's helpers ---------------------------------------------------------------------- */
@@ -170,7 +176,7 @@ static void dtvEdidRateNames(uint8_t mask, char *out, size_t cap)
 
 void DtvEdid::tick()
 {
-	static const struct dtv_edid_ops kOps = {fwProperty, logCore};
+	const struct dtv_edid_ops *ops = dtvEdidOps();
 	uint32_t count = 0u;
 	uint32_t i;
 	int rc;
@@ -180,7 +186,7 @@ void DtvEdid::tick()
 	}
 	fDone = true;
 
-	rc = dtv_edid_read(&kOps, this, fRaw, sizeof(fRaw), &fRawLen);
+	rc = dtv_edid_read(ops, this, fRaw, sizeof(fRaw), &fRawLen);
 	if (rc != 0 && fRawLen == 0u) {
 		IOLog("DtvEdid: no EDID: the read failed (rc %d)\n", rc);
 		return;
@@ -191,12 +197,12 @@ void DtvEdid::tick()
 	}
 
 	/* The firmware's view of the display, as it reports it. */
-	if (dtv_edid_display_count(&kOps, this, &count) == DTV_EDID_OK) {
+	if (dtv_edid_display_count(ops, this, &count) == DTV_EDID_OK) {
 		IOLog("DtvEdid: firmware displays %u\n", count);
 		for (i = 0u; i < count && i < 4u; ++i) {
 			struct dtv_edid_display d;
 
-			if (dtv_edid_display_settings(&kOps, this, i, &d) == DTV_EDID_OK) {
+			if (dtv_edid_display_settings(ops, this, i, &d) == DTV_EDID_OK) {
 				IOLog("DtvEdid: firmware display %u: %ux%u depth %u pitch %u\n", i,
 				      d.width, d.height, d.depth, d.pitch);
 			} else {

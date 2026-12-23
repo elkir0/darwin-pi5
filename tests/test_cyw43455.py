@@ -74,6 +74,9 @@ EXPECTED_CASES = [
     "== the station: the group keys, a key the firmware refuses",
     "== the station: the requests, the scans, no credit",
     "== the station: other threads",
+    "== frame retry limits: 15 tries, and firmware refusal is not fatal",
+    "== the station: M4 leaves 150 ms before keys, repeats, and disconnect during wait",
+    "== the station: failed join retried up to 3 tries in 6 s, never after handshake",
 ]
 
 # A boot's worth of the core under ASan: well under this on the host.  A core with an unbounded

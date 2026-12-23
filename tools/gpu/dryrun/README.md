@@ -21,20 +21,33 @@ program stops with a line that names the BO touched too early (`DTV_FAKE_READS=1
 write, since the kernel is not told which BOs a job only reads). `tests/test_v3d_queue.py` drives
 `libdtv-air` that way.
 
+## What a job writes in a surface
+
+`DTV_FAKE_DAMAGE=1` makes the fake kernel one that wants to know which part of an imported surface
+a job writes, as `DtvV3D` does with the boot argument `dtvfbdamage` (`struct dtv_v3d_damage_ext` of
+`tools/gpu/dtvdrm/dtv_v3d_abi.h`): it refuses a job whose extension is not right, and
+`rwa_dryrun_surface_written()` tells what was said. Without it a job with that extension is
+refused, as by a kernel that has never heard of it. `tests/test_v3d_damage.py` uses both.
+
 ## Build and use
 
 ```sh
 bash scripts/build-mesa.sh --host-v3d     # into build/gpu/host-v3d/
 NIR_DEBUG=novalidate V3D_DEBUG=cl build/gpu/host-v3d/v3d-dryrun \
     FILE.metallib VERTEX FRAGMENT \
-    [--constants-vertex "0=1 3=0"] [--constants-fragment "..."] [--format N] [--draws N] \
-    [--vary-config | --configs FILE]
+    [--constants-vertex "0=1 3=0"] [--constants-fragment "..."] [--format N[,M]] [--draws N] \
+    [--vary-config | --configs FILE] [--sample-target INDEX]
 ```
 
 It draws a strip of 4 vertices, with a buffer, a texture and a sampler bound wherever one is
 wanted, and writes no file of its own.
+`--format N,M` gives the pipeline a second target, of format M.
+A constant is a whole number, `0=1`, or its bytes in hexadecimal, `0=x0403`, as the Metal plug-in's
+`fcvals` lines have them.
 `--draws N` draws N times into the same target and waits once, as the Metal plug-in does for a
 command buffer; it prints how many jobs that made, each a load and a store of the whole target.
+`--sample-target INDEX` binds that target as the fragment function's texture INDEX: each draw then
+ends the job before it, since what it reads must be in memory.
 `--configs FILE` makes one draw for each line of FILE, up to 64 bytes in hex, which the fragment
 stage's buffer 0 holds for that draw: the configurations a line of `dtvmetal_varlog=1` gives
 (`tools/gpu/air/README.md`) can be made again here.

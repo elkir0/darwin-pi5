@@ -7,13 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Films at the desktop's pace (2026-12-23, night)
+
+- **Changed:** WindowServer swaps a frame once it is submitted and prepares the next one while the GPU draws (`dtvmetal_early=1`), and the GPU draws beside the copy to the screen (`dtvfbring=2`), both in the `daily` profile: a film of 60 images a second in Safari goes from 33 to 52-55 images composed a second, and from 542 to 146 dropped of 1,800.
+- **Changed:** a small draw is given only to the tiles of the screen where its vertices land (`dtvmetal_bounds=0` turns it off).
+- **Added:** partial views of textures (levels, slices, a type of its own), and textures without a declared use: SpriteKit draws whole, its blur too, and the wallpaper is no longer half black in some starts under Apple's security.
+- **Added:** `tools/guest-update/quiet-services.sh`: `fairplayd` and `lskdd` turned off, so that Music opens.
+- **Added:** the Metal driver's lines in macOS's own log, subsystem `com.darwintv.metal`.
+- **Added:** only the part of a frame that changed is copied to the screen (`dtvfbdamage=1`, in the `daily` profile, kernel patch 0230): about half of a frame while Safari plays a film. `dtvfbdamage=2` compares each partial copy with the surface: 6,358 compared, none wrong.
+- **Added:** the shaders' translations are kept on disk (`dtvmetal_aircache=1`, in the `daily` profile): the window server's slow pipelines take 1.4 s at the second start, 31.3 s at the first.
+- **Added:** macOS's Underscan slider for televisions that crop the picture, in the `daily` profile (`dtvfbmodes=2`, or `dtvunderscan=1` beside `dtvfbmodes=1`), after Project Malum's (MIT): the display is announced as external, with an identity. macOS does not save its value here, so a small program does (`tools/guest-update/display-keep`): it gives the value back at boot, before the login.
+- **Added:** a job of the GPU is binned while the one before is rendered (`dtvgpu_overlap=1`, off by default, kernel patch 0231). Right, and no gain to see.
+- **Added:** the two-plane surfaces of a screen recording can be drawn into (`dtvmetal_ycbcr=1`, in the `daily` profile), after Project Malum's (MIT), and a write-back of one plane no longer waits for the other's.
+- **Changed:** a long compute job of the GPU runs in slices of about 8 ms, and the images of the desktop pass between them (`dtvgpu_slice=8`, in the `daily` profile, kernel patch 0233): beside such jobs a WebGL picture goes from 28 to 50 images a second, and the screen no longer stands still for up to 2 s.
+- **Fixed:** "Restart" restarts the board and "Shut Down" turns it off (`dtvpower=3`, in the `daily` profile, kernel patch 0232); both ended in a panic after 30 s.
+- **Fixed:** in the partial groups at the edge of a compute grid, a thread is told the size of its group as it is there and its index in that size, as on an Apple GPU (`tests/guest/grid_guest.m`).
+- **Fixed:** a kernel with a barrier stopped the GPU for two seconds when a compute grid ended in partial groups: V3D's barrier waits for every hardware thread of the group, and those past the edge never came. Such a grid now runs in up to eight pieces of whole groups, each with the size of its own (`tests/guest/grid_guest.m`, `tests/test_air_grid.py`).
+
 ### A real Mac's security, on the board (2026-12-22, day)
 
-- **Added:** the strict profile opens the session of macOS 27.2.1 on the Pi 5: Apple's six security modules, SIP on. `secparity` finds 56 of 59 checks as on a Mac, the three others are names of switches. Safari opens there, and WebKit runs in Apple's Sandbox; WebGL does not yet.
+- **Added:** the strict profile opens the session of macOS 27.2.1 on the Pi 5: Apple's six security modules, SIP on. `secparity` finds 56 of 59 checks as on a Mac, the three others are names of switches. Safari opens there, and WebKit runs in Apple's Sandbox.
+- **Added:** WebGL in Safari under Apple's Sandbox, drawn by the GPU: 57 to 59 images a second, as in the everyday profile. The kernel lets a sandboxed program map our Metal driver when its profile allows Apple's (patch 0225, `dtvgpudriver=0` turns it off), and Mesa and `dtvdrm` do without the calls that WebKit's profile refuses.
+- **Fixed:** the widgets of the desktop are drawn right (Mesa patch 0026: no thread switch inside a read of the tile buffer).
+- **Fixed:** the icons macOS composes anew are right: the Metal library cuts a line or triangle strip at an index of all ones, as Metal does, and the kernel maintains the caches of a surface the GPU imports wherever it is in memory (patch 0226).
+- **Fixed:** a draw that samples its own target ends the GPU job (Mesa patch 0027).
+- **Added:** `dtvfbring=1`, in the `daily` profile: each image goes to one of three buffers of ours, copied by another thread, and the display takes it at its next frame (kernel patch 0227). WindowServer no longer waits for the copy: a moved window goes from 30 to 49 images a second over an inactive Finder window, from 37 to 54 over the bare desktop, and nothing is written any more where the screen reads.
+- **Added:** films are decoded by the chip (`dtvhevc=1`, in the `daily` profile): the HEVC decoder of the Pi 5, for every program that plays through VideoToolbox, Safari included, in the everyday and in the strict profile. Every picture is Apple's software decoder's, bit for bit, at 368 a second for 236 in 1920x1080 and 85 for 56 in 3840x2160, and the processor is free. After Pectin's driver (MIT); `DTV_HEVC=0` in a program's environment or `dtvhevc=0` goes back to the software. `hevc-probe` checks a film from a command line.
+- **Fixed:** a film that nothing covers is seen: macOS gave it to a plane of the display that our driver does not show.
+- **Fixed:** the levels of the picture on HDMI (`dtvhdmirange=1`, in the `daily` profile): the firmware promised the display 16 to 235 and sent 0 to 255, so the light greys were white and the round buttons of inactive windows were gone.
+- **Added:** the display's own maker, product, name and year in macOS, from its EDID (`dtvfbident=1`, in the `daily` profile).
+- **Added:** FCMLA, FCADD, FMLAL and unaligned atomics for programs, as on every Mac (kernel patch 0229, `dtvisa=3`, in the `daily` profile); the emulation of LDAPUR and STLUR no longer mistakes the zero register for the stack pointer (patch 0228).
+- **Fixed:** the fan's thread ran a thousand times a second and not once; the speed follows a smoothed temperature.
+- **Added:** `dtvwatchdog=N`, off by default: the board's own watchdog resets it when the kernel hangs.
+- **Changed:** Wi-Fi: the keys wait for the last message of the handshake, a failed join is tried again. Tested on the host only.
+- **Added:** Metal copies depth and stencil planes to and from buffers, and has the blend colour (`-setBlendColorRed:green:blue:alpha:`) with its four factors.
+- **Fixed:** a vector that a shader reads or writes at an address that is no multiple of its size: four accesses instead of one that wraps (`tests/test_air_alignment.py`); vectors of odd sizes in AIR (Project Malum).
+- **Added:** a pipeline's reflection, read in its functions' AIR (`DtvMetalReflection.m`). SceneKit draws: it binds only what the reflection calls used, and a buffer that a function declares and does not read is no longer required.
+- **Fixed:** `PerfPowerServices` no longer takes a core in the strict profile: our SMC answers under the class name that Apple's Sandbox profiles allow, `AppleSMCClient`. It uses 2 s of processor in all, where it took 85 to 92 % of a core.
 - **Added:** `tools/bench/secparity`: one program that asks the same security questions of a Mac and of the guest, and compares.
 - **Added:** `tools/guest-update/containers.sh` (the signer written in each application's container) and `guard-cryptex.sh` (System Integrity Protection on the files of the cryptexes).
 - **Changed:** memory that is both writable and executable is refused outside `MAP_JIT`, as on a Mac, and WebKit keeps the right to run its JIT (kernel patch 0219).
 - **Added:** kernel patches 0220 (the validation category), 0221 (`dtvbgwcel=`, `dtvbgwin=`: a larger share for background work, off by default: no gain measured) and 0222 (a file of the cryptexes' copy counts as in a cryptex).
+- **Added:** the loader mixes the numbers of the Pi 5's hardware generator into the kernel's seed at each boot (`bootloader/src/entropy.c`), as Pectin does since 22 December; before, a counter alone made it.
+- **Changed:** the `daily` profile asks for `dtvgpu_quick=3` (patch 0210): 21 to 24 % more compute dispatches a second in Toroid in two trials, nothing lost elsewhere.
+- **Changed:** a USB disk transfer sleeps until its interrupt (patch 0223): the same speed, about 190 MB/s, with half the processor. `dtvusb_sleep=0` polls as before.
+- **Added:** the four SHA-512 instructions for a program made for Apple's processors (patch 0224, under `dtvsha3=1`).
+- **Changed:** the Metal plug-in answers a memory size that follows the machine and `dtvgpu_mem=`, takes a pipeline without a fragment function, and holds a surface from the recording of a job that reads it; the shader translator takes function tables of more than 64 entries and `frexp`.
+- **Added:** what changed at Pectin and Project Malum, what we take and what we offer ([the note](docs/research/2026-12-22-pectin-and-malum.md)).
 - **Changed:** on the author's SSD the everyday profile is ready about a minute sooner, with the two small volumes macOS waited for.
 - **Measured:** the endurance of the night went to its end: 8 h 30, 131 rounds, 7.4 million GPU jobs, no crash; and `dtvgpu_quick=3` gives 21 % more compute dispatches a second in Toroid, nothing lost elsewhere.
 
