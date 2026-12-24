@@ -219,13 +219,28 @@ static uint32_t round_block(uint32_t bytes)
 
 /* ---- The SDIO host -------------------------------------------------------------------------- */
 
-/* Writes the bits of mask with value, keeping the others; answers what the mask held before. */
+/*
+ * Writes the bits of mask with value, keeping the others; answers what the mask held before.
+ * In the GPIO controller and the pin controller, whose words the Bluetooth driver changes too
+ * (BT_ON against WL_ON, gpio24..27 against gpio30..35), the read and the write are one under
+ * ops->shared_lock: without it a Wi-Fi restarted while Bluetooth is brought up could put back
+ * a word read before the other's change, and switch its half of the chip off (Project Malum,
+ * commit 08416d8, MIT: one lock for the shared GPIO registers).
+ */
 static uint32_t replace_bits(const struct dtv_cyw43455 *w, volatile void *win, uint32_t off,
 			     uint32_t mask, uint32_t value)
 {
-	uint32_t original = rd32(w, win, off);
+	bool shared = w->ops->shared_lock != NULL && (win == w->gpio || win == w->pinctrl);
+	uint32_t original;
 
+	if (shared) {
+		w->ops->shared_lock(w->ctx);
+	}
+	original = rd32(w, win, off);
 	wr32(w, win, off, (original & ~mask) | (value & mask));
+	if (shared) {
+		w->ops->shared_unlock(w->ctx);
+	}
 	return original & mask;
 }
 

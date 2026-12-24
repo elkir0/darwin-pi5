@@ -315,14 +315,16 @@ bool DtvHvs::makeBuffer(const struct dtv_hvs_snapshot *s)
 		      (uint32_t)bytes, s->plane.pitch, s->plane.height);
 		return false;
 	}
+	/* HVS6 takes 40-bit physical addresses (PTR0[7:0] << 32 | PTR1) on both C0 and D0. */
+	const mach_vm_address_t kHvsAddrLimit = 0x10000000000ull; /* 40-bit: 1 TiB */
 	bytes = (bytes + 4095u) & ~(mach_vm_size_t)4095u;
 	fBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 	    kernel_task,
 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous |
 		kIOMemoryMapperNone | kIOMapWriteCombineCache,
-	    bytes, (mach_vm_address_t)0xffffffffull);
+	    bytes, kHvsAddrLimit - 1ull);
 	if (fBuffer == nullptr) {
-		IOLog("dtvhvs: flip: a contiguous buffer of %llu bytes below 4 GiB could not be "
+		IOLog("dtvhvs: flip: a contiguous buffer of %llu bytes below 1 TiB could not be "
 		      "allocated: nothing is written\n",
 		      (unsigned long long)bytes);
 		return false;
@@ -330,8 +332,8 @@ bool DtvHvs::makeBuffer(const struct dtv_hvs_snapshot *s)
 	phys = fBuffer->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
 	fBufferMap = fBuffer->map(kIOMapWriteCombineCache);
 	if (phys == 0u || fBufferMap == nullptr || segLen < bytes ||
-	    phys + bytes > 0x100000000ull) {
-		IOLog("dtvhvs: flip: the buffer is not one piece below 4 GiB (0x%llx, %llu "
+	    phys + bytes > kHvsAddrLimit) {
+		IOLog("dtvhvs: flip: the buffer is not one piece below 1 TiB (0x%llx, %llu "
 		      "bytes): nothing is written\n",
 		      (unsigned long long)phys, (unsigned long long)segLen);
 		/* Nothing half-made is kept: a wired contiguous buffer is not left behind by a

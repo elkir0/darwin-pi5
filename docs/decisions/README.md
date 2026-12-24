@@ -28,6 +28,7 @@ the boot medium, the test strategy, the XNU pin, or the legal boundary.
 | [0021](0021-macos-13-5-proof-of-concept-then-a-current-macos.md) | macOS 13.5 to a working proof of concept, published on GitHub, then frozen; the next route on macOS 27, or 26 without 27's XNU source |
 | [0022](0022-macos-27-on-xnu-12377-on-a-branch.md) | The 13.5 route frozen at its QEMU state; the next route is macOS 27 on `xnu-12377`, on the branch `macos-27` (amends 0021) |
 | [0023](0023-whole-system-on-apfs-apple-security-pac-after-validation.md) | The whole macOS system on APFS, Apple's security kexts on our kernel, the PAC rewrite after validation; the neighbours' code reused and credited (amends 0022) |
+| [0024](0024-an-installer-factory.md) | An installer factory: a kit without anything of Apple's, refused as a whole otherwise; a disk made on the user's Mac, without root |
 
 ## Template
 

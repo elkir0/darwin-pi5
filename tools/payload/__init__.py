@@ -1,5 +1,18 @@
 """DarwinTV payload format, packer and inspector."""
 
+from tools.payload.lz4 import (
+    CONTAINER_HEADER_SIZE,
+    CONTAINER_MAGIC,
+    DEFAULT_BLOCK_SIZE,
+    ContainerBlock,
+    ContainerHeader,
+    compress_block,
+    compress_block_pure,
+    decompress_block,
+    is_container,
+    pack_container,
+    unpack_container,
+)
 from tools.payload.payload import (
     HEADER_SIZE,
     MAGIC,
@@ -14,14 +27,25 @@ from tools.payload.payload import (
 )
 
 __all__ = [
+    "CONTAINER_HEADER_SIZE",
+    "CONTAINER_MAGIC",
+    "DEFAULT_BLOCK_SIZE",
     "HEADER_SIZE",
     "MAGIC",
     "SEGMENT_SIZE",
     "VERSION",
+    "ContainerBlock",
+    "ContainerHeader",
     "MachO",
     "MachOSegment",
     "PayloadHeader",
     "Segment",
     "build_payload",
+    "compress_block",
+    "compress_block_pure",
+    "decompress_block",
+    "is_container",
+    "pack_container",
     "parse_payload",
+    "unpack_container",
 ]

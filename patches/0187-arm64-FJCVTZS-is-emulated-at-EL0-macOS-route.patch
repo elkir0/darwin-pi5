@@ -1,7 +1,7 @@
 From e9acadad11da342eac9f8c3642a7776ce5a940be Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Sat, 19 Dec 2026 19:49:09 -0400
-Subject: [PATCH 187/188] arm64: FJCVTZS is emulated at EL0 (macOS route)
+Subject: [PATCH] arm64: FJCVTZS is emulated at EL0 (macOS route)
 
 JavaScriptCore converts doubles with FJCVTZS (FEAT_JSCVT, Armv8.3) and asks
 no feature first: every core Apple ships macOS on has it. The Cortex-A76

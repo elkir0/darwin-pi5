@@ -1,9 +1,9 @@
 From 43a4f9940851bff4f3150439ce5c6979ece0f423 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 15 Dec 2026 22:02:27 -0400
-Subject: [PATCH 144/145] bsd: the System volume of macOS's restore image is
- mounted unauthenticated with rootauth=0 and an unauthenticated root allowed
- (ADR 0023)
+Subject: [PATCH] bsd: the System volume of macOS's restore image is mounted
+ unauthenticated with rootauth=0 and an unauthenticated root allowed (ADR
+ 0023)
 
 ADR 0023 puts Apple's whole system on APFS: the System volume of the
 boot disk is the 27.2.1 restore image's, cloned on the host. Apple ships

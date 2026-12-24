@@ -89,6 +89,7 @@ from tools.prelink.macho import (
 )
 from tools.prelink.metadata import (
     BUNDLE_IDENTIFIER_KEY,
+    BUNDLE_LIBRARIES_KEY,
     IO_CLASS_KEY,
     IO_PROBE_SCORE_KEY,
     IOKIT_PERSONALITIES_KEY,
@@ -367,6 +368,7 @@ def emit(
         blobs,
         rebinds=rebind_map,
         allow_interior_pointers=allow_interior_pointers,
+        stand_ins=_StandIns(closure) if closure.stand_ins else None,
     )
     if book.unresolved and not allow_missing:
         record = book.unresolved[0]
@@ -566,6 +568,25 @@ class _Owners:
         return None if address >= end else (module, target)
 
 
+class _StandIns:
+    """The libraries the kernel stands in for: the names of an address of theirs."""
+
+    def __init__(self, closure: Closure) -> None:
+        self._spans = [
+            (segment.address, segment.end, component.identifier, SymbolTable(component.image))
+            for component in closure.stand_ins
+            for segment in component.image.segments
+            if segment.mapped
+        ]
+
+    def names_at(self, address: int) -> tuple[str, tuple[str, ...]] | None:
+        """``(module, names)`` when ``address`` is in a stand-in, whether it has a name or not."""
+        for start, end, module, symbols in self._spans:
+            if start <= address < end:
+                return module, symbols.names_at(address)
+        return None
+
+
 def _metaclass_class(symbol: str) -> str | None:
     """The class a ``__ZN<len><name>10gMetaClassE`` symbol names, or ``None``.
 
@@ -718,6 +739,7 @@ def _rewrite_sites(
     *,
     rebinds: Mapping[str, Mapping[str, str]] = (),
     allow_interior_pointers: bool = False,
+    stand_ins: _StandIns | None = None,
 ) -> _Bookkeeping:
     """Rewrite every chained pointer site of the closure into a plain 64-bit address.
 
@@ -744,6 +766,7 @@ def _rewrite_sites(
             collection_symbols=collection_symbols,
             kernel_symbols=kernel_symbols,
             allow_interior=allow_interior_pointers,
+            stand_ins=stand_ins,
         )
         rebind = _rebind_of(
             fixup,
@@ -839,12 +862,23 @@ def _bind(
     collection_symbols: SymbolTable,
     kernel_symbols: SymbolTable,
     allow_interior: bool = False,
+    stand_ins: _StandIns | None = None,
 ) -> _Binding:
     if fixup.target is None:
         return _Binding(kind=UNRESOLVED, target=0, reason="foreign-collection")
     target = int(fixup.target)
     if owners.find(target) is not None:
         return _Binding(kind=CLOSURE, target=placement.translate(target))
+    stood = stand_ins.names_at(target) if stand_ins is not None else None
+    if stood is not None:
+        for name in stood[1]:
+            try:
+                return _Binding(kind=KERNEL, target=kernel_symbols.address_of(name), name=name)
+            except SymbolError:
+                continue
+        return _Binding(
+            kind=UNRESOLVED, target=target, reason=f"stand-in {stood[0]}", names=stood[1]
+        )
     if kernel_spans.contains(target):
         names = collection_symbols.names_at(target)
         for name in names:
@@ -1263,7 +1297,8 @@ def _prelink_info_bytes(
     probe_scores: Sequence[tuple[str, str, int]] = (),
     external_entries: Sequence[Mapping[str, Any]] = (),
 ) -> tuple[bytes, list[dict[str, str]], list[dict[str, Any]]]:
-    """The ``__PRELINK_INFO`` payload: one entry per module and the kernel interfaces verbatim.
+    """The ``__PRELINK_INFO`` payload: one entry per module, the codeless kexts and the kernel
+    interfaces verbatim.
 
     ``drop_personalities`` names ``(bundle identifier, IOClass)`` pairs whose IOKit personality is
     removed from the emitted entry: the module keeps its code, its symbols and its exports, which is
@@ -1288,6 +1323,13 @@ def _prelink_info_bytes(
         entry[PRELINK_EXECUTABLE_SIZE_KEY] = component.size
         entry[PRELINK_KMOD_INFO_KEY] = placement.translate(component.kmod_info)
         entries.append(entry)
+    entries.extend(copy.deepcopy(dict(entry)) for entry in closure.codeless)
+    for entry in entries:
+        # OSKext refuses to load a kext one of whose libraries is in no entry.
+        for component in closure.stand_ins:
+            libraries = entry.get(BUNDLE_LIBRARIES_KEY)
+            if isinstance(libraries, dict):
+                libraries.pop(component.identifier, None)
     dropped: list[dict[str, str]] = []
     for module, io_class in drop_personalities:
         matching = [
@@ -1962,6 +2004,11 @@ def _report(
         "class_collision_scope": class_collision_scope,
         "warnings": warnings,
     }
+    if closure.codeless:
+        # Like external_kext below: a closure without a codeless kext keeps the report it had.
+        report["codeless"] = list(closure.codeless_identifiers)
+    if closure.stand_ins:
+        report["stand_ins"] = [component.identifier for component in closure.stand_ins]
     if external is not None:
         # Only a run that places a kext of ours carries the key: without one the report is the
         # one this tool always wrote.

@@ -35,6 +35,9 @@ dev = [
     "ruff==0.17.7",
     "shellcheck-py>=0.10.0",
 ]
+fast = [
+    "lz4>=4.3",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["tools"]

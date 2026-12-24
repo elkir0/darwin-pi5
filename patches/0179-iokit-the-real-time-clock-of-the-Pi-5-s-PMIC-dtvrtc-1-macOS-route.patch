@@ -1,8 +1,8 @@
 From edbdd6039705bf917a37ca2990013794bd034227 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Sat, 19 Dec 2026 15:40:37 -0400
-Subject: [PATCH 179/179] iokit: the real-time clock of the Pi 5's PMIC,
- dtvrtc=1 (macOS route)
+Subject: [PATCH] iokit: the real-time clock of the Pi 5's PMIC, dtvrtc=1
+ (macOS route)
 
 Off by default. With dtvrtc=1 the calendar starts from the PMIC's clock,
 read through the firmware, when it is not before the payload's time nor

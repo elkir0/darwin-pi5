@@ -1,8 +1,8 @@
 From 945d42df5d41cfe3de6e186468d9dbead7e6783a Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 18:27:59 -0400
-Subject: [PATCH 156/157] kern: the trust cache query types 0 to 3 pass to
- Apple's AMFI in the macOS variant (ADR 0023)
+Subject: [PATCH] kern: the trust cache query types 0 to 3 pass to Apple's AMFI
+ in the macOS variant (ADR 0023)
 
 The AMFI of macOS 27.2.1 was built against a newer TrustCache header
 than the pinned KDK's, where kTCQueryTypeTotal is 3 (All, Static,

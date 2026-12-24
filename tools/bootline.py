@@ -27,6 +27,10 @@ Over the bound, ``render`` exits 2 with the length, the excess and the five long
 arguments; from 960 bytes up it warns on stderr. ``check`` renders every profile of
 the directory and reports the lengths, exiting 2 when one fails or is over.
 
+``render --split`` prints two lines: the arguments that a program of the system may read, for
+``--cmdline`` of ``tools.payload pack``, then those of ``KERNEL_ONLY``, for ``--kernel-args``: the
+kernel looks at the second when the first has no such argument, and only the first is bound.
+
 ``diff`` prints what a line has more, less or different against the profile, by
 name, the effective value of a duplicated name being its last occurrence (the
 kernel's rule); a duplicate in the line is reported too. ``LINE-OR-@FILE`` is
@@ -46,6 +50,20 @@ BOOT_LINE_MAX = 1023  # BOOT_LINE_LENGTH 1024 with its NUL (pexpert/pexpert/arm6
 WARN_AT = 960
 PROFILES_DIR = Path(__file__).resolve().parent.parent / "configs" / "macos-27" / "profiles"
 _PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+# The arguments that only the kernel and its kexts read, by PE_parse_boot_argn(): no program of
+# ours asks kern.bootargs for one of them (tests/test_bootline.py reads their sources), and none
+# of Apple's knows them.  dtv_permissive stays on the first line, for whoever asks the system.
+_KERNEL_ONLY_NAMES = """
+    dtvsha3 dtvisa dtvtrap dtvpacpager dtvpacjit dtvjscvt_fast ipc_control_port_options
+    dtvhidepath dtvgpu dtvgpu_quick dtvgpu_slice dtvsbcheck dtvfbpid dtvfbcursor
+    ml-timeout-lock-scale ml-timeout-ticket-lock-scale ml-timeout-lock-panic-scale
+    dtvrtc dtvfan dtvbutton dtvpower dtvpcie_high sbc
+    dtvfbgpu dtveth dtvnvme dtvfbcost dtvfbpace dtvsmc dtvclock dtvsysinfo dtvfbident
+    dtvfbmode dtvhdmirange dtvquiet dtvfbmodes dtvhevc dtvbt dtvnet_open dtvcons dtvusb
+"""
+KERNEL_ONLY = frozenset(_KERNEL_ONLY_NAMES.split())
 
 
 class BootlineError(Exception):
@@ -148,6 +166,12 @@ def render_arguments(args: list[Argument]) -> str:
     return " ".join(arg.text for arg in args)
 
 
+def split_arguments(args: list[Argument]) -> tuple[list[Argument], list[Argument]]:
+    """The arguments of the first line and those of the kernel's own, each in its order."""
+    first = [a for a in args if a.name not in KERNEL_ONLY]
+    return first, [a for a in args if a.name in KERNEL_ONLY]
+
+
 def apply_edits(
     args: list[Argument], sets: list[str], unsets: list[str], appends: list[str]
 ) -> list[Argument]:
@@ -213,6 +237,21 @@ def render_profile(
     return line
 
 
+def render_split(
+    name: str,
+    profiles_dir: Path = PROFILES_DIR,
+    sets: list[str] | None = None,
+    unsets: list[str] | None = None,
+    appends: list[str] | None = None,
+) -> tuple[str, str]:
+    """As ``render_profile``, in two lines: the first is bound, the kernel's own is not."""
+    args = load_profile(name, profiles_dir)
+    first, kernel = split_arguments(apply_edits(args, sets or [], unsets or [], appends or []))
+    line = render_arguments(first)
+    check_length(line, first, name)
+    return line, render_arguments(kernel)
+
+
 def _read_line(line_or_file: str) -> str:
     """The line itself, or the '# cmdline:' line of the manifest behind @FILE."""
     if not line_or_file.startswith("@"):
@@ -264,14 +303,17 @@ def check_profiles(profiles_dir: Path = PROFILES_DIR) -> int:
     status = 0
     for path in sorted(profiles_dir.glob("*.conf")):
         try:
-            args = load_profile(path.stem, profiles_dir)
+            args, kernel = split_arguments(load_profile(path.stem, profiles_dir))
             line = render_arguments(args)
             check_length(line, args, path.stem)
         except BootlineError as error:
             print(f"bootline: error: {error}", file=sys.stderr)
             status = 2
             continue
-        print(f"{path.stem}: {len(line)} bytes, {len(args)} arguments (bound {BOOT_LINE_MAX})")
+        print(
+            f"{path.stem}: {len(line)} bytes, {len(args)} arguments (bound {BOOT_LINE_MAX}), and "
+            f"{len(kernel)} of the kernel's own, {len(render_arguments(kernel))} bytes"
+        )
     return status
 
 
@@ -286,12 +328,24 @@ def main(argv: list[str] | None = None) -> int:
     render.add_argument("--set", action="append", default=[], dest="sets", metavar="NAME=VALUE")
     render.add_argument("--unset", action="append", default=[], dest="unsets", metavar="NAME")
     render.add_argument("--append", action="append", default=[], dest="appends", metavar="WORD")
+    render.add_argument(
+        "--split",
+        action="store_true",
+        help="two lines: the boot line, then the arguments only the kernel reads (--kernel-args)",
+    )
     diff = sub.add_parser("diff", help="print what a line has more, less or different")
     diff.add_argument("profile")
     diff.add_argument("line", metavar="LINE-OR-@FILE")
     sub.add_parser("check", help="render every profile and report the lengths")
     args = parser.parse_args(argv)
     try:
+        if args.command == "render" and args.split:
+            print(
+                "\n".join(
+                    render_split(args.profile, PROFILES_DIR, args.sets, args.unsets, args.appends)
+                )
+            )
+            return 0
         if args.command == "render":
             line = render_profile(
                 args.profile, PROFILES_DIR, sets=args.sets, unsets=args.unsets, appends=args.appends

@@ -1,7 +1,10 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From da919ec90e5f1ab19d0ffecbc38643ee24e13778 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Mon, 21 Dec 2026 23:43:41 -0400
-Subject: [PATCH 207/207] osfmk: dtvquiet=1, fewer debug lines in the daily boot
+Subject: [PATCH] osfmk: dtvquiet=1, fewer debug lines in the daily boot
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
 One boot argument, off by default: without it every line stays exactly as
 today.  With it the frequent debug lines of the desktop boot are counted
@@ -50,12 +53,14 @@ Hand-written header over `git diff` (the change is not committed here);
 re-export with `git format-patch -1 --stdout` when committing.
 ---
  bsd/vm/vm_unix.c                 |  19 +++-
- iokit/Kernel/arm/DtvKeyStore.cpp |  28 +++++-
+ iokit/Kernel/arm/DtvKeyStore.cpp |  28 ++++-
  osfmk/conf/files                 |   1 +
- osfmk/kern/dtv_quiet.c           |  42 +++++++++
- osfmk/kern/dtv_quiet.h           | 185 +++++++++++++++++++++++++++++++++++++++
+ osfmk/kern/dtv_quiet.c           |  42 +++++++
+ osfmk/kern/dtv_quiet.h           | 185 +++++++++++++++++++++++++++++++
  security/mac_dtv_quarantine.c    |   6 +-
  6 files changed, 274 insertions(+), 7 deletions(-)
+ create mode 100644 osfmk/kern/dtv_quiet.c
+ create mode 100644 osfmk/kern/dtv_quiet.h
 
 diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
 index ff4aa5f..b3d272b 100644
@@ -65,7 +70,7 @@ index ff4aa5f..b3d272b 100644
  #include <kern/debug.h>
  #include <pexpert/arm64/board_config.h>
  #include <kern/extmod_statistics.h>
-+#include "../../osfmk/kern/dtv_quiet.h" /* dtvquiet=1: the unnest and shared_region lines of this file */
++#include <kern/dtv_quiet.h> /* dtvquiet=1: the unnest and shared_region lines of this file */
  #include <mach/mach_traps.h>
  #include <mach/port.h>
  #include <mach/sdt.h>
@@ -119,7 +124,7 @@ index e552a6c..9863242 100644
  #include <string.h>
  #include <sys/proc.h>
  
-+#include "../../../osfmk/kern/dtv_quiet.h" /* dtvquiet=1: the log at the end of externalMethod */
++#include <kern/dtv_quiet.h> /* dtvquiet=1: the log at the end of externalMethod */
 +
  /* libaks selectors (AppleKeyStore.framework and keybagd, tvOS 16.6). */
  enum {
@@ -423,7 +428,7 @@ index e5bf815..b5c23e6 100644
  #include <sys/errno.h>
  #include <kern/startup.h>
  #include <kern/task.h>
-+#include "../osfmk/kern/dtv_quiet.h" /* dtvquiet=1: the report lines of dtv_quarantine_self_answered */
++#include <kern/dtv_quiet.h> /* dtvquiet=1: the report lines of dtv_quarantine_self_answered */
  #include <mach/message.h>
  #include <os/atomic_private.h>
  #include <security/mac_internal.h>
@@ -446,3 +451,6 @@ index e5bf815..b5c23e6 100644
  		printf("dtv quarantine: responsibility answered self %llu times (op 180 %llu, op 182 %llu)\n",
  		    answered, n180, n182);
  	}
+-- 
+2.52.0
+

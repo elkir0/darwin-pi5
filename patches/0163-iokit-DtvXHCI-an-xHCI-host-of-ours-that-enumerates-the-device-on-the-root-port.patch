@@ -1,8 +1,8 @@
 From c05c85de63b93cc898a0aff2a00fb41d6f7260a1 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 17 Dec 2026 17:28:22 -0400
-Subject: [PATCH 163/170] iokit: DtvXHCI, an xHCI host of ours that enumerates
- the device on the root port
+Subject: [PATCH] iokit: DtvXHCI, an xHCI host of ours that enumerates the
+ device on the root port
 
 Ported from DarwinTV patch 0103, written for xnu-8796, with the keyboard
 feed dropped: no hid/ include, no dtv_hid_keyboard_event, no ops->key

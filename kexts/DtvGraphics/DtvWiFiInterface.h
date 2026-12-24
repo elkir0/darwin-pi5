@@ -9,6 +9,7 @@
 
 #include "IOEthernetController.h"
 #include "dtv_cyw43455.h" /* DTV_CYW_DATA_MAX alone: the interface does not touch the core */
+#include "dtv_netguard.h"
 
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
@@ -46,13 +47,17 @@ class DtvWiFiInterface : public IOEthernetController
 	bool fLinkUp = false;
 	bool fInputQueued = false;
 
-	int fLocalOnly = 1;
+	int fGuardMode = DTV_NETGUARD_MODE_LOCAL;
 	uint64_t fGuardDropRx = 0;
 	uint64_t fGuardDropTx = 0;
+	uint64_t fGuardDropRxByVerdict[DTV_NETGUARD_VERDICT_COUNT] = {};
+	uint64_t fGuardDropTxByVerdict[DTV_NETGUARD_VERDICT_COUNT] = {};
 	uint64_t fTxDropped = 0;
 	uint64_t fRxNoMbuf = 0;
 
 	void countDecade(uint64_t *counter, const char *what);
+	void countGuardDrop(uint64_t *total, uint64_t byVerdict[DTV_NETGUARD_VERDICT_COUNT],
+	    int verdict, const char *dir);
 	void reportLink(bool up);
 
       public:

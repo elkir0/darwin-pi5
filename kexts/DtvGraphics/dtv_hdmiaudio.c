@@ -217,12 +217,13 @@ bool dtv_hdmiaudio_dma_cb(struct dtv_hdmiaudio_dma_cb *cb, uint64_t samples, uin
 {
 	const uint64_t ram_limit = 0x1000000000ull; /* 64 GiB: the DMA40's 40-bit addresses */
 
-	/* Pectin hdmi_audio_format.hpp:132-142, refusal for refusal. */
+	/* Pectin hdmi_audio_format.hpp:132-142, refusal for refusal (using end - 1 so a ring
+	 * ending flush on a 4 GiB boundary, such as 0x1_0000_0000 or 0x2_0000_0000, is allowed). */
 	if (cb == NULL || samples == 0u || block == 0u || fifo == 0u || (fifo & 3u) != 0u ||
 	    fifo >= (1ull << 40) || dreq == 0u || dreq > 31u || (samples & 15u) != 0u ||
 	    (block & 31u) != 0u || samples > ram_limit - DTV_HDMIAUDIO_DMA_BYTES ||
 	    block > ram_limit - sizeof(*cb) ||
-	    ((samples + DTV_HDMIAUDIO_DMA_BYTES) >> 32) != (samples >> 32) ||
+	    ((samples + DTV_HDMIAUDIO_DMA_BYTES - 1u) >> 32) != (samples >> 32) ||
 	    (block < samples + DTV_HDMIAUDIO_DMA_BYTES && block + sizeof(*cb) > samples)) {
 		return false;
 	}

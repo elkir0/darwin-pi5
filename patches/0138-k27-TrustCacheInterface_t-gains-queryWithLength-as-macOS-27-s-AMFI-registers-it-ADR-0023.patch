@@ -1,8 +1,8 @@
 From 5a3749a2023a4b347e099f6748adccf9dc7f44b3 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 15 Dec 2026 18:30:45 -0400
-Subject: [PATCH 138/143] k27: TrustCacheInterface_t gains queryWithLength, as
- macOS 27's AMFI registers it (ADR 0023)
+Subject: [PATCH] k27: TrustCacheInterface_t gains queryWithLength, as macOS
+ 27's AMFI registers it (ADR 0023)
 
 Port of the OnePlus Pad 2 Pro port's patch 31/40, "k27:
 TrustCacheInterface_t gains queryWithLength (macOS 27)"

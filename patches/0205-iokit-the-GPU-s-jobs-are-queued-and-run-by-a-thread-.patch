@@ -1,8 +1,8 @@
-From 699f235ffab349d5cfaff33a1cf20c318021fb8a Mon Sep 17 00:00:00 2001
+From 376ce4430fa65d368f83567978421cc0d0e452fd Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 22 Dec 2026 00:03:37 -0400
-Subject: [PATCH 205/206] iokit: the GPU's jobs are queued and run by a thread
- of the kernel (dtvgpu_queue=1, macOS route)
+Subject: [PATCH] iokit: the GPU's jobs are queued and run by a thread of the
+ kernel (dtvgpu_queue=1, macOS route)
 
 A submission returned when its render was done: the GPU slept while the program prepared
 the next job, and the program while the GPU worked. With dtvgpu_queue=1 (off by default)

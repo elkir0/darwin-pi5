@@ -1,7 +1,7 @@
 From 2646392c529f11d5e8449bbe81f3793111bade62 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 15 Dec 2026 18:30:45 -0400
-Subject: [PATCH 140/143] k27: macOS 27.2's Sandbox ends a rename swap
+Subject: [PATCH] k27: macOS 27.2's Sandbox ends a rename swap
  (mpo_vnode_notify_end_rename_swap) (ADR 0023)
 
 Port of the OnePlus Pad 2 Pro port's patch 43/44, "k27: macOS 27.2's

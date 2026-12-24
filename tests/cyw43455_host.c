@@ -1246,6 +1246,10 @@ static void data_port_write(uint32_t word)
 /* ---- The register entry points -------------------------------------------------------------- */
 
 static _Thread_local unsigned fake_held; /* how many times this thread holds the lock */
+/* the lock of the GPIO and pin-controller words the Bluetooth driver shares (DtvRadioPins.h):
+ * how many times this thread holds it, and the writes of those words made under it */
+static _Thread_local unsigned fake_shared_held;
+static unsigned fake_shared_writes;
 
 static uint32_t fake_rdN(void *ctx, volatile void *win, uint32_t off, uint32_t size)
 {
@@ -1391,6 +1395,14 @@ static void fake_wrN(void *ctx, volatile void *win, uint32_t off, uint32_t val, 
 		}
 		wr_le(p, size, val);
 		return;
+	}
+	if (win == (volatile void *)g.gpio || win == (volatile void *)g.pin) {
+		/* the words the Bluetooth driver changes too (BT_ON against WL_ON): one lock for
+		 * both */
+		if (fake_shared_held == 0u) {
+			strict("a GPIO or pin-controller word is written without the shared lock");
+		}
+		fake_shared_writes++;
 	}
 	if (win == (volatile void *)g.gpio && off == GPIO_DATA) {
 		wr_le(p, size, val);
@@ -2769,6 +2781,31 @@ static void fake_unlock(void *ctx)
 	pthread_mutex_unlock(&fake_mutex);
 }
 
+/*
+ * The lock of the GPIO and pin-controller words that the Bluetooth driver shares (DtvRadioPins.h):
+ * the fake refuses a write of one of those words without it, and the lock taken under the
+ * station's, which would be a mutex inside a mutex.
+ */
+static void fake_shared_lock(void *ctx)
+{
+	(void)ctx;
+	if (fake_held != 0u) {
+		strict("the shared GPIO lock is taken under the station's lock");
+	}
+	if (fake_shared_held++ != 0u) {
+		strict("the shared GPIO lock is taken twice");
+	}
+}
+
+static void fake_shared_unlock(void *ctx)
+{
+	(void)ctx;
+	if (fake_shared_held == 0u) {
+		strict("the shared GPIO lock is released unheld");
+	}
+	fake_shared_held--;
+}
+
 static struct dtv_cyw43455_ops fake_ops = {
 	.map = fake_map,
 	.rd32 = fake_rd32,
@@ -2789,6 +2826,8 @@ static struct dtv_cyw43455_ops fake_ops = {
 	.lock = fake_lock,
 	.unlock = fake_unlock,
 	.random_bytes = fake_random_bytes,
+	.shared_lock = fake_shared_lock,
+	.shared_unlock = fake_shared_unlock,
 };
 
 static uint8_t buf_rx[DTV_CYW_BUF_RX], buf_tx[DTV_CYW_BUF_TX], buf_glom[DTV_CYW_BUF_GLOM];
@@ -2890,6 +2929,7 @@ static void scenario_identify(void)
 	/* step 1: the host, the pins, WL_REG_ON, the card */
 	CHECK(g.wl_on);
 	CHECK(g.now >= DTV_CYW_WL_ON_DELAY_US); /* the regulator's delay was waited */
+	CHECK(fake_shared_writes >= 3u); /* under the lock Bluetooth shares */
 	CHECK(g.card_present && g.selected);
 	CHECK(g_w.rca == (1u << 16));
 	CHECK(g_w.base_clock_hz == 200000000u);

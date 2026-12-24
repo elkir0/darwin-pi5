@@ -1,8 +1,8 @@
-From 4c690d233ffbd19aea1b59cdf081fd3632ca0f5c Mon Sep 17 00:00:00 2001
+From 660356bcf8ddec4ffcaca1e4117ddd86b9b59732 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 22 Dec 2026 00:03:37 -0400
-Subject: [PATCH 206/206] iokit: what a second review of the GPU's queue,
- limits and profile found (macOS route)
+Subject: [PATCH] iokit: what a second review of the GPU's queue, limits and
+ profile found (macOS route)
 
 - flushAppleImports() maintained the caches of a surface once for each time bo_handles[] names
   it: now once a pass, by the mark flushImports() uses.

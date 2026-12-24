@@ -1,0 +1,534 @@
+From bbabec5703248c1e3de618fb2776a08278960e89 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 06:21:32 -0400
+Subject: [PATCH] iokit, bsd, vm: a Raspberry Pi 5 with 8 or 16 GB of memory
+ (macOS route)
+
+On the 4 GB board of the bench every page of memory is below 4 GiB, so an address cut to
+32 bits could not show itself.  An audit of each master of the board, for a board that nobody
+here has yet:
+
+- the buffer of the VideoCore's mailbox, which sees the first GiB only, was asked for with a
+  mask but was one kernel page long, and IOKit drops the mask of an allocation of a page or
+  less (KMA_LOMEM, nothing on arm64): it could land anywhere.  Two pages now;
+- the inbound window of the PCIe that leads to RP1 is checked against the end of the memory
+  and widened if the firmware left less; where it covers it, nothing is written;
+- dtvgpu_mem=auto is three eighths of the memory (1,536 MiB on 4 GB, as before), 3.5 GiB at
+  the most, and the floor kept free under it follows the memory;
+- without /defaults/kern.maxvnodes the vnodes follow the memory, 132,096 at the least;
+- above 8 GB the pool of the compressor stops at 6 GiB, for want of kernel addresses.
+
+A 4 GB board keeps its values.  Not run on another: docs/hardware/pi5-8gb.md has the list for
+the first start.
+---
+ bsd/dev/unix_startup.c           |  16 +++-
+ iokit/Kernel/arm/DtvPCIe.cpp     |  44 +++++++++
+ iokit/Kernel/arm/DtvPlatform.cpp |  12 ++-
+ iokit/Kernel/arm/DtvV3D.cpp      |  19 +++-
+ iokit/Kernel/arm/dtv_pcie_brcm.c | 155 +++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_pcie_brcm.h |  19 ++++
+ iokit/Kernel/arm/dtv_v3d_quota.h |  80 ++++++++++++++--
+ osfmk/vm/vm_compressor.c         |  14 +++
+ 8 files changed, 340 insertions(+), 19 deletions(-)
+
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+index ec19ee7..38fb9f2 100644
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -180,7 +180,21 @@ bsd_startupearly(void)
+ 			 * but can be smaller or larger.
+ 			 */
+ 			desiredvnodes  = (int)(sane_size / 65536) + 1024;
+-#ifdef CONFIG_VNODES
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++			/*
++			 * MASTER.arm64.bcm2712 inherits CONFIG_VNODES=1024 (<xsmall>),
++			 * which triggers vnode jetsam loops on macOS 27 unless the ADT
++			 * overrides /defaults/kern.maxvnodes.  When the ADT omits it,
++			 * floor at the 4/8 GB desktop value (132096) and scale with RAM
++			 * up to Apple's medium 16 GiB cap (263168).
++			 */
++			if (desiredvnodes < 132096) {
++				desiredvnodes = 132096;
++			}
++			if (desiredvnodes > 263168) {
++				desiredvnodes = 263168;
++			}
++#elif defined(CONFIG_VNODES)
+ 			if (desiredvnodes > CONFIG_VNODES) {
+ 				desiredvnodes = CONFIG_VNODES;
+ 			}
+diff --git a/iokit/Kernel/arm/DtvPCIe.cpp b/iokit/Kernel/arm/DtvPCIe.cpp
+index 23d3437..b693689 100644
+--- a/iokit/Kernel/arm/DtvPCIe.cpp
++++ b/iokit/Kernel/arm/DtvPCIe.cpp
+@@ -27,6 +27,7 @@
+ #include <libkern/OSAtomic.h>
+ #include <pexpert/arm/gicv2.h>
+ #include <pexpert/arm/protos.h>
++#include <pexpert/arm64/boot.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+ #include <string.h>
+@@ -385,6 +386,49 @@ bool DtvPCIe::start(IOService *provider)
+ 		return false;
+ 	}
+ 
++	/* Verify the firmware's SCB0_SIZE and inbound RAM windows cover all installed RAM
++	 * (including RAM above 4 GiB on 8 GB and 16 GB boards).  No-op when firmware already
++	 * leaves a covering 64 GiB window and SCB0_SIZE >= 19. */
++	{
++		const boot_args *ba = (const boot_args *)PE_state.bootArgs;
++		uint64_t ram_end = 0x100000000ULL;
++		bool in_changed = false;
++
++		if (ba != NULL && ba->memSize != 0u &&
++		    ba->physBase <= UINT64_MAX - ba->memSize) {
++			ram_end = ba->physBase + ba->memSize;
++		}
++		if (ram_end > DTV_BRCM_INBOUND_RAM_LIMIT) {
++			ram_end = DTV_BRCM_INBOUND_RAM_LIMIT;
++		}
++		rc = dtv_pcie_brcm_ensure_inbound_ram(&dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va,
++						      ram_end, in_wins, &in_changed);
++		if (rc != DTV_PCIE_BRCM_OK) {
++			IOLog("dtv pcie: inbound RAM window check failed (%d) for ram_end "
++			      "0x%llx\n",
++			      rc, (unsigned long long)ram_end);
++		} else if (in_changed) {
++			uint32_t new_mc =
++			    dtv_pcie_kern_rd32((void *)dtv_pcie_rc_va, DTV_BRCM_MISC_CTRL);
++			IOLog("dtv pcie: updated inbound RAM window for ram_end 0x%llx "
++			      "(misc 0x%08x)\n",
++			      (unsigned long long)ram_end, (unsigned)new_mc);
++			for (i = 0u; i < DTV_BRCM_NUM_IN_WINS; i++) {
++				if (in_wins[i].enabled) {
++					IOLog("dtv pcie: in[bar%u] pcie 0x%llx -> cpu 0x%llx "
++					      "size 0x%llx (code=0x%02x remap=0x%08x:%08x)\n",
++					      (unsigned)in_wins[i].bar_num,
++					      (unsigned long long)in_wins[i].pcie_addr,
++					      (unsigned long long)in_wins[i].cpu_addr,
++					      (unsigned long long)in_wins[i].size,
++					      (unsigned)in_wins[i].size_code,
++					      (unsigned)in_wins[i].raw_remap_hi,
++					      (unsigned)in_wins[i].raw_remap_lo);
++				}
++			}
++		}
++	}
++
+ 	rc = dtv_pcie_brcm_ensure_sec_bus(&dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va, &target_bus);
+ 	if (rc != DTV_PCIE_BRCM_OK) {
+ 		IOLog("dtv pcie: cannot set RC secondary bus (%d)\n", rc);
+diff --git a/iokit/Kernel/arm/DtvPlatform.cpp b/iokit/Kernel/arm/DtvPlatform.cpp
+index 295de35..31ca14e 100644
+--- a/iokit/Kernel/arm/DtvPlatform.cpp
++++ b/iokit/Kernel/arm/DtvPlatform.cpp
+@@ -461,12 +461,14 @@ dtv_platform_mbox_init_locked(void)
+ 	}
+ 
+ 	/*
+-	 * Two pages, as DtvV3D.cpp's alloc_contig does: a one-page allocation
+-	 * with a physical mask below 4 GiB is downgraded to KMA_LOMEM by
+-	 * IOKernelAllocateWithPhysicalRestrict() and the 1 GiB bound of the
+-	 * firmware's mailbox window would not be enforced.
++	 * At least two kernel pages (32 KiB on 16 KiB arm64), as DtvV3D.cpp's
++	 * alloc_contig does: IOKernelAllocateWithPhysicalRestrict() downgrades
++	 * any allocation of <= page_size with maxPhys <= 4 GiB to KMA_LOMEM,
++	 * which is a no-op on arm64 (vm_lopage_needed == 0) and would return a
++	 * page above 1 GiB (or above 4 GiB on 8/16 GB boards).  DTV_MBOX_BUF_SIZE
++	 * is 4096 bytes, so DTV_MBOX_BUF_SIZE * 2 (8192) was still <= page_size.
+ 	 */
+-	alloc_size = DTV_MBOX_BUF_SIZE * 2u;
++	alloc_size = DTV_MBOX_BUF_SIZE <= page_size ? (page_size * 2u) : DTV_MBOX_BUF_SIZE;
+ 	md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
+ 		kIOMemoryHostPhysicallyContiguous | kIOMemoryMapperNone |
+diff --git a/iokit/Kernel/arm/DtvV3D.cpp b/iokit/Kernel/arm/DtvV3D.cpp
+index 21fe512..48c8a84 100644
+--- a/iokit/Kernel/arm/DtvV3D.cpp
++++ b/iokit/Kernel/arm/DtvV3D.cpp
+@@ -1550,15 +1550,26 @@ DtvV3D::start(IOService *provider)
+ 	{
+ 		uint32_t reserve = 0;
+ 		uint32_t mem_mib = 0;
++		char mem_arg[16] = "";
++		bool mem_auto = false;
+ 		PE_parse_boot_argn("dtvgpu_reserve", &reserve, sizeof(reserve));
+-		PE_parse_boot_argn("dtvgpu_mem", &mem_mib, sizeof(mem_mib));
++		if (PE_parse_boot_argn("dtvgpu_mem", mem_arg, sizeof(mem_arg)) &&
++		    strcmp(mem_arg, "auto") == 0) {
++			mem_mib = dtv_v3d_quota_scaled_mem_mib(max_mem_actual);
++			mem_auto = true;
++		} else {
++			PE_parse_boot_argn("dtvgpu_mem", &mem_mib, sizeof(mem_mib));
++		}
+ 		dtv_v3d_quota_init(&dtv_v3d_quota_state,
+ 		    DTV_V3D_MAX_BOS - DTV_V3D_FIRST_CLIENT_HANDLE, reserve, mem_mib);
++		dtv_v3d_quota_set_ram(&dtv_v3d_quota_state, max_mem_actual);
+ 		if (reserve != 0 || mem_mib != 0) {
+ 			IOLog("dtv gpu: %u of %u BO handles kept for the window server "
+-			    "(dtvgpu_reserve), %u MiB of BOs for the other programs "
+-			    "(dtvgpu_mem, 0: no limit)\n", dtv_v3d_quota_state.reserve,
+-			    dtv_v3d_quota_state.capacity, mem_mib);
++			    "(dtvgpu_reserve), %u MiB%s of BOs for the other programs "
++			    "(dtvgpu_mem, floor %llu MiB, 0: no limit)\n",
++			    dtv_v3d_quota_state.reserve, dtv_v3d_quota_state.capacity, mem_mib,
++			    mem_auto ? " (auto)" : "",
++			    (unsigned long long)(dtv_v3d_quota_state.floor_bytes >> 20));
+ 		}
+ 	}
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/dtv_pcie_brcm.c b/iokit/Kernel/arm/dtv_pcie_brcm.c
+index 4499105..52389f9 100644
+--- a/iokit/Kernel/arm/dtv_pcie_brcm.c
++++ b/iokit/Kernel/arm/dtv_pcie_brcm.c
+@@ -214,6 +214,161 @@ void dtv_pcie_brcm_disable_internal_msi(const struct dtv_pcie_brcm_ops *ops, voi
+ 	}
+ }
+ 
++static bool inbound_wins_cover_ram(const struct dtv_pcie_brcm_in_win wins[DTV_BRCM_NUM_IN_WINS],
++				   uint64_t ram_end)
++{
++	uint64_t offset = 0u;
++	bool have_offset = false;
++	bool covered = false;
++	uint32_t i;
++
++	for (i = 0u; i < DTV_BRCM_NUM_IN_WINS; i++) {
++		const struct dtv_pcie_brcm_in_win *w = &wins[i];
++		uint64_t delta;
++
++		if (!w->enabled || w->size == 0u || w->cpu_addr >= DTV_BRCM_INBOUND_RAM_LIMIT) {
++			continue;
++		}
++		delta = w->pcie_addr - w->cpu_addr;
++		if (!have_offset) {
++			offset = delta;
++			have_offset = true;
++		} else if (offset != delta) {
++			return false; /* disagreeing RAM offsets break dtv_platform_rp1() */
++		}
++		if (w->cpu_addr == 0u && w->size >= ram_end) {
++			covered = true;
++		}
++	}
++	return covered;
++}
++
++static void disable_inbound_win(const struct dtv_pcie_brcm_ops *ops, void *ctx, uint8_t bar_num)
++{
++	uint32_t bar_off = bar_cfg_offset(bar_num);
++	uint32_t remap_off = ubus_remap_offset(bar_num);
++
++	ops->wr32(ctx, remap_off, 0u);
++	ops->wr32(ctx, remap_off + 4u, 0u);
++	ops->wr32(ctx, bar_off, 0u);
++	ops->wr32(ctx, bar_off + 4u, 0u);
++	(void)ops->rd32(ctx, remap_off);
++}
++
++int dtv_pcie_brcm_ensure_inbound_ram(const struct dtv_pcie_brcm_ops *ops, void *ctx,
++				     uint64_t ram_end,
++				     struct dtv_pcie_brcm_in_win in_wins[DTV_BRCM_NUM_IN_WINS],
++				     bool *changed_out)
++{
++	uint32_t mc;
++	uint8_t scb0_code;
++	uint64_t scb0_bytes;
++	uint32_t cmd;
++	bool changed = false;
++	int rc;
++
++	if (changed_out != NULL) {
++		*changed_out = false;
++	}
++	if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL || in_wins == NULL ||
++	    ram_end == 0u || ram_end > DTV_BRCM_INBOUND_RAM_LIMIT) {
++		return DTV_PCIE_BRCM_EINVAL;
++	}
++
++	rc = dtv_pcie_brcm_read_inbound_wins(ops, ctx, in_wins);
++	if (rc != DTV_PCIE_BRCM_OK) {
++		return rc;
++	}
++
++	/* Ensure SCB_ACCESS_EN and SCB0_SIZE cover ram_end (at least 16 GiB, code 19; never
++	 * shrink a larger firmware value such as 64 GiB, code 21). */
++	mc = ops->rd32(ctx, DTV_BRCM_MISC_CTRL);
++	scb0_code = (uint8_t)((mc >> DTV_BRCM_MISC_CTRL_SCB0_SHIFT) & DTV_BRCM_MISC_CTRL_SCB0_MASK);
++	scb0_bytes = dtv_pcie_brcm_decode_ibar_size(scb0_code);
++	if ((mc & DTV_BRCM_MISC_CTRL_SCB_ACCESS_EN) == 0u || scb0_bytes < ram_end ||
++	    scb0_code < 19u) {
++		uint64_t want_bytes = 0x400000000ULL; /* 16 GiB minimum (code 19) */
++		uint8_t want_code;
++		uint32_t new_mc;
++
++		while (want_bytes < ram_end && want_bytes < DTV_BRCM_INBOUND_RAM_LIMIT) {
++			want_bytes <<= 1;
++		}
++		want_code = dtv_pcie_brcm_encode_ibar_size(want_bytes);
++		if (want_code == 0u) {
++			return DTV_PCIE_BRCM_EINVAL;
++		}
++		if (scb0_code > want_code && scb0_code <= 0x15u) {
++			want_code = scb0_code;
++		}
++		new_mc = (mc & ~(DTV_BRCM_MISC_CTRL_SCB0_MASK << DTV_BRCM_MISC_CTRL_SCB0_SHIFT)) |
++			 ((uint32_t)want_code << DTV_BRCM_MISC_CTRL_SCB0_SHIFT) |
++			 DTV_BRCM_MISC_CTRL_SCB_ACCESS_EN;
++		if (new_mc != mc) {
++			ops->wr32(ctx, DTV_BRCM_MISC_CTRL, new_mc);
++			(void)ops->rd32(ctx, DTV_BRCM_MISC_CTRL);
++			changed = true;
++		}
++	}
++
++	/* Ensure the RC itself forwards memory and bus-master cycles. */
++	cmd = ops->rd32(ctx, DTV_PCI_CFG_CMD_STS);
++	if ((cmd & 0x6u) != 0x6u) {
++		ops->wr32(ctx, DTV_PCI_CFG_CMD_STS, (cmd & 0xffffu) | 0x6u);
++		(void)ops->rd32(ctx, DTV_PCI_CFG_CMD_STS);
++		changed = true;
++	}
++
++	if (!inbound_wins_cover_ram(in_wins, ram_end)) {
++		uint32_t i;
++		uint32_t single_ram_idx = 0u;
++		uint32_t ram_win_count = 0u;
++
++		for (i = 0u; i < DTV_BRCM_NUM_IN_WINS; i++) {
++			if (in_wins[i].enabled && in_wins[i].size != 0u &&
++			    in_wins[i].cpu_addr < DTV_BRCM_INBOUND_RAM_LIMIT) {
++				single_ram_idx = i;
++				ram_win_count++;
++			}
++		}
++
++		if (ram_win_count == 1u && in_wins[single_ram_idx].cpu_addr == 0u &&
++		    (in_wins[single_ram_idx].pcie_addr & (DTV_BRCM_INBOUND_RAM_LIMIT - 1u)) == 0u) {
++			/* Widen the firmware's single RAM BAR in place to 64 GiB so dma_offset
++			 * stays unchanged. */
++			rc = dtv_pcie_brcm_set_inbound_win(ops, ctx,
++							   in_wins[single_ram_idx].bar_num,
++							   in_wins[single_ram_idx].pcie_addr, 0u,
++							   DTV_BRCM_INBOUND_RAM_LIMIT);
++		} else {
++			/* Disable smaller or conflicting RAM windows (never touching BAR3 or
++			 * peripheral windows) and open BAR4: 64 GiB @ 0x10_0000_0000 -> CPU 0. */
++			for (i = 0u; i < DTV_BRCM_NUM_IN_WINS; i++) {
++				if (in_wins[i].enabled &&
++				    in_wins[i].cpu_addr < DTV_BRCM_INBOUND_RAM_LIMIT) {
++					disable_inbound_win(ops, ctx, in_wins[i].bar_num);
++				}
++			}
++			rc = dtv_pcie_brcm_set_inbound_win(ops, ctx, 4u,
++							   DTV_BRCM_INBOUND_BAR4_PCIE, 0u,
++							   DTV_BRCM_INBOUND_RAM_LIMIT);
++		}
++		if (rc != DTV_PCIE_BRCM_OK) {
++			return rc;
++		}
++		changed = true;
++		rc = dtv_pcie_brcm_read_inbound_wins(ops, ctx, in_wins);
++		if (rc != DTV_PCIE_BRCM_OK) {
++			return rc;
++		}
++	}
++
++	if (changed_out != NULL) {
++		*changed_out = changed;
++	}
++	return DTV_PCIE_BRCM_OK;
++}
++
+ int dtv_pcie_brcm_read_inbound_wins(const struct dtv_pcie_brcm_ops *ops, void *ctx,
+ 				    struct dtv_pcie_brcm_in_win wins[DTV_BRCM_NUM_IN_WINS])
+ {
+diff --git a/iokit/Kernel/arm/dtv_pcie_brcm.h b/iokit/Kernel/arm/dtv_pcie_brcm.h
+index 8f62b93..3b6c4af 100644
+--- a/iokit/Kernel/arm/dtv_pcie_brcm.h
++++ b/iokit/Kernel/arm/dtv_pcie_brcm.h
+@@ -44,6 +44,11 @@ extern "C" {
+ #define DTV_BRCM_PCIE_CAP_LNKSTA_DWORD    0x00bcu /* cap + 0x10 (LNKCTL lo, LNKSTA hi: E/§7.8.8) */
+ 
+ #define DTV_BRCM_MISC_CTRL                0x4008u /* R/pcie-brcmstb.c:95 */
++#define DTV_BRCM_MISC_CTRL_SCB_ACCESS_EN  (1u << 12) /* R/pcie-brcmstb.c:97 */
++#define DTV_BRCM_MISC_CTRL_SCB0_SHIFT     27u     /* R/pcie-brcmstb.c:96: bits [31:27] */
++#define DTV_BRCM_MISC_CTRL_SCB0_MASK      0x1fu
++#define DTV_BRCM_INBOUND_RAM_LIMIT        0x1000000000ULL /* 64 GiB hole-free BAR4 window */
++#define DTV_BRCM_INBOUND_BAR4_PCIE        0x1000000000ULL /* PCIe 0x10_0000_0000 -> CPU 0x0 */
+ #define DTV_BRCM_OUT_WIN_LO(win)          (0x400cu + ((uint32_t)(win) * 8u)) /* :107-109 */
+ #define DTV_BRCM_OUT_WIN_HI(win)          (0x4010u + ((uint32_t)(win) * 8u)) /* :111-113 */
+ #define DTV_BRCM_RC_BAR1_CFG_LO           0x402cu /* :123; bars 1..3 stride 8 (:1314-1315) */
+@@ -303,6 +308,20 @@ int dtv_pcie_brcm_set_inbound_win(const struct dtv_pcie_brcm_ops *ops, void *ctx
+  * route through the inbound mip0 window instead. */
+ void dtv_pcie_brcm_disable_internal_msi(const struct dtv_pcie_brcm_ops *ops, void *ctx);
+ 
++/*
++ * Verify that the root complex's SCB0_SIZE aperture and enabled RAM inbound windows cover
++ * CPU physical [0, ram_end) with a single consistent dma_offset (as dtv_platform_rp1()
++ * requires).  Leaves hardware untouched when the firmware's setup already covers ram_end
++ * (e.g. 64 GiB RC_BAR2 and SCB0_SIZE=0x15 on Pi 5).  Otherwise raises SCB0_SIZE to cover
++ * ram_end (at least 16 GiB, code 19), ensures RC MEM + Bus Master and SCB_ACCESS_EN, widens
++ * a single 64 GiB-aligned RAM window in place or replaces smaller conflicting RAM windows
++ * with BAR4 (64 GiB @ PCIe 0x10_0000_0000 -> CPU 0x0), and re-reads in_wins.
++ */
++int dtv_pcie_brcm_ensure_inbound_ram(const struct dtv_pcie_brcm_ops *ops, void *ctx,
++				     uint64_t ram_end,
++				     struct dtv_pcie_brcm_in_win in_wins[DTV_BRCM_NUM_IN_WINS],
++				     bool *changed_out);
++
+ #if defined(__cplusplus)
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/dtv_v3d_quota.h b/iokit/Kernel/arm/dtv_v3d_quota.h
+index 64c2be5..84f1756 100644
+--- a/iokit/Kernel/arm/dtv_v3d_quota.h
++++ b/iokit/Kernel/arm/dtv_v3d_quota.h
+@@ -25,11 +25,15 @@
+ #define DTV_V3D_WINDOW_SERVER_UID  88u /* _windowserver, its effective user (docs/facts.md) */
+ 
+ /*
+- * Under dtvgpu_mem, what a creation must leave available in the kernel. On this 4 GB board
++ * Under dtvgpu_mem, what a creation must leave available in the kernel. On a 4 GB board
+  * jetsam kills programs above the idle band from 4 % of the memory (164 MB) down, and cannot
+- * see which program a BO's wired memory belongs to: the refusal comes before.
++ * see which program a BO's wired memory belongs to: the refusal comes before.  On 8 GB and
++ * 16 GB boards, dtv_v3d_quota_floor_bytes() scales the floor to 3/64 (4.6875 %) of RAM
++ * (192 MiB on 4 GB, 384 MiB on 8 GB, 768 MiB on 16 GB).
+  */
+ #define DTV_V3D_QUOTA_FLOOR_BYTES  (192ULL << 20)
++#define DTV_V3D_QUOTA_AUTO_MIN_MIB 1536u /* 4 GB board value (3/8 of 4 GiB) */
++#define DTV_V3D_QUOTA_AUTO_MAX_MIB 3584u /* 3.5 GiB ceiling inside V3D's 4 GiB GPU VA */
+ 
+ enum dtv_v3d_quota_answer {
+ 	DTV_V3D_QUOTA_OK = 0,
+@@ -40,12 +44,13 @@ enum dtv_v3d_quota_answer {
+ };
+ 
+ struct dtv_v3d_quota {
+-	uint32_t capacity;  /* the handles there are for clients */
+-	uint32_t reserve;   /* those only the window server may take; 0: no limit */
+-	uint64_t mem_limit; /* the bytes the other clients may hold together; 0: no limit */
+-	uint32_t used;      /* the handles admitted, of every client */
+-	uint64_t others;    /* the bytes admitted, of every client but the window server */
+-	uint64_t making;    /* the bytes of the BOs being made, their pages not allocated yet */
++	uint32_t capacity;    /* the handles there are for clients */
++	uint32_t reserve;     /* those only the window server may take; 0: no limit */
++	uint64_t mem_limit;   /* the bytes the other clients may hold together; 0: no limit */
++	uint64_t floor_bytes; /* minimum available kernel memory kept above jetsam critical */
++	uint32_t used;        /* the handles admitted, of every client */
++	uint64_t others;      /* the bytes admitted, of every client but the window server */
++	uint64_t making;      /* the bytes of the BOs being made, their pages not allocated yet */
+ };
+ 
+ struct dtv_v3d_quota_client {
+@@ -61,6 +66,53 @@ dtv_v3d_quota_is_window_server(const char *name, uint32_t euid)
+ 	return euid == DTV_V3D_WINDOW_SERVER_UID && strcmp(name, DTV_V3D_WINDOW_SERVER_NAME) == 0;
+ }
+ 
++/*
++ * Round ram_bytes up to the next 256 MiB step so the 48 MiB below phys_base (0x03000000) does
++ * not shift a 4/8/16 GB board into a lower tier: 0x0fd000000 -> 4 GiB, 0x1fd000000 -> 8 GiB,
++ * 0x3fd000000 -> 16 GiB.
++ */
++static inline uint64_t
++dtv_v3d_quota_round_ram(uint64_t ram_bytes)
++{
++	const uint64_t step = 256ULL << 20;
++
++	if (ram_bytes > UINT64_MAX - (step - 1ULL)) {
++		return ram_bytes & ~(step - 1ULL);
++	}
++	return (ram_bytes + step - 1ULL) & ~(step - 1ULL);
++}
++
++/*
++ * Default GPU memory cap in MiB for dtvgpu_mem=auto: 3/8 of rounded RAM, clamped to
++ * [1536 MiB, 3584 MiB] (1536 MiB on 4 GB, 3072 MiB on 8 GB, 3584 MiB on 16 GB).
++ */
++static inline uint32_t
++dtv_v3d_quota_scaled_mem_mib(uint64_t ram_bytes)
++{
++	uint64_t mib = (dtv_v3d_quota_round_ram(ram_bytes) >> 20) * 3ULL / 8ULL;
++
++	if (mib < DTV_V3D_QUOTA_AUTO_MIN_MIB) {
++		return DTV_V3D_QUOTA_AUTO_MIN_MIB;
++	}
++	if (mib > DTV_V3D_QUOTA_AUTO_MAX_MIB) {
++		return DTV_V3D_QUOTA_AUTO_MAX_MIB;
++	}
++	return (uint32_t)mib;
++}
++
++/*
++ * Minimum available kernel memory under dtvgpu_mem: 3/64 (4.6875 %) of rounded RAM, at least
++ * DTV_V3D_QUOTA_FLOOR_BYTES (192 MiB on 4 GB, 384 MiB on 8 GB, 768 MiB on 16 GB), keeping BO
++ * refusals just above jetsam's 4 % critical threshold at every RAM size.
++ */
++static inline uint64_t
++dtv_v3d_quota_floor_bytes(uint64_t ram_bytes)
++{
++	uint64_t floor = (dtv_v3d_quota_round_ram(ram_bytes) / 64ULL) * 3ULL;
++
++	return floor > DTV_V3D_QUOTA_FLOOR_BYTES ? floor : DTV_V3D_QUOTA_FLOOR_BYTES;
++}
++
+ /* A reserve of every handle there is or more would leave none to the programs: it is off. */
+ static inline void
+ dtv_v3d_quota_init(struct dtv_v3d_quota *q, uint32_t capacity, uint32_t reserve,
+@@ -70,6 +122,14 @@ dtv_v3d_quota_init(struct dtv_v3d_quota *q, uint32_t capacity, uint32_t reserve,
+ 	q->capacity = capacity;
+ 	q->reserve = reserve < capacity ? reserve : 0u;
+ 	q->mem_limit = (uint64_t)mem_mib << 20;
++	q->floor_bytes = DTV_V3D_QUOTA_FLOOR_BYTES;
++}
++
++/* Scale the jetsam floor for the board's installed RAM (call right after init). */
++static inline void
++dtv_v3d_quota_set_ram(struct dtv_v3d_quota *q, uint64_t ram_bytes)
++{
++	q->floor_bytes = dtv_v3d_quota_floor_bytes(ram_bytes);
+ }
+ 
+ /* What the kernel could still give once the BOs being made have their pages: threads that
+@@ -100,7 +160,9 @@ dtv_v3d_quota_admit(struct dtv_v3d_quota *q, struct dtv_v3d_quota_client *c, uin
+ 			if (q->others + bytes > q->mem_limit) {
+ 				return DTV_V3D_QUOTA_MEM_ALL;
+ 			}
+-			if (available < bytes + DTV_V3D_QUOTA_FLOOR_BYTES) {
++			uint64_t floor = q->floor_bytes != 0u ? q->floor_bytes
++			    : DTV_V3D_QUOTA_FLOOR_BYTES;
++			if (available < bytes + floor) {
+ 				return DTV_V3D_QUOTA_FLOOR;
+ 			}
+ 		}
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 147488f..bc1e4c3 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -861,6 +861,20 @@ vm_compressor_set_size(void)
+ 	if (compressor_pool_max_size > max_mem) {
+ 		compressor_pool_max_size = max_mem;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX) && !defined(ARM_LARGE_MEMORY)
++	/*
++	 * Embedded arm64 without ARM_LARGE_MEMORY has 48 GiB of kernel VA
++	 * ([-64 GiB, -16 GiB]) shared between the physical aperture (size of
++	 * RAM + up to 1 GiB slide), the 16 GiB zone map (patch 0126), the
++	 * compressor submap (~1.06x pool size), and kmem ptr/data ranges.
++	 * At 14 GiB and 16 GiB, a full-RAM compressor pool exhausts KVA and
++	 * panics in kmem_range_init (m27-b16).  Keep 4 GB and 8 GB unchanged
++	 * (<= 8 GiB) and cap the compressor pool at 6 GiB above 8 GiB RAM.
++	 */
++	if (max_mem > (8ULL << 30) && compressor_pool_max_size > (6ULL << 30)) {
++		compressor_pool_max_size = (6ULL << 30);
++	}
++#endif
+ 
+ 	if (vm_compression_limit == 0) {
+ 		compressor_pool_size = max_mem;
+-- 
+2.52.0
+

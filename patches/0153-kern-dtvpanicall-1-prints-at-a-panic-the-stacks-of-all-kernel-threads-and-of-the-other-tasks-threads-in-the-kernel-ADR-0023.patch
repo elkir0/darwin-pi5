@@ -1,8 +1,8 @@
 From 777c4a842a4ff34bf5d842952b373da33cd6a84f Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 18:27:59 -0400
-Subject: [PATCH 153/157] kern: dtvpanicall=1 prints, at a panic, the stacks of
- all kernel threads and of the other tasks' threads in the kernel (ADR 0023)
+Subject: [PATCH] kern: dtvpanicall=1 prints, at a panic, the stacks of all
+ kernel threads and of the other tasks' threads in the kernel (ADR 0023)
 
 A boot that hangs and then panics on a timeout ("Failed to mount root
 device") shows only the stack of the thread that panics. With

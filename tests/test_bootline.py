@@ -8,12 +8,14 @@ scanning after a match, ``pexpert/gen/bootargs.c``).
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 
 from tools.bootline import (
     BOOT_LINE_MAX,
+    KERNEL_ONLY,
     BootlineError,
     check_profiles,
     diff_profile,
@@ -23,6 +25,7 @@ from tools.bootline import (
     parse_profile,
     render_arguments,
     render_profile,
+    render_split,
 )
 
 # The boot line of m27-hw-111 (922 bytes), from the "# cmdline:" line of its manifest.
@@ -74,7 +77,9 @@ DAILY_REMOVED = (
 )
 DAILY_ADDED = (
     "dtvgpu_reserve=512",
-    "dtvgpu_mem=1536",
+    "dtvgpu_mem=auto",
+    "dtvnet_open=2",
+    "dtvbt=1",
     "dtvgpu_queue=1",
     "dtvgpu_quick=3",
     "dtvgpu_slice=8",
@@ -101,7 +106,7 @@ DAILY_CHANGED = {"dtvfbmodes=1": "dtvfbmodes=2"}
 
 
 def test_daily_is_the_manifest_line_with_the_known_changes() -> None:
-    tokens = render_profile("daily").split()
+    tokens = render_arguments(load_profile("daily")).split()
     before = dedup_keeping_last(MANIFEST_111_LINE).split()
     kept = [
         DAILY_CHANGED.get(token, token) for token in before if name_of(token) not in DAILY_REMOVED
@@ -143,9 +148,9 @@ def test_minimal_is_a_subset_of_daily() -> None:
 
 def test_both_profiles_render_within_the_bound(capsys: pytest.CaptureFixture[str]) -> None:
     for name in ("daily", "minimal"):
-        line = render_profile(name)
-        assert line == render_arguments(load_profile(name))
-        assert len(line) <= BOOT_LINE_MAX
+        first, kernel = render_split(name)
+        assert len(first) <= BOOT_LINE_MAX
+        assert len(kernel) < 4096, "/chosen/dtv-kernel-args has no bound; this is common sense"
     assert main(["check"]) == 0
     out = capsys.readouterr().out
     assert "daily:" in out and "minimal:" in out
@@ -474,3 +479,41 @@ def test_check_exits_2_on_an_over_bound_profile(
     write_profile(tmp_path, "big", "a" * (BOOT_LINE_MAX + 1) + "\n")
     assert check_profiles(tmp_path) == 2
     assert "over the 1023-byte bound" in capsys.readouterr().err
+
+
+# --- the two lines ---------------------------------------------------------------
+
+
+def test_split_keeps_every_argument_once_and_binds_the_first_line_only(tmp_path: Path) -> None:
+    write_profile(tmp_path, "p", "debug=0xc\ndtvisa=3\ndtvmetal_auto=31\ndtvrtc=1\n")
+    assert render_split("p", tmp_path) == ("debug=0xc dtvmetal_auto=31", "dtvisa=3 dtvrtc=1")
+    long = "dtvhidepath=/" + "a" * BOOT_LINE_MAX
+    first, kernel = render_split("p", tmp_path, sets=[long])
+    assert len(first) < 40 and long in kernel
+    with pytest.raises(BootlineError, match="1023"):
+        render_split("p", tmp_path, appends=["-" + "a" * BOOT_LINE_MAX])
+
+
+def test_the_daily_profile_splits_into_what_it_renders_whole() -> None:
+    first, kernel = render_split("daily")
+    names = [word.split("=")[0] for word in (first + " " + kernel).split()]
+    assert sorted(names) == sorted(a.name for a in load_profile("daily"))
+    assert "dtv_permissive=1" in first.split(), "whoever asks the system is told"
+
+
+def test_no_program_reads_an_argument_that_only_the_kernel_is_given() -> None:
+    """kern.bootargs shows the first line: a program that reads a name there must find it."""
+    root = Path(__file__).resolve().parents[1]
+    readers = [
+        path
+        for pattern in ("tools/**/*", "scripts/*")
+        for path in root.glob(pattern)
+        if path.suffix in {".c", ".m", ".h", ".mm", ".sh", ".pl", ".swift"}
+        and not {"bench", "mesa-patches"} & set(path.parts)
+        and "bootargs" in path.read_text(errors="replace")
+    ]
+    assert len(readers) >= 5
+    for path in readers:
+        code = re.sub(r"/\*.*?\*/|//[^\n]*|^\s*#[^\n]*", "", path.read_text(), flags=re.S | re.M)
+        words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", code))
+        assert not words & KERNEL_ONLY, path

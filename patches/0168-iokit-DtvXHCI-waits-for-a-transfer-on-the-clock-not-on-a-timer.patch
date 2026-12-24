@@ -1,8 +1,8 @@
 From 3e73a50da36349a2da03e620a67b303ff85c27ef Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 17 Dec 2026 17:35:11 -0400
-Subject: [PATCH 168/170] iokit: DtvXHCI waits for a transfer on the clock, not
- on a timer
+Subject: [PATCH] iokit: DtvXHCI waits for a transfer on the clock, not on a
+ timer
 
 Ported from DarwinTV patch 0112 (L35).
 

@@ -1,0 +1,2402 @@
+From 79c57eedfaa99079fc0f83acccc4f4107d3b8e3a Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 13:25:38 -0400
+Subject: [PATCH] iokit: the controllers can be left to Apple's USB stack
+ (dtvusb=apple, macOS route)
+
+DtvUSBHost takes RP1's two xHCI controllers back from the firmware and shows them as functions of a
+PCI bus to our kext's host bridge, where AppleUSBXHCIPCI finds them.  DtvDMAWindow and IODMACommand
+give Apple's drivers RP1's bus addresses and do the cache maintenance of a master outside the
+coherency; BCM2712PlatformExpert puts these devices in the power tree under their providers.
+Nothing changes without the argument.  After Project Malum and Pectin (MIT).
+---
+ config/Private.arm64.darwintv.exports      |   13 +
+ iokit/Kernel/IODMACommand.cpp              |  131 +++
+ iokit/Kernel/IOKitKernelInternal.h         |    7 +
+ iokit/Kernel/arm/BCM2712PlatformExpert.cpp |   34 +
+ iokit/Kernel/arm/DtvDMAWindow.cpp          |  122 +++
+ iokit/Kernel/arm/DtvDMAWindow.h            |   80 ++
+ iokit/Kernel/arm/DtvUSBHost.cpp            | 1019 ++++++++++++++++++++
+ iokit/Kernel/arm/DtvXHCI.cpp               |    8 +
+ iokit/Kernel/arm/dtv_dma_window.c          |   77 ++
+ iokit/Kernel/arm/dtv_dma_window.h          |   72 ++
+ iokit/Kernel/arm/dtv_dwc3.c                |   31 +
+ iokit/Kernel/arm/dtv_dwc3.h                |   20 +
+ iokit/Kernel/arm/dtv_pci_bridge.c          |  139 +++
+ iokit/Kernel/arm/dtv_pci_bridge.h          |   62 ++
+ iokit/Kernel/arm/dtv_usbhost.h             |   43 +
+ iokit/Kernel/arm/dtv_xhci_handoff.c        |  119 +++
+ iokit/Kernel/arm/dtv_xhci_handoff.h        |   72 ++
+ iokit/KernelConfigTables.cpp               |    7 +
+ iokit/conf/files.arm64                     |    5 +
+ pexpert/arm/pe_gicv2.c                     |   11 +
+ pexpert/pexpert/arm/gicv2.h                |    7 +
+ 21 files changed, 2079 insertions(+)
+ create mode 100644 iokit/Kernel/arm/DtvDMAWindow.cpp
+ create mode 100644 iokit/Kernel/arm/DtvDMAWindow.h
+ create mode 100644 iokit/Kernel/arm/DtvUSBHost.cpp
+ create mode 100644 iokit/Kernel/arm/dtv_dma_window.c
+ create mode 100644 iokit/Kernel/arm/dtv_dma_window.h
+ create mode 100644 iokit/Kernel/arm/dtv_pci_bridge.c
+ create mode 100644 iokit/Kernel/arm/dtv_pci_bridge.h
+ create mode 100644 iokit/Kernel/arm/dtv_usbhost.h
+ create mode 100644 iokit/Kernel/arm/dtv_xhci_handoff.c
+ create mode 100644 iokit/Kernel/arm/dtv_xhci_handoff.h
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 2109db4..5b21f4b 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -556,3 +556,16 @@ _dtv_platform_nvme_off
+ # the registration of the surface ops door behind the boot argument dtvgpu_import=1, which
+ # the kernel waits to be idle before it takes the ops back.  (No colon in these comment lines.)
+ _dtv_v3d_register_surface_ops
++
++# The kernel C API through which our kext's PCI host bridge shows the board's xHCI controllers to
++# Apple's USB stack (iokit/Kernel/arm/DtvUSBHost.cpp, compiled under DARWIN_TV_KEXT_ABI_MACOSX, off
++# without the boot argument dtvusb=apple), the contract of kexts/DtvGraphics/dtv_usbhost.h -- the
++# window of its BARs, configuration space, the physical address behind a BAR, and the interrupt and
++# DMA properties of a nub.  Then the class IOUSBHostFamily binds of the kext AppleSMC, which has no
++# instance here.  (No colon in these comment lines.)
++_dtv_usbhost_window
++_dtv_usbhost_cfg_read
++_dtv_usbhost_cfg_write
++_dtv_usbhost_cpu
++_dtv_usbhost_nub
++__ZN14AppleSMCFamily9metaClassE
+diff --git a/iokit/Kernel/IODMACommand.cpp b/iokit/Kernel/IODMACommand.cpp
+index 98e34c0..947d669 100644
+--- a/iokit/Kernel/IODMACommand.cpp
++++ b/iokit/Kernel/IODMACommand.cpp
+@@ -46,6 +46,7 @@
+ #include <vm/vm_iokit.h>
+ 
+ #include "IOKitKernelInternal.h"
++#include "arm/DtvDMAWindow.h"
+ 
+ #define MAPTYPE(type)           ((UInt) (type) & kTypeMask)
+ #define IS_NONCOHERENT(type)    (MAPTYPE(type) == kNonCoherent)
+@@ -178,6 +179,12 @@ IODMACommand::cloneCommand(void *refCon)
+ 		.fAlignmentInternalSegments = fAlignMaskLength + 1
+ 	};
+ 
++#if DTV_DMA_WINDOW
++	if (reserved->fWindow) {
++		return IODMACommand::withSpecification(fOutSeg, &segmentOptions,
++		           fMappingOptions, reserved->fWindow, refCon);
++	}
++#endif
+ 	return IODMACommand::withSpecification(fOutSeg, &segmentOptions,
+ 	           fMappingOptions, fMapper.get(), refCon);
+ }
+@@ -286,11 +293,51 @@ IODMACommand::setSpecification(SegmentFunction        outSegFunc,
+ 	if (!maxTransferSize) {
+ 		maxTransferSize--;              // Set Max transfer to -1
+ 	}
++#if DTV_DMA_WINDOW
++	/*
++	 * A device behind a window of bus addresses has no mapper: the command works on physical
++	 * addresses, and the window is applied to what the client is given.
++	 */
++	DtvDMAWindow * window = OSDynamicCast(DtvDMAWindow, mapper);
++	if (window) {
++		if (!window->reachedWith(numAddressBits)) {
++			IOLog("dtv dma: a device of %u address bits cannot reach its window\n",
++			    (unsigned)numAddressBits);
++			return kIOReturnBadArgument;
++		}
++		mapper = NULL;
++	}
++	if (window != reserved->fWindow) {
++		if (fActive) {
++			return kIOReturnBusy;
++		}
++		OSSafeReleaseNULL(reserved->fWindow);
++		if (window) {
++			window->retain();
++			reserved->fWindow = window;
++			if (!window->isCoherent() && !reserved->fWindowPage) {
++				/*
++				 * The page of the small copies (walkAll), here and not at the first transfer:
++				 * that one may be for the root disk, deep in a kernel stack, while memory
++				 * waits for that very disk.  Without it walkAll tries again.
++				 */
++				reserved->fWindowPage = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++				    kIODirectionOutIn, PAGE_SIZE, ~(mach_vm_address_t)PAGE_MASK).detach();
++			}
++		}
++	}
++	if (mapper && !OSDynamicCast(IOMapper, mapper)) {
++		device = mapper;
++		mapper = NULL;
++	}
++	if (!mapper && !window && (kUnmapped != MAPTYPE(mappingOptions))) {
++#else
+ 	if (mapper && !OSDynamicCast(IOMapper, mapper)) {
+ 		device = mapper;
+ 		mapper = NULL;
+ 	}
+ 	if (!mapper && (kUnmapped != MAPTYPE(mappingOptions))) {
++#endif
+ 		IOMapper::checkForSystemMapper();
+ 		mapper = IOMapper::gSystem;
+ 	}
+@@ -357,6 +404,10 @@ IODMACommand::free()
+ 			}
+ 			IOLockFree(fInternalState->fDextLock);
+ 		}
++#if DTV_DMA_WINDOW
++		OSSafeReleaseNULL(reserved->fWindow);
++		OSSafeReleaseNULL(reserved->fWindowPage);
++#endif
+ 		IOFreeType(reserved, IODMACommandInternal);
+ 	}
+ 
+@@ -690,6 +741,29 @@ IODMACommand::walkAll(uint32_t op)
+ 				op &= ~(kWalkSyncIn | kWalkSyncOut);
+ 			} else {
+ 				DEBG("alloc IOBMD\n");
++#if DTV_DMA_WINDOW
++				if (state->fWindowCopy) {
++					/*
++					 * Whole pages: the buffer that shares no cache line with anything.  They are
++					 * kept with the command, which its driver uses again: a disk's status and a
++					 * keyboard's report come this way at each transfer, and the path to the root
++					 * disk must not wait for memory each time.
++					 */
++					if (state->fWindowPage
++					    && (state->fWindowPage->getCapacity() < state->fPreparedLength)) {
++						OSSafeReleaseNULL(state->fWindowPage);
++					}
++					if (!state->fWindowPage) {
++						state->fWindowPage = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++						    kIODirectionOutIn, round_page_64(state->fPreparedLength),
++						    ~(mach_vm_address_t)PAGE_MASK).detach();
++					}
++					if (state->fWindowPage) {
++						state->fWindowPage->setLength(state->fPreparedLength);
++						state->fCopyMD.reset(state->fWindowPage, OSRetain);
++					}
++				} else
++#endif
+ 				state->fCopyMD = createCopyBuffer(fMDSummary.fDirection, state->fPreparedLength);
+ 
+ 				if (state->fCopyMD) {
+@@ -890,6 +964,27 @@ IODMACommand::prepare(UInt64 offset, UInt64 length, bool flushCache, bool synchr
+ 		    && (!state->fSourceAlignMask
+ 		    || ((fMDSummary.fPageAlign & (1 << 31)) && (0 == (fMDSummary.fPageAlign & state->fSourceAlignMask)))));
+ 
++#if DTV_DMA_WINDOW
++		/*
++		 * A device outside the coherency of the caches.  What it writes must not share a cache line
++		 * with anything else: the line would be written back over it, or thrown away with what the
++		 * processor put beside it.  Such a buffer is copied; the client does not know of the copy,
++		 * so both synchronizations are made here whatever it asked.
++		 */
++		state->fWindowCopy = false;
++		if (state->fWindow && !state->fWindow->isCoherent()) {
++			mappingOptions = (mappingOptions & ~kTypeMask) | kNonCoherent;
++			flushCache = true;
++			if ((kIODirectionOut != (kIODirectionOutIn & fMDSummary.fDirection))
++			    && state->fWindow->sharesLine(fMemory.get(), offset, length)) {
++				state->fWindowCopy = true;
++				state->fForceDoubleBuffer = true;
++				state->fCursor = false;
++				synchronize = true;
++			}
++		}
++#endif
++
+ 		if (!state->fCursor) {
+ 			IOOptionBits op = kWalkPrepare | kWalkPreflight;
+ 			if (synchronize) {
+@@ -1067,7 +1162,18 @@ IODMACommand::complete(bool invalidateCache, bool synchronize)
+ 	if (!--fActive) {
+ 		copyMD = state->fCopyMD;
+ 
++#if DTV_DMA_WINDOW
++		uint32_t mappingOptions = fMappingOptions;
++		if (state->fWindow && !state->fWindow->isCoherent()) {
++			mappingOptions = (mappingOptions & ~kTypeMask) | kNonCoherent;
++			/* A buffer the device only read holds nothing new. */
++			invalidateCache = (kIODirectionOut != (kIODirectionOutIn & fMDSummary.fDirection));
++			synchronize |= (0 != state->fWindowCopy);
++		}
++		if (IS_NONCOHERENT(mappingOptions) && invalidateCache) {
++#else
+ 		if (IS_NONCOHERENT(fMappingOptions) && invalidateCache) {
++#endif
+ 			if (copyMD) {
+ 				copyMD->performOperation(kIOMemoryIncoherentIOFlush, 0, state->fPreparedLength);
+ 			} else {
+@@ -1456,6 +1562,21 @@ IODMACommand::genIOVMSegments(uint32_t op,
+ 				}
+ 			} else if (rtn == kIOReturnOverrun) {
+ 				internalState->fIOVMAddrValid = state->fIOVMAddr = state->fLength = 0; // At end
++#if DTV_DMA_WINDOW
++				if (internalState->fWindow) {
++					/*
++					 * The descriptor was shortened after prepare(), as IOUSBHostFamily does with
++					 * its rings: whole pages are prepared, then setLength() gives the size asked for.
++					 * With an IOMMU the prepared mapping answers and the descriptor is not walked
++					 * again; behind a window it is, and it ends here.  Without this the loop never
++					 * reaches memLength.
++					 */
++					if (!curSegValid) {
++						return kIOReturnOverrun;
++					}
++					offset = memLength;
++				}
++#endif
+ 			} else {
+ 				return rtn;
+ 			}
+@@ -1639,6 +1760,16 @@ IODMACommand::clientOutputSegment(
+ 	SegmentFunction segmentFunction = (SegmentFunction) reference;
+ 	IOReturn ret = kIOReturnSuccess;
+ 
++#if DTV_DMA_WINDOW
++	if (target->reserved->fWindow
++	    && !target->reserved->fWindow->translate(segment.fIOVMAddr, segment.fLength, &segment.fIOVMAddr)) {
++		/* Never an address the device would take for another one. */
++		IOLog("dtv dma: 0x%llx + 0x%llx is outside the window of its device\n",
++		    (unsigned long long)segment.fIOVMAddr, (unsigned long long)segment.fLength);
++		return kIOReturnMessageTooLarge;
++	}
++#endif
++
+ 	if (target->fNumAddressBits && (target->fNumAddressBits < 64)
+ 	    && ((segment.fIOVMAddr + segment.fLength - 1) >> target->fNumAddressBits)
+ 	    && (target->reserved->fLocalMapperAllocValid || !target->fMapper)) {
+diff --git a/iokit/Kernel/IOKitKernelInternal.h b/iokit/Kernel/IOKitKernelInternal.h
+index b33a663..81605f9 100644
+--- a/iokit/Kernel/IOKitKernelInternal.h
++++ b/iokit/Kernel/IOKitKernelInternal.h
+@@ -155,6 +155,13 @@ struct IODMACommandInternal {
+ 	uint64_t fOffset2Index;
+ 	uint64_t fNextOffset;
+ 	uint64_t fIndex;
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	// The bus window of the device, kept in place of its mapper (arm/DtvDMAWindow.h)
++	class DtvDMAWindow * fWindow;
++	UInt8  fWindowCopy;     // the buffer goes through pages of ours: it shares a cache line
++	class IOBufferMemoryDescriptor * fWindowPage; // those pages, kept for the next transfer
++#endif
+ };
+ 
+ struct IOMemoryDescriptorDevicePager {
+diff --git a/iokit/Kernel/arm/BCM2712PlatformExpert.cpp b/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
+index c8716aa..e0ff98b 100644
+--- a/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
++++ b/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
+@@ -21,6 +21,7 @@
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOPlatformExpert.h>
++#include <IOKit/pwr_mgt/IOPM.h>
+ #include <machine/machine_routines.h>
+ 
+ #if defined(ARM64_BOARD_CONFIG_BCM2712)
+@@ -36,6 +37,9 @@ public:
+ 	void processTopLevel(IORegistryEntry *rootEntry) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	void PMRegisterDevice(IOService *theNub, IOService *theDevice) APPLE_KEXT_OVERRIDE;
++#endif
+ };
+ 
+ OSDefineMetaClassAndStructors(BCM2712PlatformExpert, IODTPlatformExpert)
+@@ -111,4 +115,34 @@ BCM2712PlatformExpert::excludeList(void)
+ 	return "('chosen', 'cpus', 'defaults', 'options')";
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * Where a device joins the power tree.  IOPlatformExpert puts every one under the root domain, side by
++ * side; AppleARMPE looks for the nearest provider that is in the power plane.  Apple's USB stack needs
++ * the second: a controller is kept on by the desires of its ports, and theirs by their devices.  With
++ * all of them under the root, AppleUSBXHCI turns its controller off as soon as its ports are made.
++ *
++ * Only the devices behind DtvUSBHost are placed so (dtvusb=apple); every other driver of the machine
++ * joins as before.
++ */
++void
++BCM2712PlatformExpert::PMRegisterDevice(IOService *theNub, IOService *theDevice)
++{
++	IOService *parent = NULL;
++	bool usb = false;
++
++	for (IOService *up = theNub; up != NULL && !usb; up = up->getProvider()) {
++		if (parent == NULL && up->inPlane(gIOPowerPlane)) {
++			parent = up;
++		}
++		usb = up->metaCast("DtvUSBHost") != NULL;
++	}
++	if (usb && parent != NULL) {
++		parent->addPowerChild(theDevice);
++		return;
++	}
++	super::PMRegisterDevice(theNub, theDevice);
++}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ #endif /* ARM64_BOARD_CONFIG_BCM2712 */
+diff --git a/iokit/Kernel/arm/DtvDMAWindow.cpp b/iokit/Kernel/arm/DtvDMAWindow.cpp
+new file mode 100644
+index 0000000..6f9f273
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvDMAWindow.cpp
+@@ -0,0 +1,122 @@
++/*
++ * See DtvDMAWindow.h.
++ */
++
++#include "DtvDMAWindow.h"
++
++#if DTV_DMA_WINDOW
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOReturn.h>
++#include <libkern/c++/OSSymbol.h>
++
++#define super IOMapper
++OSDefineMetaClassAndFinalStructors(DtvDMAWindow, IOMapper);
++
++DtvDMAWindow *
++DtvDMAWindow::withWindow(const struct dtv_dma_window * window)
++{
++	DtvDMAWindow * me = OSTypeAlloc(DtvDMAWindow);
++
++	if (me == NULL) {
++		return NULL;
++	}
++	if (!me->init()) {
++		me->release();
++		return NULL;
++	}
++	me->fWindow = *window;
++	me->fPageSize = (uint32_t)page_size;
++	return me;
++}
++
++bool
++DtvDMAWindow::reachedWith(uint32_t numAddressBits) const
++{
++	return numAddressBits == 0u || numAddressBits >= 64u ||
++	       (dtv_dma_window_last_bus(&fWindow) >> numAddressBits) == 0u;
++}
++
++bool
++DtvDMAWindow::sharesLine(IOMemoryDescriptor * memory, uint64_t offset, uint64_t length) const
++{
++	/*
++	 * The line is no larger than a page and pages are whole, so only the ends of the ranges of the
++	 * descriptor can fall inside one; a segment ends at a page or at such an end.
++	 */
++	while (length != 0u) {
++		IOByteCount segment = 0;
++		addr64_t phys = memory->getPhysicalSegment(offset, &segment, kIOMemoryMapperNone);
++
++		if (phys == 0 || segment == 0) {
++			return true; /* not all there: let the copy say so */
++		}
++		if (segment > length) {
++			segment = length;
++		}
++		if (dtv_dma_window_shares_line(&fWindow, phys, segment)) {
++			return true;
++		}
++		offset += segment;
++		length -= segment;
++	}
++	return false;
++}
++
++bool
++DtvDMAWindow::initHardware(IOService * provider __unused)
++{
++	return false;
++}
++
++uint64_t
++DtvDMAWindow::getPageSize(void) const
++{
++	return page_size;
++}
++
++IOReturn
++DtvDMAWindow::iovmMapMemory(IOMemoryDescriptor * memory __unused,
++    uint64_t descriptorOffset __unused, uint64_t length __unused, uint32_t mapOptions __unused,
++    const IODMAMapSpecification * mapSpecification __unused, IODMACommand * dmaCommand __unused,
++    const IODMAMapPageList * pageList __unused, uint64_t * mapAddress __unused,
++    uint64_t * mapLength __unused)
++{
++	return kIOReturnUnsupported;
++}
++
++IOReturn
++DtvDMAWindow::iovmUnmapMemory(IOMemoryDescriptor * memory __unused,
++    IODMACommand * dmaCommand __unused, uint64_t mapAddress __unused, uint64_t mapLength __unused)
++{
++	return kIOReturnUnsupported;
++}
++
++IOReturn
++DtvDMAWindow::iovmInsert(uint32_t options __unused, uint64_t mapAddress __unused,
++    uint64_t offset __unused, uint64_t physicalAddress __unused, uint64_t length __unused)
++{
++	return kIOReturnUnsupported;
++}
++
++uint64_t
++DtvDMAWindow::mapToPhysicalAddress(uint64_t mappedAddress)
++{
++	if (mappedAddress < fWindow.bus_base || mappedAddress - fWindow.bus_base >= fWindow.size) {
++		return 0;
++	}
++	return fWindow.cpu_base + (mappedAddress - fWindow.bus_base);
++}
++
++IOReturn
++DtvDMAWindow::callPlatformFunction(const OSSymbol * functionName, bool waitForFunction,
++    void * param1, void * param2, void * param3, void * param4)
++{
++	/* AppleUSBHostController turns its mapper on and off with its power: nothing to do here. */
++	if (functionName != NULL && functionName->isEqualTo("setActive")) {
++		return kIOReturnSuccess;
++	}
++	return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
++}
++
++#endif /* DTV_DMA_WINDOW */
+diff --git a/iokit/Kernel/arm/DtvDMAWindow.h b/iokit/Kernel/arm/DtvDMAWindow.h
+new file mode 100644
+index 0000000..276ca87
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvDMAWindow.h
+@@ -0,0 +1,80 @@
++/*
++ * DtvDMAWindow: what IODMACommand is told of a device behind a window of bus addresses, for
++ * darwin-pi5 (the macOS kext ABI variant of the BCM2712 kernel).
++ *
++ * A driver of Apple's asks IOMapper::copyMapperForDevice() for the IOMMU of its device and hands
++ * the answer to every IODMACommand it makes.  RP1's masters have none: they see physical memory at
++ * a fixed offset (dtv_dma_window.h) and outside the coherency of the caches.  An object of this
++ * class is that answer.  It is an IOMapper so that a driver can carry it, and it maps nothing:
++ * IODMACommand recognizes it in setSpecification(), keeps it beside fMapper, and then
++ *
++ *   - works on physical addresses, as for a device without a mapper;
++ *   - gives the client bus addresses (clientOutputSegment);
++ *   - when the window is not coherent, cleans the caches at prepare() and invalidates them at
++ *     complete() whatever the client's mapping options say, and copies through pages of its own a
++ *     buffer the device writes that shares a cache line with something else.
++ *
++ * No other command changes.  Nothing of it is on the path of a device without such an object.
++ */
++
++#ifndef DTV_DMA_WINDOW_CLASS_H
++#define DTV_DMA_WINDOW_CLASS_H
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712) && defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#define DTV_DMA_WINDOW 1
++
++#include <IOKit/IOMapper.h>
++#include <IOKit/IOMemoryDescriptor.h>
++
++#include "dtv_dma_window.h"
++
++class DtvDMAWindow : public IOMapper
++{
++	OSDeclareFinalStructors(DtvDMAWindow);
++
++	struct dtv_dma_window fWindow;
++
++public:
++	/* One reference, or NULL. */
++	static DtvDMAWindow * withWindow(const struct dtv_dma_window * window);
++
++	bool
++	isCoherent(void) const
++	{
++		return fWindow.line == 0u;
++	}
++
++	/* Can a device that drives numAddressBits address lines (0 is all) reach the whole window? */
++	bool reachedWith(uint32_t numAddressBits) const;
++
++	bool
++	translate(uint64_t phys, uint64_t length, uint64_t * bus) const
++	{
++		return dtv_dma_window_translate(&fWindow, phys, length, bus);
++	}
++
++	/* Does one of the physical segments of [offset, offset + length) share a line at an end? */
++	bool sharesLine(IOMemoryDescriptor * memory, uint64_t offset, uint64_t length) const;
++
++	/* IOMapper: a window maps nothing, and nobody but IODMACommand should come here. */
++	virtual bool initHardware(IOService * provider) APPLE_KEXT_OVERRIDE;
++	virtual uint64_t getPageSize(void) const APPLE_KEXT_OVERRIDE;
++	virtual IOReturn iovmMapMemory(IOMemoryDescriptor * memory, uint64_t descriptorOffset,
++	    uint64_t length, uint32_t mapOptions, const IODMAMapSpecification * mapSpecification,
++	    IODMACommand * dmaCommand, const IODMAMapPageList * pageList, uint64_t * mapAddress,
++	    uint64_t * mapLength) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn iovmUnmapMemory(IOMemoryDescriptor * memory, IODMACommand * dmaCommand,
++	    uint64_t mapAddress, uint64_t mapLength) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn iovmInsert(uint32_t options, uint64_t mapAddress, uint64_t offset,
++	    uint64_t physicalAddress, uint64_t length) APPLE_KEXT_OVERRIDE;
++	virtual uint64_t mapToPhysicalAddress(uint64_t mappedAddress) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn callPlatformFunction(const OSSymbol * functionName, bool waitForFunction,
++	    void * param1, void * param2, void * param3, void * param4) APPLE_KEXT_OVERRIDE;
++	using IOMapper::callPlatformFunction;
++};
++
++#endif /* BCM2712 && DARWIN_TV_KEXT_ABI_MACOSX */
++
++#endif /* DTV_DMA_WINDOW_CLASS_H */
+diff --git a/iokit/Kernel/arm/DtvUSBHost.cpp b/iokit/Kernel/arm/DtvUSBHost.cpp
+new file mode 100644
+index 0000000..67f0603
+--- /dev/null
++++ b/iokit/Kernel/arm/DtvUSBHost.cpp
+@@ -0,0 +1,1019 @@
++/*
++ * DtvUSBHost: the board's xHCI controllers made ready for Apple's own USB stack, for darwin-pi5
++ * (the macOS kext ABI variant of the BCM2712 kernel).  Off unless the boot asks for it:
++ *
++ *   dtvusb=apple      DtvXHCI, our small stack, leaves the controllers alone, and this service
++ *                     publishes them for DtvPCIBridge (kexts/DtvGraphics), a host bridge of
++ *                     IOPCIFamily on which AppleUSBXHCIPCI finds two PCI functions.
++ *   dtvusb=apple-emu  QEMU only: the way of the Pi 5 (the functions emulated, the registers behind
++ *                     them taken over from what ran before, the DMA treated as outside the caches'
++ *                     coherency) over QEMU's controller, to prove it before the board.
++ *
++ * Two buses:
++ *   - QEMU virt (pci-host-ecam-generic): the real configuration space of the xHCI functions of bus
++ *     0; IOPCIFamily places the BARs; the interrupts are the host's four INTx lines.
++ *   - The Pi 5 (brcm,bcm2712-pcie): RP1's USBHOST0 and USBHOST1, which are blocks behind BAR1 of
++ * one PCI function.  Each is put in host mode with the quirks of the Raspberry Pi's device tree
++ *     (dtv_dwc3.c), taken back from the firmware with bounded waits (dtv_xhci_handoff.c) and shown
++ * as a PCI function of its own (dtv_pci_bridge.c).  One that does not come back is not shown.
++ *
++ * What the coherent, IOMMU-less PCI bus of a Mac gives and RP1's does not:
++ *   - Addresses and caches: a DtvDMAWindow on the nub, which IODMACommand reads.  The memory the
++ *     controller and the processor share for good (rings, contexts) is asked uncached by
++ *     AppleUSBHostController itself when the processor has uncached normal memory
++ *     (kHasUCNormalMemory, HAS_UCNORMAL_MEM in BCM2712.h); that it is, is checked here first.
++ *   - Interrupts: RP1 sends a message for each of its lines and, in its level mode, holds the next
++ *     one until it is acknowledged.  The acknowledgement is this controller's enableVector(): the
++ *     interrupt is described as level-triggered, so IOInterruptEventSource disables it in the
++ * filter and enables it once AppleUSBXHCI has emptied its event ring.  Pectin acknowledges at the
++ * same point (platform/bcm2712/rp1_msi.cpp); it needs a hook in Apple's driver for it.
++ *   - Event rings: each interrupter has a line of its own (RP1's 31 to 34 and 36 to 39); all of a
++ *     controller's lines are its one interrupt.
++ *
++ * QEMU's xHCI asserts INTx for its interrupter 0 alone, and AppleUSBXHCI uses several.  There a
++ * thread looks at the others every millisecond and makes the line pending by hand: enough to prove
++ * the stack, not to measure it.
++ *
++ * A safety net looks at each controller every 100 ms, later every second: an event that waited over
++ * two looks lost its interrupt; it is sent again by hand, counted and logged.
++ */
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(BCM2712) && defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOInterruptController.h>
++#include <IOKit/IOInterrupts.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <kern/thread.h>
++#include <libkern/OSAtomic.h>
++#include <pexpert/arm/gicv2.h>
++#include <pexpert/arm/protos.h>
++#include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++#include <sys/errno.h>
++
++#include "DtvDMAWindow.h"
++#include "dtv_dwc3.h"
++#include "dtv_pci_bridge.h"
++#include "dtv_pcie_ecam.h"
++#include "dtv_pcie_rp1.h"
++#include "dtv_rp1_irq.h"
++#include "dtv_usbhost.h"
++#include "dtv_xhci_handoff.h"
++
++extern unsigned long gPhysBase, gPhysSize; /* mach/arm/vm_param.h, as IOLib.cpp takes them */
++
++#define USBHOST_CONTROLLERS DTV_PCI_BRIDGE_FUNCTIONS
++#define USBHOST_LINES 4u /* event ring lines of one controller; INTx lines of QEMU */
++#define USBHOST_ECAM_BUS0_BYTES 0x100000u
++#define USBHOST_QEMU_SPI0 3u /* hw/arm/virt.c, a15irqmap[VIRT_PCIE]: INTA..INTD */
++#define USBHOST_RP1_WAIT_MS 5000u
++#define USBHOST_MMIO_BYTES 0x10000u
++#define USBHOST_WATCH_MS 100u
++#define USBHOST_WATCH_FAST_MS 60000u
++#define USBHOST_WATCH_SLOW_MS 1000u
++
++enum usbhost_mode { USBHOST_OFF, USBHOST_APPLE, USBHOST_APPLE_EMU };
++/* As IOMemoryDescriptor.cpp declares it: osfmk's header is not for IOKit. */
++extern "C" void dcache_incoherent_io_flush64(addr64_t pa, unsigned int count,
++					     unsigned int remaining, unsigned int *res);
++
++enum usbhost_bus { BUS_NONE, BUS_RP1, BUS_ECAM, BUS_ECAM_EMU };
++
++struct usbhost_hc {
++	uintptr_t mmio;
++	uint64_t phys;
++	struct dtv_xhci_handoff h;
++	uint32_t vector;   /* of the interrupt controller below */
++	uint32_t rp1_line; /* the first of its lines */
++	uint32_t lines;
++	uint32_t kicks;
++	bool up;
++	bool waited; /* an event was pending at the last look */
++};
++
++class DtvUSBInterrupts;
++
++static struct usbhost_hc usbhost_hcs[USBHOST_CONTROLLERS];
++static struct dtv_pci_bridge usbhost_bridge;
++static enum usbhost_bus usbhost_bus_kind;
++static uintptr_t usbhost_ecam;
++static uint32_t usbhost_ecam_devs; /* bit n: device n of bus 0 is an xHCI controller */
++static uint64_t usbhost_win_base, usbhost_win_size;
++static DtvDMAWindow *usbhost_window;
++static DtvUSBInterrupts *usbhost_interrupts;
++static const OSSymbol *usbhost_interrupts_name;
++static volatile bool usbhost_ready;
++static volatile SInt64 usbhost_irqs[USBHOST_LINES];
++
++static LCK_GRP_DECLARE(usbhost_lck_grp, "dtv_usbhost");
++static LCK_SPIN_DECLARE(usbhost_cfg_lock, &usbhost_lck_grp); /* usbhost_bridge.cfg */
++
++static enum usbhost_mode usbhost_mode(void)
++{
++	static int cached = -1;
++	char value[16];
++
++	if (cached < 0) {
++		enum usbhost_mode mode = USBHOST_OFF;
++
++		memset(value, 0, sizeof(value));
++		if (PE_parse_boot_argn("dtvusb", value, sizeof(value) - 1)) {
++			if (strncmp(value, "apple", sizeof(value)) == 0) {
++				mode = USBHOST_APPLE;
++			} else if (strncmp(value, "apple-emu", sizeof(value)) == 0) {
++				mode = USBHOST_APPLE_EMU;
++			}
++		}
++		cached = (int)mode;
++	}
++	return (enum usbhost_mode)cached;
++}
++
++/* --------------------------------------------------------------------------
++ * Registers
++ * -------------------------------------------------------------------------- */
++
++static uint32_t usbhost_rd32(void *ctx, uint32_t off)
++{
++	uint32_t val = *(volatile uint32_t *)((uintptr_t)ctx + off);
++
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return val;
++}
++
++static void usbhost_wr32(void *ctx, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)((uintptr_t)ctx + off) = val;
++}
++
++static void usbhost_delay_us(void *ctx __unused, uint32_t us)
++{
++	if (us >= 1000u) {
++		IOSleep(us / 1000u);
++	} else {
++		IODelay(us);
++	}
++}
++
++static const struct dtv_dwc3_ops usbhost_dwc3_ops = {usbhost_rd32, usbhost_wr32};
++static const struct dtv_xhci_handoff_ops usbhost_handoff_ops = {{usbhost_rd32, usbhost_wr32},
++								usbhost_delay_us};
++static const struct dtv_pcie_ops usbhost_ecam_ops = {usbhost_rd32, usbhost_wr32};
++
++/* --------------------------------------------------------------------------
++ * The interrupt controller of the nubs
++ * -------------------------------------------------------------------------- */
++
++class DtvUSBInterrupts : public IOInterruptController
++{
++	OSDeclareDefaultStructors(DtvUSBInterrupts);
++
++      public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	int getVectorType(IOInterruptVectorNumber n, IOInterruptVector *vector) APPLE_KEXT_OVERRIDE;
++	bool vectorCanBeShared(IOInterruptVectorNumber n,
++			       IOInterruptVector *vector) APPLE_KEXT_OVERRIDE;
++	void disableVectorHard(IOInterruptVectorNumber n,
++			       IOInterruptVector *vector) APPLE_KEXT_OVERRIDE;
++	void enableVector(IOInterruptVectorNumber n, IOInterruptVector *vector) APPLE_KEXT_OVERRIDE;
++	bool attachLines(void);
++	void taken(uint32_t n);
++	void pend(uint32_t n)
++	{
++		pe_gicv2_set_pending(fIntid[n]);
++	}
++
++      private:
++	uint32_t fIntid[USBHOST_LINES]; /* QEMU: the GIC's number of each INTx line */
++};
++
++#define super IOInterruptController
++OSDefineMetaClassAndStructors(DtvUSBInterrupts, IOInterruptController);
++
++bool DtvUSBInterrupts::start(IOService *provider)
++{
++	if (!super::start(provider)) {
++		return false;
++	}
++	vectors = IONewZero(IOInterruptVector, USBHOST_LINES);
++	if (vectors == NULL) {
++		return false;
++	}
++	for (uint32_t i = 0; i < USBHOST_LINES; i++) {
++		vectors[i].interruptLock = IOLockAlloc();
++		if (vectors[i].interruptLock == NULL) {
++			return false;
++		}
++		/* Nobody listens yet: the first enableInterrupt() must reach enableVector(). */
++		vectors[i].interruptDisabledSoft = 1;
++		vectors[i].interruptDisabledHard = 1;
++	}
++	return getPlatform()->registerInterruptController(
++		   const_cast<OSSymbol *>(usbhost_interrupts_name), this) == kIOReturnSuccess;
++}
++
++int DtvUSBInterrupts::getVectorType(IOInterruptVectorNumber n __unused,
++				    IOInterruptVector *vector __unused)
++{
++	return kIOInterruptTypeLevel;
++}
++
++bool DtvUSBInterrupts::vectorCanBeShared(IOInterruptVectorNumber n __unused,
++					 IOInterruptVector *vector __unused)
++{
++	return usbhost_bus_kind == BUS_ECAM;
++}
++
++void DtvUSBInterrupts::disableVectorHard(IOInterruptVectorNumber n,
++					 IOInterruptVector *vector __unused)
++{
++	/* RP1 stays silent until it is acknowledged: there is nothing to turn off. */
++	if (usbhost_bus_kind != BUS_RP1) {
++		pe_gicv2_disable(fIntid[n]);
++	}
++}
++
++void DtvUSBInterrupts::enableVector(IOInterruptVectorNumber n, IOInterruptVector *vector __unused)
++{
++	if (usbhost_bus_kind != BUS_RP1) {
++		(void)pe_gicv2_enable(fIntid[n]);
++		return;
++	}
++	/*
++	 * The read makes the driver's writes to the controller (IMAN.IP, ERDP) arrive before the
++	 * acknowledgement, which goes to another block of RP1.  A line that is still high sends its
++	 * message at once: an event of the meantime is not missed.
++	 */
++	const struct usbhost_hc *hc = &usbhost_hcs[n];
++
++	(void)usbhost_rd32((void *)hc->mmio, hc->h.op + 0x04u);
++	for (uint32_t i = 0; i < hc->lines; i++) {
++		dtv_rp1_irq_rearm(hc->rp1_line + i);
++	}
++}
++
++/* An interrupt of vector n, in interrupt context, always on the boot CPU (pe_gicv2_install()). */
++void DtvUSBInterrupts::taken(uint32_t n)
++{
++	IOInterruptVector *v = &vectors[n];
++
++	OSIncrementAtomic64(&usbhost_irqs[n]);
++	v->interruptActive = 1;
++	OSMemoryBarrier();
++	if (v->interruptRegistered && !v->interruptDisabledSoft) {
++		v->handler(v->target, v->refCon, v->nub, v->source);
++		if (v->interruptDisabledSoft) {
++			v->interruptDisabledHard = 1;
++			disableVectorHard((IOInterruptVectorNumber)n, v);
++		} else if (usbhost_bus_kind == BUS_RP1) {
++			enableVector((IOInterruptVectorNumber)n, v);
++		}
++	} else {
++		v->interruptDisabledHard = 1;
++		disableVectorHard((IOInterruptVectorNumber)n, v);
++	}
++	OSMemoryBarrier();
++	v->interruptActive = 0;
++}
++
++static void usbhost_rp1_isr(void *ctx, uint32_t line __unused)
++{
++	usbhost_interrupts->taken((uint32_t)(uintptr_t)ctx);
++}
++
++static void usbhost_gic_isr(void *target, void *refCon __unused, void *nub __unused, int source)
++{
++	((DtvUSBInterrupts *)target)->taken((uint32_t)source);
++}
++
++bool DtvUSBInterrupts::attachLines(void)
++{
++	for (uint32_t i = 0; usbhost_bus_kind == BUS_RP1 && i < USBHOST_CONTROLLERS; i++) {
++		struct usbhost_hc *hc = &usbhost_hcs[i];
++
++		for (uint32_t line = 0; hc->up && line < hc->lines; line++) {
++			uint32_t intid = 0;
++
++			if (dtv_rp1_irq_register(hc->rp1_line + line, true /* level, IACK */,
++						 usbhost_rp1_isr, (void *)(uintptr_t)i,
++						 &intid) != DTV_RP1_IRQ_OK) {
++				IOLog("dtv usbhost: hc%u: RP1 interrupt %u refused, not handed "
++				      "over\n",
++				      (unsigned)i, (unsigned)(hc->rp1_line + line));
++				hc->up = false;
++			}
++		}
++	}
++	if (usbhost_bus_kind == BUS_RP1) {
++		return true;
++	}
++	for (uint32_t line = 0; line < USBHOST_LINES; line++) {
++		if (pe_gicv2_configure_spi(USBHOST_QEMU_SPI0 + line, 0 /* level */,
++					   GICV2_PRIORITY_DEFAULT, &fIntid[line]) != KERN_SUCCESS) {
++			return false;
++		}
++		pe_gicv2_install(fIntid[line], NULL, (int)line, this, usbhost_gic_isr, NULL);
++	}
++	return true;
++}
++#undef super
++
++/* --------------------------------------------------------------------------
++ * The service
++ * -------------------------------------------------------------------------- */
++
++class DtvUSBHost : public IOService
++{
++	OSDeclareDefaultStructors(DtvUSBHost);
++
++      public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void bringUp(void);
++	bool publish(void);
++};
++
++OSDefineMetaClassAndStructors(DtvUSBHost, IOService);
++
++/*
++ * AppleSMCFamily: IOUSBHostFamily asks a service whether it is one, to read the board's USB power
++ * limits from the System Management Controller of a Mac.  There is none here; the class has no
++ * instance, so the answer is always no, as on a Mac whose controller does not match.  Its kext
++ * would bring Apple's coprocessor drivers (RTBuddy, AppleA7IOP) into the prelink and a class
++ * AppleSMC beside ours (kexts/DtvGraphics/DtvSMC.cpp).
++ */
++class AppleSMCFamily : public IOService
++{
++	OSDeclareAbstractStructors(AppleSMCFamily);
++};
++OSDefineMetaClassAndAbstractStructors(AppleSMCFamily, IOService);
++
++static bool usbhost_dt_u64(DTEntry node, const char *name, uint64_t *out)
++{
++	void const *prop = NULL;
++	unsigned int size = 0;
++
++	if (SecureDTGetProperty(node, name, &prop, &size) != kSuccess || prop == NULL ||
++	    size < sizeof(uint64_t)) {
++		return false;
++	}
++	memcpy(out, prop, sizeof(uint64_t));
++	return true;
++}
++
++/* How the processor's own mapping of an address is cached: the attribute of PAR_EL1, or 0xff. */
++static uint8_t usbhost_attribute(const volatile void *va)
++{
++	uint64_t par;
++
++	__asm__ volatile("at s1e1r, %1\n\tisb\n\tmrs %0, par_el1" : "=r"(par) : "r"(va));
++	return (par & 1u) != 0u ? 0xffu : (uint8_t)(par >> 56);
++}
++
++/*
++ * The memory of a ring, asked as AppleUSBHostController asks for it: is what the driver writes
++ * through uncached (0x44, Normal non-cacheable)?  A cached ring under a controller outside the
++ * coherency of the caches is memory corruption, so it is a condition, not a remark.
++ */
++static bool usbhost_rings_uncached(void)
++{
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++	    kernel_task, kIODirectionInOut | kIOMapRealTimeCache, page_size,
++	    ~(mach_vm_address_t)PAGE_MASK);
++	uint8_t attribute = 0xff;
++
++	if (md != NULL) {
++		volatile uint32_t *va = (volatile uint32_t *)md->getBytesNoCopy();
++
++		*va = 1u;
++		attribute = usbhost_attribute(va);
++		md->release();
++	}
++	IOLog("dtv usbhost: ring memory has the attribute 0x%02x (0x44 is uncached)\n",
++	      (unsigned)attribute);
++	return attribute == 0x44u;
++}
++
++static uint32_t usbhost_line_size(void)
++{
++	uint64_t ctr;
++
++	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++	return 4u << ((ctr >> 16) & 0xfu);
++}
++
++/* Take one controller back from whoever ran it; hc->mmio is mapped. */
++static bool usbhost_take(uint32_t i, bool need_ac64)
++{
++	struct usbhost_hc *hc = &usbhost_hcs[i];
++	int rc = dtv_xhci_handoff_run(&usbhost_handoff_ops, (void *)hc->mmio, USBHOST_MMIO_BYTES,
++				      need_ac64, &hc->h);
++
++	if (rc != DTV_XHCI_HANDOFF_OK) {
++		IOLog("dtv usbhost: hc%u @ 0x%llx refused (%d): version 0x%04x, USBSTS 0x%08x -> "
++		      "0x%08x\n",
++		      (unsigned)i, (unsigned long long)hc->phys, rc, (unsigned)hc->h.version,
++		      (unsigned)hc->h.sts_before, (unsigned)hc->h.sts_after);
++		return false;
++	}
++	hc->lines = hc->h.interrupters < USBHOST_LINES ? hc->h.interrupters : USBHOST_LINES;
++	hc->up = true;
++	IOLog(
++	    "dtv usbhost: hc%u @ 0x%llx xHCI %x.%02x, %u ports, %u interrupters, USBSTS 0x%08x -> "
++	    "0x%08x after its reset\n",
++	    (unsigned)i, (unsigned long long)hc->phys, (unsigned)(hc->h.version >> 8),
++	    (unsigned)(hc->h.version & 0xffu), (unsigned)hc->h.ports, (unsigned)hc->h.interrupters,
++	    (unsigned)hc->h.sts_before, (unsigned)hc->h.sts_after);
++	return true;
++}
++
++static bool usbhost_rp1(void)
++{
++	static const uint32_t offsets[USBHOST_CONTROLLERS] = {DTV_RP1_USBHOST0_OFFSET,
++							      DTV_RP1_USBHOST1_OFFSET};
++	static const uint32_t lines[USBHOST_CONTROLLERS] = {DTV_RP1_INT_USBHOST0,
++							    DTV_RP1_INT_USBHOST1};
++	uint64_t cpu[USBHOST_CONTROLLERS] = {0, 0};
++	struct dtv_dma_window window;
++	struct dtv_rp1_info rp1;
++	uint32_t waited = 0;
++	bool any = false;
++
++	memset(&rp1, 0, sizeof(rp1));
++	while (!dtv_pcie_get_rp1_info(&rp1) && waited < USBHOST_RP1_WAIT_MS) {
++		IOSleep(20u);
++		waited += 20u;
++	}
++	if (!rp1.ready || !rp1.irq_ready) {
++		IOLog("dtv usbhost: RP1 %s after %u ms, off\n",
++		      rp1.ready ? "has no interrupts" : "is not ready", (unsigned)waited);
++		return false;
++	}
++	if (rp1.bar1_window_avail < DTV_RP1_USBHOST1_OFFSET + DTV_PCI_BRIDGE_BAR_SIZE) {
++		IOLog("dtv usbhost: the window on RP1's BAR1 is too small (0x%llx), off\n",
++		      (unsigned long long)rp1.bar1_window_avail);
++		return false;
++	}
++	if (!dtv_dma_window_from_brcm(&window, rp1.in_wins, DTV_BRCM_NUM_IN_WINS, gPhysBase,
++				      gPhysSize, usbhost_line_size())) {
++		IOLog("dtv usbhost: no inbound window covers the RAM (0x%lx + 0x%lx), off\n",
++		      gPhysBase, gPhysSize);
++		return false;
++	}
++	for (uint32_t i = 0; i < DTV_BRCM_NUM_OUT_WINS; i++) {
++		const struct dtv_pcie_brcm_out_win *out = &rp1.out_wins[i];
++
++		/* A read that RP1 answers without an error is a write of wrong bytes to a disk. */
++		if (out->enabled && dtv_dma_window_crosses(&window, gPhysBase, gPhysSize,
++							   out->pcie_addr, out->size)) {
++			IOLog("dtv usbhost: memory at bus 0x%llx + 0x%llx is behind the root "
++			      "port's own "
++			      "window, RP1 cannot reach it, off\n",
++			      (unsigned long long)out->pcie_addr, (unsigned long long)out->size);
++			return false;
++		}
++	}
++	usbhost_window = DtvDMAWindow::withWindow(&window);
++	if (usbhost_window == NULL) {
++		return false;
++	}
++	IOLog("dtv usbhost: DMA window 0x%llx -> bus 0x%llx, 0x%llx bytes, cache lines of %u\n",
++	      (unsigned long long)window.cpu_base, (unsigned long long)window.bus_base,
++	      (unsigned long long)window.size, (unsigned)window.line);
++
++	for (uint32_t i = 0; i < USBHOST_CONTROLLERS; i++) {
++		struct usbhost_hc *hc = &usbhost_hcs[i];
++		struct dtv_dwc3_info dwc;
++		int rc;
++
++		hc->phys = rp1.bar1_cpu + offsets[i];
++		hc->mmio = pe_arm_io_map((vm_offset_t)hc->phys, USBHOST_MMIO_BYTES);
++		hc->vector = i;
++		hc->rp1_line = lines[i];
++		if (hc->mmio == 0) {
++			IOLog("dtv usbhost: hc%u @ 0x%llx cannot be mapped\n", (unsigned)i,
++			      (unsigned long long)hc->phys);
++			continue;
++		}
++		rc = dtv_dwc3_configure_host(&usbhost_dwc3_ops, (void *)hc->mmio, &dwc);
++		if (rc != DTV_DWC3_OK) {
++			IOLog("dtv usbhost: hc%u @ 0x%llx is no DWC3 (%d, GSNPSID 0x%08x)\n",
++			      (unsigned)i, (unsigned long long)hc->phys, rc, (unsigned)dwc.gsnpsid);
++			continue;
++		}
++		if (usbhost_take(i, !usbhost_window->reachedWith(32u))) {
++			/* After the reset: whether it keeps these registers or not. */
++			(void)dtv_dwc3_configure_bursts(&usbhost_dwc3_ops, (void *)hc->mmio, NULL);
++			cpu[i] = hc->phys;
++			any = true;
++		}
++	}
++	if (!any) {
++		return false;
++	}
++	usbhost_bus_kind = BUS_RP1;
++	dtv_pci_bridge_init(&usbhost_bridge, cpu);
++	usbhost_win_base = DTV_PCI_BRIDGE_WINDOW;
++	usbhost_win_size = DTV_PCI_BRIDGE_FUNCTIONS * DTV_PCI_BRIDGE_BAR_SIZE;
++	return true;
++}
++
++static bool usbhost_qemu(DTEntry node, bool emulate)
++{
++	uint64_t ecam_base = 0, ecam_size = 0, mem32_base = 0, mem32_size = 0;
++
++	if (!usbhost_dt_u64(node, "ecam-base", &ecam_base) ||
++	    !usbhost_dt_u64(node, "ecam-size", &ecam_size) ||
++	    !usbhost_dt_u64(node, "mem32-base", &mem32_base) ||
++	    !usbhost_dt_u64(node, "mem32-size", &mem32_size) ||
++	    ecam_size < USBHOST_ECAM_BUS0_BYTES || mem32_size < 0x1000000u) {
++		IOLog("dtv usbhost: the pcie node gives no usable window, off\n");
++		return false;
++	}
++	usbhost_ecam = pe_arm_io_map((vm_offset_t)ecam_base, USBHOST_ECAM_BUS0_BYTES);
++	if (usbhost_ecam == 0) {
++		return false;
++	}
++	for (uint32_t dev = 0; dev < 32u; dev++) {
++		uint32_t base = DTV_PCIE_ECAM_OFFSET(0u, dev, 0u, 0u);
++
++		if ((usbhost_rd32((void *)usbhost_ecam, base + DTV_PCIE_ID) & 0xffffu) !=
++			DTV_PCIE_VENDOR_NONE &&
++		    (usbhost_rd32((void *)usbhost_ecam, base + DTV_PCIE_CLASS) >> 8) ==
++			DTV_PCIE_CLASS_XHCI) {
++			usbhost_ecam_devs |= 1u << dev;
++		}
++	}
++	if (usbhost_ecam_devs == 0) {
++		IOLog("dtv usbhost: no xHCI controller on bus 0, off\n");
++		return false;
++	}
++	/* The upper half is left to dtv_platform_nvme(), which places its BAR from the top. */
++	usbhost_win_base = mem32_base;
++	usbhost_win_size = mem32_size / 2u;
++	if (!emulate) {
++		usbhost_bus_kind = BUS_ECAM;
++		IOLog("dtv usbhost: QEMU's ECAM at 0x%llx, xHCI functions 0x%08x, BARs in 0x%llx + "
++		      "0x%llx\n",
++		      (unsigned long long)ecam_base, (unsigned)usbhost_ecam_devs,
++		      (unsigned long long)usbhost_win_base, (unsigned long long)usbhost_win_size);
++		return true;
++	}
++
++	uint64_t cpu[USBHOST_CONTROLLERS] = {0, 0};
++	struct usbhost_hc *hc = &usbhost_hcs[0];
++	struct dtv_dma_window window;
++	struct dtv_pcie_func fn;
++	struct dtv_pcie_bar bar;
++
++	if (dtv_pcie_find_class(&usbhost_ecam_ops, (void *)usbhost_ecam, DTV_PCIE_CLASS_XHCI,
++				&fn) != DTV_PCIE_OK ||
++	    dtv_pcie_bar0_size(&usbhost_ecam_ops, (void *)usbhost_ecam, &fn, &bar) != DTV_PCIE_OK ||
++	    dtv_pcie_bar0_assign(&usbhost_ecam_ops, (void *)usbhost_ecam, &fn, &bar, mem32_base,
++				 mem32_size, &hc->phys) != DTV_PCIE_OK) {
++		return false;
++	}
++	dtv_pcie_enable(&usbhost_ecam_ops, (void *)usbhost_ecam, &fn);
++	hc->mmio = pe_arm_io_map((vm_offset_t)hc->phys, (vm_size_t)round_page(bar.size));
++	hc->vector = (uint32_t)dtv_pcie_intx_index(fn.dev, 1u);
++	/* QEMU is coherent and has no offset; the cache's rules are kept as if it were not. */
++	dtv_dma_window_identity(&window);
++	window.line = usbhost_line_size();
++	usbhost_window = DtvDMAWindow::withWindow(&window);
++	if (hc->mmio == 0 || usbhost_window == NULL || !usbhost_take(0, true)) {
++		return false;
++	}
++	cpu[0] = hc->phys;
++	usbhost_bus_kind = BUS_ECAM_EMU;
++	dtv_pci_bridge_init(&usbhost_bridge, cpu);
++	usbhost_win_base = DTV_PCI_BRIDGE_WINDOW;
++	usbhost_win_size = DTV_PCI_BRIDGE_FUNCTIONS * DTV_PCI_BRIDGE_BAR_SIZE;
++	IOLog("dtv usbhost: QEMU's controller shown as RP1's (dtvusb=apple-emu)\n");
++	return true;
++}
++
++bool DtvUSBHost::publish(void)
++{
++	usbhost_interrupts_name = OSSymbol::withCStringNoCopy("DtvUSBInterrupts");
++	usbhost_interrupts = OSTypeAlloc(DtvUSBInterrupts);
++	if (usbhost_interrupts_name == NULL || usbhost_interrupts == NULL ||
++	    !usbhost_interrupts->init() || !usbhost_interrupts->attach(this)) {
++		return false;
++	}
++	if (!usbhost_interrupts->start(this) || !usbhost_interrupts->attachLines()) {
++		IOLog("dtv usbhost: no interrupt controller, off\n");
++		return false;
++	}
++	if (usbhost_bus_kind == BUS_RP1) {
++		uint32_t sbc = 0;
++
++		/*
++		 * Bit 11 of the argument "sbc" of Apple's SCSI disk driver keeps it from asking a
++		 * disk for UNMAP, so APFS does not trim.  The list of blocks an UNMAP carries is
++		 * not proved on this board, and a wrong one erases data: sbc=0x800 goes with
++		 * dtvusb=apple.
++		 */
++		(void)PE_parse_boot_argn("sbc", &sbc, sizeof(sbc));
++		if ((sbc & 0x800u) == 0u) {
++			IOLog("dtv usbhost: UNMAP is on for USB disks and not proved here: "
++			      "sbc=0x800 turns "
++			      "it off\n");
++		}
++	}
++	__asm__ volatile("dmb ishst" ::: "memory");
++	usbhost_ready = true;
++	IOLog("dtv usbhost: ready for Apple's USB stack\n");
++	registerService();
++	return true;
++}
++
++/* A quadword the controller or its driver wrote through an uncached mapping. */
++static uint64_t usbhost_shared(uint64_t bus)
++{
++	uint64_t pa = usbhost_window->mapToPhysicalAddress(bus);
++	unsigned int undone = 0;
++
++	if (pa == 0) {
++		return 0;
++	}
++	/* The kernel's own mapping of the page may hold an old copy; it never holds a newer one. */
++	dcache_incoherent_io_flush64((addr64_t)pa, 8u, 8u, &undone);
++	return ml_phys_read_double_64((addr64_t)pa);
++}
++
++/*
++ * What a stopped transfer is waiting for: the state of each endpoint in the contexts the controller
++ * keeps (xHCI 6.2.3: 1 running, 2 halted, 3 stopped, 4 error).  An endpoint that runs while nothing
++ * comes back waits for its device; a halted or stopped one waits for its driver.  Reads only.
++ */
++static void usbhost_say_endpoints(uint32_t i, const struct usbhost_hc *hc)
++{
++	void *m = (void *)hc->mmio;
++	uint32_t ctx = (usbhost_rd32(m, 0x10u) & (1u << 2)) != 0u ? 64u : 32u;
++	uint32_t slots = usbhost_rd32(m, hc->h.op + 0x38u) & 0xffu;
++	uint64_t table = ((uint64_t)usbhost_rd32(m, hc->h.op + 0x34u) << 32) |
++			 (usbhost_rd32(m, hc->h.op + 0x30u) & ~0x3fu);
++
++	if (table == 0 || usbhost_window == NULL) {
++		return;
++	}
++	for (uint32_t slot = 1; slot <= slots && slot <= 8u; slot++) {
++		uint64_t dev = usbhost_shared(table + 8u * slot) & ~0x3full;
++		char line[31 * 8 + 1];
++		size_t at = 0;
++
++		if (dev == 0) {
++			continue;
++		}
++		line[0] = 0;
++		for (uint32_t ep = 1; ep <= 31u; ep++) {
++			uint32_t w = (uint32_t)usbhost_shared(dev + ctx * ep);
++
++			if ((w & 7u) != 0u) {
++				at += (size_t)snprintf(line + at, sizeof(line) - at, " %u:%u%s",
++						       (unsigned)ep, (unsigned)(w & 7u),
++						       (w & (0x1fu << 10)) != 0u ? "s" : "");
++			}
++		}
++		if (at == 0) {
++			continue; /* a context made in advance, and no device */
++		}
++		IOLog(
++		    "dtv usbhost: hc%u slot %u state %u, endpoints%s (1 runs, 2 halted, 3 stopped, "
++		    "4 error, s streams)\n",
++		    (unsigned)i, (unsigned)slot, (unsigned)(usbhost_shared(dev + 8u) >> 59), line);
++	}
++}
++
++static void usbhost_say(uint32_t ms)
++{
++	for (uint32_t i = 0; i < USBHOST_CONTROLLERS; i++) {
++		const struct usbhost_hc *hc = &usbhost_hcs[i];
++		void *m = (void *)hc->mmio;
++		char ports[8 * 9 + 1];
++		size_t at = 0;
++
++		if (!hc->up) {
++			continue;
++		}
++		ports[0] = 0;
++		for (uint32_t p = 0; p < hc->h.ports && p < 8u; p++) {
++			at += (size_t)snprintf(
++			    ports + at, sizeof(ports) - at, " %08x",
++			    (unsigned)usbhost_rd32(m, hc->h.op + 0x400u + 0x10u * p));
++		}
++		IOLog("dtv usbhost: t=%us hc%u USBCMD 0x%x USBSTS 0x%x IMAN 0x%x PORTSC%s, %llu "
++		      "interrupts, %u sent again\n",
++		      (unsigned)(ms / 1000u), (unsigned)i, (unsigned)usbhost_rd32(m, hc->h.op),
++		      (unsigned)usbhost_rd32(m, hc->h.op + 4u),
++		      (unsigned)usbhost_rd32(m, hc->h.rt + 0x20u), ports,
++		      (unsigned long long)OSAddAtomic64(0, &usbhost_irqs[hc->vector]),
++		      (unsigned)hc->kicks);
++		if (usbhost_bus_kind == BUS_RP1) {
++			IOLog(
++			    "dtv usbhost: t=%us hc%u GSTS 0x%08x GTXTHRCFG 0x%08x GSBUSCFG1 0x%08x "
++			    "GUCTL1 0x%08x GUSB3PIPECTL 0x%08x\n",
++			    (unsigned)(ms / 1000u), (unsigned)i,
++			    (unsigned)usbhost_rd32(m, DTV_DWC3_GSTS),
++			    (unsigned)usbhost_rd32(m, DTV_DWC3_GTXTHRCFG),
++			    (unsigned)usbhost_rd32(m, DTV_DWC3_GSBUSCFG1),
++			    (unsigned)usbhost_rd32(m, DTV_DWC3_GUCTL1),
++			    (unsigned)usbhost_rd32(m, DTV_DWC3_GUSB3PIPECTL0));
++		}
++		usbhost_say_endpoints(i, hc);
++	}
++}
++
++/* QEMU: the registers of the controller, once IOPCIFamily has placed its BAR.  False when it never
++ * does. */
++static bool usbhost_qemu_placed(struct usbhost_hc *hc)
++{
++	uint32_t dev = (uint32_t)__builtin_ctz(usbhost_ecam_devs);
++	uint32_t cap, waited;
++
++	for (waited = 0; hc->mmio == 0; waited += 10u) {
++		uint32_t base = DTV_PCIE_ECAM_OFFSET(0u, dev, 0u, 0u);
++
++		if (waited > 60000u) {
++			return false;
++		}
++		IOSleep(10u);
++		if ((usbhost_rd32((void *)usbhost_ecam, base + DTV_PCIE_COMMAND) &
++		     DTV_PCIE_CMD_MEMORY) == 0u) {
++			continue;
++		}
++		hc->phys = usbhost_rd32((void *)usbhost_ecam, base + DTV_PCIE_BAR0) &
++			   DTV_PCIE_BAR_MEM_MASK;
++		hc->mmio = pe_arm_io_map((vm_offset_t)hc->phys, 0x4000u);
++		if (hc->mmio == 0) {
++			return false;
++		}
++	}
++	cap = usbhost_rd32((void *)hc->mmio, 0u);
++	hc->h.op = cap & 0xffu;
++	hc->h.version = cap >> 16;
++	hc->h.rt = usbhost_rd32((void *)hc->mmio, 0x18u) & ~0x1fu;
++	cap = usbhost_rd32((void *)hc->mmio, 0x04u);
++	hc->h.ports = cap >> 24;
++	hc->h.interrupters = (cap >> 8) & 0x7ffu;
++	hc->vector = (uint32_t)dtv_pcie_intx_index(dev, 1u);
++	hc->up = true;
++	return true;
++}
++
++/* QEMU: what its interrupters above 0 do not say (the note at the top).  Does not return. */
++static void usbhost_qemu_watch(void)
++{
++	struct usbhost_hc *hc = &usbhost_hcs[0];
++	uint32_t others;
++
++	if (!usbhost_qemu_placed(hc)) {
++		IOLog("dtv usbhost: QEMU's controller was not given its registers\n");
++		return;
++	}
++	others = hc->h.interrupters < 8u ? hc->h.interrupters : 8u;
++	for (uint32_t ms = 0;; ms++) {
++		if (ms == 3000u || ms == 20000u) {
++			usbhost_say(ms);
++		}
++		if ((usbhost_rd32((void *)hc->mmio, hc->h.op) & (1u << 2)) != 0u) {
++			for (uint32_t i = 1; i < others; i++) {
++				if ((usbhost_rd32((void *)hc->mmio, hc->h.rt + 0x20u + 0x20u * i) &
++				     3u) == 3u) {
++					usbhost_interrupts->pend(hc->vector);
++					break;
++				}
++			}
++		}
++		IOSleep(1u);
++	}
++}
++
++/* The safety net, and three lines of state for whoever reads the first boot's log. */
++static void __attribute__((noreturn)) usbhost_watch(void)
++{
++	static const uint32_t say_at[] = {3000u, 20000u, 60000u};
++	uint32_t next = 0;
++
++	for (uint32_t ms = 0;;) {
++		uint32_t step =
++		    ms < USBHOST_WATCH_FAST_MS ? USBHOST_WATCH_MS : USBHOST_WATCH_SLOW_MS;
++
++		if (next < sizeof(say_at) / sizeof(say_at[0]) && ms >= say_at[next]) {
++			usbhost_say(ms);
++			next++;
++		}
++		for (uint32_t i = 0; i < USBHOST_CONTROLLERS; i++) {
++			struct usbhost_hc *hc = &usbhost_hcs[i];
++			bool waits;
++
++			if (!hc->up) {
++				continue;
++			}
++			waits = dtv_xhci_handoff_pending(&usbhost_handoff_ops, (void *)hc->mmio,
++							 &hc->h);
++			if (waits && hc->waited) {
++				(void)dtv_rp1_irq_self_test(hc->rp1_line);
++				hc->kicks++;
++				if ((hc->kicks & (hc->kicks - 1u)) == 0u) {
++					IOLog("dtv usbhost: hc%u: an event waited %u ms for its "
++					      "interrupt, sent again (%u times)\n",
++					      (unsigned)i, (unsigned)step, (unsigned)hc->kicks);
++				}
++				waits = false;
++			}
++			hc->waited = waits;
++		}
++		IOSleep(step);
++		ms = ms > UINT32_MAX - step ? USBHOST_WATCH_FAST_MS : ms + step;
++	}
++}
++
++void DtvUSBHost::bringUp(void)
++{
++	DTEntry node = NULL;
++	bool ok = false;
++
++	if (SecureDTFindEntry("compatible", "brcm,bcm2712-pcie", &node) == kSuccess) {
++		ok = usbhost_rings_uncached() && usbhost_rp1();
++	} else if (SecureDTFindEntry("compatible", "pci-host-ecam-generic", &node) == kSuccess) {
++		bool emulate = usbhost_mode() == USBHOST_APPLE_EMU;
++
++		ok = (usbhost_rings_uncached() || !emulate) && usbhost_qemu(node, emulate);
++	}
++	if (!ok || !publish()) {
++		IOLog("dtv usbhost: no controller for Apple's USB stack, the boot goes on without "
++		      "USB\n");
++		return;
++	}
++	if (usbhost_bus_kind == BUS_RP1) {
++		usbhost_watch();
++	} else {
++		usbhost_qemu_watch();
++	}
++}
++
++static void usbhost_thread(void *arg, wait_result_t result __unused)
++{
++	((DtvUSBHost *)arg)->bringUp();
++}
++
++bool DtvUSBHost::start(IOService *provider)
++{
++	static bool attempted = false;
++	thread_t thread;
++
++	if (usbhost_mode() == USBHOST_OFF || attempted || !IOService::start(provider)) {
++		return false;
++	}
++	attempted = true;
++	setName("DtvUSBHost");
++	/* RP1 may not be there yet and the resets are waited for: never on a matching thread. */
++	if (kernel_thread_start(usbhost_thread, this, &thread) != KERN_SUCCESS) {
++		return false;
++	}
++	thread_set_thread_name(thread, "dtv_usbhost");
++	thread_deallocate(thread);
++	return true;
++}
++
++/* --------------------------------------------------------------------------
++ * For DtvPCIBridge (dtv_usbhost.h)
++ * -------------------------------------------------------------------------- */
++
++bool dtv_usbhost_selected(void)
++{
++	return usbhost_mode() != USBHOST_OFF;
++}
++
++int dtv_usbhost_window(uint64_t *base, uint64_t *size)
++{
++	if (!usbhost_ready) {
++		return ENODEV;
++	}
++	*base = usbhost_win_base;
++	*size = usbhost_win_size;
++	return 0;
++}
++
++static bool usbhost_ecam_function(uint32_t bus, uint32_t dev, uint32_t fn, uint32_t reg,
++				  uint32_t width)
++{
++	return usbhost_ready && bus == 0u && fn == 0u && dev < 32u &&
++	       (usbhost_ecam_devs & (1u << dev)) != 0u && reg < 0x1000u &&
++	       (width == 1u || width == 2u || width == 4u) && (reg & (width - 1u)) == 0u;
++}
++
++uint32_t dtv_usbhost_cfg_read(uint32_t bus, uint32_t dev, uint32_t fn, uint32_t reg, uint32_t width)
++{
++	uint32_t ones = width >= 4u ? 0xffffffffu : (1u << (8u * width)) - 1u;
++	uint32_t value;
++
++	if (!usbhost_ready) {
++		return ones;
++	}
++	if (usbhost_bus_kind != BUS_ECAM) {
++		lck_spin_lock(&usbhost_cfg_lock);
++		value = dtv_pci_bridge_read(&usbhost_bridge, bus, dev, fn, reg, width);
++		lck_spin_unlock(&usbhost_cfg_lock);
++		return value;
++	}
++	if (!usbhost_ecam_function(bus, dev, fn, reg, width)) {
++		return ones;
++	}
++	if (reg >= 0x100u) {
++		return 0u;
++	}
++	value = usbhost_rd32((void *)usbhost_ecam, DTV_PCIE_ECAM_OFFSET(0u, dev, 0u, reg & ~3u));
++	/* No capability list, as on the Pi: neither MSI nor PCI Express is served here. */
++	if ((reg & ~3u) == 0x04u) {
++		value &= ~(1u << 20);
++	} else if ((reg & ~3u) == 0x34u) {
++		value &= ~0xffu;
++	}
++	return (value >> (8u * (reg & 3u))) & ones;
++}
++
++void dtv_usbhost_cfg_write(uint32_t bus, uint32_t dev, uint32_t fn, uint32_t reg, uint32_t width,
++			   uint32_t value)
++{
++	if (!usbhost_ready) {
++		return;
++	}
++	if (usbhost_bus_kind != BUS_ECAM) {
++		lck_spin_lock(&usbhost_cfg_lock);
++		dtv_pci_bridge_write(&usbhost_bridge, bus, dev, fn, reg, width, value);
++		lck_spin_unlock(&usbhost_cfg_lock);
++		return;
++	}
++	if (!usbhost_ecam_function(bus, dev, fn, reg, width) || reg >= 0x100u) {
++		return;
++	}
++	uintptr_t at = usbhost_ecam + DTV_PCIE_ECAM_OFFSET(0u, dev, 0u, reg);
++
++	__asm__ volatile("dmb oshst" ::: "memory");
++	if (width == 1u) {
++		*(volatile uint8_t *)at = (uint8_t)value;
++	} else if (width == 2u) {
++		*(volatile uint16_t *)at = (uint16_t)value;
++	} else {
++		*(volatile uint32_t *)at = value;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++int dtv_usbhost_cpu(uint32_t dev, uint64_t bus_addr, uint64_t len, uint64_t *cpu)
++{
++	bool ok;
++
++	if (!usbhost_ready) {
++		return ENODEV;
++	}
++	if (usbhost_bus_kind == BUS_ECAM) {
++		*cpu = bus_addr; /* QEMU's mem32 window is where the processor sees it */
++		return 0;
++	}
++	lck_spin_lock(&usbhost_cfg_lock);
++	ok = dtv_pci_bridge_cpu(&usbhost_bridge, dev, bus_addr, len, cpu);
++	lck_spin_unlock(&usbhost_cfg_lock);
++	return ok ? 0 : ENODEV;
++}
++
++int dtv_usbhost_nub(uint32_t dev, OSDictionary *properties)
++{
++	uint32_t vector;
++	OSData *specifier;
++	OSArray *specifiers, *controllers;
++	bool ok;
++
++	if (!usbhost_ready || properties == NULL) {
++		return ENODEV;
++	}
++	if (usbhost_bus_kind == BUS_ECAM) {
++		vector = (uint32_t)dtv_pcie_intx_index(dev, 1u);
++	} else if (dev < USBHOST_CONTROLLERS && usbhost_hcs[dev].up) {
++		vector = usbhost_hcs[dev].vector;
++	} else {
++		return ENODEV;
++	}
++	specifier = OSData::withBytes(&vector, sizeof(vector));
++	specifiers = OSArray::withCapacity(1);
++	controllers = OSArray::withCapacity(1);
++	ok = specifier != NULL && specifiers != NULL && controllers != NULL &&
++	     specifiers->setObject(specifier) &&
++	     controllers->setObject(const_cast<OSSymbol *>(usbhost_interrupts_name)) &&
++	     properties->setObject(gIOInterruptSpecifiersKey, specifiers) &&
++	     properties->setObject(gIOInterruptControllersKey, controllers) &&
++	     (usbhost_window == NULL || properties->setObject("iommu-parent", usbhost_window));
++	OSSafeReleaseNULL(specifier);
++	OSSafeReleaseNULL(specifiers);
++	OSSafeReleaseNULL(controllers);
++	return ok ? 0 : ENOMEM;
++}
++
++#endif /* BCM2712 && DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index 14ff775..0a6e885 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -24,6 +24,7 @@
+  * Boot arguments:
+  *   dtvxhci=0        disable DtvXHCI
+  *   dtvxhci_probe=1  Pi 5 only: read-only DWC3 + xHCI register dump, no writes
++ *   dtvusb=apple     macOS route: the controllers are left to Apple's USB stack (DtvUSBHost.cpp)
+  */
+ 
+ #include <pexpert/arm64/board_config.h>
+@@ -54,6 +55,7 @@
+ #include "dtv_pcie_rp1.h"
+ #include "dtv_rp1_irq.h"
+ #include "dtv_usb_msd.h"
++#include "dtv_usbhost.h"
+ #include "dtv_xhci.h"
+ 
+ /* osfmk/arm64/caches_asm.s: clean and invalidate to the point of coherency. */
+@@ -1485,6 +1487,12 @@ bool DtvXHCI::start(IOService *provider)
+ 		IOLog("dtv xhci: off (dtvxhci=0)\n");
+ 		return false;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (dtv_usbhost_selected()) {
++		IOLog("dtv xhci: off, the controllers are for Apple's USB stack (dtvusb=)\n");
++		return false;
++	}
++#endif
+ 	PE_parse_boot_argn("dtvxhci_probe", &probe_only, sizeof(probe_only));
+ 	dtv_xhci_probe_only = (probe_only != 0);
+ 
+diff --git a/iokit/Kernel/arm/dtv_dma_window.c b/iokit/Kernel/arm/dtv_dma_window.c
+new file mode 100644
+index 0000000..d67ac7c
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_dma_window.c
+@@ -0,0 +1,77 @@
++/*
++ * See dtv_dma_window.h.
++ */
++
++#include "dtv_dma_window.h"
++
++void dtv_dma_window_identity(struct dtv_dma_window *w)
++{
++	w->cpu_base = 0u;
++	w->bus_base = 0u;
++	w->size = UINT64_MAX;
++	w->line = 0u;
++}
++
++static bool dtv_dma_window_covers(uint64_t base, uint64_t size, uint64_t addr, uint64_t len)
++{
++	return len != 0u && addr >= base && addr - base < size && len <= size - (addr - base);
++}
++
++bool dtv_dma_window_from_brcm(struct dtv_dma_window *w, const struct dtv_pcie_brcm_in_win *wins,
++			      size_t nwins, uint64_t cpu, uint64_t len, uint32_t line)
++{
++	bool found = false;
++	size_t i;
++
++	if (w == NULL || wins == NULL || line == 0u || (line & (line - 1u)) != 0u) {
++		return false;
++	}
++	for (i = 0u; i < nwins; i++) {
++		if (!wins[i].enabled ||
++		    !dtv_dma_window_covers(wins[i].cpu_addr, wins[i].size, cpu, len) ||
++		    wins[i].pcie_addr + (wins[i].size - 1u) < wins[i].pcie_addr ||
++		    (found && wins[i].pcie_addr < 0x100000000ull)) {
++			continue;
++		}
++		w->cpu_base = wins[i].cpu_addr;
++		w->bus_base = wins[i].pcie_addr;
++		w->size = wins[i].size;
++		w->line = line;
++		found = true;
++		if (w->bus_base >= 0x100000000ull) {
++			return true;
++		}
++	}
++	return found;
++}
++
++bool dtv_dma_window_translate(const struct dtv_dma_window *w, uint64_t cpu, uint64_t len,
++			      uint64_t *bus)
++{
++	if (!dtv_dma_window_covers(w->cpu_base, w->size, cpu, len)) {
++		return false;
++	}
++	*bus = w->bus_base + (cpu - w->cpu_base);
++	return true;
++}
++
++uint64_t dtv_dma_window_last_bus(const struct dtv_dma_window *w)
++{
++	return w->bus_base + (w->size - 1u);
++}
++
++bool dtv_dma_window_shares_line(const struct dtv_dma_window *w, uint64_t cpu, uint64_t len)
++{
++	if (w->line == 0u) {
++		return false;
++	}
++	return ((cpu | (cpu + len)) & ((uint64_t)w->line - 1u)) != 0u;
++}
++
++bool dtv_dma_window_crosses(const struct dtv_dma_window *w, uint64_t cpu, uint64_t len,
++			    uint64_t bus, uint64_t size)
++{
++	uint64_t first = w->bus_base + (cpu - w->cpu_base);
++
++	return len != 0u && size != 0u && first <= bus + (size - 1u) && bus <= first + (len - 1u);
++}
+diff --git a/iokit/Kernel/arm/dtv_dma_window.h b/iokit/Kernel/arm/dtv_dma_window.h
+new file mode 100644
+index 0000000..605dfd9
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_dma_window.h
+@@ -0,0 +1,72 @@
++/*
++ * A window of physical addresses a bus master reaches host memory through, and the cache lines at
++ * the two ends of a buffer it writes, for darwin-pi5.
++ *
++ * RP1's bus masters see the host's memory at an offset (BCM2712's PCIe 2, inbound RC_BAR4: bus
++ * 0x10_0000_0000 is physical 0) and do not take part in the coherency of the processor's caches.
++ * iokit/Kernel/arm/DtvDMAWindow.h gives the first fact to IODMACommand; the predicate here is the
++ * second: a buffer that begins or ends inside a cache line shares that line with something else,
++ * and no order of clean and invalidate keeps both the device's bytes and the neighbour's.
++ *
++ * Plain C with no IOKit or XNU dependency: tests/dtv_usbhost_host.c builds it on the host.
++ */
++
++#ifndef DTV_DMA_WINDOW_H
++#define DTV_DMA_WINDOW_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "dtv_pcie_brcm.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++struct dtv_dma_window {
++	uint64_t cpu_base; /* first physical address of the window */
++	uint64_t bus_base; /* where the bus master sees it */
++	uint64_t size;
++	uint32_t line; /* the cache line, in bytes; 0 when the bus master is coherent */
++};
++
++/* The window as an identity on all of memory, for a coherent bus (QEMU's). */
++void dtv_dma_window_identity(struct dtv_dma_window *w);
++
++/*
++ * The one inbound window of the root complex that covers [cpu, cpu + len), which is the RAM the
++ * kernel can hand out.  False, and *w unchanged, when no single window does: a buffer could then
++ * straddle two of them.
++ *
++ * Of several, one whose bus addresses begin at 4 GiB or above is taken before the others.  The
++ * bridge of the root port keeps for RP1's own registers a range of 32-bit addresses (0x80000000 to
++ * 0xbfffffff here), and a request that RP1 sends up to an address in that range never reaches the
++ * memory: with bus = cpu, a buffer between 2 and 3 GiB is out of reach (m27-hw-243, -246, -249).
++ */
++bool dtv_dma_window_from_brcm(struct dtv_dma_window *w, const struct dtv_pcie_brcm_in_win *wins,
++			      size_t nwins, uint64_t cpu, uint64_t len, uint32_t line);
++
++/* The bus address of [cpu, cpu + len); false when a byte of it is outside the window. */
++bool dtv_dma_window_translate(const struct dtv_dma_window *w, uint64_t cpu, uint64_t len,
++			      uint64_t *bus);
++
++/* The last bus address of the window: what the address width of a device must reach. */
++uint64_t dtv_dma_window_last_bus(const struct dtv_dma_window *w);
++
++/* Does the segment [cpu, cpu + len) share its first or its last cache line with its neighbours? */
++bool dtv_dma_window_shares_line(const struct dtv_dma_window *w, uint64_t cpu, uint64_t len);
++
++/*
++ * Whether memory [cpu, +len), which the window covers, has bus addresses inside [bus, +size): the
++ * range a root port sends downstream.  What a device asks for there never comes back up to the
++ * memory.
++ */
++bool dtv_dma_window_crosses(const struct dtv_dma_window *w, uint64_t cpu, uint64_t len,
++			    uint64_t bus, uint64_t size);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_DMA_WINDOW_H */
+diff --git a/iokit/Kernel/arm/dtv_dwc3.c b/iokit/Kernel/arm/dtv_dwc3.c
+index 9499984..04c0198 100644
+--- a/iokit/Kernel/arm/dtv_dwc3.c
++++ b/iokit/Kernel/arm/dtv_dwc3.c
+@@ -113,3 +113,34 @@ int dtv_dwc3_configure_host(const struct dtv_dwc3_ops *ops, void *ctx,
+ 	}
+ 	return rc;
+ }
++
++int dtv_dwc3_configure_bursts(const struct dtv_dwc3_ops *ops, void *ctx,
++			      struct dtv_dwc3_info *info_out)
++{
++	struct dtv_dwc3_info info;
++	uint32_t want;
++	int rc;
++
++	if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL) {
++		return DTV_DWC3_EINVAL;
++	}
++	rc = dtv_dwc3_probe(ops, ctx, &info);
++	if (rc == DTV_DWC3_OK && info.ip_id == DTV_DWC3_GSNPSID_USB3) {
++		want = (info.gtxthrcfg &
++			~(DTV_DWC3_GTXTHRCFG_PKTCNT_MASK | DTV_DWC3_GTXTHRCFG_MAXBURST_MASK)) |
++		       DTV_DWC3_GTXTHRCFG_PKTCNTSEL | (2u << DTV_DWC3_GTXTHRCFG_PKTCNT_SHIFT) |
++		       (8u << DTV_DWC3_GTXTHRCFG_MAXBURST_SHIFT);
++		if (want != info.gtxthrcfg) {
++			ops->wr32(ctx, DTV_DWC3_GTXTHRCFG, want);
++		}
++		want = (info.gsbuscfg1 & ~DTV_DWC3_GSBUSCFG1_PIPETRANSLIMIT_MASK) |
++		       (7u << DTV_DWC3_GSBUSCFG1_PIPETRANSLIMIT_SHIFT);
++		if (want != info.gsbuscfg1) {
++			ops->wr32(ctx, DTV_DWC3_GSBUSCFG1, want);
++		}
++	}
++	if (rc == DTV_DWC3_OK && info_out != NULL) {
++		rc = dtv_dwc3_probe(ops, ctx, info_out);
++	}
++	return rc;
++}
+diff --git a/iokit/Kernel/arm/dtv_dwc3.h b/iokit/Kernel/arm/dtv_dwc3.h
+index 359add0..9e9a013 100644
+--- a/iokit/Kernel/arm/dtv_dwc3.h
++++ b/iokit/Kernel/arm/dtv_dwc3.h
+@@ -78,6 +78,16 @@ extern "C" {
+ #define DTV_DWC3_GSBUSCFG1_PIPETRANSLIMIT_SHIFT 8u
+ #define DTV_DWC3_GSBUSCFG1_PIPETRANSLIMIT_MASK (0xfu << 8)
+ 
++/*
++ * GTXTHRCFG fields of DWC_usb3 (DWC_usb31 and 32 have others).  Positions after Pectin
++ * (drivers/usb/xhci_handoff.hpp) and Project Malum (malum-kext/dwc3_quirks.hpp), both MIT, which agree.
++ */
++#define DTV_DWC3_GTXTHRCFG_PKTCNTSEL (1u << 29)
++#define DTV_DWC3_GTXTHRCFG_PKTCNT_SHIFT 24u
++#define DTV_DWC3_GTXTHRCFG_PKTCNT_MASK (0xfu << 24)
++#define DTV_DWC3_GTXTHRCFG_MAXBURST_SHIFT 16u
++#define DTV_DWC3_GTXTHRCFG_MAXBURST_MASK (0xffu << 16)
++
+ /* GUCTL1 fields (:286-290) — Pi 5 DTB parkmode/nak quirks. */
+ #define DTV_DWC3_GUCTL1_NAK_PER_ENH_FS (1u << 19)
+ #define DTV_DWC3_GUCTL1_PARKMODE_DISABLE_SS (1u << 17)
+@@ -138,6 +148,16 @@ int dtv_dwc3_probe(const struct dtv_dwc3_ops *ops, void *ctx, struct dtv_dwc3_in
+ int dtv_dwc3_configure_host(const struct dtv_dwc3_ops *ops, void *ctx,
+ 			    struct dtv_dwc3_info *info_out);
+ 
++/*
++ * The rest of what the Pi 5's device tree asks, for a driver that keeps several transfers in flight:
++ * snps,tx-thr-num-pkt = 2 and snps,tx-max-burst = 8 (a SuperSpeed burst out begins once two packets
++ * are in the controller, so that it does not run dry over PCI Express), and snps,axi-pipe-limit = 8
++ * as the field counts it, the limit less one; dtv_dwc3_configure_host() writes 8 there and is left as
++ * it is for the driver that uses it.  DWC_usb3 only.
++ */
++int dtv_dwc3_configure_bursts(const struct dtv_dwc3_ops *ops, void *ctx,
++			      struct dtv_dwc3_info *info_out);
++
+ #if defined(__cplusplus)
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/dtv_pci_bridge.c b/iokit/Kernel/arm/dtv_pci_bridge.c
+new file mode 100644
+index 0000000..aafc405
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_pci_bridge.c
+@@ -0,0 +1,139 @@
++/*
++ * See dtv_pci_bridge.h, for where this comes from.
++ */
++
++#include "dtv_pci_bridge.h"
++
++#include <stddef.h>
++#include <string.h>
++
++/* The bits software can write (PCI Local Bus Specification 3.0, 6.1 and 6.2). */
++static uint8_t dtv_pci_bridge_writable(uint32_t reg)
++{
++	switch (reg) {
++	case 0x04u: /* command: memory space, bus master, parity error response */
++		return 0x46u;
++	case 0x05u: /* command: SERR#, interrupt disable */
++		return 0x05u;
++	case 0x0cu: /* cache line size */
++	case 0x0du: /* latency timer */
++	case 0x3cu: /* interrupt line */
++		return 0xffu;
++	case 0x12u: /* BAR0, 32-bit memory, 1 MiB: bits 31 to 20 */
++		return 0xf0u;
++	case 0x13u:
++		return 0xffu;
++	case 0x61u: /* xHCI 1.1, 5.2.2: FLADJ, bits 5 to 0 */
++		return 0x3fu;
++	default:
++		return 0u;
++	}
++}
++
++static void dtv_pci_bridge_put(uint8_t *cfg, uint32_t reg, uint32_t value, uint32_t bytes)
++{
++	uint32_t i;
++
++	for (i = 0u; i < bytes; i++) {
++		cfg[reg + i] = (uint8_t)(value >> (8u * i));
++	}
++}
++
++static uint32_t dtv_pci_bridge_get(const uint8_t *cfg, uint32_t reg, uint32_t bytes)
++{
++	uint32_t value = 0u;
++	uint32_t i;
++
++	for (i = 0u; i < bytes; i++) {
++		value |= (uint32_t)cfg[reg + i] << (8u * i);
++	}
++	return value;
++}
++
++void dtv_pci_bridge_init(struct dtv_pci_bridge *b, const uint64_t cpu[DTV_PCI_BRIDGE_FUNCTIONS])
++{
++	uint32_t i;
++
++	memset(b, 0, sizeof(*b));
++	for (i = 0u; i < DTV_PCI_BRIDGE_FUNCTIONS; i++) {
++		uint8_t *cfg = b->cfg[i];
++
++		b->cpu[i] = cpu[i];
++		b->present[i] = cpu[i] != 0u;
++		dtv_pci_bridge_put(cfg, 0x00u, DTV_PCI_BRIDGE_VENDOR, 2u);
++		dtv_pci_bridge_put(cfg, 0x02u, DTV_PCI_BRIDGE_DEVICE, 2u);
++		dtv_pci_bridge_put(cfg, 0x09u, DTV_PCI_BRIDGE_CLASS_XHCI, 3u);
++		dtv_pci_bridge_put(cfg, 0x2cu, DTV_PCI_BRIDGE_VENDOR, 2u);
++		dtv_pci_bridge_put(cfg, 0x2eu, DTV_PCI_BRIDGE_DEVICE, 2u);
++		cfg[0x3du] = 1u;    /* INTA# */
++		cfg[0x60u] = 0x30u; /* xHCI 1.1, 5.2.1, SBRN: USB 3.0 */
++		cfg[0x61u] = 0x20u; /* 5.2.2, FLADJ: 60000 bit times */
++	}
++}
++
++static uint32_t dtv_pci_bridge_ones(uint32_t width)
++{
++	return width >= 4u ? 0xffffffffu : (1u << (8u * width)) - 1u;
++}
++
++static bool dtv_pci_bridge_width_ok(uint32_t reg, uint32_t width)
++{
++	return (width == 1u || width == 2u || width == 4u) && (reg & (width - 1u)) == 0u;
++}
++
++uint32_t dtv_pci_bridge_read(const struct dtv_pci_bridge *b, uint32_t bus, uint32_t dev,
++			     uint32_t fn, uint32_t reg, uint32_t width)
++{
++	if (!dtv_pci_bridge_width_ok(reg, width)) {
++		return 0xffffffffu;
++	}
++	if (bus != 0u || fn != 0u || dev >= DTV_PCI_BRIDGE_FUNCTIONS || !b->present[dev]) {
++		return dtv_pci_bridge_ones(width);
++	}
++	if (reg >= DTV_PCI_BRIDGE_CFG_BYTES) {
++		return 0u;
++	}
++	return dtv_pci_bridge_get(b->cfg[dev], reg, width);
++}
++
++void dtv_pci_bridge_write(struct dtv_pci_bridge *b, uint32_t bus, uint32_t dev, uint32_t fn,
++			  uint32_t reg, uint32_t width, uint32_t value)
++{
++	uint32_t i;
++
++	if (!dtv_pci_bridge_width_ok(reg, width) || bus != 0u || fn != 0u ||
++	    dev >= DTV_PCI_BRIDGE_FUNCTIONS || !b->present[dev] ||
++	    reg >= DTV_PCI_BRIDGE_CFG_BYTES) {
++		return;
++	}
++	for (i = 0u; i < width; i++) {
++		uint8_t mask = dtv_pci_bridge_writable(reg + i);
++		uint8_t v = (uint8_t)(value >> (8u * i));
++		uint8_t *p = &b->cfg[dev][reg + i];
++
++		*p = (uint8_t)((*p & (uint8_t)~mask) | (v & mask));
++	}
++}
++
++bool dtv_pci_bridge_cpu(const struct dtv_pci_bridge *b, uint32_t dev, uint64_t bus_addr,
++			uint64_t len, uint64_t *cpu)
++{
++	uint32_t bar;
++	uint64_t off;
++
++	if (dev >= DTV_PCI_BRIDGE_FUNCTIONS || !b->present[dev] || len == 0u) {
++		return false;
++	}
++	bar = dtv_pci_bridge_get(b->cfg[dev], 0x10u, 4u);
++	if (bar < DTV_PCI_BRIDGE_WINDOW ||
++	    bar - DTV_PCI_BRIDGE_WINDOW >= DTV_PCI_BRIDGE_FUNCTIONS * DTV_PCI_BRIDGE_BAR_SIZE ||
++	    bus_addr < bar) {
++		return false;
++	}
++	off = bus_addr - bar;
++	if (off >= DTV_PCI_BRIDGE_BAR_SIZE || len > DTV_PCI_BRIDGE_BAR_SIZE - off) {
++		return false;
++	}
++	*cpu = b->cpu[dev] + off;
++	return true;
++}
+diff --git a/iokit/Kernel/arm/dtv_pci_bridge.h b/iokit/Kernel/arm/dtv_pci_bridge.h
+new file mode 100644
+index 0000000..8e14561
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_pci_bridge.h
+@@ -0,0 +1,62 @@
++/*
++ * The PCI configuration space of two functions that are not on a PCI bus of their own: the two
++ * xHCI controllers of RP1, which are blocks behind one BAR of one PCI function, shown to Apple's
++ * IOPCIFamily as two USB controllers, for darwin-pi5.
++ *
++ * After Project Malum's malum-kext/apple_usb_bridge.hpp (95b707d, MIT, Copyright (c) 2026 cam396),
++ * whose strict look-up of the BAR follows Pectin's drivers/usb/apple_usb_bridge.hpp (MIT, Copyright
++ * (c) 2026 pectin contributors): THIRD_PARTY_LICENSES.md.  Rewritten in C.
++ *
++ * Type 0 headers, no capability, one 32-bit memory BAR of 1 MiB each.  The configurator of
++ * IOPCIFamily sizes and places the BARs in a window of 2 MiB at DTV_PCI_BRIDGE_WINDOW, a bus
++ * address of our own; dtv_pci_bridge_cpu() says which physical address is behind it.  Function i is
++ * controller i wherever its BAR is placed: the configurator may order the two as it likes.
++ */
++
++#ifndef DTV_PCI_BRIDGE_H
++#define DTV_PCI_BRIDGE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++#define DTV_PCI_BRIDGE_FUNCTIONS 2u
++#define DTV_PCI_BRIDGE_WINDOW 0x40000000u
++#define DTV_PCI_BRIDGE_BAR_SIZE 0x00100000u
++#define DTV_PCI_BRIDGE_CFG_BYTES 256u
++
++/* RP1 (docs/hardware/pi5.md; include/dt-bindings/mfd/rp1.h) and the class of an xHCI controller. */
++#define DTV_PCI_BRIDGE_VENDOR 0x1de4u
++#define DTV_PCI_BRIDGE_DEVICE 0x0001u
++#define DTV_PCI_BRIDGE_CLASS_XHCI 0x0c0330u
++
++struct dtv_pci_bridge {
++	uint8_t cfg[DTV_PCI_BRIDGE_FUNCTIONS][DTV_PCI_BRIDGE_CFG_BYTES];
++	uint64_t cpu[DTV_PCI_BRIDGE_FUNCTIONS]; /* the registers of controller i, 1 MiB */
++	bool present[DTV_PCI_BRIDGE_FUNCTIONS]; /* false: the function answers all ones */
++};
++
++/* cpu[i] is the physical address of controller i, or 0 for one that is not handed over. */
++void dtv_pci_bridge_init(struct dtv_pci_bridge *b, const uint64_t cpu[DTV_PCI_BRIDGE_FUNCTIONS]);
++
++/* width is 1, 2 or 4; reg is the offset, extended registers (0x100 and up) read as 0. */
++uint32_t dtv_pci_bridge_read(const struct dtv_pci_bridge *b, uint32_t bus, uint32_t dev,
++			     uint32_t fn, uint32_t reg, uint32_t width);
++void dtv_pci_bridge_write(struct dtv_pci_bridge *b, uint32_t bus, uint32_t dev, uint32_t fn,
++			  uint32_t reg, uint32_t width, uint32_t value);
++
++/*
++ * The physical address behind [bus_addr, bus_addr + len) of function dev; false when the range is
++ * not inside its BAR as it is placed now.
++ */
++bool dtv_pci_bridge_cpu(const struct dtv_pci_bridge *b, uint32_t dev, uint64_t bus_addr,
++			uint64_t len, uint64_t *cpu);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_PCI_BRIDGE_H */
+diff --git a/iokit/Kernel/arm/dtv_usbhost.h b/iokit/Kernel/arm/dtv_usbhost.h
+new file mode 100644
+index 0000000..d9cf6b4
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_usbhost.h
+@@ -0,0 +1,43 @@
++/*
++ * What DtvUSBHost gives of the board's xHCI controllers to our kext's host bridge, on the macOS
++ * route of darwin-pi5: the kernel side of the contract kexts/DtvGraphics/dtv_usbhost.h mirrors (the
++ * kext does not include into the kernel's directory, nor the kernel into the kext's).
++ */
++
++#ifndef DTV_USBHOST_KERNEL_H
++#define DTV_USBHOST_KERNEL_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#if defined(__cplusplus)
++class OSDictionary;
++
++extern "C" {
++
++/* Did the boot ask for Apple's USB stack (dtvusb=apple)?  DtvXHCI leaves the controllers if so. */
++bool dtv_usbhost_selected(void);
++
++/* The bus addresses the bridge may place BARs in.  0, or ENODEV while there is no controller. */
++int dtv_usbhost_window(uint64_t *base, uint64_t *size);
++
++/* Configuration space: reg up to 0xfff, width 1, 2 or 4.  A function that is not ours reads ones. */
++uint32_t dtv_usbhost_cfg_read(uint32_t bus, uint32_t dev, uint32_t fn, uint32_t reg,
++    uint32_t width);
++void dtv_usbhost_cfg_write(uint32_t bus, uint32_t dev, uint32_t fn, uint32_t reg, uint32_t width,
++    uint32_t value);
++
++/* The physical address behind a BAR of a function: 0, or ENODEV when the range is not in one. */
++int dtv_usbhost_cpu(uint32_t dev, uint64_t bus_addr, uint64_t len, uint64_t *cpu);
++
++/*
++ * The properties a function's nub is born with: its interrupt (IOInterruptControllers and
++ * IOInterruptSpecifiers, on a controller of ours) and, when the bus asks for one, its DMA window
++ * (iommu-parent, a DtvDMAWindow).  0 or an errno.
++ */
++int dtv_usbhost_nub(uint32_t dev, OSDictionary *properties);
++
++} /* extern "C" */
++#endif /* __cplusplus */
++
++#endif /* DTV_USBHOST_KERNEL_H */
+diff --git a/iokit/Kernel/arm/dtv_xhci_handoff.c b/iokit/Kernel/arm/dtv_xhci_handoff.c
+new file mode 100644
+index 0000000..4723d7d
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_xhci_handoff.c
+@@ -0,0 +1,119 @@
++/*
++ * See dtv_xhci_handoff.h, for where this comes from.
++ */
++
++#include "dtv_xhci_handoff.h"
++
++#include <stddef.h>
++#include <string.h>
++
++#define XHCI_HCSPARAMS1 0x04u
++#define XHCI_HCCPARAMS1 0x10u
++#define XHCI_DBOFF 0x14u
++#define XHCI_RTSOFF 0x18u
++#define XHCI_HCC1_AC64 (1u << 0)
++
++#define XHCI_USBCMD 0x00u
++#define XHCI_USBSTS 0x04u
++#define XHCI_CMD_RUN (1u << 0)
++#define XHCI_CMD_HCRST (1u << 1)
++#define XHCI_CMD_INTE (1u << 2)
++#define XHCI_CMD_HSEE (1u << 3)
++#define XHCI_CMD_EWE (1u << 10)
++#define XHCI_STS_HCH (1u << 0)
++#define XHCI_STS_CNR (1u << 11)
++
++#define XHCI_IR0 0x20u /* interrupter 0, from the runtime registers */
++#define XHCI_IR_BYTES 0x20u
++#define XHCI_IMAN_IP (1u << 0)
++#define XHCI_IMAN_IE (1u << 1)
++
++#define HALT_STEPS 200u
++#define HALT_STEP_US 100u
++#define RESET_STEPS 500u
++#define RESET_STEP_US 1000u
++
++static uint32_t rd(const struct dtv_xhci_handoff_ops *ops, void *ctx, uint32_t off)
++{
++	return ops->mmio.rd32(ctx, off);
++}
++
++static bool halted_and_ready(uint32_t sts)
++{
++	return sts != 0xffffffffu && (sts & (XHCI_STS_HCH | XHCI_STS_CNR)) == XHCI_STS_HCH;
++}
++
++int dtv_xhci_handoff_run(const struct dtv_xhci_handoff_ops *ops, void *ctx, uint32_t map_bytes,
++			 bool need_ac64, struct dtv_xhci_handoff *out)
++{
++	uint32_t cap, hcs1, cmd, sts, i;
++
++	memset(out, 0, sizeof(*out));
++	cap = rd(ops, ctx, 0u);
++	out->op = cap & 0xffu;
++	out->version = cap >> 16;
++	if (cap == 0xffffffffu || out->op < 0x20u || out->op > 0x80u || out->version == 0u) {
++		return DTV_XHCI_HANDOFF_ENODEV;
++	}
++	hcs1 = rd(ops, ctx, XHCI_HCSPARAMS1);
++	out->ports = hcs1 >> 24;
++	out->interrupters = (hcs1 >> 8) & 0x7ffu;
++	out->ac64 = (rd(ops, ctx, XHCI_HCCPARAMS1) & XHCI_HCC1_AC64) != 0u;
++	out->rt = rd(ops, ctx, XHCI_RTSOFF) & ~0x1fu;
++	out->db = rd(ops, ctx, XHCI_DBOFF) & ~0x3u;
++	if (out->ports == 0u || out->interrupters == 0u || (need_ac64 && !out->ac64) ||
++	    map_bytes < XHCI_IR0 + XHCI_IR_BYTES ||
++	    out->rt > map_bytes - (XHCI_IR0 + XHCI_IR_BYTES)) {
++		return DTV_XHCI_HANDOFF_ENODEV;
++	}
++
++	cmd = rd(ops, ctx, out->op + XHCI_USBCMD);
++	sts = rd(ops, ctx, out->op + XHCI_USBSTS);
++	out->sts_before = sts;
++	out->sts_after = sts;
++	if (cmd == 0xffffffffu || (cmd & XHCI_CMD_HCRST) != 0u || (sts & XHCI_STS_CNR) != 0u) {
++		return DTV_XHCI_HANDOFF_EBUSY;
++	}
++
++	/* 5.4.1: Host Controller Reset is only written to a halted controller. */
++	ops->mmio.wr32(ctx, out->op + XHCI_USBCMD,
++		       cmd & ~(XHCI_CMD_RUN | XHCI_CMD_INTE | XHCI_CMD_HSEE | XHCI_CMD_EWE));
++	for (i = 0u;; i++) {
++		out->sts_after = rd(ops, ctx, out->op + XHCI_USBSTS);
++		if (halted_and_ready(out->sts_after)) {
++			break;
++		}
++		if (i == HALT_STEPS) {
++			return DTV_XHCI_HANDOFF_ETIMEDOUT;
++		}
++		ops->delay_us(ctx, HALT_STEP_US);
++	}
++
++	ops->mmio.wr32(ctx, out->op + XHCI_USBCMD, XHCI_CMD_HCRST);
++	for (i = 0u;; i++) {
++		cmd = rd(ops, ctx, out->op + XHCI_USBCMD);
++		out->sts_after = rd(ops, ctx, out->op + XHCI_USBSTS);
++		if (cmd != 0xffffffffu && (cmd & XHCI_CMD_HCRST) == 0u &&
++		    halted_and_ready(out->sts_after)) {
++			return DTV_XHCI_HANDOFF_OK;
++		}
++		if (i == RESET_STEPS) {
++			return DTV_XHCI_HANDOFF_ETIMEDOUT;
++		}
++		ops->delay_us(ctx, RESET_STEP_US);
++	}
++}
++
++bool dtv_xhci_handoff_pending(const struct dtv_xhci_handoff_ops *ops, void *ctx,
++			      const struct dtv_xhci_handoff *h)
++{
++	uint32_t cmd = rd(ops, ctx, h->op + XHCI_USBCMD);
++	uint32_t iman;
++
++	if (cmd == 0xffffffffu || (cmd & XHCI_CMD_INTE) == 0u) {
++		return false;
++	}
++	iman = rd(ops, ctx, h->rt + XHCI_IR0);
++	return iman != 0xffffffffu &&
++	       (iman & (XHCI_IMAN_IP | XHCI_IMAN_IE)) == (XHCI_IMAN_IP | XHCI_IMAN_IE);
++}
+diff --git a/iokit/Kernel/arm/dtv_xhci_handoff.h b/iokit/Kernel/arm/dtv_xhci_handoff.h
+new file mode 100644
+index 0000000..f8820b1
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_xhci_handoff.h
+@@ -0,0 +1,72 @@
++/*
++ * An xHCI controller the firmware used, made ready for a driver that did not start it, for
++ * darwin-pi5.
++ *
++ * Apple's AppleUSBXHCI resets a controller it finds halted; it cannot stop one that somebody else
++ * left running, and the Raspberry Pi's firmware leaves one of RP1's two so.  So the controller is
++ * halted and reset here first, each wait bounded: one that does not come back is not handed over.
++ *
++ * After Pectin's drivers/usb/xhci_handoff.hpp (MIT, Copyright (c) 2026 pectin contributors), as
++ * Project Malum carries it (malum-kext/xhci_handoff.hpp, 95b707d, MIT, Copyright (c) 2026 cam396):
++ * THIRD_PARTY_LICENSES.md.  Rewritten in C, over the register accessors of dtv_dwc3.h.
++ *
++ * Registers: eXtensible Host Controller Interface for USB, revision 1.1, 5.3 and 5.4.
++ */
++
++#ifndef DTV_XHCI_HANDOFF_H
++#define DTV_XHCI_HANDOFF_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "dtv_dwc3.h"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++
++#define DTV_XHCI_HANDOFF_OK 0
++#define DTV_XHCI_HANDOFF_ENODEV (-19) /* no controller answers, or not one that can be used */
++#define DTV_XHCI_HANDOFF_EBUSY (-16)  /* it is in a reset, or not ready, before we touch it */
++#define DTV_XHCI_HANDOFF_ETIMEDOUT                                                                 \
++	(-60) /* it does not halt, or does not come back from its reset */
++
++struct dtv_xhci_handoff {
++	uint32_t op;	  /* offset of the operational registers */
++	uint32_t rt;	  /* offset of the runtime registers */
++	uint32_t db;	  /* offset of the doorbells */
++	uint32_t version; /* 0x0110 for xHCI 1.1 */
++	uint32_t ports;
++	uint32_t interrupters;
++	uint32_t sts_before; /* USBSTS as the firmware left it */
++	uint32_t sts_after;
++	bool ac64; /* the controller takes 64-bit addresses */
++};
++
++struct dtv_xhci_handoff_ops {
++	struct dtv_dwc3_ops mmio;
++	void (*delay_us)(void *ctx, uint32_t us);
++};
++
++/*
++ * Read the capabilities, halt, reset, and wait until the controller is halted and ready again.
++ * Nothing is written when the capabilities make no sense, when the runtime registers of
++ * interrupter 0 are not within map_bytes, or when need_ac64 is asked and not there.
++ * At most 20 ms to halt and 500 ms to reset, in steps the caller's delay_us() makes.
++ */
++int dtv_xhci_handoff_run(const struct dtv_xhci_handoff_ops *ops, void *ctx, uint32_t map_bytes,
++			 bool need_ac64, struct dtv_xhci_handoff *out);
++
++/*
++ * An event waits in the ring of interrupter 0 and its interrupt was not taken: USBCMD.INTE and
++ * IMAN.IE and IMAN.IP.  AppleUSBXHCI writes IMAN.IP back to 0 and leaves USBSTS.EINT, so IMAN is
++ * the one to read (found by Project Malum).
++ */
++bool dtv_xhci_handoff_pending(const struct dtv_xhci_handoff_ops *ops, void *ctx,
++			      const struct dtv_xhci_handoff *h);
++
++#if defined(__cplusplus)
++}
++#endif
++
++#endif /* DTV_XHCI_HANDOFF_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index a86b089..1a30037 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -82,6 +82,13 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = DtvXHCI;"
+     "   },"
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++    "   {"
++    "     'IOClass'         = DtvUSBHost;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = DtvUSBHost;"
++    "   },"
++#endif
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 34647c4..1bb611a 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -24,6 +24,11 @@ iokit/Kernel/arm/dtv_xhci.c                                    optional iokitcpp
+ iokit/Kernel/arm/dtv_usb_msd.c                                 optional iokitcpp
+ iokit/Kernel/arm/dtv_pcie_ecam.c                               optional iokitcpp
+ iokit/Kernel/arm/dtv_dwc3.c                                    optional iokitcpp
++iokit/Kernel/arm/DtvUSBHost.cpp                                optional iokitcpp
++iokit/Kernel/arm/DtvDMAWindow.cpp                              optional iokitcpp
++iokit/Kernel/arm/dtv_dma_window.c                              optional iokitcpp
++iokit/Kernel/arm/dtv_pci_bridge.c                              optional iokitcpp
++iokit/Kernel/arm/dtv_xhci_handoff.c                            optional iokitcpp
+ iokit/Kernel/arm/dtv_fw_mbox.c                                 optional iokitcpp
+ iokit/Kernel/arm/DtvPlatform.cpp                               optional iokitcpp
+ iokit/Kernel/arm/DtvNVMePCI.cpp                                optional iokitcpp
+diff --git a/pexpert/arm/pe_gicv2.c b/pexpert/arm/pe_gicv2.c
+index 1ea5366..762fe65 100644
+--- a/pexpert/arm/pe_gicv2.c
++++ b/pexpert/arm/pe_gicv2.c
+@@ -89,6 +89,7 @@ enum {
+ 	GICD_IGROUPR    = 0x080,  /* Interrupt Group Registers, 32 interrupts each */
+ 	GICD_ISENABLER  = 0x100,  /* Interrupt Set-Enable Registers, 32 interrupts each */
+ 	GICD_ICENABLER  = 0x180,  /* Interrupt Clear-Enable Registers, 32 interrupts each */
++	GICD_ISPENDR    = 0x200,  /* Interrupt Set-Pending Registers, 32 interrupts each */
+ 	GICD_ICPENDR    = 0x280,  /* Interrupt Clear-Pending Registers, 32 interrupts each */
+ 	GICD_ICACTIVER  = 0x380,  /* Interrupt Clear-Active Registers, 32 interrupts each */
+ 	GICD_IPRIORITYR = 0x400,  /* Interrupt Priority Registers, one byte an interrupt */
+@@ -820,4 +821,14 @@ pe_gicv2_clear_pending(uint32_t intid)
+ 	gicd_write32(GICD_ICPENDR + GIC_INTID_OFFSET(intid, 32), GIC_INTID_BIT(intid, 32));
+ }
+ 
++void
++pe_gicv2_set_pending(uint32_t intid)
++{
++	if (!gicv2_is_spi(intid)) {
++		return;
++	}
++
++	gicd_write32(GICD_ISPENDR + GIC_INTID_OFFSET(intid, 32), GIC_INTID_BIT(intid, 32));
++}
++
+ #endif /* BCM2712 */
+diff --git a/pexpert/pexpert/arm/gicv2.h b/pexpert/pexpert/arm/gicv2.h
+index 699e9e4..e323582 100644
+--- a/pexpert/pexpert/arm/gicv2.h
++++ b/pexpert/pexpert/arm/gicv2.h
+@@ -107,6 +107,13 @@ pe_gicv2_disable(uint32_t intid);
+ void
+ pe_gicv2_clear_pending(uint32_t intid);
+ 
++/*
++ * Make a shared interrupt pending from software (IHI 0048B.b, 4.3.7), as if its device had
++ * asserted it once: for a device whose interrupt does not reach the controller.
++ */
++void
++pe_gicv2_set_pending(uint32_t intid);
++
+ /*
+  * Bring up the part of the controller private to the CPU that runs this: on a
+  * CPU other than the boot one, its timer interrupt, the software-generated
+-- 
+2.52.0
+

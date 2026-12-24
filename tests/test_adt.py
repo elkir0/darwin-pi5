@@ -1079,3 +1079,20 @@ def test_bcm2712_pcie_host_on_the_pi5_only() -> None:
     # QEMU virt has no BCM2712 root complex: the flag is refused there.
     with pytest.raises(ValueError, match="pcie-brcm"):
         build_adt(QEMU_VIRT, brcm_pcie=True)
+
+
+def test_the_apfs_route_says_that_this_board_has_no_system_configuration() -> None:
+    """/chosen/syscfg-v2-data: what libMobileGestalt's parser accepts, with no entry in it."""
+    plain = build_adt(QEMU_VIRT)
+    assert read_prop(plain, "/chosen", "syscfg-v2-data") is None
+    data = read_prop(build_adt(QEMU_VIRT, apfs_route=True), "/chosen", "syscfg-v2-data")
+    assert data is not None and len(data) >= 0x18, "shorter than the header is refused"
+    assert data[:4] == b"gfCS", "the magic 'SCfg', read as a little-endian word"
+    entries = int.from_bytes(data[0x14:0x18], "little")
+    assert entries == 0 and len(data) >= 0x18 + 20 * entries
+
+
+def test_the_kernel_has_a_second_line_of_arguments_only_when_given_one() -> None:
+    assert read_prop(build_adt(QEMU_VIRT), "/chosen", "dtv-kernel-args") is None
+    adt = build_adt(QEMU_VIRT, kernel_args="dtvisa=3 dtvrtc=1")
+    assert read_prop(adt, "/chosen", "dtv-kernel-args") == b"dtvisa=3 dtvrtc=1\0"

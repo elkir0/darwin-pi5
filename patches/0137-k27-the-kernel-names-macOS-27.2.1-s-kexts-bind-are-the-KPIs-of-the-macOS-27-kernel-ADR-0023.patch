@@ -1,8 +1,8 @@
 From bd6e9fc0301f593fcf90ca9802b21aeef14ad54e Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 15 Dec 2026 18:30:45 -0400
-Subject: [PATCH 137/143] k27: the kernel names macOS 27.2.1's kexts bind are
- the KPIs of the macOS 27 kernel (ADR 0023)
+Subject: [PATCH] k27: the kernel names macOS 27.2.1's kexts bind are the KPIs
+ of the macOS 27 kernel (ADR 0023)
 
 Port of the OnePlus Pad 2 Pro port's patch 26/40, "k27: KPIs the macOS 27
 kexts bind to (k27_compat.c)" (yzddmr6/onepluspad-2pro-macos 5c7882b,

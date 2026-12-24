@@ -12,6 +12,9 @@ never in the repository"). No Apple binary is committed (`AGENTS.md`, hard rules
 `tests/test_layout.py` fails on any `.ipsw`, `.dmg` or `.im4p` file under the repository's root,
 ignored or not.
 
+For macOS 27.2.1, the route in use, the installer does all of it: the address, the digests, the keys and the
+extraction are in `tools/installer/media.py` ([the installer factory](installer-factory.md)). What follows is 13.5's.
+
 Where the file is downloaded from, its digests, and the commands that open it and mount its volumes
 are not documented here yet.
 

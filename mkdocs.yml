@@ -43,19 +43,24 @@ nav:
   - Status: status.md
   - Start here:
       - Canonical facts: facts.md
+      - Watching Pectin and Project Malum: neighbours-watch.md
       - Open questions: open-questions.md
       - Security debt: security-debt.md
       - AI handoff: ai-handoff.md
       - Glossary: glossary.md
   - Getting started: getting-started.md
+  - Making a disk (the installer): install.md
   - Building:
       - Building XNU: building-xnu.md
       - The restore image (IPSW): ipsw.md
       - Patch plan: patches.md
+      - The installer factory: installer-factory.md
   - Hardware:
       - Raspberry Pi 5: hardware/pi5.md
+      - Raspberry Pi 5 (8 GB and 16 GB): hardware/pi5-8gb.md
       - Test rig: hardware/test-rig.md
       - The root on a USB SSD: hardware/usb-ssd-root.md
+      - Apple's own USB stack: hardware/usb-apple-stack.md
       - Safety: safety.md
   - Boot flow: boot-flow.md
   - Testing and dev loop: testing.md
@@ -97,6 +102,7 @@ nav:
       - "The APFS pivot: the OnePlus port's security kexts, APFS root and collection (2026-12-15)": research/2026-12-15-pivot-oneplus.md
       - "The APFS pivot: our side (2026-12-15)": research/2026-12-15-pivot-ours.md
       - "The CYW43455 Wi-Fi: the first stage, and the two that follow (2026-12-19)": research/2026-12-19-wifi-cyw43455.md
+      - "The Bluetooth half of the CYW43455: the two that did it, and what macOS asks for (2026-12-24)": research/2026-12-24-bluetooth.md
       - "Apple's applications on the board, the other projects' branches, and the small faults (2026-12-20)": research/2026-12-20-applications-malum-pectin.md
   - Decisions:
       - Index: decisions/README.md
@@ -123,6 +129,7 @@ nav:
       - "0021 — macOS 13.5 to a proof of concept, then a current macOS": decisions/0021-macos-13-5-proof-of-concept-then-a-current-macos.md
       - "0022 — The 13.5 route frozen at its QEMU state; the next route is macOS 27 on xnu-12377, on a branch": decisions/0022-macos-27-on-xnu-12377-on-a-branch.md
       - "0023 — The whole system on APFS, Apple's security kexts, the PAC rewrite after validation": decisions/0023-whole-system-on-apfs-apple-security-pac-after-validation.md
+      - "0024 — An installer factory: a kit without anything of Apple's": decisions/0024-an-installer-factory.md
   - Archive:
       - About the archive: archive/README.md
       - Updating images: archive/updates.md

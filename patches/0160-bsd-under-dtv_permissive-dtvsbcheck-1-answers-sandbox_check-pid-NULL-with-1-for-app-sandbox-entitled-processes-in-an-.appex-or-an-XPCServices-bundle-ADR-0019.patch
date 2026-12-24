@@ -1,7 +1,7 @@
 From 6b3925d533ae91f7b7de5f38ed868220c4dc8336 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 17 Dec 2026 18:32:27 -0400
-Subject: [PATCH 160/161] bsd: under dtv_permissive, dtvsbcheck=1 answers
+Subject: [PATCH] bsd: under dtv_permissive, dtvsbcheck=1 answers
  sandbox_check(pid, NULL) with 1 for app-sandbox entitled processes in an
  .appex or an XPCServices bundle (ADR 0019)
 

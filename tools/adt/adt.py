@@ -197,6 +197,34 @@ BLOB_NAME_MAX = MAX_NAME - 1 - len(BLOB_PROP_PREFIX)  # 22: the NUL and the pref
 MACHINE_UNIQUE_CHIP_ID = bytes.fromhex("d6410a22f39128ad")
 MACHINE_CHIP_ID = 0x7000
 
+# /chosen/syscfg-v2-data: the factory configuration of a Mac (serial numbers, colours), which
+# iBoot reads from the machine's flash.  This board has none, and the absence was dear: AppKit
+# asks each program at its start for the colour of the machine's case, for the accent colour,
+# and libMobileGestalt of 27.2.1 looks for the configuration here, then in the service
+# AppleDiagnosticDataAccess, then WAITS 5 s for the service AppleDiagnosticDataAccessReadOnly
+# before it gives up ("giving up waiting for match"): a window of any application came 6.2 to
+# 7.6 s after its process, whatever was in memory (m27-hw-231, 2026-12-23).  So the tree says
+# what is true, a configuration with no entry: the header its parser checks (sysconfig.c in
+# libMobileGestalt: the magic 'SCfg', a count of entries at offset 20, 20 bytes an entry) and
+# a count of 0.  It names no machine and claims nothing.  With the APFS route only (macOS 27).
+SYSCFG_PROP = "syscfg-v2-data"
+SYSCFG_MAGIC = 0x53436667
+SYSCFG_HEADER_SIZE = 24
+
+
+def empty_syscfg() -> bytes:
+    """A system configuration with no entry: magic, size, room, version, big-endian flag, count."""
+    size = SYSCFG_HEADER_SIZE
+    return b"".join(u32(word) for word in (SYSCFG_MAGIC, size, size, 2, 0, 0))
+
+
+# /chosen/dtv-kernel-args: a second line of boot arguments, for those that only the kernel and
+# its kexts read (pexpert/gen/bootargs.c, dtv_kernel_args()).  /chosen/boot-args is copied to
+# boot_args.CommandLine, which holds 1,023 bytes; this one has no bound but a property's.  An
+# argument of the first line wins over the same one here, and kern.bootargs does not show it.
+KERNEL_ARGS_PROP = "dtv-kernel-args"
+
+
 # /chosen/boot-uuid: the identifier of the boot, a UUID of 36 characters and its NUL, a new one
 # at each boot: the boot loader of a Mac writes it.  XNU's IOGetBootUUID() copies it
 # (iokit/bsddev/IOKitBSDInit.cpp: OSData of at most 37 bytes, NUL included) and sysctl
@@ -254,6 +282,20 @@ PCIE_ECAM_COMPATIBLE = "pci-host-ecam-generic"
 BCM_PCIE_NODE = "pcie2"
 BCM_PCIE_COMPATIBLE = "brcm,bcm2712-pcie"
 
+# The UART the Bluetooth half of the Pi 5's CYW43455 talks H4 on, published under
+# /arm-io/bluetooth only when requested (--bluetooth).  The node has the name Apple's own trees
+# give the UART of their Bluetooth: macOS's bluetoothd looks a service named "bluetooth" up and
+# reads transport-encoding from it before it looks at anything else (FindTransportType, at
+# 0x10016e2dc in the arm64e slice of the host's /usr/sbin/bluetoothd, 27.0.1), and BlueTool reads
+# transport-speed and local-mac-address there (0x1000288e8 and 0x100029100 in its arm64e slice;
+# docs/research/2026-12-24-bluetooth.md).  Apple's own personalities for that name
+# (AppleBluetoothModule, AppleSerialShimUart: IONameMatch "bluetooth") match Apple's classes
+# only, AppleARMIODevice and AppleOnboardSerialSync, of which this tree has none.
+# Every value is the firmware's own: bcm2712-rpi-5-b.dtb, serial@7d50c000 and its child bluetooth.
+BLUETOOTH_NODE = "bluetooth"
+BLUETOOTH_COMPATIBLE = "brcm,bcm43438-bt"  # the firmware's node for the half
+BLUETOOTH_TRANSPORT_UART = 3  # what bluetoothd's own BLTH branch stores for a UART controller
+
 
 @dataclass(frozen=True)
 class BcmPcieHost:
@@ -286,6 +328,36 @@ BCM2712_PCIE = BcmPcieHost(
     mip_msi_addr=0xFF_FFFF_F000,
     mip_spi_base=128,
     mip_spi_count=64,
+)
+
+
+@dataclass(frozen=True)
+class BluetoothUart:
+    """The UART the CYW43455's Bluetooth half talks H4 on, as the firmware's tree gives it.
+
+    ``reg`` is its register block, an offset into ``/arm-io`` and its size: ``serial@7d50c000``,
+    ``reg = <0x7d50c000 0x20>``, a brcm,bcm7271-uart with ``reg-shift = <2>`` and ``reg-io-width
+    = <4>`` (32-bit registers four bytes apart); the SoC's peripherals are the offset the DTS
+    gives from 0x7c000000, as the console's (``uart_reg``) is.  ``spi`` is its interrupt,
+    ``interrupts = <0 276 4>``: a shared interrupt, active at the high level.  ``clock_hz`` is
+    ``clock-frequency = <96000000>``, the clk_sw_baud its divisor counts.  ``bt_on`` is the line
+    of ``shutdown-gpios = <&gio 29 0>`` (BT_ON, active high) and ``speed`` ``max-speed =
+    <3000000>``, the baud the link runs at.
+    """
+
+    reg: tuple[int, int]
+    spi: int
+    clock_hz: int
+    bt_on: int
+    speed: int
+
+
+BCM2712_BLUETOOTH = BluetoothUart(
+    reg=(0x7D50C000 - 0x7C000000, 0x20),
+    spi=276,
+    clock_hz=96_000_000,
+    bt_on=29,
+    speed=3_000_000,
 )
 
 
@@ -405,6 +477,8 @@ class Board:
     host with a generic ECAM (``--pcie-ecam``, whose only user under QEMU is the xHCI
     controller of ``--usb-disk``).  ``brcm_pcie`` is the board's own root complex to RP1,
     published by ``--pcie-brcm``: without it DtvPCIe and DtvXHCI stay off on the Pi 5.
+    ``bluetooth`` is the UART of the Bluetooth half of its Wi-Fi chip, published by
+    ``--bluetooth`` as the node named ``bluetooth`` that macOS's bluetoothd and BlueTool read.
     """
 
     compatible: str
@@ -427,6 +501,7 @@ class Board:
     virtio_mmio: VirtioMmioBank | None = None
     pcie: PcieEcamHost | None = None
     brcm_pcie: BcmPcieHost | None = None
+    bluetooth: BluetoothUart | None = None
 
 
 # Raspberry Pi 5 (BCM2712); addresses: docs/hardware/pi5.md.
@@ -482,6 +557,8 @@ PI5 = Board(
     psci_method="smc",
     # The board's own PCIe: pcie2 to RP1 and its mip0 (BCM2712_PCIE above, --pcie-brcm).
     brcm_pcie=BCM2712_PCIE,
+    # The UART of the Bluetooth half of the CYW43455 (BCM2712_BLUETOOTH above, --bluetooth).
+    bluetooth=BCM2712_BLUETOOTH,
 )
 
 # QEMU ``-M virt,gic-version=2`` (scripts/run-qemu.sh, BOARD=qemu-virt-dtb), from
@@ -865,6 +942,43 @@ def has_brcm_pcie(adt: bytes) -> bool:
     )
 
 
+def bluetooth_uart(adt: bytes) -> BluetoothUart | None:
+    """What ``/arm-io/bluetooth`` says of the UART of the Bluetooth half (``--bluetooth``), or
+    ``None`` without the node."""
+    path = f"/arm-io/{BLUETOOTH_NODE}"
+    reg = read_prop(adt, path, "reg")
+    interrupts = read_prop(adt, path, "interrupts")
+    clock = read_prop(adt, path, "clock-frequency")
+    bt_on = read_prop(adt, path, "dtv-bt-on")
+    speed = read_prop(adt, path, "transport-speed")
+    if (
+        read_prop(adt, path, "compatible") != BLUETOOTH_COMPATIBLE.encode() + b"\0"
+        or reg is None
+        or len(reg) != 16
+        or interrupts is None
+        or len(interrupts) != 12
+        or clock is None
+        or len(clock) != 4
+        or bt_on is None
+        or len(bt_on) != 4
+        or speed is None
+        or len(speed) != 4
+    ):
+        return None
+    return BluetoothUart(
+        reg=struct.unpack("<QQ", reg),
+        spi=struct.unpack("<I", interrupts[4:8])[0],
+        clock_hz=struct.unpack("<I", clock)[0],
+        bt_on=struct.unpack("<I", bt_on)[0],
+        speed=struct.unpack("<I", speed)[0],
+    )
+
+
+def has_bluetooth(adt: bytes) -> bool:
+    """Whether ``/arm-io/bluetooth`` carries the UART of the Bluetooth half (``--bluetooth``)."""
+    return bluetooth_uart(adt) is not None
+
+
 def build_adt(
     board: Board,
     dram_base: int = 0x03000000,
@@ -876,6 +990,7 @@ def build_adt(
     no_effaceable_storage: bool = False,
     machine_identifier: bool = False,
     sleep_disabled: bool = False,
+    kernel_args: str = "",
     max_vnodes: int | None = None,
     utc_time: int | None = None,
     boot_uuid: str | None = None,
@@ -888,6 +1003,7 @@ def build_adt(
     virtio_mmio: bool = False,
     pcie_ecam: bool = False,
     brcm_pcie: bool = False,
+    bluetooth: bool = False,
     blobs: Sequence[tuple[str, bytes]] = (),
 ) -> bytes:
     """Build the device tree of a ``board`` for XNU.
@@ -970,6 +1086,17 @@ def build_adt(
     and no USB disk is ever found (the smoke run of 2026-12-18, HIL_JOURNAL.md). It is only
     for a board whose ``Board`` carries one, and leaves the tree as before without it.
 
+    ``bluetooth`` adds ``/arm-io/bluetooth``, the UART of the Bluetooth half of the Pi 5's
+    CYW43455 (BCM2712_BLUETOOTH): its registers and interrupt as the console's, its clock, the
+    line of BT_ON, and two properties of macOS's own trees, ``transport-encoding`` (3: a UART
+    controller, what bluetoothd's FindTransportType takes from the node before it looks at
+    anything else) and ``transport-speed`` (the baud of the link, which BlueTool reads).  The
+    node is named as Apple's name the UART of their Bluetooth, which is how those two programs
+    find it; the driver itself is matched on IOResources and holds the same facts as constants,
+    which tests/test_bt.py checks against this node.  The address the chip takes is the board's,
+    known only at run time: the driver publishes it as ``local-mac-address`` on the nub.
+    Only for a board whose ``Board`` carries the UART; the tree is as before without it.
+
     ``blobs`` adds ``/chosen/dtv,blob-<name>`` for each ``(name, bytes)``: a blob the payload
     carries for a driver (BLOB_PROP_PREFIX), the bytes as they are. A name that is not 1 to 22
     characters among letters, digits, ``.``, ``_`` and ``-``, an empty blob, one over 31 bits or
@@ -1012,6 +1139,8 @@ def build_adt(
         raise ValueError("pcie-ecam is only supported on boards with a PCIe host with an ECAM")
     if brcm_pcie and board.brcm_pcie is None:
         raise ValueError("pcie-brcm is only supported on boards with the BCM2712 PCIe2 host")
+    if bluetooth and board.bluetooth is None:
+        raise ValueError("bluetooth is only supported on boards with the CYW43455's UART")
 
     root = Node("device-tree")
     root.prop("compatible", board.compatible)
@@ -1070,6 +1199,8 @@ def build_adt(
             manifest.prop(f"Unused{kind}Property{index}", bytes(size))
     for name, value in MANIFEST_PROPERTIES_OF_OURS:
         manifest.prop(name, value)
+    if kernel_args:
+        chosen.prop(KERNEL_ARGS_PROP, kernel_args.encode("ascii") + b"\0")
     # XNU's early random wants a non-zero seed; the bootloader replaces this.
     chosen.prop("random-seed", bytes([0xA5]) * 256)
     if utc_time is not None:
@@ -1091,6 +1222,7 @@ def build_adt(
         chosen.prop(OWNER_PREBOOT_UUID_PROP, owner_preboot_data)
     if apfs_route:
         chosen.prop(BOOT_MANIFEST_HASH_PROP, bytes(BOOT_MANIFEST_HASH_LEN))
+        chosen.prop(SYSCFG_PROP, empty_syscfg())
     memory_map = chosen.child("memory-map")
     if ramdisk is not None:
         base, size = ramdisk
@@ -1239,6 +1371,34 @@ def build_adt(
         pcie2.prop("mip-spi-base", u32(host.mip_spi_base))
         pcie2.prop("mip-spi-count", u32(host.mip_spi_count))
 
+    # The UART of the Bluetooth half of the CYW43455, named as Apple's trees name theirs
+    # (BLUETOOTH_NODE): what bluetoothd and BlueTool look for by that name.  Each property:
+    #   compatible          the firmware's own node for the half, that a tool may find it;
+    #   reg                 the UART's registers, an offset into /arm-io and its size: the
+    #                       node is the UART, as Apple's is (its AppleSerialShimUart makes an
+    #                       AppleOnboardSerialSync of it named bluetooth);
+    #   interrupt-parent,   the GIC's phandle (2, as every shared interrupt of this tree) and
+    #   interrupts          the UART's, SPI 276, level high: as the console's;
+    #   clock-frequency     the clk_sw_baud of 96 MHz its divisor counts;
+    #   dtv-bt-on           the GPIO line of BT_ON, which the driver's power cycle drives;
+    #   transport-speed     the baud of the link, which BlueTool reads (DeviceTree speed);
+    #   transport-encoding  3, a UART controller: what bluetoothd's FindTransportType takes
+    #                       from a service named bluetooth before it looks at anything else.
+    # The driver (DtvBluetooth) holds the same facts as constants; tests/test_bt.py keeps the
+    # two equal.
+    if bluetooth:
+        assert board.bluetooth is not None
+        uart = board.bluetooth
+        node = arm_io.child(BLUETOOTH_NODE)
+        node.prop("compatible", BLUETOOTH_COMPATIBLE)
+        node.prop("reg", u64(uart.reg[0]) + u64(uart.reg[1]))
+        node.prop("interrupt-parent", u32(2))
+        node.prop("interrupts", u32(0) + u32(uart.spi) + u32(4))
+        node.prop("clock-frequency", u32(uart.clock_hz))
+        node.prop("dtv-bt-on", u32(uart.bt_on))
+        node.prop("transport-speed", u32(uart.speed))
+        node.prop("transport-encoding", u32(BLUETOOTH_TRANSPORT_UART))
+
     if virtio_mmio:
         assert board.virtio_mmio is not None
         bank = board.virtio_mmio
@@ -1332,6 +1492,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="add /arm-io/pcie2, the BCM2712 PCIe2 root complex to RP1 (Pi 5: DtvPCIe)",
     )
+    parser.add_argument(
+        "--bluetooth",
+        action="store_true",
+        help="add /arm-io/bluetooth, the UART of the CYW43455's Bluetooth half as macOS's "
+        "bluetoothd and BlueTool look it up (Pi 5)",
+    )
     parser.add_argument("--timebase", type=lambda x: int(x, 0), default=None)
     args = parser.parse_args(argv)
 
@@ -1364,6 +1530,7 @@ def main(argv: list[str] | None = None) -> int:
         virtio_mmio=args.virtio_mmio,
         pcie_ecam=args.pcie_ecam,
         brcm_pcie=args.pcie_brcm,
+        bluetooth=args.bluetooth,
     )
     out = args.out if args.out is not None else Path(f"build/{args.board}.adt")
     out.parent.mkdir(parents=True, exist_ok=True)

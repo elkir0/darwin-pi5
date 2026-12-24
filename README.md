@@ -28,7 +28,7 @@ If you know of an earlier one, open an issue and this sentence will change.
 Apple has not published macOS 27's kernel source. The newest tag is `xnu-12377.121.6`, the macOS 26 generation.
 This repository makes that kernel run macOS 27's userland on a board Apple never supported:
 
-- **218 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
+- **226 patches**, one change each, applied with `git am` to Apple's tag. No fork, no binary: [`patches/`](patches/),
   explained in [`docs/patches.md`](docs/patches.md).
 - **A board configuration for the BCM2712**: GIC-400, the architectural timer, PL011, PCIe and the RP1, USB (xHCI), SD card,
   four cores by PSCI.
@@ -39,17 +39,17 @@ This repository makes that kernel run macOS 27's userland on a board Apple never
 
 Because it is source, you can read it, change it, add a `printf` and rebuild it in a couple of minutes on a Mac.
 
-## Where it stands (23 December 2026, afternoon)
+## Where it stands (24 December 2026)
 
 | | On a real Pi 5 (4 GB) |
 |---|---|
-| Boot to the desktop from a USB SSD | works, about 4 minutes, with one boot profile for daily use ([`docs/boot-profiles.md`](docs/boot-profiles.md)) |
+| Boot to the desktop from a USB SSD | works; by the bench's network the kernel starts 37 s after the power and shows its first picture 13 s later, the desktop answers after some 80 s; one boot profile for daily use ([`docs/boot-profiles.md`](docs/boot-profiles.md)) |
 | Wallpaper, windows, text, shadows, Dock, glass | works, drawn by the GPU |
 | Clock and Control Center in the menu bar, icons of folders and disks | works |
 | Four cores | works |
-| USB keyboard and mouse | works |
-| Speed | the cores run at 1,500 to 2,400 MHz following the load (the firmware's minimum before 20 December); a moved window changes 47 to 54 times a second, over the bare desktop or over a Finder window; at rest the processor is 85 to 95 % idle |
-| Ethernet | works, kept to the local network by a guard of ours |
+| USB | a disk, a keyboard and a mouse on our own small stack, in the everyday profile; with `dtvusb=apple` **Apple's own USB stack** drives the board, for whatever macOS has a driver for: the whole desktop ran on it, disk included; hubs and other devices are still to be plugged |
+| Speed | an application already in memory opens in 1.1 to 2.5 s, from the disk in 3.5 to 5 s, Safari in 2 and 7 to 10; a moved window changes 57 times a second; the root disk is read at 299 MB/s; the cores run at 1,500 to 2,400 MHz following the load |
+| Ethernet | works; a guard of ours refuses Apple's servers, and with `dtvnet_open=0` all but the local network |
 | Restart and Shut Down | restart the board, and turn it off |
 | Fan, power button, real-time clock | works; the clock is read, and written at a limited rate (the write was never tried on the board) |
 | Wi-Fi | hears the networks of both bands; **joining one is tested only against a fake card** |
@@ -58,12 +58,15 @@ Because it is source, you can read it, change it, add a `printf` and rebuild it 
 | Sensors, `diskutil`, speech voices | temperature and fan speed where macOS looks for them; disks are listed and mounted |
 | Apple's applications | Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor open and draw; Maps draws, without maps; QuickTime Player shows a movie it is given; Preview shows a PNG and a HEIC; OpenGL draws in a window on the GPU: Grapher shows its 3D and 2D documents, the heaviest tried at 4.3 images a second; SceneKit and SpriteKit draw, Music opens; the desktop's widgets and the icons that macOS composes anew are right |
 | Films | HEVC is decoded by the Pi's own decoder, for every program that plays through VideoToolbox, Safari and QuickTime Player included: 368 images a second in 1920x1080, 85 in 3840x2160, each the same as the software decoder's; of a film at 60 images a second in Safari, 47 to 49 are seen; other formats are decoded by the processor |
-| The web | **works in part, and browsing freely is not safe**: Safari reaches only the sites of a list, through a relay ([`docs/web-access.md`](docs/web-access.md)); a canvas animates at 60 images a second, JavaScript's floats and sorting take about 250 ms on our test page; whole-number arithmetic is slow, twice as fast as it was (one instruction the Pi's processor lacks, computed by the kernel); WebGL 1 and 2 draw, a simple animation at 58 images a second, and at 49 to 50 beside long compute jobs; a CSS animation of 24 boxes runs at 43 to 45 from a new Safari, translucent boxes at 21 to 23 (about 6 before); the first second is slow, while shaders compile ([`ROADMAP.md`](ROADMAP.md)) |
+| The web | every public site opens in Safari, but Apple's, whose servers are refused ([`docs/web-access.md`](docs/web-access.md)); tried through the bench's relay, not on a home router yet; **the everyday profile has no Sandbox around it, the strict one has**. CSS and canvas animate at 58 to 60 images a second; JavaScript's floats and sorting take about 250 ms on our test page, whole-number arithmetic is slow (one instruction the Pi's processor lacks, computed by the kernel); WebGL 1 and 2 draw, at 58 images a second |
 | Resolutions | 1920x1080, and five smaller sizes down to 1024x768, scaled by the display hardware; the one chosen in a session is kept over a restart (changed by a program; System Settings not tried) |
 | A television that crops its edges | macOS's Underscan slider shrinks the desktop, and its value is kept over a restart; the picture is a little soft from a move of the slider to the next restart (tried on a capture dongle, not on a television yet) |
 | A Mac's security | **on request, not the everyday profile yet**: with Apple's six security modules, Sandbox and AMFI among them, and System Integrity Protection on, the session opens, Safari opens, WebKit runs in its sandbox and the GPU draws WebGL at 57 images a second; 45 minutes of applications and WebGL went without a crash; 56 of the 59 checks of [`tools/bench/secparity`](tools/bench/secparity/README.md) give what a Mac gives ([what is still missing](docs/security-debt.md)) |
 | Metal features | heaps, texture views with a swizzle, and 4x MSAA (offered only to programs named at boot); compute grids of any size, barriers in partial groups included; a long compute job runs in slices, so the desktop keeps moving; groups of more than 256 threads are refused |
-| Sound, Bluetooth, App Store, Apple ID | apps play on HDMI, 48 kHz stereo, when the screen says it has sound, and the volume acts (recorded by a capture dongle, not tried on a television yet); the rest not there |
+| Bluetooth | macOS's own is on, with its switch in System Settings, and finds devices; **none was paired yet**; the chip's firmware is Raspberry Pi OS's, to be given by you |
+| Sound | apps play on HDMI, 48 kHz stereo, when the screen says it has sound, and the volume acts (recorded by a capture dongle, not tried on a television yet) |
+| A Raspberry Pi 5 with 8 or 16 GB | prepared by reading and by tests on a computer, **never started on one** ([`docs/hardware/pi5-8gb.md`](docs/hardware/pi5-8gb.md)) |
+| App Store, Apple ID | not there |
 
 The drivers for the board's devices are recent, each behind a boot argument that is off by default
 ([`kexts/README.md`](kexts/README.md)), and they have run on one board only. Boots last hours, not days: on 22 December, rounds of six applications, Safari, WebGL and sound ran for 8 h 30 without a crash or a GPU fault.
@@ -93,12 +96,12 @@ Raspberry Pi 5 firmware
 |---|---|
 | [`patches/`](patches/) | the kernel: the series on Apple's XNU |
 | [`bootloader/`](bootloader/) | the bare-metal loader |
-| [`kexts/`](kexts/) | our drivers: display, HEVC decoder, USB disk and input, Ethernet, Wi-Fi, NVMe, fan, power button, sensors |
+| [`kexts/`](kexts/) | our drivers: display, HEVC decoder, USB disk and input, Ethernet, Wi-Fi, Bluetooth, NVMe, fan, power button, sensors |
 | [`tools/gpu/`](tools/gpu/) | Metal plug-in, AIR to NIR compiler, Mesa patches, a dry run of the GPU on a Mac |
 | [`tools/`](tools/) | device tree, prelinker, PAC rewriter, root image, trust cache |
 | [`docs/`](docs/) | facts with their sources, open questions, decisions, research notes |
 | [`hil_tools/`](hil_tools/) | the bench: power, serial console, HDMI captures |
-| [`tests/`](tests/) | about 3,800 tests that run without a board |
+| [`tests/`](tests/) | about 4,000 tests that run without a board |
 
 ## Try it
 
@@ -114,8 +117,11 @@ make loader BOARD=pi5
 ```
 
 [`docs/building-xnu.md`](docs/building-xnu.md) has the kernel build.
-**There is no installer, and no image to download.** Making the whole macOS disk takes your own restore image and the
-recipe of [`configs/macos-27/lab/README.md`](configs/macos-27/lab/README.md), which is a lab notebook more than a guide.
+**There is no image to download, and no installer to download yet.** The repository can make an installer kit
+(`make installer`, [the factory](docs/installer-factory.md)): from your own restore image and on your own Mac, it makes a disk
+meant to start a Pi 5 alone ([the guide](docs/install.md)). Such a disk passes Apple's file system checks and reaches the login
+window under QEMU; none has started a Pi yet, so no kit is published. The lab's own disk is made by hand, by the notes of
+[`configs/macos-27/lab/README.md`](configs/macos-27/lab/README.md).
 
 ## Other projects, and what this one owes them
 

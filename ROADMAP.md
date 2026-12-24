@@ -75,7 +75,7 @@ integers are slow (3,357 ms with `dtvjscvt_fast=1`, `m27-hw-92`) and WebGL draws
 | A FAT or exFAT key | `diskutil` offers both; never tried | S |
 | Sound on HDMI | **Works**, behind `dtvhdmiaudio=3` (`DtvHdmiAudio`, after Pectin `drivers/audio/`, and the Core Audio plug-in `tools/audio/hdmi`, `m27-hw-101`): a 1 kHz tone played by `afplay` is recorded whole by the PiKVM's capture dongle, -23.0 dBFS RMS as expected, with Chess open too. The DMA plays it, once given this stepping's request line, 13: 47,975 frames a second, none lost, about 5 ms of processor a second; the volume and the mute act (`m27-hw-109`). Left: an endurance with sound, a real television | M |
 | Apple's own USB stack on RP1 | every class of device at once, as Malum and Pectin run it | L |
-| The macOS Wi-Fi menu, then Bluetooth | today a root tool, and no Bluetooth | L each |
+| The macOS Wi-Fi menu | today a root tool. **Bluetooth is done** in macOS's own settings (`dtvbt=1`, `m27-hw-237`): devices are still to be paired by hand | L |
 | Small properties | **Done** (`DtvSysInfo` and `IOPrimaryInterface`, `m27-hw-65`, `m27-hw-66`). `IOPrimaryInterface` reads Yes on `en0`; `DtvSysInfo` (`dtvsysinfo=1`) publishes `effective-production-status-ap`, the memory's maker (Micron, JEDEC `0xff`), the firmware's version, and `cluster-type` / `p-core-count` on the live registry (`cluster-type` does not change System Information, which reads `hw.perflevel0.name`) | Done |
 
 ## 6. The kernel

@@ -1,7 +1,7 @@
 From d9ca6fb6006d737bbad206436c16f7e08a40f431 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 18:27:59 -0400
-Subject: [PATCH 149/157] security: mac_dtv_amfi.c stands down under bit 8 of
+Subject: [PATCH] security: mac_dtv_amfi.c stands down under bit 8 of
  dtvapplesec=, so Apple's AppleMobileFileIntegrity can register its policy
  named "AMFI" (ADR 0023)
 

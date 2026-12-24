@@ -5,7 +5,8 @@
  * gives the core what DtvPlatform.h promises and owns its thread:
  *
  *   - the four register windows, mapped with dtv_platform_map (Device-nGnRE: the host's
- *     registers, its configuration block, the pin controller and the GPIO controller);
+ *     registers, its configuration block, the pin controller and the GPIO controller), the last
+ *     two's words changed under the lock the Bluetooth driver shares (DtvRadioPins.h);
  *   - the card's interrupt, DAT1 on GIC SPI 274 through dtv_platform_spi_irq, level-triggered:
  *     the kernel masks the line before the handler runs, and the core unmasks it once it has
  *     drained the card (dtv_platform_spi_unmask), so a level never storms; under it a 100 ms
@@ -35,6 +36,7 @@
  * empty (ADR 0020).
  */
 #include "DtvPlatform.h"
+#include "DtvRadioPins.h"
 #include "DtvWiFiInterface.h"
 #include "DtvWiFiUserClient.h"
 #include "dtv_cyw43455.h"
@@ -106,6 +108,8 @@ class DtvWiFi : public IOService
 	static void opLock(void *ctx);
 	static void opUnlock(void *ctx);
 	static int opRandomBytes(void *ctx, uint8_t *out, uint32_t n);
+	static void opSharedLock(void *ctx);
+	static void opSharedUnlock(void *ctx);
 
       public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -329,6 +333,24 @@ DtvWiFi::opRandomBytes(void *ctx, uint8_t *out, uint32_t n)
 	return 0;
 }
 
+/*
+ * The lock of the GPIO and pin-controller words, shared with the Bluetooth driver
+ * (DtvRadioPins.h).  The core takes it around each read-modify-write of the two blocks, where
+ * BT_ON and WL_ON are two bits of a word; when the kext's lock could not be made the ops are
+ * no-ops, and the Wi-Fi driver is then as alone as it was.
+ */
+void DtvWiFi::opSharedLock(void *ctx)
+{
+	(void)ctx;
+	dtv_radio_pins_lock();
+}
+
+void DtvWiFi::opSharedUnlock(void *ctx)
+{
+	(void)ctx;
+	dtv_radio_pins_unlock();
+}
+
 /* ---- The thread and the interrupt ----------------------------------------------------------- */
 
 void
@@ -504,6 +526,7 @@ DtvWiFi::start(IOService *provider)
 		opMap,   opRd32, opWr32,      opRd16,     opWr16,     opIrqArm, opIrqMask,
 		opIrqUnmask, opIrqDisarm, opSleepUs, opNowUs, opBlob, opBoardRevision, opBoardMac,
 		opLog,   opWaitIrq,   opLock,     opUnlock,   opRandomBytes,
+		opSharedLock, opSharedUnlock,
 	};
 	if (dtv_cyw43455_init(fCore, &ops, this, fRx, fTx, fGlom, fChunk, fData) != DTV_CYW43455_OK) {
 		IOLog("dtv cyw43455: the core's buffers were refused\n");

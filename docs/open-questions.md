@@ -2331,3 +2331,12 @@ history; it is how the next agent knows what was already tried.
   second word was another thread's. Mesa patch 0026 keeps the switch out. The icons composed anew did not share the cause:
   they had two of their own, strips that were not cut at an index of all ones and a surface whose caches the kernel did
   not maintain (patch 0226); they are right since `m27-hw-161`.
+
+## Bluetooth on the macOS 27 route (2026-12-24)
+
+| ID | Question | Why it matters | How to answer |
+|---|---|---|---|
+| Q102 | Are the C0 pin tables of the Bluetooth UART right (mux register 3, RTS as function 3, pad register 9)? | The bench's board is a D0; a C0 board with the wrong table would put the UART's lines nowhere | On a Pi 5 rev 1.0 (a C0): `dtvbt=1`, and `dtv-btprobe` answered in 10 s |
+| Q103 | **Answered in part (`m27-hw-235`): a FIFO of 32 bytes, driven by its interrupt.** What does the UART of the bench answer: the FIFO's depth (64, 32 or 16), the automatic flow control's slack after RTS drops, the interrupt on GIC SPI 276? | The driver measures the depth and takes the interrupt at start; a chip that ignores RTS longer than the FIFO's slack loses bytes, and a line that never fires makes the thread poll | `dtvbt=1`: the line `UARTA at 107d50c000, FIFO N bytes` and `driven by its interrupt` or `polled`; then a 200,000-byte transfer (`ioreg -r -n BLTH -l`: `DtvBtStats`, `overruns`) |
+| Q104 | **Answered: only as a root of the closure (`m27-hw-236`, `-237`).** Is `IOBluetoothFamily` started in our image, so that bluetoothd gets its heart beat? | bluetoothd waits for `IOBluetoothHCIController`; without it the menu stays off however good the port | `ioreg -l -w0 \| grep IOBluetoothHCIController`; if nothing, add `com.apple.iokit.IOBluetoothFamily` to the closure's roots (it needs `IOUSBHostFamily` and `IOReportFamily`) |
+| Q105 | Which address does the Pi's own firmware give Bluetooth (`local-bd-address` of its tree), beside the one the driver derives (the Ethernet port's, plus two)? | The two systems on one board should agree on who the Pi is, for the pairings | Boot Raspberry Pi OS once: `hciconfig -a` or `bluetoothctl show`; compare with `ioreg -r -n bluetooth -l` under ours |

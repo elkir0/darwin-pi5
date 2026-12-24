@@ -1,8 +1,8 @@
 From a53764a8c570b27aab9e476afe8f690d0c3f0fd9 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 18:27:59 -0400
-Subject: [PATCH 151/157] security: under dtv_permissive, the rootless check of
- class KernelExtensionManagement answers trusted for a path under
+Subject: [PATCH] security: under dtv_permissive, the rootless check of class
+ KernelExtensionManagement answers trusted for a path under
  /Library/GPUBundles (ADR 0019)
 
 Metal of macOS 27.2.1 finds its plug-in through the IOAccelerator's

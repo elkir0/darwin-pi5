@@ -14,6 +14,7 @@ CC := $(CROSS_COMPILE)gcc
 OBJCOPY := $(CROSS_COMPILE)objcopy
 
 BOARD ?= pi5
+PAYLOAD_CAP ?= 0x04000000
 
 ifeq ($(BOARD),qemu-raspi4b)
 BOARD_DEFINE := -DBOARD_QEMU_RASPI4B
@@ -36,11 +37,12 @@ IMG := $(BUILD)/loader8.img
 # array-bounds stays a warning: GCC sees name_equal() (src/adt.c) read past a literal it has already left
 CFLAGS := -std=c11 -O2 -g -Wall -Wextra -Werror -Wno-error=array-bounds -ffreestanding \
           -fno-stack-protector -fno-pic -fno-pie -mgeneral-regs-only -mstrict-align \
-          -DLOAD_ADDR=$(LOAD_ADDR)UL $(BOARD_DEFINE) -Iinclude
-LDFLAGS := -T linker.ld -nostdlib -nostartfiles -Wl,--build-id=none \
+          -DLOAD_ADDR=$(LOAD_ADDR)UL -DPAYLOAD_MAX_SIZE=$(PAYLOAD_CAP)u $(BOARD_DEFINE) -Iinclude
+LDFLAGS := -T linker.ld -nostdlib -Wl,--build-id=none \
            -Wl,--no-warn-rwx-segments -Wl,--defsym=LOAD_ADDR=$(LOAD_ADDR)
 
-SRCS := src/start.S src/main.c src/adt.c src/boot.c src/counter.c src/entropy.c src/fdt.c src/pl011.c src/payload.c
+SRCS := src/start.S src/main.c src/adt.c src/boot.c src/counter.c src/entropy.c src/fdt.c \
+        src/lz4.c src/mmu.c src/pl011.c src/payload.c
 OBJS := $(patsubst src/%,$(BUILD)/%.o,$(SRCS))
 HEADERS := $(wildcard include/*.h)
 

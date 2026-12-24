@@ -9,7 +9,11 @@ from pathlib import Path
 import pytest
 
 from tools.adt.adt import (
+    BCM2712_BLUETOOTH,
     BLOB_LENGTH_MAX,
+    BLUETOOTH_COMPATIBLE,
+    BLUETOOTH_TRANSPORT_UART,
+    BOARDS,
     MACHINE_CHIP_ID,
     MACHINE_UNIQUE_CHIP_ID,
     QEMU_VIRT,
@@ -19,10 +23,12 @@ from tools.adt.adt import (
     blob_names,
     blob_prop_name,
     blob_value,
+    bluetooth_uart,
     boot_utc,
     boot_uuid,
     boot_uuid_bytes,
     build_adt,
+    has_bluetooth,
     has_boot_manifest_hash,
     has_brcm_pcie,
     has_machine_identifier,
@@ -36,6 +42,16 @@ from tools.adt.adt import (
     trust_cache_range,
     u32,
     u64,
+)
+from tools.payload.lz4 import (
+    CONTAINER_HEADER_SIZE,
+    CONTAINER_MAGIC,
+    CONTAINER_MAX_RAW_SIZE,
+    PAYLOAD_CAP_DEFAULT,
+    ContainerHeader,
+    compute_container_crc,
+    pack_container,
+    unpack_container,
 )
 from tools.payload.payload import (
     BOOT_LINE_LENGTH,
@@ -1021,6 +1037,102 @@ def test_pack_pcie_brcm_writes_the_board_pcie_host(
     assert not bad.exists()
 
 
+def test_bluetooth_needs_the_adt_built_here() -> None:
+    image, _, _ = make_macho()
+    with pytest.raises(ValueError, match="--bluetooth"):
+        build_payload(image, adt=bytes(4096), bluetooth=True)
+
+
+def test_bluetooth_node_says_what_the_firmware_s_tree_says() -> None:
+    """/arm-io/bluetooth: the UART of the CYW43455's Bluetooth half as bcm2712-rpi-5-b.dtb gives
+    serial@7d50c000 and its child bluetooth, and the two properties macOS reads."""
+    adt = build_adt(BOARDS["pi5"], bluetooth=True)
+    path = "/arm-io/bluetooth"
+
+    # the firmware's own name for the half: how a tool finds the node
+    assert read_prop(adt, path, "compatible") == BLUETOOTH_COMPATIBLE.encode() + b"\0"
+    # serial@7d50c000: reg = <0x7d50c000 0x20>, an offset into /arm-io as the console's is
+    assert read_prop(adt, path, "reg") == u64(0x150C000) + u64(0x20)
+    assert read_prop(adt, "/arm-io", "ranges")[8:16] == u64(0x107C000000)
+    assert read_prop(adt, path, "interrupt-parent") == read_prop(
+        adt, "/arm-io/uart0", "interrupt-parent"
+    )
+    # interrupts = <0 276 4>: a shared interrupt, active at the high level
+    assert read_prop(adt, path, "interrupts") == u32(0) + u32(276) + u32(4)
+    # clock-frequency = <96000000>, the clk_sw_baud of the firmware's tree
+    assert read_prop(adt, path, "clock-frequency") == u32(96_000_000)
+    # shutdown-gpios = <&gio 29 0>: BT_ON, active high
+    assert read_prop(adt, path, "dtv-bt-on") == u32(29)
+    # max-speed = <3000000>, and what bluetoothd takes first: a UART controller
+    assert read_prop(adt, path, "transport-speed") == u32(3_000_000)
+    assert read_prop(adt, path, "transport-encoding") == u32(BLUETOOTH_TRANSPORT_UART)
+    assert bluetooth_uart(adt) == BCM2712_BLUETOOTH
+    # the address is the board's, known at run time: the driver publishes it on the nub
+    assert read_prop(adt, path, "local-mac-address") is None
+
+
+def test_bluetooth_reaches_the_adt_and_the_info_text() -> None:
+    """/arm-io/bluetooth: only when asked; and only the Pi 5 has the UART."""
+    image, _, _ = make_macho()
+    plain, _ = build_payload(image, board="pi5")
+    asked, _ = build_payload(image, board="pi5", bluetooth=True)
+
+    _, _, plain_adt, _ = parse_payload(plain)
+    _, _, asked_adt, _ = parse_payload(asked)
+    assert not has_bluetooth(plain_adt)
+    assert read_prop(plain_adt, "/arm-io/bluetooth", "compatible") is None
+
+    assert has_bluetooth(asked_adt)
+    assert bluetooth_uart(asked_adt) == BCM2712_BLUETOOTH
+
+    assert "bluetooth" not in info_text(plain)
+    assert (
+        "arm-io:     bluetooth: the CYW43455's UART at 0x150c000+0x20, SPI 276, 96000000 Hz, "
+        "BT_ON gpio29, transport UART at 3000000 baud" in info_text(asked)
+    )
+
+    with pytest.raises(ValueError, match="bluetooth"):
+        build_payload(image, board="virt", bluetooth=True)
+
+
+def test_pack_command_carries_bluetooth(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    image, _, _ = make_macho()
+    kernel = tmp_path / "kernel"
+    kernel.write_bytes(image)
+    plain = tmp_path / "plain.bin"
+    asked = tmp_path / "asked.bin"
+
+    assert main(["pack", "--kernel", str(kernel), "--out", str(plain)]) == 0
+    assert main(["pack", "--kernel", str(kernel), "--out", str(asked), "--bluetooth"]) == 0
+
+    assert "bluetooth" not in info_text(plain.read_bytes())
+    assert "transport UART at 3000000 baud" in info_text(asked.read_bytes())
+    assert (
+        main(
+            [
+                "pack",
+                "--kernel",
+                str(kernel),
+                "--out",
+                str(tmp_path / "q.bin"),
+                "--board",
+                "virt",
+                "--bluetooth",
+            ]
+        )
+        == 1
+    )
+
+    # QEMU virt has no CYW43455: the flag is refused there, and nothing is written.
+    bad = tmp_path / "virt-bad.bin"
+    assert (
+        main(["pack", "--kernel", str(kernel), "--out", str(bad), "--board", "virt", "--bluetooth"])
+        == 1
+    )
+    assert "bluetooth" in capsys.readouterr().err
+    assert not bad.exists()
+
+
 def test_the_command_line_has_the_kernels_room() -> None:
     """One length in three places: the kernel's structure, the loader's and the packer's."""
     sources = [ROOT / "bootloader" / "include" / "boot_args.h"]
@@ -1239,3 +1351,154 @@ def test_the_loader_walks_a_tree_with_a_blob(tmp_path: Path) -> None:
         errors="replace"
     )
     assert "ok: the loader's walker reads a 702471-byte property" in ran.stdout.decode()
+
+
+def test_lz4_container_roundtrip_and_parse_payload() -> None:
+    """DTVPLZ41 wraps DTVPLD01, round-trips via both lz4 HC and pure-Python fallback,
+    and parse_payload() / info_text() decode it transparently."""
+    image, _, _ = make_macho()
+    # Pad kernel with compressible zeros plus incompressible random bytes across multiple blocks.
+    raw_blob, raw_header = build_payload(
+        image,
+        board="virt",
+        blobs=[("pad", b"\x00" * 65536 + bytes((i * 197 + 31) & 0xFF for i in range(4096)))],
+    )
+
+    for pure in (False, True):
+        comp, cheader, blocks = pack_container(raw_blob, block_size=16384, pure_python=pure)
+        assert cheader.magic == CONTAINER_MAGIC
+        assert cheader.header_size == CONTAINER_HEADER_SIZE
+        assert cheader.total_size == len(comp)
+        assert cheader.raw_size == len(raw_blob)
+        assert cheader.block_size == 16384
+        assert cheader.nblocks == len(blocks)
+        assert cheader.reserved == b"\0" * 24
+        assert cheader.total_size < cheader.raw_size
+
+        uheader, ublocks, unpacked = unpack_container(comp)
+        assert uheader == cheader
+        assert ublocks == blocks
+        assert unpacked == raw_blob
+
+        parsed_header, segments, adt, cmdline = parse_payload(comp)
+        assert parsed_header == raw_header
+        assert len(segments) == 1
+        assert b"linux,dummy-virt" in adt
+        assert cmdline == b"debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress"
+
+        text = info_text(comp)
+        assert "container:  DTVPLZ41" in text
+        assert f"{cheader.total_size} bytes -> {cheader.raw_size} bytes" in text
+        assert "%" in text
+        assert "magic:      DTVPLD01 v1" in text
+        assert "header:     0xfffffff007004000, in the lowest segment" in text
+
+
+def test_lz4_container_stores_incompressible_blocks_verbatim() -> None:
+    """A block that does not shrink is stored uncompressed (comp_size == raw_size)."""
+    import random
+
+    rng = random.Random(12345)
+    image, _, _ = make_macho()
+    raw_blob, _ = build_payload(image, board="virt", blobs=[("rnd", rng.randbytes(32768))])
+    comp, _, blocks = pack_container(raw_blob, block_size=8192)
+    assert any(b.comp_size == b.raw_size for b in blocks)
+    _, _, unpacked = unpack_container(comp)
+    assert unpacked == raw_blob
+    assert "stored" in info_text(comp)
+
+
+def test_lz4_container_rejects_truncated_wrong_crc_and_raw_size_over_limit() -> None:
+    """A truncated container, a wrong CRC, and a raw_size over the limit are all refused."""
+    image, _, _ = make_macho()
+    raw_blob, _ = build_payload(image, board="virt")
+    comp, cheader, _ = pack_container(raw_blob, block_size=4096)
+
+    # Truncated header, truncated table, and truncated block data.
+    with pytest.raises(ValueError, match="truncated"):
+        parse_payload(comp[:32])
+    with pytest.raises(ValueError, match="size mismatch"):
+        parse_payload(comp[:-1])
+    with pytest.raises(ValueError, match="size mismatch"):
+        parse_payload(comp[: CONTAINER_HEADER_SIZE + 4])
+
+    # Wrong CRC (flip 1 bit in header, table, and compressed data).
+    for offset in (8, CONTAINER_HEADER_SIZE, len(comp) - 1):
+        bad = bytearray(comp)
+        bad[offset] ^= 0x01
+        if offset == 8:
+            # Flipping header_size triggers header_size check before CRC; flip reserved instead.
+            bad[8] ^= 0x01
+            bad[40] ^= 0x01
+        with pytest.raises(ValueError, match="CRC"):
+            parse_payload(bytes(bad))
+
+    # raw_size over the default limit (with matching CRC so the size check itself fires).
+    over_hdr = ContainerHeader(
+        magic=CONTAINER_MAGIC,
+        header_size=CONTAINER_HEADER_SIZE,
+        nblocks=1,
+        total_size=CONTAINER_HEADER_SIZE + 8 + 16,
+        raw_size=CONTAINER_MAX_RAW_SIZE + 1,
+        block_size=CONTAINER_MAX_RAW_SIZE + 1,
+        crc32=0,
+    )
+    over = bytearray(over_hdr.pack() + struct.pack("<II", 16, 16) + b"\x00" * 16)
+    struct.pack_into("<I", over, 36, compute_container_crc(bytes(over)))
+    with pytest.raises(ValueError, match="exceeds limit"):
+        parse_payload(bytes(over))
+
+    # raw_size over an explicit caller cap (e.g. default 64 MiB bootloader cap).
+    with pytest.raises(ValueError, match="exceeds limit"):
+        parse_payload(comp, max_raw_size=cheader.raw_size - 1)
+    assert PAYLOAD_CAP_DEFAULT == 0x04000000
+
+
+def test_cli_pack_compress_and_compress_subcommand(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI supports `pack --compress`, `compress IN OUT`, and `info` on both."""
+    image, _, _ = make_macho()
+    kernel = tmp_path / "kernel"
+    kernel.write_bytes(image)
+    plain = tmp_path / "plain.bin"
+    packed_comp = tmp_path / "packed_comp.bin"
+    recomp = tmp_path / "recomp.bin"
+
+    assert main(["pack", "--kernel", str(kernel), "--out", str(plain), "--board", "virt"]) == 0
+    assert (
+        main(
+            [
+                "pack",
+                "--kernel",
+                str(kernel),
+                "--out",
+                str(packed_comp),
+                "--board",
+                "virt",
+                "--compress",
+            ]
+        )
+        == 0
+    )
+    assert main(["compress", str(plain), str(recomp)]) == 0
+
+    plain_bytes = plain.read_bytes()
+    packed_bytes = packed_comp.read_bytes()
+    recomp_bytes = recomp.read_bytes()
+    assert packed_bytes[:8] == CONTAINER_MAGIC
+    assert recomp_bytes[:8] == CONTAINER_MAGIC
+    assert unpack_container(packed_bytes)[2] == plain_bytes
+    assert unpack_container(recomp_bytes)[2] == plain_bytes
+
+    capsys.readouterr()
+    assert main(["info", str(recomp)]) == 0
+    info_out = capsys.readouterr().out
+    assert "DTVPLZ41" in info_out
+    assert "DTVPLD01" in info_out
+
+    # Refuses compressing an already-compressed container.
+    double = tmp_path / "double.bin"
+    assert main(["compress", str(recomp), str(double)]) == 1
+    assert "already a compressed" in capsys.readouterr().err
+    assert not double.exists()

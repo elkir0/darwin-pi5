@@ -1,8 +1,8 @@
 From 77f95f6a40a44db72d8803d48dadda5cda4d1d4f Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 18:27:59 -0400
-Subject: [PATCH 157/157] bsd: dtvpanicall's companion dtvpanicafter=N panics
- on request N seconds after the kernel starts (ADR 0023)
+Subject: [PATCH] bsd: dtvpanicall's companion dtvpanicafter=N panics on
+ request N seconds after the kernel starts (ADR 0023)
 
 A hang without a timeout never panics, so the stacks of dtvpanicall=1
 are never printed. dtvpanicafter=N (seconds, 0 the default: nothing)

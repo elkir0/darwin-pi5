@@ -26,11 +26,17 @@ int _kext_apple_cc = __APPLE_CC__;
  * without it. */
 extern int dtv_surface_ops_boot(void);
 
+/* The lock of the GPIO words the Wi-Fi and Bluetooth drivers share (DtvRadioPins.h): made here,
+ * once and before either driver has a thread, since nothing else in the kext runs single-threaded
+ * before the matching.  Without it the Bluetooth driver refuses to start. */
+extern int dtv_radio_pins_boot(void);
+
 __private_extern__ kern_return_t
 _start(kmod_info_t *ki, void *data)
 {
 	(void)ki;
 	(void)data;
+	(void)dtv_radio_pins_boot();
 	(void)dtv_surface_ops_boot();
 	return KERN_SUCCESS;
 }

@@ -1,8 +1,8 @@
 From b9ec80c9fd90aad101c7bc1cfd0d2c22f90f4ca6 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 17 Dec 2026 17:35:11 -0400
-Subject: [PATCH 167/170] bsd: dtv_disk says what the reads of its host cost,
- every thirty seconds
+Subject: [PATCH] bsd: dtv_disk says what the reads of its host cost, every
+ thirty seconds
 
 Ported from DarwinTV patch 0111 (L35).
 

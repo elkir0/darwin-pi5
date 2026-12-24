@@ -325,24 +325,31 @@ bool DtvHdmiAudio::makeRing()
 	addr64_t phys;
 
 	bytes = (bytes + 4095u) & ~(mach_vm_size_t)4095u;
-	/* One physically contiguous, write-combined buffer below 4 GiB for the ring and the control
-	 * block, as DtvHvs.cpp and DtvNVMe.cpp allocate DMA memory. */
+	/*
+	 * One physically contiguous, write-combined buffer below 64 GiB (matching DMA40's
+	 * 36-bit/40-bit ram_limit in dtv_hdmiaudio_dma_cb), aligned to 128 KiB (next power of two
+	 * above bytes = 98336 B -> 112 KiB) so the ring can never straddle a 4 GiB boundary on
+	 * 8 GB or 16 GB boards.
+	 */
+	const mach_vm_address_t kDma40Limit = 0x1000000000ull; /* 64 GiB */
+	const mach_vm_address_t kRingAlign = 0x20000ull;       /* 128 KiB >= bytes */
 	fBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 	    kernel_task,
 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous |
 		kIOMemoryMapperNone | kIOMapWriteCombineCache,
-	    bytes, (mach_vm_address_t)0xffffffffull);
+	    bytes, (kDma40Limit - 1ull) & ~(kRingAlign - 1ull));
 	if (fBuffer == nullptr) {
-		IOLog("DtvHdmiAudio: no contiguous buffer of %llu bytes below 4 GiB: off\n",
+		IOLog("DtvHdmiAudio: no contiguous buffer of %llu bytes below 64 GiB: off\n",
 		      (unsigned long long)bytes);
 		return false;
 	}
 	phys = fBuffer->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
 	fRing = static_cast<uint32_t *>(fBuffer->getBytesNoCopy());
-	if (phys == 0u || fRing == nullptr || segLen < bytes || phys + bytes > 0x100000000ull ||
-	    (phys & 0xfffu) != 0u) {
-		IOLog("DtvHdmiAudio: the buffer is not one piece below 4 GiB (0x%llx, %llu "
-		      "bytes): off\n",
+	if (phys == 0u || fRing == nullptr || segLen < bytes || phys + bytes > kDma40Limit ||
+	    (phys & 0xfffu) != 0u ||
+	    ((phys + DTV_HDMIAUDIO_DMA_BYTES - 1u) >> 32) != (phys >> 32)) {
+		IOLog("DtvHdmiAudio: the buffer is not one piece inside one 4 GiB bank below "
+		      "64 GiB (0x%llx, %llu bytes): off\n",
 		      (unsigned long long)phys, (unsigned long long)segLen);
 		releaseRing();
 		return false;

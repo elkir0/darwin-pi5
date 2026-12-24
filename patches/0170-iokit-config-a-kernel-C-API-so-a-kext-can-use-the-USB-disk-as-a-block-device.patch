@@ -1,8 +1,8 @@
 From d67ccac2da55b5ab48808a228628f42103a84e9b Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 17 Dec 2026 17:37:05 -0400
-Subject: [PATCH 170/170] iokit, config: a kernel C API so a kext can use the
- USB disk as a block device
+Subject: [PATCH] iokit, config: a kernel C API so a kext can use the USB disk
+ as a block device
 
 New in darwin-pi5, on top of the ported DarwinTV USB stack (0160-0167).
 Compiled only under DARWIN_TV_KEXT_ABI_MACOSX, the kernel variant at the

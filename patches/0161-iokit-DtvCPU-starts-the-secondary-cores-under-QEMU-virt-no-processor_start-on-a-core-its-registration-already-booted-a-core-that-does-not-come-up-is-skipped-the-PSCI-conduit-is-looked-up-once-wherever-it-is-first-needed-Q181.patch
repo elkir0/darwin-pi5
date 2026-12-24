@@ -1,10 +1,10 @@
 From 53567e66b374bafada9e70ada8859e0299ef4785 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 17 Dec 2026 18:32:27 -0400
-Subject: [PATCH 161/161] iokit: DtvCPU starts the secondary cores under QEMU
- virt: no processor_start() on a core its registration already booted, a core
- that does not come up is skipped, the PSCI conduit is looked up once wherever
- it is first needed (Q181)
+Subject: [PATCH] iokit: DtvCPU starts the secondary cores under QEMU virt: no
+ processor_start() on a core its registration already booted, a core that does
+ not come up is skipped, the PSCI conduit is looked up once wherever it is
+ first needed (Q181)
 
 On this tree ml_processor_register() boots each core itself (processor_boot(), !USE_APPLEARMSMP), and the
 kernel-side processor_start() is the no-op processor_start_from_kext() answering KERN_FAILURE: startAll()

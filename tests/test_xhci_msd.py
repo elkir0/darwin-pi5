@@ -162,6 +162,10 @@ def run_host(binary: Path) -> subprocess.CompletedProcess:
     return subprocess.run([str(binary), "all"], capture_output=True, check=False)
 
 
+# patch 0236: the longest Normal TRB, which the macOS route makes larger
+NAMED_SINCE = {b"DTV_XHCI_BULK_TRB_BYTES": b"32768u"}
+
+
 def head_core(tmp_path: Path, name: str) -> Path | None:
     """The four core files as they were before the recovery, in their own directory.
 
@@ -255,7 +259,11 @@ def test_xhci_msd_compiles_standalone(tmp_path: Path) -> None:
 
 
 def test_xhci_msd_same_without_the_macro(tmp_path: Path) -> None:
-    """Without DARWIN_TV_KEXT_ABI_MACOSX all four files are exactly what HEAD leaves."""
+    """Without DARWIN_TV_KEXT_ABI_MACOSX all four files are the code of before the recovery.
+
+    A constant that got a name since (NAMED_SINCE) is put back as the number it stands for, and
+    the comments are left out: the route without the macro has to run the same code.
+    """
     if not shutil.which("unifdef"):
         pytest.skip("no unifdef: cannot compare the cores without the macro")
     legacy = head_core(tmp_path, "legacy-unifdef")
@@ -270,7 +278,11 @@ def test_xhci_msd_same_without_the_macro(tmp_path: Path) -> None:
             check=False,
         )
         assert ran.returncode in (0, 1), ran.stderr.decode(errors="replace")
-        return ran.stdout
+        text = re.sub(rb"/\*.*?\*/", b"", ran.stdout, flags=re.S)
+        for name, value in NAMED_SINCE.items():
+            text = re.sub(rb"#define %s %s[^\n]*\n" % (name, value), b"", text)
+            text = re.sub(rb"\b%s\b" % name, value, text)
+        return b"\n".join(line.rstrip() for line in text.splitlines() if line.strip())
 
     for file in CORE_FILES:
         assert unifdef(XNU_ARM / file) == unifdef(legacy / file), file

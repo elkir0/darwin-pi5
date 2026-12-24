@@ -1,8 +1,8 @@
 From b759aefba52322abfa6f20a93416c11bf6ef0bd0 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Sat, 19 Dec 2026 19:49:09 -0400
-Subject: [PATCH 188/188] iokit: dtv_platform_spi_irq() takes every SPI of the
- GIC-400 (macOS route)
+Subject: [PATCH] iokit: dtv_platform_spi_irq() takes every SPI of the GIC-400
+ (macOS route)
 
 The table had 256 entries, "the SPIs this board's devices use"; the Wi-Fi
 chip's host is on SPI 274 and was refused, so its driver polled the card ten

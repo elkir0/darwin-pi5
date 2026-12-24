@@ -709,6 +709,14 @@ int fdt_reserved_regions(const struct fdt *fdt, struct fdt_region *out, int max)
 	return total;
 }
 
+/* Both ends of a region: an absurd size ends at the top instead of wrapping. */
+static void region_bounds(const struct fdt_region *region, uint64_t *start, uint64_t *end)
+{
+	*start = region->start;
+	*end =
+	    region->size > UINT64_MAX - region->start ? UINT64_MAX : region->start + region->size;
+}
+
 /*
  * End of the RAM XNU may use: the /memory bank that holds base, capped by
  * base + window, and cut at the start of the first region the firmware
@@ -724,19 +732,22 @@ uint64_t fdt_ram_limit(const struct fdt *fdt, uint64_t base, uint64_t window)
 	int count;
 	int i;
 
+	limit = window > UINT64_MAX - base ? UINT64_MAX : base + window;
 	if (fdt == 0 || fdt_root(fdt) < 0) {
-		return base + window;
+		return limit;
 	}
 	count = fdt_memory_banks(fdt, regions, FDT_MAX_BANKS);
 	for (i = 0; i < count; i++) {
-		if (regions[i].start <= base && base - regions[i].start < regions[i].size &&
-		    regions[i].start + regions[i].size > bank_end) {
-			bank_end = regions[i].start + regions[i].size;
+		uint64_t start;
+		uint64_t end;
+
+		region_bounds(&regions[i], &start, &end);
+		if (start <= base && base < end && end > bank_end) {
+			bank_end = end;
 		}
 	}
-	limit = bank_end != 0 ? bank_end : base + window;
-	if (limit > base + window) {
-		limit = base + window;
+	if (bank_end != 0 && bank_end < limit) {
+		limit = bank_end;
 	}
 
 	count = fdt_reserved_regions(fdt, regions, FDT_MAX_BANKS);
@@ -752,14 +763,6 @@ uint64_t fdt_ram_limit(const struct fdt *fdt, uint64_t base, uint64_t window)
 		}
 	}
 	return limit;
-}
-
-/* Both ends of a region: an absurd size ends at the top instead of wrapping. */
-static void region_bounds(const struct fdt_region *region, uint64_t *start, uint64_t *end)
-{
-	*start = region->start;
-	*end =
-	    region->size > UINT64_MAX - region->start ? UINT64_MAX : region->start + region->size;
 }
 
 /* The part of [start, end) that lies in [base, limit), if there is one. */
@@ -850,7 +853,7 @@ void fdt_withheld(const struct fdt *fdt, uint64_t base, uint64_t window, uint64_
 	int i;
 
 	today = fdt_ram_limit(fdt, base, window);
-	limit = base + window;
+	limit = window > UINT64_MAX - base ? UINT64_MAX : base + window;
 	out->end = today;
 	out->count = 0;
 	out->status = FDT_WITHHELD_NONE;
@@ -1396,13 +1399,17 @@ int fdt_bootloader_log(const struct fdt *fdt, struct fdt_region *out, const char
 	if (nbanks <= 0 || nbanks == FDT_MAX_BANKS) {
 		return 0;
 	}
-	first = top = banks[0].start + banks[0].size;
-	for (i = 0; i < nbanks; i++) {
-		if (banks[i].start < first) {
-			first = banks[i].start;
+	region_bounds(&banks[0], &first, &top);
+	for (i = 1; i < nbanks; i++) {
+		uint64_t start;
+		uint64_t end;
+
+		region_bounds(&banks[i], &start, &end);
+		if (start < first) {
+			first = start;
 		}
-		if (banks[i].start + banks[i].size > top) {
-			top = banks[i].start + banks[i].size;
+		if (end > top) {
+			top = end;
 		}
 	}
 	return out->start >= first && out->start + out->size <= top;

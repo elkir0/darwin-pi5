@@ -12,6 +12,7 @@ EL3/EL2 to EL1, and prints a banner on the PL011 console.
 ```sh
 make BOARD=pi5            # -> build/pi5/loader8.img
 make BOARD=qemu-raspi4b   # -> build/qemu-raspi4b/loader8.img
+make BOARD=pi5 PAYLOAD_CAP=0x08000000  # override the 64 MiB PAYLOAD_MAX_SIZE cap
 make clean
 ```
 
@@ -38,12 +39,28 @@ On a board with a firmware device tree, the loader:
    memory (`fdt:` lines),
 3. installs EL1/EL2 exception vectors that print `ESR`/`ELR`/`FAR`/`SPSR`,
 4. copies `MIDR_EL1`/`MPIDR_EL1` to `VPIDR_EL2`/`VMPIDR_EL2` before the EL drop,
-5. validates the payload (`payload.bin` at `PAYLOAD_ADDR`, or where
-   `/chosen/linux,initrd-start` says the firmware loaded one): magic, version, bounds, CRC32,
-6. prints the entry, bases, segments and command line,
-7. copies the segments to `phys_base + 16 KiB + (vmaddr - virt_base)`, patches the ADT
-   (`dram-base`, `dram-size`, `timebase-frequency`, `random-seed`), builds `boot_args` behind
-   it, and jumps to the entry at EL1 with `x0` = physical `boot_args`, MMU and caches off.
+5. builds static EL1 identity-map translation tables (`src/mmu.c`) from the FDT's `/memory`
+   banks and reservations (or the board window in `board.h` without an FDT), cleans and
+   invalidates the loader image, FDT and payload by VA (`dc civac`, line size from `CTR_EL0`),
+   and enables the EL1 MMU, D-cache and I-cache (`mmu: on`),
+6. if the loaded region starts with the `DTVPLZ41` container magic, validates the container's
+   header, block table and CRC32, refuses any root image appended behind it, peeks block 0 to
+   locate the kernel destination, picks the first 2 MiB boundary after the container inside the
+   same RAM bank away from reserved ranges, the FDT and the kernel destination, and unpacks the
+   raw `DTVPLD01` payload (`src/lz4.c`, printing `unpack:`),
+7. validates the raw payload (`payload.bin` at `PAYLOAD_ADDR`, or where
+   `/chosen/linux,initrd-start` says the firmware loaded one, or the unpacked buffer): magic,
+   version, bounds, and CRC32 (using ARMv8 `crc32x`/`crc32b` when `ID_AA64ISAR0_EL1.CRC32`
+   reports them, else the nibble table, printing `crc:`),
+8. prints the entry, bases, segments and command line,
+9. copies the segments to `phys_base + 16 KiB + (vmaddr - virt_base)` and zeroes their tails
+   using 64-byte `ldp`/`stp` loops (printing `copy:` before the Pi 5 counter rate change),
+   patches the ADT (`dram-base`, `dram-size`, `timebase-frequency`, `random-seed`), builds
+   `boot_args` behind it, cleans and invalidates everything the kernel reads and everything
+   the loader wrote to PoC (`dc civac`), then runs an aligned no-stack, no-data assembly
+   routine (`.handoff`) that turns off `SCTLR_EL1.M/C/I` (`0x30d00800`), restores `TCR_EL1`,
+   `MAIR_EL1` and `TTBR0_EL1` to their entry values, invalidates I-cache and EL1 TLBs, and
+   jumps to the entry at EL1 with `x0` = physical `boot_args`, MMU and caches off.
    `random-seed` starts as a counter through an xorshift; on a Pi 5 the numbers of the BCM2712's
    generator (RNG200, `src/entropy.c`) are then mixed in, if all of them came and passed its own
    health tests. The console says which: `random:  rng200`, or why not.
@@ -66,6 +83,44 @@ it hands over (`counter:`). `dtvcounter=0` in the payload's command line leaves 
 
 Without a valid payload it prints `no valid payload at` and stops. Without a device tree it
 still hands off: the payload's own window is then the only memory limit.
+
+## EL1 MMU and caches
+
+`src/mmu.c` builds static EL1 identity-map tables (4 KiB granule, TTBR0 only, `T0SZ = 24` for
+a 40-bit VA space, `IPS` from `ID_AA64MMFR0_EL1.PARange`). Level 1 maps uniform 1 GiB banks
+directly; Level 2 uses 2 MiB blocks for split banks; Level 3 (4 KiB pages) is used only where
+a 2 MiB block holds an MMIO page, the loader's executable code, or a reserved range sharing a
+2 MiB block with the loader, FDT, initrd or bootloader log.
+
+- RAM banks are Normal inner/outer write-back write-allocate, inner shareable, and execute-never
+  everywhere except the loader's own `.text` (`[__loader_start, __text_end)`).
+- Device pages (`PL011_BASE` on all boards; on Pi 5 also RNG200, local prescaler and the 1 MHz
+  system timer) are Device-nGnRnE and execute-never. The loader does not touch framebuffer
+  pixels, so the framebuffer is not mapped.
+- Firmware-reserved ranges (`/reserved-memory` excluding reusable `linux,cma`-like pools that
+  lack `no-map`, plus `/memreserve/`) are left unmapped to prevent speculative fetches (or
+  mapped Device-nGnRnE XN on the exact 4 KiB pages of the FDT, initrd or `/chosen/log` when
+  one lies in a reservation or outside `/memory`). Unneeded addresses are left unmapped.
+- Cache maintenance uses VA operations (`dc civac`, line size from `CTR_EL0`) only, never
+  set/way operations. `fault_report` remains reachable while the MMU is on.
+
+## Compressed payload container (`DTVPLZ41`)
+
+A `DTVPLD01` payload can be wrapped in a `DTVPLZ41` container with `tools.payload pack
+--compress` or `python3 -m tools.payload compress IN OUT` (and inspected with `tools.payload
+info`). The container is little-endian:
+
+- 64-byte header: `magic[8]` (`"DTVPLZ41"`), `u32 header_size` (64), `u32 nblocks`,
+  `u64 total_size`, `u64 raw_size`, `u32 block_size` (1 MiB by default), `u32 crc32` (of the
+  whole container with this field zeroed), 24 reserved zero bytes.
+- Block table: `nblocks` entries of `{u32 comp_size, u32 raw_size}`.
+- Blocks: independent raw LZ4 blocks (no LZ4 frame). A block with `comp_size == raw_size` is
+  stored uncompressed.
+
+The loader checks both the container's CRC32 and the unpacked payload's CRC32. A root image
+appended behind a compressed payload is refused; payloads with a root image behind them stay
+uncompressed. `PAYLOAD_MAX_SIZE` defaults to 64 MiB (`0x04000000`) and can be overridden at
+build time with `PAYLOAD_CAP=`.
 
 A root image behind the payload, in the ramdisk the firmware loaded, is not copied
 (`fdt_initrd_root`). The host writes `payload.bin` as the payload, padding to 16 KiB, then the

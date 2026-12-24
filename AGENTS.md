@@ -49,6 +49,14 @@ not the project's name: renaming them breaks the bench and the CI.
 - **QEMU before hardware.** If a change cannot be tested under QEMU, say so and list the exact
   hardware test.
 
+## Watch the neighbours
+
+Check regularly what [Pectin](https://github.com/Cosmo/pectin) **and**
+[Project Malum](https://github.com/Cam396/ProjectMalum) have done: at the start of a session when the
+last check is more than two days old, and always before starting a driver or a subsystem.
+The method and the last commit read of each are in
+[`docs/neighbours-watch.md`](docs/neighbours-watch.md); update its table after each check.
+
 ## Build and test
 
 ```sh

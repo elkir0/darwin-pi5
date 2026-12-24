@@ -3512,16 +3512,19 @@ dtvRingMakeBuffers(uint64_t *phys)
 		IOByteCount length = 0;
 		IOMemoryMap *map = nullptr; /* kept, like the buffer */
 
+		/* Both HVS6 (PTR0[7:0]:PTR1) and V3D 7.1 MMU PTEs take 40-bit physical addresses. */
+		const mach_vm_address_t kHvsAddrLimit = 0x10000000000ull; /* 40-bit: 1 TiB */
 		gRingMemory[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous |
 		    kIOMemoryHostPhysicallyContiguous | kIOMemoryMapperNone | kIOMapWriteCombineCache,
-		    bytes, (mach_vm_address_t)0xffffffffull);
+		    bytes, kHvsAddrLimit - 1ull);
 		if (gRingMemory[i] == nullptr) {
 			return "no memory for a buffer";
 		}
 		phys[i] = gRingMemory[i]->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
 		map = gRingMemory[i]->map(kIOMapWriteCombineCache);
-		if (phys[i] == 0 || map == nullptr || length < bytes) {
+		if (phys[i] == 0 || map == nullptr || length < bytes ||
+		    phys[i] + bytes > kHvsAddrLimit) {
 			return "a buffer is not one piece";
 		}
 		gRingBytes[i] = (uint8_t *)map->getAddress();

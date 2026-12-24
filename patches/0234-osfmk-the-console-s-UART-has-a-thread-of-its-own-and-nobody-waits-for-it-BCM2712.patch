@@ -1,0 +1,313 @@
+From f77add6801b27b86599baac6a6b7978cdef28d1d Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 06:21:20 -0400
+Subject: [PATCH] osfmk: the console's UART has a thread of its own, and nobody
+ waits for it (BCM2712)
+
+The console of the Pi 5 is a UART at 115,200 baud, 87 us a character.  Whoever printed a line
+wrote the console ring out itself, up to 1,024 characters of it, spinning on the UART for as
+long as 89 ms; and the ring held 16 KiB.  In a start of macOS the UART was in use 78 % of the
+time in the seconds when launchd starts its services, and the programs waited for it.
+
+The ring now holds a MiB and a thread writes it out, 28 characters at a time, asleep while the
+PL011's FIFO of 32 empties.  A writer only wakes it.  A full ring is written out by its writer
+as before, so nothing is lost.  A panic prints the last 32 KiB of the ring and says that it
+left older lines out; a restart and a shutdown by PSCI let the ring go out first, 5 s at most.
+dtvcons=0 is the console as it was; dtvcons=3 also writes the seconds since the start at the
+head of each line, taken as it enters the ring.
+---
+ iokit/Kernel/arm/DtvCPU.cpp    |   3 +
+ osfmk/console/serial_console.c | 194 +++++++++++++++++++++++++++++++++
+ osfmk/console/serial_protos.h  |   4 +
+ osfmk/kern/startup.c           |   3 +
+ 4 files changed, 204 insertions(+)
+
+diff --git a/iokit/Kernel/arm/DtvCPU.cpp b/iokit/Kernel/arm/DtvCPU.cpp
+index 092f07b..ad5f4ec 100644
+--- a/iokit/Kernel/arm/DtvCPU.cpp
++++ b/iokit/Kernel/arm/DtvCPU.cpp
+@@ -60,6 +60,8 @@
+ extern "C" void dtv_secondary_entry(void);
+ /* osfmk/arm64/cpu.c: whether a core has taken its first IPI. */
+ extern "C" boolean_t dtv_cpu_signal_is_enabled(unsigned int cpu);
++/* osfmk/console/serial_console.c: what is printed gets out before the board stops. */
++extern "C" void dtv_console_flush(uint32_t milliseconds);
+ 
+ /*
+  * PSCI, ARM DEN0022: the function ID of CPU_ON in its SMC64 form, 0xC400_0003
+@@ -162,6 +164,7 @@ dtv_halt_restart(unsigned int type)
+ 		return -1;
+ 	}
+ 	printf("DtvCPU: the board %s, by PSCI\n", type == kPERestartCPU ? "restarts" : "goes off");
++	dtv_console_flush(5000);
+ 	IODelay(20000); /* the UART's FIFO goes out */
+ 	rc = dtv_psci_call(dtv_power_conduit,
+ 	    type == kPERestartCPU ? DTV_PSCI_SYSTEM_RESET : DTV_PSCI_SYSTEM_OFF, 0, 0, 0);
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 7784e72..21867cb 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -105,7 +105,32 @@ static struct {
+ #define CPU_CONS_BUF_SIZE 256
+ 
+ /* Scale the size of the console ring buffer by the number of CPUs. */
++#if ARM64_BOARD_CONFIG_BCM2712
++/*
++ * The console of these boards is a UART at 115,200 baud: 87 us a character.  Whoever printed
++ * a line wrote the ring's characters out itself, up to 1,024 of them, spinning on the UART
++ * for 89 ms; and the ring held 16 KiB, so in a start the programs waited for the UART.  With
++ * dtvcons=1 (the default) the ring holds a MiB and a thread writes it out, asleep while the
++ * UART's own FIFO empties.  dtvcons=0 is the console as it was.  dtvcons=3 also writes at
++ * the head of a line the seconds since the start, taken as the line enters the ring: the
++ * time the bench receives it is no longer the time it was printed.
++ */
++#define KERN_CONSOLE_RING_SIZE (1024 * 1024)
++#define DTV_CONS_BURST          28      /* characters at a time: the PL011's FIFO takes 32 */
++#define DTV_CONS_BURST_US       2430    /* what they take at 115,200 baud, 8N1 */
++#define DTV_CONS_IDLE_MS        100     /* a line printed with preemption off wakes nobody */
++#define DTV_CONS_PANIC_TAIL     (32 * 1024) /* what a panic still prints of the ring: 3 s */
++
++#define DTV_CONS_THREAD         (1u << 0)
++#define DTV_CONS_TIME           (1u << 1)
++
++TUNABLE(uint32_t, dtv_cons, "dtvcons", DTV_CONS_THREAD);
++static bool dtv_cons_line_begins;       /* with DTV_CONS_TIME: the last character was a '\n' */
++static bool dtv_cons_thread_up;         /* the thread runs: the others leave the UART to it */
++static bool dtv_cons_asleep;            /* and waits for a character */
++#else
+ #define KERN_CONSOLE_RING_SIZE vm_map_round_page(CPU_CONS_BUF_SIZE * (MAX_CPUS + 1), PAGE_SIZE - 1)
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+ 
+ #define MAX_FLUSH_SIZE_LOCK_HELD 16
+ #define MAX_TOTAL_FLUSH_SIZE (MAX(2, MAX_CPUS) * CPU_CONS_BUF_SIZE)
+@@ -489,6 +514,18 @@ void
+ console_suspend()
+ {
+ 	console_suspended = true;
++#if ARM64_BOARD_CONFIG_BCM2712
++	/* A panic is not to wait a minute and a half for what the UART has not sent yet. */
++	if (kernel_debugger_entry_count > 0 && console_ring.used > DTV_CONS_PANIC_TAIL) {
++		const int skipped = console_ring.used - DTV_CONS_PANIC_TAIL;
++		const ptrdiff_t read_index = console_ring.read_ptr - console_ring.buffer;
++		static const char said[] = "\n[dtv cons: older lines left out here]\n";
++
++		console_ring.read_ptr = console_ring.buffer + ((read_index + skipped) % console_ring.len);
++		console_ring.used = DTV_CONS_PANIC_TAIL;
++		_cnputs((char *)(uintptr_t)said, (int)sizeof(said) - 1, true);
++	}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+ 	console_ring_try_empty(false);
+ }
+ 
+@@ -502,6 +539,144 @@ console_resume()
+ 	console_suspended = false;
+ }
+ 
++#if ARM64_BOARD_CONFIG_BCM2712
++/*
++ * One burst of the ring to the UART.  The characters are taken under the ring's lock and
++ * written under the flush lock, as console_ring_try_empty() does, so the order is kept
++ * whoever drains.  Returns how many characters the UART was given ('\n' is two).
++ */
++static int
++dtv_cons_burst(void)
++{
++	char burst[DTV_CONS_BURST];
++	int n, sent;
++
++	lck_mtx_lock(&console_ring.flush_lock);
++	lck_ticket_lock(&console_ring.write_lock, &console_lck_grp);
++	while (os_atomic_load(&console_ring.nreserved, relaxed) > 0) {
++		cpu_pause();
++	}
++	n = MIN(console_ring.used, (int)sizeof(burst));
++	n = MIN(n, (int)((console_ring.buffer + console_ring.len) - console_ring.read_ptr));
++	for (int i = sent = 0; i < n; i++) {
++		sent += console_ring.read_ptr[i] == '\n' ? 2 : 1;
++		if (sent > DTV_CONS_BURST) {
++			sent -= console_ring.read_ptr[i] == '\n' ? 2 : 1;
++			n = i;
++			break;
++		}
++	}
++	if (n > 0) {
++		const ptrdiff_t read_index = console_ring.read_ptr - console_ring.buffer;
++
++		memcpy(burst, console_ring.read_ptr, n);
++		console_ring.read_ptr = console_ring.buffer + ((read_index + n) % console_ring.len);
++		console_ring.used -= n;
++	}
++	lck_ticket_unlock(&console_ring.write_lock);
++	if (n > 0) {
++		_cnputs(burst, n, true);
++	}
++	lck_mtx_unlock(&console_ring.flush_lock);
++	return sent;
++}
++
++__attribute__((noreturn))
++static void
++dtv_cons_thread(__unused void *arg, __unused wait_result_t wres)
++{
++	thread_set_thread_name(current_thread(), "dtv console");
++	os_atomic_store(&dtv_cons_thread_up, true, release);
++	for (;;) {
++		uint64_t begun = mach_absolute_time(), wait;
++		int sent = console_suspended ? 0 : dtv_cons_burst();
++
++		if (sent > 0) {
++			/* The FIFO holds the burst: come back when it is nearly empty. */
++			clock_interval_to_absolutetime_interval(
++				DTV_CONS_BURST_US * (uint32_t)sent / DTV_CONS_BURST, NSEC_PER_USEC, &wait);
++			assert_wait_deadline((event_t)&dtv_cons_thread_up, THREAD_UNINT, begun + wait);
++		} else {
++			assert_wait_timeout((event_t)&dtv_cons_asleep, THREAD_UNINT, DTV_CONS_IDLE_MS,
++			    NSEC_PER_MSEC);
++			os_atomic_store(&dtv_cons_asleep, true, seq_cst);
++			if (os_atomic_load(&console_ring.used, seq_cst) > 0 && !console_suspended) {
++				clear_wait(current_thread(), THREAD_AWAKENED);
++			}
++		}
++		thread_block(THREAD_CONTINUE_NULL);
++		os_atomic_store(&dtv_cons_asleep, false, relaxed);
++	}
++}
++
++/* Once threads run: the UART is left to one of its own from here on. */
++void
++dtv_console_thread_start(void)
++{
++	thread_t thread;
++
++	if ((dtv_cons & DTV_CONS_THREAD) == 0 || !is_console_initialized()) {
++		return;
++	}
++	if (kernel_thread_start_priority(dtv_cons_thread, NULL, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++/* Before the board goes off or restarts: what is printed gets out, within this bound. */
++void
++dtv_console_flush(uint32_t milliseconds)
++{
++	uint64_t deadline;
++
++	if (!is_console_initialized() || get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
++		return;
++	}
++	clock_interval_to_deadline(milliseconds, NSEC_PER_MSEC, &deadline);
++	while (os_atomic_load(&console_ring.used, relaxed) > 0 && mach_absolute_time() < deadline) {
++		(void)dtv_cons_burst();
++	}
++}
++
++/* "[   12.345] " at the head of a line, for DTV_CONS_TIME. */
++static void
++dtv_cons_time(void)
++{
++	char stamp[16], *write_ptr;
++	uint64_t ns;
++	int n;
++
++	if (!os_atomic_load(&dtv_cons_line_begins, relaxed) ||
++	    !os_atomic_xchg(&dtv_cons_line_begins, false, relaxed)) {
++		return;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	n = scnprintf(stamp, sizeof(stamp), "[%5llu.%03llu] ", ns / NSEC_PER_SEC,
++	    (ns % NSEC_PER_SEC) / NSEC_PER_MSEC);
++	write_ptr = console_ring_reserve_space(n);
++	if (write_ptr != NULL) {
++		for (int i = 0; i < n; i++) {
++			console_ring_put(&write_ptr, stamp[i]);
++		}
++		console_ring_unreserve_space();
++	}
++}
++
++/* A line is in the ring: true if the thread has the UART, and is awake to see it. */
++static inline bool
++dtv_cons_leave_to_thread(void)
++{
++	if (!os_atomic_load(&dtv_cons_thread_up, acquire) || console_suspended) {
++		return false;
++	}
++	os_atomic_thread_fence(seq_cst);
++	if (os_atomic_load(&dtv_cons_asleep, relaxed) && os_atomic_xchg(&dtv_cons_asleep, false, relaxed)) {
++		thread_wakeup((event_t)&dtv_cons_asleep);
++	}
++	return true;
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
++
+ /**
+  * Write a string of characters to the underlying video or serial console in a
+  * synchronized manner. By synchronizing access to a global console buffer, this
+@@ -551,6 +726,14 @@ console_write(char *str, int size)
+ 		return;
+ 	}
+ 
++#if ARM64_BOARD_CONFIG_BCM2712
++	const bool line_ends = (dtv_cons & DTV_CONS_TIME) != 0 && size > 0 && str[size - 1] == '\n';
++
++	if ((dtv_cons & DTV_CONS_TIME) != 0 && !(size == 1 && line_ends)) {
++		dtv_cons_time();
++	}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
++
+ 	while (size > 0) {
+ 		/**
+ 		 * Restrict the maximum number of characters that can be reserved at
+@@ -584,8 +767,19 @@ console_write(char *str, int size)
+ 		size -= chunk_size;
+ 	}
+ 
++#if ARM64_BOARD_CONFIG_BCM2712
++	if (line_ends) {
++		os_atomic_store(&dtv_cons_line_begins, true, relaxed);
++	}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
++
+ 	/* Do good faith flush if preemption is not disabled */
+ 	if (get_preemption_level() == 0) {
++#if ARM64_BOARD_CONFIG_BCM2712
++		if (dtv_cons_leave_to_thread()) {
++			return;
++		}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+ 		console_ring_try_empty(true);
+ 	}
+ }
+diff --git a/osfmk/console/serial_protos.h b/osfmk/console/serial_protos.h
+index b4b6b74..3e14c65 100644
+--- a/osfmk/console/serial_protos.h
++++ b/osfmk/console/serial_protos.h
+@@ -87,6 +87,10 @@ extern bool disable_iolog_serial_output;
+ extern bool enable_dklog_serial_output;
+ 
+ void console_init(void);
++#if ARM64_BOARD_CONFIG_BCM2712
++void dtv_console_thread_start(void);
++void dtv_console_flush(uint32_t milliseconds);
++#endif
+ 
+ int _serial_getc(bool wait);
+ int _vcgetc(bool wait);
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 6396455..22d45bd 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -742,6 +742,9 @@ kernel_bootstrap_thread(void)
+ 	 */
+ 	kernel_bootstrap_thread_log("thread_daemon_init");
+ 	thread_daemon_init();
++#if ARM64_BOARD_CONFIG_BCM2712
++	dtv_console_thread_start();
++#endif
+ 
+ 	/*
+ 	 * Thread callout service.
+-- 
+2.52.0
+

@@ -43,6 +43,7 @@ for the PiKVM. Everything that identifies the bench lives in the gitignored `hil
 | `hil-deploy <dir\|file>` | Publishes into the PiKVM TFTP root over SSH (`rw` → copy → `ro`, checksums verified). The only deploy path today. |
 | `hil run` | The whole loop in one command: deploy → `hil-uart` (background) → `hil-power cycle` → `hil-screen` → timings relative to power-on. |
 | `hil eeprom <check\|apply --yes>` | The one EEPROM change: `BOOT_ORDER=0xf12`, on the running Pi 5 OS over SSH. `check` is read-only and shows whether the write would be allowed. `apply` refuses unless `rpi-eeprom-update` reports the bootloader **up to date**, with the build timestamp measured on the UART, and the only difference in the configuration is the `BOOT_ORDER` line. |
+| `hil relay <start [--open \| --allow FILE] [--max-seconds N] \| status \| log [N] \| stop>` | Runs the temporary HTTP relay (`hil_tools/relay/webrelay.py`) on the PiKVM's cable address as `nobody` from `/tmp` while the Pi's kernel guard stays closed (`dtvnet_open=0`). Without a flag, `start` allows only `hil_tools/relay/allow-night.txt` (160 connections, 256 MiB/conn, 8 GiB total); `--open` allows any non-Apple public name (512 connections, 4 GiB/conn, 64 GiB total) while still refusing Apple's names/networks, private addresses and ports outside 80/443. `--open` and `--allow` exclude each other. |
 
 Typical use:
 

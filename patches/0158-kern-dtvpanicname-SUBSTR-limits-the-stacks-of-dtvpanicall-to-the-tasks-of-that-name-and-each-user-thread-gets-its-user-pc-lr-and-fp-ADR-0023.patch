@@ -1,9 +1,9 @@
 From 285c896e82ab1bb129353bece634edd2aa11cc9b Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 17 Dec 2026 10:17:43 -0400
-Subject: [PATCH 158/159] kern: dtvpanicname=SUBSTR limits the stacks of
- dtvpanicall to the tasks of that name, and each user thread gets its user pc,
- lr and fp (ADR 0023)
+Subject: [PATCH] kern: dtvpanicname=SUBSTR limits the stacks of dtvpanicall to
+ the tasks of that name, and each user thread gets its user pc, lr and fp (ADR
+ 0023)
 
 The dump of dtvpanicall=1 (0153) stops at 256 threads, kernel_task first and then the tasks in the order of the
 tasks queue: in an open session nearly every user thread waits in the kernel, and a recent task is never

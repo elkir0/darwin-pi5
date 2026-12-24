@@ -806,31 +806,43 @@ static void poll_link(struct dtv_gem *g); /* the link poll of dtv_gem_poll, defi
  * queue is given a ring of one descriptor of its own, never a share of queue 0's: a receive
  * one that is USED and WRAP (the GEM finds nothing to fill and stops) and a transmit one
  * that is USED and WRAP (it finds nothing to send).  Its interrupts are masked.
+ *
+ * Cadence GEM has ONE RBQPH shared by all RX queues and ONE TBQPH shared by all TX queues:
+ * the parked RX descriptor sits at the tail of rx_ring (slot DTV_GEM_RX_DESCS) and the parked
+ * TX descriptor at the tail of tx_ring (slot DTV_GEM_TX_DESCS), so each parked queue is
+ * guaranteed to share its 32-bit high word with queue 0 even when rx_ring and tx_ring land in
+ * different 4 GiB banks on 8 GB and 16 GB boards.
  */
 static void park_queues(struct dtv_gem *g)
 {
-	struct dtv_gem_desc *parked = (struct dtv_gem_desc *)g->park.va;
+	struct dtv_gem_desc *rx_park;
+	struct dtv_gem_desc *tx_park;
+	uint64_t rx_park_bus = g->rx_ring.bus + (uint64_t)DTV_GEM_RX_DESCS * DTV_GEM_DESC_BYTES;
+	uint64_t tx_park_bus = g->tx_ring.bus + (uint64_t)DTV_GEM_TX_DESCS * DTV_GEM_DESC_BYTES;
 	uint32_t queues = g->dcfg6 & 0xFEu;
 	uint32_t q;
 
-	if (parked == NULL) {
+	if (g->rx_ring.va == NULL || g->tx_ring.va == NULL) {
 		return;
 	}
-	/* The first two descriptors of the page: a receive one, then a transmit one. */
-	parked[0].ctrl = 0;
-	parked[0].addrh = 0;
-	parked[0].resvd = 0;
-	parked[0].addr = DTV_GEM_RX_USED | DTV_GEM_RX_WRAP;
-	parked[1].addr = 0;
-	parked[1].addrh = 0;
-	parked[1].resvd = 0;
-	parked[1].ctrl = DTV_GEM_TX_USED | DTV_GEM_TX_WRAP;
-	g->ops->clean(g->ctx, parked, 2u * sizeof(*parked));
+	rx_park = &((struct dtv_gem_desc *)g->rx_ring.va)[DTV_GEM_RX_DESCS];
+	tx_park = &((struct dtv_gem_desc *)g->tx_ring.va)[DTV_GEM_TX_DESCS];
+	rx_park->ctrl = 0;
+	rx_park->addrh = 0;
+	rx_park->resvd = 0;
+	rx_park->addr = DTV_GEM_RX_USED | DTV_GEM_RX_WRAP;
+	g->ops->clean(g->ctx, rx_park, sizeof(*rx_park));
+
+	tx_park->addr = 0;
+	tx_park->addrh = 0;
+	tx_park->resvd = 0;
+	tx_park->ctrl = DTV_GEM_TX_USED | DTV_GEM_TX_WRAP;
+	g->ops->clean(g->ctx, tx_park, sizeof(*tx_park));
 
 	for (q = 1; q < 8; q++) {
 		if ((queues & (1u << q)) != 0) {
-			wr(g, DTV_GEM_RBQPQ(q - 1u), lo32(g->park.bus));
-			wr(g, DTV_GEM_TBQPQ(q - 1u), lo32(g->park.bus + sizeof(*parked)));
+			wr(g, DTV_GEM_RBQPQ(q - 1u), lo32(rx_park_bus));
+			wr(g, DTV_GEM_TBQPQ(q - 1u), lo32(tx_park_bus));
 			wr(g, DTV_GEM_IDRQ(q - 1u), 0xFFFFFFFFu);
 		}
 	}
@@ -838,10 +850,6 @@ static void park_queues(struct dtv_gem *g)
 
 void dtv_gem_release(struct dtv_gem *g)
 {
-	if (g->park.va != NULL) {
-		g->ops->dma_free(g->ctx, g->park.va, g->park.size);
-	}
-	memset(&g->park, 0, sizeof(g->park));
 	free_all(g);
 }
 
@@ -905,25 +913,30 @@ int dtv_gem_init(struct dtv_gem *g, const struct dtv_gem_ops *ops, void *ctx,
 		return DTV_GEM_ENODEV;
 	}
 
-	/* The memory: four blocks, each contiguous, and a page to park the unused queues. */
-	/* Every block is aligned to a cache line: see DTV_GEM_DMA_ALIGN. */
-	g->rx_ring.va = ops->dma_alloc(ctx, DTV_GEM_RX_DESCS * DTV_GEM_DESC_BYTES, DTV_GEM_DMA_ALIGN,
-				       &g->rx_ring.bus);
-	g->tx_ring.va = ops->dma_alloc(ctx, DTV_GEM_TX_DESCS * DTV_GEM_DESC_BYTES, DTV_GEM_DMA_ALIGN,
-				       &g->tx_ring.bus);
-	g->rx_buffers.va = ops->dma_alloc(ctx, DTV_GEM_RX_DESCS * DTV_GEM_RX_BUFFER_BYTES,
-					  DTV_GEM_DMA_ALIGN, &g->rx_buffers.bus);
-	g->tx_buffers.va = ops->dma_alloc(ctx, DTV_GEM_TX_DESCS * DTV_GEM_TX_BUFFER_BYTES,
-					  DTV_GEM_DMA_ALIGN, &g->tx_buffers.bus);
-	g->park.va = ops->dma_alloc(ctx, DTV_GEM_DMA_ALIGN, DTV_GEM_DMA_ALIGN, &g->park.bus);
-	g->rx_ring.size = DTV_GEM_RX_DESCS * DTV_GEM_DESC_BYTES;
-	g->tx_ring.size = DTV_GEM_TX_DESCS * DTV_GEM_DESC_BYTES;
+	/* The memory: four contiguous blocks. Each descriptor ring holds one extra parked
+	 * descriptor at slot DTV_GEM_{RX,TX}_DESCS so secondary queues share RBQPH / TBQPH with
+	 * queue 0; DTV_GEM_RING_ALLOC_BYTES / DTV_GEM_RING_ALIGN (8 KiB) prevents a ring from
+	 * straddling a 4 GiB boundary and keeps size a multiple of align for aligned_alloc. */
+	g->rx_ring.size = DTV_GEM_RING_ALLOC_BYTES;
+	g->tx_ring.size = DTV_GEM_RING_ALLOC_BYTES;
 	g->rx_buffers.size = DTV_GEM_RX_DESCS * DTV_GEM_RX_BUFFER_BYTES;
 	g->tx_buffers.size = DTV_GEM_TX_DESCS * DTV_GEM_TX_BUFFER_BYTES;
-	g->park.size = DTV_GEM_DMA_ALIGN;
+	g->rx_ring.va = ops->dma_alloc(ctx, g->rx_ring.size, DTV_GEM_RING_ALIGN, &g->rx_ring.bus);
+	g->tx_ring.va = ops->dma_alloc(ctx, g->tx_ring.size, DTV_GEM_RING_ALIGN, &g->tx_ring.bus);
+	g->rx_buffers.va =
+	    ops->dma_alloc(ctx, g->rx_buffers.size, DTV_GEM_DMA_ALIGN, &g->rx_buffers.bus);
+	g->tx_buffers.va =
+	    ops->dma_alloc(ctx, g->tx_buffers.size, DTV_GEM_DMA_ALIGN, &g->tx_buffers.bus);
 	if (g->rx_ring.va == NULL || g->tx_ring.va == NULL || g->rx_buffers.va == NULL ||
-	    g->tx_buffers.va == NULL || g->park.va == NULL) {
+	    g->tx_buffers.va == NULL) {
 		say(g, "a DMA block could not be allocated");
+		dtv_gem_release(g);
+		return DTV_GEM_ENOMEM;
+	}
+	/* RBQPH and TBQPH hold one high 32-bit word per ring: a ring must not cross 4 GiB. */
+	if (hi32(g->rx_ring.bus) != hi32(g->rx_ring.bus + g->rx_ring.size - 1u) ||
+	    hi32(g->tx_ring.bus) != hi32(g->tx_ring.bus + g->tx_ring.size - 1u)) {
+		say(g, "a descriptor ring crosses a 4 GiB boundary");
 		dtv_gem_release(g);
 		return DTV_GEM_ENOMEM;
 	}

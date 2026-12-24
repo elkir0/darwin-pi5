@@ -1,8 +1,8 @@
 From 4bd1c6dd49e80aee6708bcc0f37a1a995a839ece Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 15 Dec 2026 18:29:29 -0400
-Subject: [PATCH 141/143] arm64: the PAC words are classified by one table,
- shared by the EL0 emulation and the pager (ADR 0023)
+Subject: [PATCH] arm64: the PAC words are classified by one table, shared by
+ the EL0 emulation and the pager (ADR 0023)
 
 The EL0 emulation of sleh.c (patches 0084, 0099 and 0123) recognised
 Apple's arm64e words with its own masks, and tools/pacstrip rewrites them

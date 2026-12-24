@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -282,6 +283,25 @@ def _add_common(parser: argparse.ArgumentParser, mode: Mode) -> None:
         " --disk",
     )
     parser.add_argument(
+        "--usb-uas",
+        action="store_true",
+        help="make --usb-disk a USB Attached SCSI device (usb-uas with a scsi-hd) in place of"
+        " usb-storage: Apple's stack drives it (dtvusb=apple), ours does not",
+    )
+    parser.add_argument(
+        "--usb-bus",
+        action="store_true",
+        help="attach the xHCI controller (id=xhci) and publish /arm-io/pcie with no device of our"
+        " own on it: the devices are --qemu-extra's, on bus=xhci.0",
+    )
+    parser.add_argument(
+        "--qemu-extra",
+        default="",
+        metavar="WORDS",
+        help="more words for QEMU's command line, split as a shell does"
+        " ('-device usb-hub,bus=xhci.0,port=1 -device usb-mouse,bus=xhci.0,port=1.1')",
+    )
+    parser.add_argument(
         "--nvme-disk",
         type=Path,
         metavar="FILE",
@@ -511,7 +531,7 @@ def run_boot(args: argparse.Namespace, mode: Mode, image: Path | None) -> int:
             lp_sip0=args.lp_sip0,
             blobs=args.blob,
             virtio_mmio=disk_path is not None,
-            pcie_ecam=usb_disk is not None or nvme_disk is not None or args.input,
+            pcie_ecam=usb_disk is not None or nvme_disk is not None or args.input or args.usb_bus,
         )
         run_capture(pack, cwd=REPO_ROOT)
         qemu = qemu_argv(
@@ -527,6 +547,9 @@ def run_boot(args: argparse.Namespace, mode: Mode, image: Path | None) -> int:
             nvme_disk=nvme_disk,
             input_devices=args.input,
             qmp=qmp,
+            usb_bus=args.usb_bus,
+            usb_uas=args.usb_uas,
+            extra=shlex.split(args.qemu_extra),
         )
         meta = build_meta(
             mode=mode.name,

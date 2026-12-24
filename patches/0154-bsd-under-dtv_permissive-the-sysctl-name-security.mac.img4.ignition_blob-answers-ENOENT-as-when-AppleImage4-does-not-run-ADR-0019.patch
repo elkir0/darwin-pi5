@@ -1,7 +1,7 @@
 From f196ab8a3450ec520e1149690a69e4565b1556b5 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 18:27:59 -0400
-Subject: [PATCH 154/157] bsd: under dtv_permissive, the sysctl name
+Subject: [PATCH] bsd: under dtv_permissive, the sysctl name
  security.mac.img4.ignition_blob answers ENOENT, as when AppleImage4 does not
  run (ADR 0019)
 

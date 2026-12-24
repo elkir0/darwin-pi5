@@ -11,11 +11,13 @@ BCM2712 boot ROM
       ├─ loads the DTB and passes its address in x0
       └─ TF-A BL31 armstub runs at EL3, drops to EL2
           └─ DarwinTV bootloader (EL2)
-              ├─ parks secondary cores
-              ├─ parses the firmware FDT (/memory)
-              ├─ copies the XNU Mach-O to 0x03000000 + 0x4000
+              ├─ parks secondary cores, drops EL2 → EL1
+              ├─ parses the firmware FDT (/memory, /reserved-memory, initrd)
+              ├─ enables EL1 MMU and caches (identity map, RAM Normal WB, MMIO Device, reserved unmapped)
+              ├─ unpacks a DTVPLZ41 LZ4 container if present, validates CRC32 (ARMv8 crc32x/crc32b)
+              ├─ copies the XNU Mach-O to 0x03000000 + 0x4000 (64-byte ldp/stp loops)
               ├─ builds the ADT and boot_args behind the kernel
-              └─ EL2 → EL1, x0 = boot_args, jump
+              └─ cleans caches to PoC, disables MMU/caches, restores EL1 state, x0 = boot_args, jump
                   └─ XNU → platform expert → bsd_init
 ```
 
@@ -69,7 +71,7 @@ Apple TV's `DeviceTree.j42dap.im4p` so `MobileGestalt` and `PineBoard` see the r
 | ADT | after the kernel |
 | `boot_args` | after the ADT |
 | Kernel RAM window | `0x03000000` … min(RAM, 4 GB) |
-| Ramdisk of the firmware (`ramfsfile`) | where `ramfsaddr` says, in the lower bank only: `0x08000000` over the network, `0x06000000` on the card (`configs/pi5/config-netboot.txt`, `config-sdcard.txt`). At `ramfsaddr=0x40000000` the firmware refuses it; its ceiling is the device tree of the firmware, at `0x2efec200`. Over the network the firmware ends a read 30 s after its request: about 100 MB at most. From the card it read 651 MiB in 29.5 s. The root image, when there is one, follows the payload at the next multiple of 16 KiB: `/chosen/memory-map/RAMDisk`, withheld through `/chosen/reserved-ranges`; the root of the card, 616 MiB, ends at `0x2eb54000` (`docs/facts.md`, "The root of tvOS from the card") |
+| Ramdisk of the firmware (`ramfsfile`) | where `ramfsaddr` says, in the lower bank only: `0x08000000` over the network, `0x06000000` on the card (`configs/pi5/config-netboot.txt`, `config-sdcard.txt`). At `ramfsaddr=0x40000000` the firmware refuses it; its ceiling is the device tree of the firmware, at `0x2efec200`. Over the network the firmware ends a read 30 s after its request: about 100 MB at most; wrapping the payload in a `DTVPLZ41` LZ4 container (`tools.payload pack --compress` or `compress IN OUT`) cuts transfer size and unpacks at the first clear 2 MiB boundary after the container inside the same bank. From the card it read 651 MiB in 29.5 s. The root image, when there is one, follows an uncompressed payload at the next multiple of 16 KiB: `/chosen/memory-map/RAMDisk`, withheld through `/chosen/reserved-ranges`; a root image behind a compressed payload is refused; the root of the card, 616 MiB, ends at `0x2eb54000` (`docs/facts.md`, "The root of tvOS from the card") |
 
 The BCM2712 `soc` block at `0x10_7c000000` is about 65.9 GiB, well above the 16 GiB maximum RAM
 (the 16 GiB end is `0x4_0000_0000`). It is not a RAM conflict. The first boot caps the kernel

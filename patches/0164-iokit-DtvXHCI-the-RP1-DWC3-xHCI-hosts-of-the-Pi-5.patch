@@ -1,7 +1,7 @@
 From 556c37ef858f338dc6781f537006eed5fd8186b1 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 17 Dec 2026 17:30:11 -0400
-Subject: [PATCH 164/170] iokit: DtvXHCI, the RP1 DWC3 xHCI hosts of the Pi 5
+Subject: [PATCH] iokit: DtvXHCI, the RP1 DWC3 xHCI hosts of the Pi 5
 
 Ported from DarwinTV patch 0105 (G3d), with the keyboard feed dropped as
 in 0161.

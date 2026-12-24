@@ -1,8 +1,8 @@
 From 46d6c6bf55ae2160b2ec28d847c58ac876160c0d Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 15 Dec 2026 18:30:45 -0400
-Subject: [PATCH 139/143] k27: mpo_vnode_check_lookup_preflight gains macOS
- 27's flags argument (ADR 0023)
+Subject: [PATCH] k27: mpo_vnode_check_lookup_preflight gains macOS 27's flags
+ argument (ADR 0023)
 
 Port of the OnePlus Pad 2 Pro port's patch 33/40, "k27:
 mpo_vnode_check_lookup_preflight gains macOS 27's flags"

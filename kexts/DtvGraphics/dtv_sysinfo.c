@@ -259,3 +259,79 @@ bool dtv_sysinfo_gencmd_line(struct dtv_sysinfo_state *s, const char *cmd, uint3
 	dtv_sysinfo_one_line(resp, out, out_len);
 	return out[0] != '\0';
 }
+
+static const char *board_maker_name(uint32_t code)
+{
+	/* Official Raspberry Pi new-style revision codes, bits [19:16]. */
+	switch (code) {
+	case 0u:
+		return "Sony UK";
+	case 1u:
+		return "Egoman";
+	case 2u:
+	case 4u:
+		return "Embest";
+	case 3u:
+		return "Sony Japan";
+	case 5u:
+		return "Stadium";
+	default:
+		return NULL;
+	}
+}
+
+static const char *board_model_name(uint32_t type)
+{
+	/* Official Raspberry Pi new-style revision codes, bits [11:4] (BCM2712 family). */
+	switch (type) {
+	case 0x17u:
+		return "Raspberry Pi 5";
+	case 0x18u:
+		return "Compute Module 5";
+	case 0x19u:
+		return "Raspberry Pi 500";
+	case 0x1au:
+		return "Compute Module 5 Lite";
+	default:
+		return NULL;
+	}
+}
+
+bool dtv_sysinfo_decode_board_rev(uint32_t rev, struct dtv_sysinfo_board *out)
+{
+	uint32_t mem_code;
+
+	if (out == NULL) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	if ((rev & (1u << 23)) == 0u) {
+		return false;
+	}
+	mem_code = (rev >> 20) & 7u;
+	if (mem_code > 6u) {
+		return false; /* 0..6 cover 256 MiB..16384 MiB; 7 is unassigned */
+	}
+	out->raw = rev;
+	out->mem_mib = 256u << mem_code;
+	out->type = (rev >> 4) & 0xffu;
+	out->processor = (rev >> 12) & 0xfu;
+	out->pcb_rev = rev & 0xfu;
+	out->model = board_model_name(out->type);
+	out->maker = board_maker_name((rev >> 16) & 0xfu);
+	return true;
+}
+
+bool dtv_sysinfo_read_board_rev(struct dtv_sysinfo_state *s, struct dtv_sysinfo_board *out)
+{
+	uint32_t rev = 0u;
+
+	if (s == NULL || s->ops == NULL || s->ops->fw_property == NULL || out == NULL) {
+		return false;
+	}
+	if (s->ops->fw_property(s->ctx, DTV_SYSINFO_BOARD_REV_TAG, &rev, sizeof(rev)) != 0 ||
+	    rev == 0u) {
+		return false;
+	}
+	return dtv_sysinfo_decode_board_rev(rev, out);
+}

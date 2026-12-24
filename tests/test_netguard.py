@@ -22,6 +22,7 @@ kernel header, no logging, no mutable state, no floating point.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import shutil
@@ -34,6 +35,8 @@ ROOT = Path(__file__).resolve().parents[1]
 KEXT = ROOT / "kexts" / "DtvGraphics"
 CORE_C = KEXT / "dtv_netguard.c"
 CORE_H = KEXT / "dtv_netguard.h"
+ETH_ARG_H = KEXT / "DtvEthArg.h"
+RELAY_PY = ROOT / "hil_tools" / "relay" / "webrelay.py"
 HOST_SOURCE = ROOT / "tests" / "netguard_host.c"
 
 # The flags the brief gives the host build, plus debug info and no sanitize recovery.
@@ -72,6 +75,10 @@ EXPECTED_SCENARIOS = [
     "test_ipv6_ula_and_link_local_look_inside_at_nothing",
     "test_other_ethertypes_refused",
     "test_verdicts_and_reasons",
+    "test_web_ipv4_global_and_apple",
+    "test_web_ipv6_global_and_apple",
+    "test_web_dns_and_ports",
+    "test_web_dns_fuzz_20000",
     "sweep_all",
     "test_million_random_frames",
 ]
@@ -164,8 +171,89 @@ def test_netguard_core_is_pure() -> None:
 def test_netguard_header_documents_the_blind_spots() -> None:
     """The header says what the guard cannot see, as the brief asks."""
     text = CORE_H.read_text()
-    for phrase in ("proxy", "VPN", "DNS", "development guard", "not a firewall"):
+    for phrase in ("proxy", "VPN", "DNS", "DNS over HTTPS", "development guard", "not a firewall"):
         assert phrase in text, phrase
+
+
+def test_apple_domain_lists_match_webrelay() -> None:
+    """dtv_netguard.c and webrelay.py share the exact same Apple domain and TLD lists."""
+    spec = importlib.util.spec_from_file_location("webrelay_check", RELAY_PY)
+    assert spec is not None and spec.loader is not None
+    webrelay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(webrelay)
+
+    text = stripped(CORE_C.read_text())
+
+    def extract_array(name: str) -> tuple[str, ...]:
+        m = re.search(rf"\b{name}\s*\[\]\s*=\s*\{{(.*?)\}};", text, flags=re.S)
+        assert m is not None, f"missing array {name} in {CORE_C}"
+        return tuple(re.findall(r'"([^"]+)"', m.group(1)))
+
+    assert extract_array("kAppleNames") == webrelay.APPLE_NAMES
+    assert extract_array("kAppleTlds") == webrelay.APPLE_TLDS
+
+
+def test_dtv_netguard_mode_boot_arg_parser(tmp_path: Path) -> None:
+    """DtvEthArg.h parses dtvnet_open=0|1|2 strictly and maps anything else to 0."""
+    cc = compiler()
+    # Stub minimal IOKit/pexpert headers so DtvEthArg.h compiles and runs on the host.
+    (tmp_path / "IOKit").mkdir()
+    (tmp_path / "IOKit" / "IOLib.h").write_text("#pragma once\n")
+    (tmp_path / "pexpert").mkdir()
+    (tmp_path / "pexpert" / "pexpert.h").write_text(
+        "#pragma once\n"
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "bool PE_parse_boot_arg_str(const char *arg_string, void *arg_ptr, int max_len);\n"
+    )
+    harness = tmp_path / "arg_test.c"
+    harness.write_text(
+        "#include <assert.h>\n"
+        "#include <stdbool.h>\n"
+        "#include <string.h>\n"
+        "#include <pexpert/pexpert.h>\n"
+        "static const char *g_arg = NULL;\n"
+        "bool PE_parse_boot_arg_str(const char *name, void *out, int max_len) {\n"
+        '    if (strcmp(name, "dtvnet_open") != 0 || g_arg == NULL) return false;\n'
+        "    strncpy((char *)out, g_arg, (size_t)max_len - 1u);\n"
+        "    ((char *)out)[max_len - 1] = '\\0';\n"
+        "    return true;\n"
+        "}\n"
+        '#include "DtvEthArg.h"\n'
+        "int main(void) {\n"
+        "    g_arg = NULL;  assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_LOCAL);\n"
+        '    g_arg = "0";   assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_LOCAL);\n'
+        '    g_arg = "1";   assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_OPEN);\n'
+        '    g_arg = "2";   assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_WEB);\n'
+        '    g_arg = "3";   assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_LOCAL);\n'
+        '    g_arg = "-1";  assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_LOCAL);\n'
+        '    g_arg = "1x";  assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_LOCAL);\n'
+        '    g_arg = "02";  assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_LOCAL);\n'
+        '    g_arg = "";    assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_LOCAL);\n'
+        '    g_arg = "web"; assert(dtvNetGuardMode() == DTV_NETGUARD_MODE_LOCAL);\n'
+        "    return 0;\n"
+        "}\n"
+    )
+    binary = tmp_path / "arg_test"
+    built = subprocess.run(
+        [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{tmp_path}",
+            f"-I{KEXT}",
+            str(harness),
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr.decode(errors="replace")
+    ran = subprocess.run([str(binary)], capture_output=True, check=False)
+    assert ran.returncode == 0, ran.stderr.decode(errors="replace")
 
 
 def test_netguard_host(tmp_path: Path) -> None:

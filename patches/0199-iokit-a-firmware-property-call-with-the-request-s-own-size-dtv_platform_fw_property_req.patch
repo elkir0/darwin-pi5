@@ -1,8 +1,8 @@
 From 48c7383a0f5c99a0e8758173c13f6a1e91748d78 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Mon, 21 Dec 2026 14:46:27 -0400
-Subject: [PATCH 199/200] iokit: a firmware property call with the request's
- own size (dtv_platform_fw_property_req)
+Subject: [PATCH] iokit: a firmware property call with the request's own size
+ (dtv_platform_fw_property_req)
 
 GET_EDID_BLOCK (0x00030020) takes a 4-byte request and answers 136 bytes; announced whole, the request is refused by the firmware with status 0x80000001 (m27-hw-91). dtv_platform_fw_property_req() says the request's size; dtv_platform_fw_property() is it with the whole value, as before.
 ---

@@ -45,6 +45,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from tools.prelink.barriers import widen_barriers
 from tools.prelink.closure import resolve_closure
 from tools.prelink.emit import emit
 from tools.prelink.errors import PrelinkError
@@ -228,6 +229,24 @@ def build_parser() -> argparse.ArgumentParser:
         "exact symbol",
     )
     parser.add_argument(
+        "--stand-in",
+        action="append",
+        default=[],
+        metavar="BUNDLE_ID",
+        help="leave this library, and what only it needs, out of the closure: the symbols its "
+        "users bind are the kernel's own exports of the same names, and the emitted entries no "
+        "longer list it; repeatable",
+    )
+    parser.add_argument(
+        "--outer-shareable",
+        action="append",
+        default=[],
+        metavar="BUNDLE_ID",
+        help="widen the inner-shareable barriers (dmb ish, dmb ishst, dmb ishld and the dsb forms) "
+        "of this module to outer-shareable: what a driver written for a bus inside the coherency "
+        "of the caches needs when its device is a PCI Express master outside it; repeatable",
+    )
+    parser.add_argument(
         "--fips-reseal",
         action="store_true",
         help="when the closure holds com.apple.kec.corecrypto, recompute its kernel FIPS HMAC "
@@ -283,13 +302,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             roots = external_roots(info, prelink_entries(collection_info(collection)), roots)
         if args.rewrite_pac:
             entries = prelink_entries(collection_info(collection))
-            closure = resolve_closure(entries, roots, collection)
+            closure = resolve_closure(entries, roots, collection, tuple(args.stand_in))
             patched, pac_results = rewrite_closure_pac(collection.data, closure)
             # The rewrite changes no load command and no offset, so the closure it computes is
             # the one the original gave: re-open the patched copy and resolve and emit on it.
             collection = MachO.from_bytes(patched)
         entries = prelink_entries(collection_info(collection))
-        closure = resolve_closure(entries, roots, collection)
+        closure = resolve_closure(entries, roots, collection, tuple(args.stand_in))
+        barriers: dict[str, int] = {}
+        if args.outer_shareable:
+            widened, barriers = widen_barriers(collection.data, closure, args.outer_shareable)
+            collection = MachO.from_bytes(widened)
+            entries = prelink_entries(collection_info(collection))
+            closure = resolve_closure(entries, roots, collection, tuple(args.stand_in))
         placement = choose_placement(
             kernel, closure, anchor=args.anchor, require_aligned=args.require_aligned_modules
         )
@@ -342,6 +367,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OSError as exc:
         print(f"{PROGRAM}: {exc}", file=sys.stderr)
         return 1
+    if barriers:
+        emission.report["outer_shareable"] = barriers
     if pac_results is not None:
         emission.report["pac"] = [
             {

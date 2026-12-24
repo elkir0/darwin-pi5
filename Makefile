@@ -11,7 +11,11 @@ COLLECTION ?=
 KEXT_OUT ?= build/kexts/kernel.kext.macho
 PRELINK_ARGS ?=
 
-.PHONY: help bootstrap check lint test fmt docs loader qemu testpayload xnu-fetch xnu-patches fetch-dtb refs netboot payload kext clean
+# the installer factory (docs/installer-factory.md): tools.installer kit
+CROSS_COMPILE ?= aarch64-linux-gnu-
+INSTALLER_ARGS ?=
+
+.PHONY: help bootstrap check lint test fmt docs loader qemu testpayload xnu-fetch xnu-patches fetch-dtb refs netboot payload kext installer installer-loader clean
 
 help:
 	@echo "darwin-pi5"
@@ -31,6 +35,9 @@ help:
 	@echo "                      KEXT_OUT and PRELINK_ARGS -- the tools.prelink arguments of"
 	@echo "                      the closure, starting with --, e.g."
 	@echo "                      PRELINK_ARGS='-- --root com.apple.filesystems.hfs.kext --anchor 0xfffffff007c00000 --rewrite-pac'"
+	@echo "  make installer      assemble dist/darwin-pi5-installer-VERSION.zip from the builds, or refuse"
+	@echo "                      (INSTALLER_ARGS='--inputs FILE' says where they are; docs/installer-factory.md)"
+	@echo "  make installer-loader  the loader of a disk, bootloader/build/installer/loader8.img"
 	@echo "  make clean          remove build output"
 
 bootstrap:
@@ -88,6 +95,13 @@ kext:
 
 netboot:
 	./scripts/make-netboot-dir.sh
+
+installer:
+	python3 -m tools.installer kit $(INSTALLER_ARGS)
+
+installer-loader:
+	python3 -m tools.installer loader --out bootloader/build/installer/loader8.img \
+	    --cross-compile "$(CROSS_COMPILE)"
 
 clean:
 	$(MAKE) -C bootloader clean

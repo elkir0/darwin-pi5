@@ -1,8 +1,8 @@
-From b64b9c3e8c4490b0b9824d7077a9c371aea5e894 Mon Sep 17 00:00:00 2001
+From 215d497b4c41b9a930791e1a020338b2062c503d Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 22 Dec 2026 00:03:37 -0400
-Subject: [PATCH 204/206] iokit: the decisions of a job queue for the GPU, as a
- pure C core (macOS route)
+Subject: [PATCH] iokit: the decisions of a job queue for the GPU, as a pure C
+ core (macOS route)
 
 dtv_v3d_queue.c says which GPU job runs next, what each waits for, whose failure it was
 and when a freed BO may be given back: in order within a connection, one job each in turn

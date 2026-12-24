@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""Start the installer of this kit (docs/install.md). Python 3.9 or later, standard library only."""
+
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+if sys.version_info < (3, 9):  # noqa: UP036 -- the message is for who has an older one
+    sys.exit("darwin-pi5-install needs Python 3.9 or later: install Apple's command line tools")
+sys.path.insert(0, HERE)  # this kit's tools, whatever folder it is started from
+sys.dont_write_bytecode = True
+
+from tools.installer.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

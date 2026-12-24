@@ -1,0 +1,30 @@
+# darwin-pi5: what the firmware of the Raspberry Pi 5 reads on this disk.
+# Made by darwin-pi5-install. README.txt, beside this file, says what the disk is.
+
+# ---- how macOS starts: keep ONE of these two lines without the "#" ----
+# payload.bin         everyday: the one used most
+# payload-strict.bin  strict: Apple's own Sandbox, AMFI and System Integrity Protection
+@RAMFSFILE@
+
+# ---- nothing to change below ----
+[all]
+arm_64bit=1
+kernel=kernel8.img
+kernel_address=0x200000
+
+# Where the payload goes in memory: above the end of the kernel, below the firmware's device tree.
+ramfsaddr=0x10000000
+
+# Keep the link to RP1 (USB, Ethernet) as the bootloader set it up: the kernel does not train it.
+pciex4_reset=0
+
+# A supply that is not a 5 A one: let the USB ports give 1.6 A all the same, which a USB SSD needs.
+usb_max_current_enable=1
+
+# The start of the firmware on the debug connector (3 pins, 115200 8N1).
+uart_2ndstage=1
+
+# The framebuffer that the bootloader makes and that the kernel draws in.
+framebuffer_width=1920
+framebuffer_height=1080
+framebuffer_depth=32

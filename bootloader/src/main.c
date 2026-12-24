@@ -1,10 +1,14 @@
 #include "board.h"
 #include "boot.h"
 #include "fdt.h"
+#include "mmu.h"
 #include "payload.h"
 #include "pl011.h"
 
 #include <stdint.h>
+
+extern char __loader_start[];
+extern char __stack_top[];
 
 /* One counter per core of the entries of the secondary cores into the loader
  * (start.S): cores 1, 2 and 3 by number, a core of another number in the
@@ -23,6 +27,25 @@ static void put_count(uint32_t value)
 	} while (value != 0);
 	while (n > 0) {
 		pl011_putc(PL011_BASE, digits[--n]);
+	}
+}
+
+static uint64_t read_ticks(void)
+{
+	uint64_t value;
+
+	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value));
+	return value;
+}
+
+static void load_fail(const char *message) __attribute__((noreturn));
+static void load_fail(const char *message)
+{
+	pl011_puts(PL011_BASE, "\nload error: ");
+	pl011_puts(PL011_BASE, message);
+	pl011_puts(PL011_BASE, "\n");
+	for (;;) {
+		__asm__ volatile("wfe");
 	}
 }
 
@@ -50,7 +73,11 @@ void loader_main(uint64_t dtb)
 	struct fdt fdt;
 	struct fdt_region initrd;
 	const void *payload = (const void *)(uintptr_t)PAYLOAD_ADDR;
+	uint64_t region_size = PAYLOAD_MAX_SIZE;
+	uint64_t crc_ticks = 0u;
+	uint64_t raw_crc_ticks = 0u;
 	int have_initrd = 0;
+	int unpacked_lz4 = 0;
 	int fdt_ok;
 	uint64_t mpidr;
 	uint64_t cntfrq;
@@ -158,6 +185,7 @@ void loader_main(uint64_t dtb)
 			/* The firmware loaded the payload as a ramdisk and said where: a
 			 * root may follow it in the same region. */
 			payload = (const void *)(uintptr_t)initrd.start;
+			region_size = initrd.size;
 			have_initrd = 1;
 			pl011_puts(PL011_BASE, "initrd:  ");
 			pl011_put_hex(PL011_BASE, (uintptr_t)initrd.start);
@@ -173,9 +201,69 @@ void loader_main(uint64_t dtb)
 		pl011_puts(PL011_BASE, "\n");
 	}
 
-	if (payload_validate(payload, PAYLOAD_MAX_SIZE, &info)) {
+	/* Enable EL1 MMU and caches now that /memory and reservations are known. */
+	if (mmu_enable(fdt_ok ? &fdt : 0, dtb, have_initrd ? &initrd : 0)) {
+		pl011_puts(PL011_BASE, "mmu:     on\n");
+	} else {
+		pl011_puts(PL011_BASE, "mmu:     off (table pool exhausted)\n");
+	}
+
+	if (payload_is_lz4(payload, region_size)) {
+		const struct payload_lz4_header *container =
+		    (const struct payload_lz4_header *)payload;
+		const char *err = "invalid compressed payload";
+		struct fdt_region dummy_root;
+		struct fdt_region fallback_bank;
+		uint64_t kernel_phys = 0u;
+		uint64_t kernel_top = 0u;
+		uint64_t unpack_pa;
+		uint64_t t0;
+		uint64_t t1;
+
+		if (!payload_lz4_validate(payload, region_size, PAYLOAD_MAX_SIZE, &err,
+					  &crc_ticks)) {
+			load_fail(err);
+		}
+		if (have_initrd && fdt_initrd_root(&initrd, container->total_size, &dummy_root)) {
+			load_fail("root image behind a compressed payload is not supported");
+		}
+		if (!payload_lz4_peek_kernel(payload, &kernel_phys, &kernel_top, &err)) {
+			load_fail(err);
+		}
+		fallback_bank.start = (uint64_t)LOAD_ADDR;
+		fallback_bank.size =
+		    ((uint64_t)PAYLOAD_ADDR + 2u * (uint64_t)PAYLOAD_MAX_SIZE + MMU_BLOCK_2M - 1u) &
+		    ~(MMU_BLOCK_2M - 1u);
+		fallback_bank.size -= fallback_bank.start;
+
+		unpack_pa = payload_choose_unpack_addr(
+		    (uint64_t)(uintptr_t)payload, container->total_size, container->raw_size,
+		    fdt_ok ? &fdt : 0, dtb, &fallback_bank, (uint64_t)(uintptr_t)__loader_start,
+		    (uint64_t)(uintptr_t)__stack_top, kernel_phys, kernel_top);
+		if (unpack_pa == 0u) {
+			load_fail("no room to unpack compressed payload");
+		}
+
+		t0 = read_ticks();
+		if (!payload_lz4_unpack(payload, (uint8_t *)(uintptr_t)unpack_pa,
+					container->raw_size, &err)) {
+			load_fail(err);
+		}
+		t1 = read_ticks();
+		print_duration_ms("unpack:  ", t1 - t0, cntfrq);
+		mmu_record_dirty(unpack_pa, container->raw_size);
+
+		payload = (const void *)(uintptr_t)unpack_pa;
+		have_initrd = 0;
+		unpacked_lz4 = 1;
+	}
+
+	if (payload_validate_timed(payload, PAYLOAD_MAX_SIZE, &info, &raw_crc_ticks)) {
+		print_duration_ms("crc:     ", crc_ticks + raw_crc_ticks, cntfrq);
 		payload_print(&info);
 		boot_handoff(fdt_ok ? &fdt : 0, dtb, &info, have_initrd ? &initrd : 0);
+	} else if (unpacked_lz4) {
+		load_fail("unpacked payload is invalid");
 	} else {
 		pl011_puts(PL011_BASE, "no valid payload at ");
 		pl011_put_hex(PL011_BASE, (uintptr_t)payload);

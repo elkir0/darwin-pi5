@@ -21,6 +21,24 @@ extern "C" {
 
 /* The gencmd property tag (M/ board_info.hpp: kTagGetGencmdResult). */
 #define DTV_SYSINFO_GENCMD_TAG 0x00030080u
+/* The firmware board revision tag (Raspberry Pi Mailbox property interface). */
+#define DTV_SYSINFO_BOARD_REV_TAG 0x00010002u
+
+/*
+ * Decoded fields of a Raspberry Pi new-style board revision (bit 23 set; official Raspberry Pi
+ * revision-codes specification).  Note that `maker` (bits [19:16]) is the board factory (e.g.
+ * Sony UK), NOT the SDRAM chip manufacturer; the SDRAM chip maker comes from LPDDR4 mode
+ * register MR5 via `readmr 5` (`dtv_sysinfo_read_mr`).
+ */
+struct dtv_sysinfo_board {
+	uint32_t raw;	    /* raw revision word, e.g. 0xd04171 */
+	uint32_t mem_mib;   /* installed RAM in MiB: 256 << ((raw >> 20) & 7), up to 16384 */
+	uint32_t type;	    /* model code bits [11:4]: 0x17 Pi 5, 0x18 CM5, 0x19 Pi 500, 0x1a CM5L */
+	uint32_t processor; /* processor code bits [15:12]: 4 = BCM2712 */
+	uint32_t pcb_rev;   /* PCB revision minor digit bits [3:0] */
+	const char *model;  /* human name of `type`, or NULL if unlisted */
+	const char *maker;  /* board factory name for bits [19:16], or NULL if unlisted */
+};
 
 /*
  * The most one firmware property call carries (DtvPlatform.h: `bytes` is a multiple of 4, at
@@ -102,6 +120,18 @@ bool dtv_sysinfo_gencmd_line(struct dtv_sysinfo_state *s, const char *cmd, uint3
 
 /* Multi-line gencmd output as one line (M/ sysinfo_pi5.hpp: one_line). */
 void dtv_sysinfo_one_line(const char *in, char *out, uint32_t out_len);
+
+/*
+ * Decode a Raspberry Pi new-style board revision word (bit 23 set): installed RAM size in MiB
+ * (256 MiB << code for codes 0..6, i.e. 256 MiB..16384 MiB), PCB manufacturer, processor, model
+ * and PCB revision.  False for 0, old-style codes (bit 23 clear), or reserved memory code 7.
+ */
+bool dtv_sysinfo_decode_board_rev(uint32_t rev, struct dtv_sysinfo_board *out);
+
+/*
+ * Query GET_BOARD_REVISION (0x00010002) through ops->fw_property and decode it.
+ */
+bool dtv_sysinfo_read_board_rev(struct dtv_sysinfo_state *s, struct dtv_sysinfo_board *out);
 
 #if defined(__cplusplus)
 }

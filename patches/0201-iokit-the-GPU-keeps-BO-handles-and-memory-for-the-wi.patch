@@ -1,4 +1,4 @@
-From a875f61ceaee863aec2de6d68d41c9cf0f517abe Mon Sep 17 00:00:00 2001
+From 3e9aed4681797ed1cddcaa28ade108060b7caba1 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Mon, 21 Dec 2026 23:18:43 -0400
 Subject: [PATCH] iokit: the GPU keeps BO handles and memory for the window

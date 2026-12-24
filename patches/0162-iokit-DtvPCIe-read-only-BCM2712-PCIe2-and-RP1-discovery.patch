@@ -1,8 +1,7 @@
 From 39d209b3f6f1e8bb575cff6a76d7e62704b3d6d9 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 17 Dec 2026 17:25:04 -0400
-Subject: [PATCH 162/170] iokit: DtvPCIe, read-only BCM2712 PCIe2 and RP1
- discovery
+Subject: [PATCH] iokit: DtvPCIe, read-only BCM2712 PCIe2 and RP1 discovery
 
 Ported from DarwinTV patch 0104 (G3a), written for xnu-8796: the plain-C
 BCM2712 PCIe2 core (dtv_pcie_brcm.c/.h) and the IOKit service DtvPCIe

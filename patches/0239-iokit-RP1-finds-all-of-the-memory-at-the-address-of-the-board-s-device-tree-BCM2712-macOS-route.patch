@@ -1,0 +1,73 @@
+From 5f540ee4d8882ee98077dbc72cefc1897e2ed1ef Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 13:19:17 -0400
+Subject: [PATCH] iokit: RP1 finds all of the memory, at the address of the
+ board's device tree (BCM2712, macOS route)
+
+The firmware can leave a window of pcie2 that shows the RAM at its own addresses, as it does with
+pciex4_reset=0.  The root port keeps 0x80000000 to 0xbfffffff for RP1's registers, and what RP1
+asks for in that range never comes back up to the memory: a quarter of a 4 GB board's RAM is out
+of its reach, with no error in the controller.  Our USB and Ethernet drivers take their buffers
+anywhere and had been lucky; Apple's USB stack, which gives the controller any page, lost its
+disk after 4 to 8 seconds.
+
+DtvPCIe opens RC_BAR4, 64 GiB at 0x10_0000_0000, as dma-ranges asks, and gives that window alone
+to the drivers.  dtvpcie_high=0 keeps the firmware's.
+---
+ iokit/Kernel/arm/DtvPCIe.cpp | 40 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/iokit/Kernel/arm/DtvPCIe.cpp b/iokit/Kernel/arm/DtvPCIe.cpp
+index b693689..925972b 100644
+--- a/iokit/Kernel/arm/DtvPCIe.cpp
++++ b/iokit/Kernel/arm/DtvPCIe.cpp
+@@ -429,6 +429,46 @@ bool DtvPCIe::start(IOService *provider)
+ 		}
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * Where RP1's masters find the RAM.  The firmware's window may show it at its own addresses;
++	 * what lies at 0x80000000 to 0xbfffffff is then hidden from RP1 by the root port's window on
++	 * RP1's own registers, and a buffer there is never filled (m27-hw-243 to -251).  The board's
++	 * device tree shows the RAM at 0x10_0000_0000 (dma-ranges of pcie2): RC_BAR4 does here, and
++	 * the drivers are given that window alone, for dtv_platform_rp1() wants one offset.  The
++	 * firmware's window stays open: nothing uses it.  dtvpcie_high=0: the windows as the firmware
++	 * left them.
++	 */
++	{
++		struct dtv_pcie_brcm_in_win wins[DTV_BRCM_NUM_IN_WINS];
++		uint32_t high = 1u;
++
++		(void)PE_parse_boot_argn("dtvpcie_high", &high, sizeof(high));
++		if (high != 0u && !in_wins[3].enabled) {
++			rc = dtv_pcie_brcm_set_inbound_win(
++			    &dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va, 4u, DTV_BRCM_INBOUND_BAR4_PCIE,
++			    0u, DTV_BRCM_INBOUND_RAM_LIMIT);
++			memset(wins, 0, sizeof(wins));
++			(void)dtv_pcie_brcm_read_inbound_wins(&dtv_pcie_kern_ops,
++							      (void *)dtv_pcie_rc_va, wins);
++			if (rc == DTV_PCIE_BRCM_OK && wins[3].enabled &&
++			    wins[3].pcie_addr == DTV_BRCM_INBOUND_BAR4_PCIE) {
++				for (i = 0u; i < DTV_BRCM_NUM_IN_WINS; i++) {
++					if (in_wins[i].cpu_addr < DTV_BRCM_INBOUND_RAM_LIMIT) {
++						in_wins[i].enabled = false;
++					}
++				}
++				in_wins[3] = wins[3];
++			}
++			IOLog("dtv pcie: in[bar4] pcie 0x%llx -> cpu 0x%llx size 0x%llx: the RAM, for RP1's "
++			      "drivers (%d, enabled %u)\n",
++			      (unsigned long long)wins[3].pcie_addr,
++			      (unsigned long long)wins[3].cpu_addr, (unsigned long long)wins[3].size, rc,
++			      wins[3].enabled ? 1u : 0u);
++		}
++	}
++#endif
++
+ 	rc = dtv_pcie_brcm_ensure_sec_bus(&dtv_pcie_kern_ops, (void *)dtv_pcie_rc_va, &target_bus);
+ 	if (rc != DTV_PCIE_BRCM_OK) {
+ 		IOLog("dtv pcie: cannot set RC secondary bus (%d)\n", rc);
+-- 
+2.52.0
+

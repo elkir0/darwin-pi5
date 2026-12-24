@@ -1,0 +1,91 @@
+From 61216d80bba89febaaa408ad138603e785bedac0 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 06:26:27 -0400
+Subject: [PATCH] pexpert: a second line of boot arguments, in the device tree
+ (BCM2712)
+
+boot_args.CommandLine holds 1,023 bytes, and the everyday profile of macOS on the Pi 5 was at
+1,021: a new argument had to take the place of an old one.  /chosen/dtv-kernel-args is a line
+of the same form, of any length, which PE_parse_boot_argn() and PE_parse_boot_arg_str() look at
+when the first line does not have the argument.  kern.bootargs shows the first line only: an
+argument that a program reads stays there.  Without the property nothing changes.
+---
+ pexpert/gen/bootargs.c | 47 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+)
+
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+index 1ef8caa..9a24a9e 100644
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -188,13 +188,53 @@ gotit:
+ 	return arg_found;
+ }
+ 
++#if ARM64_BOARD_CONFIG_BCM2712
++/*
++ * A second line of boot arguments, /chosen/dtv-kernel-args of the device tree, for the
++ * arguments that only the kernel and its kexts read.  The first line has the bound of
++ * boot_args.CommandLine, 1,023 bytes, and the everyday profile of macOS was at 1,021 of them.
++ * It has the form of the first and is looked at second: an argument of the first wins.
++ * kern.bootargs does not show it, so an argument that a program reads stays in the first.
++ */
++static char *
++dtv_kernel_args(void)
++{
++	static char *line;      /* the tree stays where it is for good */
++	static char none[] = "";
++	DTEntry chosen;
++	void const *value;
++	unsigned int size;
++
++	if (line != NULL) {
++		return line;
++	}
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess) {
++		return none;            /* the tree is not there yet: ask again */
++	}
++	if (SecureDTGetProperty(chosen, "dtv-kernel-args", &value, &size) != kSuccess || size == 0 ||
++	    ((const char *)value)[size - 1] != '\0') {
++		line = none;
++	} else {
++		line = (char *)(uintptr_t)value;
++	}
++	return line;
++}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
++
+ boolean_t
+ PE_parse_boot_argn(
+ 	const char      *arg_string,
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
++#if ARM64_BOARD_CONFIG_BCM2712
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE)) {
++		return TRUE;
++	}
++	return PE_parse_boot_argn_internal(dtv_kernel_args(), arg_string, arg_ptr, max_len, FALSE);
++#else
+ 	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+ }
+ 
+ boolean_t
+@@ -214,7 +254,14 @@ PE_parse_boot_arg_str(
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
++#if ARM64_BOARD_CONFIG_BCM2712
++	if (PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE)) {
++		return TRUE;
++	}
++	return PE_parse_boot_argn_internal(dtv_kernel_args(), arg_string, arg_ptr, strlen, TRUE);
++#else
+ 	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+ }
+ 
+ #if defined(CONFIG_XNUPOST)
+-- 
+2.52.0
+

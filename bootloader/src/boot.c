@@ -43,12 +43,14 @@
  * /chosen/reserved-ranges: the payload has to carry the property (Q37).
  */
 
+#include "boot.h"
 #include "adt.h"
 #include "board.h"
 #include "boot_args.h"
 #include "counter.h"
 #include "entropy.h"
 #include "fdt.h"
+#include "mmu.h"
 #include "payload.h"
 #include "pl011.h"
 
@@ -84,42 +86,166 @@ static void fail(const char *message)
 	}
 }
 
-static void copy_block(uint8_t *dst, const uint8_t *src, uint64_t length)
+static void put_u64_dec(uint64_t value)
 {
-	uint64_t i;
+	char digits[20];
+	int n = 0;
 
-	if ((((uintptr_t)dst | (uintptr_t)src | (uintptr_t)length) & 7u) == 0) {
-		uint64_t *d = (uint64_t *)dst;
-		const uint64_t *s = (const uint64_t *)src;
-
-		if (dst <= src) {
-			for (i = 0; i < length / 8u; i++) {
-				d[i] = s[i];
-			}
-		} else {
-			for (i = length / 8u; i > 0; i--) {
-				d[i - 1] = s[i - 1];
-			}
-		}
-		return;
-	}
-	if (dst <= src) {
-		for (i = 0; i < length; i++) {
-			dst[i] = src[i];
-		}
-	} else {
-		for (i = length; i > 0; i--) {
-			dst[i - 1] = src[i - 1];
-		}
+	do {
+		digits[n++] = (char)('0' + value % 10u);
+		value /= 10u;
+	} while (value != 0u);
+	while (n > 0) {
+		pl011_putc(PL011_BASE, digits[--n]);
 	}
 }
 
-static void zero_block(uint8_t *dst, uint64_t length)
+void print_duration_ms(const char *label, uint64_t ticks, uint64_t freq)
+{
+	uint64_t ms = 0u;
+
+	if (freq != 0u) {
+		ms = (ticks / freq) * 1000u + ((ticks % freq) * 1000u) / freq;
+	}
+	pl011_puts(PL011_BASE, label);
+	put_u64_dec(ms);
+	pl011_puts(PL011_BASE, " ms\n");
+}
+
+static void copy_forward_64(uint8_t *dst, const uint8_t *src, uint64_t length)
+{
+	while (length > 0u && ((uintptr_t)dst & 7u) != 0u) {
+		*dst++ = *src++;
+		length--;
+	}
+#if defined(__aarch64__)
+	while (length >= 64u) {
+		uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+
+		__asm__ volatile("ldp %0, %1, [%8, #0]\n\t"
+				 "ldp %2, %3, [%8, #16]\n\t"
+				 "ldp %4, %5, [%8, #32]\n\t"
+				 "ldp %6, %7, [%8, #48]\n\t"
+				 "stp %0, %1, [%9, #0]\n\t"
+				 "stp %2, %3, [%9, #16]\n\t"
+				 "stp %4, %5, [%9, #32]\n\t"
+				 "stp %6, %7, [%9, #48]"
+				 : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3), "=&r"(r4), "=&r"(r5),
+				   "=&r"(r6), "=&r"(r7)
+				 : "r"(src), "r"(dst)
+				 : "memory");
+		src += 64u;
+		dst += 64u;
+		length -= 64u;
+	}
+#endif
+	while (length >= 8u) {
+		*(uint64_t *)dst = *(const uint64_t *)src;
+		src += 8u;
+		dst += 8u;
+		length -= 8u;
+	}
+	while (length-- > 0u) {
+		*dst++ = *src++;
+	}
+}
+
+static void copy_backward_64(uint8_t *dst, const uint8_t *src, uint64_t length)
+{
+	dst += length;
+	src += length;
+
+	while (length > 0u && ((uintptr_t)dst & 7u) != 0u) {
+		*--dst = *--src;
+		length--;
+	}
+#if defined(__aarch64__)
+	while (length >= 64u) {
+		uint64_t r0, r1, r2, r3, r4, r5, r6, r7;
+
+		src -= 64u;
+		dst -= 64u;
+		__asm__ volatile("ldp %0, %1, [%8, #0]\n\t"
+				 "ldp %2, %3, [%8, #16]\n\t"
+				 "ldp %4, %5, [%8, #32]\n\t"
+				 "ldp %6, %7, [%8, #48]\n\t"
+				 "stp %0, %1, [%9, #0]\n\t"
+				 "stp %2, %3, [%9, #16]\n\t"
+				 "stp %4, %5, [%9, #32]\n\t"
+				 "stp %6, %7, [%9, #48]"
+				 : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3), "=&r"(r4), "=&r"(r5),
+				   "=&r"(r6), "=&r"(r7)
+				 : "r"(src), "r"(dst)
+				 : "memory");
+		length -= 64u;
+	}
+#endif
+	while (length >= 8u) {
+		src -= 8u;
+		dst -= 8u;
+		*(uint64_t *)dst = *(const uint64_t *)src;
+		length -= 8u;
+	}
+	while (length-- > 0u) {
+		*--dst = *--src;
+	}
+}
+
+void copy_block(uint8_t *dst, const uint8_t *src, uint64_t length)
 {
 	uint64_t i;
 
-	for (i = 0; i < length; i++) {
-		dst[i] = 0;
+	if (dst == src || length == 0u) {
+		return;
+	}
+	if (dst < src || (uintptr_t)dst - (uintptr_t)src >= length) {
+		/* Non-overlapping or dst < src: forward copy is safe. */
+		if ((((uintptr_t)dst ^ (uintptr_t)src) & 7u) == 0u && length >= 8u) {
+			copy_forward_64(dst, src, length);
+			return;
+		}
+		for (i = 0; i < length; i++) {
+			dst[i] = src[i];
+		}
+		return;
+	}
+	/* Overlapping with dst > src: copy backward. */
+	if ((((uintptr_t)dst ^ (uintptr_t)src) & 7u) == 0u &&
+	    (uintptr_t)dst - (uintptr_t)src >= 64u && length >= 64u) {
+		copy_backward_64(dst, src, length);
+		return;
+	}
+	for (i = length; i > 0u; i--) {
+		dst[i - 1u] = src[i - 1u];
+	}
+}
+
+void zero_block(uint8_t *dst, uint64_t length)
+{
+	while (length > 0u && ((uintptr_t)dst & 7u) != 0u) {
+		*dst++ = 0u;
+		length--;
+	}
+#if defined(__aarch64__)
+	while (length >= 64u) {
+		__asm__ volatile("stp xzr, xzr, [%0, #0]\n\t"
+				 "stp xzr, xzr, [%0, #16]\n\t"
+				 "stp xzr, xzr, [%0, #32]\n\t"
+				 "stp xzr, xzr, [%0, #48]"
+				 :
+				 : "r"(dst)
+				 : "memory");
+		dst += 64u;
+		length -= 64u;
+	}
+#endif
+	while (length >= 8u) {
+		*(uint64_t *)dst = 0u;
+		dst += 8u;
+		length -= 8u;
+	}
+	while (length-- > 0u) {
+		*dst++ = 0u;
 	}
 }
 
@@ -132,7 +258,7 @@ static uint64_t virtual_counter(void)
 {
 	uint64_t value;
 
-	__asm__ volatile("mrs %0, cntvct_el0" : "=r"(value));
+	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(value));
 	return value;
 }
 
@@ -173,21 +299,28 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 	uint64_t args_pa;
 	uint64_t entry_pa;
 	uint64_t cntfrq;
+	uint64_t orig_cntfrq;
+	uint64_t copy_start;
+	uint64_t copy_end;
 	uint64_t top_of_kernel_data;
 	uint8_t *adt;
 	struct boot_args *args;
 	struct fdt_withheld withheld;
 	struct fdt_framebuffer fb;
 	struct fdt_region root;
+	struct mmu_region clean_ranges[2];
+	int clean_count = 0;
 	int have_root;
 	int len;
 	uint32_t i;
 
 	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+	orig_cntfrq = cntfrq;
 
 	/* 1. Addresses: check every destination before writing anything. */
 	if (header->virt_base > header->entry_va ||
 	    header->virt_base + header->mem_size < header->virt_base ||
+	    phys_base + header->mem_size < phys_base ||
 	    (uint64_t)(uintptr_t)payload + header->total_size < (uint64_t)(uintptr_t)payload ||
 	    (header->entry_va - header->virt_base) > header->mem_size) {
 		fail("payload addresses do not fit");
@@ -279,7 +412,9 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 	 * kernel's console will draw in it if the tree says where it is. */
 	fdt_framebuffer(fdt, ram_end, &withheld, &fb);
 
-	/* 2. The segments, then zero what the file does not provide. */
+	/* 2. The segments, then zero what the file does not provide.
+	 * Measured before counter_start() changes the Pi 5 counter prescaler. */
+	copy_start = virtual_counter();
 	for (i = 0; i < header->nsegs; i++) {
 		const struct payload_segment *seg = &info->segments[i];
 		uint8_t *dst = (uint8_t *)(uintptr_t)(phys_base + KERNEL_HEADER_OFFSET +
@@ -292,6 +427,8 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 	/* 3. The ADT, with what only the running board knows. */
 	adt = (uint8_t *)(uintptr_t)adt_pa;
 	copy_block(adt, info->adt, header->adt_size);
+	copy_end = virtual_counter();
+	print_duration_ms("copy:    ", copy_end - copy_start, orig_cntfrq);
 	cntfrq = counter_start(cntfrq, (const char *)adt_prop(adt, "/chosen", "boot-args", &len));
 	pl011_puts(PL011_BASE, "counter: ");
 	pl011_put_hex(PL011_BASE, cntfrq);
@@ -416,16 +553,15 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 			 : "r"(UINT64_C(0x300000))
 			 : "memory");
 
-	/* 5. EL1, MMU and caches off: x0 is the physical address of boot_args. */
-	__asm__ volatile("msr daifset, #0xf" : : : "memory");
-	__asm__ volatile("dsb sy; isb" : : : "memory");
-	__asm__ volatile("mov x0, %0\n"
-			 "mov x1, xzr\n"
-			 "mov x2, xzr\n"
-			 "mov x3, xzr\n"
-			 "br %1\n"
-			 :
-			 : "r"(args_pa), "r"(entry_pa)
-			 : "x1", "x2", "x3", "x0", "memory");
-	__builtin_unreachable();
+	/* 5. Clean everything XNU reads to PoC, turn off MMU and caches, restore
+	 * EL1 translation registers, and jump with x0 = physical boot_args. */
+	clean_ranges[clean_count].start = phys_base;
+	clean_ranges[clean_count].size = top_of_kernel_data - phys_base;
+	clean_count++;
+	if (have_root) {
+		clean_ranges[clean_count].start = root.start;
+		clean_ranges[clean_count].size = root.size;
+		clean_count++;
+	}
+	mmu_disable(args_pa, entry_pa, clean_ranges, clean_count);
 }

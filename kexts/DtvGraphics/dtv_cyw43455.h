@@ -526,6 +526,17 @@ struct dtv_cyw43455_ops {
 	 * DTV_CYW_REFUSED_NO_ENTROPY.  The kernel's source is the shell's (read_random).
 	 */
 	int (*random_bytes)(void *ctx, uint8_t *out, uint32_t n);
+	/*
+	 * The lock of the words of the GPIO controller and the pin controller that the Bluetooth
+	 * driver (dtv_bt.c) changes too: WL_ON (gpio 28) and BT_ON (gpio 29) are two bits of the
+	 * same three GPIO words, and gpio30..35 and gpio24..27 two fields of the pin controller's,
+	 * each written on a thread of its own.  A read-modify-write of one of those words is made
+	 * under it (a mutex), so that neither driver undoes the other's bits: a Wi-Fi restarted
+	 * while Bluetooth is brought up could switch its half of the chip off.  NULL when no other
+	 * driver shares the blocks (a test): nothing is taken.  Never taken from the interrupt.
+	 */
+	void (*shared_lock)(void *ctx);
+	void (*shared_unlock)(void *ctx);
 };
 
 /* One BSS of the scan table.  The network's name is personal data of the neighbours: it is

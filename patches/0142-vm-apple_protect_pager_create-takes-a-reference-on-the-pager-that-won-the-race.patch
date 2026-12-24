@@ -1,8 +1,8 @@
 From 517e2ee1d905818be54bcd563f072fa15dc601ac Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Tue, 15 Dec 2026 18:29:29 -0400
-Subject: [PATCH 142/143] vm: apple_protect_pager_create takes a reference on
- the pager that won the race
+Subject: [PATCH] vm: apple_protect_pager_create takes a reference on the pager
+ that won the race
 
 When apple_protect_pager_create() finds, after dropping and retaking the
 lock, that another thread queued a pager for the same backing object and

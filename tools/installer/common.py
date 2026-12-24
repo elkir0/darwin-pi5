@@ -1,0 +1,136 @@
+"""What every step of the installer shares: errors, messages, commands, sizes.
+
+SPDX-License-Identifier: MIT
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+
+CHUNK = 4 << 20
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_MISSING = 3  # a tool, a file or free space is missing
+EXIT_CHECK = 4  # a digest or a check is wrong
+EXIT_REFUSED = 5  # refused for safety: a drive, a file of Apple's, personal data
+
+
+class InstallError(Exception):
+    """A step cannot go on. The message says what happened, ``hint`` what to do next."""
+
+    def __init__(self, message: str, *, hint: str = "", code: int = EXIT_ERROR) -> None:
+        super().__init__(message)
+        self.hint = hint
+        self.code = code
+
+
+def say(message: str) -> None:
+    print(message, flush=True)
+
+
+def warn(message: str) -> None:
+    print(f"warning: {message}", file=sys.stderr, flush=True)
+
+
+def human(size: int) -> str:
+    """A size as drives are sold: powers of ten."""
+    value = float(size)
+    for unit in ("bytes", "kB", "MB", "GB"):
+        if value < 1000:
+            return f"{value:.0f} {unit}" if unit == "bytes" else f"{value:.1f} {unit}"
+        value /= 1000
+    return f"{value:.1f} TB"
+
+
+SIZE_SUFFIXES = {"": 1, "k": 10**3, "m": 10**6, "g": 10**9, "t": 10**12}
+
+
+def parse_size(text: str) -> int:
+    """``60g`` is 60,000,000,000 bytes; a bare number is in bytes."""
+    lowered = text.strip().lower().removesuffix("b")
+    digits = lowered.rstrip("kmgt")
+    suffix = lowered[len(digits) :]
+    if not digits.isdigit() or suffix not in SIZE_SUFFIXES:
+        raise InstallError(f"{text!r} is not a size (examples: 60g, 512m)", code=EXIT_USAGE)
+    return int(digits) * SIZE_SUFFIXES[suffix]
+
+
+def run(
+    command: Sequence[str | os.PathLike[str]],
+    *,
+    what: str,
+    data: bytes | None = None,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> bytes:
+    """Run a command, return what it prints, or raise with its last lines."""
+    words = [os.fspath(word) for word in command]
+    try:
+        done = subprocess.run(words, input=data, capture_output=True, cwd=cwd, env=env)
+    except FileNotFoundError:
+        raise InstallError(
+            f"{what}: {words[0]} is not on this Mac",
+            hint="run `doctor` to see which tools are missing",
+            code=EXIT_MISSING,
+        ) from None
+    if done.returncode:
+        text = (done.stderr + done.stdout).decode("utf-8", "replace").strip()
+        tail = "\n  ".join(text.splitlines()[-8:])
+        raise InstallError(f"{what} failed ({Path(words[0]).name}, {done.returncode}):\n  {tail}")
+    return done.stdout
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def need_free(folder: Path, size: int, what: str) -> None:
+    """Refuse a step that the disk has no room for, before it starts."""
+    probe = folder
+    while not probe.exists():
+        probe = probe.parent
+    free = shutil.disk_usage(probe).free
+    if free < size:
+        raise InstallError(
+            f"{what} needs {human(size)} free in {folder}, and there is {human(free)}",
+            hint="free some space, or give another folder with --work",
+            code=EXIT_MISSING,
+        )
+
+
+class Progress:
+    """One line that says how far a long copy is, a few times a minute when nobody watches."""
+
+    def __init__(self, what: str, total: int) -> None:
+        self.what, self.total, self.done = what, total, 0
+        self.live = sys.stdout.isatty()
+        self.shown = time.monotonic()
+
+    def add(self, count: int) -> None:
+        self.done += count
+        now = time.monotonic()
+        if now - self.shown < (0.5 if self.live else 20):
+            return
+        self.shown = now
+        share = f"{100 * self.done // max(self.total, 1)} %"
+        text = f"   {self.what}: {human(self.done)} of {human(self.total)}, {share}"
+        print(
+            "\r" + text.ljust(78) if self.live else text, end="" if self.live else "\n", flush=True
+        )
+
+    def end(self) -> None:
+        if self.live:
+            print("\r" + " " * 78 + "\r", end="", flush=True)

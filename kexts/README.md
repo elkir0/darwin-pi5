@@ -61,8 +61,8 @@ One kext, twelve classes (ADR 0018 point 2):
   queued with `inputPacket`'s queue option and flushed with `flushInputQueue` outside the
   transmit lock), sent frames from their mbuf chain into one staging buffer and then into
   the core's fixed transmit buffers. Every frame, in and out, passes the network guard
-  `dtv_netguard_allows` (`dtv_netguard.h`, on unless `dtvnet_open=1`); refused frames are
-  freed and counted by decade. No checksum offload, jumbo frames refused. Its parent's
+  `dtv_netguard_verdict` (`dtv_netguard.h`, mode from `dtvnet_open=0|1|2` via `DtvEthArg.h`,
+  default `0` local); refused frames are freed and counted by verdict and decade. No checksum offload, jumbo frames refused. Its parent's
   declaration is the same generated `build/kexts/gen/IOEthernetController.h` as
   `DtvNullEthernet`'s, and the interface's slots (`inputPacket` 277, `flushInputQueue` 278)
   come from the generated `build/kexts/gen/IOEthernetInterface.h`.
@@ -139,6 +139,22 @@ One kext, twelve classes (ADR 0018 point 2):
   set before the access point has M4, an access to the card under the lock. On the board, with the
   firmware 7.45.234 of Raspberry Pi OS, which is not ours to give, it scans both bands (`m27-hw-15`,
   `m27-hw-16`); **no network was joined there yet**.
+- `DtvBluetooth`, an `IORS232SerialStreamSync` (Apple's `IOSerialFamily`, declared by the header
+  `tools/kexthdr` generates) named `BLTH` over the core `dtv_bt.c`: the Bluetooth half of the
+  same CYW43455 on BCM2712's UARTA (`0x10_7d50c000`, GIC SPI 276), as `/dev/cu.BLTH` for macOS's
+  own `bluetoothd` and `BlueTool` (`docs/research/2026-12-24-bluetooth.md`). Matched on
+  `IOResources` with `IOResourceMatch IOKit`; without `dtvbt=1` it logs nothing and does not
+  start. Everything the board gives it comes through `DtvPlatform.h` as for the Wi-Fi, the
+  firmware being the blob `cyw43455-bt` of the payload (`--blob cyw43455-bt=BCM4345C0.hcd`,
+  not ours to give); the GPIO and pin-controller words are changed under the lock the two
+  drivers share (`DtvRadioPins.h`). The bring-up runs on a thread of its own and says in one
+  line when the chip does not answer; the link is driven by the UART's interrupt, whose handler
+  only moves the FIFOs under the UART's spin lock, with the thread's poll as the safety net. The
+  core is C11 over a struct of ops, tested over the strict fake of `tests/bt_host.c`: the
+  bring-up, a chip that does not answer, CTS held low, an interrupt that never comes, a lost
+  byte, a storm of 200,000 bytes, a port closed while it opens, and 20,000 mutated H4 streams
+  under the sanitizers. **Nothing ran on the board.** `tools/bt/dtv-btprobe.c`
+  (`scripts/build-bt-tool.sh`) sends HCI_Reset and Read_Local_Version and prints the answers.
 - `AppleSMC`, a plain `IOService` over the core `dtv_smc.c`, with the user client
   `AppleSMCClient` (the name Apple's Sandbox profiles allow): the SMC service this machine does not have. libSMC finds the service by
   CLASS name -- `SMCOpenConnectionWithDefaultService` calls `IOServiceMatching("AppleSMC")` -- so
@@ -157,26 +173,36 @@ One kext, twelve classes (ADR 0018 point 2):
 
 ## The network guard
 
-`dtv_netguard.c` / `dtv_netguard.h` (no class, no boot argument of its own): one pure
-function of a frame, `dtv_netguard_allows()`, which the network drivers (Ethernet, Wi-Fi)
-call to keep macOS on the LOCAL network — AGENTS.md's rule that nothing the image runs
-talks to an Apple server. No state, no allocation, no kernel header, no ops; the same
-file builds in the kext and on the host (`tests/netguard_host.c`, which also cuts every
-frame at every length in an exact-size buffer and compares a million random frames
-against a second, naive implementation of the rules).
+`dtv_netguard.c` / `dtv_netguard.h` (no class; mode read once from `dtvnet_open=0|1|2` by
+`DtvEthArg.h`): one pure function of a frame, `dtv_netguard_verdict()` / `dtv_netguard_allows()`,
+which the network drivers (Ethernet, Wi-Fi) call to keep macOS off Apple's servers and, by
+default, on the LOCAL network — AGENTS.md's rule that nothing the image runs talks to an Apple
+server. No state, no allocation, no kernel header, no ops; the same file builds in the kext and
+on the host (`tests/netguard_host.c`, which cuts every frame at every length in an exact-size
+buffer, fuzzes 25,000 mutated DNS frames and compares a million random frames against a second,
+naive implementation of the rules).
 
-With `local_only` 0 every frame of 14 bytes or more passes. With it on, the guard judges
-the REMOTE address (the destination when sending, the source otherwise) and refuses
-whatever it cannot parse: Ethernet II only, one 802.1Q tag; EAPOL and ARP when whole;
-IPv4 whose remote is private (RFC 1918), link-local, local multicast, broadcast, or
-DHCP's 0.0.0.0; IPv6 whose remote is link-local, ULA, ff01/ff02/ff05, or :: for neighbour
-discovery and MLD — and refuses everything else, 127/8, 100.64/10 and global addresses
-included, and the tunnel protocols (4, 41, 47, 50, 51) even to a local address. Each
-prefix carries its RFC in the header; `dtv_netguard_verdict()` gives the drivers a reason
-per refusal, for their counters.
+Three modes (`enum dtv_netguard_mode`, any other value treated as `0`):
 
-What it cannot see: a proxy or a VPN on the local network, DNS asked by a local resolver,
-a tunnel behind an IPv6 extension header. It is a development guard, not a firewall.
+- `0` (`local`, default): judges the REMOTE address (the destination when sending, the source
+  otherwise) and refuses whatever it cannot parse: Ethernet II only, one 802.1Q tag; EAPOL and
+  ARP when whole; IPv4 whose remote is private (RFC 1918), link-local, local multicast,
+  broadcast, or DHCP's 0.0.0.0; IPv6 whose remote is link-local, ULA, ff01/ff02/ff05, or :: for
+  neighbour discovery and MLD — and refuses everything else, 127/8, 100.64/10 and global
+  addresses included, and the tunnel protocols (4, 41, 47, 50, 51) even to a local address.
+- `1` (`open`): every frame of 14 bytes or more passes.
+- `2` (`web`): keeps local addresses and tunnel refusals, and allows global unicast IPv4 and
+  IPv6 except Apple's verified prefixes (`17.0.0.0/8`, `2620:149::/32`, `2a01:b740::/32`,
+  `2403:300::/32`); parses outgoing UDP/53 DNS queries against Apple's domains/TLDs (same list
+  as `hil_tools/relay/webrelay.py`), refuses compressed or malformed questions, refuses TCP/53
+  and port 853 (DoT/DoQ), and lets QUIC (UDP 443) and mDNS pass.
+
+Each prefix carries its RFC or RDAP source in the code; `dtv_netguard_verdict()` gives the
+drivers a reason per refusal, for their counters.
+
+What it cannot see: DNS over HTTPS (DoH over port 443), a proxy or a VPN, in mode `0` DNS asked
+by a local resolver or a tunnel behind an IPv6 extension header, and in mode `2` an Apple host
+on a third-party IP reached without UDP/53 DNS. It is a development guard, not a firewall.
 
 ## Building
 

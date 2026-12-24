@@ -96,12 +96,22 @@ or edit the profile; each line's comment names its off switch.
 `BOOT_LINE_LENGTH` is 1024 bytes with its NUL (`pexpert/pexpert/arm64/boot.h`), so a line of
 1023 bytes passes and 1024 fails: over the bound, `render` exits 2 with the length, the
 excess and the five longest arguments. From 960 bytes up it warns on stderr.
-The `m27-hw-111` line was 922 bytes; `daily` renders 993, `minimal` 606: a new argument of `daily` must take the place of an old one
-soon.
+The `m27-hw-111` line was 922 bytes, and `daily` grew to 1,021 before the line was cut in two (kernel patch 0238).
+
+`render --split` prints two lines. The first is the boot line, with the bound above: 493 bytes for `daily`. The second
+holds the arguments that only the kernel and its kexts read (`KERNEL_ONLY` in `tools/bootline.py`); `tools.payload pack
+--kernel-args` puts it in the device tree, `/chosen/dtv-kernel-args`, where it has no bound. The kernel looks at the second
+when the first has no such argument, so one added to the first by hand wins. `sysctl kern.bootargs` shows the first only:
+an argument that a program reads stays there, and a test keeps the two apart. A kernel older than `w87` reads one line:
+`SPLIT=0 set.sh …`.
 
 ## Optional arguments not in the profiles
 
 | Argument | Needs | Status | Effect |
 |---|---|---|---|
 | `dtvfbmodes=1`, or `2` with the Underscan slider | `dtvfbmode=1` | In `daily` (`m27-hw-109`), with the slider since `m27-hw-230` | Six display resolutions scaled by the HVS on one HDMI signal |
+| `dtvbt=1` | the payload packed with `--bluetooth` and the blob `cyw43455-bt` (`--blob cyw43455-bt=BCM4345C0.hcd`) | In `daily` since 2026-12-24 (`m27-hw-237`: macOS's Bluetooth is on and finds devices) | The Bluetooth half of the CYW43455 as `/dev/cu.BLTH` for macOS's own `bluetoothd` (`docs/research/2026-12-24-bluetooth.md`); off and silent without it |
+| `dtvusb=apple sbc=0x800` | a prelink with Apple's USB stack (`docs/hardware/usb-apple-stack.md`) | In no profile; the whole desktop ran on it (`m27-hw-251`) | The board's USB controllers are driven by Apple's own stack: hubs, disks, audio, serial, whatever macOS has a driver for, plugged at will. `sbc=0x800` keeps Apple's SCSI disk driver from trimming the disk, which is not proved here |
+| `dtvpcie_high=0` | — | Not in the profiles: `1` without the argument | Leaves RP1 the firmware's window on the RAM, where it may not reach 2 to 3 GiB (`docs/facts.md`): to compare only |
 | `dtvunderscan=1` | `dtvfbmodes=1` | In `daily` by `dtvfbmodes=2`, which is both; `dtvunderscan=0` turns it off (`m27-hw-216`, `-230`) | Marks `TimingElements` overscanned and the display external, with an identity, so System Settings > Displays shows the Underscan slider, and scales the desktop into its centred destination rectangle with the HVS. macOS does not save the value (`docs/facts.md`); `tools/guest-update/display-keep`, in the updates from `u86` on, does |
+| `dtvnet_open=0\|1\|2` | `dtveth=1` or `dtvwifi=1` | `2` in `daily` since 2026-12-24, `0` without the argument | Selects the network guard mode (`kexts/DtvGraphics/dtv_netguard.c`, read once by `DtvEthernet` and `DtvWiFiInterface`; any other value is `0`). `0` (`local`): local network only. `1` (`open`): guard off, every Ethernet frame passes. `2` (`web`): local network plus global unicast IPv4/IPv6 except Apple's networks (`17.0.0.0/8`, `2620:149::/32`, `2a01:b740::/32`, `2403:300::/32`); outgoing UDP/53 DNS queries for Apple's domains/TLDs or malformed/compressed queries are dropped, TCP/53 and port 853 (DoT/DoQ) are refused, QUIC (UDP 443) and mDNS pass, tunnels stay refused ([`docs/web-access.md`](web-access.md)) |

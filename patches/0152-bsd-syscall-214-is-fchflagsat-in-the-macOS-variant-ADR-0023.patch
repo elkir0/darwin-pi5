@@ -1,8 +1,8 @@
 From 2cfd1394eb7630bd29bf28178f5686d8df13f6aa Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 18:27:59 -0400
-Subject: [PATCH 152/157] bsd: syscall 214 is fchflagsat in the macOS variant
- (ADR 0023)
+Subject: [PATCH] bsd: syscall 214 is fchflagsat in the macOS variant (ADR
+ 0023)
 
 libsystem_kernel of macOS 27 calls syscall 214 for fchflagsat(), which
 xnu-12377 leaves nosys: cp -Rpn and chflags -R died of SIGSYS in

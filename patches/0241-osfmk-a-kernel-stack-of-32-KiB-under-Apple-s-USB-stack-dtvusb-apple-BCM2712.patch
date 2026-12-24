@@ -1,0 +1,84 @@
+From 0b5cc5ed3d6489c1cbebebb07f71c61006bbb54d Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 15:56:38 -0400
+Subject: [PATCH] osfmk: a kernel stack of 32 KiB under Apple's USB stack
+ (dtvusb=apple, BCM2712)
+
+A page that a file system brings in goes down through APFS, IOStorage, SCSI, UAS, xHCI and the DMA
+window on one kernel stack.  2 KiB of the 16 were left where IODMACommand asked for a page of its
+own, and the way down to the random generator ran past the end: a fault on the stack, with the
+generator's lock held, seen as a spin lock timeout at two shutdowns.
+
+stack_init() doubles the stack with dtvusb=apple, and the exception vector and sleh_invalid_stack()
+check a stack against the size in use, so kernel_stack_pages= is safe on this board too.  Without
+either argument nothing changes.
+---
+ osfmk/arm64/locore.s |  7 +++++++
+ osfmk/arm64/sleh.c   |  4 ++++
+ osfmk/kern/stack.c   | 15 +++++++++++++++
+ 3 files changed, 26 insertions(+)
+
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index 00dfbb0..9cbff9c 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -399,7 +399,14 @@ Lbegin_panic_lockdown_continue_\@:
+ 	cbz		x2, Lcorrupt_stack_\@
+ Ltest_kstack_\@:
+ 	LOAD_KERN_STACK_TOP	dst=x2, src=x1, tmp=x3	// Get top of kernel stack
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++	/* DarwinTV: the size in use, which kernel_stack_pages= and dtvusb=apple make larger */
++	adrp	x3, EXT(kernel_stack_size)@page
++	ldr		x3, [x3, EXT(kernel_stack_size)@pageoff]
++	sub		x3, x2, x3							// Find bottom of kernel stack
++#else
+ 	sub		x3, x2, KERNEL_STACK_SIZE			// Find bottom of kernel stack
++#endif
+ 	cmp		x0, x2								// if (SP_EL0 >= kstack top)
+ 	b.ge	Ltest_istack_\@						//    jump to istack test
+ 	cmp		x0, x3								// if (SP_EL0 > kstack bottom)
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 657681b..f90ecfb 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -4239,7 +4239,11 @@ sleh_invalid_stack(arm_context_t *context, uint64_t esr __unused, vm_offset_t fa
+ 
+ 	sp = get_saved_state_sp(&context->ss);
+ 	vm_offset_t kstackptr = (vm_offset_t)thread->machine.kstackptr;
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++	kernel_stack_bottom = round_page(kstackptr) - kernel_stack_size;
++#else
+ 	kernel_stack_bottom = round_page(kstackptr) - KERNEL_STACK_SIZE;
++#endif
+ 
+ 	if ((sp < kernel_stack_bottom) && (sp >= (kernel_stack_bottom - PAGE_SIZE))) {
+ 		panic_with_thread_kernel_state("Invalid kernel stack pointer (probable overflow).", &context->ss);
+diff --git a/osfmk/kern/stack.c b/osfmk/kern/stack.c
+index 1111ccf..f232284 100644
+--- a/osfmk/kern/stack.c
++++ b/osfmk/kern/stack.c
+@@ -162,6 +162,21 @@ stack_init(void)
+ 	kernel_stack_size = KERNEL_STACK_SIZE;
+ 	kernel_stack_mask = -KERNEL_STACK_SIZE;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++	/*
++	 * DarwinTV: with Apple's USB stack under the root disk, a page brought in by a file system goes
++	 * through APFS, IOStorage, SCSI, UAS, xHCI and our DMA window on one kernel stack: 14 of its
++	 * 16 KiB, and one allocation more ran past its end (m27-hw-251, m27-hw-256).
++	 */
++	char dtv_usb[8] = "";
++
++	if (PE_parse_boot_arg_str("dtvusb", dtv_usb, sizeof(dtv_usb)) &&
++	    strncmp(dtv_usb, "apple", 5) == 0) {
++		kernel_stack_pages *= 2;
++		kernel_stack_size = kernel_stack_pages * PAGE_SIZE;
++	}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
++
+ 	if (PE_parse_boot_argn("kernel_stack_pages",
+ 	    &kernel_stack_pages,
+ 	    sizeof(kernel_stack_pages))) {
+-- 
+2.52.0
+

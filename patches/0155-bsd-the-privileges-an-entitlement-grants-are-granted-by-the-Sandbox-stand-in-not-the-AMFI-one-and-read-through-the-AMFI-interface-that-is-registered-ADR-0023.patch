@@ -1,9 +1,9 @@
 From c7c6b3f38a103ed94fe0e24a8931b14bb13df049 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 18:27:59 -0400
-Subject: [PATCH 155/157] bsd: the privileges an entitlement grants are granted
- by the Sandbox stand-in, not the AMFI one, and read through the AMFI
- interface that is registered (ADR 0023)
+Subject: [PATCH] bsd: the privileges an entitlement grants are granted by the
+ Sandbox stand-in, not the AMFI one, and read through the AMFI interface that
+ is registered (ADR 0023)
 
 priv_check_cred() grants a non-root process a privilege only if a MAC
 policy grants it. The table of amfi_static.c turned

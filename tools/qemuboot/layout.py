@@ -409,6 +409,9 @@ def qemu_argv(
     nvme_disk: Path | None = None,
     input_devices: bool = False,
     qmp: Path | None = None,
+    usb_bus: bool = False,
+    usb_uas: bool = False,
+    extra: Sequence[str] = (),
 ) -> list[str]:
     """argv of qemu-system-aarch64 for one boot.
 
@@ -437,9 +440,13 @@ def qemu_argv(
     ``qmp`` is the unix socket of a QMP monitor, opened with
     ``-qmp unix:PATH,server=on,wait=off``: the door ``tools.qemuinput`` sends its
     pointer and key events through. ``-monitor none`` stays, QMP is not the monitor.
+
+    ``usb_bus`` (``--usb-bus``) attaches the xHCI controller with nothing on it, for the devices
+    ``extra`` (``--qemu-extra``) names on ``bus=xhci.0``: its words end the command line.
+    ``usb_uas`` makes ``usb_disk`` a USB Attached SCSI device, ``usb-uas`` with one ``scsi-hd``.
     """
     machine = "virt,gic-version=2"
-    if usb_disk is not None or nvme_disk is not None or input_devices:
+    if usb_disk is not None or nvme_disk is not None or input_devices or usb_bus:
         machine += ",highmem=on"
     argv = [
         "qemu-system-aarch64",
@@ -490,9 +497,18 @@ def qemu_argv(
             "-device",
             "virtio-blk-device,drive=d0",
         ]
-    if usb_disk is not None or input_devices:
+    if usb_disk is not None or input_devices or usb_bus:
         argv += ["-device", "qemu-xhci,id=xhci"]
-    if usb_disk is not None:
+    if usb_disk is not None and usb_uas:
+        argv += [
+            "-drive",
+            f"file={usb_disk},if=none,id=usbdisk,format=raw,cache=writeback",
+            "-device",
+            "usb-uas,id=uas,bus=xhci.0,port=1",
+            "-device",
+            "scsi-hd,bus=uas.0,drive=usbdisk",
+        ]
+    elif usb_disk is not None:
         argv += [
             "-drive",
             f"file={usb_disk},if=none,id=usbdisk,format=raw,cache=writeback",
@@ -513,4 +529,5 @@ def qemu_argv(
             "-device",
             "usb-tablet,bus=xhci.0,port=3",
         ]
+    argv += extra
     return argv

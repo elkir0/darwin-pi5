@@ -3,15 +3,21 @@
 The dependency graph lives in ``__PRELINK_INFO``: each entry names the bundles it links against in
 ``OSBundleLibraries``.  A ``com.apple.kpi.*`` pseudo-kext carries ``OSKernelResource`` and no code:
 its symbols are the kernel's own, so it is a *kernel interface* of the closure, never a module.
+A *codeless* kext -- an ``Info.plist`` and no executable, which the collection marks with the load
+address ``kOSKextCodelessKextLoadAddr`` -- only brings personalities and libraries: it is followed
+like any other and its entry is emitted verbatim, with nothing to place.
+A library can also be *stood in for* by the kernel (``stand_ins``): its code and what only it needs
+stay out, the few symbols its users bind are looked up by name among the kernel's exports, and the
+emitted entries no longer list it.
 Anything a module needs that the collection does not hold -- or holds without an executable -- is
 refused by name, because a closure the tool cannot place must not be silently truncated.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 from tools.prelink.errors import ClosureError, MachOError
 from tools.prelink.macho import MH_KEXT_BUNDLE, MachO
@@ -23,6 +29,9 @@ from tools.prelink.metadata import (
     PRELINK_EXECUTABLE_SIZE_KEY,
     PRELINK_KMOD_INFO_KEY,
 )
+
+# kOSKextCodelessKextLoadAddr, libkern/libkern/OSKextLibPrivate.h.
+CODELESS_LOAD_ADDRESS: Final = 0x7FFFFFFFFFFFFFFF
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +66,8 @@ class Closure:
     roots: tuple[str, ...]
     components: tuple[Component, ...]
     interfaces: tuple[Mapping[str, Any], ...]
+    codeless: tuple[Mapping[str, Any], ...] = ()
+    stand_ins: tuple[Component, ...] = ()
 
     def __len__(self) -> int:
         return len(self.components)
@@ -66,19 +77,38 @@ class Closure:
         return tuple(component.identifier for component in self.components)
 
     @property
+    def codeless_identifiers(self) -> tuple[str, ...]:
+        return tuple(str(entry[BUNDLE_IDENTIFIER_KEY]) for entry in self.codeless)
+
+    @property
     def interface_identifiers(self) -> tuple[str, ...]:
         return tuple(str(entry[BUNDLE_IDENTIFIER_KEY]) for entry in self.interfaces)
+
+
+def is_codeless(entry: Mapping[str, Any]) -> bool:
+    """Whether a collection entry is a kext without an executable (``OSKext.cpp``'s own test)."""
+    return (
+        entry.get(PRELINK_EXECUTABLE_LOAD_KEY) == CODELESS_LOAD_ADDRESS
+        and PRELINK_EXECUTABLE_SIZE_KEY not in entry
+    )
 
 
 def resolve_closure(
     entries: Mapping[str, dict[str, Any]],
     roots: tuple[str, ...],
     collection: MachO,
+    stand_ins: Sequence[str] = (),
 ) -> Closure:
-    """Close ``roots`` over ``OSBundleLibraries`` and parse every module it reaches."""
+    """Close ``roots`` over ``OSBundleLibraries`` and parse every module it reaches.
+
+    ``stand_ins`` names libraries left out of the closure because the kernel defines the symbols
+    their users bind; one that no module of the closure lists is refused, as is one that is a root.
+    """
     if not roots:
         raise ClosureError("the closure needs at least one --root")
+    stood: set[str] = set()
     selected: list[str] = []
+    codeless: dict[str, Mapping[str, Any]] = {}
     interfaces: dict[str, Mapping[str, Any]] = {}
     pending = list(roots)
     seen: set[str] = set()
@@ -87,6 +117,11 @@ def resolve_closure(
         if identifier in seen:
             continue
         seen.add(identifier)
+        if identifier in stand_ins:
+            if identifier in roots:
+                raise ClosureError(f"{identifier} is both a --root and a --stand-in")
+            stood.add(identifier)
+            continue
         entry = entries.get(identifier)
         if entry is None:
             raise ClosureError(
@@ -106,8 +141,13 @@ def resolve_closure(
             raise ClosureError(
                 f"{identifier} declares {BUNDLE_LIBRARIES_KEY} that is not a dictionary"
             )
-        selected.append(identifier)
+        if is_codeless(entry):
+            codeless[identifier] = entry
+        else:
+            selected.append(identifier)
         pending.extend(sorted(libraries))
+    if unused := sorted(set(stand_ins) - stood):
+        raise ClosureError(f"no module of the closure needs --stand-in {', '.join(unused)}")
     components = tuple(
         _component(identifier, entries[identifier], collection) for identifier in sorted(selected)
     )
@@ -115,6 +155,10 @@ def resolve_closure(
         roots=tuple(roots),
         components=components,
         interfaces=tuple(interfaces[identifier] for identifier in sorted(interfaces)),
+        codeless=tuple(codeless[identifier] for identifier in sorted(codeless)),
+        stand_ins=tuple(
+            _component(identifier, entries[identifier], collection) for identifier in sorted(stood)
+        ),
     )
 
 
@@ -157,4 +201,4 @@ def _component(identifier: str, entry: Mapping[str, Any], collection: MachO) -> 
     )
 
 
-__all__ = ["Closure", "Component", "resolve_closure"]
+__all__ = ["CODELESS_LOAD_ADDRESS", "Closure", "Component", "is_codeless", "resolve_closure"]

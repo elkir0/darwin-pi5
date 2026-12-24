@@ -1,0 +1,450 @@
+"""The restore image of macOS: find it, or download it when the user says so, and open it.
+
+What is taken from it: the System volume and the two cryptexes (SystemOS: the shared cache and
+WebKit; AppOS: Safari), the kernel collection and the trust caches. Two of the images are encrypted
+(AEA); the restore image itself says where the key that opens theirs is, on a public server of
+Apple's. One GET of that address is all that is ever sent to Apple beside the download: no
+identifier, no device.
+
+The download that resumes, the unwrapping of the key with ``openssl`` and the standard library, and
+the decryption through macOS's ``aea`` follow Project Malum's ``install_media.py`` and
+``fetch_macos27_rootfs.py`` (https://github.com/Cam396/ProjectMalum, 8bb9bed), MIT, Copyright (c)
+2026 cam396. The digests were first pinned by Pectin (https://github.com/Cosmo/pectin, 093ac1c),
+MIT, and measured again here on our own copy.
+
+SPDX-License-Identifier: MIT
+"""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import hashlib
+import hmac
+import json
+import os
+import plistlib
+import struct
+import subprocess
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+import zipfile
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO
+
+from tools.installer.common import (
+    CHUNK,
+    EXIT_CHECK,
+    EXIT_MISSING,
+    InstallError,
+    Progress,
+    human,
+    need_free,
+    run,
+    say,
+)
+from tools.installer.kernel import open_collection
+
+VERSION, BUILD = "27.2.1", "26B131"
+IPSW_URL = (
+    "https://updates.cdn-apple.com/2026FallFCS/c202a724-db7e-4d56-917b-110aa0226507/"
+    "UniversalMac_27.2.1_26B131_Restore.ipsw"
+)
+IPSW_NAME = IPSW_URL.rsplit("/", 1)[1]
+IPSW_SIZE = 25_595_954_706
+IPSW_SHA256 = "233e85a09887579d47d0b195e7db72be7f204261059c6946f719acf6b300814f"
+MANIFEST_SHA256 = "45be69d19a69efd09e7ccf75664e524117604dc8257a4e1a03e6462f952face2"
+IDENTITY = ("vma2macosap", "Customer Erase Install (IPSW)")
+
+OPENSSL = "/usr/bin/openssl"
+AEA = "/usr/bin/aea"
+CURL = "/usr/bin/curl"
+KEY_HOST = "https://wkms-public.apple.com/"
+P256_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+
+
+@dataclass(frozen=True)
+class Image:
+    """One disk image of the restore image: its name once opened, and its digest then."""
+
+    key: str  # in the build manifest
+    name: str
+    sha256: str | None  # of the decrypted image; None: not encrypted, the manifest's own digest
+
+
+IMAGES = (
+    Image("OS", "os.dmg", "6a7a7d1e4ddf03760b976527e9ede8585dc4c1357ce5127e9079445d274efbc1"),
+    Image(
+        "Cryptex1,SystemOS",
+        "system-cryptex.dmg",
+        "51af8c0b45364da2c0156bf552645ebbb453672f75686263c087c337bee299f9",
+    ),
+    Image("Cryptex1,AppOS", "app-cryptex.dmg", None),
+)
+CACHES = {
+    "StaticTrustCache": "os.trustcache",
+    "Cryptex1,SystemTrustCache": "system-cryptex.trustcache",
+    "Cryptex1,AppTrustCache": "app-cryptex.trustcache",
+}
+COLLECTION = "kernel-collection.bin"
+OPENED = "opened.json"
+
+
+@dataclass(frozen=True)
+class Media:
+    """The parts of a restore image, opened, as files of the user's."""
+
+    system: Path  # the image of the System volume
+    system_cryptex: Path
+    app_cryptex: Path | None
+    collection: Path
+    trust_caches: tuple[Path, ...]
+
+    def check(self) -> None:
+        files = [self.system, self.system_cryptex, self.collection, *self.trust_caches]
+        files += [self.app_cryptex] if self.app_cryptex else []
+        missing = [str(path) for path in files if not path.is_file()]
+        if missing:
+            raise InstallError(f"missing: {', '.join(missing)}", code=EXIT_MISSING)
+
+
+# ---- the restore image ----
+
+
+def _digest(stream: IO[bytes], total: int, what: str, algorithm: str, *writers: Callable) -> str:
+    digest, progress = hashlib.new(algorithm), Progress(what, total)
+    while chunk := stream.read(CHUNK):
+        digest.update(chunk)
+        for write in writers:
+            write(chunk)
+        progress.add(len(chunk))
+    progress.end()
+    return digest.hexdigest()
+
+
+def _stamp(path: Path) -> Path:
+    return path.with_name(path.name + ".checked")
+
+
+def _identity(path: Path, digest: str) -> dict[str, object]:
+    status = path.stat()
+    return {"size": status.st_size, "date": status.st_mtime_ns, "sha256": digest}
+
+
+def is_checked(path: Path, digest: str) -> bool:
+    """Whether this very file was checked before: its size and date have not changed since."""
+    try:
+        return json.loads(_stamp(path).read_text()) == _identity(path, digest)
+    except (OSError, ValueError):
+        return False
+
+
+def check_ipsw(path: Path, *, stamp: bool = True) -> None:
+    """The size, then the SHA-256 (some two minutes, once)."""
+    if not path.is_file():
+        raise InstallError(f"{path} is not there", code=EXIT_MISSING)
+    if path.stat().st_size != IPSW_SIZE:
+        raise InstallError(
+            f"{path} has {path.stat().st_size} bytes, not the {IPSW_SIZE} of macOS {VERSION} "
+            f"({BUILD})",
+            hint=f"only {IPSW_NAME} is known to this kit",
+            code=EXIT_CHECK,
+        )
+    if is_checked(path, IPSW_SHA256):
+        return
+    with path.open("rb") as handle:
+        found = _digest(handle, IPSW_SIZE, "checking the restore image", "sha256")
+    if found != IPSW_SHA256:
+        raise InstallError(
+            f"{path}: the SHA-256 is {found}, not Apple's",
+            hint="it was left where it is; delete it, or give another copy",
+            code=EXIT_CHECK,
+        )
+    if stamp:
+        # in a folder that cannot be written, it is checked again the next time
+        with contextlib.suppress(OSError):
+            _stamp(path).write_text(json.dumps(_identity(path, IPSW_SHA256)))
+
+
+def find_ipsw(folders: list[Path]) -> Path | None:
+    """A file of the right name and size in one of the folders."""
+    for folder in folders:
+        path = folder / IPSW_NAME
+        if path.is_file() and path.stat().st_size == IPSW_SIZE:
+            return path
+    return None
+
+
+def download_ipsw(folder: Path, *, url: str = IPSW_URL, size: int = IPSW_SIZE) -> Path:
+    """Download with macOS's ``curl``; a download that stopped goes on where it was."""
+    final = folder / IPSW_NAME
+    if final.exists():
+        check_ipsw(final)
+        return final
+    part = final.with_name(final.name + ".part")
+    have = part.stat().st_size if part.exists() else 0
+    if have > size:
+        raise InstallError(f"{part} is longer than the restore image", hint="delete it, run again")
+    need_free(folder, size - have, "the restore image")
+    folder.mkdir(parents=True, exist_ok=True)
+    if have < size:
+        say(f"== downloading {human(size - have)} from {url.split('/')[2]} into {folder}")
+        say("   it can be stopped (Ctrl-C) and goes on from there the next time")
+        command = [CURL, "-q", "--fail", "--location", "--proto", "=https,file", "--retry", "5"]
+        command += ["--continue-at", "-", "--output", str(part), url]
+        if subprocess.run(command).returncode:
+            raise InstallError("the download stopped", hint="run the same command to go on")
+    if size == IPSW_SIZE:
+        check_ipsw(part, stamp=False)
+    part.replace(final)
+    if size == IPSW_SIZE:
+        _stamp(final).write_text(json.dumps(_identity(final, IPSW_SHA256)))
+    return final
+
+
+# ---- the key of an encrypted image ----
+
+
+def _openssl(*arguments: str, data: bytes | None = None) -> bytes:
+    return run([OPENSSL, *arguments], what=f"openssl {arguments[0]}", data=data)
+
+
+def key_request(header: bytes) -> tuple[str, bytes, bytes]:
+    """(the address of the key, the encapsulated key, the wrapped key) from an AEA's header."""
+    if len(header) < 12:
+        raise InstallError("not an encrypted archive", code=EXIT_CHECK)
+    magic, profile, length = struct.unpack_from("<4sII", header)
+    data = header[12 : 12 + length]
+    if magic != b"AEA1" or profile & 0xFFFFFF != 1 or len(data) != length:
+        raise InstallError("not an Apple Encrypted Archive of profile 1", code=EXIT_CHECK)
+    fields: dict[bytes, bytes] = {}
+    place = 0
+    while place + 4 <= length:
+        size = struct.unpack_from("<I", data, place)[0]
+        if size < 5 or place + size > length:
+            break
+        name, _, value = data[place + 4 : place + size].partition(b"\0")
+        fields[name] = value
+        place += size
+    try:
+        url = fields[b"com.apple.wkms.fcs-key-url"].decode("ascii").strip("\0")
+        answer = json.loads(fields[b"com.apple.wkms.fcs-response"])
+        sealed = base64.b64decode(answer["enc-request"]), base64.b64decode(answer["wrapped-key"])
+    except (KeyError, ValueError) as error:
+        raise InstallError(f"the archive does not say where its key is ({error})") from None
+    if not url.startswith(KEY_HOST):
+        raise InstallError(f"the archive names another server for its key: {url.split('/')[2:3]}")
+    return url, *sealed
+
+
+def _extract_key(salt: bytes, data: bytes) -> bytes:
+    return hmac.new(salt or bytes(32), data, hashlib.sha256).digest()
+
+
+def _expand_key(key: bytes, info: bytes, length: int) -> bytes:
+    """HKDF-Expand (RFC 5869) for at most one block."""
+    return hmac.new(key, info + b"\x01", hashlib.sha256).digest()[:length]
+
+
+def hpke_schedule(shared: bytes, sealed: bytes, public: bytes) -> tuple[bytes, bytes]:
+    """RFC 9180, base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM: (key, nonce)."""
+    kem = b"HPKE-v1KEM\x00\x10"
+    secret = _extract_key(b"", kem + b"eae_prk" + shared)
+    secret = _expand_key(secret, b"\0\x20" + kem + b"shared_secret" + sealed + public, 32)
+    suite = b"HPKE-v1HPKE\x00\x10\x00\x01\x00\x02"
+    context = b"\0" + _extract_key(b"", suite + b"psk_id_hash")
+    context += _extract_key(b"", suite + b"info_hash")
+    last = _extract_key(secret, suite + b"secret")
+    key = _expand_key(last, b"\0\x20" + suite + b"key" + context, 32)
+    return key, _expand_key(last, b"\0\x0c" + suite + b"base_nonce" + context, 12)
+
+
+def _ghash(key: bytes, content: bytes) -> int:
+    """GHASH (NIST SP 800-38D), without additional data."""
+    factor = int.from_bytes(key, "big")
+    data = content + bytes(-len(content) % 16) + struct.pack(">QQ", 0, len(content) * 8)
+    total = 0
+    for place in range(0, len(data), 16):
+        total ^= int.from_bytes(data[place : place + 16], "big")
+        product, value = 0, factor
+        for bit in range(127, -1, -1):
+            if total >> bit & 1:
+                product ^= value
+            value = value >> 1 ^ (0xE1 << 120 if value & 1 else 0)
+        total = product
+    return total
+
+
+def gcm_open(key: bytes, nonce: bytes, sealed: bytes) -> bytes:
+    """AES-256-GCM of a short message: ``openssl`` has the cipher, not the mode, on its line."""
+    content, tag = sealed[:-16], sealed[-16:]
+    counter = nonce + b"\0\0\0\1"
+    blocks = _openssl("enc", "-aes-256-ecb", "-nopad", "-K", key.hex(), data=bytes(16) + counter)
+    expected = _ghash(blocks[:16], content) ^ int.from_bytes(blocks[16:32], "big")
+    if not hmac.compare_digest(expected.to_bytes(16, "big"), tag):
+        raise InstallError("the key of the image does not authenticate", code=EXIT_CHECK)
+    start = (nonce + b"\0\0\0\2").hex()
+    return _openssl("enc", "-d", "-aes-256-ctr", "-K", key.hex(), "-iv", start, data=content)
+
+
+def unwrap_key(private: bytes, sealed: bytes, wrapped: bytes) -> bytes:
+    if len(sealed) != 65 or sealed[0] != 4:
+        raise InstallError("the key of the image has another form", code=EXIT_CHECK)
+    with tempfile.TemporaryDirectory() as folder:
+        mine, other = Path(folder, "key.pem"), Path(folder, "other.pem")
+        mine.write_bytes(private)
+        text = base64.encodebytes(P256_PREFIX + sealed).decode()
+        other.write_text(f"-----BEGIN PUBLIC KEY-----\n{text}-----END PUBLIC KEY-----\n")
+        public = _openssl("pkey", "-in", str(mine), "-pubout", "-outform", "DER")
+        shared = _openssl("pkeyutl", "-derive", "-inkey", str(mine), "-peerkey", str(other))
+    if not public.startswith(P256_PREFIX) or len(shared) != 32:
+        raise InstallError("the server's key is not a P-256 key", code=EXIT_CHECK)
+    key, nonce = hpke_schedule(shared, sealed, public[len(P256_PREFIX) :])
+    return gcm_open(key, nonce, wrapped)
+
+
+def _get(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "darwin-pi5-install"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as answer:
+            return answer.read()
+    except (urllib.error.URLError, OSError) as error:
+        # the Python of the command line tools may have no certificates: curl has the system's
+        try:
+            return run([CURL, "-q", "--fail", "-sS", "--proto", "=https", url], what="curl")
+        except InstallError:
+            raise InstallError(
+                f"the key of the image could not be read from {KEY_HOST} ({error})",
+                hint="this step needs the network once, even with a restore image of your own",
+            ) from None
+
+
+# ---- opening ----
+
+
+def _decrypt(source: IO[bytes], total: int, key: bytes, out: Path, what: str) -> str:
+    """Through macOS's ``aea``, both ways at once; the SHA-256 of what comes out."""
+    # The key goes by a file that this user alone reads: a command line can be read by any user.
+    with tempfile.TemporaryDirectory() as folder, out.open("wb") as target:
+        secret = Path(folder, "key")
+        with open(os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+            handle.write(key)
+        process = subprocess.Popen(
+            [AEA, "decrypt", "-key", str(secret)], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        )
+        assert process.stdin is not None and process.stdout is not None
+        digest = hashlib.sha256()
+        failed: list[OSError] = []
+        plain = process.stdout
+
+        def drain() -> None:
+            try:
+                while chunk := plain.read(CHUNK):
+                    digest.update(chunk)
+                    target.write(chunk)
+            except OSError as error:
+                failed.append(error)
+                process.kill()
+
+        reader = threading.Thread(target=drain)
+        reader.start()
+        progress = Progress(what, total)
+        try:
+            while chunk := source.read(CHUNK):
+                process.stdin.write(chunk)
+                progress.add(len(chunk))
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+        code = process.wait()
+        reader.join()
+        progress.end()
+    if failed:
+        raise InstallError(f"{what}: {failed[0]}")
+    if code:
+        raise InstallError(f"{what}: aea stopped ({code})", hint="run the same command again")
+    return digest.hexdigest()
+
+
+def manifest_entries(archive: zipfile.ZipFile) -> dict[str, dict]:
+    """The parts that a restore of a virtual Mac takes, by name."""
+    content = archive.read("BuildManifest.plist")
+    if hashlib.sha256(content).hexdigest() != MANIFEST_SHA256:
+        raise InstallError(
+            f"the build manifest is not that of {VERSION} ({BUILD})", code=EXIT_CHECK
+        )
+    found = [
+        identity["Manifest"]
+        for identity in plistlib.loads(content)["BuildIdentities"]
+        if (identity["Info"]["DeviceClass"], identity["Info"]["Variant"]) == IDENTITY
+    ]
+    if len(found) != 1:
+        raise InstallError(f"{len(found)} build identities {IDENTITY[0]}", code=EXIT_CHECK)
+    return found[0]
+
+
+def open_ipsw(kit: Path, ipsw: Path, folder: Path) -> Media:
+    """Write the parts of the restore image into ``folder``. What is there and right is kept."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(ipsw) as archive:
+        entries = manifest_entries(archive)
+
+        def member(key: str) -> tuple[zipfile.ZipInfo, str]:
+            entry = entries[key]
+            return archive.getinfo(entry["Info"]["Path"]), entry["Digest"].hex()
+
+        for image in IMAGES:
+            info, listed = member(image.key)
+            out = folder / image.name
+            wanted = image.sha256 or listed
+            if is_checked(out, wanted):
+                say(f"   {image.name}: there already")
+                continue
+            need_free(folder, int(info.file_size * 1.1), image.name)
+            part = out.with_name(out.name + ".part")
+            with archive.open(info) as source:
+                if image.sha256 is None:
+                    with part.open("wb") as target:
+                        what = f"extracting {image.name}"
+                        found = _digest(source, info.file_size, what, "sha384", target.write)
+                else:
+                    url, sealed, wrapped = key_request(source.read(1 << 16))
+                    secret = unwrap_key(_get(url), sealed, wrapped)
+                    with archive.open(info) as again:
+                        what = f"decrypting {image.name}"
+                        found = _decrypt(again, info.file_size, secret, part, what)
+            if found != wanted:
+                part.unlink()
+                raise InstallError(f"{image.name}: the digest is wrong", code=EXIT_CHECK)
+            part.replace(out)
+            _stamp(out).write_text(json.dumps(_identity(out, wanted)))
+            say(f"   {image.name}: {human(out.stat().st_size)}, its digest is right")
+        small = {**CACHES, "KernelCache": COLLECTION}
+        for key, name in small.items():
+            info, listed = member(key)
+            content = archive.read(info)
+            if hashlib.sha384(content).hexdigest() != listed:
+                raise InstallError(f"{name}: not what the manifest says", code=EXIT_CHECK)
+            if key == "KernelCache":
+                open_collection(kit, content, folder / name)
+            else:
+                (folder / name).write_bytes(content)
+        say("   the kernel collection and three trust caches: their digests are right")
+    return opened(folder)
+
+
+def opened(folder: Path) -> Media:
+    """The parts as :func:`open_ipsw` leaves them."""
+    media = Media(
+        folder / IMAGES[0].name,
+        folder / IMAGES[1].name,
+        folder / IMAGES[2].name,
+        folder / COLLECTION,
+        tuple(folder / name for name in CACHES.values()),
+    )
+    media.check()
+    return media

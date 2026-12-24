@@ -160,7 +160,7 @@ def _encode_element(parent: ET.Element, value: Any) -> None:
         element.text = str(value if value < 1 << 63 else value - (1 << 64))
     elif isinstance(value, str):
         ET.SubElement(parent, "string").text = value
-    elif isinstance(value, bytes | bytearray):
+    elif isinstance(value, (bytes, bytearray)):
         ET.SubElement(parent, "data").text = base64.b64encode(bytes(value)).decode()
     elif isinstance(value, Mapping):
         element = ET.SubElement(parent, "dict")

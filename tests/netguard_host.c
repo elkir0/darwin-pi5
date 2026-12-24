@@ -221,10 +221,10 @@ static void a6(uint8_t a[16], const uint16_t g[8])
 
 /* ---- The checking helpers -------------------------------------------------------------- */
 
-static void expect(const struct frame *f, int out, int local_only, int want, const char *what)
+static void expect(const struct frame *f, int out, int mode, int want, const char *what)
 {
-	int v = dtv_netguard_verdict(f->b, f->len, out, local_only);
-	int a = dtv_netguard_allows(f->b, f->len, out, local_only);
+	int v = dtv_netguard_verdict(f->b, f->len, out, mode);
+	int a = dtv_netguard_allows(f->b, f->len, out, mode);
 
 	checks += 2;
 	if (v != want) {
@@ -239,7 +239,7 @@ static void expect(const struct frame *f, int out, int local_only, int want, con
 }
 
 /* Every directed frame is registered: sweep_all cuts each at every length. */
-#define NREG 2048
+#define NREG 4096
 static struct frame g_reg[NREG];
 static uint32_t g_nreg;
 
@@ -284,14 +284,14 @@ static void check_remote4p(uint8_t proto, const uint8_t rmt[4], int tagged, int 
 
 	f_eth(&f, tagged, 0x0800);
 	f_ipv4(&f, rmt, local, proto, 5, 0, 0, 0, 0);
-	expect(&f, 0, 1, want, what);
-	expect(&f, 1, 1, other_want, what);
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, want, what);
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, other_want, what);
 	reg(&f);
 
 	f_eth(&f, tagged, 0x0800);
 	f_ipv4(&f, local, rmt, proto, 5, 0, 0, 0, 0);
-	expect(&f, 1, 1, want, what);
-	expect(&f, 0, 1, other_want, what);
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, want, what);
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, other_want, what);
 	reg(&f);
 }
 
@@ -311,14 +311,14 @@ static void check_remote6p(uint8_t nh, const uint16_t rmt[8], int tagged, int wa
 	a6(local, G6(0xfe80, 0, 0, 0, 0, 0, 0, 1));
 	f_eth(&f, tagged, 0x86dd);
 	f_ipv6(&f, r, local, nh, 0, 0, 0);
-	expect(&f, 0, 1, want, what);
-	expect(&f, 1, 1, other_want, what);
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, want, what);
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, other_want, what);
 	reg(&f);
 
 	f_eth(&f, tagged, 0x86dd);
 	f_ipv6(&f, local, r, nh, 0, 0, 0);
-	expect(&f, 1, 1, want, what);
-	expect(&f, 0, 1, other_want, what);
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, want, what);
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, other_want, what);
 	reg(&f);
 }
 
@@ -348,7 +348,7 @@ static void check_unspecified4(uint8_t proto, uint16_t sport, uint16_t dport, ui
 		poke16(&f, start + 20u, sport);
 		poke16(&f, start + 22u, dport);
 	}
-	expect(&f, 0, 1, want, what);
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, want, what);
 	reg(&f);
 
 	f_eth(&f, tagged, 0x0800);
@@ -358,7 +358,7 @@ static void check_unspecified4(uint8_t proto, uint16_t sport, uint16_t dport, ui
 		poke16(&f, start + 20u, sport);
 		poke16(&f, start + 22u, dport);
 	}
-	expect(&f, 1, 1, want, what);
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, want, what);
 	reg(&f);
 }
 
@@ -382,8 +382,8 @@ static void check_nd6(uint8_t nh, const uint8_t *payload, uint32_t payload_len,
 	f_ipv6(&f, zero, local, nh, plen, payload_len, 0);
 	if (payload_len)
 		f_overwrite(&f, start + 40u, payload, payload_len);
-	expect(&f, 0, 1, want, what);
-	expect(&f, 1, 1, DTV_NETGUARD_PASS, what);
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, want, what);
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, what);
 	reg(&f);
 
 	f_eth(&f, tagged, 0x86dd);
@@ -391,8 +391,8 @@ static void check_nd6(uint8_t nh, const uint8_t *payload, uint32_t payload_len,
 	f_ipv6(&f, local, zero, nh, plen, payload_len, 0);
 	if (payload_len)
 		f_overwrite(&f, start + 40u, payload, payload_len);
-	expect(&f, 1, 1, want, what);
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, what);
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, want, what);
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, what);
 	reg(&f);
 }
 
@@ -464,7 +464,189 @@ static int nv_nd_mld(const uint8_t *ip, uint32_t pkt, uint8_t nh)
 	return (ip[off] >= 130 && ip[off] <= 136) || ip[off] == 143;
 }
 
-static int nv_allows(const uint8_t *f, uint32_t n, int out, int local_only)
+static int nv_nonglobal4(const uint8_t *a)
+{
+	if (a[0] == 0)
+		return 1; /* 0/8 */
+	if (a[0] == 100 && a[1] >= 64 && a[1] < 128)
+		return 1; /* 100.64/10 */
+	if (a[0] == 127)
+		return 1; /* 127/8 */
+	if (a[0] == 192 && a[1] == 0 && a[2] == 0)
+		return 1; /* 192.0.0/24 */
+	if (a[0] == 192 && a[1] == 0 && a[2] == 2)
+		return 1; /* 192.0.2/24 */
+	if (a[0] == 198 && (a[1] == 18 || a[1] == 19))
+		return 1; /* 198.18/15 */
+	if (a[0] == 198 && a[1] == 51 && a[2] == 100)
+		return 1; /* 198.51.100/24 */
+	if (a[0] == 203 && a[1] == 0 && a[2] == 113)
+		return 1; /* 203.0.113/24 */
+	if (a[0] >= 224)
+		return 1; /* 224/4 multicast and 240/4 reserved */
+	return 0;
+}
+
+static int nv_apple6(const uint8_t *a)
+{
+	if (a[0] == 0x26 && a[1] == 0x20 && a[2] == 0x01 && a[3] == 0x49)
+		return 1; /* 2620:149::/32 */
+	if (a[0] == 0x2a && a[1] == 0x01 && a[2] == 0xb7 && a[3] == 0x40)
+		return 1; /* 2a01:b740::/32 */
+	if (a[0] == 0x24 && a[1] == 0x03 && a[2] == 0x03 && a[3] == 0x00)
+		return 1; /* 2403:300::/32 */
+	return 0;
+}
+
+static int nv_global6(const uint8_t *a)
+{
+	if ((a[0] & 0xe0u) != 0x20u)
+		return 0; /* outside 2000::/3 */
+	if (a[0] == 0x20 && a[1] == 0x01 && (a[2] & 0xfe) == 0x00)
+		return 0; /* 2001::/23 */
+	if (a[0] == 0x20 && a[1] == 0x01 && a[2] == 0x0d && a[3] == 0xb8)
+		return 0; /* 2001:db8::/32 */
+	if (a[0] == 0x20 && a[1] == 0x02)
+		return 0; /* 2002::/16 */
+	if (a[0] == 0x3f && a[1] == 0xff && (a[2] & 0xf0) == 0x00)
+		return 0; /* 3fff::/20 */
+	return 1;
+}
+
+/* Encode a dot-separated lowercase domain name into DNS wire format (with root 0). */
+static uint32_t nv_encode_wire(const char *domain, uint8_t out[256])
+{
+	uint32_t pos = 0u;
+	const char *p = domain;
+
+	while (*p != '\0') {
+		const char *dot = p;
+		uint32_t ll;
+
+		while (*dot != '\0' && *dot != '.')
+			dot++;
+		ll = (uint32_t)(dot - p);
+		out[pos++] = (uint8_t)ll;
+		memcpy(out + pos, p, ll);
+		pos += ll;
+		p = (*dot == '.') ? dot + 1 : dot;
+	}
+	out[pos++] = 0u;
+	return pos;
+}
+
+static int nv_wire_is_apple(const uint8_t *wire, uint32_t wlen, const uint8_t *bndry)
+{
+	static const char *const kAll[] = {
+	    "apple.com",     "icloud.com",      "icloud-content.com", "me.com",
+	    "mac.com",       "mzstatic.com",    "cdn-apple.com",      "apple-cloudkit.com",
+	    "apple-dns.net", "apple-dns.cn",    "aaplimg.com",        "applimg.com",
+	    "apple-mapkit.com", "itunes.com",   "apple.news",         "apple.co",
+	    "appattest.com", "apple",           "beats",
+	};
+	uint32_t i;
+
+	for (i = 0u; i < sizeof(kAll) / sizeof(kAll[0]); i++) {
+		uint8_t target[256];
+		uint32_t tlen = nv_encode_wire(kAll[i], target);
+
+		if (wlen >= tlen && bndry[wlen - tlen] &&
+		    memcmp(wire + wlen - tlen, target, tlen) == 0)
+			return 1;
+	}
+	return 0;
+}
+
+static int nv_dns_ok(const uint8_t *dns, uint32_t len)
+{
+	uint32_t qd, q, pos;
+
+	if (len < 12u)
+		return 0;
+	qd = ((uint32_t)dns[4] << 8) | dns[5];
+	if (qd == 0u)
+		return 0;
+	pos = 12u;
+	for (q = 0u; q < qd; q++) {
+		uint8_t wire[256];
+		uint8_t bndry[256];
+		uint32_t wlen = 0u;
+
+		memset(bndry, 0, sizeof(bndry));
+		for (;;) {
+			uint8_t ll;
+			uint32_t k;
+
+			if (pos >= len)
+				return 0;
+			ll = dns[pos++];
+			if (wlen >= 255u)
+				return 0;
+			if (ll == 0u) {
+				wire[wlen++] = 0u;
+				break;
+			}
+			if (ll >= 64u)
+				return 0;
+			if (ll > len - pos)
+				return 0;
+			if (wlen + 1u + ll > 254u)
+				return 0;
+			bndry[wlen] = 1u;
+			wire[wlen++] = ll;
+			for (k = 0u; k < ll; k++) {
+				uint8_t c = dns[pos++];
+				if (c >= 'A' && c <= 'Z')
+					c = (uint8_t)(c + ('a' - 'A'));
+				wire[wlen++] = c;
+			}
+		}
+		if (len - pos < 4u)
+			return 0;
+		pos += 4u;
+		if (nv_wire_is_apple(wire, wlen, bndry))
+			return 0;
+	}
+	return 1;
+}
+
+static int nv_l4_web(const uint8_t *ip, uint32_t pkt, uint32_t l4, uint8_t proto, int out, int mf)
+{
+	if (proto == 6u) {
+		uint32_t sp, dp, rp;
+		if (pkt < l4 + 4u)
+			return 1;
+		sp = ((uint32_t)ip[l4] << 8) | ip[l4 + 1u];
+		dp = ((uint32_t)ip[l4 + 2u] << 8) | ip[l4 + 3u];
+		rp = out ? dp : sp;
+		if (rp == 53u || rp == 853u)
+			return 0;
+		return 1;
+	}
+	if (proto == 17u) {
+		uint32_t sp, dp, rp;
+		if (pkt < l4 + 4u)
+			return 1;
+		sp = ((uint32_t)ip[l4] << 8) | ip[l4 + 1u];
+		dp = ((uint32_t)ip[l4 + 2u] << 8) | ip[l4 + 3u];
+		rp = out ? dp : sp;
+		if (rp == 853u)
+			return 0;
+		if (out && dp == 53u) {
+			uint32_t ulen;
+			if (mf || pkt < l4 + 8u)
+				return 0;
+			ulen = ((uint32_t)ip[l4 + 4u] << 8) | ip[l4 + 5u];
+			if (ulen < 8u || ulen > pkt - l4)
+				return 0;
+			return nv_dns_ok(ip + l4 + 8u, ulen - 8u);
+		}
+		return 1;
+	}
+	return 1;
+}
+
+static int nv_allows(const uint8_t *f, uint32_t n, int out, int mode)
 {
 	uint32_t off = 14u;
 	uint32_t et;
@@ -476,8 +658,10 @@ static int nv_allows(const uint8_t *f, uint32_t n, int out, int local_only)
 
 	if (n < 14u)
 		return 0;
-	if (!local_only)
+	if (mode == DTV_NETGUARD_MODE_OPEN)
 		return 1;
+	if (mode != DTV_NETGUARD_MODE_WEB)
+		mode = DTV_NETGUARD_MODE_LOCAL;
 	et = ((uint32_t)f[12] << 8) | f[13];
 	if (et == 0x8100u) {
 		if (n < 18u)
@@ -518,7 +702,7 @@ static int nv_allows(const uint8_t *f, uint32_t n, int out, int local_only)
 		proto = ip[9];
 		rmt = out ? ip + 16 : ip + 12;
 		if (rmt[0] == 0 && rmt[1] == 0 && rmt[2] == 0 && rmt[3] == 0) {
-			 /* 0.0.0.0: DHCP only — UDP, first fragment, ports 67/68 */
+			/* 0.0.0.0: DHCP only — UDP, first fragment, ports 67/68 */
 			if (proto != 17)
 				return 0;
 			if ((((uint32_t)ip[6] << 8) | ip[7]) & 0x1fffu)
@@ -531,10 +715,20 @@ static int nv_allows(const uint8_t *f, uint32_t n, int out, int local_only)
 			       ip[ihl + 3u] == 68)))
 				return 0;
 		} else if (!nv_local4(rmt)) {
-			return 0;
+			if (mode != DTV_NETGUARD_MODE_WEB)
+				return 0;
+			if (rmt[0] == 17)
+				return 0;
+			if (nv_nonglobal4(rmt))
+				return 0;
 		}
 		if (proto == 4 || proto == 41 || proto == 47 || proto == 50 || proto == 51)
 			return 0;
+		if (mode == DTV_NETGUARD_MODE_WEB) {
+			uint32_t frag = ((uint32_t)ip[6] << 8) | ip[7];
+			if ((frag & 0x1fffu) == 0u)
+				return nv_l4_web(ip, tot, ihl, proto, out, (frag & 0x2000u) != 0u);
+		}
 		return 1;
 	}
 	if (et == 0x86ddU) {
@@ -554,10 +748,46 @@ static int nv_allows(const uint8_t *f, uint32_t n, int out, int local_only)
 			if (!nv_nd_mld(ip, pkt, nh))
 				return 0;
 		} else if (!nv_local6(rmt)) {
-			return 0;
+			if (mode != DTV_NETGUARD_MODE_WEB)
+				return 0;
+			if (nv_apple6(rmt))
+				return 0;
+			if (!nv_global6(rmt))
+				return 0;
 		}
 		if (nh == 4 || nh == 41 || nh == 47 || nh == 50 || nh == 51)
 			return 0;
+		if (mode == DTV_NETGUARD_MODE_WEB) {
+			uint32_t l4 = 40u;
+			int mf = 0;
+			while (nh == 0 || nh == 43 || nh == 60 || nh == 44) {
+				if (nh == 44) {
+					uint32_t fg;
+					if (pkt < l4 + 8u)
+						return 0;
+					fg = ((uint32_t)ip[l4 + 2u] << 8) | ip[l4 + 3u];
+					nh = ip[l4];
+					l4 += 8u;
+					if (fg & 0xfff8u)
+						return !(nh == 4 || nh == 41 || nh == 47 ||
+							 nh == 50 || nh == 51);
+					if (fg & 1u)
+						mf = 1;
+				} else {
+					uint32_t hl;
+					if (pkt < l4 + 2u)
+						return 0;
+					hl = ((uint32_t)ip[l4 + 1u] + 1u) * 8u;
+					if (pkt < l4 + hl)
+						return 0;
+					nh = ip[l4];
+					l4 += hl;
+				}
+				if (nh == 4 || nh == 41 || nh == 47 || nh == 50 || nh == 51)
+					return 0;
+			}
+			return nv_l4_web(ip, pkt, l4, nh, out, mf);
+		}
 		return 1;
 	}
 	return 0;
@@ -843,16 +1073,16 @@ static void test_guard_off_passes_everything(void)
 	/* 14 bytes of anything at all pass when the guard is off */
 	f_init(&f);
 	f_fill(&f, 14, 0);
-	expect(&f, 0, 0, DTV_NETGUARD_PASS, "off: 14 zero bytes, out");
-	expect(&f, 1, 0, DTV_NETGUARD_PASS, "off: 14 zero bytes, in");
-	expect(&f, 0, 1, DTV_NETGUARD_LLC, "on: the same frame is an 802.3 length field");
+	expect(&f, 0, DTV_NETGUARD_MODE_OPEN, DTV_NETGUARD_PASS, "off: 14 zero bytes, out");
+	expect(&f, 1, DTV_NETGUARD_MODE_OPEN, DTV_NETGUARD_PASS, "off: 14 zero bytes, in");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_LLC, "on: the same frame is an 802.3 length field");
 	reg(&f);
 
 	f_init(&f);
 	for (i = 0; i < 60u; i++)
 		f_put(&f, (uint8_t)(i * 37u + 5u));
-	expect(&f, 0, 0, DTV_NETGUARD_PASS, "off: 60 odd bytes, out");
-	expect(&f, 1, 0, DTV_NETGUARD_PASS, "off: 60 odd bytes, in");
+	expect(&f, 0, DTV_NETGUARD_MODE_OPEN, DTV_NETGUARD_PASS, "off: 60 odd bytes, out");
+	expect(&f, 1, DTV_NETGUARD_MODE_OPEN, DTV_NETGUARD_PASS, "off: 60 odd bytes, in");
 	reg(&f);
 
 	/* a well-formed tagged IPv6 frame passes too, whatever it carries */
@@ -863,9 +1093,9 @@ static void test_guard_off_passes_everything(void)
 		a6(dst, G6(0xfe80, 0, 0, 0, 0, 0, 0, 1));
 		f_ipv6(&f, src, dst, 47, 0, 8, 0);
 	}
-	expect(&f, 0, 0, DTV_NETGUARD_PASS, "off: tagged IPv6 with a global source");
-	expect(&f, 1, 0, DTV_NETGUARD_PASS, "off: tagged IPv6 with a global source, in");
-	expect(&f, 0, 1, DTV_NETGUARD_REMOTE6, "on: the same frame is refused");
+	expect(&f, 0, DTV_NETGUARD_MODE_OPEN, DTV_NETGUARD_PASS, "off: tagged IPv6 with a global source");
+	expect(&f, 1, DTV_NETGUARD_MODE_OPEN, DTV_NETGUARD_PASS, "off: tagged IPv6 with a global source, in");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_REMOTE6, "on: the same frame is refused");
 	reg(&f);
 
 	/* but a frame shorter than 14 bytes is not an Ethernet frame, guard off or on */
@@ -873,9 +1103,9 @@ static void test_guard_off_passes_everything(void)
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 0, 0, 0, 0);
 	for (i = 0; i < 14u; i++) {
 		f.len = i;
-		expect(&f, 0, 0, DTV_NETGUARD_SHORT, "off: cut below 14 bytes");
-		expect(&f, 1, 0, DTV_NETGUARD_SHORT, "off: cut below 14 bytes, in");
-		expect(&f, 0, 1, DTV_NETGUARD_SHORT, "on: cut below 14 bytes");
+		expect(&f, 0, DTV_NETGUARD_MODE_OPEN, DTV_NETGUARD_SHORT, "off: cut below 14 bytes");
+		expect(&f, 1, DTV_NETGUARD_MODE_OPEN, DTV_NETGUARD_SHORT, "off: cut below 14 bytes, in");
+		expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "on: cut below 14 bytes");
 	}
 	f.len = 34;
 	reg(&f);
@@ -891,7 +1121,7 @@ static void test_too_short_is_refused(void)
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 0, 0, 0, 0);
 	for (cut = 0; cut < off + 20u; cut++) {
 		f.len = cut;
-		expect(&f, 0, 1, DTV_NETGUARD_SHORT, "untagged IPv4 cut inside the header");
+		expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "untagged IPv4 cut inside the header");
 	}
 	f.len = off + 20u;
 	reg(&f);
@@ -900,8 +1130,8 @@ static void test_too_short_is_refused(void)
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 0, 0, 0, 0);
 	for (cut = 14; cut < 18u; cut++) {
 		f.len = cut;
-		expect(&f, 0, 1, DTV_NETGUARD_SHORT, "tagged frame cut inside the tag");
-		expect(&f, 1, 1, DTV_NETGUARD_SHORT, "tagged frame cut inside the tag, in");
+		expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "tagged frame cut inside the tag");
+		expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "tagged frame cut inside the tag, in");
 	}
 	f.len = off + 20u;
 	reg(&f);
@@ -916,19 +1146,19 @@ static void test_8023_and_llc_are_refused(void)
 	for (i = 0; i < sizeof(kLengths) / sizeof(kLengths[0]); i++) {
 		f_eth(&f, 0, kLengths[i]);
 		f_fill(&f, 46, 0);
-		expect(&f, 0, 1, DTV_NETGUARD_LLC, "802.3 length field, out");
-		expect(&f, 1, 1, DTV_NETGUARD_LLC, "802.3 length field, in");
+		expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_LLC, "802.3 length field, out");
+		expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_LLC, "802.3 length field, in");
 		reg(&f);
 
 		f_eth(&f, 1, kLengths[i]); /* the same value inside one tag */
 		f_fill(&f, 46, 0);
-		expect(&f, 0, 1, DTV_NETGUARD_LLC, "802.3 length field inside a tag");
+		expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_LLC, "802.3 length field inside a tag");
 		reg(&f);
 	}
 
 	f_eth(&f, 0, 0x0600); /* the first real EtherType is not a length field */
 	f_fill(&f, 46, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_ETHERTYPE, "0x0600 is an EtherType, not LLC");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ETHERTYPE, "0x0600 is an EtherType, not LLC");
 	reg(&f);
 }
 
@@ -942,31 +1172,31 @@ static void test_one_8021q_tag_allowed(void)
 
 	f_eth(&f, 1, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 4, 1);
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "tagged ARP");
-	expect(&f, 1, 1, DTV_NETGUARD_PASS, "tagged ARP, in");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "tagged ARP");
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "tagged ARP, in");
 	reg(&f);
 
 	f_eth(&f, 1, 0x888e);
 	f_eapol(&f, 1, 0, 0, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "tagged EAPOL");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "tagged EAPOL");
 	reg(&f);
 
 	/* a second tag is refused */
 	f_eth(&f, 1, 0x8100);
 	f_fill(&f, 10, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_TAG2, "a second 802.1Q tag, out");
-	expect(&f, 1, 1, DTV_NETGUARD_TAG2, "a second 802.1Q tag, in");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_TAG2, "a second 802.1Q tag, out");
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_TAG2, "a second 802.1Q tag, in");
 	reg(&f);
 
 	f_eth(&f, 1, 0x8100);
 	f.len = 16; /* cut inside the tag: the inner EtherType is not there */
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "double tag cut at 16 bytes");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "double tag cut at 16 bytes");
 	reg(&f);
 
 	/* 802.1ad's 0x88a8 is not the 802.1Q tag the guard allows */
 	f_eth(&f, 0, 0x88a8);
 	f_fill(&f, 10, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_ETHERTYPE, "0x88a8 is not a 802.1Q tag");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ETHERTYPE, "0x88a8 is not a 802.1Q tag");
 	reg(&f);
 }
 
@@ -976,35 +1206,35 @@ static void test_eapol_passes_when_whole(void)
 
 	f_eth(&f, 0, 0x888e);
 	f_eapol(&f, 1, 0, 0, 0); /* the 4-byte header, nothing behind it */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "EAPOL header whole, out");
-	expect(&f, 1, 1, DTV_NETGUARD_PASS, "EAPOL header whole, in");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "EAPOL header whole, out");
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "EAPOL header whole, in");
 	reg(&f);
 
 	f_eth(&f, 0, 0x888e);
 	f_eapol(&f, 1, 0, 0, 0);
 	f.len = 17;
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "EAPOL cut at 17 bytes");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "EAPOL cut at 17 bytes");
 	reg(&f);
 
 	f_eth(&f, 0, 0x888e);
 	f_eapol(&f, 2, 3, 5, 5); /* a body behind the header */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "EAPOL with a body");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "EAPOL with a body");
 	reg(&f);
 
 	f_eth(&f, 0, 0x888e);
 	f_eapol(&f, 1, 0, 0xffff, 0); /* the body length is not read */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "EAPOL body length unread");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "EAPOL body length unread");
 	reg(&f);
 
 	f_eth(&f, 1, 0x888e);
 	f_eapol(&f, 1, 0, 0, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "tagged EAPOL whole");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "tagged EAPOL whole");
 	reg(&f);
 
 	f_eth(&f, 1, 0x888e);
 	f_eapol(&f, 1, 0, 0, 0);
 	f.len = 21;
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "tagged EAPOL cut at 21 bytes");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "tagged EAPOL cut at 21 bytes");
 	reg(&f);
 }
 
@@ -1015,80 +1245,80 @@ static void test_arp_passes_when_whole(void)
 
 	off = f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 4, 1); /* a request */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "ARP request, out");
-	expect(&f, 1, 1, DTV_NETGUARD_PASS, "ARP request, in");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "ARP request, out");
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "ARP request, in");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 4, 2); /* a reply */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "ARP reply");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "ARP reply");
 	reg(&f);
 
 	f_eth(&f, 1, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 4, 1);
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "tagged ARP request");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "tagged ARP request");
 	reg(&f);
 
 	/* the addresses inside ARP are not judged */
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 4, 2);
 	poke32(&f, off + 14u, 0x08080808u); /* the sender's protocol address: 8.8.8.8 */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "ARP carrying 8.8.8.8 inside");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "ARP carrying 8.8.8.8 inside");
 	reg(&f);
 
 	/* cut before the whole packet */
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 4, 1);
 	f.len = off + 27u;
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "ARP cut at 27 bytes of packet");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "ARP cut at 27 bytes of packet");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 4, 1);
 	f.len = off + 8u; /* the fields are there, the addresses are not */
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "ARP cut after the fixed fields");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "ARP cut after the fixed fields");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 4, 1);
 	f.len = off + 7u;
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "ARP cut inside the fixed fields");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "ARP cut inside the fixed fields");
 	reg(&f);
 
 	/* not Ethernet/IPv4, or the lengths wrong */
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 0, 0x0800, 6, 4, 1);
-	expect(&f, 0, 1, DTV_NETGUARD_ARP, "ARP htype 0");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ARP, "ARP htype 0");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 6, 0x0800, 6, 4, 1);
-	expect(&f, 0, 1, DTV_NETGUARD_ARP, "ARP htype 6");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ARP, "ARP htype 6");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x86dd, 6, 4, 1);
-	expect(&f, 0, 1, DTV_NETGUARD_ARP, "ARP ptype IPv6");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ARP, "ARP ptype IPv6");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 5, 4, 1);
-	expect(&f, 0, 1, DTV_NETGUARD_ARP, "ARP hlen 5");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ARP, "ARP hlen 5");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 0, 4, 1);
-	expect(&f, 0, 1, DTV_NETGUARD_ARP, "ARP hlen 0");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ARP, "ARP hlen 0");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 16, 1);
-	expect(&f, 0, 1, DTV_NETGUARD_ARP, "ARP plen 16");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ARP, "ARP plen 16");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0806);
 	f_arp(&f, 1, 0x0800, 6, 0, 1);
-	expect(&f, 0, 1, DTV_NETGUARD_ARP, "ARP plen 0");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ARP, "ARP plen 0");
 	reg(&f);
 }
 
@@ -1184,62 +1414,62 @@ static void test_ipv4_header_checked_against_the_frame(void)
 	start = f.len;
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 0, 0, 0, 0);
 	poke8(&f, start, 0x65); /* version 6 in an IPv4 frame */
-	expect(&f, 0, 1, DTV_NETGUARD_IP4, "IPv4 version 6");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_IP4, "IPv4 version 6");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	start = f.len;
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 0, 0, 0, 0);
 	poke8(&f, start, 0x05); /* version 0 */
-	expect(&f, 0, 1, DTV_NETGUARD_IP4, "IPv4 version 0");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_IP4, "IPv4 version 0");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	start = f.len;
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 0, 0, 0, 0);
 	poke8(&f, start, 0x44); /* header length 4 words: below the minimum */
-	expect(&f, 0, 1, DTV_NETGUARD_IP4, "IPv4 header length 4");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_IP4, "IPv4 header length 4");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	start = f.len;
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 0, 0, 0, 0);
 	poke8(&f, start, 0x40); /* header length 0 */
-	expect(&f, 0, 1, DTV_NETGUARD_IP4, "IPv4 header length 0");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_IP4, "IPv4 header length 0");
 	reg(&f);
 
 	/* options: 15 words, all present — the remote still decides */
 	off = f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 15, 0, 0, 0, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "IPv4 with 40 bytes of options");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "IPv4 with 40 bytes of options");
 	reg(&f);
 	f.len = off + 59u; /* one byte short of the options */
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "IPv4 options cut at 59");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "IPv4 options cut at 59");
 	reg(&f);
 	f.len = off + 20u; /* the fixed header only */
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "IPv4 options cut at 20");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "IPv4 options cut at 20");
 	reg(&f);
 
 	/* the total length against the header and the frame */
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 16, 0, 0, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_IP4, "total length below the header length");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_IP4, "total length below the header length");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 100, 0, 20, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "total length beyond the frame");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "total length beyond the frame");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 20, 0, 20, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "padding past the total length");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "padding past the total length");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 5, 0, 0, 0, 0);
 	f.len = off + 19u;
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "cut inside the fixed header");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "cut inside the fixed header");
 	reg(&f);
 }
 
@@ -1254,7 +1484,7 @@ static void test_ipv4_options_and_icmp_inner_ignored(void)
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 6, 8, 0, 0, 0, 0);
 	poke32(&f, start + 20u, 0x08080808u);
 	poke32(&f, start + 24u, 0x08080808u);
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "IPv4 options carrying 8.8.8.8");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "IPv4 options carrying 8.8.8.8");
 	reg(&f);
 
 	/* an ICMP error: the addresses inside it are not read */
@@ -1263,7 +1493,7 @@ static void test_ipv4_options_and_icmp_inner_ignored(void)
 	f_ipv4(&f, A4(10, 0, 0, 1), A4(192, 168, 0, 1), 1, 5, 0, 0, 28, 0);
 	poke8(&f, start + 20u, 3);          /* destination unreachable */
 	poke32(&f, start + 20u + 8u + 12u, 0x08080808u); /* the inner header's source */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "ICMP error with 8.8.8.8 inside, local outer");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "ICMP error with 8.8.8.8 inside, local outer");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
@@ -1271,7 +1501,7 @@ static void test_ipv4_options_and_icmp_inner_ignored(void)
 	f_ipv4(&f, A4(8, 8, 8, 8), A4(192, 168, 0, 1), 1, 5, 0, 0, 28, 0);
 	poke8(&f, start + 20u, 3);
 	poke32(&f, start + 20u + 8u + 12u, 0xc0a80001u); /* the inner header's source */
-	expect(&f, 0, 1, DTV_NETGUARD_REMOTE4, "ICMP error with a local address inside");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_REMOTE4, "ICMP error with a local address inside");
 	reg(&f);
 }
 
@@ -1282,32 +1512,32 @@ static void test_ipv4_fragments_judged_by_addresses(void)
 
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), local, 6, 5, 0, 0x2000, 0, 0); /* MF, offset 0 */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "first fragment, MF set");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "first fragment, MF set");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), local, 6, 5, 0, 0x0001, 0, 0); /* offset 1 */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "later fragment, local remote");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "later fragment, local remote");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), local, 6, 5, 0, 0x3fff, 0, 0); /* the last offset */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "last fragment, local remote");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "last fragment, local remote");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), local, 6, 5, 0, 0x4000, 0, 0); /* DF: not a fragment */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "don't fragment");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "don't fragment");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(8, 8, 8, 8), local, 6, 5, 0, 0x0001, 0, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_REMOTE4, "later fragment, global remote");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_REMOTE4, "later fragment, global remote");
 	reg(&f);
 
 	f_eth(&f, 0, 0x0800);
 	f_ipv4(&f, A4(10, 0, 0, 1), local, 47, 5, 0, 0x0001, 0, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_TUNNEL, "later fragment carrying GRE");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_TUNNEL, "later fragment carrying GRE");
 	reg(&f);
 }
 
@@ -1517,23 +1747,23 @@ static void test_ipv6_header_checked_against_the_frame(void)
 	start = f.len;
 	f_ipv6(&f, src, dst, 59, 0, 0, 0);
 	poke8(&f, start, 0x40); /* version 4 in an IPv6 frame */
-	expect(&f, 0, 1, DTV_NETGUARD_IP6, "IPv6 version 4");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_IP6, "IPv6 version 4");
 	reg(&f);
 
 	f_eth(&f, 0, 0x86dd);
 	f_ipv6(&f, src, dst, 59, 0, 0, 0);
 	f.len = off + 39u;
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "IPv6 cut at 39 bytes");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "IPv6 cut at 39 bytes");
 	reg(&f);
 
 	f_eth(&f, 0, 0x86dd);
 	f_ipv6(&f, src, dst, 59, 100, 8, 0); /* the payload length beyond the frame */
-	expect(&f, 0, 1, DTV_NETGUARD_SHORT, "IPv6 payload length beyond the frame");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_SHORT, "IPv6 payload length beyond the frame");
 	reg(&f);
 
 	f_eth(&f, 0, 0x86dd);
 	f_ipv6(&f, src, dst, 59, 0, 8, 0); /* honest */
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "IPv6 payload length honest");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "IPv6 payload length honest");
 	reg(&f);
 
 	/* a payload length of 0: the bytes past the packet are not read */
@@ -1542,7 +1772,7 @@ static void test_ipv6_header_checked_against_the_frame(void)
 	f_ipv6(&f, src, dst, 59, 0, 10, 0);
 	poke16(&f, start + 4u, 0);
 	f.whole = start + 40u;
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "IPv6 payload length 0 with bytes behind");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "IPv6 payload length 0 with bytes behind");
 	reg(&f);
 
 	/* a payload length smaller than the frame: the extra bytes are not read */
@@ -1551,7 +1781,7 @@ static void test_ipv6_header_checked_against_the_frame(void)
 	f_ipv6(&f, src, dst, 59, 0, 10, 0);
 	poke16(&f, start + 4u, 4);
 	f.whole = start + 44u;
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "IPv6 payload length smaller than the frame");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "IPv6 payload length smaller than the frame");
 	reg(&f);
 }
 
@@ -1580,8 +1810,8 @@ static void test_ipv6_tunnels_refused(void)
 	a6(dst, G6(0xfe80, 0, 0, 0, 0, 0, 0, 1));
 	f_eth(&f, 0, 0x86dd);
 	f_ipv6(&f, src, dst, 47, 0, 8, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_REMOTE6, "GRE next header to ::");
-	expect(&f, 1, 1, DTV_NETGUARD_TUNNEL, "GRE next header, the other direction");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_REMOTE6, "GRE next header to ::");
+	expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_TUNNEL, "GRE next header, the other direction");
 	reg(&f);
 
 	/* the next headers that are not tunnels pass to a local address */
@@ -1602,7 +1832,7 @@ static void test_ipv6_tunnels_refused(void)
 		uint8_t p[16] = {47, 0, 5, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 		f_overwrite(&f, start + 40u, p, 16); /* hbh leading to GRE */
 	}
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "hbh header hiding GRE from the tunnel rule");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "hbh header hiding GRE from the tunnel rule");
 	reg(&f);
 
 	/* destination options, routing and fragment headers are not in the list either */
@@ -1631,7 +1861,7 @@ static void test_ipv6_ula_and_link_local_look_inside_at_nothing(void)
 		uint8_t p[8] = {128, 0, 0, 0, 0, 0, 0, 0}; /* echo request */
 		f_overwrite(&f, start + 40u, p, 8);
 	}
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "echo request to a link-local remote");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "echo request to a link-local remote");
 	reg(&f);
 
 	f_eth(&f, 0, 0x86dd);
@@ -1641,7 +1871,7 @@ static void test_ipv6_ula_and_link_local_look_inside_at_nothing(void)
 		uint8_t p[8] = {137, 0, 0, 0, 0, 0, 0, 0}; /* redirect */
 		f_overwrite(&f, start + 40u, p, 8);
 	}
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "redirect to a link-local remote");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "redirect to a link-local remote");
 	reg(&f);
 
 	/* a whole inner IPv6 packet to the world inside the payload is not read */
@@ -1655,7 +1885,7 @@ static void test_ipv6_ula_and_link_local_look_inside_at_nothing(void)
 		memcpy(p + 24, inner_dst, 16);
 		f_overwrite(&f, start + 40u, p, 40);
 	}
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "an inner packet to the world, unread");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "an inner packet to the world, unread");
 	reg(&f);
 
 	/* ULA: nothing inside either */
@@ -1668,13 +1898,13 @@ static void test_ipv6_ula_and_link_local_look_inside_at_nothing(void)
 		uint8_t p[16] = {137, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
 		f_overwrite(&f, start + 40u, p, 16);
 	}
-	expect(&f, 0, 1, DTV_NETGUARD_PASS, "ULA remote, payload unread");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS, "ULA remote, payload unread");
 	reg(&f);
 
 	/* but the outer next-header field is still checked for a tunnel */
 	f_eth(&f, 0, 0x86dd);
 	f_ipv6(&f, src, dst, 47, 0, 8, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_TUNNEL, "GRE next header to a ULA remote");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_TUNNEL, "GRE next header to a ULA remote");
 	reg(&f);
 }
 
@@ -1687,14 +1917,14 @@ static void test_other_ethertypes_refused(void)
 	for (i = 0; i < sizeof(kEtypes) / sizeof(kEtypes[0]); i++) {
 		f_eth(&f, 0, kEtypes[i]);
 		f_fill(&f, 20, 0);
-		expect(&f, 0, 1, DTV_NETGUARD_ETHERTYPE, "other EtherType, out");
-		expect(&f, 1, 1, DTV_NETGUARD_ETHERTYPE, "other EtherType, in");
+		expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ETHERTYPE, "other EtherType, out");
+		expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ETHERTYPE, "other EtherType, in");
 		reg(&f);
 	}
 
 	f_eth(&f, 1, 0x8864); /* the same inside one tag */
 	f_fill(&f, 20, 0);
-	expect(&f, 0, 1, DTV_NETGUARD_ETHERTYPE, "other EtherType inside a tag");
+	expect(&f, 0, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_ETHERTYPE, "other EtherType inside a tag");
 	reg(&f);
 }
 
@@ -1704,16 +1934,671 @@ static void test_verdicts_and_reasons(void)
 
 	CHECK(DTV_NETGUARD_PASS == 0);
 	CHECK(DTV_NETGUARD_TUNNEL == 10);
-	for (v = 0; v <= DTV_NETGUARD_TUNNEL; v++) {
+	CHECK(DTV_NETGUARD_VERDICT_COUNT == 16);
+	for (v = 0; v < DTV_NETGUARD_VERDICT_COUNT; v++) {
 		const char *r = dtv_netguard_reason(v);
 		CHECK(r != NULL);
 		CHECK(strlen(r) > 0);
-		for (w = v + 1; w <= DTV_NETGUARD_TUNNEL; w++)
+		for (w = v + 1; w < DTV_NETGUARD_VERDICT_COUNT; w++)
 			CHECK(strcmp(r, dtv_netguard_reason(w)) != 0);
 	}
 	CHECK(strcmp(dtv_netguard_reason(-1), "unknown verdict") == 0);
-	CHECK(strcmp(dtv_netguard_reason(DTV_NETGUARD_TUNNEL + 1), "unknown verdict") == 0);
+	CHECK(strcmp(dtv_netguard_reason(DTV_NETGUARD_VERDICT_COUNT), "unknown verdict") == 0);
 	CHECK(strcmp(dtv_netguard_reason(1000), "unknown verdict") == 0);
+
+	CHECK(strcmp(dtv_netguard_mode_name(DTV_NETGUARD_MODE_LOCAL), "local") == 0);
+	CHECK(strcmp(dtv_netguard_mode_name(DTV_NETGUARD_MODE_OPEN), "open") == 0);
+	CHECK(strcmp(dtv_netguard_mode_name(DTV_NETGUARD_MODE_WEB), "web") == 0);
+	CHECK(strcmp(dtv_netguard_mode_name(-1), "local") == 0);
+	CHECK(strcmp(dtv_netguard_mode_name(3), "local") == 0);
+}
+
+/* ---- Mode 2 ("the web") helpers and directed scenarios --------------------------------- */
+
+static void check_web_remote4p(uint8_t proto, const uint8_t rmt[4], int tagged, int want,
+			       int other_want, const char *what)
+{
+	struct frame f;
+	uint8_t local[4] = {192, 168, 0, 1};
+
+	f_eth(&f, tagged, 0x0800);
+	f_ipv4(&f, rmt, local, proto, 5, 0, 0, 0, 0);
+	expect(&f, 0, DTV_NETGUARD_MODE_WEB, want, what);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, other_want, what);
+	reg(&f);
+
+	f_eth(&f, tagged, 0x0800);
+	f_ipv4(&f, local, rmt, proto, 5, 0, 0, 0, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, want, what);
+	expect(&f, 0, DTV_NETGUARD_MODE_WEB, other_want, what);
+	reg(&f);
+}
+
+static void check_web_remote4(const uint8_t rmt[4], int tagged, int want, const char *what)
+{
+	check_web_remote4p(6, rmt, tagged, want, DTV_NETGUARD_PASS, what);
+}
+
+static void check_web_remote6p(uint8_t nh, const uint16_t rmt[8], int tagged, int want,
+			       int other_want, const char *what)
+{
+	struct frame f;
+	uint8_t r[16], local[16];
+
+	a6(r, rmt);
+	a6(local, G6(0xfe80, 0, 0, 0, 0, 0, 0, 1));
+	f_eth(&f, tagged, 0x86dd);
+	f_ipv6(&f, r, local, nh, 0, 0, 0);
+	expect(&f, 0, DTV_NETGUARD_MODE_WEB, want, what);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, other_want, what);
+	reg(&f);
+
+	f_eth(&f, tagged, 0x86dd);
+	f_ipv6(&f, local, r, nh, 0, 0, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, want, what);
+	expect(&f, 0, DTV_NETGUARD_MODE_WEB, other_want, what);
+	reg(&f);
+}
+
+static void check_web_remote6(const uint16_t rmt[8], int tagged, int want, const char *what)
+{
+	check_web_remote6p(59, rmt, tagged, want, DTV_NETGUARD_PASS, what);
+}
+
+static uint32_t build_dns_query(uint8_t *buf, uint16_t qdcount, const char *name1,
+				const char *name2, int add_edns)
+{
+	uint32_t pos = 0u;
+
+	/* 12-byte DNS header: ID, flags=0x0100 (RD), QDCOUNT, AN=0, NS=0, AR */
+	buf[pos++] = 0x12;
+	buf[pos++] = 0x34;
+	buf[pos++] = 0x01;
+	buf[pos++] = 0x00;
+	buf[pos++] = (uint8_t)(qdcount >> 8);
+	buf[pos++] = (uint8_t)(qdcount & 0xff);
+	buf[pos++] = 0;
+	buf[pos++] = 0;
+	buf[pos++] = 0;
+	buf[pos++] = 0;
+	buf[pos++] = 0;
+	buf[pos++] = (uint8_t)(add_edns ? 1 : 0);
+
+	if (name1 != NULL) {
+		pos += nv_encode_wire(name1, buf + pos);
+		buf[pos++] = 0;
+		buf[pos++] = 1; /* QTYPE A */
+		buf[pos++] = 0;
+		buf[pos++] = 1; /* QCLASS IN */
+	}
+	if (name2 != NULL) {
+		pos += nv_encode_wire(name2, buf + pos);
+		buf[pos++] = 0;
+		buf[pos++] = 28; /* QTYPE AAAA */
+		buf[pos++] = 0;
+		buf[pos++] = 1; /* QCLASS IN */
+	}
+	if (add_edns) {
+		/* Minimal EDNS0 OPT RR: root(0), type=41, UDP payload=1232, ext=0, rdlen=0 */
+		static const uint8_t kOpt[11] = {0, 0, 41, 4, 0xd0, 0, 0, 0, 0, 0, 0};
+		memcpy(buf + pos, kOpt, sizeof(kOpt));
+		pos += (uint32_t)sizeof(kOpt);
+	}
+	return pos;
+}
+
+static void build_udp4_frame(struct frame *f, const uint8_t src[4], const uint8_t dst[4],
+			     uint16_t sport, uint16_t dport, const uint8_t *payload, uint32_t plen,
+			     uint16_t frag, int tagged)
+{
+	uint32_t start;
+
+	f_eth(f, tagged, 0x0800);
+	start = f->len;
+	f_ipv4(f, src, dst, 17, 5, 0, frag, 8u + plen, 0);
+	poke16(f, start + 20u, sport);
+	poke16(f, start + 22u, dport);
+	poke16(f, start + 24u, (uint16_t)(8u + plen));
+	poke16(f, start + 26u, 0);
+	if (plen)
+		f_overwrite(f, start + 28u, payload, plen);
+}
+
+static void build_udp6_frame(struct frame *f, const uint16_t src6[8], const uint16_t dst6[8],
+			     uint16_t sport, uint16_t dport, const uint8_t *payload, uint32_t plen,
+			     int tagged)
+{
+	uint8_t s[16], d[16];
+	uint32_t start;
+
+	a6(s, src6);
+	a6(d, dst6);
+	f_eth(f, tagged, 0x86dd);
+	start = f->len;
+	f_ipv6(f, s, d, 17, 0, 8u + plen, 0);
+	poke16(f, start + 40u, sport);
+	poke16(f, start + 42u, dport);
+	poke16(f, start + 44u, (uint16_t)(8u + plen));
+	poke16(f, start + 46u, 0);
+	if (plen)
+		f_overwrite(f, start + 48u, payload, plen);
+}
+
+static void build_tcp4_frame(struct frame *f, const uint8_t src[4], const uint8_t dst[4],
+			     uint16_t sport, uint16_t dport, int tagged)
+{
+	uint32_t start;
+
+	f_eth(f, tagged, 0x0800);
+	start = f->len;
+	f_ipv4(f, src, dst, 6, 5, 0, 0, 20u, 0);
+	poke16(f, start + 20u, sport);
+	poke16(f, start + 22u, dport);
+}
+
+static void build_tcp6_frame(struct frame *f, const uint16_t src6[8], const uint16_t dst6[8],
+			     uint16_t sport, uint16_t dport, int tagged)
+{
+	uint8_t s[16], d[16];
+	uint32_t start;
+
+	a6(s, src6);
+	a6(d, dst6);
+	f_eth(f, tagged, 0x86dd);
+	start = f->len;
+	f_ipv6(f, s, d, 6, 0, 20u, 0);
+	poke16(f, start + 40u, sport);
+	poke16(f, start + 42u, dport);
+}
+
+static void test_web_ipv4_global_and_apple(void)
+{
+	static const uint8_t kTunnels[] = {4, 41, 47, 50, 51};
+	uint32_t i;
+
+	/* Global unicast IPv4 passes */
+	check_web_remote4(A4(1, 1, 1, 1), 0, DTV_NETGUARD_PASS, "web: 1.1.1.1");
+	check_web_remote4(A4(8, 8, 8, 8), 0, DTV_NETGUARD_PASS, "web: 8.8.8.8");
+	check_web_remote4(A4(93, 184, 216, 34), 1, DTV_NETGUARD_PASS, "web: 93.184.216.34 tagged");
+	check_web_remote4(A4(16, 255, 255, 255), 0, DTV_NETGUARD_PASS, "web: just below 17/8");
+	check_web_remote4(A4(18, 0, 0, 0), 0, DTV_NETGUARD_PASS, "web: just above 17/8");
+
+	/* Apple 17.0.0.0/8 refused */
+	check_web_remote4(A4(17, 0, 0, 0), 0, DTV_NETGUARD_APPLE4, "web: 17/8 first");
+	check_web_remote4(A4(17, 253, 144, 10), 0, DTV_NETGUARD_APPLE4, "web: 17/8 apple.com");
+	check_web_remote4(A4(17, 255, 255, 255), 1, DTV_NETGUARD_APPLE4, "web: 17/8 last tagged");
+
+	/* Private / local prefixes still pass */
+	check_web_remote4(A4(10, 0, 0, 1), 0, DTV_NETGUARD_PASS, "web: 10/8");
+	check_web_remote4(A4(172, 16, 0, 1), 0, DTV_NETGUARD_PASS, "web: 172.16/12");
+	check_web_remote4(A4(192, 168, 1, 1), 0, DTV_NETGUARD_PASS, "web: 192.168/16");
+	check_web_remote4(A4(169, 254, 1, 1), 0, DTV_NETGUARD_PASS, "web: 169.254/16");
+	check_web_remote4(A4(224, 0, 0, 251), 0, DTV_NETGUARD_PASS, "web: mDNS 224.0.0.251");
+	check_web_remote4(A4(255, 255, 255, 255), 0, DTV_NETGUARD_PASS, "web: broadcast");
+
+	/* Non-global special-purpose IPv4 still refused */
+	check_web_remote4(A4(0, 0, 0, 1), 0, DTV_NETGUARD_REMOTE4, "web: 0/8");
+	check_web_remote4(A4(100, 64, 0, 1), 0, DTV_NETGUARD_REMOTE4, "web: 100.64/10");
+	check_web_remote4(A4(127, 0, 0, 1), 0, DTV_NETGUARD_REMOTE4, "web: 127/8");
+	check_web_remote4(A4(192, 0, 0, 1), 0, DTV_NETGUARD_REMOTE4, "web: 192.0.0/24");
+	check_web_remote4(A4(192, 0, 2, 1), 0, DTV_NETGUARD_REMOTE4, "web: TEST-NET-1");
+	check_web_remote4(A4(198, 18, 0, 1), 0, DTV_NETGUARD_REMOTE4, "web: 198.18/15");
+	check_web_remote4(A4(198, 51, 100, 1), 0, DTV_NETGUARD_REMOTE4, "web: TEST-NET-2");
+	check_web_remote4(A4(203, 0, 113, 1), 0, DTV_NETGUARD_REMOTE4, "web: TEST-NET-3");
+	check_web_remote4(A4(224, 0, 1, 1), 0, DTV_NETGUARD_REMOTE4, "web: 224.0.1/24");
+	check_web_remote4(A4(240, 0, 0, 1), 0, DTV_NETGUARD_REMOTE4, "web: 240/4");
+
+	/* Tunnels stay refused to both local and global remotes; Apple IP judged first */
+	for (i = 0u; i < sizeof(kTunnels) / sizeof(kTunnels[0]); i++) {
+		check_web_remote4p(kTunnels[i], A4(93, 184, 216, 34), 0, DTV_NETGUARD_TUNNEL,
+				   DTV_NETGUARD_TUNNEL, "web: IPv4 tunnel to global");
+		check_web_remote4p(kTunnels[i], A4(192, 168, 1, 1), 0, DTV_NETGUARD_TUNNEL,
+				   DTV_NETGUARD_TUNNEL, "web: IPv4 tunnel to local");
+	}
+	check_web_remote4p(41, A4(17, 0, 0, 1), 0, DTV_NETGUARD_APPLE4, DTV_NETGUARD_TUNNEL,
+			   "web: tunnel to Apple IPv4 refused as APPLE4");
+}
+
+static void test_web_ipv6_global_and_apple(void)
+{
+	struct frame f;
+	uint8_t src[16], dst[16];
+	uint32_t start;
+
+	/* Global unicast IPv6 passes */
+	check_web_remote6(G6(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888), 0, DTV_NETGUARD_PASS,
+			  "web: Google IPv6");
+	check_web_remote6(G6(0x2606, 0x2800, 0x220, 1, 0x248, 0x1893, 0x25c8, 0x1946), 1,
+			  DTV_NETGUARD_PASS, "web: example.com IPv6 tagged");
+	check_web_remote6(G6(0x2620, 0x0148, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff), 0,
+			  DTV_NETGUARD_PASS, "web: just below 2620:149::/32");
+	check_web_remote6(G6(0x2620, 0x014a, 0, 0, 0, 0, 0, 0), 0, DTV_NETGUARD_PASS,
+			  "web: just above 2620:149::/32");
+	check_web_remote6(G6(0x2a01, 0xb73f, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff), 0,
+			  DTV_NETGUARD_PASS, "web: just below 2a01:b740::/32");
+	check_web_remote6(G6(0x2a01, 0xb741, 0, 0, 0, 0, 0, 0), 0, DTV_NETGUARD_PASS,
+			  "web: just above 2a01:b740::/32");
+	check_web_remote6(G6(0x2403, 0x02ff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff), 0,
+			  DTV_NETGUARD_PASS, "web: just below 2403:300::/32");
+	check_web_remote6(G6(0x2403, 0x0301, 0, 0, 0, 0, 0, 0), 0, DTV_NETGUARD_PASS,
+			  "web: just above 2403:300::/32");
+
+	/* Apple's three IPv6 networks refused with DTV_NETGUARD_APPLE6 */
+	check_web_remote6(G6(0x2620, 0x0149, 0, 0, 0, 0, 0, 0), 0, DTV_NETGUARD_APPLE6,
+			  "web: 2620:149::/32 first");
+	check_web_remote6(G6(0x2620, 0x0149, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff), 0,
+			  DTV_NETGUARD_APPLE6, "web: 2620:149::/32 last");
+	check_web_remote6(G6(0x2a01, 0xb740, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_APPLE6,
+			  "web: 2a01:b740::/32");
+	check_web_remote6(G6(0x2a01, 0xb740, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff), 1,
+			  DTV_NETGUARD_APPLE6, "web: 2a01:b740::/32 last tagged");
+	check_web_remote6(G6(0x2403, 0x0300, 0, 0, 0, 0, 0, 0), 0, DTV_NETGUARD_APPLE6,
+			  "web: 2403:300::/32 first");
+	check_web_remote6(G6(0x2403, 0x0300, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff), 0,
+			  DTV_NETGUARD_APPLE6, "web: 2403:300::/32 last");
+
+	/* Local IPv6 still passes */
+	check_web_remote6(G6(0xfe80, 0, 0, 0, 0, 0, 0, 2), 0, DTV_NETGUARD_PASS, "web: fe80::2");
+	check_web_remote6(G6(0xfd00, 0, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_PASS, "web: ULA");
+	check_web_remote6(G6(0xff02, 0, 0, 0, 0, 0, 0, 0xfb), 0, DTV_NETGUARD_PASS,
+			  "web: mDNS ff02::fb");
+
+	/* Non-global IPv6 still refused */
+	check_web_remote6(G6(0, 0, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_REMOTE6, "web: ::1");
+	check_web_remote6(G6(0, 0, 0, 0, 0, 0xffff, 0x0808, 0x0808), 0, DTV_NETGUARD_REMOTE6,
+			  "web: ::ffff:8.8.8.8");
+	check_web_remote6(G6(0x0064, 0xff9b, 0, 0, 0, 0, 0x0808, 0x0808), 0, DTV_NETGUARD_REMOTE6,
+			  "web: NAT64");
+	check_web_remote6(G6(0x2001, 0, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_REMOTE6, "web: Teredo");
+	check_web_remote6(G6(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_REMOTE6,
+			  "web: 2001:db8::/32");
+	check_web_remote6(G6(0x2002, 0, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_REMOTE6, "web: 6to4");
+	check_web_remote6(G6(0x3fff, 0, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_REMOTE6,
+			  "web: 3fff::/20");
+	check_web_remote6(G6(0xfec0, 0, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_REMOTE6, "web: fec0::/10");
+	check_web_remote6(G6(0xff0e, 0, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_REMOTE6, "web: ff0e::1");
+
+	/* Tunnels stay refused (direct and behind IPv6 extension headers in mode 2) */
+	check_web_remote6p(47, G6(0x2606, 0x2800, 0x220, 1, 0, 0, 0, 1), 0, DTV_NETGUARD_TUNNEL,
+			   DTV_NETGUARD_TUNNEL, "web: IPv6 GRE to global");
+	check_web_remote6p(41, G6(0x2620, 0x0149, 0, 0, 0, 0, 0, 1), 0, DTV_NETGUARD_APPLE6,
+			   DTV_NETGUARD_TUNNEL, "web: tunnel to Apple IPv6 refused as APPLE6");
+
+	a6(src, G6(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 1));
+	a6(dst, G6(0x2606, 0x2800, 0x220, 1, 0, 0, 0, 1));
+	f_eth(&f, 0, 0x86dd);
+	start = f.len;
+	f_ipv6(&f, src, dst, 0, 0, 16, 0);
+	{
+		uint8_t p[16] = {47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+		f_overwrite(&f, start + 40u, p, 16);
+	}
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_TUNNEL,
+	       "web: IPv6 hbh hiding GRE is refused");
+	reg(&f);
+}
+
+static void test_web_dns_and_ports(void)
+{
+	struct frame f;
+	uint8_t dns[320];
+	uint32_t dlen, i, start;
+	const uint8_t local_ip[4] = {192, 168, 1, 50};
+	const uint8_t router_ip[4] = {192, 168, 1, 1};
+	const uint8_t pub_ip[4] = {93, 184, 216, 34};
+	const uint8_t dns_ip[4] = {8, 8, 8, 8};
+	const uint16_t local6[8] = {0xfe80, 0, 0, 0, 0, 0, 0, 50};
+	const uint16_t router6[8] = {0xfe80, 0, 0, 0, 0, 0, 0, 1};
+	const uint16_t pub6[8] = {0x2606, 0x2800, 0x220, 1, 0, 0, 0, 1};
+	const uint16_t dns6[8] = {0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888};
+
+	/* Allowed non-Apple DNS queries: IPv4 local & global, IPv6 local & global, EDNS0 */
+	static const char *const kAllowedNames[] = {
+	    "example.com",
+	    "pineapple.com",
+	    "myapple.com",
+	    "apple.com.evil.com",
+	    "beatswork.com",
+	    "_443._https.example.com",
+	    "",
+	};
+	for (i = 0u; i < sizeof(kAllowedNames) / sizeof(kAllowedNames[0]); i++) {
+		dlen = build_dns_query(dns, 1, kAllowedNames[i], NULL, (int)(i & 1u));
+		build_udp4_frame(&f, local_ip, router_ip, 51234, 53, dns, dlen, 0, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: DNS v4 local ok");
+		reg(&f);
+
+		build_udp4_frame(&f, local_ip, dns_ip, 51234, 53, dns, dlen, 0, 1);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: DNS v4 global ok");
+		reg(&f);
+
+		build_udp6_frame(&f, local6, router6, 51234, 53, dns, dlen, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: DNS v6 local ok");
+		reg(&f);
+
+		build_udp6_frame(&f, local6, dns6, 51234, 53, dns, dlen, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: DNS v6 global ok");
+		reg(&f);
+	}
+
+	/* Every Apple domain & TLD refused (exact, subdomain, mixed case, v4 & v6) */
+	for (i = 0u; i < sizeof(kAppleNames) / sizeof(kAppleNames[0]); i++) {
+		char sub[128];
+
+		dlen = build_dns_query(dns, 1, kAppleNames[i], NULL, 1);
+		build_udp4_frame(&f, local_ip, router_ip, 51234, 53, dns, dlen, 0, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_APPLE_DNS,
+		       "web: Apple domain exact v4");
+		/* Mode 0 unchanged bit for bit: local router DNS passes in mode 0 */
+		expect(&f, 1, DTV_NETGUARD_MODE_LOCAL, DTV_NETGUARD_PASS,
+		       "local: router DNS unchanged in mode 0");
+		reg(&f);
+
+		snprintf(sub, sizeof(sub), "a.b.%s", kAppleNames[i]);
+		dlen = build_dns_query(dns, 1, sub, NULL, 0);
+		build_udp6_frame(&f, local6, dns6, 51234, 53, dns, dlen, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_APPLE_DNS,
+		       "web: Apple subdomain v6");
+		reg(&f);
+	}
+	for (i = 0u; i < sizeof(kAppleTlds) / sizeof(kAppleTlds[0]); i++) {
+		char sub[64];
+
+		dlen = build_dns_query(dns, 1, kAppleTlds[i], NULL, 0);
+		build_udp4_frame(&f, local_ip, dns_ip, 51234, 53, dns, dlen, 0, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_APPLE_DNS,
+		       "web: Apple TLD bare");
+		reg(&f);
+
+		snprintf(sub, sizeof(sub), "Service.%s", kAppleTlds[i]);
+		dlen = build_dns_query(dns, 1, sub, NULL, 0);
+		build_udp6_frame(&f, local6, router6, 51234, 53, dns, dlen, 1);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_APPLE_DNS,
+		       "web: Apple TLD subdomain");
+		reg(&f);
+	}
+
+	/* Case-insensitive matching */
+	dlen = build_dns_query(dns, 1, "WwW.ApPlE.CoM", NULL, 0);
+	build_udp4_frame(&f, local_ip, router_ip, 51234, 53, dns, dlen, 0, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_APPLE_DNS, "web: mixed-case Apple DNS");
+	reg(&f);
+
+	/* Second question in QDCOUNT=2 names Apple */
+	dlen = build_dns_query(dns, 2, "example.com", "push.ICLOUD.com", 0);
+	build_udp4_frame(&f, local_ip, router_ip, 51234, 53, dns, dlen, 0, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_APPLE_DNS, "web: 2nd question is Apple");
+	reg(&f);
+
+	/* Apple DNS query behind an IPv6 Hop-by-Hop header is still caught */
+	{
+		uint8_t s[16], d[16];
+		a6(s, local6);
+		a6(d, dns6);
+		dlen = build_dns_query(dns, 1, "init.itunes.com", NULL, 0);
+		f_eth(&f, 0, 0x86dd);
+		start = f.len;
+		f_ipv6(&f, s, d, 0, 0, 8u + 8u + dlen, 0);
+		poke8(&f, start + 40u, 17); /* hbh next header = UDP */
+		poke8(&f, start + 41u, 0);  /* hbh len = 8 */
+		poke16(&f, start + 48u, 51234);
+		poke16(&f, start + 50u, 53);
+		poke16(&f, start + 52u, (uint16_t)(8u + dlen));
+		f_overwrite(&f, start + 56u, dns, dlen);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_APPLE_DNS,
+		       "web: IPv6 hbh + Apple DNS");
+		reg(&f);
+	}
+
+	/* Compressed and malformed DNS questions refused with DTV_NETGUARD_DNS_BAD */
+	{
+		/* Compression pointer 0xc0 0x0c */
+		uint8_t comp[18] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 0x0c, 0, 1, 0, 1};
+		build_udp4_frame(&f, local_ip, router_ip, 51234, 53, comp, sizeof(comp), 0, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_BAD,
+		       "web: compressed DNS question");
+		reg(&f);
+
+		/* Incoming UDP reply from port 53 with compression pointer PASSES */
+		build_udp4_frame(&f, router_ip, local_ip, 53, 51234, comp, sizeof(comp), 0, 0);
+		expect(&f, 0, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS,
+		       "web: incoming DNS reply with compression passes");
+		reg(&f);
+
+		/* Compression pointer in 2nd label */
+		uint8_t comp2[22] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+				     3, 'w', 'w', 'w', 0xc0, 0x0c, 0, 1, 0, 1};
+		build_udp4_frame(&f, local_ip, router_ip, 51234, 53, comp2, sizeof(comp2), 0, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_BAD,
+		       "web: compressed 2nd label");
+		reg(&f);
+
+		/* Extended label bits 0x40 */
+		uint8_t extl[18] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x41, 0x00, 0, 1, 0, 1};
+		build_udp4_frame(&f, local_ip, router_ip, 51234, 53, extl, sizeof(extl), 0, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_BAD,
+		       "web: extended label 0x41");
+		reg(&f);
+
+		/* QDCOUNT == 0 */
+		uint8_t qd0[12] = {0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+		build_udp4_frame(&f, local_ip, router_ip, 51234, 53, qd0, sizeof(qd0), 0, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_BAD, "web: DNS QDCOUNT=0");
+		reg(&f);
+
+		/* DNS payload shorter than 12 bytes */
+		build_udp4_frame(&f, local_ip, router_ip, 51234, 53, qd0, 11, 0, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_BAD, "web: DNS < 12 bytes");
+		reg(&f);
+
+		/* Truncated QTYPE/QCLASS (only 2 bytes after root label) */
+		uint8_t shortq[15] = {0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+		build_udp4_frame(&f, local_ip, router_ip, 51234, 53, shortq, sizeof(shortq), 0, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_BAD,
+		       "web: DNS truncated QCLASS");
+		reg(&f);
+
+		/* Fragmented outgoing IPv4 UDP/53 (MF=1) */
+		dlen = build_dns_query(dns, 1, "example.com", NULL, 0);
+		build_udp4_frame(&f, local_ip, router_ip, 51234, 53, dns, dlen, 0x2000, 0);
+		expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_BAD,
+		       "web: fragmented outgoing DNS v4");
+		reg(&f);
+
+		/* QNAME exceeding 255 wire octets (256 octets: 4 labels of 63 = 256 + root = 257) */
+		uint8_t toolong[280];
+		memset(toolong, 0, sizeof(toolong));
+		toolong[5] = 1; /* QDCOUNT=1 */
+		{
+			uint32_t p = 12u;
+			int lb;
+			for (lb = 0; lb < 4; lb++) {
+				toolong[p++] = 63;
+				memset(toolong + p, 'a', 63);
+				p += 63;
+			}
+			toolong[p++] = 0;
+			p += 4;
+			build_udp4_frame(&f, local_ip, router_ip, 51234, 53, toolong, p, 0, 0);
+			expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_BAD,
+			       "web: DNS QNAME > 255 wire octets");
+			reg(&f);
+		}
+	}
+
+	/* TCP port 53 and port 853 (DoT) refused; UDP port 853 (DoQ/DoDTLS) refused */
+	build_tcp4_frame(&f, local_ip, dns_ip, 51234, 53, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_PROTO, "web: TCP/53 out v4");
+	reg(&f);
+	build_tcp4_frame(&f, dns_ip, local_ip, 53, 51234, 0);
+	expect(&f, 0, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_PROTO, "web: TCP/53 in v4");
+	reg(&f);
+	build_tcp6_frame(&f, local6, dns6, 51234, 53, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_PROTO, "web: TCP/53 out v6");
+	reg(&f);
+	build_tcp4_frame(&f, local_ip, dns_ip, 51234, 853, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_PROTO, "web: TCP/853 DoT out v4");
+	reg(&f);
+	build_tcp6_frame(&f, local6, dns6, 51234, 853, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_PROTO, "web: TCP/853 DoT out v6");
+	reg(&f);
+	build_udp4_frame(&f, local_ip, dns_ip, 51234, 853, dns, 16, 0, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_PROTO, "web: UDP/853 DoQ out v4");
+	reg(&f);
+	build_udp6_frame(&f, local6, dns6, 51234, 853, dns, 16, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_DNS_PROTO, "web: UDP/853 DoQ out v6");
+	reg(&f);
+
+	/* QUIC (UDP 443) passes to global unicast, refused to Apple IP */
+	build_udp4_frame(&f, local_ip, pub_ip, 51234, 443, dns, 16, 0, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: QUIC UDP/443 v4 passes");
+	reg(&f);
+	build_udp6_frame(&f, local6, pub6, 51234, 443, dns, 16, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: QUIC UDP/443 v6 passes");
+	reg(&f);
+	build_udp4_frame(&f, local_ip, A4(17, 253, 144, 10), 51234, 443, dns, 16, 0, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_APPLE4,
+	       "web: QUIC UDP/443 to Apple IP refused");
+	reg(&f);
+
+	/* TCP 80 and 443 pass */
+	build_tcp4_frame(&f, local_ip, pub_ip, 51234, 443, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: TCP/443 v4 passes");
+	reg(&f);
+	build_tcp6_frame(&f, local6, pub6, 51234, 80, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: TCP/80 v6 passes");
+	reg(&f);
+
+	/* Multicast DNS (UDP 5353) stays as today */
+	dlen = build_dns_query(dns, 1, "apple.com", NULL, 0);
+	build_udp4_frame(&f, local_ip, A4(224, 0, 0, 251), 5353, 5353, dns, dlen, 0, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: mDNS v4 stays allowed");
+	reg(&f);
+	build_udp6_frame(&f, local6, G6(0xff02, 0, 0, 0, 0, 0, 0, 0xfb), 5353, 5353, dns, dlen, 0);
+	expect(&f, 1, DTV_NETGUARD_MODE_WEB, DTV_NETGUARD_PASS, "web: mDNS v6 stays allowed");
+	reg(&f);
+
+	/* Invalid mode values fail closed to mode 0 (local only) */
+	build_tcp4_frame(&f, local_ip, pub_ip, 51234, 443, 0);
+	expect(&f, 1, -1, DTV_NETGUARD_REMOTE4, "invalid mode -1 fails closed to local");
+	expect(&f, 1, 3, DTV_NETGUARD_REMOTE4, "invalid mode 3 fails closed to local");
+	expect(&f, 1, 99, DTV_NETGUARD_REMOTE4, "invalid mode 99 fails closed to local");
+}
+
+/* ---- At least 20,000 mutated DNS frames under ASan and UBSan --------------------------- */
+
+static void test_web_dns_fuzz_20000(void)
+{
+	static const char *const kSeeds[] = {
+	    "example.com",
+	    "www.apple.com",
+	    "a.b.icloud.com",
+	    "pineapple.com",
+	    "sub.beats",
+	    "x.apple",
+	    "apple.com.evil.com",
+	    "cdn-apple.com",
+	};
+	const uint8_t local_ip[4] = {192, 168, 1, 50};
+	const uint8_t dns_ip[4] = {8, 8, 8, 8};
+	const uint16_t local6[8] = {0xfe80, 0, 0, 0, 0, 0, 0, 50};
+	const uint16_t dns6[8] = {0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888};
+	uint32_t i;
+
+	g_rng = 0xd1b54a32d192ed03ULL;
+	for (i = 0u; i < 25000u; i++) {
+		struct frame f;
+		uint8_t dns[320];
+		uint32_t dlen, m, nmut;
+		uint8_t *p;
+		int v, a, na;
+		int is_v6 = (int)rnd_n(2);
+		int tagged = (int)(rnd_n(4) == 0);
+		uint32_t shape = rnd_n(10);
+
+		if (shape < 6u) {
+			const char *n1 = kSeeds[rnd_n(sizeof(kSeeds) / sizeof(kSeeds[0]))];
+			const char *n2 =
+			    (rnd_n(3) == 0) ? kSeeds[rnd_n(sizeof(kSeeds) / sizeof(kSeeds[0]))]
+					    : NULL;
+			uint16_t qd = (uint16_t)(n2 ? 2u : 1u);
+			dlen = build_dns_query(dns, qd, n1, n2, (int)rnd_n(2));
+		} else {
+			/* Raw random DNS payload of 0..300 bytes */
+			uint32_t k;
+			dlen = rnd_n(301u);
+			for (k = 0u; k < dlen; k++)
+				dns[k] = (uint8_t)rnd_n(256u);
+		}
+
+		/* Mutate the DNS payload */
+		nmut = 1u + rnd_n(4u);
+		for (m = 0u; m < nmut; m++) {
+			switch (rnd_n(7u)) {
+			case 0: /* truncate DNS payload */
+				if (dlen > 0u)
+					dlen = rnd_n(dlen + 1u);
+				break;
+			case 1: /* corrupt QDCOUNT */
+				if (dlen >= 6u) {
+					dns[4] = (uint8_t)rnd_n(4u);
+					dns[5] = (uint8_t)rnd_n(256u);
+				}
+				break;
+			case 2: /* inject compression/extended label bits */
+				if (dlen > 12u) {
+					uint32_t at = 12u + rnd_n(dlen - 12u);
+					dns[at] |= (uint8_t)(0x40u * (1u + rnd_n(3u)));
+				}
+				break;
+			case 3: /* flip ASCII case */
+				if (dlen > 12u) {
+					uint32_t at = 12u + rnd_n(dlen - 12u);
+					dns[at] ^= 0x20u;
+				}
+				break;
+			case 4: /* inject '.' or NUL inside a label */
+				if (dlen > 12u) {
+					uint32_t at = 12u + rnd_n(dlen - 12u);
+					dns[at] = rnd_n(2) ? (uint8_t)'.' : 0u;
+				}
+				break;
+			default: /* random byte XOR */
+				if (dlen > 0u)
+					dns[rnd_n(dlen)] ^= (uint8_t)(1u + rnd_n(255u));
+				break;
+			}
+		}
+
+		if (is_v6)
+			build_udp6_frame(&f, local6, dns6, 51234, 53, dns, dlen, tagged);
+		else
+			build_udp4_frame(&f, local_ip, dns_ip, 51234, 53, dns, dlen,
+					 rnd_n(16) == 0 ? 0x2000 : 0, tagged);
+
+		/* Sometimes corrupt UDP length or cut the outer frame too */
+		if (rnd_n(10u) == 0u && f.len > 0u)
+			f.len = rnd_n(f.len + 1u);
+		if (rnd_n(10u) == 0u) {
+			uint32_t l4 = (tagged ? 18u : 14u) + (is_v6 ? 40u : 20u);
+			if (f.len >= l4 + 6u)
+				poke16(&f, l4 + 4u, (uint16_t)rnd_n(512u));
+		}
+
+		p = exact_copy(f.b, f.len);
+		v = dtv_netguard_verdict(p, f.len, 1, DTV_NETGUARD_MODE_WEB);
+		a = dtv_netguard_allows(p, f.len, 1, DTV_NETGUARD_MODE_WEB);
+		na = nv_allows(p, f.len, 1, DTV_NETGUARD_MODE_WEB);
+		free(p);
+		checks += 3;
+		if (a != (v == DTV_NETGUARD_PASS) || a != na) {
+			failures++;
+			printf("FAIL dns_fuzz %u: len %u v6 %d: allows %d verdict %d naive %d\n", i,
+			       f.len, is_v6, a, v, na);
+			if (failures > 20)
+				return;
+		}
+	}
 }
 
 /* ---- Every directed frame, cut at every length ------------------------------------------ */
@@ -1721,20 +2606,20 @@ static void test_verdicts_and_reasons(void)
 static void sweep_all(void)
 {
 	uint32_t r, cut;
-	int o, lo;
+	int o, mode;
 
 	for (r = 0; r < g_nreg; r++) {
 		const struct frame *f = &g_reg[r];
 		for (o = 0; o <= 1; o++) {
-			for (lo = 0; lo <= 1; lo++) {
-				int full = dtv_netguard_verdict(f->b, f->len, o, lo);
+			for (mode = 0; mode <= 2; mode++) {
+				int full = dtv_netguard_verdict(f->b, f->len, o, mode);
 				int passed = 0;
 				int first_pass = -1;
 				for (cut = 0; cut <= f->len; cut++) {
 					uint8_t *p = exact_copy(f->b, cut);
-					int v = dtv_netguard_verdict(p, cut, o, lo);
-					int a = dtv_netguard_allows(p, cut, o, lo);
-					int na = nv_allows(p, cut, o, lo);
+					int v = dtv_netguard_verdict(p, cut, o, mode);
+					int a = dtv_netguard_allows(p, cut, o, mode);
+					int na = nv_allows(p, cut, o, mode);
 					free(p);
 					CHECK(a == (v == DTV_NETGUARD_PASS));
 					CHECK(a == na);
@@ -1745,12 +2630,13 @@ static void sweep_all(void)
 					} else {
 						/* the passing cuts are a suffix of the lengths */
 						CHECK(!passed);
-						/* a whole frame that passes is SHORT below its whole length */
-						if (lo && full == DTV_NETGUARD_PASS && first_pass < 0)
+						/* a whole frame that passes is SHORT below whole */
+						if (mode != DTV_NETGUARD_MODE_OPEN &&
+						    full == DTV_NETGUARD_PASS && first_pass < 0)
 							CHECK(v == DTV_NETGUARD_SHORT);
 					}
 				}
-				if (lo && full == DTV_NETGUARD_PASS)
+				if (mode != DTV_NETGUARD_MODE_OPEN && full == DTV_NETGUARD_PASS)
 					CHECK(first_pass == (int)f->whole);
 			}
 		}
@@ -1767,22 +2653,23 @@ static void test_million_random_frames(void)
 	for (i = 0; i < 1000000u; i++) {
 		struct frame f;
 		int out = (int)rnd_n(2);
-		int lo = rnd_n(8) ? 1 : 0;
+		int mode = (int)rnd_n(4); /* 0=local, 1=open, 2=web, 3=invalid->local */
 		uint8_t *p;
 		int v, a, na;
 
 		rnd_frame(&f);
 		p = exact_copy(f.b, f.len);
-		v = dtv_netguard_verdict(p, f.len, out, lo);
-		a = dtv_netguard_allows(p, f.len, out, lo);
-		na = nv_allows(p, f.len, out, lo);
+		v = dtv_netguard_verdict(p, f.len, out, mode);
+		a = dtv_netguard_allows(p, f.len, out, mode);
+		na = nv_allows(p, f.len, out, mode);
 		free(p);
 		checks += 3;
 		if (a != (v == DTV_NETGUARD_PASS) || a != na) {
 			uint32_t k;
 			failures++;
-			printf("FAIL random %u: len %u out %d lo %d: allows %d verdict %d naive %d\n",
-			       i, f.len, out, lo, a, v, na);
+			printf("FAIL random %u: len %u out %d mode %d: allows %d verdict %d naive "
+			       "%d\n",
+			       i, f.len, out, mode, a, v, na);
 			printf("     frame:");
 			for (k = 0; k < f.len; k++)
 				printf(" %02x", f.b[k]);
@@ -1819,6 +2706,10 @@ int main(void)
 	test_ipv6_ula_and_link_local_look_inside_at_nothing();
 	test_other_ethertypes_refused();
 	test_verdicts_and_reasons();
+	test_web_ipv4_global_and_apple();
+	test_web_ipv6_global_and_apple();
+	test_web_dns_and_ports();
+	test_web_dns_fuzz_20000();
 	sweep_all();
 	test_million_random_frames();
 	printf("%u checks, %u failed\n", checks, failures);

@@ -1,0 +1,239 @@
+From 7f8eb9167a6ea979e87cfcaee8c7c17e5b5d4098 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 06:21:21 -0400
+Subject: [PATCH] iokit: a MiB a command for a SuperSpeed disk, and its data in
+ cached memory (macOS route)
+
+The root disk was read 64 KiB a command, and a command and its status cost as much time as the
+data; then the processor copied the data out of write-combined memory.  A SuperSpeed disk takes
+a MiB a command now, as Linux's usb-storage gives it, in one TD of at most sixteen TRBs of
+64 KiB; an older disk keeps 64 KiB.  The data buffer is cached, cleaned and invalidated before
+each transfer (what the processor wrote there last must not go out on top of the device's
+bytes) and after it.
+---
+ iokit/Kernel/arm/DtvXHCI.cpp   | 60 ++++++++++++++++++++++++++++++----
+ iokit/Kernel/arm/dtv_usb_msd.c | 12 ++++---
+ iokit/Kernel/arm/dtv_xhci.c    | 10 +++---
+ iokit/Kernel/arm/dtv_xhci.h    |  6 ++++
+ 4 files changed, 71 insertions(+), 17 deletions(-)
+
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index fa4b0ab..14ff775 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -56,6 +56,9 @@
+ #include "dtv_usb_msd.h"
+ #include "dtv_xhci.h"
+ 
++/* osfmk/arm64/caches_asm.s: clean and invalidate to the point of coherency. */
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++
+ #define DTV_XHCI_ECAM_BUS0_BYTES 0x100000u /* 1 MiB per bus (E/§7.2.2) */
+ #define DTV_XHCI_DMA_MAX 96u		   /* up to 2 controllers + MSD buffers */
+ #define DTV_XHCI_POLL_MS 8u		   /* dtv_xhci_poll() every 8 ms */
+@@ -63,6 +66,11 @@
+ #define DTV_XHCI_MAX_HC 2u		   /* 1 on QEMU virt, 2 on RP1 (USBHOST0/1) */
+ #define DTV_XHCI_RP1_WAIT_MS 5000u	   /* wait for DtvPCIe to finish probing RP1 */
+ #define DTV_XHCI_MSD_DATA_BYTES 65536u	   /* 64 KiB (128 x 512 B sectors per SCSI READ) */
++/*
++ * A command and its status cost as much as 64 KiB of data on a SuperSpeed disk: a MiB a command
++ * there, as Linux's usb-storage does (max_sectors 2048).  Older disks keep 64 KiB, which all take.
++ */
++#define DTV_XHCI_MSD_DATA_BYTES_SS (1024u * 1024u)
+ 
+ struct dtv_xhci_hc_ctx {
+ 	uint32_t index;
+@@ -115,6 +123,7 @@ static uint32_t dtv_msd_hc_idx;
+ static void *dtv_msd_cbw_va;
+ static uint64_t dtv_msd_cbw_bus;
+ static void *dtv_msd_data_va;
++static uint32_t dtv_msd_data_bytes; /* of the allocation; the core may use less */
+ static uint64_t dtv_msd_data_bus;
+ static uint32_t dtv_msd_wait_event;
+ 
+@@ -209,7 +218,8 @@ static void dtv_xhci_kern_wr32(void *ctx, uint32_t off, uint32_t val)
+ 	*(volatile uint32_t *)(hc->mmio + off) = val;
+ }
+ 
+-static void *dtv_xhci_kern_dma_alloc(void *ctx, size_t size, size_t align, uint64_t *bus)
++static void *dtv_xhci_dma_alloc_as(void *ctx, size_t size, size_t align, uint64_t *bus,
++				   IOOptionBits cache)
+ {
+ 	const struct dtv_xhci_hc_ctx *hc = (const struct dtv_xhci_hc_ctx *)ctx;
+ 	IOBufferMemoryDescriptor *md = NULL;
+@@ -232,7 +242,7 @@ static void *dtv_xhci_kern_dma_alloc(void *ctx, size_t size, size_t align, uint6
+ 	md = IOBufferMemoryDescriptor::inTaskWithOptions(
+ 	    kernel_task,
+ 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous |
+-		kIOMemoryMapperNone | kIOMapWriteCombineCache,
++		kIOMemoryMapperNone | cache,
+ 	    (vm_size_t)alloc_size, req_align);
+ 	if (md == NULL) {
+ 		return NULL;
+@@ -283,6 +293,11 @@ static void *dtv_xhci_kern_dma_alloc(void *ctx, size_t size, size_t align, uint6
+ 	return va;
+ }
+ 
++static void *dtv_xhci_kern_dma_alloc(void *ctx, size_t size, size_t align, uint64_t *bus)
++{
++	return dtv_xhci_dma_alloc_as(ctx, size, align, bus, kIOMapWriteCombineCache);
++}
++
+ static void dtv_xhci_kern_dma_free(void *ctx __unused, void *va, size_t size __unused)
+ {
+ 	IOBufferMemoryDescriptor *md = NULL;
+@@ -321,6 +336,25 @@ static void dtv_xhci_kern_dma_from_device(void *ctx __unused, const void *va __u
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/*
++ * The data of the disk.  The processor reads write-combined memory a few bytes at a time, and
++ * each byte of the disk was read that way: the buffer is cached now, and cleaned and invalidated
++ * here around each transfer, RP1's masters not seeing the caches.
++ */
++static bool dtv_msd_is_data(const void *va)
++{
++	return dtv_msd_data_va != NULL && (uintptr_t)va >= (uintptr_t)dtv_msd_data_va &&
++	       (uintptr_t)va < (uintptr_t)dtv_msd_data_va + dtv_msd_data_bytes;
++}
++
++static void dtv_msd_kern_dma_sync(void *ctx __unused, const void *va, size_t len)
++{
++	if (dtv_msd_is_data(va)) {
++		FlushPoC_DcacheRegion((vm_offset_t)va, len);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
+ /*
+  * A delay under a millisecond spins on the clock.  IODelay() would block the thread on a timer:
+  * cpu_idle_latency is 0 on this kernel (osfmk/arm64/cpu.c clears it, and nothing of ours sets it),
+@@ -453,7 +487,7 @@ static int dtv_msd_get_max_lun(void *ctx, uint8_t *max_lun)
+ 
+ static const struct dtv_usb_msd_ops dtv_msd_kern_ops = {
+     dtv_msd_bulk_xfer,	    dtv_msd_clear_halt,		 dtv_msd_bot_reset,
+-    dtv_msd_get_max_lun,    dtv_xhci_kern_dma_to_device, dtv_xhci_kern_dma_from_device,
++    dtv_msd_get_max_lun,    dtv_msd_kern_dma_sync,	 dtv_msd_kern_dma_sync,
+     dtv_xhci_kern_delay_us, dtv_xhci_kern_log,
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+     dtv_xhci_kern_now_us,
+@@ -481,16 +515,28 @@ static void dtv_xhci_try_init_msd_locked(uint32_t idx)
+ 							 64u, &dtv_msd_cbw_bus);
+ 	}
+ 	if (dtv_msd_data_va == NULL) {
+-		dtv_msd_data_va = dtv_xhci_kern_dma_alloc(
+-		    &dtv_xhci_ctxs[idx], DTV_XHCI_MSD_DATA_BYTES, 65536u, &dtv_msd_data_bus);
++		void *data = dtv_xhci_dma_alloc_as(&dtv_xhci_ctxs[idx], DTV_XHCI_MSD_DATA_BYTES_SS,
++						   65536u, &dtv_msd_data_bus, kIOMapCopybackCache);
++
++		dtv_msd_data_bytes = DTV_XHCI_MSD_DATA_BYTES_SS;
++		if (data == NULL) {
++			data = dtv_xhci_dma_alloc_as(&dtv_xhci_ctxs[idx], DTV_XHCI_MSD_DATA_BYTES,
++						     65536u, &dtv_msd_data_bus, kIOMapCopybackCache);
++			dtv_msd_data_bytes = DTV_XHCI_MSD_DATA_BYTES;
++		}
++		dtv_msd_data_va = data;
+ 	}
+ 	if (dtv_msd_cbw_va == NULL || dtv_msd_data_va == NULL) {
+ 		IOLog("dtv xhci[%u]: no DMA memory for mass storage buffers\n", (unsigned)idx);
+ 		return;
+ 	}
++	/* The zeroes of the allocation go out before the first transfer. */
++	dtv_msd_kern_dma_sync(NULL, dtv_msd_data_va, dtv_msd_data_bytes);
+ 	rc =
+ 	    dtv_usb_msd_init(&dtv_msd_state, &dtv_msd_kern_ops, hc, dtv_msd_cbw_va, dtv_msd_cbw_bus,
+-			     dtv_msd_data_va, dtv_msd_data_bus, DTV_XHCI_MSD_DATA_BYTES);
++			     dtv_msd_data_va, dtv_msd_data_bus,
++			     hc->msd_speed >= DTV_XHCI_SPEED_SUPER ? dtv_msd_data_bytes
++								   : DTV_XHCI_MSD_DATA_BYTES);
+ 	if (rc != DTV_MSD_OK) {
+ 		IOLog("dtv xhci[%u]: mass storage init failed (%d)\n", (unsigned)idx, rc);
+ 		dtv_msd_failed |= (uint8_t)(1u << idx);
+@@ -563,7 +609,7 @@ bool dtv_xhci_usb_disk_ready(uint64_t *blocks_512, uint32_t *block_size, uint32_
+ 		*block_size = dtv_msd_state.block_size;
+ 	}
+ 	if (max_read_blocks != NULL) {
+-		*max_read_blocks = DTV_XHCI_MSD_DATA_BYTES / DTV_MSD_SECTOR_512;
++		*max_read_blocks = dtv_msd_state.data_len / DTV_MSD_SECTOR_512;
+ 	}
+ 	if (model != NULL && model_len > 0) {
+ 		snprintf(model, model_len, "%s %s %s",
+diff --git a/iokit/Kernel/arm/dtv_usb_msd.c b/iokit/Kernel/arm/dtv_usb_msd.c
+index 7bcf7db..26e3734 100644
+--- a/iokit/Kernel/arm/dtv_usb_msd.c
++++ b/iokit/Kernel/arm/dtv_usb_msd.c
+@@ -248,11 +248,13 @@ static int bot_command_dir(struct dtv_usb_msd *m, const uint8_t *cdb, uint8_t cd
+ 	/* 2. Optional Data stage (B/§6.7.2): In for reads, Out for writes. */
+ 	if (data_len > 0u) {
+ 		m->last_phase = DTV_MSD_PHASE_DATA;
+-		/* The kernel's DMA memory is write-combined: no dirty line to clean before a read. */
+-		if (!data_in) {
+-			/* The caller has put the data in data_va: send it to the device. */
+-			m->ops->dma_to_device(m->ctx, m->data_va, data_len);
+-		}
++		/*
++		 * A write: the caller has put the data in data_va, send it to the device.  A read:
++		 * data_va is cached in the kernel, and what the processor wrote there last (the
++		 * data of a write that failed, the bytes scsi_request_sense() puts back) would go
++		 * out of the cache on top of what the device writes.
++		 */
++		m->ops->dma_to_device(m->ctx, m->data_va, data_len);
+ 		rc = m->ops->bulk_xfer(m->ctx, data_in, m->data_bus, data_len, &data_got,
+ 				       msd_xfer_us(m));
+ 		if (rc == DTV_MSD_ESTALL) {
+diff --git a/iokit/Kernel/arm/dtv_xhci.c b/iokit/Kernel/arm/dtv_xhci.c
+index 07d97a3..371ff1a 100644
+--- a/iokit/Kernel/arm/dtv_xhci.c
++++ b/iokit/Kernel/arm/dtv_xhci.c
+@@ -2394,7 +2394,7 @@ int dtv_xhci_bulk_xfer(struct dtv_xhci *x, bool is_in, uint64_t bus_addr, uint32
+ 		return DTV_XHCI_EIO;
+ 	}
+ 
+-	/* Pre-check chunk count (max 32 KiB per TRB, never crossing a 64 KiB boundary). */
++	/* Pre-check chunk count (64 KiB per TRB, never crossing a 64 KiB boundary). */
+ 	rem = len;
+ 	cur_bus = bus_addr;
+ 	count = 0;
+@@ -2402,8 +2402,8 @@ int dtv_xhci_bulk_xfer(struct dtv_xhci *x, bool is_in, uint64_t bus_addr, uint32
+ 		uint32_t to_64k = 0x10000u - (uint32_t)(cur_bus & 0xffffu);
+ 		uint32_t chunk = rem;
+ 
+-		if (chunk > 32768u) {
+-			chunk = 32768u;
++		if (chunk > DTV_XHCI_BULK_TRB_BYTES) {
++			chunk = DTV_XHCI_BULK_TRB_BYTES;
+ 		}
+ 		if (chunk > to_64k) {
+ 			chunk = to_64k;
+@@ -2434,8 +2434,8 @@ int dtv_xhci_bulk_xfer(struct dtv_xhci *x, bool is_in, uint64_t bus_addr, uint32
+ 		uint32_t td_size = 0;
+ 		uint32_t ctrl = DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_NORMAL);
+ 
+-		if (chunk > 32768u) {
+-			chunk = 32768u;
++		if (chunk > DTV_XHCI_BULK_TRB_BYTES) {
++			chunk = DTV_XHCI_BULK_TRB_BYTES;
+ 		}
+ 		if (chunk > to_64k) {
+ 			chunk = to_64k;
+diff --git a/iokit/Kernel/arm/dtv_xhci.h b/iokit/Kernel/arm/dtv_xhci.h
+index 4e0f109..b2acff4 100644
+--- a/iokit/Kernel/arm/dtv_xhci.h
++++ b/iokit/Kernel/arm/dtv_xhci.h
+@@ -241,7 +241,13 @@ extern "C" {
+ #define DTV_XHCI_EVENT_TRBS 64u	  /* the one event ring segment */
+ #define DTV_XHCI_EP0_TRBS 16u	  /* the default control endpoint's ring */
+ #define DTV_XHCI_BULK_TRBS 64u	  /* each bulk endpoint's ring, Link TRB included */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++#define DTV_XHCI_BULK_MAX_TRBS 16u     /* max Normal TRBs chained in one bulk TD (up to 1 MiB) */
++#define DTV_XHCI_BULK_TRB_BYTES 65536u /* one Normal TRB: 64 KiB at most, X/§6.4.1.1 */
++#else
+ #define DTV_XHCI_BULK_MAX_TRBS 8u /* max Normal TRBs chained in one bulk TD (up to 256 KiB) */
++#define DTV_XHCI_BULK_TRB_BYTES 32768u
++#endif
+ #define DTV_XHCI_CTRL_BUF 512u	  /* the data stage of control transfers */
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
+-- 
+2.52.0
+

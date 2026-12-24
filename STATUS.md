@@ -3,6 +3,8 @@
 What comes next is in [`NEXT_TASK.md`](https://github.com/elkir0/darwin-pi5/blob/main/NEXT_TASK.md). This page is the log of how
 it got there, the latest state first; each entry was true on its date.
 
+**2026-12-24: the lot to use is `m27-hw-258`** (kernel `w96`, prelink `g1-sb55`, update `u87`, trust cache `pi84`, everyday profile; the strict one is `m27-hw-257`, kernel `w95`). macOS's own **Bluetooth is on** and finds devices, in both profiles (`m27-hw-237`, `-241`); no device was paired yet. **Everything starts sooner**: the kernel 37 s after the power by the bench's network (90 before), the first picture 13 s later (21.5), an application already in memory in 1.1 to 2.5 s (6.2 to 7.6). Safari opens every public site through the relay, but Apple's (`dtvnet_open=2`). **Apple's own USB stack** runs the whole desktop, its root disk included, with `dtvusb=apple sbc=0x800` (`m27-hw-251`, `-259`): not in the everyday profile yet, hubs and other devices are still to be plugged. On the way a fault of ours was found and mended: RP1 could not reach the memory between 2 and 3 GiB (kernel patch 0239). The ground is laid for a board of 8 GB, never tried on one (`docs/hardware/pi5-8gb.md`). `make installer` makes a kit that makes a whole disk from a user's own restore image (`docs/installer-factory.md`); no Pi has started one. The strict profile gives 56 of the 59 answers of a Mac to `secparity`, as before.
+
 **2026-12-23, night: films at the desktop's pace, and a slider for televisions.** The Pi 5's HEVC decoder plays the films of every program that goes through VideoToolbox, bit for bit as the software decoder does (368 images a second in 1080p, 272 in 1080p of 10 bits, 85 in 2160p), in the everyday profile and in the strict one; QuickTime Player opens a film with it too. A 1080p film at 60 images a second in Safari is composed at 54 to 56 images a second where it was 33, with 101 to 146 images dropped of 1,800 where it was 542: a frame is swapped once it is submitted (`dtvmetal_early=1`), the GPU draws beside the copy to the screen (`dtvfbring=2`), a small draw touches only its own tiles, and only what changed of a frame is copied (`dtvfbdamage=1`; 6,358 partial copies compared, none wrong). The shaders' translations are kept on disk: the window server's slow pipelines take 1.4 s at the second start and not 31.3 (`dtvmetal_aircache=1`). SceneKit and SpriteKit draw, Music opens, the wallpaper is whole in the strict profile. The surfaces of a screen recording are drawn into as SkyLight asks (477 cases on the board, none wrong; a recording itself is still to be tried). macOS's Underscan slider shrinks the desktop for a television that crops it (`dtvunderscan=1`, off by default, `m27-hw-216`). The binning of one job beside the render of another is written and right, and gains nothing to see: it stays off. The strict profile held 45 minutes of endurance with no crash (`m27-hw-218`).
 
 **2026-12-22, day: a real Mac's security, on the board.** The session of macOS 27.2.1 opens on the Pi 5 under Apple's six security modules with System Integrity Protection on (`m27-hw-128` to `-132`): of the 59 checks of `tools/bench/secparity`, 56 give what a Mac gives, the three others are names of switches. Safari opens there in 10 to 12 s and WebKit runs in Apple's Sandbox, without WebGL yet (Q188). It is a profile to ask for (`dtvapplesec=255`); the everyday one keeps our stand-ins, and is ready a minute sooner. The endurance of the night went to its end: 8 h 30, 7.4 million GPU jobs, no crash.
@@ -145,20 +147,23 @@ written in `HIL_JOURNAL.md`, unless it says otherwise.
 | Real-time clock (PMIC) | read (`dtvrtc=1`); its rate-limited write was never tried on the board | `m27-hw-1` |
 | Sound | applications play on HDMI1 through Core Audio, 48 kHz stereo, by DMA, and the volume acts (`DtvHdmiAudio`, `dtvhdmiaudio=3`, and the plug-in `tools/audio/hdmi`), heard only by the PiKVM's capture dongle; HDMI is the output when the screen says it has sound, a null device otherwise (`DtvNullAudio`) | `m27-hw-67`, `-101`, `-109`, `-122` |
 | HEVC decoder | films decoded by the chip for every program that plays through VideoToolbox, Safari included (`dtvhevc=1`, in `daily`): bit for bit the software decoder's pictures, 368 a second in 1920x1080, 85 in 3840x2160; in the strict profile too | `m27-hw-184`, `-187`, `-195` |
-| Not driven | Bluetooth; the 40-pin header (GPIO, I2C, SPI); the camera and display connectors; the card reader (a root on the 13.5 route, 2026-12-11, not used by this one). The system never sleeps: the recipe sets `--sleep-disabled`, as the closure has no `IOCPU` to halt | — |
+| Bluetooth | on in macOS, with its switch in System Settings and devices found around (`dtvbt=1`, in `daily`); no device was paired yet (`docs/research/2026-12-24-bluetooth.md`) | `m27-hw-235`, `-237` |
+| Not driven | the 40-pin header (GPIO, I2C, SPI); the camera and display connectors; the card reader (a root on the 13.5 route, 2026-12-11, not used by this one). The system never sleeps: the recipe sets `--sleep-disabled`, as the closure has no `IOCPU` to halt | — |
 
 What does not work yet above the devices:
 
-- **The web in part:** Safari reaches only the sites of a list, through the relay (`docs/web-access.md`); the guard keeps
-  everything else on the local network, and browsing freely is not safe. A CSS animation of 24 boxes runs at 43 to 45
+- **The web:** every public site opens since 2026-12-24 but Apple's, which are refused (`docs/web-access.md`); the
+  everyday profile has no Sandbox around it, the strict one has. A CSS animation of 24 boxes runs at 43 to 45
   images a second, at 21 to 23 when the boxes are translucent (`m27-hw-122`); JavaScript's integer test takes 3,357 ms
   (`m27-hw-92`), where its floats and sort take about 250 ms.
 - **Applications that fail in small ways:** Grapher's heaviest document tried draws at 4.3 images a second
   (`m27-hw-120`); QuickTime Player opened alone shows no window (`m27-hw-85`); Maps draws without maps (`m27-hw-62`).
 - **Sound on HDMI, in part:** 48 kHz stereo only; not tried on a television.
-- **Speed:** 4 to 5 minutes to the desktop, 8 to 12 s to open an application, 19.5 s for Safari (`m27-hw-62`, `-67`);
-  a cold boot spends tens of seconds compiling the shaders the disk cache does not hold yet.
-- **Installing it:** no installer; the image is still finished in part by hand, not end to end by the recipe.
+- **Speed:** the kernel starts 37 s after the power by the bench's network and shows its first picture 13 s later; an
+  application opens in 1 to 2.5 s when it is in memory, 3.5 to 4.5 s from the disk, Safari in 2 and 7 to 10
+  (`m27-hw-233`, `-234`). The first start with a new Metal module spends tens of seconds compiling shaders.
+- **Installing it:** a kit can be made (`make installer`) and it makes a whole disk from a restore image, which Apple's `fsck` accepts
+  and whose macOS starts under QEMU (`docs/installer-factory.md`); no such disk has started a Pi, and no kit is published.
 - **Time:** three hours of applications and Safari with WebGL held (`m27-hw-97`, then 3 h 10 of the `daily` profile when
   it was read, still running, `m27-hw-122`), never a whole night.
 

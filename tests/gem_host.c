@@ -1061,7 +1061,7 @@ static bool f_rx_deliver(struct f_gem *f, const uint8_t *frame, uint32_t len, bo
 		f_set_isr(DTV_GEM_ISR_RCOMP);
 		G.reg[DTV_GEM_RSR / 4u] |= DTV_GEM_RSR_REC;
 		if ((addr & DTV_GEM_RX_WRAP) != 0) {
-			if (off != ring->size - DTV_GEM_DESC_BYTES) {
+			if (off != (DTV_GEM_RX_DESCS - 1u) * DTV_GEM_DESC_BYTES) {
 				strict("a receive ring whose WRAP is at +%#zx, not on its last descriptor",
 				       off);
 				G.rx_ring_wrap_bad = true;
@@ -1247,7 +1247,7 @@ static void f_tx_kick(struct f_gem *f)
 		G.reg[DTV_GEM_TSR / 4u] |= DTV_GEM_TSR_COMP;
 		f_set_isr(DTV_GEM_ISR_TCOMP);
 		if ((ctrl & DTV_GEM_TX_WRAP) != 0) {
-			if (off != ring->size - DTV_GEM_DESC_BYTES) {
+			if (off != (DTV_GEM_TX_DESCS - 1u) * DTV_GEM_DESC_BYTES) {
 				strict("a transmit ring whose WRAP is at +%#zx, not on its last descriptor",
 				       off);
 				G.tx_ring_wrap_bad = true;

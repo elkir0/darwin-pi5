@@ -173,6 +173,7 @@ void DtvSysInfo::publish()
 	static const struct dtv_sysinfo_ops kOps = {fwProperty, logCore};
 	const IORegistryPlane *dtPlane = IORegistryEntry::getPlane("IODeviceTree");
 	IORegistryEntry *chosen;
+	struct dtv_sysinfo_board board = {};
 	uint32_t mr5 = 0u;
 	char ver[128];
 
@@ -182,6 +183,37 @@ void DtvSysInfo::publish()
 	if (chosen == nullptr) {
 		IOLog("dtvsysinfo: IODeviceTree:/chosen not found; nothing published\n");
 		return;
+	}
+	/*
+	 * Board revision (tag 0x00010002): installed RAM size (256 MiB << code), PCB maker and
+	 * stepping.  "About This Mac" / SPMemoryReporter gets the memory size from hw.memsize
+	 * (boot_args.memSizeActual) and the DRAM type/vendor from /chosen; cross-checking against
+	 * the board revision here catches a 4 GiB cap on an 8 GB or 16 GB board at first boot.
+	 */
+	if (dtv_sysinfo_read_board_rev(&fSys, &board)) {
+		uint64_t dramSize = 0u;
+		OSData *dramData = OSDynamicCast(OSData, chosen->getProperty("dram-size"));
+
+		if (dramData != nullptr && dramData->getLength() >= sizeof(uint64_t)) {
+			memcpy(&dramSize, dramData->getBytesNoCopy(), sizeof(uint64_t));
+		}
+		IOLog("dtvsysinfo: board rev 0x%06x: %s rev 1.%u, %u MiB RAM, board maker %s\n",
+		      board.raw, board.model != nullptr ? board.model : "Raspberry Pi",
+		      board.pcb_rev, board.mem_mib,
+		      board.maker != nullptr ? board.maker : "unknown");
+		if (dramSize != 0u && dramSize < ((uint64_t)board.mem_mib << 20) / 2u) {
+			IOLog("dtvsysinfo: WARNING: kernel dram-size %llu MiB is less than half "
+			      "of board RAM %u MiB (check --upper-bank and payload --mem-size)\n",
+			      (unsigned long long)(dramSize >> 20), board.mem_mib);
+		}
+		/* Every BCM2712 board uses LPDDR4X; SPMemoryReporter displays dram-type next to
+		 * hw.memsize and dram-vendor. */
+		if (board.processor == 4u && chosen->getProperty("dram-type") == nullptr) {
+			setCstr(chosen, "dram-type", "LPDDR4X", 0u);
+			IOLog("dtvsysinfo: dram-type \"LPDDR4X\"\n");
+		}
+	} else {
+		IOLog("dtvsysinfo: board revision unavailable\n");
 	}
 	/* The LPDDR4X's JEDEC manufacturer (M/ publish: read_mr 5, jedec_vendor_name). */
 	if (dtv_sysinfo_read_mr(&fSys, 5u, &mr5)) {

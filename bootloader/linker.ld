@@ -4,17 +4,26 @@ SECTIONS
 {
     /* Pi 5 firmware loads kernel8.img at 0x200000; QEMU raspi4b uses 0x80000. */
     . = DEFINED(LOAD_ADDR) ? LOAD_ADDR : 0x00200000;
+    __loader_start = .;
 
     .text : ALIGN(16) {
         KEEP(*(.text.boot))
         *(.text .text.*)
     }
 
+    /* Final MMU-off handoff routine on its own aligned page (no stack, no data). */
+    .text.handoff : ALIGN(4096) {
+        KEEP(*(.handoff))
+        . = ALIGN(4096);
+    }
+    __text_end = .;
+
     .rodata : ALIGN(16) {
         *(.rodata .rodata.*)
     }
 
     .data : ALIGN(16) {
+        __data_start = .;
         *(.data .data.*)
     }
 

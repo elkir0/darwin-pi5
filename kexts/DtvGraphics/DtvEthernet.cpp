@@ -32,9 +32,10 @@
  *     frames are flattened from their mbuf chain into one staging buffer and handed to the
  *     core, which copies them into its fixed transmit buffers.  Zero copy would replace
  *     both copies (dtv_gem.h marks the places);
- *   - every frame, in and out, passes the network guard dtv_netguard_allows (dtv_netguard.h)
- *     before it moves; refused frames are freed and counted, the count logged by decade.
- *     The guard is on (local_only 1) unless the boot argument dtvnet_open=1 is given.
+ *   - every frame, in and out, passes the network guard dtv_netguard_verdict (dtv_netguard.h)
+ *     before it moves; refused frames are freed and counted (total and per verdict), logged by
+ *     decade.  The mode comes from dtvnet_open=0|1|2 (DtvEthArg.h: 0 local, 1 open, 2 web;
+ *     absent or any other value is 0).
  *
  * OFF BY DEFAULT: without the boot argument dtveth=1 this start() logs nothing and returns
  * false, and DtvNullEthernet starts instead (DtvEthArg.h: the two classes share the one
@@ -213,9 +214,11 @@ class DtvEthernet : public IOEthernetController
 	bool fInputQueued = false;	/* the driver thread's own: a frame waits in the input queue */
 
 	/* The network guard and the drop counters, each logged by decade. */
-	int fLocalOnly = 1;
+	int fGuardMode = DTV_NETGUARD_MODE_LOCAL;
 	uint64_t fGuardDropRx = 0;
 	uint64_t fGuardDropTx = 0;
+	uint64_t fGuardDropRxByVerdict[DTV_NETGUARD_VERDICT_COUNT] = {};
+	uint64_t fGuardDropTxByVerdict[DTV_NETGUARD_VERDICT_COUNT] = {};
 	uint64_t fTxDropped = 0;
 	uint64_t fRxNoMbuf = 0;
 
@@ -226,6 +229,8 @@ class DtvEthernet : public IOEthernetController
 	void reportLink(const struct dtv_gem_link *link);
 	IONetworkMedium *mediumFor(enum dtv_gem_speed speed, bool fullDuplex) const;
 	void countDecade(uint64_t *counter, const char *what);
+	void countGuardDrop(uint64_t *total, uint64_t byVerdict[DTV_NETGUARD_VERDICT_COUNT],
+	    int verdict, const char *dir);
 
 	/* The ops of the core. */
 	static uint32_t opRd32(void *ctx, uint32_t off);
@@ -360,14 +365,18 @@ DtvEthernet::opDmaAlloc(void *ctx, size_t size, size_t align, uint64_t *bus)
 	if (size == 0u || bus == nullptr) {
 		return nullptr;
 	}
-	/* Rounded to whole pages (the arm64 page is 4 KiB, xnu osfmk/mach/arm/vm_param.h
-	 * PAGE_SHIFT_CONST 12); the core asks only DTV_GEM_DMA_ALIGN (64) of alignment, which
-	 * any page granularity satisfies, and it is checked below all the same. */
-	alloc = (size + 4095u) & ~(size_t)4095u;
+	/* Rounded to whole kernel pages (16 KiB on arm64), which satisfies both DTV_GEM_DMA_ALIGN
+	 * (64) and DTV_GEM_RING_ALIGN (8192) and keeps each descriptor ring inside one page so it
+	 * cannot straddle a 4 GiB boundary. Larger alignments are encoded in the physical mask. */
+	alloc = (size + page_size - 1u) & ~(size_t)(page_size - 1u);
+	mach_vm_address_t mask = (mach_vm_address_t)~0ULL;
+	if (align > page_size && (align & (align - 1u)) == 0u) {
+		mask &= ~((mach_vm_address_t)align - 1u);
+	}
 	md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 	    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMemoryHostPhysicallyContiguous |
 		kIOMemoryMapperNone | kIOMapWriteCombineCache,
-	    (mach_vm_size_t)alloc, (mach_vm_address_t)~0ULL);
+	    (mach_vm_size_t)alloc, mask);
 	if (md == nullptr) {
 		return nullptr;
 	}
@@ -517,8 +526,10 @@ DtvEthernet::opInput(void *ctx, const uint8_t *data, uint32_t len)
 	if (self->fInterface == nullptr) {
 		return;
 	}
-	if (!dtv_netguard_allows(data, len, 0, self->fLocalOnly)) {
-		self->countDecade(&self->fGuardDropRx, "a received frame refused by the network guard");
+	int verdict = dtv_netguard_verdict(data, len, 0, self->fGuardMode);
+	if (verdict != DTV_NETGUARD_PASS) {
+		self->countGuardDrop(&self->fGuardDropRx, self->fGuardDropRxByVerdict, verdict,
+		    "received");
 		return;
 	}
 	m = dtv_mbuf_frame(data, len, MBUF_DONTWAIT);
@@ -602,6 +613,26 @@ DtvEthernet::countDecade(uint64_t *counter, const char *what)
 	}
 	if (m == 1u) {
 		IOLog("dtv gem: %s: %llu in all\n", what, (unsigned long long)n);
+	}
+}
+
+void
+DtvEthernet::countGuardDrop(uint64_t *total, uint64_t byVerdict[DTV_NETGUARD_VERDICT_COUNT],
+    int verdict, const char *dir)
+{
+	(*total)++;
+	if (verdict < 0 || verdict >= DTV_NETGUARD_VERDICT_COUNT) {
+		return;
+	}
+	uint64_t n = ++byVerdict[verdict];
+	uint64_t m = n;
+
+	while (m >= 10u && m % 10u == 0u) {
+		m /= 10u;
+	}
+	if (m == 1u) {
+		IOLog("dtv gem: %s frame refused by guard (%s): %llu in all\n", dir,
+		    dtv_netguard_reason(verdict), (unsigned long long)n);
 	}
 }
 
@@ -869,13 +900,19 @@ DtvEthernet::start(IOService *provider)
 		return false;
 	}
 
-	/* The network guard is on unless dtvnet_open=1, and only that exact word opens it. */
-	if (PE_parse_boot_arg_str("dtvnet_open", arg, sizeof(arg)) && arg[0] == '1' &&
-	    arg[1] == '\0') {
-		fLocalOnly = 0;
-		IOLog("dtv gem: dtvnet_open=1: the network guard is OFF, every frame may pass\n");
+	/* Read dtvnet_open once (0 local, 1 open, 2 web; any other value is 0). */
+	fGuardMode = dtvNetGuardMode();
+	if (fGuardMode == DTV_NETGUARD_MODE_OPEN) {
+		IOLog("dtv gem: network guard mode=%s (dtvnet_open=1): OFF, every frame may pass\n",
+		    dtv_netguard_mode_name(fGuardMode));
+	} else if (fGuardMode == DTV_NETGUARD_MODE_WEB) {
+		IOLog("dtv gem: network guard mode=%s (dtvnet_open=2): local + global unicast, "
+		      "Apple networks and DNS guarded\n",
+		    dtv_netguard_mode_name(fGuardMode));
 	} else {
-		IOLog("dtv gem: the network guard is on (local frames only; dtvnet_open=1 opens it)\n");
+		IOLog("dtv gem: network guard mode=%s (dtvnet_open=0): local frames only "
+		      "(dtvnet_open=2 for web, 1 for open)\n",
+		    dtv_netguard_mode_name(fGuardMode));
 	}
 
 	/* The MAC address: the firmware's, property call 0x00010003 (6 bytes in an 8-byte
@@ -1122,17 +1159,21 @@ DtvEthernet::__kexthdr_slot_273(uint64_t a1, uint64_t, uint64_t, uint64_t, uint6
 	}
 	if (overflow || total < DTV_GEM_ETH_HDR_BYTES || total > kDtvMaxFrameBytes) {
 		countDecade(&fTxDropped, "a frame too long or too short to send, dropped");
-	} else if (!dtv_netguard_allows(fTxStaging, (uint32_t)total, 1, fLocalOnly)) {
-		countDecade(&fGuardDropTx, "a sent frame refused by the network guard");
 	} else {
-		int r = dtv_gem_output(&fCore, fTxStaging, (uint32_t)total);
+		int verdict = dtv_netguard_verdict(fTxStaging, (uint32_t)total, 1, fGuardMode);
 
-		if (r == DTV_GEM_OK) {
-			rc = kDtvOutputSuccess;
+		if (verdict != DTV_NETGUARD_PASS) {
+			countGuardDrop(&fGuardDropTx, fGuardDropTxByVerdict, verdict, "sent");
 		} else {
-			countDecade(&fTxDropped, r == DTV_GEM_ENXIO ?
-			    "a frame sent before the interface was open, dropped" :
-			    "a frame the GEM could not take, dropped");
+			int r = dtv_gem_output(&fCore, fTxStaging, (uint32_t)total);
+
+			if (r == DTV_GEM_OK) {
+				rc = kDtvOutputSuccess;
+			} else {
+				countDecade(&fTxDropped, r == DTV_GEM_ENXIO ?
+				    "a frame sent before the interface was open, dropped" :
+				    "a frame the GEM could not take, dropped");
+			}
 		}
 	}
 	IOLockUnlock(fTxLock);

@@ -1,4 +1,4 @@
-From 3e69221384b87e380cab4bc3d514c251fc3068fd Mon Sep 17 00:00:00 2001
+From b33e83025d15fd81947d72024c3582185468e7c6 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Mon, 21 Dec 2026 23:21:11 -0400
 Subject: [PATCH] iokit: the GPU's counters and its clients in the registry

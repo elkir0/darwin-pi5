@@ -11,7 +11,8 @@
 # Steps, all outputs under build/kexts/:
 #   1. tools/kexthdr generate writes the C++ declarations of Apple's IOMobileFramebufferLegacy,
 #      IOAccelerator, IOEthernetController, IONetworkInterface/IOEthernetInterface,
-#      IOBlockStorageDevice, IOHIDDevice and IOHIDEventDriver
+#      IOBlockStorageDevice, IOHIDDevice, IOHIDEventDriver, IOPCIHostBridge and
+#      IOSerialStreamSync/IORS232SerialStreamSync (the port of Bluetooth)
 #      into build/kexts/gen/ (read from the collection at build time, never committed);
 #      IOEthernetController's pure slot 362,
 #      getHardwareAddress(IOEthernetAddress*), which no Apple subclass of the collection
@@ -132,6 +133,15 @@ python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_S
 python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_SYMBOLS" \
     --chain IOService:IOHIDEventService:IOHIDEventDriver \
     --output "$GEN/IOHIDEventDriver.h" --report "$GEN/IOHIDEventDriver.json"
+# The serial family DtvBluetooth subclasses (its library is a root of the closure, below): the
+# twelve functions of the port's protocol are slots 272 to 283 there, none pure.
+python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_SYMBOLS" \
+    --chain IOService:IOSerialStreamSync:IORS232SerialStreamSync \
+    --output "$GEN/IORS232SerialStreamSync.h" --report "$GEN/IORS232SerialStreamSync.json"
+python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_SYMBOLS" \
+    --chain IOService:IOPCIBridge:IOPCIHostBridge \
+    --pure-names-from AppleVirtualPlatformPCIE \
+    --output "$GEN/IOPCIHostBridge.h" --report "$GEN/IOPCIHostBridge.json"
 
 # 2. Compile.  -nostdinc needs the SDK's TargetConditionals.h (copied into build/kexts/sdk)
 #    and third_party/xnu/EXTERNAL_HEADERS for stdint.h.  -Wno-c99-designator: the kernel's own
@@ -196,6 +206,8 @@ for pair in \
     DtvUSBHIDDevice:IOHIDDevice \
     DtvPowerButton:IOHIDDevice \
     DtvUSBHIDPointer:IOHIDEventDriver \
+    DtvBluetooth:IORS232SerialStreamSync \
+    DtvPCIBridge:IOPCIHostBridge \
     DtvFan:IOService \
     DtvHardwareReset:IOService \
     DtvHevc:IOService \

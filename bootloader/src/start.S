@@ -192,6 +192,69 @@ fault_handler:
     wfe
     b .Lfault_halt
 
+/*
+ * Final handoff trampoline: runs from its own aligned section (.handoff) with
+ * no stack access and no literal-pool data loads.
+ *
+ * Arguments (AAPCS64):
+ *   x0 = physical address of boot_args
+ *   x1 = kernel entry physical address
+ *   x2 = TCR_EL1 to restore (loader entry value)
+ *   x3 = MAIR_EL1 to restore (loader entry value)
+ *   x4 = TTBR0_EL1 to restore (loader entry value)
+ *   x5 = loader writable data+bss+stack start (cleaned+invalidated if x7 != 0)
+ *   x6 = loader stack top (exclusive)
+ *   x7 = D-cache minimum line size from CTR_EL0 (0 to skip cache clean)
+ */
+.section .handoff, "ax"
+.balign 64
+.global mmu_handoff_asm
+.type mmu_handoff_asm, %function
+mmu_handoff_asm:
+    msr daifset, #0xf
+    isb
+
+    cbz x7, .Lhandoff_disable
+    sub x8, x7, #1
+    bic x5, x5, x8
+.Lhandoff_clean_loop:
+    cmp x5, x6
+    b.hs .Lhandoff_clean_done
+    dc civac, x5
+    add x5, x5, x7
+    b .Lhandoff_clean_loop
+.Lhandoff_clean_done:
+    dsb sy
+
+.Lhandoff_disable:
+    /*
+     * Turn off MMU, D-cache and I-cache: SCTLR_EL1 = 0x30d00800 (RES1 bits;
+     * M=C=I=0), the exact value start.S set before entering loader_main.
+     */
+    movz x8, #0x0800
+    movk x8, #0x30d0, lsl #16
+    msr sctlr_el1, x8
+    isb
+
+    /* Restore translation control registers to their loader-entry values. */
+    msr tcr_el1, x2
+    msr mair_el1, x3
+    msr ttbr0_el1, x4
+    isb
+
+    /* Invalidate I-cache and EL1 TLBs, then synchronize before the jump. */
+    ic iallu
+    tlbi vmalle1
+    dsb sy
+    isb
+
+    mov x9, x1
+    mov x1, xzr
+    mov x2, xzr
+    mov x3, xzr
+    br x9
+.size mmu_handoff_asm, . - mmu_handoff_asm
+
 .section .rodata
 wrong_load:
     .asciz "DarwinTV: wrong load address; update EEPROM\r\n"

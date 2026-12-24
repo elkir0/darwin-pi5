@@ -430,7 +430,8 @@ def test_address_ok_accepts(addr):
         "2001::1",  # Teredo
         "64:ff9b::1",  # NAT64
         "2620:149::1",
-        "2a01:b740::1",  # Apple's own networks
+        "2a01:b740::1",
+        "2403:300::1",  # Apple's own networks
         "fe80::1",
         "ff02::1",
     ],
@@ -1336,3 +1337,469 @@ def test_slow_client_does_not_block_others(tmp_path):
         http.close()
 
     asyncio.run(scenario())
+
+
+# --- --open mode, caching, happy eyeballs, TCP_NODELAY, duplex drain ----------
+def test_open_mode_bounds_and_constants(tmp_path):
+    assert webrelay.OPEN_CONN_MAX_BYTES == 4 * 1024**3
+    assert webrelay.OPEN_TOTAL_MAX_BYTES == 64 * 1024**3
+    assert webrelay.OPEN_MAX_CONNECTIONS == 512
+    assert webrelay.DNS_CACHE_TTL == 60.0
+    assert webrelay.DNS_CACHE_MAX == 512
+    assert webrelay.HAPPY_EYEBALLS_DELAY == 0.25
+
+    allow_dir = tmp_path / "allow"
+    allow_dir.mkdir()
+    allow_relay = make_relay(allow_dir)
+    allow_relay.log.close()
+    assert allow_relay.max_connections == 160
+    assert allow_relay.conn_max_bytes == 256 * 1024**2
+    assert allow_relay.total_max_bytes == 8 * 1024**3
+
+    open_dir = tmp_path / "open"
+    open_dir.mkdir()
+    open_relay = webrelay.Relay(
+        "127.0.0.1",
+        0,
+        None,
+        str(open_dir / "relay.log"),
+        "127.0.0.0/8",
+        open_mode=True,
+        resolver=FakeResolver([PUB]),
+        connector=NoConnect(),
+    )
+    open_relay.log.close()
+    assert open_relay.max_connections == 512
+    assert open_relay.conn_max_bytes == 4 * 1024**3
+    assert open_relay.total_max_bytes == 64 * 1024**3
+
+    with pytest.raises(ValueError):
+        webrelay.Relay(
+            "127.0.0.1",
+            0,
+            webrelay.AllowList.from_text("example.com\n"),
+            str(open_dir / "bad.log"),
+            "127.0.0.0/8",
+            open_mode=True,
+        )
+
+
+def test_open_mode_cli_and_mutual_exclusion(tmp_path):
+    allow = tmp_path / "allow.txt"
+    allow.write_text("example.com\n")
+    log = tmp_path / "relay.log"
+    base = ["--listen", "127.0.0.1", "--port", "8118", "--log", str(log)]
+    # Neither --open nor --allow
+    assert webrelay.main(base) == 2
+    # Both --open and --allow exclude each other
+    assert webrelay.main([*base, "--open", "--allow", str(allow)]) == 2
+
+    proc = run_cli([*base, "--open", "--allow", str(allow)])
+    assert proc.returncode == 2
+    assert b"exclude each other" in proc.stderr
+
+    # Subprocess with --open starts, logs "open" in start event, exits 0 on SIGTERM
+    port = free_port()
+    cli_log = tmp_path / "open_cli.log"
+    sub = subprocess.Popen(
+        [
+            sys.executable,
+            str(RELAY_PY),
+            "--listen",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--open",
+            "--log",
+            str(cli_log),
+            "--peer-net",
+            "127.0.0.0/8",
+            "--max-seconds",
+            "60",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert wait_for_log(cli_log, b'"event": "start"')
+        sub.send_signal(signal.SIGTERM)
+        assert sub.wait(timeout=15) == 0
+        lines = cli_log.read_text().splitlines()
+        start = json.loads(lines[0])
+        assert start["event"] == "start"
+        assert start["mode"] == "open"
+        assert "open" in lines[0]
+        assert start["limits"]["connections"] == 512
+        assert start["limits"]["conn"][1] == 4 * 1024**3
+        assert start["limits"]["total_bytes"] == 64 * 1024**3
+    finally:
+        if sub.poll() is None:
+            sub.kill()
+
+
+def test_open_mode_allows_unlisted_and_still_enforces_rules(tmp_path):
+    async def scenario():
+        echo = await EchoServer().start()
+        http = await HttpServer().start()
+        resolver = FakeResolver([PUB])
+        relay = webrelay.Relay(
+            "127.0.0.1",
+            0,
+            None,
+            str(tmp_path / "relay.log"),
+            "127.0.0.0/8",
+            open_mode=True,
+            resolver=resolver,
+            connector=FakeConnect(echo.port),
+        )
+        async with Running(relay) as run:
+            # Unlisted public site passes (CONNECT and GET)
+            r, w, head = await open_tunnel(run.port, "any-unlisted-site.example:443")
+            assert status_of(head) == 200
+            w.write(b"ok")
+            await w.drain()
+            assert await asyncio.wait_for(r.readexactly(2), 5) == b"ok"
+            w.close()
+
+            relay.connector = FakeConnect(http.port)
+            resp = await ask(run.port, b"GET http://another.unlisted.example/ HTTP/1.1\r\n\r\n")
+            assert status_of(resp) == 200
+
+            # Apple names still refused before resolution
+            calls_before = len(resolver.calls)
+            for target in ("apple.com:443", "a.icloud.com:443", "x.apple:443", "y.beats:443"):
+                resp = await ask(run.port, f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+                assert status_of(resp) == 403, target
+            assert len(resolver.calls) == calls_before
+
+            # Ports other than 80 and 443 still refused
+            for target in ("any-unlisted-site.example:22", "any-unlisted-site.example:8080"):
+                resp = await ask(run.port, f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+                assert status_of(resp) == 403, target
+
+            # Private address, Apple network, and mixed public+private list all refused
+            for idx, bad_addrs in enumerate(
+                (
+                    ["192.168.1.5"],
+                    ["10.0.0.1"],
+                    ["17.253.144.10"],
+                    ["2403:300::1"],
+                    [PUB, "192.168.1.5"],
+                )
+            ):
+                relay.resolver = FakeResolver(bad_addrs)
+                resp = await ask(
+                    run.port, f"CONNECT bad{idx}.example:443 HTTP/1.1\r\n\r\n".encode()
+                )
+                assert status_of(resp) == 403, bad_addrs
+
+            assert await wait_active_zero(relay) == 0
+        echo.close()
+        http.close()
+
+        log = read_log(tmp_path / "relay.log")
+        start = next(e for e in log if e["event"] == "start")
+        assert start["mode"] == "open"
+        denies = [e["reason"] for e in log if e.get("event") == "deny"]
+        assert denies.count("apple") == 4
+        assert denies.count("port") == 2
+        assert denies.count("address") == 5
+
+    asyncio.run(scenario())
+
+
+def test_dns_cache_dedup_expiry_and_eviction(tmp_path):
+    async def scenario():
+        echo = await EchoServer().start()
+        calls = []
+
+        async def slow_once_resolver(name):
+            calls.append(name)
+            await asyncio.sleep(0.05)
+            return [PUB]
+
+        relay = webrelay.Relay(
+            "127.0.0.1",
+            0,
+            None,
+            str(tmp_path / "relay.log"),
+            "127.0.0.0/8",
+            open_mode=True,
+            resolver=slow_once_resolver,
+            connector=FakeConnect(echo.port),
+            dns_cache_ttl=10.0,
+            dns_cache_max=2,
+        )
+        async with Running(relay) as run:
+            # 6 concurrent connections for the same host -> resolved exactly once
+            async def one(host):
+                r, w, head = await open_tunnel(run.port, f"{host}:443")
+                assert status_of(head) == 200
+                w.close()
+
+            await asyncio.gather(*(one("cached.example") for _ in range(6)))
+            assert calls == ["cached.example"]
+
+            # Follow-up hits the cache
+            await one("cached.example")
+            assert calls == ["cached.example"]
+
+            # LRU eviction when max_entries (2) is exceeded
+            await one("second.example")
+            await one("third.example")
+            assert calls == ["cached.example", "second.example", "third.example"]
+            # cached.example was evicted -> resolves again
+            await one("cached.example")
+            assert calls == ["cached.example", "second.example", "third.example", "cached.example"]
+
+            assert await wait_active_zero(relay) == 0
+
+        # Separate short-TTL relay to test expiry cleanly without CPU-load races
+        exp_calls = []
+
+        async def fast_resolver(name):
+            exp_calls.append(name)
+            return [PUB]
+
+        exp_relay = webrelay.Relay(
+            "127.0.0.1",
+            0,
+            None,
+            str(tmp_path / "relay_exp.log"),
+            "127.0.0.0/8",
+            open_mode=True,
+            resolver=fast_resolver,
+            connector=FakeConnect(echo.port),
+            dns_cache_ttl=0.25,
+            dns_cache_max=8,
+        )
+        async with Running(exp_relay) as run:
+            r, w, head = await open_tunnel(run.port, "ttl.example:443")
+            assert status_of(head) == 200
+            w.close()
+            assert exp_calls == ["ttl.example"]
+            await asyncio.sleep(0.35)
+            r, w, head = await open_tunnel(run.port, "ttl.example:443")
+            assert status_of(head) == 200
+            w.close()
+            assert exp_calls == ["ttl.example", "ttl.example"]
+            assert await wait_active_zero(exp_relay) == 0
+        echo.close()
+
+    asyncio.run(scenario())
+
+
+def test_happy_eyeballs_dead_ipv6_falls_back_to_ipv4(tmp_path):
+    async def scenario():
+        echo = await EchoServer().start()
+        v6_a = "2606:2800:220:1::1"
+        v6_b = "2606:2800:220:1::2"
+        started = []
+        cancelled = []
+
+        async def dead_v6_connector(host, port, timeout):
+            started.append((host, time.monotonic()))
+            if ":" in host:
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    cancelled.append(host)
+                    raise
+            return await asyncio.open_connection("127.0.0.1", echo.port)
+
+        relay = webrelay.Relay(
+            "127.0.0.1",
+            0,
+            None,
+            str(tmp_path / "relay.log"),
+            "127.0.0.0/8",
+            open_mode=True,
+            resolver=FakeResolver([v6_a, v6_b, PUB]),
+            connector=dead_v6_connector,
+            connect_timeout=5.0,
+            happy_eyeballs_delay=0.25,
+        )
+        async with Running(relay) as run:
+            t0 = time.monotonic()
+            r, w, head = await open_tunnel(run.port, "dualstack.example:443")
+            elapsed = time.monotonic() - t0
+            assert status_of(head) == 200
+            # Fell back after ~250 ms head start, well under the 5 s connect timeout
+            assert 0.2 <= elapsed < 2.0
+            w.write(b"hi")
+            await w.drain()
+            assert await asyncio.wait_for(r.readexactly(2), 5) == b"hi"
+            w.close()
+            assert await wait_active_zero(relay) == 0
+        echo.close()
+        # Families interleaved: first v6_a, then after 250 ms IPv4 PUB (not v6_b)
+        assert [h for h, _ in started] == [v6_a, PUB]
+        assert started[1][1] - started[0][1] >= 0.2
+        assert cancelled == [v6_a]
+
+    asyncio.run(scenario())
+
+
+def test_tcp_nodelay_enabled_on_both_sides(tmp_path):
+    async def scenario():
+        echo = await EchoServer().start()
+        client_nodelay = []
+        upstream_writers = []
+
+        async def recording_connect(host, port, timeout):
+            r, w = await asyncio.open_connection("127.0.0.1", echo.port)
+            upstream_writers.append(w)
+            return r, w
+
+        class InspectRelay(webrelay.Relay):
+            async def _handle(self, reader, writer, conn):
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    client_nodelay.append(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+                return await super()._handle(reader, writer, conn)
+
+        relay = InspectRelay(
+            "127.0.0.1",
+            0,
+            None,
+            str(tmp_path / "relay.log"),
+            "127.0.0.0/8",
+            open_mode=True,
+            resolver=FakeResolver([PUB]),
+            connector=recording_connect,
+        )
+        async with Running(relay) as run:
+            r, w, head = await open_tunnel(run.port, "nodelay.example:443")
+            assert status_of(head) == 200
+            assert len(upstream_writers) == 1
+            up_sock = upstream_writers[0].get_extra_info("socket")
+            assert up_sock is not None
+            assert up_sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+            w.close()
+            assert await wait_active_zero(relay) == 0
+        echo.close()
+        assert client_nodelay and client_nodelay[0] != 0
+
+    asyncio.run(scenario())
+
+
+def test_drain_in_one_direction_does_not_block_the_other(tmp_path):
+    """When downstream cw.drain() stalls because the client stops reading,
+    client->upstream traffic still flows through without blocking."""
+
+    async def scenario():
+        got_up = asyncio.Event()
+        received_up = bytearray()
+        blast_size = 2 * 1024 * 1024  # large enough to fill kernel + asyncio buffers
+
+        async def duplex_upstream(ur, uw):
+            async def send_blast():
+                chunk = b"D" * 65536
+                sent = 0
+                try:
+                    while sent < blast_size:
+                        uw.write(chunk)
+                        await uw.drain()
+                        sent += len(chunk)
+                except OSError:
+                    pass
+
+            async def read_up():
+                try:
+                    while True:
+                        data = await ur.read(4096)
+                        if not data:
+                            break
+                        received_up.extend(data)
+                        if b"UP-WHILE-DOWN-STALLED" in received_up:
+                            got_up.set()
+                except OSError:
+                    pass
+
+            sender = asyncio.create_task(send_blast())
+            reader = asyncio.create_task(read_up())
+            await asyncio.wait({sender, reader}, return_when=asyncio.ALL_COMPLETED)
+            uw.close()
+
+        server = await asyncio.start_server(duplex_upstream, "127.0.0.1", 0)
+        up_port = server.sockets[0].getsockname()[1]
+        relay = make_relay(tmp_path, connector=FakeConnect(up_port))
+        async with Running(relay) as run:
+            r, w, head = await open_tunnel(run.port, "example.com:443")
+            assert status_of(head) == 200
+            # Do NOT read from `r` yet; let downstream fill buffers and stall cw.drain().
+            await asyncio.sleep(0.15)
+            w.write(b"UP-WHILE-DOWN-STALLED")
+            await w.drain()
+            # Upstream must receive our message promptly while downstream is stalled.
+            await asyncio.wait_for(got_up.wait(), timeout=3.0)
+            w.write_eof()
+            # Now drain downstream so the tunnel closes cleanly.
+            total_down = 0
+            while total_down < blast_size:
+                chunk = await asyncio.wait_for(r.read(65536), 10.0)
+                if not chunk:
+                    break
+                total_down += len(chunk)
+            assert total_down == blast_size
+            w.close()
+            assert await wait_active_zero(relay) == 0
+        server.close()
+
+    asyncio.run(scenario())
+
+
+def test_hilkit_relay_start_modes(tmp_path, monkeypatch):
+    """hil relay start keeps the allow list by default, accepts --open, and rejects both."""
+    import argparse
+
+    hil_tools_dir = str(ROOT / "hil_tools")
+    if hil_tools_dir not in sys.path:
+        sys.path.insert(0, hil_tools_dir)
+    from hilkit import config as hil_config
+    from hilkit import relay as hil_relay
+
+    calls = []
+
+    class FakeCP:
+        def __init__(self, rc=0, stdout=""):
+            self.returncode = rc
+            self.stdout = stdout
+
+    def fake_pikvm(cfg, cmd, *, stdin=None, binary=False, check=True):
+        calls.append((cmd, stdin))
+        if cmd == hil_relay.PID:
+            return FakeCP(rc=1)  # not running
+        if "ss -ltn" in cmd:
+            return FakeCP(rc=0, stdout="runs, pid 123, user nobody, 00:01")
+        return FakeCP(rc=0)
+
+    monkeypatch.setattr(hil_relay.ssh, "pikvm", fake_pikvm)
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers()
+    hil_relay.add_parser(sub)
+
+    # Default: uses allow-night.txt, no --open
+    calls.clear()
+    args = parser.parse_args(["relay", "start"])
+    assert hil_relay._start({}, args) == 0
+    cmds = "\n".join(c for c, _ in calls)
+    assert "cat > /tmp/darwintv-relay/allow.txt" in cmds
+    assert "--allow /tmp/darwintv-relay/allow.txt" in cmds
+    assert "--open" not in cmds
+
+    # --open: no allow.txt uploaded, passes --open
+    calls.clear()
+    args = parser.parse_args(["relay", "start", "--open"])
+    assert hil_relay._start({}, args) == 0
+    cmds = "\n".join(c for c, _ in calls)
+    assert "allow.txt" not in cmds
+    assert "--open" in cmds
+
+    # Both --open and --allow: refused
+    custom = tmp_path / "custom.txt"
+    custom.write_text("example.com\n")
+    args = parser.parse_args(["relay", "start", "--open", "--allow", str(custom)])
+    with pytest.raises(hil_config.HilError):
+        hil_relay._start({}, args)

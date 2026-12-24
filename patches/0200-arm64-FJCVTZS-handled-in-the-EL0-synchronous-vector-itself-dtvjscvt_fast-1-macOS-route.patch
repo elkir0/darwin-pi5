@@ -1,8 +1,8 @@
 From 91e34f5c933c1cf7318fce8c6aed995a461946c1 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Mon, 21 Dec 2026 15:00:06 -0400
-Subject: [PATCH 200/200] arm64: FJCVTZS handled in the EL0 synchronous vector
- itself (dtvjscvt_fast=1, macOS route)
+Subject: [PATCH] arm64: FJCVTZS handled in the EL0 synchronous vector itself
+ (dtvjscvt_fast=1, macOS route)
 
 JavaScriptCore emits FJCVTZS for every checked double-to-int32 conversion and the Cortex-A76 traps each one; the generic path costs about 230 ns (all registers saved and restored). With dtvjscvt_fast=1 the vector reads the word, computes FJCVTZS with general registers only (dtv_jscvt_fast.h, checked against Apple hardware over 10.2 million cases), writes Wd, FPSR and NZCV and returns with ERET. After Project Malum f4919d3 (MIT), which does the same in its kernel's vector.
 ---

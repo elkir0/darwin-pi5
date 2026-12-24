@@ -1,0 +1,152 @@
+# Making a disk: the installer
+
+This page is for somebody who wants to try macOS on a Raspberry Pi 5 and does not write programs.
+It takes an Apple silicon Mac, a drive with nothing on it that you need, and an evening.
+
+!!! warning "Read this first"
+
+    - **It is an experiment.** Parts of macOS do not work, some fail, and nobody promises that it starts on your board.
+      There is **no warranty** of any kind (`LICENSE`).
+    - **It is less safe than a Mac.** Some of Apple's protections are lifted or answered for by stand-ins, more of them in the
+      *everyday* profile than in the *strict* one, and this macOS receives no security updates. Do not sign in to an Apple
+      account, keep no private data on it, type no password that you use elsewhere
+      ([the web on the Pi](web-access.md), [the list of what is lifted](security-debt.md)).
+    - **The drive is erased**, all of it.
+    - **macOS is Apple's.** Nothing of it is in this kit: the installer opens *your own* restore image, on your Mac. Whether
+      Apple's licence lets you do this is for you to read and decide. Never give away the disk, or an image of it: Apple's
+      software and your account are on it.
+
+## What works, and what does not
+
+On the bench, a Pi 5 of 4 GB with a USB SSD, this version's kernel and drivers give the desktop, the keyboard and the mouse,
+Ethernet, the graphics chip, video and sound by HDMI, restart and shut down ([the whole list](status.md)).
+
+| | State |
+|---|---|
+| macOS from a **USB drive** (an SSD, on a blue port) | the way that is used every day on the bench, there with its start by network |
+| The disk made by **this installer** | checked on the Mac by our own reading and by Apple's `fsck`; in an emulator macOS starts from it as far as the login window's program; **not started on a Pi yet** |
+| macOS from an **NVMe disk** | the driver was tried in an emulator only, never with a disk on a board |
+| macOS from an **SD card** | **no**: this kernel has no driver that gives macOS the card. A card can only hold the start partition |
+| Pi 5 of 8 or 16 GB | prepared by reading and by calculation, **never run on such a board** ([what to look at](hardware/pi5-8gb.md)) |
+| Pi 5 of 2 GB | not tried |
+| Bluetooth | works in macOS's settings and finds the devices around, with a firmware to be given apart; pairing was not tried yet |
+| The camera, the 40-pin header | not driven |
+| Wi-Fi | a firmware to be given apart; joining a network was not proved on a real one |
+| Safari | public sites open. Apple's own servers are refused by the kernel, so what needs them (the App Store, iCloud, maps) does not work ([the web on the Pi](web-access.md)) |
+
+## What you need
+
+- A **Mac with Apple silicon**, a recent macOS, and about **100 GB free** (75 GB if the restore image is there already).
+- **Apple's command line tools**, for Python: `xcode-select --install`. Nothing else is installed.
+- The **restore image** of macOS 27.2.1, `UniversalMac_27.2.1_26B131_Restore.ipsw`, 25.6 GB. If you do not have it, the installer
+  takes it from Apple's public server when you say so.
+- A **USB SSD of 64 GB or more** (a memory stick works in principle and is very slow).
+- A **Raspberry Pi 5** with a good supply. Give it **5 A** (Raspberry Pi's own 27 W one): with a supply of 3 A the Pi 5 does not
+  start from USB by default. If you have no other, press the power button once after it gave up, as
+  [Raspberry Pi's documentation](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#boot-from-usb) says.
+- A screen on the HDMI port nearest to the USB-C one, a USB keyboard and a USB mouse.
+
+## 1. Look
+
+Unpack the kit, open Terminal, and go to its folder (type `cd`, a space, and drop the folder on the window):
+
+```sh
+./darwin-pi5-install doctor
+```
+
+It changes nothing. Each line says `ok` or `missing`. Every command also takes `--dry-run`, which says what it would do.
+
+If macOS says that the program cannot be opened, start it with `python3 darwin-pi5-install doctor`.
+
+## 2. The restore image
+
+```sh
+./darwin-pi5-install ipsw               # finds it in this folder, Downloads or the Desktop, and checks it
+./darwin-pi5-install ipsw --download    # or takes it from Apple: 25.6 GB
+```
+
+A download that stops goes on from there when you run the command again.
+
+Two of the images inside are encrypted. Their keys are on a public server of Apple's, at an address that the restore image itself
+gives; the next step reads each once. Nothing else is sent to Apple, and nothing about you or your Mac.
+
+## 3. The disk image
+
+```sh
+./darwin-pi5-install image
+```
+
+It asks for the account of the Pi's macOS (short name, full name, password), the name of the computer, the language, the
+keyboard and the time zone. There is no default password: you choose one, and it is kept in no file of your Mac.
+
+Then it works for 15 to 40 minutes, without your Mac's administrator password. The result is `darwin-pi5-work/darwin-pi5.img`
+in your home folder. If something stops it, run the same command again: it goes on where it was.
+
+| Option | What it does |
+|---|---|
+| `--profile strict` | starts with Apple's own Sandbox, AMFI and System Integrity Protection; the start is slower |
+| `--size 120g` | the size of macOS's part, 56 GB when nothing is said |
+| `--autologin` | opens the session without a password. Whoever holds the disk can then read the password back |
+| `--local-network` | keeps the Pi on your local network: no web at all. Without it, public sites open and Apple's servers stay refused ([how](web-access.md)) |
+| `--radio-firmware DIR` | a folder with files of Raspberry Pi OS, from its `/lib/firmware/brcm`: `brcmfmac43455-sdio.bin`, `.txt` and `.clm_blob` for Wi-Fi, `BCM4345C0.hcd` for Bluetooth. They are their maker's, not ours to give; without them the radio stays off |
+| `--work DIR` | another folder, on another disk of the Mac for example (it must be APFS) |
+
+`./darwin-pi5-install verify FILE` checks an image again at any time.
+
+## 4. The drive
+
+Plug the drive into the Mac, then:
+
+```sh
+./darwin-pi5-install list-drives
+./darwin-pi5-install write ~/darwin-pi5-work/darwin-pi5.img
+```
+
+Only external drives are offered, never the disk that your Mac runs from. The installer shows the model and the size, and **waits
+for you to type the drive's name**. Then macOS asks for *your* password on this Mac (`sudo`): only the administrator may write to a
+whole drive, and that is the only thing done with it. The drive is written, read back, compared, and ejected.
+
+Count some 5 minutes on a fast SSD, and hours on a memory stick.
+
+## 5. The Pi
+
+1. Take out the SD card, put the drive on a **blue** USB port, plug the screen in before the power.
+2. Power it on. The first start takes several minutes, for macOS makes its caches and the graphics driver compiles; a black
+   screen for two or three minutes is normal.
+
+The Pi 5 finds the drive with its factory settings. Its bootloader reads disks partitioned as GPT, tries the SD card, then USB
+([`BOOT_ORDER`](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#BOOT_ORDER); a Pi 5 as sold has `0xf461`: card,
+NVMe, USB, again). **The installer never writes to the board's own memory (EEPROM)**, and nor does the disk. If you changed that
+order yourself, put USB (`4`) back in it.
+
+### Everyday or strict
+
+The disk has both. To change, open its partition `BOOT` on another computer (on a Mac: `diskutil list`, then
+`sudo diskutil mount disk4s1` with your drive's number), edit `config.txt`, and move the `#` from one of the two first lines to the
+other:
+
+```text
+ramfsfile=payload.bin
+#ramfsfile=payload-strict.bin
+```
+
+If you go to *strict* after using *everyday*, some folders made in between are refused by Apple's Sandbox. In *everyday* first run
+`sudo /usr/local/libexec/dtv/containers.sh`; then, in *strict*, see what `/usr/local/libexec/dtv/vaults.sh` says at its top.
+
+## When something goes wrong
+
+| What you see | What to do |
+|---|---|
+| `missing` in `doctor` | install what it names, or free some room |
+| `the SHA-256 is …, not Apple's` | the restore image is damaged: delete it and take it again |
+| `cannot be written: inside the Mac` and others | the drive is refused on purpose, and the line says why |
+| `the drive does not give back what was written` | write it again; a second time means a bad drive, cable or hub |
+| The Pi's light blinks and nothing comes | the supply (5 A), the blue port, no SD card, another drive |
+| It starts, then stops on text or on black | take a picture. The debug connector (3 pins, 115200 baud) tells the whole story ([test rig](hardware/test-rig.md)) |
+
+Reports are welcome, with the kit's version (in `BOOT/install.json`), the model of the Pi and of the drive.
+
+## Taking everything away
+
+Delete the folder `darwin-pi5-work` and the kit, and erase the drive with Disk Utility. The installer leaves nothing else on
+the Mac, and nothing at all on the Pi.

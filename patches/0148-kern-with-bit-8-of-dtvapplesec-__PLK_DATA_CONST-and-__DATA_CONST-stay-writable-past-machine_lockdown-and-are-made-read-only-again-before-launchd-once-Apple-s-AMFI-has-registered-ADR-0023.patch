@@ -1,8 +1,8 @@
 From c78b2a99be8bfbd64176e262e0247c09927a8ca0 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 18:27:59 -0400
-Subject: [PATCH 148/157] kern: with bit 8 of dtvapplesec=, __PLK_DATA_CONST
- and __DATA_CONST stay writable past machine_lockdown() and are made read-only
+Subject: [PATCH] kern: with bit 8 of dtvapplesec=, __PLK_DATA_CONST and
+ __DATA_CONST stay writable past machine_lockdown() and are made read-only
  again before launchd, once Apple's AMFI has registered (ADR 0023)
 
 The IOService start of Apple's AppleMobileFileIntegrity runs after the

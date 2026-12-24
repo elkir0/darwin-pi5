@@ -1,0 +1,48 @@
+name: installer
+
+# What of the installer can be built without a Mac: the loader, the tools, the documentation, and a partial kit,
+# checked and kept as an artifact of the run. It publishes nothing (docs/installer-factory.md).
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  kit:
+    name: partial kit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu dosfstools
+          pip install -e ".[dev]"
+      - name: Test the installer and its factory
+        run: pytest -q tests/test_installer*.py
+      - name: Build the loader
+        run: make installer-loader
+      - name: Fetch the board's device tree
+        run: make fetch-dtb
+      - name: Build the documentation
+        run: mkdocs build --strict
+      - name: Make the partial kit
+        run: |
+          make installer INSTALLER_ARGS=--partial
+          cp dist/*-partial.zip first.zip
+          make installer INSTALLER_ARGS=--partial
+          cmp first.zip dist/*-partial.zip
+          python -m tools.installer check dist/*-partial.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: darwin-pi5-installer-PARTIAL-not-installable
+          path: dist/*-partial.zip*
+          if-no-files-found: error
+          retention-days: 14

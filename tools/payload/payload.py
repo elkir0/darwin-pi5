@@ -41,9 +41,11 @@ from pathlib import Path
 from tools.adt.adt import (
     BOARDS,
     BOOT_UTC_MAX,
+    KERNEL_ARGS_PROP,
     asmb_sip,
     blob_names,
     blob_prop_name,
+    bluetooth_uart,
     boot_utc,
     boot_uuid,
     boot_uuid_bytes,
@@ -61,6 +63,13 @@ from tools.adt.adt import (
     reserved_ranges_text,
     root_matching,
     trust_cache_range,
+)
+from tools.payload.lz4 import (
+    CONTAINER_MAX_RAW_SIZE,
+    DEFAULT_BLOCK_SIZE,
+    is_container,
+    pack_container,
+    unpack_container,
 )
 
 MAGIC = b"DTVPLD01"
@@ -87,6 +96,11 @@ BOOT_LINE_LENGTH = 1024
 L2_BLOCK_32M = 0x2000000
 # The boot-arg that makes the RAM disk of the ADT the root device.
 RAMDISK_ROOT = "rd=md0"
+# Default ceiling for header.mem_size: 16 GiB, so the bootloader's FDT cap
+# selects the board's real RAM on 4 GB, 8 GB and 16 GB Raspberry Pi 5 boards
+# (on a 4 GB board with phys_base=0x03000000 the FDT ends at 0x1_0000_0000,
+# giving the exact same 0x0fd000000 window as before).
+DEFAULT_MEM_SIZE = 0x400000000
 
 LC_SEGMENT_64 = 0x19
 LC_UNIXTHREAD = 0x5
@@ -259,7 +273,7 @@ def build_payload(
     *,
     virt_base: int | None = None,
     phys_base: int = 0x03000000,
-    mem_size: int = 0x0FE000000,
+    mem_size: int = DEFAULT_MEM_SIZE,
     cmdline: str = "debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress",
     adt: bytes | None = None,
     ramdisk: tuple[int, int] | None = None,
@@ -270,6 +284,7 @@ def build_payload(
     no_effaceable_storage: bool = False,
     machine_identifier: bool = False,
     sleep_disabled: bool = False,
+    kernel_args: str = "",
     max_vnodes: int | None = None,
     utc_time: int | None = None,
     boot_uuid: str | None = None,
@@ -283,6 +298,7 @@ def build_payload(
     virtio_mmio: bool = False,
     pcie_ecam: bool = False,
     brcm_pcie: bool = False,
+    bluetooth: bool = False,
     blobs: Sequence[tuple[str, bytes]] = (),
 ) -> tuple[bytes, PayloadHeader]:
     """Pack a kernel Mach-O, an ADT and a command line into payload.bin.
@@ -359,6 +375,15 @@ def build_payload(
     ``/arm-io/pcie2``, the BCM2712 root complex to RP1 of the Pi 5, without which DtvPCIe and
     DtvXHCI stay off on the board. All three need the ADT built here, which carries
     ``/arm-io``. Without them, the tree is as before.
+
+    ``bluetooth`` asks the ADT built here for ``/arm-io/bluetooth``, the UART of the Bluetooth
+    half of the Pi 5's CYW43455 named as Apple's trees name theirs, with ``transport-encoding``
+    (3, a UART controller: what macOS's bluetoothd takes from a service named bluetooth before it
+    looks at anything else) and ``transport-speed`` (the baud of the link, which BlueTool reads).
+    The driver DtvBluetooth holds the same facts as constants (tests/test_bt.py keeps them
+    equal); the firmware goes in as the blob ``cyw43455-bt`` (``--blob cyw43455-bt=BCM4345C0.hcd``,
+    not ours to give) and the boot argument is ``dtvbt=1``. It needs the ADT built here. Without
+    it, the tree is as before.
 
     ``blobs`` asks the ADT built here for ``/chosen/dtv,blob-<name>`` for each ``(name,
     bytes)``: a blob the payload carries for a driver (a Wi-Fi firmware, its NVRAM, a CLM),
@@ -444,6 +469,8 @@ def build_payload(
             "--machine-identifier needs the ADT built here, which carries /chosen/unique-chip-id "
             "and /chosen/chip-id"
         )
+    if kernel_args and adt is not None:
+        raise ValueError("--kernel-args needs the ADT built here, which carries dtv-kernel-args")
     if sleep_disabled and adt is not None:
         raise ValueError("--sleep-disabled needs the ADT built here, which carries /defaults")
     if max_vnodes is not None and adt is not None:
@@ -468,6 +495,8 @@ def build_payload(
         raise ValueError("--pcie-ecam needs the ADT built here, which carries /arm-io")
     if brcm_pcie and adt is not None:
         raise ValueError("--pcie-brcm needs the ADT built here, which carries /arm-io")
+    if bluetooth and adt is not None:
+        raise ValueError("--bluetooth needs the ADT built here, which carries /arm-io")
     if blobs and adt is not None:
         raise ValueError("--blob needs the ADT built here, which carries /chosen")
 
@@ -483,6 +512,7 @@ def build_payload(
             no_effaceable_storage=no_effaceable_storage,
             machine_identifier=machine_identifier,
             sleep_disabled=sleep_disabled,
+            kernel_args=kernel_args,
             max_vnodes=max_vnodes,
             utc_time=utc_time,
             boot_uuid=boot_uuid,
@@ -495,6 +525,7 @@ def build_payload(
             virtio_mmio=virtio_mmio,
             pcie_ecam=pcie_ecam,
             brcm_pcie=brcm_pcie,
+            bluetooth=bluetooth,
             blobs=blobs,
         )
     cmdline_bytes = cmdline.encode() + b"\0"
@@ -593,8 +624,15 @@ def build_payload(
     return bytes(out), header
 
 
-def parse_payload(data: bytes) -> tuple[PayloadHeader, tuple[Segment, ...], bytes, bytes]:
-    """Validate and decode a payload. Raises ValueError on any inconsistency."""
+def parse_payload(
+    data: bytes, *, max_raw_size: int = CONTAINER_MAX_RAW_SIZE
+) -> tuple[PayloadHeader, tuple[Segment, ...], bytes, bytes]:
+    """Validate and decode a payload (raw DTVPLD01 or DTVPLZ41 container).
+
+    Raises ValueError on any inconsistency.
+    """
+    if is_container(data):
+        _, _, data = unpack_container(data, max_raw_size=max_raw_size)
     header = PayloadHeader.unpack(data)
     if header.magic != MAGIC:
         raise ValueError(f"bad payload magic: {header.magic!r}")
@@ -728,21 +766,41 @@ def max_vnodes_arg(value: str) -> int:
 
 
 def info_text(data: bytes) -> str:
-    header, segments, adt, cmdline = parse_payload(data)
-    lines = [
-        f"magic:      {header.magic.decode(errors='replace')} v{header.version}",
-        f"size:       {header.total_size} bytes",
-        f"entry:      0x{header.entry_va:016x}",
-        f"virt_base:  0x{header.virt_base:016x}",
-        f"phys_base:  0x{header.phys_base:016x}",
-        f"mem_size:   0x{header.mem_size:016x}",
-        f"adt:        offset 0x{header.adt_offset:x}, {header.adt_size} bytes",
-        f"cmdline:    {cmdline.decode(errors='replace')!r}",
-        f"segments:   {header.nsegs}",
-    ]
+    lines: list[str] = []
+    raw = data
+    if is_container(data):
+        cheader, blocks, raw = unpack_container(data)
+        ratio = 100.0 * cheader.total_size / cheader.raw_size
+        stored = sum(1 for b in blocks if b.comp_size == b.raw_size)
+        extra = f", {stored} stored" if stored else ""
+        lines.extend(
+            [
+                f"container:  {cheader.magic.decode(errors='replace')} (LZ4)",
+                f"compressed: {cheader.total_size} bytes -> {cheader.raw_size} bytes "
+                f"({ratio:.1f}%, {cheader.nblocks} blocks of {cheader.block_size} bytes{extra})",
+            ]
+        )
+    header, segments, adt, cmdline = parse_payload(raw)
+    lines.extend(
+        [
+            f"magic:      {header.magic.decode(errors='replace')} v{header.version}",
+            f"size:       {header.total_size} bytes",
+            f"entry:      0x{header.entry_va:016x}",
+            f"virt_base:  0x{header.virt_base:016x}",
+            f"phys_base:  0x{header.phys_base:016x}",
+            f"mem_size:   0x{header.mem_size:016x}",
+            f"adt:        offset 0x{header.adt_offset:x}, {header.adt_size} bytes",
+            f"cmdline:    {cmdline.decode(errors='replace')!r}",
+            f"segments:   {header.nsegs}",
+        ]
+    )
     lines.append(reserved_ranges_text(adt))
     if has_no_effaceable_storage(adt):
         lines.append("defaults:   no-effaceable-storage (ios-sweet: a plain system keybag)")
+    kernel_args = read_prop(adt, "/chosen", KERNEL_ARGS_PROP)
+    if kernel_args is not None:
+        text = kernel_args.rstrip(b"\0").decode("ascii", "replace")
+        lines.append(f"kernel:     {text}")
     if has_sleep_disabled(adt):
         lines.append("defaults:   sleep disabled (no IOCPU on this board)")
     vnodes = max_vnodes(adt)
@@ -782,7 +840,15 @@ def info_text(data: bytes) -> str:
         lines.append("arm-io:     PCIe host pci-host-ecam-generic, ECAM and mem32 windows")
     if has_brcm_pcie(adt):
         lines.append("arm-io:     BCM2712 PCIe2 root complex to RP1 (brcm,bcm2712-pcie) with mip0")
-    header_va = macho_header_vmaddr(data, segments)
+    bt_uart = bluetooth_uart(adt)
+    if bt_uart is not None:
+        lines.append(
+            f"arm-io:     bluetooth: the CYW43455's UART at "
+            f"0x{bt_uart.reg[0]:x}+0x{bt_uart.reg[1]:x}, SPI {bt_uart.spi}, "
+            f"{bt_uart.clock_hz} Hz, BT_ON gpio{bt_uart.bt_on}, "
+            f"transport UART at {bt_uart.speed} baud"
+        )
+    header_va = macho_header_vmaddr(raw, segments)
     if header_va is not None:
         below = sum(seg.vmaddr < header_va for seg in segments)
         if below:
@@ -836,7 +902,12 @@ def main(argv: list[str] | None = None) -> int:
         default=0x03000000,
         help="page below the kernel image; must sit in a 32 MiB block like the link base",
     )
-    pack.add_argument("--mem-size", type=lambda x: int(x, 0), default=0x0FE000000)
+    pack.add_argument(
+        "--mem-size",
+        type=lambda x: int(x, 0),
+        default=DEFAULT_MEM_SIZE,
+        help="upper bound on kernel RAM window in bytes (default: 16 GiB, capped by firmware FDT)",
+    )
     pack.add_argument("--ramdisk-base", type=lambda x: int(x, 0))
     pack.add_argument("--ramdisk-size", type=lambda x: int(x, 0))
     pack.add_argument(
@@ -867,6 +938,13 @@ def main(argv: list[str] | None = None) -> int:
             "carry /chosen/unique-chip-id and chip-id of ours in the ADT: the kernel derives "
             "IOPlatformUUID from them"
         ),
+    )
+    pack.add_argument(
+        "--kernel-args",
+        default="",
+        metavar="LINE",
+        help="carry a second line of boot arguments, /chosen/dtv-kernel-args, for the arguments "
+        "only the kernel and its kexts read (tools.bootline render --split makes the two)",
     )
     pack.add_argument(
         "--sleep-disabled",
@@ -979,14 +1057,59 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="add /arm-io/pcie2, the BCM2712 PCIe2 root complex to RP1 (the Pi 5's DtvPCIe)",
     )
+    pack.add_argument(
+        "--compress",
+        action="store_true",
+        help="wrap the packed payload in a DTVPLZ41 LZ4 container",
+    )
+    pack.add_argument(
+        "--bluetooth",
+        action="store_true",
+        help="add /arm-io/bluetooth, the UART of the CYW43455's Bluetooth half, named and "
+        "described as macOS's bluetoothd and BlueTool look it up (the Pi 5's DtvBluetooth, "
+        "with dtvbt=1 and the blob cyw43455-bt)",
+    )
 
     info = sub.add_parser("info", help="validate and print a payload")
     info.add_argument("payload", type=Path)
+
+    compress = sub.add_parser(
+        "compress",
+        help="compress a DTVPLD01 payload into a DTVPLZ41 container",
+    )
+    compress.add_argument("input", type=Path, metavar="IN")
+    compress.add_argument("output", type=Path, metavar="OUT")
+    compress.add_argument(
+        "--block-size",
+        type=lambda x: int(x, 0),
+        default=DEFAULT_BLOCK_SIZE,
+        help="uncompressed block size in bytes (default: 1 MiB)",
+    )
 
     args = parser.parse_args(argv)
 
     if args.command == "info":
         print(info_text(args.payload.read_bytes()))
+        return 0
+
+    if args.command == "compress":
+        raw = args.input.read_bytes()
+        if is_container(raw):
+            print("error: input is already a compressed DTVPLZ41 container", file=sys.stderr)
+            return 1
+        try:
+            parse_payload(raw)
+            packed, cheader, _ = pack_container(raw, block_size=args.block_size)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_bytes(packed)
+        ratio = 100.0 * cheader.total_size / cheader.raw_size
+        print(
+            f"wrote {args.output} ({cheader.total_size} bytes compressed from "
+            f"{cheader.raw_size} bytes, {ratio:.1f}%, {cheader.nblocks} blocks)"
+        )
         return 0
 
     ramdisk = None
@@ -1028,6 +1151,7 @@ def main(argv: list[str] | None = None) -> int:
             no_effaceable_storage=args.no_effaceable_storage,
             machine_identifier=args.machine_identifier,
             sleep_disabled=args.sleep_disabled,
+            kernel_args=args.kernel_args,
             max_vnodes=args.max_vnodes,
             utc_time=args.utc_time,
             boot_uuid=args.boot_uuid,
@@ -1041,14 +1165,24 @@ def main(argv: list[str] | None = None) -> int:
             virtio_mmio=args.virtio_mmio,
             pcie_ecam=args.pcie_ecam,
             brcm_pcie=args.pcie_brcm,
+            bluetooth=args.bluetooth,
             blobs=tuple(args.blob),
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(blob)
-    print(f"wrote {args.out} ({header.total_size} bytes, {header.nsegs} segments)")
+    if args.compress:
+        packed, cheader, _ = pack_container(blob)
+        args.out.write_bytes(packed)
+        ratio = 100.0 * cheader.total_size / cheader.raw_size
+        print(
+            f"wrote {args.out} ({cheader.total_size} bytes compressed from "
+            f"{cheader.raw_size} bytes, {ratio:.1f}%, {header.nsegs} segments)"
+        )
+    else:
+        args.out.write_bytes(blob)
+        print(f"wrote {args.out} ({header.total_size} bytes, {header.nsegs} segments)")
     return 0
 
 

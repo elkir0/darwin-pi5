@@ -1,0 +1,425 @@
+"""The restore image, the payloads, the account and the command line of the installer."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import plistlib
+import shutil
+import struct
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from tests.test_payload import make_macho
+from tools.installer import boot, cli, image, kernel, media, rootfs
+from tools.installer.common import InstallError
+from tools.installer.kernel import DiskIdentity
+
+ROOT = Path(__file__).resolve().parents[1]
+DISK = DiskIdentity(
+    "368C57E1-0000-4EE3-8238-AA5CA2E8187D",
+    "36B21AB1-0000-410F-8D8C-3A834AC510E6",
+    "2729E29D-0000-4E4B-89CF-6E5159EA36B6",
+)
+openssl = pytest.mark.skipif(not Path(media.OPENSSL).exists(), reason="no /usr/bin/openssl")
+
+
+# ---- the restore image ----
+
+
+def aea_header(url: str, sealed: bytes, wrapped: bytes) -> bytes:
+    answer = {"enc-request": base64.b64encode(sealed).decode()}
+    answer["wrapped-key"] = base64.b64encode(wrapped).decode()
+    data = b""
+    for name, value in (
+        (b"com.apple.wkms.fcs-response", json.dumps(answer).encode()),
+        (b"com.apple.wkms.fcs-key-url", url.encode()),
+    ):
+        entry = name + b"\0" + value
+        data += struct.pack("<I", 4 + len(entry)) + entry
+    return b"AEA1" + struct.pack("<II", 1, len(data)) + data + bytes(100)
+
+
+def test_the_header_of_an_encrypted_image_says_where_its_key_is() -> None:
+    url = media.KEY_HOST + "fcs-keys/abc"
+    assert media.key_request(aea_header(url, b"\4" * 65, b"w" * 48)) == (
+        url,
+        b"\4" * 65,
+        b"w" * 48,
+    )
+    for wrong in (b"", b"AEA2" + bytes(64), aea_header(url, b"", b"")[:50]):
+        with pytest.raises(InstallError):
+            media.key_request(wrong)
+
+
+@pytest.mark.parametrize(
+    "url", ["http://wkms-public.apple.com/x", "https://wkms-public.apple.com.evil.org/x"]
+)
+def test_a_key_is_asked_of_apple_s_public_server_and_no_other(url: str) -> None:
+    with pytest.raises(InstallError, match="another server"):
+        media.key_request(aea_header(url, b"\4" * 65, b"w" * 48))
+
+
+@openssl
+def test_a_key_is_unwrapped_and_a_wrong_one_is_seen(tmp_path: Path) -> None:
+    """The other half of the exchange is played here: a sender seals a key for a server's key."""
+
+    def public(key: Path) -> bytes:
+        return media._openssl("pkey", "-in", str(key), "-pubout", "-outform", "DER")[-65:]
+
+    server, sender = tmp_path / "server.pem", tmp_path / "sender.pem"
+    for path in (server, sender):
+        path.write_bytes(
+            media._openssl(
+                *("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"),
+                *("-pkeyopt", "ec_param_enc:named_curve"),
+            )
+        )
+    peer = tmp_path / "peer.pem"
+    peer.write_bytes(media._openssl("pkey", "-in", str(server), "-pubout"))
+    shared = media._openssl("pkeyutl", "-derive", "-inkey", str(sender), "-peerkey", str(peer))
+    key, nonce = media.hpke_schedule(shared, public(sender), public(server))
+    secret = bytes(range(32))
+    content = media._openssl(
+        "enc", "-aes-256-ctr", "-K", key.hex(), "-iv", (nonce + b"\0\0\0\2").hex(), data=secret
+    )
+    counter = bytes(16) + nonce + b"\0\0\0\1"
+    blocks = media._openssl("enc", "-aes-256-ecb", "-nopad", "-K", key.hex(), data=counter)
+    tag = media._ghash(blocks[:16], content) ^ int.from_bytes(blocks[16:32], "big")
+    wrapped = content + tag.to_bytes(16, "big")
+    assert media.unwrap_key(server.read_bytes(), public(sender), wrapped) == secret
+    with pytest.raises(InstallError, match="authenticate"):
+        media.unwrap_key(server.read_bytes(), public(sender), wrapped[:-1] + b"\0")
+
+
+def test_ghash_of_the_standard() -> None:
+    """Test case 2 of the GCM specification (McGrew and Viega)."""
+    key = bytes.fromhex("66e94bd4ef8a2c3b884cfa59ca342b2e")
+    content = bytes.fromhex("0388dace60b6a392f328c2b971b2fe78")
+    assert media._ghash(key, content) == 0xF38CBB1AD69223DCC3457AE5B6B0F885
+
+
+def test_a_restore_image_of_another_size_or_content_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / media.IPSW_NAME
+    path.write_bytes(b"not it")
+    with pytest.raises(InstallError, match="has 6 bytes"):
+        media.check_ipsw(path)
+    assert media.find_ipsw([tmp_path]) is None
+    monkeypatch.setattr(media, "IPSW_SIZE", 6)
+    with pytest.raises(InstallError, match="not Apple's"):
+        media.check_ipsw(path)
+    monkeypatch.setattr(media, "IPSW_SHA256", hashlib.sha256(b"not it").hexdigest())
+    media.check_ipsw(path)
+    assert media.find_ipsw([tmp_path / "no", tmp_path]) == path
+    assert media.is_checked(path, media.IPSW_SHA256)
+    path.write_bytes(b"other!")  # the same size: the stamp must not vouch for it
+    assert not media.is_checked(path, media.IPSW_SHA256)
+
+
+@pytest.mark.skipif(not Path(media.CURL).exists(), reason="no /usr/bin/curl")
+def test_a_download_goes_on_where_it_stopped(tmp_path: Path) -> None:
+    source = tmp_path / "server" / "image"
+    source.parent.mkdir()
+    source.write_bytes(bytes(range(256)) * 40)
+    folder = tmp_path / "work"
+    folder.mkdir()
+    (folder / (media.IPSW_NAME + ".part")).write_bytes(source.read_bytes()[:5000])
+    got = media.download_ipsw(folder, url=source.as_uri(), size=source.stat().st_size)
+    assert got.name == media.IPSW_NAME and got.read_bytes() == source.read_bytes()
+    assert [path.name for path in folder.iterdir()] == [media.IPSW_NAME]
+
+
+def test_the_manifest_of_another_macos_is_refused(tmp_path: Path) -> None:
+    path = tmp_path / "x.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("BuildManifest.plist", plistlib.dumps({"BuildIdentities": []}))
+    with zipfile.ZipFile(path) as archive, pytest.raises(InstallError, match="27.2.1"):
+        media.manifest_entries(archive)
+
+
+# ---- the payloads ----
+
+
+def test_an_im4p_is_opened_when_it_is_one() -> None:
+    def element(tag: int, content: bytes) -> bytes:
+        return bytes([tag, len(content)]) + content
+
+    parts = element(0x16, b"IM4P") + element(0x16, b"krnl") + element(0x16, b"1")
+    blob = element(0x30, parts + element(0x04, b"the content"))
+    assert kernel.open_im4p(blob) == b"the content"
+    for wrong in (b"", b"\x30", element(0x30, element(0x16, b"IMG4") * 4)):
+        with pytest.raises(InstallError):
+            kernel.open_im4p(wrong)
+
+
+@pytest.fixture
+def payload(tmp_path: Path) -> bytes:
+    macho, _, _ = make_macho()
+    (tmp_path / "kernel").write_bytes(macho)
+    (tmp_path / "cache").write_bytes(struct.pack("<II", 1, 8) + bytes(24))
+    out = tmp_path / "payload.bin"
+    kernel.make_payload(
+        out,
+        kernel=tmp_path / "kernel",
+        cache=tmp_path / "cache",
+        line=kernel.boot_line(kernel.PROFILES["everyday"], split=True),
+        sip_off=2,
+        disk=DISK,
+        when=1,
+    )
+    return out.read_bytes()
+
+
+def test_a_payload_names_the_volumes_and_fits(payload: bytes) -> None:
+    config = "ramfsaddr=0x10000000\n"
+    assert boot.check_payload(payload, config, "payload.bin") == DISK
+    with pytest.raises(InstallError, match="over the payload"):
+        boot.check_payload(payload, "ramfsaddr=0x03000000\n", "payload.bin")
+    with pytest.raises(InstallError, match="above the firmware"):
+        boot.check_payload(payload, "ramfsaddr=0x2efec000\n", "payload.bin")
+    with pytest.raises(InstallError, match="CRC"):
+        boot.check_payload(payload[:-1] + bytes([payload[-1] ^ 1]), config, "payload.bin")
+
+
+def test_the_loader_says_whether_it_takes_a_compressed_payload() -> None:
+    assert not kernel.can_compress({"loader": {"features": []}})
+    assert not kernel.can_compress({})
+    assert kernel.can_compress({"loader": {"features": ["compressed-payload"]}})
+
+
+def test_the_radio_s_files_are_taken_by_their_names(tmp_path: Path) -> None:
+    with pytest.raises(InstallError, match="no firmware"):
+        image.radio_files(tmp_path)
+    (tmp_path / "BCM4345C0.hcd").write_bytes(b"bt")
+    found = image.radio_files(tmp_path)
+    assert list(found) == [image.BLUETOOTH]
+    assert [note.split()[0] for note in image.radio_notes(found)] == ["Wi-Fi"]
+    (tmp_path / "brcmfmac43455-sdio.bin").write_bytes(b"fw")
+    with pytest.raises(InstallError, match="clm_blob"):
+        image.radio_files(tmp_path)
+    for name in ("brcmfmac43455-sdio.txt", "brcmfmac43455-sdio.clm_blob"):
+        (tmp_path / name).write_bytes(b"x")
+    assert image.radio_notes(image.radio_files(tmp_path)) == []
+    assert len(image.radio_notes({})) == 2
+
+
+def test_the_boot_files_carry_their_digests(tmp_path: Path) -> None:
+    folder = tmp_path / "boot"
+    folder.mkdir()
+    shutil.copy(ROOT / "configs/installer/config.txt", folder / "config.txt")
+    for name in (boot.LOADER, boot.DEVICE_TREE, "README.txt"):
+        (folder / name).write_bytes(name.encode())
+    (tmp_path / "p").write_bytes(b"payload")
+    files = boot.boot_files(
+        tmp_path, {"strict": tmp_path / "p"}, profile="strict", disk=DISK, record={"x": 1}
+    )
+    record = json.loads(files[boot.RECORD])  # type: ignore[arg-type]
+    assert record["volumes"]["group"] == DISK.group and record["x"] == 1
+    assert record["files"]["payload-strict.bin"] == hashlib.sha256(b"payload").hexdigest()
+    assert set(record["files"]) == set(files) - {boot.RECORD}
+
+
+# ---- the account and the settings ----
+
+
+class FakeTree:
+    """The Data volume of the tests: a folder, and what root would own in it."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.files: dict[str, dict] = {}
+
+    def path(self, guest: str) -> str:
+        return str(self.root / guest.lstrip("/"))
+
+    def add_folder(self, guest: str, **more: int) -> None:
+        Path(self.path(guest)).mkdir(parents=True, exist_ok=True)
+        self.files[guest] = more
+
+    def add_file(self, guest: str, content: bytes | Path, **more: object) -> None:
+        path = Path(self.path(guest))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else content.read_bytes())
+        self.files[guest] = dict(more)
+
+    def plist(self, guest: str) -> dict:
+        return plistlib.loads(Path(self.path(guest)).read_bytes())
+
+
+CHOICES = rootfs.Choices(
+    "marie", "Marie C", "a secret!", hostname="pi", language="fr-FR", keyboard="french"
+)
+VERSION = {"ProductVersion": "27.2.1", "ProductBuildVersion": "26B131"}
+
+
+@pytest.fixture
+def data(tmp_path: Path) -> FakeTree:
+    tree = FakeTree(tmp_path / "data")
+    group = {"users": ["root"], "groupmembers": ["FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000"]}
+    tree.add_file("/private/var/db/dslocal/nodes/Default/groups/admin.plist", plistlib.dumps(group))
+    return tree
+
+
+def test_the_account_is_an_administrator_and_its_password_is_not_written(
+    data: FakeTree, tmp_path: Path
+) -> None:
+    rootfs.add_account(data, ROOT, CHOICES, VERSION, tmp_path)  # type: ignore[arg-type]
+    rootfs.add_settings(data, ROOT, CHOICES)  # type: ignore[arg-type]
+    users = "/private/var/db/dslocal/nodes/Default"
+    user = data.plist(f"{users}/users/marie.plist")
+    group = data.plist(f"{users}/groups/admin.plist")
+    assert group["users"] == ["root", "marie"]
+    assert group["groupmembers"][1] == user["generateduid"][0]
+    assert data.files[f"{users}/users/marie.plist"]["mode"] == 0o600
+    assert data.files["/Users/marie"]["uid"] == 501
+    assert "/private/etc/kcpassword" not in data.files
+    everything = b"".join(p.read_bytes() for p in data.root.rglob("*") if p.is_file())
+    assert b"a secret!" not in everything and "a secret!" not in repr(CHOICES)
+    assert not (tmp_path / "account").exists()
+
+
+def test_the_settings_say_what_was_chosen(data: FakeTree) -> None:
+    rootfs.add_settings(data, ROOT, CHOICES)  # type: ignore[arg-type]
+    languages = data.plist("/Library/Preferences/.GlobalPreferences.plist")
+    assert languages == {"AppleLanguages": ["fr-FR"], "AppleLocale": "fr_FR"}
+    keyboard = data.plist("/Users/marie/Library/Preferences/com.apple.HIToolbox.plist")
+    assert keyboard["AppleSelectedInputSources"][0]["KeyboardLayout Name"] == "French"
+    conf = Path(data.path(f"{rootfs.LIBEXEC}/firstboot.conf")).read_text()
+    assert conf == "hostname=pi\ntimezone=Etc/UTC\n"
+    store = data.plist(
+        "/Users/marie/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+    )
+    choice = store["SystemDefault"]["Linked"]["Content"]["Choices"][0]
+    assert choice["Files"][0]["path"] == rootfs.WALLPAPER
+
+
+def test_the_metal_bundle_is_protected_and_the_rest_is_not(data: FakeTree, tmp_path: Path) -> None:
+    metal = "Library/GPUBundles/DtvMetal.bundle/Contents/MacOS/DtvMetal"
+    for name in (metal, "Library/LaunchDaemons/a.plist"):
+        path = tmp_path / "kit" / "guest" / name
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"x")
+    (tmp_path / "kit/guest" / metal).chmod(0o755)
+    rootfs.add_kit_files(data, tmp_path / "kit")  # type: ignore[arg-type]
+    assert data.files["/" + metal] == {
+        "mode": 0o755,
+        "flags": rootfs.SF_RESTRICTED,
+        "xattrs": {"com.apple.rootless": b"KernelExtensionManagement"},
+    }
+    assert data.files["/Library/GPUBundles/DtvMetal.bundle"]["flags"] == rootfs.SF_RESTRICTED
+    assert data.files["/Library/LaunchDaemons/a.plist"]["flags"] == 0
+
+
+# ---- the state and the command line ----
+
+
+def test_a_step_is_done_again_when_what_it_was_made_from_changes(tmp_path: Path) -> None:
+    made = tmp_path / "made"
+    made.write_bytes(b"x")
+    image.State(tmp_path).set("step", ["a", 1], account="marie")
+    state = image.State(tmp_path)
+    assert state.done("step", ["a", 1], made) and state.steps["step"]["account"] == "marie"
+    assert not state.done("step", ["a", 2], made)
+    assert not state.done("step", ["a", 1], tmp_path / "gone")
+    assert not state.done("other", ["a", 1])
+    assert not image.State(tmp_path, again=True).done("step", ["a", 1], made)
+
+
+def test_a_partial_kit_and_a_changed_one_make_no_disk(tmp_path: Path) -> None:
+    (tmp_path / "file").write_bytes(b"right")
+    entry = {"path": "file", "sha256": hashlib.sha256(b"right").hexdigest()}
+    manifest = {"partial": False, "missing": [], "files": [entry]}
+    image.check_kit(tmp_path, manifest)
+    with pytest.raises(InstallError, match="partial"):
+        image.check_kit(tmp_path, {**manifest, "partial": True, "missing": ["kernel"]})
+    (tmp_path / "file").write_bytes(b"wrong")
+    with pytest.raises(InstallError, match="not what its manifest says"):
+        image.check_kit(tmp_path, manifest)
+
+
+def options(*more: str):  # type: ignore[no-untyped-def]
+    return cli.parser().parse_args(["image", *more])
+
+
+@pytest.mark.parametrize(
+    "more",
+    [
+        ["--name", "Marie"],
+        ["--name", "root"],
+        ["--name", "marie", "--hostname", "a b; rm -rf /"],
+        ["--name", "marie", "--language", "french"],
+        ["--name", "marie", "--timezone", "../../etc/passwd"],
+        ["--name", "marie", "--timezone", "Europe/Nowhere"],
+    ],
+)
+def test_wrong_answers_are_refused(more: list[str], tmp_path: Path) -> None:
+    (tmp_path / "password").write_text("a secret!\n")
+    given = options("--password-file", str(tmp_path / "password"), *more)
+    with pytest.raises(InstallError):
+        cli.choices(given)
+
+
+def test_there_is_no_default_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+    with pytest.raises(InstallError, match="password is needed"):
+        cli.choices(options("--name", "marie"))
+    for wrong in ("", "abc\n", "accentué\n"):
+        (tmp_path / "password").write_text(wrong, encoding="utf-8")
+        with pytest.raises(InstallError):
+            cli.choices(options("--name", "marie", "--password-file", str(tmp_path / "password")))
+
+
+def test_a_dry_run_changes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(media, "find_ipsw", lambda _folders: tmp_path / "x.ipsw")
+    work = tmp_path / "work"
+    assert cli.main(["image", "--dry-run", "--work", str(work)]) == 0
+    assert cli.main(["ipsw", "--dry-run", "--work", str(work)]) == 0
+    assert "7. would put it together" in capsys.readouterr().out
+    assert not work.exists()
+
+
+def test_the_starter_of_the_kit_runs(tmp_path: Path) -> None:
+    starter = tmp_path / "darwin-pi5-install"
+    shutil.copy(ROOT / "configs/installer/darwin-pi5-install", starter)
+    (tmp_path / "tools").symlink_to(ROOT / "tools")
+    for more in ([], ["-I"]):
+        done = subprocess.run(
+            [sys.executable, *more, str(starter), "--help"], capture_output=True, text=True
+        )
+        assert done.returncode == 0 and "list-drives" in done.stdout
+
+
+def test_the_first_start_script_is_the_guest_s_and_does_nothing_elsewhere() -> None:
+    script = ROOT / "configs/installer/firstboot.sh"
+    done = subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True)
+    assert done.returncode == 0 and done.stdout == ""
+
+
+@pytest.mark.skipif(not Path("/usr/bin/python3").exists(), reason="no /usr/bin/python3")
+def test_the_python_of_a_mac_can_load_all_of_the_kit() -> None:
+    """Python 3.9 on a Mac: each module that a kit has, the repository's tools included."""
+    from tools.installer.kitlist import PYTHON, PYTHON_FACTORY_ONLY
+
+    names = [
+        path.relative_to(ROOT).with_suffix("").as_posix().replace("/", ".")
+        for pattern in PYTHON
+        for path in sorted(ROOT.glob(pattern))
+        if path.relative_to(ROOT).as_posix() not in PYTHON_FACTORY_ONLY
+        and path.name not in ("__main__.py", "__init__.py")
+    ]
+    program = "import importlib, sys\nimport tools.installer.py39\n"
+    program += "for name in sys.argv[1:]:\n    importlib.import_module(name)\n"
+    done = subprocess.run(
+        ["/usr/bin/python3", "-c", program, *names], cwd=ROOT, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr[-600:]
+    assert "tools.installer.cli" in names and "tools.prelink.emit" in names

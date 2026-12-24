@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""webrelay -- an HTTP relay that refuses by default, one night on one wire.
+"""webrelay -- an HTTP relay that refuses Apple and local addresses on one wire.
 
-The Pi 5's guard (dtv_netguard.c) stays closed, so this relay runs on the PiKVM
-for one night, listens only on the wire's address, and lets through only the
-names of an allow list.  Refuse on every doubt.  Python 3.11 stdlib only; the
-file is copied alone to the PiKVM.  See hil_tools/README.md for what it refuses.
+The Pi 5's guard (dtv_netguard.c) stays closed, so this relay runs on the PiKVM,
+listens only on the wire's address, and lets through either the names of an allow
+list (--allow FILE) or any non-Apple name (--open).  Refuse on every doubt.
+Python 3.11 stdlib only; the file is copied alone to the PiKVM.  See
+hil_tools/README.md and docs/web-access.md for what it refuses.
 
-    python3 webrelay.py --listen 192.168.77.1 --port 8118 --allow FILE --log FILE \
-        [--max-seconds 50400] [--peer-net 192.168.77.0/24]
+    python3 webrelay.py --listen 192.168.77.1 --port 8118 (--allow FILE | --open) \\
+        --log FILE [--max-seconds 50400] [--peer-net 192.168.77.0/24]
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ import signal
 import socket
 import sys
 import urllib.parse
+from collections import OrderedDict
 from contextlib import suppress
 from datetime import UTC, datetime
 
@@ -29,14 +31,20 @@ from datetime import UTC, datetime
 HEAD_MAX, HEAD_TIMEOUT = 16 * 1024, 10.0  # request head: bytes, seconds
 RESOLVE_TIMEOUT, CONNECT_TIMEOUT = 5.0, 10.0  # one resolution; all connects of a request
 IDLE_TIMEOUT, CONN_MAX_SECONDS = 120.0, 3600.0  # no byte either way; one connection
-CONN_MAX_BYTES, TOTAL_MAX_BYTES = 256 * 1024**2, 8 * 1024**3  # per connection; whole run
-MAX_CONNECTIONS, LOG_MAX_BYTES = 160, 32 * 1024 * 1024  # at once; log stops growing
+CONN_MAX_BYTES, TOTAL_MAX_BYTES = 256 * 1024**2, 8 * 1024**3  # allow-list mode: per conn; run
+MAX_CONNECTIONS, LOG_MAX_BYTES = 160, 32 * 1024 * 1024  # allow-list mode: at once; log cap
+OPEN_CONN_MAX_BYTES, OPEN_TOTAL_MAX_BYTES = 4 * 1024**3, 64 * 1024**3  # --open mode byte limits
+OPEN_MAX_CONNECTIONS = 512  # --open mode simultaneous connections
+DNS_CACHE_TTL, DNS_CACHE_MAX = 60.0, 512  # resolved-address cache: at most 60 s and 512 names
+HAPPY_EYEBALLS_DELAY = 0.25  # 250 ms head start before starting the next address family
 DEFAULT_MAX_SECONDS = MAX_MAX_SECONDS = 50400  # 14 h; more is refused at start
 DEFAULT_PEER_NET, ALLOWED_PORTS = "192.168.77.0/24", (80, 443)
 LISTEN_BACKLOG, CHUNK, SEPARATOR = 256, 64 * 1024, b"\r\n\r\n"
+WRITE_BUFFER_HIGH, WRITE_BUFFER_LOW = 256 * 1024, 64 * 1024
 
 # Apple's names and networks: refused even when listed, before the list is read.
 # Label boundary: pineapple.com is not apple.com.
+# Kept identical to kexts/DtvGraphics/dtv_netguard.c (checked by tests/test_netguard.py).
 APPLE_NAMES = (
     "apple.com",
     "icloud.com",
@@ -57,7 +65,17 @@ APPLE_NAMES = (
     "appattest.com",
 )
 APPLE_TLDS = ("apple", "beats")
-APPLE_NETS = tuple(map(ipaddress.ip_network, ("17.0.0.0/8", "2620:149::/32", "2a01:b740::/32")))
+# Public registry allocations verified via RDAP (see kexts/DtvGraphics/dtv_netguard.c):
+#   17.0.0.0/8       ARIN  NET-17-0-0-0-1     (https://rdap.arin.net/registry/ip/17.0.0.0)
+#   2620:149::/32    ARIN  NET6-2620-149-1    (https://rdap.arin.net/registry/ip/2620:149::)
+#   2a01:b740::/32   RIPE  APPLE-INTERNET     (https://rdap.db.ripe.net/ip/2a01:b740::)
+#   2403:300::/32    APNIC APPLE-SG           (https://rdap.apnic.net/ip/2403:300::)
+APPLE_NETS = tuple(
+    map(
+        ipaddress.ip_network,
+        ("17.0.0.0/8", "2620:149::/32", "2a01:b740::/32", "2403:300::/32"),
+    )
+)
 # IPv6 forms never connected to, whatever is_global says on this Python.
 SPECIAL6 = tuple(map(ipaddress.ip_network, ("::/96", "2002::/16", "2001::/32", "64:ff9b::/96")))
 LABEL_RE = re.compile(r"[a-z0-9_-]{1,63}\Z")
@@ -248,6 +266,39 @@ async def connect_address(host, port, timeout):
     return await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
 
 
+def _set_nodelay(writer: asyncio.StreamWriter) -> None:
+    """Disable Nagle's algorithm so small TLS/HTTP frames are not held back."""
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        with suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+def _set_write_limits(writer: asyncio.StreamWriter) -> None:
+    """Keep bounded backpressure without stalling on every 64 KiB chunk."""
+    with suppress(Exception):
+        writer.transport.set_write_buffer_limits(high=WRITE_BUFFER_HIGH, low=WRITE_BUFFER_LOW)
+
+
+def _interleave_families(
+    ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address]
+    | tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...],
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Interleave IPv6 and IPv4 addresses (RFC 8305), preserving order within each family."""
+    if len(ips) <= 1:
+        return list(ips)
+    first_ver = ips[0].version
+    primary = [ip for ip in ips if ip.version == first_ver]
+    secondary = [ip for ip in ips if ip.version != first_ver]
+    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for i in range(max(len(primary), len(secondary))):
+        if i < len(primary):
+            out.append(primary[i])
+        if i < len(secondary):
+            out.append(secondary[i])
+    return out
+
+
 class _Conn:
     __slots__ = ("t0", "last", "up", "down")
 
@@ -266,6 +317,7 @@ class Relay:
         peer_net,
         max_seconds=DEFAULT_MAX_SECONDS,
         *,
+        open_mode=False,
         resolver=None,
         connector=None,
         head_timeout=HEAD_TIMEOUT,
@@ -274,26 +326,56 @@ class Relay:
         connect_timeout=CONNECT_TIMEOUT,
         idle_timeout=IDLE_TIMEOUT,
         conn_max_seconds=CONN_MAX_SECONDS,
-        conn_max_bytes=CONN_MAX_BYTES,
-        total_max_bytes=TOTAL_MAX_BYTES,
-        max_connections=MAX_CONNECTIONS,
+        conn_max_bytes=None,
+        total_max_bytes=None,
+        max_connections=None,
         log_max_bytes=LOG_MAX_BYTES,
+        dns_cache_ttl=DNS_CACHE_TTL,
+        dns_cache_max=DNS_CACHE_MAX,
+        happy_eyeballs_delay=HAPPY_EYEBALLS_DELAY,
     ):
+        if open_mode and allow is not None:
+            raise ValueError("--open and --allow exclude each other")
+        if not open_mode and allow is None:
+            raise ValueError("allow list is required unless open_mode is set")
         self.listen = str(check_listen(listen))
-        self.port, self.allow = port, allow
+        self.port, self.allow, self.open_mode = port, allow, bool(open_mode)
         self.peer_net = ipaddress.ip_network(peer_net, strict=False)
         self.max_seconds = max_seconds
         self.resolver, self.connector = resolver or resolve_name, connector or connect_address
         self.head_timeout, self.head_max = head_timeout, head_max
         self.resolve_timeout, self.connect_timeout = resolve_timeout, connect_timeout
         self.idle_timeout, self.conn_max_seconds = idle_timeout, conn_max_seconds
-        self.conn_max_bytes, self.total_max_bytes = conn_max_bytes, total_max_bytes
-        self.max_connections, self.log = max_connections, Log(log_path, log_max_bytes)
+        self.conn_max_bytes = (
+            (OPEN_CONN_MAX_BYTES if self.open_mode else CONN_MAX_BYTES)
+            if conn_max_bytes is None
+            else conn_max_bytes
+        )
+        self.total_max_bytes = (
+            (OPEN_TOTAL_MAX_BYTES if self.open_mode else TOTAL_MAX_BYTES)
+            if total_max_bytes is None
+            else total_max_bytes
+        )
+        self.max_connections = (
+            (OPEN_MAX_CONNECTIONS if self.open_mode else MAX_CONNECTIONS)
+            if max_connections is None
+            else max_connections
+        )
+        self.dns_cache_ttl = min(float(dns_cache_ttl), DNS_CACHE_TTL)
+        self.dns_cache_max = min(int(dns_cache_max), DNS_CACHE_MAX)
+        self.happy_eyeballs_delay = float(happy_eyeballs_delay)
+        self.log = Log(log_path, log_max_bytes)
         self.active = self.served = self.denied = 0
         self.total_up = self.total_down = self.total_bytes = 0
         self.server, self.t0 = None, 0.0
         self._stop = asyncio.Event()
         self._timer, self._tasks, self._writers, self._down = None, set(), set(), False
+        self._dns_cache: OrderedDict[
+            str, tuple[float, tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]]
+        ] = OrderedDict()
+        self._dns_inflight: dict[
+            str, asyncio.Task[tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]]
+        ] = {}
 
     def stop(self):
         self._stop.set()
@@ -307,27 +389,31 @@ class Relay:
 
     async def start(self):
         self.t0 = asyncio.get_running_loop().time()
+        backlog = max(LISTEN_BACKLOG, self.max_connections)
         self.server = await asyncio.start_server(
-            self._accepted, self.listen, self.port, limit=self.head_max + 4, backlog=LISTEN_BACKLOG
+            self._accepted, self.listen, self.port, limit=self.head_max + 4, backlog=backlog
         )
         self._timer = asyncio.create_task(self._stop_later())
         host, port = self.server.sockets[0].getsockname()[:2]
-        self.log.write(
-            event="start",
-            listen=f"{host}:{port}",
-            names=len(self.allow),
-            limits={
-                "head": (self.head_max, self.head_timeout),
-                "resolve": self.resolve_timeout,
-                "connect": self.connect_timeout,
-                "idle": self.idle_timeout,
-                "conn": (self.conn_max_seconds, self.conn_max_bytes),
-                "total_bytes": self.total_max_bytes,
-                "connections": self.max_connections,
-                "max_seconds": self.max_seconds,
-                "log_bytes": self.log.max,
-            },
-        )
+        start_fields: dict[str, object] = {
+            "event": "start",
+            "listen": f"{host}:{port}",
+            "mode": "open" if self.open_mode else "allow",
+        }
+        if not self.open_mode:
+            start_fields["names"] = len(self.allow)
+        start_fields["limits"] = {
+            "head": (self.head_max, self.head_timeout),
+            "resolve": self.resolve_timeout,
+            "connect": self.connect_timeout,
+            "idle": self.idle_timeout,
+            "conn": (self.conn_max_seconds, self.conn_max_bytes),
+            "total_bytes": self.total_max_bytes,
+            "connections": self.max_connections,
+            "max_seconds": self.max_seconds,
+            "log_bytes": self.log.max,
+        }
+        self.log.write(**start_fields)
 
     async def run(self):
         await self.start()
@@ -344,10 +430,11 @@ class Relay:
             self.server.close()  # stop accepting first
         if self._timer is not None:
             self._timer.cancel()
-        # Cancel the handlers before wait_closed(): since Python 3.12
-        # wait_closed() also waits for every handler to finish, and a handler
+        # Cancel the handlers and any in-flight DNS tasks before wait_closed(): since
+        # Python 3.12 wait_closed() also waits for every handler to finish, and a handler
         # only ends when it is cancelled -- the other order deadlocks.
         tasks = [t for t in self._tasks if t is not asyncio.current_task()]
+        tasks.extend(t for t in self._dns_inflight.values() if t is not asyncio.current_task())
         for t in tasks:
             t.cancel()
         if tasks:
@@ -384,6 +471,8 @@ class Relay:
                 self.log.write(event="deny", reason="peer")
                 writer.close()
                 return
+            _set_nodelay(writer)
+            _set_write_limits(writer)
             over = self.active >= self.max_connections
             if not over:
                 self.active += 1
@@ -414,7 +503,6 @@ class Relay:
                 self._tasks.discard(task)
 
     async def _handle(self, reader, writer, conn):
-        loop = asyncio.get_running_loop()
         method = None
         try:
             head = await asyncio.wait_for(reader.readuntil(SEPARATOR), self.head_timeout)
@@ -465,7 +553,7 @@ class Relay:
                 raise _Deny(403, "name", host=sanitize_host(host_raw), port=port)
             if is_apple(name):
                 raise _Deny(403, "apple", host=name, port=port)
-            if not self.allow.allows(name):
+            if not self.open_mode and not self.allow.allows(name):
                 raise _Deny(403, "allow", host=name, port=port)
             if method in ("GET", "HEAD") and (
                 any(
@@ -478,39 +566,15 @@ class Relay:
                 raise _Deny(400, "body-not-allowed", host=name, port=port)
             if self.total_bytes >= self.total_max_bytes:
                 raise _Deny(503, "total-bytes", host=name, port=port)
-            try:
-                addrs = await asyncio.wait_for(self.resolver(name), self.resolve_timeout)
-            except Exception:
-                raise _Deny(403, "resolve", host=name, port=port) from None
-            ips = []
-            for addr in addrs:
-                try:
-                    ip = ipaddress.ip_address(addr)
-                except ValueError:
-                    raise _Deny(403, "address", host=name, port=port) from None
-                if not address_ok(ip):
-                    raise _Deny(403, "address", host=name, port=port)
-                ips.append(ip)
-            if not ips:
-                raise _Deny(403, "resolve", host=name, port=port)
+            ips = await self._resolve_checked(name, port)
         except _Deny as d:
             if d.method is None:
                 d.method = method
             await self._deny(writer, conn, d.code, d.reason, d.host, d.port, d.method)
             return
-        # Connect to a checked address, by number, never by name again; the
-        # addresses are tried in order, CONNECT_TIMEOUT seconds in all.
-        up_reader = up_writer = None
-        deadline = loop.time() + self.connect_timeout
-        for ip in ips:
-            left = deadline - loop.time()
-            if left <= 0:
-                break
-            try:
-                up_reader, up_writer = await self.connector(str(ip), port, left)
-                break
-            except Exception:
-                continue
+        # Connect to a checked address, by number, never by name again: families
+        # are interleaved and staggered (happy eyeballs), CONNECT_TIMEOUT in all.
+        up_reader, up_writer = await self._connect_happy_eyeballs(ips, port)
         if up_writer is None:
             self.log.write(
                 event="error",
@@ -522,6 +586,8 @@ class Relay:
             )
             await self._respond(writer, 502)
             return
+        _set_nodelay(up_writer)
+        _set_write_limits(up_writer)
         self.served += 1
         self.log.write(event="open", host=name, port=port, method=method)
         reason = "eof"
@@ -550,6 +616,123 @@ class Relay:
                 ms=self._ms(conn),
                 reason=reason,
             )
+
+    async def _do_resolve(
+        self, name: str
+    ) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]:
+        loop = asyncio.get_running_loop()
+        try:
+            try:
+                addrs = await asyncio.wait_for(self.resolver(name), self.resolve_timeout)
+            except Exception:
+                raise _Deny(403, "resolve", host=name) from None
+            ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+            for addr in addrs:
+                try:
+                    ip = ipaddress.ip_address(addr)
+                except ValueError:
+                    raise _Deny(403, "address", host=name) from None
+                if not address_ok(ip):
+                    raise _Deny(403, "address", host=name)
+                ips.append(ip)
+            if not ips:
+                raise _Deny(403, "resolve", host=name)
+            result = tuple(ips)
+            if self.dns_cache_ttl > 0 and self.dns_cache_max > 0:
+                self._dns_cache[name] = (loop.time() + self.dns_cache_ttl, result)
+                self._dns_cache.move_to_end(name)
+                while len(self._dns_cache) > self.dns_cache_max:
+                    self._dns_cache.popitem(last=False)
+            return result
+        finally:
+            self._dns_inflight.pop(name, None)
+
+    async def _resolve_checked(
+        self, name: str, port: int
+    ) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...]:
+        """Resolve a name once across concurrent callers, with a bounded positive cache."""
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        cached = self._dns_cache.get(name)
+        if cached is not None:
+            expires, ips = cached
+            if now < expires:
+                self._dns_cache.move_to_end(name)
+                return ips
+            self._dns_cache.pop(name, None)
+        task = self._dns_inflight.get(name)
+        if task is None:
+            task = asyncio.create_task(self._do_resolve(name))
+            # Retrieve any unawaited exception if every waiter cancels early.
+            task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            self._dns_inflight[name] = task
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), self.resolve_timeout)
+        except _Deny as d:
+            raise _Deny(d.code, d.reason, host=name, port=port) from None
+        except Exception:
+            raise _Deny(403, "resolve", host=name, port=port) from None
+
+    async def _connect_happy_eyeballs(
+        self,
+        ips: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...],
+        port: int,
+    ) -> tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None]:
+        """Try interleaved address families with a head start, cancelling losers cleanly."""
+        loop = asyncio.get_running_loop()
+        ordered = _interleave_families(ips)
+        deadline = loop.time() + self.connect_timeout
+        pending: set[asyncio.Task[tuple[asyncio.StreamReader, asyncio.StreamWriter]]] = set()
+        all_tasks: list[asyncio.Task[tuple[asyncio.StreamReader, asyncio.StreamWriter]]] = []
+        winner: asyncio.Task[tuple[asyncio.StreamReader, asyncio.StreamWriter]] | None = None
+        result: tuple[asyncio.StreamReader | None, asyncio.StreamWriter | None] = (None, None)
+        idx = 0
+
+        try:
+            while idx < len(ordered) or pending:
+                left = deadline - loop.time()
+                if left <= 0:
+                    break
+                if idx < len(ordered):
+                    ip = ordered[idx]
+                    idx += 1
+                    t = asyncio.create_task(self.connector(str(ip), port, left))
+                    pending.add(t)
+                    all_tasks.append(t)
+                wait_for = min(self.happy_eyeballs_delay, left) if idx < len(ordered) else left
+                step_deadline = loop.time() + wait_for
+                while pending:
+                    rem = step_deadline - loop.time()
+                    if rem <= 0:
+                        break
+                    done, pending = await asyncio.wait(
+                        pending, timeout=rem, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if not done:
+                        break
+                    for finished in done:
+                        if finished.cancelled() or finished.exception() is not None:
+                            continue
+                        if winner is None:
+                            winner = finished
+                            result = finished.result()
+                            return result
+                    # An immediate failure lets the next address start without waiting the delay.
+                    if idx < len(ordered) and len(done) > 0:
+                        break
+            return result
+        finally:
+            for t in all_tasks:
+                if t is not winner and not t.done():
+                    t.cancel()
+            losers = [t for t in all_tasks if t is not winner]
+            if losers:
+                await asyncio.gather(*losers, return_exceptions=True)
+                for t in losers:
+                    if not t.cancelled() and t.exception() is None:
+                        _, w = t.result()
+                        with suppress(Exception):
+                            w.close()
 
     async def _pipe(self, conn, cr, cw, ur, uw, up):
         """Relay bytes under the bounds; a half-closed side propagates by
@@ -707,11 +890,18 @@ async def _amain(relay):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        prog="webrelay.py", description="an HTTP relay that refuses by default"
+        prog="webrelay.py", description="an HTTP relay that refuses Apple and local addresses"
     )
     parser.add_argument("--listen", required=True, help="private or loopback IP to listen on")
     parser.add_argument("--port", required=True, type=int)
-    parser.add_argument("--allow", required=True, help="allow-list file")
+    parser.add_argument(
+        "--allow", default=None, help="allow-list file (mutually exclusive with --open)"
+    )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="allow any non-Apple name (mutually exclusive with --allow)",
+    )
     parser.add_argument("--log", required=True, help="JSON log file, created 0600")
     parser.add_argument("--max-seconds", type=int, default=DEFAULT_MAX_SECONDS)
     parser.add_argument("--peer-net", default=DEFAULT_PEER_NET)
@@ -723,13 +913,25 @@ def main(argv=None):
         if not 0 < args.max_seconds <= MAX_MAX_SECONDS:
             raise ValueError(f"--max-seconds must be 1..{MAX_MAX_SECONDS}")
         peer_net = ipaddress.ip_network(args.peer_net, strict=False)
-        with open(args.allow, encoding="utf-8") as handle:
-            allow = AllowList.from_text(handle.read())
+        if args.open and args.allow is not None:
+            raise ValueError("--open and --allow exclude each other")
+        if not args.open and args.allow is None:
+            raise ValueError("one of --allow or --open is required")
+        allow = None
+        if not args.open:
+            with open(args.allow, encoding="utf-8") as handle:
+                allow = AllowList.from_text(handle.read())
     except (ValueError, OSError) as exc:
         print(f"webrelay: {exc}", file=sys.stderr)
         return 2
     relay = Relay(
-        str(listen), args.port, allow, args.log, str(peer_net), max_seconds=args.max_seconds
+        str(listen),
+        args.port,
+        allow,
+        args.log,
+        str(peer_net),
+        max_seconds=args.max_seconds,
+        open_mode=args.open,
     )
     try:
         asyncio.run(_amain(relay))

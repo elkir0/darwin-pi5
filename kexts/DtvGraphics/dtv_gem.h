@@ -239,6 +239,14 @@ extern "C" {
  * power of two, as every allocator wants it: each buffer is a multiple of this, so a buffer
  * never straddles a line with its neighbour.
  */
+/*
+ * Ring allocation: 8 KiB size and 8 KiB alignment (power of two >= (256 + 1) * 16 = 4112
+ * bytes, and a multiple of its alignment for C11 aligned_alloc), so each descriptor ring
+ * plus its trailing parked descriptor stays within one 4 GiB bank and shares the single
+ * RBQPH / TBQPH high word across queue 0 and parked queues 1..7 on 8 GB and 16 GB boards.
+ */
+#define DTV_GEM_RING_ALIGN 8192u
+#define DTV_GEM_RING_ALLOC_BYTES 8192u
 #define DTV_GEM_DMA_ALIGN 64u
 
 #define DTV_GEM_ETH_HDR_BYTES 14u	/* destination, source and type */
@@ -418,12 +426,12 @@ struct dtv_gem {
 	uint32_t dcfg6;
 	bool addr64;	/* the DMA addresses 64 bits */
 
-	/* The rings and their buffers. */
+	/* The rings and their buffers. Each ring carries one extra parked descriptor at slot
+	 * DTV_GEM_{RX,TX}_DESCS so secondary queues share RBQPH / TBQPH with queue 0. */
 	struct dtv_gem_dma rx_ring;
 	struct dtv_gem_dma tx_ring;
 	struct dtv_gem_dma rx_buffers; /* DTV_GEM_RX_DESCS x DTV_GEM_RX_BUFFER_BYTES */
 	struct dtv_gem_dma tx_buffers; /* DTV_GEM_TX_DESCS x DTV_GEM_TX_BUFFER_BYTES */
-	struct dtv_gem_dma park;	/* two descriptors, where the unused queues are parked */
 	/* The frequency of RP1's clock ETH as the firmware left its parent: what the divider
 	 * of DTV_GEM_CLK_ETH_DIV_INT divides. */
 	uint32_t clk_parent_hz;

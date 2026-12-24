@@ -1,7 +1,7 @@
 From 7763c2e9cb99423f1a41911e3f6e4fc83ed1e2ff Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Wed, 16 Dec 2026 09:50:03 -0400
-Subject: [PATCH 146/147] build: the macOS variant of the kernel is built with
+Subject: [PATCH] build: the macOS variant of the kernel is built with
  CONFIG_FIRMLINKS=1, so a volume of APFS's volume group can carry firmlinks
  (ADR 0023)
 

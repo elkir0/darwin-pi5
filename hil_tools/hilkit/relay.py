@@ -1,11 +1,12 @@
-"""hil relay: the night's web relay on the PiKVM (hil_tools/relay/webrelay.py).
+"""hil relay: the temporary web relay on the PiKVM (hil_tools/relay/webrelay.py).
 
 The Pi 5 hangs on a direct cable with no router and no DNS, and its own guard stays closed. The
-relay is an HTTP proxy that listens on the cable's address only and lets through the names of a
-list. It is TEMPORARY: copied to /tmp (a RAM disk), run as `nobody` with no privilege to gain, no
-file or setting of the PiKVM touched, and it ends by itself.
+relay is an HTTP proxy that listens on the cable's address only and lets through either the names
+of a list (the default, allow-night.txt) or any non-Apple name (--open). It is TEMPORARY: copied
+to /tmp (a RAM disk), run as `nobody` with no privilege to gain, no file or setting of the PiKVM
+touched, and it ends by itself.
 
-    hil relay start [--allow FILE] [--max-seconds N]
+    hil relay start [--open | --allow FILE] [--max-seconds N]
     hil relay status | log [N] | stop
 """
 
@@ -30,6 +31,8 @@ def _put(cfg: dict[str, str], name: str, data: bytes) -> None:
 
 
 def _start(cfg: dict[str, str], args: argparse.Namespace) -> int:
+    if args.open and args.allow is not None:
+        raise HilError("--open and --allow exclude each other")
     address = cfg.get("HIL_IPV4", "192.168.77.1/24")
     ip = address.split("/")[0]
     net = ip.rsplit(".", 1)[0] + ".0/24"
@@ -37,10 +40,15 @@ def _start(cfg: dict[str, str], args: argparse.Namespace) -> int:
         raise HilError("the relay already runs: `hil relay stop` first")
     ssh.pikvm(cfg, f"rm -rf {REMOTE}; mkdir -m 0755 {REMOTE}")
     _put(cfg, "webrelay.py", (HERE / "webrelay.py").read_bytes())
-    _put(cfg, "allow.txt", args.allow.read_bytes())
+    if args.open:
+        mode_arg = "--open"
+    else:
+        allow_path = args.allow if args.allow is not None else HERE / "allow-night.txt"
+        _put(cfg, "allow.txt", allow_path.read_bytes())
+        mode_arg = f"--allow {REMOTE}/allow.txt"
     run = (
         f"python3 -I {REMOTE}/webrelay.py --listen {ip} --port {PORT} --peer-net {net}"
-        f" --allow {REMOTE}/allow.txt --log {REMOTE}/out/relay.jsonl"
+        f" {mode_arg} --log {REMOTE}/out/relay.jsonl"
         f" --max-seconds {int(args.max_seconds)}"
     )
     ssh.pikvm(
@@ -101,6 +109,16 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("relay", help="the temporary web relay on the PiKVM")
     p.add_argument("action", choices=("start", "status", "log", "stop"))
     p.add_argument("lines", nargs="?", default="20", help="log: how many lines")
-    p.add_argument("--allow", type=Path, default=HERE / "allow-night.txt")
+    p.add_argument(
+        "--allow",
+        type=Path,
+        default=None,
+        help="allow-list file (default: allow-night.txt; mutually exclusive with --open)",
+    )
+    p.add_argument(
+        "--open",
+        action="store_true",
+        help="allow any non-Apple name (mutually exclusive with --allow)",
+    )
     p.add_argument("--max-seconds", type=int, default=50400)
     p.set_defaults(func=_run)
