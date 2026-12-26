@@ -34,7 +34,7 @@ What the relay allows and refuses:
 
 ## Path 2: direct through a real router (`dtvnet_open=2`)
 
-When the Pi 5 is plugged into a real router (or joined to Wi-Fi), the everyday profile has
+When the Pi 5 is plugged into a real router (or joined to Wi-Fi), both profiles have
 `dtvnet_open=2` (web mode of `kexts/DtvGraphics/dtv_netguard.c`, shared by `DtvEthernet` and `DtvWiFiInterface`).
 
 What `dtvnet_open=2` allows and refuses:
@@ -94,7 +94,7 @@ which boot profile is running ([`security-debt.md`](security-debt.md)):
 | **Sealed root volume (`rootauth`)** | **Off** (`rootauth=0`, plus cryptex and GPU-driver stand-ins) | **Off** |
 | **Lab account and firewall** | Known-password auto-login admin account (`dtv`); application firewall off | Same |
 
-Use the **strict profile** when browsing untrusted public sites, and keep the everyday (`daily`)
-profile for local or trusted testing. Even in the strict profile, 27.2.1 receives no security
+The **strict profile** is the usual start since 2026-12-26: browse with it. Keep the everyday (`daily`)
+profile for installing a driver of ours and for tests, off untrusted public sites. Even in the strict profile, 27.2.1 receives no security
 updates and runs with the lab account: do not sign into personal accounts, email or banking, and do
 not type real passwords.

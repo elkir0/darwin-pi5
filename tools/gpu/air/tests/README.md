@@ -77,3 +77,21 @@ kernels written for darwin-pi5 (MIT licence). Each file holds several kernels, w
   shuffles, bitcasts, constants, a phi, a lane chosen at run time, a pointer to one of two buffers; `wide_17`
   has more lanes than NIR's longest vector and is refused by name. Run by `tests/test_air_odd_vectors.py`,
   which also gives the file to this Mac's own GPU
+
+From Project Malum (`ref/malum/`, commit "main of 2026-12-25", MIT licence) and Pectin
+(`ref/pectin/`, commit "main of 2026-12-25", MIT licence), run by `tests/test_air_neighbours.py`:
+
+- `nb_varyings.ll` — Project Malum (`varyings.ll`): 11 vertex/fragment pairs passing `bool`, `bool3`, `char`, `uchar`, `uchar4`, `short2`, `ushort`, `int`, `uint3`, `half2`, and `float4` varyings
+- `nb_values.ll` — Project Malum (`values.ll`): 11 kernels testing `ctz`, `clz`, `popcount` (8/16/32/64-bit scalar and vector) and `round` (`f32`, `f16`, `v4f16`) with element-aligned loads/stores
+- `nb_read.ll` — Pectin (`read.ll`): 14 kernels testing `read()` with and without `air.get_read_sampler()` across 2D, 2D-i16, 2D-array, 3D, cube, 2D-MS, and depth2D textures
+- `nb_argument_buffer.ll` — Pectin (`argument_buffer.ll`): buffer addresses, textures, and samplers inside argument buffers (`pointer_kernel`, `pointer_vertex`, `plain_vertex`, `plain_fragment`, `texture_fragment`, `indexed_fragment`)
+- `nb_pectin_targets.ll` — Pectin (`targets.ll`): `amplified_vertex` (`air.amplification_id`/`air.amplification_count`) and `texture_fragment` targeting `RG11B10Float`
+- `nb_malum_targets.ll` — Project Malum (`targets.ll`): `plain_vertex`, `storing_vertex` (vertex buffer write), and `float_fragment`, `int_fragment`, `uint_fragment`, `stencil_fragment` colour/depth-stencil outputs
+- `nb_mix.ll` — Project Malum (`mix.ll`): `mix_float` and `mix_half` covering vector, scalar-factor, constant-factor, and scalar `air.mix`
+- `nb_alloca_select.ll` — Project Malum (`alloca_select.ll`): pointer `select`/`phi` across local arrays (`alloca_select`, `alloca_phi`, `alloca_select_ptrs`, `alloca_select_tg`, `alloca_phi_tg`, `alloca_ptrs_late`)
+- `nb_ptr_int.ll` — Project Malum (`ptr_int.ll`): `ptrtoint`/`inttoptr` cases (`ptr_int_tg_null`, `ptr_int_device`, `ptr_int_tg_align`, `ptr_int_unrelated`)
+- `nb_address_space.ll` — Pectin (`address_space.ll`): buffer arguments without `air.address_space` metadata (`space_fragment`, `space_kernel`, `space_none`)
+- `nb_shuffle.ll` — Project Malum (`shuffle.ll`): wide `shufflevector` lengths (`shuffle_6`, `shuffle_8`, `shuffle_32`)
+- `nb_clip.ll` — Project Malum (`clip.ll`): 6 clip distances and `extract_bits` (`clip_vertex`, `clip_fragment`), packed `float2`+`ushort2` vertex fetch (`packed_vertex`), `depth_fragment`, and `facing_fragment`
+- `nb_indirect.ll` — Project Malum (`indirect.ll`): ANGLE/MoltenVK-style argument buffers with gapped IDs (`indirect_vertex`, `indirect_fragment`, `indirect_dynamic`, `indirect_value`, `texture_vertex`, `texture_fragment`, `sampler_fragment`) and `samples_fragment` (`get_num_samples`)
+- `nb_texture_fence.ll` — Project Malum (`texture_fence.ll`): read-write `texture2d<uint>` with `air.fence_texture_2d` (`fence_twice`, `fence_loop`)

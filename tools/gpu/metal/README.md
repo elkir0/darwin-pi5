@@ -31,6 +31,22 @@ full Metal object graph (`DtvMetalBuffer`, `DtvMetalTexture`, `DtvMetalSampler`,
 - Imports `IOSurface` drawables via `drawable.m` (`rwa_texture_from_surface` when exported by
   `libdtv-air.dylib`), falling back to CPU-copied textures with read-in / write-back synchronization
   when zero-copy import is unavailable (such as under QEMU `softpipe`).
+- Command buffers on a queue run in `-enqueue` order (with un-enqueued buffers appended at `-commit`,
+  and enqueued buffers dropped without a commit unlinked in `-dealloc`), and answer Swift's
+  `await commandBuffer.scheduled()` / `completed()` through `-__waitUntilScheduledAsync:` and
+  `-__waitUntilCompletedAsync:` once the corresponding handlers finish, never on the submission
+  thread (after Project Malum `9b71ed39`).
+- `DtvMetalBinaryArchive` backs `-newBinaryArchiveWithDescriptor:error:`, and pipeline creation
+  honours `MTLPipelineOptionFailOnBinaryArchiveMiss` (returning `nil` and an `NSError` when a
+  descriptor brings archives and none of ours had functions added, except for `WindowServer`) while
+  returning reflection for the option (after Pectin `9750be57`).
+- `DtvMetalRenderEncoder` honours `-setVisibilityResultMode:offset:` (`MTLVisibilityResultModeBoolean`
+  and `MTLVisibilityResultModeCounting`, plus `MTLVisibilityResultTypeAccumulate`, semantics after
+  Project Malum `1e73950d`) through `rwa_query_{begin,end,result}` (`PIPE_QUERY_OCCLUSION_COUNTER`).
+  Neighbouring draws in the same pass, buffer, offset and mode share one query, results are waited
+  for and written into `visibilityResultBuffer` when the pass ends (before any following blit,
+  dispatch or pass), and `WindowServer` or an older `libdtv-air.dylib` without the query symbols
+  ignores the call at no cost.
 
 ## Heaps
 
@@ -58,6 +74,7 @@ outside it is refused from a heap by name.
 | File | Purpose | Licence |
 | --- | --- | --- |
 | `DtvMetalDevice.m` | Full Metal device and object graph (`DtvMetalDevice` and `DtvMetal*` classes). Ported from `oosexgang/hakios-xnu-kernel` (`components/metal/src/metal_driver.m`). | APSL-2.0 |
+| `boot_args.h` | The boot line, where every option below is read, or the everyday profile's Metal options where a sandbox hides `kern.bootargs` (Chromium's GPU process). The same file as in `tools/gpu/air`; `tests/test_metal_boot_args.py`. | MIT |
 | `answers.h` | Which image hears yes to which GPU family (`dtvmetal_auto=N`): pure C, checked on the host by `tests/answers_host.c` and `tests/test_metal_answers.py`. | MIT |
 | `gpu_memory.h` | The memory the device answers for (`recommendedMaxWorkingSetSize`, `sharedMemorySize`): `dtvgpu_mem=` when it is there, else an eighth of the RAM, between 512 MiB and 4 GiB. Pure C, checked on the host by `tests/gpu_memory_host.c` and `tests/test_metal_gpu_memory.py`. | MIT |
 | `drawable.h` | Public interface for the IOSurface-to-texture bridge. Ported from `oosexgang/hakios-xnu-kernel` (`userland/userland/src/board/drawable.h`). | APSL-2.0 |

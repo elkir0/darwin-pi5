@@ -1,0 +1,761 @@
+From be77dabe762e9f19c48cdd97e7024bf57e3be612 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 26 Dec 2026 00:23:37 -0400
+Subject: [PATCH] config: System V IPC, sendfile, searchfs, union mounts and an
+ encrypted swap, as on a Mac (macOS route)
+
+The board's configuration is the embedded one, and lacked what macOS's programs expect.  semget(),
+shmget() and msgget() killed the program that called them (SIGSYS, "Bad system call: 12"): every
+application made with Qt that allows one instance of itself, PostgreSQL, and others.  sendfile(),
+searchfs() and union mounts were missing too.
+
+macOS encrypts its swap file, with a key drawn at each start; ours was written in clear since the
+patch that turns the swap on.  ENCRYPTED_SWAP asks xts_start() for the cipher, which needs
+corecrypto's kext, and this kernel does not load it (panic at the first page: "corecrypto not
+registered").  AES-XTS of our own stands in for it, as SHA-256 and others do already: the
+cipher by the core's AES instructions, four blocks at a time (osfmk/arm64/dtv_aesxts.s), the keys
+in libkern/crypto/dtv_aesxts.h.  Both are checked on a Mac against the vectors of IEEE 1619 and
+OpenSSL (tests/test_aesxts.py).
+---
+ config/MASTER.arm64.bcm2712        |  14 +-
+ libkern/crypto/corecrypto_aesxts.c |  22 ++
+ libkern/crypto/dtv_aesxts.h        | 130 ++++++++
+ osfmk/arm64/dtv_aesxts.s           | 476 +++++++++++++++++++++++++++++
+ osfmk/conf/files.arm64             |   1 +
+ 5 files changed, 642 insertions(+), 1 deletion(-)
+ create mode 100644 libkern/crypto/dtv_aesxts.h
+ create mode 100644 osfmk/arm64/dtv_aesxts.s
+
+diff --git a/config/MASTER.arm64.bcm2712 b/config/MASTER.arm64.bcm2712
+index d4771b5..be4cec5 100644
+--- a/config/MASTER.arm64.bcm2712
++++ b/config/MASTER.arm64.bcm2712
+@@ -39,12 +39,16 @@
+ #  KERNEL_RELEASE = [ KERNEL_BASE release ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug ]
++#if DTV_KEXT_ABI_MACOSX
++#  BSD_BASE =       [ mach_bsd sysv_sem sysv_msg sysv_shm psynch config_proc_uuid_policy config_personas ]
++#else
+ #  BSD_BASE =       [ mach_bsd psynch config_proc_uuid_policy config_personas ]
++#endif
+ #  BSD_RELEASE =    [ BSD_BASE no_kprintf_str secure_kernel ]
+ #  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
+ #  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
+ #if DTV_KEXT_ABI_MACOSX
+-#  FILESYS_BASE =   [ devfs fdesc fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs quota config_ext_resolver config_volfs config_triggers config_file_leases config_mnt_suid ]
++#  FILESYS_BASE =   [ devfs fdesc fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs quota config_ext_resolver config_volfs config_triggers config_file_leases config_mnt_suid config_searchfs config_union_mounts ]
+ #else
+ #  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs]
+ #endif
+@@ -56,7 +60,11 @@
+ #  SKYWALK_RELEASE = [ SKYWALK_BASE ]
+ #  SKYWALK_DEV =    [ SKYWALK_BASE ]
+ #  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#if DTV_KEXT_ABI_MACOSX
++#  NETWORKING =     [ inet bpfilter if_bridge traffic_mgt dummynet ah_all_crypto if_fake sendfile ]
++#else
+ #  NETWORKING =     [ inet bpfilter if_bridge traffic_mgt dummynet ah_all_crypto if_fake ]
++#endif
+ #  NETWORKING_RELEASE = [ NETWORKING ]
+ #  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless ]
+ #  NETWORKING_DEBUG = [ NETWORKING_DEV ]
+@@ -87,7 +95,11 @@
+ #  SCHED_RELEASE =  [ SCHED_BASE ]
+ #  SCHED_DEV =      [ SCHED_BASE ]
+ #  SCHED_DEBUG =    [ SCHED_BASE ]
++#if DTV_KEXT_ABI_MACOSX
++#  VM_BASE =        [ encrypted_swap vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim ]
++#else
+ #  VM_BASE =        [ vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim ]
++#endif
+ #  VM_RELEASE =     [ VM_BASE ]
+ #  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal ]
+diff --git a/libkern/crypto/corecrypto_aesxts.c b/libkern/crypto/corecrypto_aesxts.c
+index 1b42736..986bb23 100644
+--- a/libkern/crypto/corecrypto_aesxts.c
++++ b/libkern/crypto/corecrypto_aesxts.c
+@@ -33,6 +33,10 @@
+ #include <corecrypto/ccpad.h>
+ #include <kern/debug.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++#include "dtv_aesxts.h"         /* AES-XTS of our own, when corecrypto's kext is not loaded */
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
++
+ /*
+  * These are the interfaces required for XTS-AES support
+  */
+@@ -48,6 +52,14 @@ xts_start(uint32_t cipher __unused, // ignored - we're doing this for xts-aes on
+ {
+ 	const struct ccmode_xts *enc, *dec;
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++	if (!g_crypto_funcs && dtv_aesxts_here()) {
++		static_assert(sizeof(struct dtv_aesxts) <= sizeof(xts->enc) &&
++		    sizeof(struct dtv_aesxts) <= sizeof(xts->dec));
++		return dtv_aesxts_keys((struct dtv_aesxts *)(void *)xts->enc,
++		           (struct dtv_aesxts *)(void *)xts->dec, key1, key2, keylen);
++	}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+ 	if (!g_crypto_funcs) {
+ 		panic("%s: corecrypto not registered!", __FUNCTION__);
+ 	}
+@@ -76,6 +88,11 @@ xts_encrypt(const uint8_t *pt, unsigned long ptlen,
+     const uint8_t *iv,                     // this can be considered the sector IV for this use
+     symmetric_xts *xts)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++	if (!g_crypto_funcs) {
++		return dtv_aesxts_encrypt((const struct dtv_aesxts *)(void *)xts->enc, pt, ptlen, ct, iv);
++	}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+ 	const struct ccmode_xts *xtsenc = g_crypto_funcs->ccaes_xts_encrypt;
+ 	ccxts_tweak_decl(xtsenc->tweak_size, tweak);
+ 
+@@ -98,6 +115,11 @@ xts_decrypt(const uint8_t *ct, unsigned long ptlen,
+     const uint8_t *iv,                             // this can be considered the sector IV for this use
+     symmetric_xts *xts)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++	if (!g_crypto_funcs) {
++		return dtv_aesxts_decrypt((const struct dtv_aesxts *)(void *)xts->dec, ct, ptlen, pt, iv);
++	}
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+ 	const struct ccmode_xts *xtsdec = g_crypto_funcs->ccaes_xts_decrypt;
+ 	ccxts_tweak_decl(xtsdec->tweak_size, tweak);
+ 
+diff --git a/libkern/crypto/dtv_aesxts.h b/libkern/crypto/dtv_aesxts.h
+new file mode 100644
+index 0000000..24916d7
+--- /dev/null
++++ b/libkern/crypto/dtv_aesxts.h
+@@ -0,0 +1,130 @@
++/*
++ * dtv_aesxts.h: AES-XTS (IEEE 1619) for the kernel without corecrypto's kext, whose functions
++ * xts_start(), xts_encrypt() and xts_decrypt() otherwise call: the swap file needs it from the
++ * first page that goes out.  The cipher is osfmk/arm64/dtv_aesxts.s, by the core's instructions.
++ *
++ * Keys of 128 or 256 bits.  The length is a multiple of 16, as the callers check: there is no
++ * ciphertext stealing.  tests/test_aesxts.py compiles this file on a Mac against OpenSSL.
++ */
++#ifndef DTV_AESXTS_H
++#define DTV_AESXTS_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++struct dtv_aesxts {
++	uint8_t  data[15][16];  /* the round keys of the text, in the order of their use */
++	uint8_t  tweak[15][16]; /* those of the tweak, always the forward cipher's */
++	uint32_t rounds;        /* 10 or 14 */
++	uint32_t reserved[3];
++};
++
++extern void dtv_aes_xts_encrypt(const uint8_t (*keys)[16], uint32_t rounds, const uint8_t *in,
++    uint8_t *out, size_t blocks, uint8_t tweak[16]);
++extern void dtv_aes_xts_decrypt(const uint8_t (*keys)[16], uint32_t rounds, const uint8_t *in,
++    uint8_t *out, size_t blocks, uint8_t tweak[16]);
++extern uint32_t dtv_aes_sub_word(uint32_t word);
++extern void dtv_aes_inverse_key(const uint8_t in[16], uint8_t out[16]);
++
++/* Whether the core has the AES instructions (ID_AA64ISAR0_EL1.AES). */
++static inline int
++dtv_aesxts_here(void)
++{
++#if defined(DTV_AESXTS_HOST)
++	return 1;
++#else
++	uint64_t isar0;
++
++	__asm__ volatile ("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
++	return ((isar0 >> 4) & 0xf) != 0;
++#endif
++}
++
++/* FIPS 197, 5.2: the round keys of a key of `length` bytes; the number of rounds, 0 for another length. */
++static inline uint32_t
++dtv_aesxts_expand(uint8_t keys[15][16], const uint8_t *key, int length)
++{
++	uint32_t words = (uint32_t)length / 4, rounds = words + 6, round = 1;
++	uint32_t w[60];
++
++	if (length != 16 && length != 32) {
++		return 0;
++	}
++	__builtin_memcpy(w, key, (size_t)length);
++	for (uint32_t i = words; i < 4 * (rounds + 1); i++) {
++		uint32_t t = w[i - 1];
++
++		if (i % words == 0) {
++			t = dtv_aes_sub_word((t >> 8) | (t << 24)) ^ round;
++			round = (round << 1) ^ ((round >> 7) * 0x11bu);
++		} else if (words == 8 && i % 8 == 4) {
++			t = dtv_aes_sub_word(t);
++		}
++		w[i] = w[i - words] ^ t;
++	}
++	__builtin_memcpy(keys, w, 16 * (rounds + 1));
++	__builtin_memset(w, 0, sizeof(w));
++	__asm__ volatile ("" : : "r"(w) : "memory");    /* the words are cleared for good */
++	return rounds;
++}
++
++/* The two directions, from the key of the text and the key of the tweak, of one length.  0 when done. */
++static inline int
++dtv_aesxts_keys(struct dtv_aesxts *enc, struct dtv_aesxts *dec, const uint8_t *key1,
++    const uint8_t *key2, int length)
++{
++	uint32_t rounds = dtv_aesxts_expand(enc->data, key1, length);
++
++	if (rounds == 0 || dtv_aesxts_expand(enc->tweak, key2, length) != rounds) {
++		return -1;
++	}
++	enc->rounds = dec->rounds = rounds;
++	__builtin_memcpy(dec->tweak, enc->tweak, sizeof(dec->tweak));
++	/* the equivalent inverse cipher (FIPS 197, 5.3.5): the keys from the last, the middle ones mixed */
++	__builtin_memcpy(dec->data[0], enc->data[rounds], 16);
++	for (uint32_t i = 1; i < rounds; i++) {
++		dtv_aes_inverse_key(enc->data[rounds - i], dec->data[i]);
++	}
++	__builtin_memcpy(dec->data[rounds], enc->data[0], 16);
++	return 0;
++}
++
++/* The first tweak: the number of the sector through the cipher.  XTS on one block of zeroes with a
++ * tweak of zeroes is the cipher alone, so the same routine makes it. */
++static inline void
++dtv_aesxts_first(const struct dtv_aesxts *xts, const uint8_t iv[16], uint8_t tweak[16])
++{
++	uint8_t none[16] = { 0 };
++
++	dtv_aes_xts_encrypt(xts->tweak, xts->rounds, iv, tweak, 1, none);
++}
++
++static inline int
++dtv_aesxts_encrypt(const struct dtv_aesxts *xts, const uint8_t *in, unsigned long length,
++    uint8_t *out, const uint8_t iv[16])
++{
++	uint8_t tweak[16];
++
++	if (length % 16 != 0) {
++		return -1;
++	}
++	dtv_aesxts_first(xts, iv, tweak);
++	dtv_aes_xts_encrypt(xts->data, xts->rounds, in, out, length / 16, tweak);
++	return 0;
++}
++
++static inline int
++dtv_aesxts_decrypt(const struct dtv_aesxts *xts, const uint8_t *in, unsigned long length,
++    uint8_t *out, const uint8_t iv[16])
++{
++	uint8_t tweak[16];
++
++	if (length % 16 != 0) {
++		return -1;
++	}
++	dtv_aesxts_first(xts, iv, tweak);
++	dtv_aes_xts_decrypt(xts->data, xts->rounds, in, out, length / 16, tweak);
++	return 0;
++}
++
++#endif /* DTV_AESXTS_H */
+diff --git a/osfmk/arm64/dtv_aesxts.s b/osfmk/arm64/dtv_aesxts.s
+new file mode 100644
+index 0000000..ed7d12c
+--- /dev/null
++++ b/osfmk/arm64/dtv_aesxts.s
+@@ -0,0 +1,476 @@
++/*
++ * dtv_aesxts.s: AES-XTS by the core's own instructions (FEAT_AES), for the kernel without
++ * corecrypto's kext (libkern/crypto/corecrypto_aesxts.c): the swap file is encrypted with it.
++ *
++ * IEEE 1619: a block of text goes through the cipher between two exclusive ors with its tweak; the
++ * tweak of the next block is this one times x in GF(2^128), its bytes the other way round.  Four
++ * blocks go together, as the Cortex-A76 starts two rounds a cycle and ends one after three.
++ *
++ * tests/test_aesxts.py checks it against OpenSSL on a Mac.
++ */
++#include <arm64/asm.h>
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_BCM2712)
++
++	.arch_extension aes
++
++/* The tweak in x8 (low) and x9 goes to a vector, and is multiplied by x. */
++.macro NEXT_TWEAK
++	fmov	d$0, x8
++	mov	v$0.d[1], x9
++	and	x12, x10, x9, asr #63
++	extr	x9, x9, x8, #63
++	eor	x8, x12, x8, lsl #1
++.endmacro
++
++	.text
++
++/*
++ * void dtv_aes_xts_encrypt(const uint8_t (*keys)[16], uint32_t rounds, const uint8_t *in, uint8_t *out,
++ *     size_t blocks, uint8_t tweak[16]);
++ *
++ * x0 the round keys, w1 their number less one (10 or 14), x2 the text, x3 where it goes (it may be
++ * the same), x4 how many blocks, x5 the tweak of the first one, left as the tweak of the next.
++ */
++	.align	4
++	.globl	EXT(dtv_aes_xts_encrypt)
++LEXT(dtv_aes_xts_encrypt)
++	ldp	x8, x9, [x5]
++	mov	w10, #0x87
++	cmp	w1, #14
++	cset	w11, eq
++	b.ne	1f
++	ld1	{v16.16b, v17.16b, v18.16b, v19.16b}, [x0], #64
++1:	ld1	{v20.16b, v21.16b, v22.16b, v23.16b}, [x0], #64
++	ld1	{v24.16b, v25.16b, v26.16b, v27.16b}, [x0], #64
++	ld1	{v28.16b, v29.16b, v30.16b}, [x0]
++	subs	x4, x4, #4
++	b.lo	4f
++2:	/* four blocks at a time */
++	NEXT_TWEAK 4
++	NEXT_TWEAK 5
++	NEXT_TWEAK 6
++	NEXT_TWEAK 7
++	ldp	q0, q1, [x2], #32
++	ldp	q2, q3, [x2], #32
++	eor	v0.16b, v0.16b, v4.16b
++	eor	v1.16b, v1.16b, v5.16b
++	eor	v2.16b, v2.16b, v6.16b
++	eor	v3.16b, v3.16b, v7.16b
++	cbz	w11, 3f
++	aese	v0.16b, v16.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v16.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v16.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v16.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v17.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v17.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v17.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v17.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v18.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v18.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v18.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v18.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v19.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v19.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v19.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v19.16b
++	aesmc	v3.16b, v3.16b
++3:
++	aese	v0.16b, v20.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v20.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v20.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v20.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v21.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v21.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v21.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v21.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v22.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v22.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v22.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v22.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v23.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v23.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v23.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v23.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v24.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v24.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v24.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v24.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v25.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v25.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v25.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v25.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v26.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v26.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v26.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v26.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v27.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v27.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v27.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v27.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v28.16b
++	aesmc	v0.16b, v0.16b
++	aese	v1.16b, v28.16b
++	aesmc	v1.16b, v1.16b
++	aese	v2.16b, v28.16b
++	aesmc	v2.16b, v2.16b
++	aese	v3.16b, v28.16b
++	aesmc	v3.16b, v3.16b
++	aese	v0.16b, v29.16b
++	aese	v1.16b, v29.16b
++	aese	v2.16b, v29.16b
++	aese	v3.16b, v29.16b
++	eor	v0.16b, v0.16b, v30.16b
++	eor	v0.16b, v0.16b, v4.16b
++	eor	v1.16b, v1.16b, v30.16b
++	eor	v1.16b, v1.16b, v5.16b
++	eor	v2.16b, v2.16b, v30.16b
++	eor	v2.16b, v2.16b, v6.16b
++	eor	v3.16b, v3.16b, v30.16b
++	eor	v3.16b, v3.16b, v7.16b
++	stp	q0, q1, [x3], #32
++	stp	q2, q3, [x3], #32
++	subs	x4, x4, #4
++	b.hs	2b
++4:	adds	x4, x4, #4
++	b.eq	7f
++5:	/* and the last ones, one at a time */
++	NEXT_TWEAK 4
++	ldr	q0, [x2], #16
++	eor	v0.16b, v0.16b, v4.16b
++	cbz	w11, 6f
++	aese	v0.16b, v16.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v17.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v18.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v19.16b
++	aesmc	v0.16b, v0.16b
++6:
++	aese	v0.16b, v20.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v21.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v22.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v23.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v24.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v25.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v26.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v27.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v28.16b
++	aesmc	v0.16b, v0.16b
++	aese	v0.16b, v29.16b
++	eor	v0.16b, v0.16b, v30.16b
++	eor	v0.16b, v0.16b, v4.16b
++	str	q0, [x3], #16
++	subs	x4, x4, #1
++	b.ne	5b
++7:	stp	x8, x9, [x5]
++	/* no key is left in a register */
++	movi	v16.16b, #0
++	movi	v17.16b, #0
++	movi	v18.16b, #0
++	movi	v19.16b, #0
++	movi	v20.16b, #0
++	movi	v21.16b, #0
++	movi	v22.16b, #0
++	movi	v23.16b, #0
++	movi	v24.16b, #0
++	movi	v25.16b, #0
++	movi	v26.16b, #0
++	movi	v27.16b, #0
++	movi	v28.16b, #0
++	movi	v29.16b, #0
++	movi	v30.16b, #0
++	ret
++
++/*
++ * void dtv_aes_xts_decrypt(const uint8_t (*keys)[16], uint32_t rounds, const uint8_t *in, uint8_t *out,
++ *     size_t blocks, uint8_t tweak[16]);
++ *
++ * x0 the round keys of the inverse cipher, w1 their number less one (10 or 14), x2 the text, x3 where it goes (it may be
++ * the same), x4 how many blocks, x5 the tweak of the first one, left as the tweak of the next.
++ */
++	.align	4
++	.globl	EXT(dtv_aes_xts_decrypt)
++LEXT(dtv_aes_xts_decrypt)
++	ldp	x8, x9, [x5]
++	mov	w10, #0x87
++	cmp	w1, #14
++	cset	w11, eq
++	b.ne	1f
++	ld1	{v16.16b, v17.16b, v18.16b, v19.16b}, [x0], #64
++1:	ld1	{v20.16b, v21.16b, v22.16b, v23.16b}, [x0], #64
++	ld1	{v24.16b, v25.16b, v26.16b, v27.16b}, [x0], #64
++	ld1	{v28.16b, v29.16b, v30.16b}, [x0]
++	subs	x4, x4, #4
++	b.lo	4f
++2:	/* four blocks at a time */
++	NEXT_TWEAK 4
++	NEXT_TWEAK 5
++	NEXT_TWEAK 6
++	NEXT_TWEAK 7
++	ldp	q0, q1, [x2], #32
++	ldp	q2, q3, [x2], #32
++	eor	v0.16b, v0.16b, v4.16b
++	eor	v1.16b, v1.16b, v5.16b
++	eor	v2.16b, v2.16b, v6.16b
++	eor	v3.16b, v3.16b, v7.16b
++	cbz	w11, 3f
++	aesd	v0.16b, v16.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v16.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v16.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v16.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v17.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v17.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v17.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v17.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v18.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v18.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v18.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v18.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v19.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v19.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v19.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v19.16b
++	aesimc	v3.16b, v3.16b
++3:
++	aesd	v0.16b, v20.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v20.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v20.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v20.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v21.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v21.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v21.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v21.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v22.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v22.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v22.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v22.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v23.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v23.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v23.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v23.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v24.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v24.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v24.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v24.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v25.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v25.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v25.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v25.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v26.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v26.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v26.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v26.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v27.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v27.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v27.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v27.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v28.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v1.16b, v28.16b
++	aesimc	v1.16b, v1.16b
++	aesd	v2.16b, v28.16b
++	aesimc	v2.16b, v2.16b
++	aesd	v3.16b, v28.16b
++	aesimc	v3.16b, v3.16b
++	aesd	v0.16b, v29.16b
++	aesd	v1.16b, v29.16b
++	aesd	v2.16b, v29.16b
++	aesd	v3.16b, v29.16b
++	eor	v0.16b, v0.16b, v30.16b
++	eor	v0.16b, v0.16b, v4.16b
++	eor	v1.16b, v1.16b, v30.16b
++	eor	v1.16b, v1.16b, v5.16b
++	eor	v2.16b, v2.16b, v30.16b
++	eor	v2.16b, v2.16b, v6.16b
++	eor	v3.16b, v3.16b, v30.16b
++	eor	v3.16b, v3.16b, v7.16b
++	stp	q0, q1, [x3], #32
++	stp	q2, q3, [x3], #32
++	subs	x4, x4, #4
++	b.hs	2b
++4:	adds	x4, x4, #4
++	b.eq	7f
++5:	/* and the last ones, one at a time */
++	NEXT_TWEAK 4
++	ldr	q0, [x2], #16
++	eor	v0.16b, v0.16b, v4.16b
++	cbz	w11, 6f
++	aesd	v0.16b, v16.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v17.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v18.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v19.16b
++	aesimc	v0.16b, v0.16b
++6:
++	aesd	v0.16b, v20.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v21.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v22.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v23.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v24.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v25.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v26.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v27.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v28.16b
++	aesimc	v0.16b, v0.16b
++	aesd	v0.16b, v29.16b
++	eor	v0.16b, v0.16b, v30.16b
++	eor	v0.16b, v0.16b, v4.16b
++	str	q0, [x3], #16
++	subs	x4, x4, #1
++	b.ne	5b
++7:	stp	x8, x9, [x5]
++	/* no key is left in a register */
++	movi	v16.16b, #0
++	movi	v17.16b, #0
++	movi	v18.16b, #0
++	movi	v19.16b, #0
++	movi	v20.16b, #0
++	movi	v21.16b, #0
++	movi	v22.16b, #0
++	movi	v23.16b, #0
++	movi	v24.16b, #0
++	movi	v25.16b, #0
++	movi	v26.16b, #0
++	movi	v27.16b, #0
++	movi	v28.16b, #0
++	movi	v29.16b, #0
++	movi	v30.16b, #0
++	ret
++
++/* uint32_t dtv_aes_sub_word(uint32_t word): the S-box on each byte (the four columns are the same: no row moves) */
++	.align	4
++	.globl	EXT(dtv_aes_sub_word)
++LEXT(dtv_aes_sub_word)
++	dup	v0.4s, w0
++	movi	v1.16b, #0
++	aese	v0.16b, v1.16b
++	umov	w0, v0.s[0]
++	movi	v0.16b, #0
++	ret
++
++/* void dtv_aes_inverse_key(const uint8_t in[16], uint8_t out[16]): a round key of the inverse cipher */
++	.align	4
++	.globl	EXT(dtv_aes_inverse_key)
++LEXT(dtv_aes_inverse_key)
++	ldr	q0, [x0]
++	aesimc	v0.16b, v0.16b
++	str	q0, [x1]
++	movi	v0.16b, #0
++	ret
++
++#endif /* ARM64_BOARD_CONFIG_BCM2712 */
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 6158ea8..36a1dc8 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -127,6 +127,7 @@ osfmk/arm64/vm_mte_compress.c   standard
+ osfmk/arm64/sme.c		standard
+ osfmk/arm64/static_if.c	standard
+ osfmk/arm64/corecrypto/sha256_compress_arm64.s	standard
++osfmk/arm64/dtv_aesxts.s	standard
+ osfmk/arm64/x86_64_compat.c	standard
+ 
+ osfmk/arm/counter.c	standard
+-- 
+2.52.0
+

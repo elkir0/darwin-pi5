@@ -5609,13 +5609,8 @@ blend_min(float a, float b)
  * one channel of one term. For channel 3 a "Color" factor means that term's alpha, which
  * is what every specification of this equation means by it.
  *
- * MTLBlendFactorSourceAlphaSaturated is written with GL's alpha rule -- 1 -- because
- * that is what BOTH back ends implement (softpipe says "multiply alpha by 1.0";
- * freedreno's a2xx driver says "hardware doesn't support SRC_ALPHA_SATURATE for alpha,
- * but it is equivalent to ONE"), and the library refuses that factor for the two alpha
- * fields for exactly that reason: Metal's one equation says min(As, 1 - Ad) there. The
- * alpha case below is therefore unreachable from a served pipeline and is written out so
- * the two readings can be printed next to each other.
+ * MTLBlendFactorSourceAlphaSaturated is 1 for the alpha, as in GL and in both back ends: Apple's
+ * documentation does not say so, an M4 does (docs/facts.md, night of 2026-12-25).
  */
 static float
 metal_factor(unsigned f, unsigned channel, const float src[4], const float dst[4],
@@ -5996,6 +5991,12 @@ run_blend(const char *path, const char *func)
                  CWM_ALL), false,
         { .blending_enabled = 0, .write_mask = CWM_NONE } },
 
+      /* 1 for the alpha, as in GL: measured on an M4 (docs/facts.md, 2026-12-25). */
+      { "MTLBlendFactorSourceAlphaSaturated as the sourceAlphaBlendFactor",
+        MTL_RGBA32_FLOAT, 1, 1,
+        BLEND_ON(BF_ONE, BF_ZERO, BO_ADD, BF_SRC_ALPHA_SAT, BF_ZERO, BO_ADD, CWM_ALL),
+        false },
+
       /* AND WHAT MUST BE REFUSED BY NAME. Every one of these would otherwise draw
        * something.
        */
@@ -6010,10 +6011,6 @@ run_blend(const char *path, const char *func)
       { "a writeMask of 0x10, a fifth bit MTLColorWriteMask has not got",
         MTL_RGBA32_FLOAT, 1, 1,
         BLEND_ON(BF_ONE, BF_ZERO, BO_ADD, BF_ONE, BF_ZERO, BO_ADD, 0x10), true },
-      { "MTLBlendFactorSourceAlphaSaturated as the sourceAlphaBlendFactor",
-        MTL_RGBA32_FLOAT, 1, 1,
-        BLEND_ON(BF_ONE, BF_ZERO, BO_ADD, BF_SRC_ALPHA_SAT, BF_ZERO, BO_ADD, CWM_ALL),
-        true },
       { "Min with a factor other than One", MTL_RGBA32_FLOAT, 1, 1,
         BLEND_ON(BF_SRC_ALPHA, BF_ONE, BO_MIN, BF_ONE, BF_ONE, BO_ADD, CWM_ALL), true },
       { "blending enabled on an MTLPixelFormatRGBA32Uint attachment", MTL_RGBA32_UINT, 1,

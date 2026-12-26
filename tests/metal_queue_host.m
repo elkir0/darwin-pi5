@@ -18,6 +18,8 @@
  *   metal_queue_host FILE.metallib commit         ... and what -commit itself waits for
  *   metal_queue_host FILE.metallib gpuout         dtvmetal_gpuout=1: the GPU writes the surfaces
  * back metal_queue_host FILE.metallib random SEED N  ... and N command buffers over a few surfaces
+ *   metal_queue_host FILE.metallib order          -enqueue ordering, held buffers, drops and waits
+ *   metal_queue_host FILE.metallib await          Swift's -__waitUntil{Scheduled,Completed}Async:
  *
  * TEST_BOOT_ARGS stands for the boot arguments, and TEST_WITHOUT names functions of the library
  * (separated by spaces) that dlsym does not find, as in a library older than the plug-in.
@@ -152,12 +154,135 @@ static struct rwa_reading *no_reading(struct rwa_texture *texture)
 	return NULL;
 }
 
+/* Stubbed occlusion queries for the `visible` test mode (TEST_STUB_QUERY=1), so the driver's
+ * sharing, accumulation, refusals, ordering and lifetime are checked without a GPU. */
+struct rwa_query;
+struct rwa_render;
+struct rwa_draw;
+struct rwa_compute;
+struct rwa_bindings;
+struct rwa_buffer_bind;
+
+struct stub_query {
+	uint64_t samples;
+	BOOL ended;
+};
+
+static unsigned stub_q_begins, stub_q_ends, stub_q_results, stub_q_live;
+static struct stub_query *stub_q_current;
+static uint64_t stub_draw_samples[64];
+static unsigned stub_draw_idx, stub_draw_count;
+static BOOL stub_fail_begin, stub_fail_result;
+static const void *stub_watch_ptr;
+static uint64_t stub_val_at_dispatch;
+static BOOL stub_saw_dispatch;
+static int (*real_render_draw)(struct rwa_render *, const struct rwa_draw *, char *, size_t);
+static int (*real_dispatch_buffers)(struct rwa_compute *, const struct rwa_bindings *,
+				    const struct rwa_buffer_bind *, unsigned, const unsigned[3],
+				    const unsigned[3], char *, size_t);
+
+static struct rwa_query *stub_query_begin(struct rwa_device *dev, char *why, size_t why_size)
+{
+	(void)dev;
+	stub_q_begins++;
+	if (stub_fail_begin) {
+		strlcpy(why, "stub begin failure", why_size);
+		return NULL;
+	}
+	struct stub_query *q = calloc(1, sizeof(*q));
+
+	stub_q_live++;
+	stub_q_current = q;
+	return (struct rwa_query *)q;
+}
+
+static void stub_query_end(struct rwa_query *rq)
+{
+	struct stub_query *q = (struct stub_query *)rq;
+
+	if (q == NULL || q->ended) {
+		return;
+	}
+	q->ended = YES;
+	stub_q_ends++;
+	if (stub_q_current == q) {
+		stub_q_current = NULL;
+	}
+}
+
+static int stub_query_result(struct rwa_query *rq, uint64_t *samples, char *why, size_t why_size)
+{
+	struct stub_query *q = (struct stub_query *)rq;
+
+	if (q == NULL) {
+		strlcpy(why, "null query", why_size);
+		return -1;
+	}
+	if (!q->ended) {
+		stub_query_end(rq);
+	}
+	stub_q_results++;
+	uint64_t val = q->samples;
+
+	free(q);
+	stub_q_live--;
+	if (stub_fail_result) {
+		strlcpy(why, "stub result failure", why_size);
+		return -1;
+	}
+	if (samples != NULL) {
+		*samples = val;
+	}
+	return 0;
+}
+
+static int watched_render_draw(struct rwa_render *render, const struct rwa_draw *draw, char *why,
+			       size_t why_size)
+{
+	if (stub_q_current != NULL && stub_draw_idx < stub_draw_count) {
+		stub_q_current->samples += stub_draw_samples[stub_draw_idx++];
+	}
+	return real_render_draw(render, draw, why, why_size);
+}
+
+static int watched_dispatch_buffers(struct rwa_compute *c, const struct rwa_bindings *b,
+				    const struct rwa_buffer_bind *t, unsigned tc,
+				    const unsigned g[3], const unsigned s[3], char *why,
+				    size_t why_size)
+{
+	if (stub_watch_ptr != NULL) {
+		memcpy(&stub_val_at_dispatch, stub_watch_ptr, sizeof(stub_val_at_dispatch));
+		stub_saw_dispatch = YES;
+	}
+	return real_dispatch_buffers(c, b, t, tc, g, s, why, why_size);
+}
+
 static void *test_dlsym(void *handle, const char *name)
 {
 	const char *without = getenv("TEST_WITHOUT");
 
 	if (without != NULL && strstr(without, name) != NULL) {
 		return NULL;
+	}
+	if (getenv("TEST_STUB_QUERY") != NULL) {
+		if (strcmp(name, "rwa_query_begin") == 0) {
+			return (void *)stub_query_begin;
+		}
+		if (strcmp(name, "rwa_query_end") == 0) {
+			return (void *)stub_query_end;
+		}
+		if (strcmp(name, "rwa_query_result") == 0) {
+			return (void *)stub_query_result;
+		}
+		if (strcmp(name, "rwa_render_draw") == 0) {
+			*(void **)&real_render_draw = dlsym(handle, name);
+			return real_render_draw != NULL ? (void *)watched_render_draw : NULL;
+		}
+		if (strcmp(name, "rwa_dispatch_buffers") == 0) {
+			*(void **)&real_dispatch_buffers = dlsym(handle, name);
+			return real_dispatch_buffers != NULL ? (void *)watched_dispatch_buffers
+							     : NULL;
+		}
 	}
 	if (strcmp(name, "rwa_fence_wait") == 0) {
 		*(void **)&real_fence_wait = dlsym(handle, name);
@@ -1331,6 +1456,1047 @@ static void check_gpuout(void)
 	CFRelease(t);
 }
 
+/* ---- -enqueue order ----------------------------------------------------------------------------
+ */
+
+static void check_order(void)
+{
+	IOSurfaceRef s = surface(), t = surface();
+	id<MTLTexture> a = over(s), other = over(t);
+
+	fill(s, 0x11);
+	fill(t, 0x22);
+
+	/* status transitions: NotEnqueued -> Enqueued (idempotent) -> Committed (enqueue ignored) */
+	{
+		id<MTLCommandBuffer> head = [queue commandBuffer];
+		id<MTLCommandBuffer> held = [queue commandBuffer];
+		BOOL ok = head.status == MTLCommandBufferStatusNotEnqueued &&
+			  held.status == MTLCommandBufferStatusNotEnqueued;
+
+		[head enqueue];
+		ok = ok && head.status == MTLCommandBufferStatusEnqueued;
+		[head enqueue]; /* second enqueue does nothing */
+		ok = ok && head.status == MTLCommandBufferStatusEnqueued;
+		[held enqueue];
+		ok = ok && held.status == MTLCommandBufferStatusEnqueued;
+		encode_draw(held, a, other);
+		[held commit];
+		ok = ok && held.status == MTLCommandBufferStatusCommitted;
+		[held enqueue]; /* enqueue after commit does nothing */
+		ok = ok && held.status == MTLCommandBufferStatusCommitted;
+		[head commit];
+		ok = ok && done(head) && done(held);
+		check(ok, "status is NotEnqueued, Enqueued after -enqueue, Committed after -commit");
+	}
+
+	/* all six commit orders of three enqueued buffers (with surface writes so a held buffer
+	 * must skip rw_commit_waits in dtvmetal_async=2) */
+	{
+		static const int perms[6][3] = {
+		    {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+		};
+		BOOL ok = YES;
+
+		for (int p = 0; p < 6; p++) {
+			id<MTLCommandBuffer> cbs[3];
+			dispatch_group_t done_g = dispatch_group_create();
+			__block unsigned seq = 0;
+
+			for (int i = 0; i < 3; i++) {
+				cbs[i] = [queue commandBuffer];
+				[cbs[i] enqueue];
+				encode_draw(cbs[i], a, other);
+				dispatch_group_enter(done_g);
+				int tag = i + 1;
+
+				[cbs[i] addCompletedHandler:^(id<MTLCommandBuffer> of) {
+				  (void)of;
+				  seq = seq * 10 + (unsigned)tag;
+				  dispatch_group_leave(done_g);
+				}];
+			}
+			for (int k = 0; k < 3; k++) {
+				[cbs[perms[p][k]] commit];
+			}
+			BOOL finished =
+			    dispatch_group_wait(
+				done_g, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+			ok = ok && finished && seq == 123 && done(cbs[2]);
+			dispatch_release(done_g);
+		}
+		check(ok, "three enqueued buffers run in enqueue order in all six commit orders");
+	}
+
+	/* two committing threads racing over six enqueued buffers */
+	{
+		BOOL ok = YES;
+		dispatch_queue_t q1 = dispatch_queue_create("order.t1", DISPATCH_QUEUE_SERIAL);
+		dispatch_queue_t q2 = dispatch_queue_create("order.t2", DISPATCH_QUEUE_SERIAL);
+
+		for (int round = 0; round < 12 && ok; round++) {
+			id<MTLCommandBuffer> cbs[6];
+			dispatch_group_t done_g = dispatch_group_create();
+			dispatch_group_t committers = dispatch_group_create();
+			dispatch_semaphore_t go = dispatch_semaphore_create(0);
+			__block unsigned seq = 0;
+			__block pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
+
+			for (int i = 0; i < 6; i++) {
+				cbs[i] = [queue commandBuffer];
+				[cbs[i] enqueue];
+				encode_draw(cbs[i], a, other);
+				dispatch_group_enter(done_g);
+				int tag = i + 1;
+
+				[cbs[i] addCompletedHandler:^(id<MTLCommandBuffer> of) {
+				  (void)of;
+				  pthread_mutex_lock(&seq_lock);
+				  seq = seq * 10 + (unsigned)tag;
+				  pthread_mutex_unlock(&seq_lock);
+				  dispatch_group_leave(done_g);
+				}];
+			}
+			id<MTLCommandBuffer> c0 = [cbs[0] retain], c1 = [cbs[1] retain],
+					     c2 = [cbs[2] retain], c3 = [cbs[3] retain],
+					     c4 = [cbs[4] retain], c5 = [cbs[5] retain];
+			BOOL rev = (round & 1) != 0;
+
+			dispatch_group_async(committers, q1, ^{
+			  dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+			  if (rev) {
+				  [c4 commit];
+				  [c2 commit];
+				  [c0 commit];
+			  } else {
+				  [c0 commit];
+				  [c2 commit];
+				  [c4 commit];
+			  }
+			});
+			dispatch_group_async(committers, q2, ^{
+			  dispatch_semaphore_wait(go, DISPATCH_TIME_FOREVER);
+			  if (rev) {
+				  [c5 commit];
+				  [c3 commit];
+				  [c1 commit];
+			  } else {
+				  [c5 commit];
+				  [c1 commit];
+				  [c3 commit];
+			  }
+			});
+			dispatch_semaphore_signal(go);
+			dispatch_semaphore_signal(go);
+			dispatch_group_wait(committers, DISPATCH_TIME_FOREVER);
+			BOOL finished =
+			    dispatch_group_wait(
+				done_g, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+			ok = ok && finished && seq == 123456 && done(cbs[5]);
+			[c0 release];
+			[c1 release];
+			[c2 release];
+			[c3 release];
+			[c4 release];
+			[c5 release];
+			pthread_mutex_destroy(&seq_lock);
+			dispatch_release(go);
+			dispatch_release(committers);
+			dispatch_release(done_g);
+		}
+		dispatch_release(q1);
+		dispatch_release(q2);
+		check(ok, "two committing threads never swap enqueued buffers");
+	}
+
+	/* a buffer enqueued and dropped without a commit frees what waited behind it */
+	{
+		id<MTLCommandBuffer> b = nil, c = nil;
+		dispatch_group_t done_g = dispatch_group_create();
+		__block unsigned seq = 0;
+
+		@autoreleasepool {
+			id<MTLCommandBuffer> dropped = [queue commandBuffer];
+
+			[dropped enqueue];
+			b = [[queue commandBuffer] retain];
+			c = [[queue commandBuffer] retain];
+			[b enqueue];
+			[c enqueue];
+			encode_draw(b, a, other);
+			encode_draw(c, a, other);
+			dispatch_group_enter(done_g);
+			dispatch_group_enter(done_g);
+			[b addCompletedHandler:^(id<MTLCommandBuffer> of) {
+			  (void)of;
+			  seq = seq * 10 + 2;
+			  dispatch_group_leave(done_g);
+			}];
+			[c addCompletedHandler:^(id<MTLCommandBuffer> of) {
+			  (void)of;
+			  seq = seq * 10 + 3;
+			  dispatch_group_leave(done_g);
+			}];
+			[c commit];
+			[b commit];
+			usleep(30000);
+			check(seq == 0 && b.status == MTLCommandBufferStatusCommitted &&
+				  c.status == MTLCommandBufferStatusCommitted,
+			      "held buffers wait while the enqueued head is alive");
+		}
+		BOOL finished =
+		    dispatch_group_wait(done_g, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ==
+		    0;
+		check(finished && seq == 23 && done(b) && done(c),
+		      "dropping the head without commit runs the held buffers in order");
+		[b release];
+		[c release];
+		dispatch_release(done_g);
+	}
+
+	/* dropping a middle enqueued buffer */
+	{
+		id<MTLCommandBuffer> first = [[queue commandBuffer] retain];
+		id<MTLCommandBuffer> third = nil;
+		dispatch_group_t done_g = dispatch_group_create();
+		__block unsigned seq = 0;
+
+		[first enqueue];
+		@autoreleasepool {
+			id<MTLCommandBuffer> middle = [queue commandBuffer];
+
+			[middle enqueue];
+			third = [[queue commandBuffer] retain];
+			[third enqueue];
+			encode_draw(first, a, other);
+			encode_draw(third, a, other);
+			dispatch_group_enter(done_g);
+			dispatch_group_enter(done_g);
+			[first addCompletedHandler:^(id<MTLCommandBuffer> of) {
+			  (void)of;
+			  seq = seq * 10 + 1;
+			  dispatch_group_leave(done_g);
+			}];
+			[third addCompletedHandler:^(id<MTLCommandBuffer> of) {
+			  (void)of;
+			  seq = seq * 10 + 3;
+			  dispatch_group_leave(done_g);
+			}];
+			[third commit];
+		}
+		[first commit];
+		BOOL finished =
+		    dispatch_group_wait(done_g, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ==
+		    0;
+		check(finished && seq == 13 && done(third),
+		      "dropping a middle enqueued buffer lets what followed run after the head");
+		[first release];
+		[third release];
+		dispatch_release(done_g);
+	}
+
+	/* mix with buffers that are only committed (enqueued at the end on -commit) */
+	{
+		id<MTLCommandBuffer> cb1 = [queue commandBuffer];
+		id<MTLCommandBuffer> cb2 = [queue commandBuffer];
+		id<MTLCommandBuffer> cb3 = [queue commandBuffer];
+		id<MTLCommandBuffer> cb4 = [queue commandBuffer];
+		dispatch_group_t done_g = dispatch_group_create();
+		__block unsigned seq = 0;
+		id<MTLCommandBuffer> all[4] = {cb1, cb2, cb3, cb4};
+
+		[cb1 enqueue];
+		[cb2 enqueue];
+		for (int i = 0; i < 4; i++) {
+			encode_draw(all[i], a, other);
+			dispatch_group_enter(done_g);
+			int tag = i + 1;
+
+			[all[i] addCompletedHandler:^(id<MTLCommandBuffer> of) {
+			  (void)of;
+			  seq = seq * 10 + (unsigned)tag;
+			  dispatch_group_leave(done_g);
+			}];
+		}
+		[cb3 commit]; /* not enqueued -> appended after cb2 */
+		[cb2 commit];
+		[cb4 commit]; /* not enqueued -> appended after cb3 */
+		[cb1 commit];
+		BOOL finished =
+		    dispatch_group_wait(done_g, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ==
+		    0;
+		check(finished && seq == 1234 && done(cb4),
+		      "un-enqueued buffers committed behind enqueued ones run at the end");
+		dispatch_release(done_g);
+	}
+
+	/* waitUntilCompleted, waitUntilScheduled, commitAndWaitUntilSubmitted on a held buffer */
+	for (int how = 0; how < 3; how++) {
+		static const char *const wait_names[3] = {
+		    "-waitUntilCompleted on a held buffer waits for the head",
+		    "-waitUntilScheduled on a held buffer waits for the head",
+		    "-commitAndWaitUntilSubmitted on a held buffer waits for the head",
+		};
+		id<MTLCommandBuffer> head = [[queue commandBuffer] retain];
+		id<MTLCommandBuffer> held = [[queue commandBuffer] retain];
+		dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+		dispatch_group_t done_g = dispatch_group_create();
+		__block unsigned seq = 0;
+
+		[head enqueue];
+		[held enqueue];
+		encode_draw(head, a, other);
+		encode_draw(held, a, other);
+		dispatch_group_enter(done_g);
+		dispatch_group_enter(done_g);
+		[head addCompletedHandler:^(id<MTLCommandBuffer> of) {
+		  (void)of;
+		  seq = seq * 10 + 1;
+		  dispatch_group_leave(done_g);
+		}];
+		[held addCompletedHandler:^(id<MTLCommandBuffer> of) {
+		  (void)of;
+		  seq = seq * 10 + 2;
+		  dispatch_group_leave(done_g);
+		}];
+		if (how != 2) {
+			[held commit];
+		}
+		dispatch_async(dispatch_get_global_queue(0, 0), ^{
+		  if (how == 0) {
+			  [held waitUntilCompleted];
+		  } else if (how == 1) {
+			  [held waitUntilScheduled];
+		  } else {
+			  (void)[(id<WindowServerFlush>)held commitAndWaitUntilSubmitted];
+		  }
+		  dispatch_semaphore_signal(returned);
+		});
+		BOOL still_waiting = dispatch_semaphore_wait(
+					 returned, dispatch_time(DISPATCH_TIME_NOW,
+								 80 * NSEC_PER_MSEC)) != 0;
+		check(still_waiting, wait_names[how]);
+		[head commit];
+		BOOL woke = dispatch_semaphore_wait(
+				returned, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+		BOOL handlers =
+		    dispatch_group_wait(done_g, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ==
+		    0;
+		check(woke && handlers && seq == 12 &&
+			  (how != 0 || held.status == MTLCommandBufferStatusCompleted),
+		      "and unblocks once the head commits");
+		[head release];
+		[held release];
+		dispatch_release(returned);
+		dispatch_release(done_g);
+	}
+
+	CFRelease(s);
+	CFRelease(t);
+}
+
+/* ---- Swift await (-__waitUntilScheduledAsync: / -__waitUntilCompletedAsync:) ------------------
+ */
+
+@protocol DtvCommandBufferAwait
+- (void)__waitUntilScheduledAsync:(void (^)(id<MTLCommandBuffer>))block;
+- (void)__waitUntilCompletedAsync:(void (^)(id<MTLCommandBuffer>))block;
+@end
+
+static void check_await(void)
+{
+	id<MTLBuffer> in = buffer(1), out = buffer(2);
+
+	/* before -commit: runs after every handler of that kind, including one added later,
+	 * never on the submission thread */
+	{
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		NSMutableArray *words = [[NSMutableArray alloc] init];
+		__block pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+		dispatch_semaphore_t awaited = dispatch_semaphore_create(0);
+		__block BOOL on_submit = NO;
+		__block unsigned calls = 0;
+
+		void (^say)(NSString *) = ^(NSString *w) {
+		  pthread_mutex_lock(&log_lock);
+		  [words addObject:w];
+		  pthread_mutex_unlock(&log_lock);
+		};
+
+		encode_add(cb, out, in, nil);
+		[cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+		  (void)b;
+		  say(@"S1");
+		}];
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+		  (void)b;
+		  usleep(40000);
+		  say(@"H1");
+		}];
+		[(id<DtvCommandBufferAwait>)cb __waitUntilCompletedAsync:^(id<MTLCommandBuffer> b) {
+		  if (rw_on_submission_thread) {
+			  on_submit = YES;
+		  }
+		  calls++;
+		  say([NSString stringWithFormat:@"completed(%lu)", (unsigned long)b.status]);
+		  dispatch_semaphore_signal(awaited);
+		}];
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+		  (void)b;
+		  say(@"H2");
+		}];
+		usleep(20000);
+		check([words count] == 0, "completed await waits for -commit");
+		[cb commit];
+		BOOL woke = dispatch_semaphore_wait(
+				awaited, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+		NSString *joined = [words componentsJoinedByString:@" "];
+		check(woke && calls == 1 && !on_submit &&
+			  [joined isEqualToString:@"S1 H1 H2 completed(4)"] &&
+			  cb.status == MTLCommandBufferStatusCompleted && cb.error == nil,
+		      "completed await runs once after every completed handler (including later ones), "
+		      "off the submission thread");
+		pthread_mutex_destroy(&log_lock);
+		[words release];
+		dispatch_release(awaited);
+	}
+
+	/* scheduled await runs after scheduled handlers (also later ones) and before a slow
+	 * completed handler finishes */
+	{
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		NSMutableArray *words = [[NSMutableArray alloc] init];
+		__block pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+		dispatch_semaphore_t sched_done = dispatch_semaphore_create(0);
+		dispatch_semaphore_t comp_done = dispatch_semaphore_create(0);
+		__block BOOL on_submit = NO;
+
+		void (^say)(NSString *) = ^(NSString *w) {
+		  pthread_mutex_lock(&log_lock);
+		  [words addObject:w];
+		  pthread_mutex_unlock(&log_lock);
+		};
+
+		encode_add(cb, out, in, nil);
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+		  (void)b;
+		  usleep(120000);
+		  say(@"H1");
+		  dispatch_semaphore_signal(comp_done);
+		}];
+		[(id<DtvCommandBufferAwait>)cb __waitUntilScheduledAsync:^(id<MTLCommandBuffer> b) {
+		  (void)b;
+		  if (rw_on_submission_thread) {
+			  on_submit = YES;
+		  }
+		  say(@"scheduled");
+		  dispatch_semaphore_signal(sched_done);
+		}];
+		[cb addScheduledHandler:^(id<MTLCommandBuffer> b) {
+		  (void)b;
+		  say(@"S1");
+		}];
+		[cb commit];
+		BOOL s_woke = dispatch_semaphore_wait(
+				  sched_done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ==
+			      0;
+		BOOL c_woke = dispatch_semaphore_wait(
+				  comp_done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) ==
+			      0;
+		NSString *joined = [words componentsJoinedByString:@" "];
+		check(s_woke && c_woke && !on_submit &&
+			  [joined isEqualToString:@"S1 scheduled H1"],
+		      "scheduled await runs after scheduled handlers and before completed handlers");
+		pthread_mutex_destroy(&log_lock);
+		[words release];
+		dispatch_release(sched_done);
+		dispatch_release(comp_done);
+	}
+
+	/* already completed buffer (no handlers at all): both awaits fire at once with status 4 */
+	{
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		__block BOOL s_now = NO, c_now = NO;
+		__block NSUInteger c_status = 0;
+
+		encode_add(cb, out, in, nil);
+		[cb commit];
+		[cb waitUntilCompleted];
+		[(id<DtvCommandBufferAwait>)cb __waitUntilScheduledAsync:^(id<MTLCommandBuffer> b) {
+		  (void)b;
+		  s_now = YES;
+		}];
+		[(id<DtvCommandBufferAwait>)cb __waitUntilCompletedAsync:^(id<MTLCommandBuffer> b) {
+		  c_now = YES;
+		  c_status = b.status;
+		}];
+		check(s_now && c_now && c_status == MTLCommandBufferStatusCompleted,
+		      "both awaits run at once on an already completed buffer");
+	}
+
+	/* zero handlers, awaited before -commit */
+	{
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		dispatch_semaphore_t s_done = dispatch_semaphore_create(0);
+		dispatch_semaphore_t c_done = dispatch_semaphore_create(0);
+		__block BOOL on_submit = NO;
+		__block NSUInteger c_status = 0;
+
+		encode_add(cb, out, in, nil);
+		[(id<DtvCommandBufferAwait>)cb __waitUntilScheduledAsync:^(id<MTLCommandBuffer> b) {
+		  (void)b;
+		  if (rw_on_submission_thread) {
+			  on_submit = YES;
+		  }
+		  dispatch_semaphore_signal(s_done);
+		}];
+		[(id<DtvCommandBufferAwait>)cb __waitUntilCompletedAsync:^(id<MTLCommandBuffer> b) {
+		  if (rw_on_submission_thread) {
+			  on_submit = YES;
+		  }
+		  c_status = b.status;
+		  dispatch_semaphore_signal(c_done);
+		}];
+		[cb commit];
+		BOOL ok = dispatch_semaphore_wait(
+			      s_done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0 &&
+			  dispatch_semaphore_wait(
+			      c_done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+		check(ok && !on_submit && c_status == MTLCommandBufferStatusCompleted,
+		      "both awaits work with zero handlers and report Completed");
+		dispatch_release(s_done);
+		dispatch_release(c_done);
+	}
+
+	/* a completed handler still running on another thread: await waits for it to finish */
+	{
+		id<MTLCommandQueue> cq = [device newCommandQueue];
+		dispatch_queue_t delivery =
+		    dispatch_queue_create("await.delivery", DISPATCH_QUEUE_SERIAL);
+		[(DtvMetalCommandQueue *)cq setCompletionQueue:delivery];
+		id<MTLCommandBuffer> cb = [cq commandBuffer];
+		NSMutableArray *words = [[NSMutableArray alloc] init];
+		__block pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+		dispatch_semaphore_t started = dispatch_semaphore_create(0);
+		dispatch_semaphore_t awaited = dispatch_semaphore_create(0);
+
+		void (^say)(NSString *) = ^(NSString *w) {
+		  pthread_mutex_lock(&log_lock);
+		  [words addObject:w];
+		  pthread_mutex_unlock(&log_lock);
+		};
+
+		encode_add(cb, out, in, nil);
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+		  (void)b;
+		  say(@"starts");
+		  dispatch_semaphore_signal(started);
+		  usleep(120000);
+		  say(@"ends");
+		}];
+		[cb commit];
+		dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+		[(id<DtvCommandBufferAwait>)cb __waitUntilCompletedAsync:^(id<MTLCommandBuffer> b) {
+		  say([NSString stringWithFormat:@"completed(%lu)", (unsigned long)b.status]);
+		  dispatch_semaphore_signal(awaited);
+		}];
+		BOOL woke = dispatch_semaphore_wait(
+				awaited, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+		NSString *joined = [words componentsJoinedByString:@" "];
+		check(woke && [joined isEqualToString:@"starts ends completed(4)"],
+		      "await started while a completed handler runs waits for it to end");
+		pthread_mutex_destroy(&log_lock);
+		[words release];
+		dispatch_release(started);
+		dispatch_release(awaited);
+		dispatch_release(delivery);
+		[cq release];
+	}
+
+	/* failed buffer (error): both awaits still fire and see status Error */
+	{
+		BOOL ok = YES;
+		const BOOL queued =
+		    getenv("DTV_FAKE_QUEUE") != NULL && atoi(getenv("DTV_FAKE_QUEUE")) != 0;
+
+		if (queued) {
+			for (int late = 0; late < 2; late++) {
+				fake.fail(1);
+				id<MTLCommandBuffer> cb = [queue commandBuffer];
+				dispatch_semaphore_t s_done = dispatch_semaphore_create(0);
+				dispatch_semaphore_t c_done = dispatch_semaphore_create(0);
+				__block NSUInteger seen_status = 0;
+				__block BOOL has_err = NO;
+
+				encode_add(cb, out, in, nil);
+				if (late) {
+					[cb commit];
+					[cb waitUntilCompleted];
+				}
+				[(id<DtvCommandBufferAwait>)cb
+				    __waitUntilScheduledAsync:^(id<MTLCommandBuffer> b) {
+				      (void)b;
+				      dispatch_semaphore_signal(s_done);
+				    }];
+				[(id<DtvCommandBufferAwait>)cb
+				    __waitUntilCompletedAsync:^(id<MTLCommandBuffer> b) {
+				      seen_status = b.status;
+				      has_err = b.error != nil;
+				      dispatch_semaphore_signal(c_done);
+				    }];
+				if (!late) {
+					[cb commit];
+				}
+				ok = ok &&
+				     dispatch_semaphore_wait(
+					 s_done, dispatch_time(DISPATCH_TIME_NOW,
+							       5 * NSEC_PER_SEC)) == 0 &&
+				     dispatch_semaphore_wait(
+					 c_done, dispatch_time(DISPATCH_TIME_NOW,
+							       5 * NSEC_PER_SEC)) == 0 &&
+				     seen_status == MTLCommandBufferStatusError && has_err;
+				dispatch_release(s_done);
+				dispatch_release(c_done);
+			}
+		}
+		check(ok, "both awaits fire on a failed buffer and see status Error");
+	}
+
+	/* held buffer (enqueued behind another) */
+	{
+		id<MTLCommandBuffer> head = [queue commandBuffer];
+		id<MTLCommandBuffer> held = [queue commandBuffer];
+		dispatch_semaphore_t done_s = dispatch_semaphore_create(0);
+		__block BOOL on_submit = NO;
+
+		[head enqueue];
+		[held enqueue];
+		encode_add(head, out, in, nil);
+		encode_add(held, out, in, nil);
+		[(id<DtvCommandBufferAwait>)held
+		    __waitUntilCompletedAsync:^(id<MTLCommandBuffer> b) {
+		      (void)b;
+		      if (rw_on_submission_thread) {
+			      on_submit = YES;
+		      }
+		      dispatch_semaphore_signal(done_s);
+		    }];
+		[held commit];
+		BOOL still_waiting = dispatch_semaphore_wait(
+					 done_s, dispatch_time(DISPATCH_TIME_NOW,
+							       40 * NSEC_PER_MSEC)) != 0;
+		[head commit];
+		BOOL woke = dispatch_semaphore_wait(
+				done_s, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+		check(still_waiting && woke && !on_submit,
+		      "await on a held buffer waits for the head and fires once it runs");
+		dispatch_release(done_s);
+	}
+
+	/* race: committing on one thread while another starts awaits */
+	{
+		unsigned lost = 0, dup = 0;
+		__block BOOL on_submit = NO;
+		dispatch_queue_t racer = dispatch_queue_create("await.racer", DISPATCH_QUEUE_SERIAL);
+
+		for (int i = 0; i < 300 && lost == 0 && dup == 0; i++) {
+			@autoreleasepool {
+				id<MTLCommandBuffer> cb = [[queue commandBuffer] retain];
+				dispatch_semaphore_t s_done = dispatch_semaphore_create(0);
+				dispatch_semaphore_t c1_done = dispatch_semaphore_create(0);
+				dispatch_semaphore_t c2_done = dispatch_semaphore_create(0);
+				__block int sc = 0, c1c = 0, c2c = 0;
+
+				encode_add(cb, out, in, nil);
+				dispatch_async(racer, ^{
+				  [(id<DtvCommandBufferAwait>)cb
+				      __waitUntilScheduledAsync:^(id<MTLCommandBuffer> b) {
+					(void)b;
+					if (rw_on_submission_thread) {
+						on_submit = YES;
+					}
+					__atomic_add_fetch(&sc, 1, __ATOMIC_RELAXED);
+					dispatch_semaphore_signal(s_done);
+				      }];
+				  [(id<DtvCommandBufferAwait>)cb
+				      __waitUntilCompletedAsync:^(id<MTLCommandBuffer> b) {
+					(void)b;
+					if (rw_on_submission_thread) {
+						on_submit = YES;
+					}
+					__atomic_add_fetch(&c1c, 1, __ATOMIC_RELAXED);
+					dispatch_semaphore_signal(c1_done);
+				      }];
+				  [(id<DtvCommandBufferAwait>)cb
+				      __waitUntilCompletedAsync:^(id<MTLCommandBuffer> b) {
+					(void)b;
+					if (rw_on_submission_thread) {
+						on_submit = YES;
+					}
+					__atomic_add_fetch(&c2c, 1, __ATOMIC_RELAXED);
+					dispatch_semaphore_signal(c2_done);
+				      }];
+				});
+				if (i % 3 == 0) {
+					usleep((unsigned)(i % 30));
+				}
+				[cb commit];
+				dispatch_time_t limit =
+				    dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
+				if (dispatch_semaphore_wait(s_done, limit) != 0 ||
+				    dispatch_semaphore_wait(c1_done, limit) != 0 ||
+				    dispatch_semaphore_wait(c2_done, limit) != 0) {
+					lost++;
+				}
+				if (sc != 1 || c1c != 1 || c2c != 1) {
+					dup++;
+				}
+				[cb waitUntilCompleted];
+				dispatch_sync(racer, ^{
+				});
+				[cb release];
+				dispatch_release(s_done);
+				dispatch_release(c1_done);
+				dispatch_release(c2_done);
+			}
+		}
+		dispatch_release(racer);
+		check(lost == 0 && dup == 0 && !on_submit,
+		      "no await is lost or run twice next to -commit");
+	}
+}
+
+static void vis_reset_stub(const uint64_t *vals, unsigned count)
+{
+	stub_q_begins = stub_q_ends = stub_q_results = 0;
+	stub_draw_idx = 0;
+	stub_draw_count = count;
+	for (unsigned i = 0; i < count && i < 64; i++) {
+		stub_draw_samples[i] = vals[i];
+	}
+	stub_fail_begin = NO;
+	stub_fail_result = NO;
+	stub_watch_ptr = NULL;
+	stub_val_at_dispatch = 0;
+	stub_saw_dispatch = NO;
+}
+
+static MTLRenderPassDescriptor *vis_pass(id<MTLTexture> rt, id<MTLBuffer> vis, NSUInteger type)
+{
+	MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+
+	rp.colorAttachments[0].texture = rt;
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	rp.visibilityResultBuffer = vis;
+	if (type != 0) {
+		SEL setType = sel_registerName("setVisibilityResultType:");
+		if ([rp respondsToSelector:setType]) {
+			((void (*)(id, SEL, NSUInteger))objc_msgSend)(rp, setType, type);
+		}
+	}
+	return rp;
+}
+
+static void vis_draw(id<MTLRenderCommandEncoder> e, id<MTLTexture> src)
+{
+	float color[4] = {1, 1, 1, 1};
+
+	[e setRenderPipelineState:shade];
+	[e setFragmentBytes:color length:sizeof(color) atIndex:0];
+	[e setFragmentTexture:src atIndex:0];
+	[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+}
+
+/* Driver occlusion query logic: sharing, drawless places, same place twice, accumulate,
+ * ordering before compute, refusals, release, zero cost when unused, error handling. */
+static void check_visible(void)
+{
+	static const uint64_t SENTINEL = 0xaaaaaaaaaaaaaaaaULL;
+	MTLTextureDescriptor *td =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+							       width:WIDTH
+							      height:HEIGHT
+							   mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> rt = [[device newTextureWithDescriptor:td] autorelease];
+	id<MTLTexture> src = [[device newTextureWithDescriptor:td] autorelease];
+	id<MTLBuffer> vis = [[device newBufferWithLength:64 options:0] autorelease];
+	uint64_t *v = (uint64_t *)vis.contents;
+
+	/* 1. Sharing: three neighbouring draws of same pass/buffer/offset/mode share one query */
+	{
+		const uint64_t s[] = {10, 20, 30};
+		vis_reset_stub(s, 3);
+		memset(v, 0xaa, 64);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e =
+		    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		vis_draw(e, src);
+		vis_draw(e, src);
+		vis_draw(e, src);
+		[e endEncoding];
+		[cb commit];
+		check(done(cb) && stub_q_begins == 1 && stub_q_ends == 1 && stub_q_results == 1 &&
+			  stub_q_live == 0 && v[0] == 60 && v[1] == SENTINEL,
+		      "neighbouring draws of same pass/buffer/offset/mode share one query");
+	}
+
+	/* 2. Split on different offset, mode, disabled, and same offset revisited */
+	{
+		const uint64_t s[] = {100, 50, 77, 42, 25};
+		vis_reset_stub(s, 5);
+		memset(v, 0xaa, 64);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e =
+		    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		vis_draw(e, src);
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:16];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+		vis_draw(e, src); /* uncounted */
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		vis_draw(e, src); /* adds 25 to offset 0 */
+		[e endEncoding];
+		[cb commit];
+		check(done(cb) && stub_q_begins == 4 && stub_q_ends == 4 && stub_q_results == 4 &&
+			  stub_q_live == 0 && v[0] == 175 && v[1] == 77 && v[2] == 1 &&
+			  v[3] == SENTINEL,
+		      "query splits on offset, mode, disabled, and same place adds");
+	}
+
+	/* 3. Named places without a draw (mixed with draws, and a pass with no draws at all) */
+	{
+		const uint64_t s[] = {12};
+		vis_reset_stub(s, 1);
+		memset(v, 0xaa, 64);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e =
+		    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
+		[e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:16];
+		[e endEncoding];
+		[cb commit];
+		check(done(cb) && stub_q_begins == 1 && v[0] == 12 && v[1] == 0 && v[2] == 0 &&
+			  v[3] == SENTINEL,
+		      "named places without a draw become 0; unnamed keep their bytes");
+
+		vis_reset_stub(NULL, 0);
+		memset(v, 0xaa, 64);
+		cb = [queue commandBuffer];
+		e = [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		[e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:56];
+		[e endEncoding];
+		[cb commit];
+		check(done(cb) && stub_q_begins == 0 && v[0] == 0 && v[7] == 0 && v[1] == SENTINEL,
+		      "pass with named places and no draw writes zeros with no query");
+	}
+
+	/* 4. Accumulate (MTLVisibilityResultTypeAccumulate = 1) */
+	{
+		const uint64_t s[] = {50, 50, 50};
+		vis_reset_stub(s, 3);
+		v[0] = 10;
+		v[1] = 10;
+		v[2] = 0;
+		v[3] = 2;
+		v[4] = 5;
+		v[5] = SENTINEL;
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e =
+		    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 1)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
+		[e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:16];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:24];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:32];
+		[e endEncoding];
+		[cb commit];
+		check(done(cb) && v[0] == 60 && v[1] == 10 && v[2] == 1 && v[3] == 3 && v[4] == 5 &&
+			  v[5] == SENTINEL,
+		      "accumulate adds counts, ORs booleans, preserves drawless and unnamed");
+	}
+
+	/* 5. Pass results are written BEFORE a compute pass in the same command buffer */
+	{
+		const uint64_t s[] = {123};
+		vis_reset_stub(s, 1);
+		memset(v, 0xaa, 64);
+		stub_watch_ptr = v;
+		id<MTLBuffer> out = buffer(0);
+		id<MTLBuffer> in = buffer(1);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e =
+		    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		vis_draw(e, src);
+		[e endEncoding];
+		encode_add(cb, out, in, nil);
+		[cb commit];
+		check(done(cb) && stub_saw_dispatch && stub_val_at_dispatch == 123,
+		      "pass results are written before a later compute dispatch runs");
+	}
+
+	/* 6. Refusals: unaligned, out-of-bounds, overflow, bad mode, missing buffer */
+	{
+		const uint64_t s[] = {99};
+		vis_reset_stub(s, 1);
+		memset(v, 0xaa, 64);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e =
+		    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:4];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:64];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:60];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:~(NSUInteger)7];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:(MTLVisibilityResultMode)3 offset:0];
+		vis_draw(e, src);
+		[e endEncoding];
+		[cb commit];
+		BOOL untouched = YES;
+		for (int i = 0; i < 8; i++) {
+			untouched = untouched && v[i] == SENTINEL;
+		}
+		check(done(cb) && stub_q_begins == 0 && untouched,
+		      "unaligned, OOB, overflow and unknown mode are refused and touch nothing");
+
+		vis_reset_stub(s, 1);
+		cb = [queue commandBuffer];
+		e = [cb renderCommandEncoderWithDescriptor:vis_pass(rt, nil, 0)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+		[e setVisibilityResultMode:MTLVisibilityResultModeBoolean offset:0];
+		vis_draw(e, src);
+		[e endEncoding];
+		[cb commit];
+		check(done(cb) && stub_q_begins == 0,
+		      "mode without buffer is refused; disabled without buffer is fine");
+	}
+
+	/* 7. Retain/release: work retains the buffer across commit, and releases it after */
+	{
+		const uint64_t s[] = {7};
+		vis_reset_stub(s, 1);
+		id<MTLBuffer> owned = [device newBufferWithLength:64 options:0];
+		NSUInteger rc_before = [owned retainCount];
+		NSUInteger rc_encoded = 0;
+		@autoreleasepool {
+			id<MTLCommandBuffer> cb = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> e =
+			    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, owned, 0)];
+			[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+			vis_draw(e, src);
+			[e endEncoding];
+			rc_encoded = [owned retainCount];
+			[cb commit];
+			(void)done(cb);
+		}
+		NSUInteger rc_after = [owned retainCount];
+		/* Dropped (uncommitted) command buffer also releases the buffer */
+		@autoreleasepool {
+			id<MTLCommandBuffer> dropped = [queue commandBuffer];
+			id<MTLRenderCommandEncoder> e =
+			    [dropped renderCommandEncoderWithDescriptor:vis_pass(rt, owned, 0)];
+			[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+			vis_draw(e, src);
+			[e endEncoding];
+		}
+		NSUInteger rc_dropped = [owned retainCount];
+		check(rc_encoded > rc_before && rc_after == rc_before && rc_dropped == rc_before &&
+			  *(uint64_t *)owned.contents == 7,
+		      "visibilityResultBuffer is retained by recorded work and released after");
+		[owned release];
+	}
+
+	/* 8. Unused path pays nothing */
+	{
+		vis_reset_stub(NULL, 0);
+		memset(v, 0xaa, 64);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e =
+		    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+		vis_draw(e, src);
+		[e endEncoding];
+		[cb commit];
+		check(done(cb) && stub_q_begins == 0 && v[0] == SENTINEL,
+		      "pass that never calls setVisibilityResultMode pays nothing");
+	}
+
+	/* 9. Failure handling: query_begin NULL and query_result -1 never crash or leak */
+	{
+		const uint64_t s[] = {11, 22};
+		vis_reset_stub(s, 2);
+		stub_fail_begin = YES;
+		memset(v, 0xaa, 64);
+		id<MTLCommandBuffer> cb = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> e =
+		    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		vis_draw(e, src);
+		[e endEncoding];
+		[cb commit];
+		check(done(cb) && stub_q_live == 0 && v[0] == 0,
+		      "query_begin failure does not crash and writes 0");
+
+		vis_reset_stub(s, 2);
+		stub_fail_result = YES;
+		memset(v, 0xaa, 64);
+		cb = [queue commandBuffer];
+		e = [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+		vis_draw(e, src);
+		[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8];
+		vis_draw(e, src);
+		[e endEncoding];
+		[cb commit];
+		check(done(cb) && stub_q_results == 2 && stub_q_live == 0,
+		      "query_result failure still frees every query of the pass");
+	}
+}
+
+/* Older library without rwa_query_* or WindowServer: ignored cleanly, zero queries. */
+static void check_visible_ignored(void)
+{
+	static const uint64_t SENTINEL = 0xaaaaaaaaaaaaaaaaULL;
+	MTLTextureDescriptor *td =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+							       width:WIDTH
+							      height:HEIGHT
+							   mipmapped:NO];
+	td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> rt = [[device newTextureWithDescriptor:td] autorelease];
+	id<MTLTexture> src = [[device newTextureWithDescriptor:td] autorelease];
+	id<MTLBuffer> vis = [[device newBufferWithLength:64 options:0] autorelease];
+	uint64_t *v = (uint64_t *)vis.contents;
+	const uint64_t s[] = {99};
+
+	vis_reset_stub(s, 1);
+	memset(v, 0xaa, 64);
+	id<MTLCommandBuffer> cb = [queue commandBuffer];
+	id<MTLRenderCommandEncoder> e =
+	    [cb renderCommandEncoderWithDescriptor:vis_pass(rt, vis, 0)];
+	[e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+	vis_draw(e, src);
+	[e endEncoding];
+	[cb commit];
+	check(done(cb) && stub_q_begins == 0 && v[0] == SENTINEL,
+	      "ignored cleanly with zero queries and buffer untouched");
+}
+
 int main(int argc, char **argv)
 {
 	static const char *const services[] = {
@@ -1346,7 +2512,7 @@ int main(int argc, char **argv)
 	if (argc < 3) {
 		return 2;
 	}
-	if (strcmp(argv[2], "early") == 0) {
+	if (strcmp(argv[2], "early") == 0 || strcmp(argv[2], "visible_ws") == 0) {
 		setprogname("WindowServer"); /* the only program the argument is for */
 	}
 	@autoreleasepool {
@@ -1401,6 +2567,15 @@ int main(int argc, char **argv)
 			check_commit();
 		} else if (strcmp(argv[2], "gpuout") == 0) {
 			check_gpuout();
+		} else if (strcmp(argv[2], "order") == 0) {
+			check_order();
+		} else if (strcmp(argv[2], "await") == 0) {
+			check_await();
+		} else if (strcmp(argv[2], "visible") == 0) {
+			check_visible();
+		} else if (strcmp(argv[2], "visible_old") == 0 ||
+			   strcmp(argv[2], "visible_ws") == 0) {
+			check_visible_ignored();
 		} else if (strcmp(argv[2], "random") == 0 && argc == 5) {
 			check_random((unsigned)atoi(argv[3]), atoi(argv[4]));
 		} else {

@@ -24,7 +24,9 @@ case " $(sysctl -n kern.bootargs) " in
 *) exit 0 ;;
 esac
 
-T=$(mktemp -d /private/var/tmp/dtv-update.XXXXXX) || { say "no temporary directory"; exit 1; }
+TEMP=/private/var/tmp/dtv-update
+rm -rf "$TEMP".?????? # what a start left when the machine was shut down before its run.sh was over
+T=$(mktemp -d "$TEMP.XXXXXX") || { say "no temporary directory"; exit 1; }
 trap 'rm -rf "$T"' EXIT
 ioreg -a -r -d 1 -p IODeviceTree -n chosen > "$T/chosen.plist"
 plutil -extract '0.dtv,blob-update' raw -o "$T/update.b64" "$T/chosen.plist" > /dev/null 2>&1 ||

@@ -26,7 +26,8 @@
 #define HEIGHT 1080u
 #define ROW (WIDTH * 4u)
 #define SURFACE 7u
-#define TILES 96u
+#define TILES 128u /* a supertile of a frame, two tiles of 64 each way */
+#define COPY_TILES 288u
 
 static char why[512];
 static unsigned checks, failed;
@@ -199,8 +200,8 @@ static bool around(struct rect r, struct rect drawn)
 static bool around_copy(struct rect r, struct rect drawn)
 {
 	return r.x0 <= drawn.x0 && r.y0 <= drawn.y0 && r.x1 >= drawn.x1 && r.y1 >= drawn.y1 &&
-	       r.x0 + 3 * TILES > drawn.x0 && r.y0 + 3 * TILES > drawn.y0 &&
-	       r.x1 < drawn.x1 + 3 * TILES && r.y1 < drawn.y1 + 3 * TILES;
+	       r.x0 + COPY_TILES > drawn.x0 && r.y0 + COPY_TILES > drawn.y0 &&
+	       r.x1 < drawn.x1 + COPY_TILES && r.y1 < drawn.y1 + COPY_TILES;
 }
 
 static const struct rect all = {0, 0, WIDTH, HEIGHT};

@@ -1,0 +1,312 @@
+From 010803e87f0e34b30d0ec91d5afe58048a57b062 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 25 Dec 2026 23:45:19 -0400
+Subject: [PATCH] vm: macOS's own swap, as on a Mac, and what it does when it
+ is full (BCM2712, macOS route)
+
+The board's kernel is built for the embedded platform, where the compressed memory of the freezer
+alone goes to a file, 640 MiB of it at most.  Under macOS nothing was ever swapped: on a board of
+4 GiB, a program that touched 2 GiB stood still for ever, with every other one that asked for a
+page, and nothing was killed.
+
+The macOS variant takes a Mac's rules: the compressor swaps by default, to files of 1 GiB in
+/System/Volumes/VM, with a Mac's thresholds and reserve of free pages (a page on its way to the
+disk needs free pages itself), and a Mac's share for the file cache.  Eight files at most on 4 GiB,
+five on 8, three above: each takes as much of the compressor's submap, and this kernel has 48 GiB
+of address space for all.  The count of pages that may be compressed is eight times the memory, not
+once.  With swap the thrashing detector no longer asks jetsam to kill, and jetsam's rule that keeps
+the pages of the programs in use from the file cache is off.
+
+The first file is made ahead, 20 s after the start or as soon as the VM volume is there, and the
+next one while half a GiB is left: made at the first need, by a machine without a free page, it
+took half a minute.
+
+compressor_needs_to_swap() has a variable whose first value two jumps pass over.  No platform of
+Apple's has jetsam and a swap file together, so none meets it; here, what the register held said
+now and then that nothing was to be swapped, and the machine stood still for 10 to 40 s.  It is
+now set at the top.
+
+When no file can be added, the thread of memorystatus does what it does on a Mac, at most once
+every five seconds: the program that holds more than half of what is compressed is killed, or the
+one that asked for it is suspended and macOS puts up its dialog (no_paging_space_action()).
+
+vm_compressor=32 on the boot line gives the former behaviour back.  Nothing changes in the tvOS
+build.
+---
+ bsd/kern/kern_memorystatus.c                  | 24 +++++++++++++++-
+ bsd/kern/kern_memorystatus_policy.c           | 22 +++++++++++++++
+ osfmk/vm/vm_compressor.c                      | 28 +++++++++++++++++--
+ osfmk/vm/vm_compressor_backing_store.c        | 28 +++++++++++++++++++
+ .../vm/vm_compressor_backing_store_internal.h |  4 +--
+ osfmk/vm/vm_pageout.c                         |  9 +++---
+ 6 files changed, 106 insertions(+), 9 deletions(-)
+
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index 6f8a417..839c485 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -1157,6 +1157,13 @@ TUNABLE(bool, jetsam_kill_on_low_swap, "jetsam_kill_on_low_swap", false);
+  */
+ TUNABLE_WRITEABLE(bool, fast_jetsam_enabled, "fast_jetsam_enabled", true);
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* As without jetsam, below: a Mac's action when its swap is full. */
++_Atomic uint64_t last_no_space_action_ts = 0;
++TUNABLE(uint64_t, no_paging_space_action_throttle_delay_ns,
++    "no_paging_space_throttle_delay_ns", 5 * NSEC_PER_SEC);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ #else /* !CONFIG_JETSAM */
+ 
+ /*
+@@ -4125,6 +4132,21 @@ memorystatus_respond_to_swap_exhaustion(void)
+ 	if (jetsam_kill_on_low_swap) {
+ 		memorystatus_thread_wake();
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	else {
++		/* a Mac's action (memorystatus_pick_action()), at most once every five seconds */
++		uint64_t now = mach_absolute_time();
++		uint64_t last_action_ts = os_atomic_load(&last_no_space_action_ts, relaxed);
++		uint64_t since_ns = 0;
++
++		if (now >= last_action_ts) {
++			absolutetime_to_nanoseconds(now - last_action_ts, &since_ns);
++		}
++		if (since_ns > no_paging_space_action_throttle_delay_ns) {
++			memorystatus_thread_wake();
++		}
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #else /* !CONFIG_JETSAM */
+ 	memorystatus_respond_to_compressor_exhaustion();
+ #endif /* CONFIG_JETSAM */
+@@ -4823,7 +4845,7 @@ memstat_do_priority_kill(jetsam_state_t state,
+ static bool
+ memstat_perform_no_paging_space_action(memorystatus_kill_cause_t cause)
+ {
+-#if !CONFIG_JETSAM
++#if !CONFIG_JETSAM || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	uint64_t now = mach_absolute_time();
+ 	os_atomic_store(&last_no_space_action_ts, now, relaxed);
+ 
+diff --git a/bsd/kern/kern_memorystatus_policy.c b/bsd/kern/kern_memorystatus_policy.c
+index 486a682..a3ed6fb 100644
+--- a/bsd/kern/kern_memorystatus_policy.c
++++ b/bsd/kern/kern_memorystatus_policy.c
+@@ -320,6 +320,28 @@ memorystatus_pick_action(jetsam_state_t state,
+ 	bool is_system_healthy = memstat_check_system_health(&status);
+ 
+ #if CONFIG_JETSAM
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * macOS's swap is full, or no file can be added to it.  As on a Mac, which has no jetsam:
++	 * once every five seconds at most, the program that holds more than half of what is
++	 * compressed is killed, or the one that asked for it is suspended and macOS puts up its
++	 * dialog (no_paging_space_action()).  Without this nothing is ever freed, and every program
++	 * that touches a new page waits for ever.
++	 */
++	if (!memorystatus_swap_all_apps && (status.msh_swap_exhausted || status.msh_swap_low_on_space)) {
++		uint64_t now = mach_absolute_time();
++		uint64_t last_action_ts = os_atomic_load(&last_no_space_action_ts, relaxed);
++		uint64_t since_ns = 0;
++
++		if (now >= last_action_ts) {
++			absolutetime_to_nanoseconds(now - last_action_ts, &since_ns);
++		}
++		if (since_ns > no_paging_space_action_throttle_delay_ns) {
++			*kill_cause = kMemorystatusKilledLowSwap;
++			return MEMORYSTATUS_NO_PAGING_SPACE;
++		}
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (status.msh_available_pages_below_soft || !is_system_healthy) {
+ 		/*
+ 		 * If swap is enabled, first check if we're running low or are out of swap space.
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index bc1e4c3..04d505d 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -880,7 +880,10 @@ vm_compressor_set_size(void)
+ 		compressor_pool_size = max_mem;
+ 	}
+ 
+-#if XNU_TARGET_OS_WATCH
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* how many pages may be compressed, swapped ones included: at 1, one RAM's worth of them is « full » */
++	compressor_pool_multiplier = 8;
++#elif XNU_TARGET_OS_WATCH
+ 	compressor_pool_multiplier = 2;
+ #elif XNU_TARGET_OS_IOS
+ 	if (max_mem <= (2ULL * 1024ULL * 1024ULL * 1024ULL)) {
+@@ -1101,7 +1104,7 @@ vm_compressor_init(void)
+ 
+ 	assert((C_SEGMENTS_PER_PAGE * sizeof(union c_segu)) == PAGE_SIZE);
+ 
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	vm_compressor_minorcompact_threshold_divisor = 20;
+ 	vm_compressor_majorcompact_threshold_divisor = 30;
+ 	vm_compressor_unthrottle_threshold_divisor = 40;
+@@ -2858,6 +2861,14 @@ static bool
+ compressor_needs_to_swap()
+ {
+ 	bool should_swap = false;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * Here, and not where it is computed below: with jetsam and a swap file together, which no
++	 * platform of Apple's has, the two jumps to check_if_low_space passed over its first value,
++	 * and what the register held said now and then that nothing was to be swapped.
++	 */
++	bool compressor_is_thrashing = false;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (vm_compressor_swapout_is_ripe()) {
+ 		should_swap = true;
+ 		goto check_if_low_space;
+@@ -2876,7 +2887,15 @@ compressor_needs_to_swap()
+ 	 */
+ #else /* (XNU_TARGET_OS_OSX && __arm64__) */
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* with a swap file, as on a Mac: what this looks for is a reason to swap, not to kill programs */
++	if (VM_CONFIG_SWAP_IS_ACTIVE) {
++		goto check_if_low_space;
++	}
++	compressor_is_thrashing = vm_compressor_is_thrashing();
++#else
+ 	bool compressor_is_thrashing = vm_compressor_is_thrashing();
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	if (compressor_is_thrashing) {
+ 		should_swap = true;
+ 		vmcs_stats.thrashing_detected++;
+@@ -2926,6 +2945,11 @@ check_if_low_space:
+ 			memorystatus_respond_to_swap_exhaustion();
+ 		}
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (should_swap && VM_CONFIG_SWAP_IS_ACTIVE && !memorystatus_swap_all_apps && vm_swap_low_on_space()) {
++		memorystatus_respond_to_swap_exhaustion();
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #else /* CONFIG_JETSAM */
+ 	if (should_swap && vm_swap_low_on_space()) {
+ 		memorystatus_respond_to_swap_exhaustion();
+diff --git a/osfmk/vm/vm_compressor_backing_store.c b/osfmk/vm/vm_compressor_backing_store.c
+index 96f36cc..66649ae 100644
+--- a/osfmk/vm/vm_compressor_backing_store.c
++++ b/osfmk/vm/vm_compressor_backing_store.c
+@@ -448,6 +448,20 @@ void
+ vm_compressor_swap_init_swap_file_limit(void)
+ {
+ 	vm_num_swap_files_config = VM_MAX_SWAP_FILE_NUM;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/*
++	 * Files of 1 GiB, as on a Mac.  Each takes as much of the compressor's
++	 * submap (vm_compressor_set_size()), and this kernel has 48 GiB of address
++	 * space for that, the physical aperture and the 16 GiB of zones.
++	 */
++	if (max_mem <= (4ULL << 30)) {
++		vm_num_swap_files_config = 8;
++	} else if (max_mem <= (8ULL << 30)) {
++		vm_num_swap_files_config = 5;
++	} else {
++		vm_num_swap_files_config = 3;
++	}
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ #if CONFIG_JETSAM
+ 	if (memorystatus_swap_all_apps) {
+ 		if (vm_swap_volume_capacity == 0) {
+@@ -547,6 +561,10 @@ vm_compressor_swap_init(void)
+ 
+ 	compressed_swap_chunk_size = c_seg_bufsize;
+ 	vm_swapfile_hiwater_segs = (MIN_SWAP_FILE_SIZE / compressed_swap_chunk_size);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* the next file is made while half a GiB is left of the last one: on a busy USB disk it takes seconds */
++	vm_swapfile_hiwater_segs *= 2;
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	swapfile_reclaim_threshold_segs = ((17 * (MAX_SWAP_FILE_SIZE / compressed_swap_chunk_size)) / 10);
+ 	swapfile_reclam_minimum_segs = ((13 * (MAX_SWAP_FILE_SIZE / compressed_swap_chunk_size)) / 10);
+ 
+@@ -878,6 +896,16 @@ vm_swapfile_create_thread_continue(__unused void *arg, __unused wait_result_t wr
+ 		thread_wakeup((event_t)&compressor_store_stop_compaction);
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (vm_num_swap_files == 0) {
++		/*
++		 * The first file is made ahead, once the VM volume is mounted, as a Mac has one from
++		 * its start: made at the first need, by a machine that has no memory left and reads
++		 * its programs again and again, it took half a minute.
++		 */
++		assert_wait_timeout((event_t)&vm_swapfile_create_needed, THREAD_UNINT, 20, NSEC_PER_SEC);
++	} else
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 	assert_wait((event_t)&vm_swapfile_create_needed, THREAD_UNINT);
+ 
+ 	lck_mtx_unlock(&vm_swap_data_lock);
+diff --git a/osfmk/vm/vm_compressor_backing_store_internal.h b/osfmk/vm/vm_compressor_backing_store_internal.h
+index 37db824..bb39d4f 100644
+--- a/osfmk/vm/vm_compressor_backing_store_internal.h
++++ b/osfmk/vm/vm_compressor_backing_store_internal.h
+@@ -43,7 +43,7 @@
+ #include <vm/vm_pageout_xnu.h>
+ #include <vm/vm_compressor_backing_store_xnu.h>
+ 
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
+ #define MIN_SWAP_FILE_SIZE              (64 * 1024 * 1024ULL)
+ 
+@@ -57,7 +57,7 @@
+ 
+ #endif /* !XNU_TARGET_OS_OSX */
+ 
+-#if defined(XNU_TARGET_OS_OSX)
++#if defined(XNU_TARGET_OS_OSX) || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define SWAP_VOLUME_NAME        "/System/Volumes"
+ #define SWAP_FILE_NAME          SWAP_VOLUME_NAME "/VM/swapfile"
+ #else
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index c082d1a..37929a5 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -262,7 +262,7 @@ TUNABLE_DEV_WRITEABLE(unsigned int, vm_page_max_speculative_age_q, "vm_page_max_
+ #endif /* !XNU_TARGET_OS_OSX */
+ #endif  /* VM_PAGE_FREE_MIN */
+ 
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX && !defined(DARWIN_TV_KEXT_ABI_MACOSX) /* a Mac's: a page written to the swap file needs free pages on its way */
+ #define VM_PAGE_FREE_RESERVED_LIMIT     100
+ #define VM_PAGE_FREE_MIN_LIMIT          1500
+ #define VM_PAGE_FREE_TARGET_LIMIT       2000
+@@ -344,7 +344,7 @@ struct vm_pageout_debug vm_pageout_debug;
+ struct vm_pageout_vminfo vm_pageout_vminfo;
+ struct vm_pageout_state  vm_pageout_state;
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define VM_COMPRESSOR_CONFIG_DEFAULT VM_PAGER_COMPRESSOR_WITH_SWAP
+ #elif CONFIG_FREEZE
+ #define VM_COMPRESSOR_CONFIG_DEFAULT VM_PAGER_FREEZER_WITH_SWAP
+@@ -3129,7 +3129,8 @@ vps_choose_victim_page(vm_page_t *victim_page, int *anons_grabbed, boolean_t *gr
+ 	}
+ 	*grab_anonymous = (vm_page_anonymous_count > vm_page_anonymous_min);
+ 
+-#if CONFIG_JETSAM
++#if CONFIG_JETSAM && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	/* (not with macOS's swap: the pages of the programs in use were read again and again) */
+ 	/* If the file-backed pool has accumulated
+ 	 * significantly more pages than the jetsam
+ 	 * threshold, prefer to reclaim those
+@@ -5835,7 +5836,7 @@ vm_pageout(void)
+ 
+ 	vm_pageout_state.vm_memory_pressure = 0;
+ 	vm_pageout_state.vm_page_filecache_min = 0;
+-#if CONFIG_JETSAM
++#if CONFIG_JETSAM && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	vm_pageout_state.vm_page_filecache_min_divisor = 70;
+ 	vm_pageout_state.vm_page_xpmapped_min_divisor = 40;
+ #else
+-- 
+2.52.0
+

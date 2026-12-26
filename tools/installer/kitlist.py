@@ -152,6 +152,7 @@ FILES = (
     Item(
         f"{_LIBEXEC}/rest-services.sh", REPOSITORY, f"{_UPDATE}/rest-services.sh", TEXT, MIT, True
     ),
+    Item(f"{_LIBEXEC}/network-time.sh", REPOSITORY, f"{_UPDATE}/network-time.sh", TEXT, MIT, True),
     Item(f"{_LIBEXEC}/firstboot.sh", REPOSITORY, "configs/installer/firstboot.sh", TEXT, MIT, True),
     Item(
         f"{_DAEMONS}/org.darwin-pi5.firstboot.plist",
@@ -179,6 +180,7 @@ FILES = (
         for path in (
             "configs/macos-27/profiles/daily.conf",
             "configs/macos-27/profiles/minimal.conf",
+            "configs/macos-27/profiles/strict.conf",
             "configs/macos-27/lab/loginwindow.plist",
             "configs/macos-27/lab/prefs/Library/Preferences/com.apple.PowerManagement.plist",
             "configs/macos-27/lab/prefs/Library/Preferences/com.apple.screensaver.plist",

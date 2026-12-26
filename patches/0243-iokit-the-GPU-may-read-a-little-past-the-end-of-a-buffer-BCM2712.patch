@@ -1,0 +1,102 @@
+From b6134c999fbe1699a15092f64270d0ae86fbb4f6 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Fri, 25 Dec 2026 23:45:19 -0400
+Subject: [PATCH] iokit: the GPU may read a little past the end of a buffer
+ (BCM2712)
+
+The V3D reads the word after the last one that a job takes from a uniform stream, and its copy unit
+64 bytes ahead.  A buffer used to its last byte had behind it no page, and the job failed, or the
+next buffer.  One more page is mapped behind each buffer, the scratch page, to read only: a job
+that writes there now fails, where it wrote into its neighbour.  The page is cleared again at a
+reset, so that what is read there is 0 as on Apple's GPUs.
+
+Found by Jeff Geerling (Pectin's pull request 53, MIT); the code is ours.
+---
+ iokit/Kernel/arm/dtv_v3d_hw.c | 28 ++++++++++++++++++++--------
+ 1 file changed, 20 insertions(+), 8 deletions(-)
+
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.c b/iokit/Kernel/arm/dtv_v3d_hw.c
+index e614f88..1d251f5 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.c
++++ b/iokit/Kernel/arm/dtv_v3d_hw.c
+@@ -1040,10 +1040,10 @@ dtv_v3d_hw_stop(struct dtv_v3d_hw *hw)
+ 		if (hw->overflow[i].mapped && hw->pt.virt != NULL) {
+ 			uint32_t start = hw->overflow[i].gpu_offset >> DTV_V3D_PAGE_SHIFT;
+ 			uint32_t *pt = (uint32_t *)hw->pt.virt;
+-			for (uint32_t p = 0u; p < DTV_V3D_OVERFLOW_PAGES; p++) {
++			for (uint32_t p = 0u; p <= DTV_V3D_OVERFLOW_PAGES; p++) {
+ 				pt[start + p] = 0u;
+ 			}
+-			dtv_v3d_va_free(hw, start, DTV_V3D_OVERFLOW_PAGES);
++			dtv_v3d_va_free(hw, start, DTV_V3D_OVERFLOW_PAGES + 1u);
+ 			hw->overflow[i].mapped = false;
+ 		}
+ 		if (hw->overflow[i].mem.virt != NULL || hw->overflow[i].mem.opaque != NULL) {
+@@ -1088,7 +1088,7 @@ dtv_v3d_hw_map_bo(struct dtv_v3d_hw *hw, const uint32_t *pfns, uint32_t npages,
+ 		}
+ 	}
+ 
+-	rc = dtv_v3d_va_alloc(hw, npages, &start_page);
++	rc = dtv_v3d_va_alloc(hw, npages + 1u, &start_page);
+ 	if (rc != DTV_V3D_OK) {
+ 		return rc;
+ 	}
+@@ -1101,13 +1101,20 @@ dtv_v3d_hw_map_bo(struct dtv_v3d_hw *hw, const uint32_t *pfns, uint32_t npages,
+ 	for (uint32_t i = 0u; i < npages; i++) {
+ 		pt[start_page + i] = pfns[i] | DTV_V3D_PTE_VALID | DTV_V3D_PTE_WRITEABLE;
+ 	}
++	/*
++	 * One more page behind the BO, the scratch page, to read only.  The GPU reads a little past
++	 * what a job uses, the next word of a uniform stream or 64 bytes in the TFU: behind a BO used
++	 * to its last byte the job met no page and failed.  A write there fails the job, where it
++	 * went into the next BO.  (Found by Jeff Geerling, Pectin's pull request 53, MIT.)
++	 */
++	pt[start_page + npages] = (uint32_t)(hw->scratch.phys >> DTV_V3D_PAGE_SHIFT) | DTV_V3D_PTE_VALID;
+ 
+ 	rc = dtv_v3d_flush_after_map(hw);
+ 	if (rc != DTV_V3D_OK) {
+-		for (uint32_t i = 0u; i < npages; i++) {
++		for (uint32_t i = 0u; i <= npages; i++) {
+ 			pt[start_page + i] = 0u;
+ 		}
+-		dtv_v3d_va_free(hw, start_page, npages);
++		dtv_v3d_va_free(hw, start_page, npages + 1u);
+ 		return rc;
+ 	}
+ 
+@@ -1129,17 +1136,17 @@ dtv_v3d_hw_unmap_bo(struct dtv_v3d_hw *hw, uint32_t gpu_offset, uint32_t npages)
+ 
+ 	start_page = gpu_offset >> DTV_V3D_PAGE_SHIFT;
+ 	if (start_page == 0u || start_page >= DTV_V3D_PT_ENTRIES ||
+-	    npages > DTV_V3D_PT_ENTRIES - start_page) {
++	    npages >= DTV_V3D_PT_ENTRIES - start_page) {
+ 		return DTV_V3D_ERR_INVAL;
+ 	}
+ 
+ 	pt = (uint32_t *)hw->pt.virt;
+-	for (uint32_t i = 0u; i < npages; i++) {
++	for (uint32_t i = 0u; i <= npages; i++) { /* and the page behind it */
+ 		pt[start_page + i] = 0u;
+ 	}
+ 
+ 	rc = dtv_v3d_flush_after_map(hw);
+-	dtv_v3d_va_free(hw, start_page, npages);
++	dtv_v3d_va_free(hw, start_page, npages + 1u);
+ 	return rc;
+ }
+ 
+@@ -2195,6 +2202,11 @@ dtv_v3d_hw_reset(struct dtv_v3d_hw *hw)
+ 	core_wr(hw, DTV_V3D_CORE_L2TFLSTA, 0u);
+ 	core_wr(hw, DTV_V3D_CORE_L2TFLEND, ~0u);
+ 
++	/* The page behind every BO reads as zeroes again: the job that failed may have written there. */
++	if (hw->scratch.virt != NULL) {
++		memset(hw->scratch.virt, 0, DTV_V3D_PAGE_SIZE);
++	}
++
+ 	/* The MMU over the same page table, as dtv_v3d_mmu_init() programs it
+ 	 * (v3d_mmu_set_page_table). */
+ 	hub_wr(hw, DTV_V3D_MMU_PT_PA_BASE, (uint32_t)(hw->pt.phys >> DTV_V3D_PAGE_SHIFT));
+-- 
+2.52.0
+

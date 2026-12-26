@@ -36,6 +36,8 @@ sh "$HERE/quiet-services.sh" || bad=1
 if [ ! -e "$HERE/rest-services.asked" ]; then
 	if sh "$HERE/rest-services.sh" on; then touch "$HERE/rest-services.asked"; else bad=1; fi
 fi
+# the clock by a public server: Apple's is never asked, and the board forgets the time without power
+sh "$HERE/network-time.sh" || bad=1
 
 if [ "$bad" -ne 0 ]; then
 	say "something was refused: tried again at the next start"

@@ -146,6 +146,7 @@ def words(profile: str, **more: bool) -> set[str]:
 def test_the_boot_lines_fit_and_differ_as_the_lab_s_do(split: bool) -> None:
     everyday, strict = words("everyday", split=split), words("strict", split=split)
     assert "dtvapplesec=255" in strict - everyday
+    assert (PROFILES["everyday"].sip_off, PROFILES["strict"].sip_off) == (2, 0)
     lost = {word.split("=")[0] for word in everyday - strict}
     assert {"ipc_control_port_options", "dtvsbcheck"} <= lost
     # on one line, what only measures may have made room; nothing else goes

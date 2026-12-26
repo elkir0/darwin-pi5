@@ -41,6 +41,7 @@
 #ifdef __APPLE__
 #include <malloc/malloc.h>
 #include <sys/sysctl.h>
+#include "boot_args.h"
 #endif
 
 #include "air_metal.h"
@@ -314,6 +315,7 @@ struct rwa_device {
       unsigned drawn[4];
       uint64_t jobs;
    } bounds;
+   bool query_active;            /* an occlusion query from rwa_query_begin is open */
 };
 
 /*
@@ -2357,7 +2359,7 @@ boot_asks_for_software(void)
    char args[1024] = "";
    size_t size = sizeof(args) - 1;
    const char *at;
-   if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0)
+   if (dtv_boot_args(args, &size) != 0)
       return false;
    for (at = strstr(args, "dtvmetal_software="); at; at = strstr(at + 1, "dtvmetal_software="))
       if (at == args || at[-1] == ' ')
@@ -2381,7 +2383,7 @@ boot_asks_for_txf_clamp(void)
    char args[1024] = "";
    size_t size = sizeof(args) - 1;
    const char *at;
-   if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0)
+   if (dtv_boot_args(args, &size) != 0)
       return false;
    for (at = strstr(args, "dtvmetal_txfclamp="); at; at = strstr(at + 1, "dtvmetal_txfclamp="))
       if (at == args || at[-1] == ' ')
@@ -2402,7 +2404,7 @@ boot_asks_for_inline_config(void)
    char args[1024] = "";
    size_t size = sizeof(args) - 1;
    const char *at;
-   if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0)
+   if (dtv_boot_args(args, &size) != 0)
       return true;
    for (at = strstr(args, "dtvmetal_inline="); at; at = strstr(at + 1, "dtvmetal_inline="))
       if (at == args || at[-1] == ' ')
@@ -2468,7 +2470,7 @@ boot_asks_for_cache(void)
    char args[1024] = "";
    size_t size = sizeof(args) - 1;
    const char *at;
-   if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0)
+   if (dtv_boot_args(args, &size) != 0)
       return false;
    for (at = strstr(args, "dtvmetal_cache="); at; at = strstr(at + 1, "dtvmetal_cache="))
       if (at == args || at[-1] == ' ')
@@ -6318,6 +6320,84 @@ rwa_fence_destroy(struct rwa_fence *fence)
    free(fence);
 }
 
+/* Occlusion counter query (PIPE_QUERY_OCCLUSION_COUNTER), spanning draws across one job or
+ * several until rwa_query_end. */
+struct rwa_query {
+   struct rwa_device *device;
+   struct pipe_query *query;
+   bool ended;
+};
+
+struct rwa_query *
+rwa_query_begin(struct rwa_device *device, char *why, size_t why_size)
+{
+   if (!device || !device->pipe) {
+      say(why, why_size, "occlusion query without a device");
+      return NULL;
+   }
+   struct pipe_context *pipe = device->pipe;
+   if (!pipe->create_query || !pipe->begin_query || !pipe->end_query ||
+       !pipe->get_query_result || !pipe->destroy_query) {
+      say(why, why_size, "the GPU driver does not support occlusion queries");
+      return NULL;
+   }
+   struct rwa_query *q = calloc(1, sizeof(*q));
+   if (!q) {
+      say(why, why_size, "out of memory making an occlusion query");
+      return NULL;
+   }
+   q->device = device;
+   q->query = pipe->create_query(pipe, PIPE_QUERY_OCCLUSION_COUNTER, 0);
+   if (!q->query) {
+      say(why, why_size, "the GPU driver would not create an occlusion query");
+      free(q);
+      return NULL;
+   }
+   if (!pipe->begin_query(pipe, q->query)) {
+      say(why, why_size, "the GPU driver would not begin an occlusion query");
+      pipe->destroy_query(pipe, q->query);
+      free(q);
+      return NULL;
+   }
+   device->query_active = true;
+   return q;
+}
+
+void
+rwa_query_end(struct rwa_query *query)
+{
+   if (!query || query->ended)
+      return;
+   query->device->pipe->end_query(query->device->pipe, query->query);
+   query->ended = true;
+   query->device->query_active = false;
+}
+
+int
+rwa_query_result(struct rwa_query *query, uint64_t *samples, char *why, size_t why_size)
+{
+   if (!query) {
+      say(why, why_size, "a null occlusion query");
+      return -1;
+   }
+   struct rwa_device *device = query->device;
+   struct pipe_context *pipe = device->pipe;
+   if (!query->ended)
+      rwa_query_end(query);
+   bounds_forget(device);
+   union pipe_query_result res = { 0 };
+   bool ok = pipe->get_query_result(pipe, query->query, true, &res);
+   pipe->destroy_query(pipe, query->query);
+   free(query);
+   if (!ok) {
+      say(why, why_size, "the GPU did not return the occlusion query result");
+      return -1;
+   }
+   if (samples)
+      *samples = res.u64;
+   return 0;
+}
+
 /* What the shader calls a texture slot, in the words a Metal programmer wrote it in,
  * so that a refusal about a mismatch names both sides in one vocabulary.
  */
@@ -7646,8 +7726,8 @@ rwa_clear_pass_levels(struct rwa_texture *const *color, const unsigned *color_le
       w = MIN2(w, depth->shape.width);
       h = MIN2(h, depth->shape.height ? depth->shape.height : 1);
    }
-   struct pipe_framebuffer_state fb = { .width = w, .height = h,
-                                        .nr_cbufs = MIN2(color_count, 8u), .samples = 1 };
+   struct pipe_framebuffer_state fb = { .width = w, .height = h,   /* .samples 0: see rwa_render_draw */
+                                        .nr_cbufs = MIN2(color_count, 8u) };
    for (unsigned i = 0; i < fb.nr_cbufs; i++) {
       if (!color[i])
          continue;
@@ -10278,7 +10358,7 @@ config_switch(const char *name, const char *arg)
 #ifdef __APPLE__
    char args[1024] = "";
    size_t size = sizeof(args) - 1;
-   if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0)
+   if (dtv_boot_args(args, &size) == 0)
       return strstr(args, arg) != NULL;
 #endif
    return false;
@@ -11459,33 +11539,10 @@ blend_factor_from_metal(unsigned f, bool alpha_channel, unsigned *out, const cha
       say(why, why_size, "%s is %s, %s", what, blend_factor_name(f), no);
       return false;
    }
-   /*
-    * MTLBlendFactorSourceAlphaSaturated AS AN ALPHA FACTOR, and this is a narrow refusal
-    * over a narrow disagreement: for the three colour channels the factor is
-    * min(As, 1 - Ad) in Metal and in GL alike, and for the ALPHA channel GL defines it
-    * as 1. Both back ends implement GL's: softpipe's alpha cases are "multiply alpha by
-    * 1.0" and "NO-OP, leave blend_dest as-is" where its RGB cases compute the minimum
-    * (sp_quad_blend.c), and freedreno's own a2xx driver says it in a comment --
-    * "hardware doesn't support SRC_ALPHA_SATURATE for alpha, but it is equivalent to
-    * ONE" (fd2_blend.c), which is the GL reading stated as a property of Adreno
-    * hardware; a6xx passes the factor straight through with no fix-up at all
-    * (fd_blend_factor in freedreno_util.c, no special case in fd6_blend.cc).
-    *
-    * Apple's own enumeration carries no such exception and Metal writes one equation for
-    * all four channels. So the colour half is served -- the two readings agree on it --
-    * and the alpha half is refused by the field's name, because serving it would hand a
-    * Metal application GL's answer for a number the NEXT composite reads.
-    */
-   if (alpha_channel && f == 10 /* MTLBlendFactorSourceAlphaSaturated */) {
-      say(why, why_size, "%s is MTLBlendFactorSourceAlphaSaturated, and the two "
-                         "specifications disagree about what that means for the ALPHA "
-                         "channel: GL (and softpipe, sp_quad_blend.c) define the alpha "
-                         "factor as 1 where Metal's own equation gives min(As, 1 - Ad) "
-                         "for all four channels. It is served for the RGB factors, where "
-                         "they agree. Nothing on this device says which the Adreno's "
-                         "blender does", what);
-      return false;
-   }
+   /* Measured on Apple M4 (RGBA16Float, source and destination): MTLBlendFactorSourceAlphaSaturated
+    * gives min(As, 1 - Ad) for RGB and 1.0 for alpha, matching GL and
+    * PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE in both softpipe and v3d. */
+   (void)alpha_channel;
    *out = factor[f];
    return true;
 }
@@ -13266,15 +13323,13 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
     * description held by value in the framebuffer state (no create_surface, no reference to
     * give back): the texture, its format, level 0 and layer 0.
     */
-   /* pipe_framebuffer_state.samples is filled in although nothing here reads it: both
-    * drivers take the pass's sample count off the attachments instead
-    * (util_framebuffer_get_num_samples ignores this field whenever there is one), and a
-    * field left at zero that happens to mean "one sample" is a thing to be found out by
-    * the next driver rather than by this comment.
-    */
+   /* One sample is 0 here, as in Mesa's own state tracker, and not 1: v3d turns its four-sample
+    * mode on for any other number (v3d_get_job_for_fbo). With 1 every pass ran in it: tiles of a
+    * quarter of the area, four samples a pixel blended and stored, and an occlusion counter that
+    * gave four times the pixels, which is how it was found (m27-hw-275). */
    struct pipe_framebuffer_state fb = { .width = w, .height = h,
                                         .nr_cbufs = draw->color_count,
-                                        .samples = samples };
+                                        .samples = samples > 1 ? samples : 0 };
    for (unsigned i = 0; i < draw->color_count; i++) {
       fb.cbufs[i].texture = draw->color[i]->res;
       fb.cbufs[i].format = TEXFMT(draw->color[i]);
@@ -13602,7 +13657,7 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
          .index_bias = index_size ? draw->base_vertex : 0,
       };
       bool probing = (probe_flags() & 1) && probe_draws < 256;
-      struct pipe_query *probe_q = probing
+      struct pipe_query *probe_q = probing && !device->query_active
          ? pipe->create_query(pipe, PIPE_QUERY_OCCLUSION_COUNTER, 0) : NULL;
       struct pipe_query *probe_p = probing
          ? pipe->create_query(pipe, PIPE_QUERY_PRIMITIVES_GENERATED, 0) : NULL;

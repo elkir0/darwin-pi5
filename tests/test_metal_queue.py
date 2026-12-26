@@ -308,3 +308,36 @@ def test_a_write_back_that_takes_the_context(
     """An image the library does not read by itself is read with the context's lock."""
     env = {"TEST_NO_READING": "1", "DTV_FAKE_READS": "1"}
     passed(run(program, *mode, queue=queue, boot=FENCE, **env), 30 if mode[0] == "fence" else 3)
+
+
+@pytest.mark.parametrize(
+    ("queue", "boot"),
+    [
+        (0, "dtvmetal_async=0"),
+        (2, "dtvmetal_async=0"),
+        (0, "dtvmetal_async=2"),
+        (2, "dtvmetal_async=2"),
+        (2, "dtvmetal_async=2 dtvmetal_fence=1"),
+        (2, FENCE),
+    ],
+)
+def test_command_buffers_run_in_the_order_of_enqueue(
+    program: list[str], queue: int, boot: str
+) -> None:
+    """-enqueue order across commit permutations, threads, dropped buffers, mixes and waits."""
+    passed(run(program, "order", queue=queue, boot=boot), 14)
+
+
+@pytest.mark.parametrize(
+    ("queue", "boot"),
+    [
+        (0, "dtvmetal_async=0"),
+        (2, "dtvmetal_async=0"),
+        (2, "dtvmetal_async=2"),
+        (2, "dtvmetal_async=2 dtvmetal_fence=1"),
+        (2, FENCE),
+    ],
+)
+def test_swift_await_command_buffer(program: list[str], queue: int, boot: str) -> None:
+    """-__waitUntilScheduledAsync: and -__waitUntilCompletedAsync: after handlers, off submit."""
+    passed(run(program, "await", queue=queue, boot=boot), 10)

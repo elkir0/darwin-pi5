@@ -35,5 +35,5 @@ their hooks into Apple's binary do not.
 
 | Project | Read up to | On | To do |
 |---|---|---|---|
-| Pectin | `26e63d7` | 2026-12-24 | measure the ARM clock; page flip on the HVS; HDMI audio; hardware cursor; take its `d5fc79d` (the UART on its interrupt) as the Bluetooth driver ran on its board |
-| Project Malum | `8bb9bed` | 2026-12-24 | see whether our `en0` carries `IOPrimaryInterface`, and what our `/chosen` says in `effective-production-status-ap`; its `docs/WIFI_PERF.md` on the Bluetooth link's speed |
+| Pectin | `3fdec4b4` | 2026-12-25 | raw pointers in argument buffers (`3a504ca`); the Wi-Fi menu's facts (`3c1f566`, `ad853f4`, `a536429`, `bef523e`, `3fdec4b4`) before our first access point; measure the ARM clock; hardware cursor |
+| Project Malum | `9e7ee669` | 2026-12-25 | its NVMe commands, several at once (`2f70a82d`, `783248d9`, `5e0acfd2`); see whether our `en0` carries `IOPrimaryInterface`; its `docs/WIFI_PERF.md` on the Bluetooth link's speed |

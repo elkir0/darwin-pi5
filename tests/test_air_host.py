@@ -141,11 +141,11 @@ def test_air_host_blend_checks(llvm_as_bin: str, tmp_path: Path) -> None:
     out = res.stdout + res.stderr
     assert res.returncode == 0, out
     drawn = re.search(r"(\d+) cases drawn: \1 gave the arithmetic exactly, 0 did not", out)
-    assert drawn and int(drawn[1]) >= 25, out
+    assert drawn and int(drawn[1]) >= 28, out
     refused = re.search(
         r"(\d+) of \1 cases that must be refused were refused by name, 0 were not", out
     )
-    assert refused and int(refused[1]) >= 8, out
+    assert refused and int(refused[1]) >= 7, out
 
 
 def test_air_host_pixel_format_probes(llvm_as_bin: str, tmp_path: Path) -> None:

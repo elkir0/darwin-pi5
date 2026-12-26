@@ -437,3 +437,13 @@ def test_an_older_compiler_library(program: Path, library: Path, shaders: Path) 
     out, err = run(program, library, shaders, "missing", "rwa_module_reflect")
     assert "2 checks, 0 failed" in out
     assert err.count("libdtv-air.dylib has no rwa_module_reflect") == 1, err
+
+
+@needs_metal_driver
+@pytest.mark.parametrize("mode", ["archive", "archive-ws"])
+def test_fail_on_binary_archive_miss(
+    program: Path, library: Path, shaders: Path, mode: str
+) -> None:
+    """MTLPipelineOptionFailOnBinaryArchiveMiss: empty archive misses except for WindowServer."""
+    out, _ = run(program, library, shaders, mode)
+    assert "11 checks, 0 failed" in out

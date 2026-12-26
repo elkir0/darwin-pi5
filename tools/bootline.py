@@ -3,10 +3,11 @@
 The profiles live in ``configs/macos-27/profiles/NAME.conf``, one argument per line
 (``name=value`` or a bare word), ``#`` comments after the argument or on their own
 line, and at most one ``include NAME`` at the top, which expands the named profile
-before this one's own arguments. Order is kept. A duplicate name, in one file or
-across an include, is an error: the kernel's ``PE_parse_boot_argn`` keeps scanning
-after a ``name=value`` match (``pexpert/gen/bootargs.c``), so a duplicate would
-silently take the last value, and this tool refuses to write such a line.
+before this one's own arguments; ``without NAME``, under it, leaves out one of the
+included arguments (an absent name is an error). Order is kept. A duplicate name, in
+one file or across an include, is an error: the kernel's ``PE_parse_boot_argn`` keeps
+scanning after a ``name=value`` match (``pexpert/gen/bootargs.c``), so a duplicate
+would silently take the last value, and this tool refuses to write such a line.
 
     python -m tools.bootline render PROFILE [--set NAME=VALUE]... [--unset NAME]...
         [--append WORD]...
@@ -102,9 +103,10 @@ def _profile_path(name: str, profiles_dir: Path) -> Path:
     return path
 
 
-def parse_profile(text: str, source: str) -> tuple[str | None, list[Argument]]:
-    """Parse a profile's text: the optional include at the top, then the arguments."""
+def parse_profile(text: str, source: str) -> tuple[str | None, list[str], list[Argument]]:
+    """Parse a profile's text: the include at the top and what it leaves out, the arguments."""
     include: str | None = None
+    without: list[str] = []
     args: list[Argument] = []
     first_line: dict[str, int] = {}
     for number, raw in enumerate(text.splitlines(), 1):
@@ -120,6 +122,14 @@ def parse_profile(text: str, source: str) -> tuple[str | None, list[Argument]]:
                 raise BootlineError(f"{where}: include comes once, at the top")
             include = parts[1]
             continue
+        if line == "without" or line.startswith("without "):
+            parts = line.split()
+            if len(parts) != 2 or "=" in parts[1]:
+                raise BootlineError(f"{where}: malformed without line {line!r} (one name)")
+            if include is None or args:
+                raise BootlineError(f"{where}: without comes right under the include")
+            without.append(parts[1])
+            continue
         if len(line.split()) != 1:
             raise BootlineError(f"{where}: one argument per line: {line!r}")
         arg = parse_argument(line, where)
@@ -129,7 +139,7 @@ def parse_profile(text: str, source: str) -> tuple[str | None, list[Argument]]:
             )
         first_line[arg.name] = number
         args.append(arg)
-    return include, args
+    return include, without, args
 
 
 def load_profile(
@@ -143,13 +153,17 @@ def load_profile(
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise BootlineError(f"cannot read {path}: {error}") from error
-    include, args = parse_profile(text, str(path))
+    include, without, args = parse_profile(text, str(path))
     if include is None:
         return args
     try:
         base = load_profile(include, profiles_dir, (*_chain, name))
     except BootlineError as error:
         raise BootlineError(f"{path}: include {include!r}: {error}") from error
+    for left_out in without:
+        if left_out not in {arg.name for arg in base}:
+            raise BootlineError(f"{path}: without: {include!r} has no argument {left_out!r}")
+        base = [arg for arg in base if arg.name != left_out]
     combined = [*base, *args]
     seen: dict[str, str] = {}
     for arg in combined:

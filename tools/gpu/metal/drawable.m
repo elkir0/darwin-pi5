@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "air_library.h"
+#include "boot_args.h"
 #include "drawable.h"
 #include "import.h"
 
@@ -297,7 +298,7 @@ rwd_import_mode(void)
 	if (mode == 0) {
 		char args[1024] = "";
 		size_t size = sizeof(args) - 1;
-		const char *at = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 ? strstr(args, "dtvgpu_import=") : NULL;
+		const char *at = dtv_boot_args(args, &size) == 0 ? strstr(args, "dtvgpu_import=") : NULL;
 
 		mode = at != NULL && at[14] >= '2' && at[14] <= '9' ? (unsigned)(at[14] - '0') : 1;
 	}

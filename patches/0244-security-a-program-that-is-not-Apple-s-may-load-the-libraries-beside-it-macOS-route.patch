@@ -1,0 +1,120 @@
+From 9e81a6471a0953e40331b16bb1771ed2c15cdc9b Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 26 Dec 2026 00:09:12 -0400
+Subject: [PATCH] security: a program that is not Apple's may load the
+ libraries beside it (macOS route)
+
+dyld asks AMFI once, at the start of each program, what it may do for it
+(amfi_check_dyld_policy_self(), call 90).  Our stand-in gave no answer, which dyld takes for
+"nothing": every application that keeps its frameworks in its own bundle, so nearly all that are
+not Apple's, ended at once with "Library not loaded: @rpath/... (security policy does not allow @
+path expansion)".
+
+The stand-in now gives a Mac's answers, read on an M4 (macOS 27.4) from one program signed in ten
+ways: the hardened runtime, library validation, get-task-allow, the entitlement for the DYLD_
+variables, CS_RESTRICT.  A setuid program gets those of a restricted one.  Apple's programs and
+launchd get no answer, as before.  With Apple's own AMFI (dtvapplesec=8) this code is not in use.
+---
+ security/mac_dtv_amfi.c | 65 +++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/security/mac_dtv_amfi.c b/security/mac_dtv_amfi.c
+index 10f2f8a..6e98280 100644
+--- a/security/mac_dtv_amfi.c
++++ b/security/mac_dtv_amfi.c
+@@ -14,9 +14,17 @@
+  * uid 501 had no desktop.
+  *
+  * Under the profile: call 102 answers 0 with the error code 0 (every code matches every
+- * requirement), call 103 (a NULL argument) answers 0 and does nothing, every other call ENOPOLICY
+- * as before. Nothing is checked: the relaxation is a row of docs/security-debt.md. Without
+- * dtv_permissive=1 every call answers ENOPOLICY, as with no policy at all.
++ * requirement), call 103 (a NULL argument) answers 0 and does nothing, every other call but 90
++ * ENOPOLICY as before. Nothing is checked: the relaxation is a row of docs/security-debt.md.
++ * Without dtv_permissive=1 every call answers ENOPOLICY, as with no policy at all.
++ *
++ * Call 90 is dyld's, amfi_check_dyld_policy_self(): what it may do for the program it starts.
++ * Without an answer it allows nothing, and a program that keeps its libraries beside itself
++ * (@rpath, @executable_path), as nearly every one that is not Apple's does, ends there: « security
++ * policy does not allow @ path expansion ». This one relaxes nothing: the answers are those of a
++ * Mac, read on an M4 (macOS 27.4) from one program signed in ten ways (docs/facts.md). Apple's
++ * own programs keep what they had, no answer: they load by absolute paths, and the DYLD_
++ * variables stay closed to them.
+  *
+  * Empty outside the variant; modelled on the stand-in for "Quarantine" of patch 0115
+  * (security/mac_dtv_quarantine.c).
+@@ -27,6 +35,8 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/codesign.h>
+ #include <sys/errno.h>
+ #include <kern/startup.h>
+ #include <security/mac_internal.h>
+@@ -54,6 +64,53 @@ struct dtv_amfi_match_args {
+ #define DTV_AMFI_CALL_MATCH    102    /* check a code against a requirement */
+ #define DTV_AMFI_CALL_RELEASE  103    /* called with a NULL argument after the check */
+ 
++/* Call 90: {flags from dyld, where it wants its answer}, and the bits of the answer (AMFI_DYLD_OUTPUT_). */
++#define DTV_AMFI_CALL_DYLD     90
++#define DTV_AMFI_DYLD_RESTRICTED  0x140ULL   /* no @path, no DYLD_ variable */
++#define DTV_AMFI_DYLD_RUNTIME     0x1c1ULL   /* the hardened runtime: @path (0x1), no variable */
++#define DTV_AMFI_DYLD_VARIABLES   0x012ULL   /* DYLD_ variables: the paths, and what prints */
++#define DTV_AMFI_DYLD_DEBUG       0x01aULL   /* with get-task-allow */
++#define DTV_AMFI_DYLD_LV          0x020ULL   /* a library that validation refuses is left out */
++#define DTV_AMFI_DYLD_ORDINARY    0x1dfULL
++
++extern boolean_t IOCurrentTaskHasEntitlement(const char *entitlement);
++
++static int
++dtv_amfi_dyld_policy(struct proc *p, user_addr_t arg)
++{
++	uint64_t cs = proc_getcsflags(p);
++	uint64_t words[2];
++	uint64_t allowed;
++	unsigned int category = CS_VALIDATION_CATEGORY_INVALID;
++	int error;
++
++	if (proc_pid(p) == 1 || (cs & CS_PLATFORM_BINARY) ||
++	    (csproc_get_validation_category(p, &category) == 0 &&
++	    category == CS_VALIDATION_CATEGORY_PLATFORM)) {
++		return ENOPOLICY;
++	}
++	if (proc_issetugid(p) || (cs & CS_RESTRICT)) {
++		allowed = DTV_AMFI_DYLD_RESTRICTED;
++	} else if (cs & CS_RUNTIME) {
++		allowed = DTV_AMFI_DYLD_RUNTIME;
++		if (cs & CS_GET_TASK_ALLOW) {
++			allowed |= DTV_AMFI_DYLD_DEBUG;
++		}
++		if (IOCurrentTaskHasEntitlement("com.apple.security.cs.allow-dyld-environment-variables")) {
++			allowed |= DTV_AMFI_DYLD_VARIABLES;
++		}
++		if (cs & (CS_FORCED_LV | CS_REQUIRE_LV)) {
++			allowed |= DTV_AMFI_DYLD_LV;
++		}
++	} else if (cs & CS_REQUIRE_LV) {
++		allowed = (DTV_AMFI_DYLD_ORDINARY & ~0x004ULL) | DTV_AMFI_DYLD_LV;
++	} else {
++		allowed = DTV_AMFI_DYLD_ORDINARY;
++	}
++	error = copyin(arg, words, sizeof(words));
++	return error != 0 ? error : copyout(&allowed, words[1], sizeof(allowed));
++}
++
+ static int dtv_amfi_announced;
+ static uint64_t dtv_amfi_seen[4];           /* the calls 0-255 already printed */
+ 
+@@ -88,6 +145,8 @@ dtv_amfi_syscall(struct proc *p, int call, user_addr_t arg)
+ 		return copyout(&match, args.result, sizeof(match)) == 0 ? 0 : EFAULT;
+ 	case DTV_AMFI_CALL_RELEASE:
+ 		return 0;
++	case DTV_AMFI_CALL_DYLD:
++		return dtv_amfi_dyld_policy(p, arg);
+ 	default:
+ 		return ENOPOLICY;
+ 	}
+-- 
+2.52.0
+

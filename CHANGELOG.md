@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### The protected start is the usual one (2026-12-26)
+
+- **Changed:** a lot of the bench boots the strict profile by default (`configs/macos-27/profiles/strict.conf`, `m27-hw-281`): Apple's own AMFI, Sandbox, Quarantine, EndpointSecurity and AppleSystemPolicy, with System Integrity Protection on. The everyday profile (`daily.conf`) stays, to install a new driver or program of ours, which System Integrity Protection refuses otherwise ([how](docs/boot-profiles.md)). The installer takes the same `strict.conf` and keeps *everyday* as its default until a disk made by it has started on a Pi.
+- **Added:** `without NAME` in a boot profile leaves out an argument of the included one (`tools/bootline.py`).
+
+### The night of 2026-12-25: memory, programs that are not Apple's, the clock
+
+- **Fixed:** the machine stopped for good once about 2 GiB of a 4 GiB board were in use. macOS now swaps as on a Mac, to encrypted files of 1 GiB on the VM volume (kernel patches 0242 and 0245; `vm_compressor=32` goes back). 3 GiB are filled in 10.5 s, and Calculator opens in 10 s beside the program that holds them. With the swap full, the program that asked for 10 GiB is killed and the machine goes on (`m27-hw-275`).
+- **Fixed:** programs that bring their own libraries died at their start in the everyday profile: dyld's question to AMFI had no answer. It is answered as on a Mac (kernel patch 0244). VLC, NotepadNext and LibreOffice open in both profiles; Visual Studio Code in the strict one alone (`m27-hw-272`).
+- **Added:** System V semaphores, messages and shared memory, `sendfile`, `searchfs` and union mounts in the kernel's configuration, as on a Mac (0245). Qt's programs need the first.
+- **Fixed:** a Metal program that enqueues command buffers and commits them in another order had them run in the order of their commit. Swift's `await commandBuffer.completed()` no longer stops a program, and `MTLPipelineOptionFailOnBinaryArchiveMiss` is honoured (`tools/gpu/metal`).
+- **Fixed:** every pass of the GPU ran in the V3D's four-sample mode, though its pictures have one sample a pixel: our library said « 1 sample » to Mesa, whose v3d driver takes any number but 0 for multisampling. Full-screen layers now take 28 % less time and pictures 20 % less (`m27-hw-277` against `-275`), with 135 supertiles a frame in place of 240. A film of 60 images a second under Safari's glass toolbar has the desktop composed 39 to 46 times a second and not 31 to 38, and loses 287 to 393 of its 1,800 images and not 459 to 522. Found by the pixel counter below, which gave four times the pixels.
+- **Fixed:** Chromium's programs (Chrome, Visual Studio Code) drew without the GPU: their sandbox hides `kern.bootargs`, where the Metal driver reads its options, so ANGLE was told no. The driver then takes the everyday profile's (`tools/gpu/metal/boot_args.h`). In Chrome WebGL goes at 60 images a second, where there was none, and a film of 1080p30 takes 20 % of the processor and not 49; a page full of animations goes at 30 and not 60 (Chrome's own switch, « Use graphics acceleration », goes back).
+- **Added:** programs that count the pixels they show get their count (`setVisibilityResultMode:offset:`): WebGL 2's occlusion queries and some games use it to skip what is hidden. It was ignored, and every answer was zero.
+- **Fixed:** the blend factor `SourceAlphaSaturated` was refused for the alpha channel; an Apple GPU was measured, it is 1, as in OpenGL.
+- **Fixed:** the guest's update job left its temporary directory behind when the machine was shut down before the job was over; the next start clears it.
+- **Fixed:** the GPU may read a little past the end of a buffer without a fault (0243), and a clamp of a value that is never a number keeps its bound (`tools/gpu/mesa-patches/0031`).
+- **Added:** `tools/guest-update/network-time.sh`: the time comes from `pool.ntp.org`, for Apple's server is refused with the rest of its network and the board has no battery for its clock. In the installer's first start too. The bench has no way to that server: it was tried with one of its own.
+- **Changed:** the disks say that they are solid state (`DtvDiskIdentity.h`), and our USB disk driver serves reads and writes in turns (`dtv_ioturn.h`), so a program that reads does not wait behind the swap.
+- **Added:** the shader tests of Pectin and Project Malum run through our translator (`tests/test_air_neighbours.py`): 135 pass, 30 are marked as not done yet. What was read of both projects, and what was taken: [the note](docs/research/2026-12-26-pectin-and-malum.md).
+
 ### An installer factory (2026-12-24)
 
 - **Added:** `make installer` (`python -m tools.installer kit`) makes a versioned kit from the products of the builds, the same bytes twice, and refuses it whole when a file is Apple's or points at a person ([the factory](docs/installer-factory.md), [ADR 0024](docs/decisions/0024-an-installer-factory.md)). No kit is published.

@@ -15,14 +15,14 @@
  *
  * dtv_usb_disk_rw blocks (the USB stack may sleep), so a transfer never runs in the caller's
  * context: doAsyncReadWrite validates the request, prepares the descriptor, queues it and
- * kicks one thread call; the callback drains the queue on a kernel thread (a thread call
- * never runs in interrupt or primary-interrupt context), and fLock serializes the queue, the
- * transfers and the flush, so one request is on the disk at a time.  A transfer larger than
+ * kicks one thread call; the callback drains the queues on a kernel thread (a thread call
+ * never runs in interrupt or primary-interrupt context), one request on the disk at a time,
+ * reads and writes in turns (dtv_ioturn.h).  fLock guards the queues only.  A transfer larger than
  * the bounce buffer (1 MiB) goes in chunks of whole blocks: for a read the kernel fills the
  * bounce buffer and writeBytes copies it into the descriptor, for a write readBytes fills the
  * bounce buffer and the kernel sends it.  The completion is called from the drain with the
  * actual byte count; an errno of dtv_usb_disk_rw maps to kIOReturnIOError.  doSynchronize and
- * doSynchronizeCache funnel into dtv_usb_disk_flush under the same lock.
+ * doSynchronizeCache queue a flush, which takes its turn among the writes, and wait for it.
  *
  * Apple's IOBlockStorageDevice (com.apple.iokit.IOStorageFamily) is declared by the header
  * tools/kexthdr generates into build/kexts/gen/IOBlockStorageDevice.h at build time (ADR
@@ -41,6 +41,8 @@
  * __TEXT is empty (ADR 0020).
  */
 #include "IOBlockStorageDevice.h"
+#include "DtvDiskIdentity.h"
+#include "dtv_ioturn.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -100,11 +102,15 @@ enum {
 	kDtvUSBBounceBytes = 1024 * 1024,
 	/* The vendor/product string of the geometry, NUL-terminated by us. */
 	kDtvUSBProductMax = 64,
+	/* Requests kept ready, so that a page on its way to the swap file asks for no memory. */
+	kDtvUSBPool = 64,
 };
 
-/* One queued doAsyncReadWrite, drained on the thread call's thread. */
+/* One queued doAsyncReadWrite, or a flush (fBuffer null), drained on the thread call's thread. */
 struct DtvUSBRequest {
-	DtvUSBRequest *fNext;
+	struct dtv_ioturn_req fTurn; /* first: the queues hold this */
+	bool fPooled;		     /* from fPool, not from IOMalloc */
+	bool fDone;		     /* a flush: its caller waits for this, under fLock */
 	IOMemoryDescriptor *fBuffer;
 	uint64_t fBlock;  /* in blocks of fBlockSize */
 	uint64_t fCount;  /* in blocks */
@@ -123,14 +129,20 @@ class DtvUSBBlock : public IOBlockStorageDevice
 	char fProduct[kDtvUSBProductMax] = {};
 	uint8_t *fBounce = nullptr;      /* the bounce buffer, kDtvUSBBounceBytes */
 	uint64_t fBounceBlocks = 0;      /* kDtvUSBBounceBytes / fBlockSize */
-	IOLock *fLock = nullptr;         /* serializes the queue, the transfers and the flush */
+	IOLock *fLock = nullptr;         /* the queues and the pool, never a transfer: whoever has
+					  * something to ask waits for no other's to end */
 	thread_call_t fCall = nullptr;   /* the serialized command path the transfers run on */
-	DtvUSBRequest *fQueueHead = nullptr;
-	DtvUSBRequest *fQueueTail = nullptr;
+	struct dtv_ioturn fTurns = {};
+	bool fDraining = false;		 /* one thread at a time does the transfers */
+	thread_t fDrainer = nullptr;	 /* and this is the one */
+	DtvUSBRequest fPool[kDtvUSBPool] = {};
+	DtvUSBRequest *fPoolFree = nullptr; /* by fTurn.next */
 
 	static void drainTrampoline(thread_call_param_t param0, thread_call_param_t param1);
 	void drainRequests();
-	IOReturn performRequest(DtvUSBRequest *req); /* the caller holds fLock */
+	IOReturn performRequest(DtvUSBRequest *req); /* on the draining thread only */
+	void submit(DtvUSBRequest *req);
+	IOReturn flush();
 
       public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -221,8 +233,15 @@ bool DtvUSBBlock::start(IOService *provider)
 		return false;
 	}
 
+	for (uint32_t i = 0; i < kDtvUSBPool; i++) {
+		fPool[i].fPooled = true;
+		fPool[i].fTurn.next = fPoolFree != nullptr ? &fPoolFree->fTurn : nullptr;
+		fPoolFree = &fPool[i];
+	}
+
 	setProperty("Physical Interconnect", "USB");
 	setProperty("Physical Interconnect Location", "Internal");
+	dtv_disk_is_solid_state(this);
 
 	IOLog("dtv usb-disk: unit %d, %llu blocks x %u B, %s\n", kDtvUSBUnit,
 	      (unsigned long long)fBlocks, fBlockSize, fProduct);
@@ -236,33 +255,76 @@ void DtvUSBBlock::drainTrampoline(thread_call_param_t param0, thread_call_param_
 	((DtvUSBBlock *)param0)->drainRequests();
 }
 
-/* The thread call's callback: drain the queue, one request at a time under fLock.  A thread
- * call runs on a kernel thread, never in interrupt context, so dtv_usb_disk_rw may block
- * here; entering the call again while it runs queues another drain, so no request is lost. */
+/* Queue a request and see that a thread drains.  The caller holds nothing. */
+void DtvUSBBlock::submit(DtvUSBRequest *req)
+{
+	IOLockLock(fLock);
+	dtv_ioturn_put(&fTurns, &req->fTurn);
+	bool start = !fDraining;
+	fDraining = true;
+	IOLockUnlock(fLock);
+	if (start)
+		thread_call_enter(fCall);
+}
+
+/* The thread call's callback: reads and writes in turns (dtv_ioturn.h) until none is left.  A
+ * thread call runs on a kernel thread, never in interrupt context, so dtv_usb_disk_rw may block
+ * here.  fLock is not held meanwhile: it was, and a mutex goes back to the thread that has just
+ * let it go, so that on a busy disk the others waited seconds to be heard (m27-hw-268). */
 void DtvUSBBlock::drainRequests()
 {
+	IOLockLock(fLock);
+	fDrainer = current_thread();
 	while (true) {
-		IOLockLock(fLock);
-		DtvUSBRequest *req = fQueueHead;
-		if (req != nullptr) {
-			fQueueHead = req->fNext;
-			if (fQueueHead == nullptr)
-				fQueueTail = nullptr;
-			req->fStatus = performRequest(req); /* under the lock: one transfer at a time */
-		}
-		IOLockUnlock(fLock);
+		DtvUSBRequest *req = (DtvUSBRequest *)(void *)dtv_ioturn_take(&fTurns);
 		if (req == nullptr)
-			return;
+			break;
+		IOLockUnlock(fLock);
+		if (req->fBuffer == nullptr) {
+			int rc = dtv_usb_disk_flush(kDtvUSBUnit);
+			IOLockLock(fLock);
+			req->fStatus = rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
+			req->fDone = true; /* it is on its caller's stack: not touched after this */
+			IOLockWakeup(fLock, req, false);
+			continue;
+		}
+		req->fStatus = performRequest(req);
 		/* Completed outside the lock: the completion may call back into the device. */
 		req->fBuffer->complete(req->fDirection);
 		IOStorage::complete(&req->fCompletion, req->fStatus, req->fActualByteCount);
 		req->fBuffer->release();
-		IOFree(req, sizeof(*req));
+		if (!req->fPooled) {
+			IOFree(req, sizeof(*req));
+			IOLockLock(fLock);
+			continue;
+		}
+		IOLockLock(fLock);
+		req->fTurn.next = fPoolFree != nullptr ? &fPoolFree->fTurn : nullptr;
+		fPoolFree = req;
 	}
+	fDrainer = nullptr;
+	fDraining = false;
+	IOLockUnlock(fLock);
+}
+
+/* A flush takes its turn among the writes, and its caller waits for it. */
+IOReturn DtvUSBBlock::flush()
+{
+	DtvUSBRequest req = {};
+
+	if (fDrainer == current_thread()) /* asked by a completion: nobody else would do it */
+		return dtv_usb_disk_flush(kDtvUSBUnit) == 0 ? kIOReturnSuccess : kIOReturnIOError;
+	req.fTurn.write = 1;
+	submit(&req);
+	IOLockLock(fLock);
+	while (!req.fDone)
+		IOLockSleep(fLock, &req, THREAD_UNINT);
+	IOLockUnlock(fLock);
+	return req.fStatus;
 }
 
 /* One request through the bounce buffer, in chunks of whole blocks of at most
- * fBounceBlocks.  The caller holds fLock. */
+ * fBounceBlocks.  The buffer has one user: the draining thread. */
 IOReturn DtvUSBBlock::performRequest(DtvUSBRequest *req)
 {
 	bool isRead = req->fDirection == kIODirectionIn;
@@ -325,12 +387,8 @@ uint64_t DtvUSBBlock::__kexthdr_pure_274_doGetFormatCapacities(uint64_t, uint64_
 uint64_t DtvUSBBlock::__kexthdr_slot_276(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
 					    uint64_t, uint64_t)
 {
-	/* slot 276, IOBlockStorageDevice::doSynchronizeCache(): flush the disk, serialized with
-	 * the transfers by the lock. */
-	IOLockLock(fLock);
-	int rc = dtv_usb_disk_flush(kDtvUSBUnit);
-	IOLockUnlock(fLock);
-	return (uint64_t)(rc == 0 ? kIOReturnSuccess : kIOReturnIOError);
+	/* slot 276, IOBlockStorageDevice::doSynchronizeCache(): flush the disk, in its turn. */
+	return (uint64_t)flush();
 }
 
 uint64_t DtvUSBBlock::__kexthdr_pure_277_getVendorString(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -458,12 +516,21 @@ uint64_t DtvUSBBlock::__kexthdr_pure_291_doAsyncReadWrite(uint64_t a1, uint64_t 
 	if (err != kIOReturnSuccess)
 		return (uint64_t)err;
 
-	DtvUSBRequest *req = (DtvUSBRequest *)IOMalloc(sizeof(*req));
+	IOLockLock(fLock);
+	DtvUSBRequest *req = fPoolFree;
+	if (req != nullptr)
+		fPoolFree = (DtvUSBRequest *)(void *)req->fTurn.next;
+	IOLockUnlock(fLock);
 	if (req == nullptr) {
-		buffer->complete(direction);
-		return (uint64_t)kIOReturnNoMemory;
+		req = (DtvUSBRequest *)IOMalloc(sizeof(*req));
+		if (req == nullptr) {
+			buffer->complete(direction);
+			return (uint64_t)kIOReturnNoMemory;
+		}
+		req->fPooled = false;
 	}
-	req->fNext = nullptr;
+	req->fTurn.write = isRead ? 0u : 1u;
+	req->fDone = false;
 	req->fBuffer = buffer;
 	buffer->retain();
 	req->fBlock = block;
@@ -472,15 +539,7 @@ uint64_t DtvUSBBlock::__kexthdr_pure_291_doAsyncReadWrite(uint64_t a1, uint64_t 
 	req->fCompletion = *completion;
 	req->fStatus = kIOReturnSuccess;
 	req->fActualByteCount = 0;
-
-	IOLockLock(fLock);
-	if (fQueueTail != nullptr)
-		fQueueTail->fNext = req;
-	else
-		fQueueHead = req;
-	fQueueTail = req;
-	IOLockUnlock(fLock);
-	thread_call_enter(fCall);
+	submit(req);
 	return (uint64_t)kIOReturnSuccess;
 }
 

@@ -318,6 +318,7 @@ extern kern_return_t IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry
 
 #include "air_library.h"            /* where libdtv-air.dylib is: in the bundle, else its old place */
 #include "air_metal.h"
+#include "boot_args.h"              /* the boot line, or what stands for it where a sandbox hides it */
 #include "answers.h"                /* which image hears yes to which family (dtvmetal_auto=N), pure C */
 #include "ctrace.h"                 /* what a traced dispatch's texels hold (dtvmetal_ctrace=N) */
 #include "drawable.h"
@@ -692,7 +693,8 @@ rw_make_tolerant(void)
 		"DtvMetalSampler", "DtvMetalDepthStencilState", "DtvMetalComputePipeline",
 		"DtvMetalRenderPipeline", "DtvMetalCommandQueue", "DtvMetalCommandBuffer",
 		"DtvMetalRenderEncoder", "DtvMetalComputeEncoder", "DtvMetalBlitEncoder",
-		"DtvMetalArgumentEncoder", "DtvMetalHeap", "DtvMetalGLDrawable" };
+		"DtvMetalArgumentEncoder", "DtvMetalHeap", "DtvMetalGLDrawable",
+		"DtvMetalBinaryArchive" };
 
 	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
 		Class c = objc_getClass(names[i]);
@@ -817,7 +819,17 @@ static struct {
 	/* rwa_translation_stats: the shaders translated and those the disk gave, after it; NULL
 	 * in an older library */
 	void (*translation_stats)(struct rwa_translation_stats *);
+	/* occlusion queries (setVisibilityResultMode:offset:): looked up but not required */
+	struct rwa_query *(*query_begin)(struct rwa_device *, char *, size_t);
+	void (*query_end)(struct rwa_query *);
+	int (*query_result)(struct rwa_query *, uint64_t *, char *, size_t);
 } mesa;
+
+static BOOL
+rw_queries_available(void)
+{
+	return mesa.query_begin != NULL && mesa.query_end != NULL && mesa.query_result != NULL;
+}
 
 #ifndef DTV_AIR_LIBRARY   /* (tests/metal_queue_host.m has its own) */
 #define DTV_AIR_LIBRARY dtv_air_library(air_path, sizeof(air_path))
@@ -844,7 +856,7 @@ mesa_available(void)
 		char args[1024] = "";
 		size_t sz = sizeof(args) - 1;
 		const char *at;
-		if (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) == 0) {
+		if (dtv_boot_args(args, &sz) == 0) {
 			if (strstr(args, "dtvmetal_stderr=1") != NULL) {
 				int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
 				if (fd >= 0) {
@@ -885,7 +897,7 @@ mesa_available(void)
 	{
 		char args[1024] = "";
 		size_t sz = sizeof(args) - 1;
-		if (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) == 0) {
+		if (dtv_boot_args(args, &sz) == 0) {
 			int probe = (strstr(args, "dtvmetal_sync=1") != NULL ? 1 : 0) |
 				    (strstr(args, "dtvmetal_white=1") != NULL ? 2 : 0);
 			if (probe != 0) {
@@ -985,6 +997,9 @@ mesa_available(void)
 	*(void **)&mesa.shader_cache_stats = dlsym(mesa.handle, "rwa_shader_cache_stats");
 	*(void **)&mesa.bounds_stats = dlsym(mesa.handle, "rwa_bounds_stats");
 	*(void **)&mesa.translation_stats = dlsym(mesa.handle, "rwa_translation_stats");
+	*(void **)&mesa.query_begin = dlsym(mesa.handle, "rwa_query_begin");
+	*(void **)&mesa.query_end = dlsym(mesa.handle, "rwa_query_end");
+	*(void **)&mesa.query_result = dlsym(mesa.handle, "rwa_query_result");
 	/* the lock on the library's Gallium context, handed to it: with it a render pipeline is
 	 * made outside the lock and the translation does not hold up the draws (air_metal.h) */
 	*(void **)&mesa.set_pipe_lock = dlsym(mesa.handle, "rwa_set_pipe_lock");
@@ -1045,7 +1060,7 @@ rw_stats_period(void)
 		const char *at;
 		long value = 0;
 
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_stats=")) != NULL && (at == args || at[-1] == ' ') &&
 		    at[strlen("dtvmetal_stats=")] >= '0' && at[strlen("dtvmetal_stats=")] <= '9') {
 			value = strtol(at + strlen("dtvmetal_stats="), NULL, 10);
@@ -1561,6 +1576,21 @@ ensure_spi(Class cls)
 - (id)dtvBuffer;
 @end
 
+/*
+ * Binary archives (MTLPipelineOptionFailOnBinaryArchiveMiss, after Pectin 9750be57, MIT):
+ * _MTLDevice's own returns an _MTLBinaryArchive whose add* methods fail silently against our
+ * nil compiler. Ours marks itself filled once any add* is called, so a pipeline built with
+ * FailOnBinaryArchiveMiss misses on an empty or foreign archive and builds on a filled one.
+ */
+@interface DtvMetalBinaryArchive : NSObject {
+	DtvMetalDevice *_device;
+	NSString *_label;
+	BOOL _filled;
+}
+- (instancetype)initWithDevice:(DtvMetalDevice *)device;
+- (BOOL)dtvFilled;
+@end
+
 /* the handle of `function` among `linked`, as functionHandleWithFunction: answers it */
 static id
 rw_function_handle(id device, NSArray *linked, id function)
@@ -1593,16 +1623,34 @@ rw_function_handle(id device, NSArray *linked, id function)
 - (struct rwa_compute *)compute;
 @end
 
+@class DtvMetalCommandBuffer;
+struct rw_cb_entry;
+
 @interface DtvMetalCommandQueue : _MTLCommandQueue
 - (dispatch_semaphore_t)dtvFlights;
 - (instancetype)initWithDtvDevice:(DtvMetalDevice *)device descriptor:(id)descriptor;
+- (void)dtvEnqueue:(DtvMetalCommandBuffer *)buffer;
+- (BOOL)dtvCommitAsync:(DtvMetalCommandBuffer *)buffer work:(void (^)(void))work;
+- (void)dtvCommitSync:(DtvMetalCommandBuffer *)buffer;
+- (void)dtvDropEnqueued:(DtvMetalCommandBuffer *)buffer;
 @end
 
-@interface DtvMetalCommandBuffer : _MTLCommandBuffer
+@interface DtvMetalCommandBuffer : _MTLCommandBuffer {
+@public
+	/* Owned by _queue->_orderLock: non-NULL while this buffer sits in the queue's
+	 * enqueue-order list; _orderDone prevents a late -enqueue after -commit. */
+	struct rw_cb_entry *_orderEntry;
+	BOOL _orderDone;
+}
 - (instancetype)initWithDtvQueue:(DtvMetalCommandQueue *)queue;
 - (void)recordWork:(DtvMetalWork *)work;
 - (NSUInteger)dtvWorkCount;
 - (id)device;
+- (void)dtvMarkEnqueued;
+- (void)dtvMarkHeld;
+- (void)dtvEnsureRan;
+- (void)dtvRunWork;
+- (void)dtvWaitRan:(const char *)what;
 @end
 
 @interface DtvMetalComputeEncoder : _MTLCommandEncoder
@@ -1647,7 +1695,7 @@ rw_bisect_names(void)
 		FILE *f;
 
 		known = 1;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "dtvmetal_bisect_names=")) != NULL) {
+		if (dtv_boot_args(args, &size) == 0 && (at = strstr(args, "dtvmetal_bisect_names=")) != NULL) {
 			at += strlen("dtvmetal_bisect_names=");
 			for (size_t i = 0; at[i] && at[i] != ' ' && i < sizeof(names) - 1; i++) {
 				names[i] = at[i];
@@ -1704,7 +1752,7 @@ rw_bisect_within(void)
 		size_t size = sizeof(args) - 1;
 
 		known = 1;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "dtvmetal_bisect_group=")) != NULL) {
+		if (dtv_boot_args(args, &size) == 0 && (at = strstr(args, "dtvmetal_bisect_group=")) != NULL) {
 			group = atoi(at + strlen("dtvmetal_bisect_group="));
 		}
 	}
@@ -1823,6 +1871,13 @@ rw_bisect_within(void)
 	uint8_t fillValue;
 	unsigned blitOptions;           /* MTLBlitOption, of a copy between a buffer and a texture */
 	float blendColor[4];            /* the encoder's at the draw (rwa_draw.blend_color) */
+	/* occlusion queries (setVisibilityResultMode:offset:), after Project Malum 1e73950d (MIT) */
+	id visibilityBuffer;
+	size_t visibilityOffset;
+	unsigned visibilityMode;        /* 0 disabled, 1 boolean, 2 counting */
+	BOOL visibilityAccumulate;      /* MTLVisibilityResultTypeAccumulate */
+	BOOL visibilityOnly;            /* named place with no draw */
+	uint64_t visibilityPass;        /* non-zero id tying works of one render pass */
 }
 - (void)retainResources;
 /* the textures the GPU writes for this work, into out[RW_MAX_BUFFERS]; how many */
@@ -2155,7 +2210,7 @@ rw_draw_chosen(const char *key, const char *names, unsigned vertices)
 			size_t sz = sizeof(args) - 1;
 			const char *at;
 
-			if (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) == 0 && (at = strstr(args, key)) != NULL) {
+			if (dtv_boot_args(args, &sz) == 0 && (at = strstr(args, key)) != NULL) {
 				at += strlen(key);
 				memcpy(seen[i].list, at, MIN(strcspn(at, " "), sizeof(seen[i].list) - 1));
 			}
@@ -2303,7 +2358,7 @@ rw_gpuout_mode(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+		if (dtv_boot_args(args, &size) != 0 ||
 		    (at = strstr(args, "dtvmetal_gpuout=")) == NULL || (at != args && at[-1] != ' ') || at[16] != '1') {
 			return;
 		}
@@ -2329,7 +2384,7 @@ rw_ycbcr_mode(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		on = dtv_boot_args(args, &size) == 0 &&
 		     (at = strstr(args, "dtvmetal_ycbcr=")) != NULL && (at == args || at[-1] == ' ') && at[15] == '1';
 	});
 	return on;
@@ -2363,7 +2418,7 @@ rw_named_here(const char *arg)
 	const char *at, *me = getprogname();
 	size_t n = strlen(me);
 
-	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+	if (dtv_boot_args(args, &size) != 0 ||
 	    (at = strstr(args, arg)) == NULL) {
 		return -1;
 	}
@@ -2415,7 +2470,7 @@ rw_screen_probe(void)
 	const char *at;
 
 	if (strcmp(getprogname(), "MenuBarAgent") != 0 ||
-	    sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+	    dtv_boot_args(args, &size) != 0 ||
 	    (at = strstr(args, "dtvscreenprobe=")) == NULL) {
 		return;
 	}
@@ -2654,7 +2709,7 @@ rw_rules(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_auto=")) != NULL && (at == args || at[-1] == ' ')) {
 			rules = rw_auto_rules((unsigned)strtoul(at + strlen("dtvmetal_auto="), NULL, 10),
 			    (rw_named_here("dtvmetal_apple5=") >= 0 ? RW_AUTO_OPENGL : 0) |
@@ -2798,7 +2853,7 @@ rw_rule_says_yes(const void *caller, NSInteger family)
 #else
 		profile = 30004;
 #endif
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_profile=")) != NULL && (at == args || at[-1] == ' ')) {
 			profile = (NSUInteger)strtoul(at + strlen("dtvmetal_profile="), NULL, 10);
 		}
@@ -3392,10 +3447,54 @@ rw_blend_without_alpha(struct rwa_color_blend *blend)
 
 /*
  * A pipeline's reflection, read in its functions' AIR (DtvMetalReflection.h), autoreleased. As on
- * Apple's driver there is one only when the options ask for it: MTLPipelineOptionBindingInfo or
- * MTLPipelineOptionBufferTypeInfo, and either brings the types of the buffers with it.
+ * Apple's driver there is one only when the options ask for it: MTLPipelineOptionBindingInfo,
+ * MTLPipelineOptionBufferTypeInfo or MTLPipelineOptionFailOnBinaryArchiveMiss (Pectin 9750be57,
+ * MIT), and all three bring the types of the buffers with them.
  */
-#define RW_REFLECTION_OPTIONS (MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo)
+#define RW_FAIL_ON_ARCHIVE_MISS ((NSUInteger)(1u << 2))
+#define RW_REFLECTION_OPTIONS                                                                      \
+	(MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo | RW_FAIL_ON_ARCHIVE_MISS)
+
+static BOOL rw_compositor(void);
+
+/*
+ * MTLPipelineOptionFailOnBinaryArchiveMiss (1 << 2): a descriptor carrying binaryArchives gets
+ * its pipeline only from them; without archives the option does nothing. RenderBox asks for its
+ * general shaders this way with an archive that has no V3D code and builds small ones on nil.
+ * WindowServer always gets the pipeline, or QuartzCore falls back to a general shader on another
+ * thread. After Pectin 9750be57 (MIT).
+ */
+static BOOL
+rw_archive_miss(id descriptor, NSUInteger options, NSError **error)
+{
+	if ((options & RW_FAIL_ON_ARCHIVE_MISS) == 0 || rw_compositor()) {
+		return NO;
+	}
+	if (descriptor == nil || ![descriptor respondsToSelector:@selector(binaryArchives)]) {
+		return NO;
+	}
+	NSArray *archives = [descriptor binaryArchives];
+
+	if ([archives count] == 0) {
+		return NO;
+	}
+	for (id archive in archives) {
+		if ([archive isKindOfClass:[DtvMetalBinaryArchive class]] &&
+		    [(DtvMetalBinaryArchive *)archive dtvFilled]) {
+			return NO;
+		}
+	}
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"MTLLibraryErrorDomain"
+					     code:3
+					 userInfo:@{
+						 NSLocalizedDescriptionKey :
+						     @"Unable to find the pipeline's functions in "
+						     @"binary archives."
+					 }];
+	}
+	return YES;
+}
 
 static bool
 rw_reflection_wanted(NSUInteger options)
@@ -3460,7 +3559,9 @@ rw_compute_reflection(id function, MTLStageInputOutputDescriptor *stage_in, NSUI
 				reflection:(id *)reflection
 				     error:(NSError **)error
 {
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+	id state = rw_archive_miss(descriptor, options, error)
+		       ? nil
+		       : [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 	if (reflection != NULL) {
 		/* A pipeline built from GLCoreIR answers the converter's plugin return data
 		 * (glcoreir.m), which AppleMetalOpenGLRenderer reads back out of the
@@ -3513,6 +3614,35 @@ rw_compute_reflection(id function, MTLStageInputOutputDescriptor *stage_in, NSUI
 	[state release];
 }
 
+- (id)newRenderPipelineStateWithTileDescriptor:(id)descriptor
+				       options:(NSUInteger)options
+				    reflection:(id *)reflection
+					 error:(NSError **)error
+{
+	if (reflection != NULL) {
+		*reflection = nil;
+	}
+	if (rw_archive_miss(descriptor, options, error)) {
+		return nil;
+	}
+	return [self fail:error with:@"tile pipelines are not implemented"];
+}
+
+- (void)newRenderPipelineStateWithTileDescriptor:(id)descriptor
+					 options:(NSUInteger)options
+			       completionHandler:(void (^)(id, id, NSError *))handler
+{
+	NSError *error = nil;
+
+	(void)[self newRenderPipelineStateWithTileDescriptor:descriptor
+						     options:options
+						  reflection:NULL
+						       error:&error];
+	if (handler != NULL) {
+		handler(nil, nil, error);
+	}
+}
+
 /*
  * The mesh forms are the opposite hazard: they are NOT routed through the compiler, they ask
  * the mesh descriptor for a plain render pipeline descriptor and re-enter one of the four
@@ -3525,9 +3655,11 @@ rw_compute_reflection(id function, MTLStageInputOutputDescriptor *stage_in, NSUI
 				    reflection:(id *)reflection
 					 error:(NSError **)error
 {
-	(void)descriptor; (void)options;
 	if (reflection != NULL) {
 		*reflection = nil;
+	}
+	if (rw_archive_miss(descriptor, options, error)) {
+		return nil;
 	}
 	return [self fail:error with:@"mesh pipelines are not implemented, and the inherited "
 				     @"path would have built this one as a vertex pipeline"];
@@ -4065,8 +4197,11 @@ rw_compute_reflection(id function, MTLStageInputOutputDescriptor *stage_in, NSUI
 				 reflection:(id *)reflection
 				      error:(NSError **)error
 {
-	id state = [self pipelineForFunction:[descriptor computeFunction] descriptor:descriptor
-				       error:error];
+	id state = rw_archive_miss(descriptor, options, error)
+		       ? nil
+		       : [self pipelineForFunction:[descriptor computeFunction]
+					descriptor:descriptor
+					     error:error];
 
 	if (reflection != NULL) {
 		*reflection = state != nil ?
@@ -4318,7 +4453,7 @@ rw_wrapper_enabled(void)
 		const char *at;
 		int mode = 0;
 
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_wrapper=")) != NULL && (at == args || at[-1] == ' ')) {
 			mode = at[strlen("dtvmetal_wrapper=")] - '0';
 		}
@@ -4367,7 +4502,7 @@ rw_gpu_memory_size(void)
 		uint64_t memsize = 0;
 		size_t memsize_size = sizeof(memsize);
 
-		if (sysctlbyname("kern.bootargs", args, &args_size, NULL, 0) != 0) {
+		if (dtv_boot_args(args, &args_size) != 0) {
 			args[0] = '\0';
 		}
 		(void)sysctlbyname("hw.memsize", &memsize, &memsize_size, NULL, 0);
@@ -4477,6 +4612,18 @@ rw_msaa_said_here(void)
 	return 16;   /* a placeholder: the real figure is per format and belongs to Mesa */
 }
 
+/* _MTLDevice returns an _MTLBinaryArchive whose add* methods fail silently against our nil
+ * compiler; return our own so FailOnBinaryArchiveMiss can distinguish archives filled here.
+ * After Pectin 9750be57 (MIT). */
+- (id)newBinaryArchiveWithDescriptor:(id)descriptor error:(NSError **)error
+{
+	(void)descriptor;
+	if (error != NULL) {
+		*error = nil;
+	}
+	return [[DtvMetalBinaryArchive alloc] initWithDevice:self];
+}
+
 /*
  * Heaps are here, as accounting rather than suballocation (the file's header says what that
  * means): a heap makes ordinary buffers and textures of this device and accounts their sizes
@@ -4552,7 +4699,7 @@ rw_msaa_said_here(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		on = dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvgl=")) != NULL && at[6] == '1' && (at[7] == '\0' || at[7] == ' ');
 		if (on) {
 			dtv_gl_set_log(rw_gl_line);
@@ -6042,7 +6189,7 @@ rw_xr_clamp_enabled(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		enabled = dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_xrclamp=")) != NULL && (at == args || at[-1] == ' ') &&
 		    at[strlen("dtvmetal_xrclamp=")] == '1';
 		if (enabled) {
@@ -7552,6 +7699,90 @@ rw_ycbcr_sampled(id texture, id commandBuffer)
 
 @end
 
+@implementation DtvMetalBinaryArchive
+
++ (void)load
+{
+	Protocol *p = objc_getProtocol("MTLBinaryArchive");
+
+	if (p != NULL && !class_conformsToProtocol(self, p) && !class_addProtocol(self, p)) {
+		rw_print("class_addProtocol(MTLBinaryArchive) refused\n");
+	}
+}
+
+- (instancetype)initWithDevice:(DtvMetalDevice *)device
+{
+	self = [super init];
+	if (self != nil) {
+		_device = [device retain];
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[_label release];
+	[_device release];
+	[super dealloc];
+}
+
+- (id)device                       { return _device; }
+- (NSString *)label                { return _label; }
+- (void)setLabel:(NSString *)label { [_label release]; _label = [label copy]; }
+- (BOOL)dtvFilled                  { return _filled; }
+
+- (BOOL)addRenderPipelineFunctionsWithDescriptor:(id)descriptor error:(NSError **)error
+{
+	(void)descriptor;
+	_filled = YES;
+	if (error != NULL) {
+		*error = nil;
+	}
+	return YES;
+}
+
+- (BOOL)addComputePipelineFunctionsWithDescriptor:(id)descriptor error:(NSError **)error
+{
+	(void)descriptor;
+	_filled = YES;
+	if (error != NULL) {
+		*error = nil;
+	}
+	return YES;
+}
+
+- (BOOL)addTileRenderPipelineFunctionsWithDescriptor:(id)descriptor error:(NSError **)error
+{
+	(void)descriptor;
+	_filled = YES;
+	if (error != NULL) {
+		*error = nil;
+	}
+	return YES;
+}
+
+- (BOOL)addFunctionWithDescriptor:(id)descriptor library:(id)library error:(NSError **)error
+{
+	(void)descriptor;
+	(void)library;
+	_filled = YES;
+	if (error != NULL) {
+		*error = nil;
+	}
+	return YES;
+}
+
+- (BOOL)serializeToURL:(id)url error:(NSError **)error
+{
+	(void)url;
+	if (error != NULL) {
+		*error = nil;
+	}
+	return YES;
+}
+
+@end
+
 @implementation DtvMetalRenderPipeline
 
 - (instancetype)initWithDtvDevice:(DtvMetalDevice *)device
@@ -7712,7 +7943,7 @@ rw_ycbcr_sampled(id texture, id commandBuffer)
  */
 #define RW_EACH_ID(f) do { \
 	f(pipeline); f(render); f(depth); f(depthStencilState); f(indexBuffer); f(blitFrom); f(blitTo); \
-	f(indirectBuffer); \
+	f(indirectBuffer); f(visibilityBuffer); \
 	for (unsigned k_ = 0; k_ < 8; k_++) { f(color[k_]); } \
 	for (unsigned k_ = 0; k_ < RW_MAX_BUFFERS; k_++) { f(vertexBuffers[k_]); f(buffers[k_]); f(textures[k_]); f(samplers[k_]); } \
 } while (0)
@@ -7873,6 +8104,17 @@ dtv_clear_semaphore_debt(id commandBuffer)
 /* dtvmetal_fence: how many command buffers of a queue may be encoded and not have ended */
 #define RW_FENCE_FLIGHTS 3
 
+static int rw_async_mode(void);
+
+/* One slot in a queue's enqueue-order list (owned by _orderLock). buffer is NOT retained while
+ * uncommitted (-dealloc removes it); once committed, work retains buffer until its run ends. */
+struct rw_cb_entry {
+	DtvMetalCommandBuffer *buffer;
+	BOOL committed;
+	void (^work)(void);
+	struct rw_cb_entry *prev, *next;
+};
+
 @implementation DtvMetalCommandQueue {
 	DtvMetalDevice *_owner;
 	NSUInteger _outstanding;        /* buffers of this queue that still hold a slot */
@@ -7883,6 +8125,10 @@ dtv_clear_semaphore_debt(id commandBuffer)
 	NSUInteger _gpuPriority, _backgroundGPUPriority;
 	dispatch_queue_t _completionQueue;   /* only used when Apple's own ivar is missing */
 	dispatch_semaphore_t _flights;       /* dtvmetal_fence: the buffers that may still run and not have ended */
+	pthread_mutex_t _orderLock;
+	struct rw_cb_entry *_orderHead, *_orderTail;
+	BOOL _syncRunning;              /* dtvmetal_async=0: a thread is draining committed heads */
+	pthread_t _syncRunner;
 }
 
 - (instancetype)initWithDtvDevice:(DtvMetalDevice *)device descriptor:(id)descriptor
@@ -7896,6 +8142,7 @@ dtv_clear_semaphore_debt(id commandBuffer)
 	}
 	_owner = device;
 	_flights = dispatch_semaphore_create(RW_FENCE_FLIGHTS);
+	pthread_mutex_init(&_orderLock, NULL);
 	/* Said at birth and once: this number is how many command buffers may exist at a
 	 * time before -commandBuffer blocks, and until this driver returned the slot it was
 	 * also how many this process could ever make. */
@@ -8066,6 +8313,232 @@ dtv_clear_semaphore_debt(id commandBuffer)
 	return ivar != NULL ? (dispatch_queue_t)object_getIvar(self, ivar) : _completionQueue;
 }
 
+/* Append buffer to the enqueue-order list. Caller holds _orderLock. */
+- (struct rw_cb_entry *)dtvAppendLocked:(DtvMetalCommandBuffer *)buffer
+{
+	struct rw_cb_entry *e = calloc(1, sizeof(*e));
+
+	if (e == NULL) {
+		return NULL;
+	}
+	e->buffer = buffer;
+	e->prev = _orderTail;
+	if (_orderTail != NULL) {
+		_orderTail->next = e;
+	} else {
+		_orderHead = e;
+	}
+	_orderTail = e;
+	buffer->_orderEntry = e;
+	return e;
+}
+
+- (void)dtvEnqueue:(DtvMetalCommandBuffer *)buffer
+{
+	pthread_mutex_lock(&_orderLock);
+	if (buffer->_orderEntry == NULL && !buffer->_orderDone) {
+		if ([self dtvAppendLocked:buffer] != NULL) {
+			[buffer dtvMarkEnqueued];
+		}
+	}
+	pthread_mutex_unlock(&_orderLock);
+}
+
+/* Drain committed head entries to rw_submit_queue() WHILE HOLDING _orderLock so two committing
+ * threads cannot swap two buffers. Returns YES when target itself was submitted. */
+- (BOOL)dtvDrainAsyncLocked:(DtvMetalCommandBuffer *)target
+{
+	BOOL submitted = NO;
+
+	while (_orderHead != NULL && _orderHead->committed) {
+		struct rw_cb_entry *head = _orderHead;
+
+		_orderHead = head->next;
+		if (_orderHead != NULL) {
+			_orderHead->prev = NULL;
+		} else {
+			_orderTail = NULL;
+		}
+		head->buffer->_orderEntry = NULL;
+		if (head->buffer == target) {
+			submitted = YES;
+		}
+		void (^run)(void) = head->work;
+
+		free(head);
+		dispatch_async(rw_submit_queue(), run);
+		Block_release(run);
+	}
+	return submitted;
+}
+
+- (BOOL)dtvCommitAsync:(DtvMetalCommandBuffer *)buffer work:(void (^)(void))work
+{
+	pthread_mutex_lock(&_orderLock);
+	buffer->_orderDone = YES;
+	if (_orderHead == NULL) {
+		dispatch_async(rw_submit_queue(), work);
+		pthread_mutex_unlock(&_orderLock);
+		return YES;
+	}
+	struct rw_cb_entry *e = buffer->_orderEntry;
+
+	if (e == NULL) {
+		e = [self dtvAppendLocked:buffer];
+	}
+	if (e == NULL) {
+		dispatch_async(rw_submit_queue(), work);
+		pthread_mutex_unlock(&_orderLock);
+		return YES;
+	}
+	e->committed = YES;
+	e->work = Block_copy(work);
+	BOOL submitted = [self dtvDrainAsyncLocked:buffer];
+
+	if (!submitted) {
+		[buffer dtvMarkHeld];
+	}
+	pthread_mutex_unlock(&_orderLock);
+	return submitted;
+}
+
+/* dtvmetal_async=0: run committed head entries in order outside _orderLock, one thread at a time.
+ * Called with _orderLock held; returns with _orderLock unlocked. */
+- (void)dtvDrainSyncLocked
+{
+	[self retain];
+	_syncRunning = YES;
+	_syncRunner = pthread_self();
+	while (_orderHead != NULL && _orderHead->committed) {
+		struct rw_cb_entry *head = _orderHead;
+
+		_orderHead = head->next;
+		if (_orderHead != NULL) {
+			_orderHead->prev = NULL;
+		} else {
+			_orderTail = NULL;
+		}
+		head->buffer->_orderEntry = NULL;
+		void (^run)(void) = head->work;
+
+		free(head);
+		pthread_mutex_unlock(&_orderLock);
+		run();
+		Block_release(run);
+		pthread_mutex_lock(&_orderLock);
+	}
+	_syncRunning = NO;
+	pthread_mutex_unlock(&_orderLock);
+	[self release];
+}
+
+- (void)dtvCommitSync:(DtvMetalCommandBuffer *)buffer
+{
+	pthread_mutex_lock(&_orderLock);
+	buffer->_orderDone = YES;
+	if (_orderHead == NULL && !_syncRunning) {
+		[self retain];
+		_syncRunning = YES;
+		_syncRunner = pthread_self();
+		pthread_mutex_unlock(&_orderLock);
+		[buffer dtvRunWork];
+		pthread_mutex_lock(&_orderLock);
+		while (_orderHead != NULL && _orderHead->committed) {
+			struct rw_cb_entry *head = _orderHead;
+
+			_orderHead = head->next;
+			if (_orderHead != NULL) {
+				_orderHead->prev = NULL;
+			} else {
+				_orderTail = NULL;
+			}
+			head->buffer->_orderEntry = NULL;
+			void (^run)(void) = head->work;
+
+			free(head);
+			pthread_mutex_unlock(&_orderLock);
+			run();
+			Block_release(run);
+			pthread_mutex_lock(&_orderLock);
+		}
+		_syncRunning = NO;
+		pthread_mutex_unlock(&_orderLock);
+		[self release];
+		return;
+	}
+	struct rw_cb_entry *e = buffer->_orderEntry;
+
+	if (e == NULL) {
+		e = [self dtvAppendLocked:buffer];
+	}
+	if (e == NULL) {
+		pthread_mutex_unlock(&_orderLock);
+		[buffer dtvRunWork];
+		return;
+	}
+	e->committed = YES;
+	BOOL held = NO;
+
+	for (struct rw_cb_entry *p = _orderHead; p != NULL && p != e; p = p->next) {
+		if (!p->committed) {
+			held = YES;
+			break;
+		}
+	}
+	if (held) {
+		[buffer dtvMarkHeld];
+	}
+	if (held || _syncRunning) {
+		[buffer dtvEnsureRan];
+	}
+	e->work = Block_copy(^{ [buffer dtvRunWork]; });
+	if (_syncRunning) {
+		BOOL same = pthread_equal(pthread_self(), _syncRunner) != 0;
+
+		pthread_mutex_unlock(&_orderLock);
+		if (!held && !same) {
+			[buffer dtvWaitRan:"commit"];
+		}
+		return;
+	}
+	if (_orderHead != NULL && _orderHead->committed) {
+		[self dtvDrainSyncLocked];
+	} else {
+		pthread_mutex_unlock(&_orderLock);
+	}
+}
+
+/* Called from -[DtvMetalCommandBuffer dealloc] when a buffer was enqueued and never committed:
+ * unlink it and let anything committed behind it run. */
+- (void)dtvDropEnqueued:(DtvMetalCommandBuffer *)buffer
+{
+	pthread_mutex_lock(&_orderLock);
+	struct rw_cb_entry *e = buffer->_orderEntry;
+
+	if (e != NULL) {
+		if (e->prev != NULL) {
+			e->prev->next = e->next;
+		} else {
+			_orderHead = e->next;
+		}
+		if (e->next != NULL) {
+			e->next->prev = e->prev;
+		} else {
+			_orderTail = e->prev;
+		}
+		buffer->_orderEntry = NULL;
+		free(e);
+	}
+	if (rw_async_mode() != 0) {
+		(void)[self dtvDrainAsyncLocked:nil];
+		pthread_mutex_unlock(&_orderLock);
+	} else if (!_syncRunning && _orderHead != NULL && _orderHead->committed) {
+		[self dtvDrainSyncLocked];
+	} else {
+		pthread_mutex_unlock(&_orderLock);
+	}
+}
+
 - (void)dealloc
 {
 	/* Only the copy this driver keeps itself: the one in Apple's ivar belongs to
@@ -8075,6 +8548,16 @@ dtv_clear_semaphore_debt(id commandBuffer)
 	if (_flights != NULL) {
 		dispatch_release(_flights);
 	}
+	while (_orderHead != NULL) {
+		struct rw_cb_entry *next = _orderHead->next;
+
+		if (_orderHead->work != NULL) {
+			Block_release(_orderHead->work);
+		}
+		free(_orderHead);
+		_orderHead = next;
+	}
+	pthread_mutex_destroy(&_orderLock);
 	[super dealloc];
 }
 
@@ -8164,7 +8647,7 @@ rw_async_mode(void)
 		const char *at;
 
 		mode = 0;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_async=")) != NULL) {
 			mode = at[15] >= '1' && at[15] <= '3' ? at[15] - '0' : 0;
 		}
@@ -8230,7 +8713,7 @@ rw_early_mode(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		on = rw_compositor() && sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		on = rw_compositor() && dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_early=")) != NULL && (at == args || at[-1] == ' ') && at[15] == '1';
 		if (on) {
 			rw_print("dtvmetal_early=1: a frame of the screen is swapped once it is submitted\n");
@@ -8307,7 +8790,7 @@ rw_fence_mode(DtvMetalDevice *device)
 		size_t size = sizeof(args) - 1;
 		const char *at, *why = NULL;
 
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 ||
+		if (dtv_boot_args(args, &size) != 0 ||
 		    (at = strstr(args, "dtvmetal_fence=")) == NULL || (at != args && at[-1] != ' ') || at[15] != '1') {
 			return;
 		}
@@ -8391,9 +8874,14 @@ rw_say_unbound(DtvMetalWork *work, const char *why)
 	NSMutableArray *_work;
 	NSError *_error;
 	_Atomic NSUInteger _status;     /* (dtvmetal_fence: written by one thread, read by others) */
+	BOOL _commitStarted;            /* atomic: guards against a second -commit */
+	BOOL _held;                     /* atomic: committed behind an uncommitted enqueued buffer */
 	BOOL _fenced;                   /* dtvmetal_fence: it ends on the waiter's thread */
 	BOOL _owesSlot;                 /* this buffer holds one of the queue's slots */
+	pthread_mutex_t _handlerLock;   /* guards _scheduled, _completed, _signals and Swift awaits */
 	NSMutableArray *_scheduled, *_completed;   /* handler blocks, copied to the heap */
+	NSMutableArray *_awaitScheduled, *_awaitCompleted; /* Swift await blocks, copied to the heap */
+	BOOL _awaitOver[2];             /* 0: scheduled handlers done; 1: completed handlers done */
 	NSMutableArray *_signals;       /* { event, value } pairs, set once the work is done */
 	NSUInteger _protectionOptions;  /* what the window server asked for; see -setProtectionOptions: */
 	/* dtvmetal_async (above): left once the work has run; when -commit handed it over, and by whom;
@@ -8496,7 +8984,8 @@ rw_say_unbound(DtvMetalWork *work, const char *why)
 		"ones (committed 3, scheduled 4, completed 6)\n",
 		(unsigned)RW_CB_COMMITTED, (unsigned)RW_CB_SCHEDULED,
 		(unsigned)RW_CB_COMPLETED, (unsigned)RW_CB_ERROR);
-	_status = RW_CB_ENQUEUED;   /* nothing is pending yet */
+	_status = RW_CB_NOT_ENQUEUED;
+	pthread_mutex_init(&_handlerLock, NULL);
 	_owesSlot = YES;
 	[queue dtvTookSlot];
 	return self;
@@ -8527,12 +9016,18 @@ rw_say_unbound(DtvMetalWork *work, const char *why)
 - (void)dealloc
 {
 	[self dtvReturnSlot];
+	if (_orderEntry != NULL) {
+		[_queue dtvDropEnqueued:self];
+	}
 	[_work release];
 	[_error release];
 	[_scheduled release];
 	[_completed release];
+	[_awaitScheduled release];
+	[_awaitCompleted release];
 	[_signals release];
 	[_queue release];
+	pthread_mutex_destroy(&_handlerLock);
 	if (_left != nil) {
 		dispatch_release(_left);
 	}
@@ -8673,7 +9168,29 @@ rw_say_unbound(DtvMetalWork *work, const char *why)
 	return [self renderCommandEncoderWithDescriptor:descriptor];
 }
 
-- (void)enqueue { }
+- (void)dtvMarkEnqueued
+{
+	_status = RW_CB_ENQUEUED;
+}
+
+- (void)dtvMarkHeld
+{
+	__atomic_store_n(&_held, YES, __ATOMIC_RELEASE);
+}
+
+- (void)dtvEnsureRan
+{
+	if (_ran == nil) {
+		_ran = dispatch_group_create();
+		dispatch_group_enter(_ran);
+		(void)__atomic_add_fetch(&rw_runs_in_flight, 1, __ATOMIC_RELAXED);
+	}
+}
+
+- (void)enqueue
+{
+	[_queue dtvEnqueue:self];
+}
 
 /* One blit (DtvMetalBlitEncoder), at the commit, in its place among the draws and dispatches. */
 enum { RW_BLIT_TEXTURE = 1, RW_BLIT_BUFFER, RW_BLIT_FILL, RW_BLIT_TO_TEXTURE, RW_BLIT_TO_BUFFER, RW_BLIT_MIPMAPS };
@@ -8739,15 +9256,21 @@ rw_take_caller_bytes(id object, unsigned commit)
 }
 
 /* Metal's own rule, kept: the recorded dispatches run at the commit and not when they were encoded --
- * in -commit itself by default, on the submission thread with dtvmetal_async (rw_async_mode). */
+ * in -commit itself by default, on the submission thread with dtvmetal_async (rw_async_mode), and
+ * always in the order in which buffers of one queue were enqueued. */
 - (void)commit
 {
-	if (rw_async_mode() == 0) {
-		[self dtvRunWork];
+	BOOL expected = NO;
+
+	if (!__atomic_compare_exchange_n(&_commitStarted, &expected, YES, false, __ATOMIC_ACQ_REL,
+					 __ATOMIC_RELAXED)) {
+		RW_ONCE("a command buffer was committed twice; the second -commit is ignored\n");
 		return;
 	}
-	if (_ran != nil) {
-		RW_ONCE("a command buffer was committed twice; the second -commit is ignored\n");
+	if (rw_async_mode() == 0) {
+		[self dtvTakeCallerBytes];
+		_status = RW_CB_COMMITTED;
+		[_queue dtvCommitSync:self];
 		return;
 	}
 	_ran = dispatch_group_create();
@@ -8768,10 +9291,13 @@ rw_take_caller_bytes(id object, unsigned commit)
 		RW_ONCE("dtvmetal_async: the first command buffer is committed by %s\n", rw_thread_say(who, sizeof(who)));
 	}
 	/* (asked before the run, which empties both lists) */
-	BOOL wait = [self dtvWritesSurface] && [_scheduled count] == 0 && rw_commit_waits();
+	pthread_mutex_lock(&_handlerLock);
+	BOOL noScheduled = [_scheduled count] == 0;
+	pthread_mutex_unlock(&_handlerLock);
+	BOOL wait = [self dtvWritesSurface] && noScheduled && rw_commit_waits();
 
 	/* the block retains this buffer until its work has run and its handlers are handed over */
-	dispatch_async(rw_submit_queue(), ^{
+	void (^work)(void) = ^{
 		static BOOL named;
 
 		if (!named) {
@@ -8781,8 +9307,11 @@ rw_take_caller_bytes(id object, unsigned commit)
 		rw_on_submission_thread = YES;
 		[self dtvRunWork];
 		rw_on_submission_thread = NO;
-	});
-	if (wait) {
+	};
+	BOOL submitted = [_queue dtvCommitAsync:self work:work];
+	/* skip rw_commit_waits when held behind an uncommitted buffer: the same thread may commit
+	 * that earlier buffer next */
+	if (wait && submitted) {
 		RW_ONCE("dtvmetal_async=2: -commit waits for a buffer that writes a surface and has no "
 		        "scheduled handler\n");
 		[self dtvWaitRan:"commit"];
@@ -9009,7 +9538,7 @@ rw_ctrace_max(void)
 		const char *at;
 
 		max = 0;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_ctrace=")) != NULL && (at == args || at[-1] == ' ') &&
 		    at[strlen("dtvmetal_ctrace=")] >= '0' &&
 		    at[strlen("dtvmetal_ctrace=")] <= '9') {
@@ -9039,7 +9568,7 @@ rw_ctrace_dump_enabled(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		enabled = dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_ctrace_dump=")) != NULL &&
 		    (at == args || at[-1] == ' ') &&
 		    at[strlen("dtvmetal_ctrace_dump=")] == '1';
@@ -10678,7 +11207,7 @@ rw_dtrace_level(void)
 		const char *at;
 		long value = 0;
 
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_dtrace=")) != NULL && (at == args || at[-1] == ' ') &&
 		    at[strlen("dtvmetal_dtrace=")] >= '0' && at[strlen("dtvmetal_dtrace=")] <= '9') {
 			value = strtol(at + strlen("dtvmetal_dtrace="), NULL, 10);
@@ -10713,7 +11242,7 @@ rw_dtrace_dump(void)
 		const char *at;
 
 		enabled = 0;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_dtrace_dump=")) != NULL &&
 		    (at == args || at[-1] == ' ')) {
 			long most = strtol(at + strlen("dtvmetal_dtrace_dump="), NULL, 10);
@@ -10722,6 +11251,140 @@ rw_dtrace_dump(void)
 		}
 	}
 	return enabled;
+}
+
+/*
+ * Occlusion query spans of the running render pass (semantics after Project Malum 1e73950d, MIT).
+ * Neighbouring draws of the same pass, buffer, offset and mode share one rwa_query; results are
+ * waited for and written into visibilityResultBuffer when the pass ends, before any blit,
+ * dispatch or next pass runs.
+ */
+struct rw_vis_span {
+	struct rwa_query *query; /* NULL for a named place with no draw */
+	size_t offset;
+	unsigned mode;           /* 1 boolean, 2 counting */
+	uint64_t samples;
+};
+
+struct rw_vis_pass {
+	uint64_t pass_id;
+	DtvMetalBuffer *buffer;
+	BOOL accumulate;
+	struct rw_vis_span *spans;
+	unsigned count;
+	unsigned cap;
+	struct rw_vis_span inline_spans[8];
+	struct rwa_query *active;
+	size_t active_offset;
+	unsigned active_mode;
+};
+
+static void
+rw_vis_end_active(struct rw_vis_pass *vis)
+{
+	if (vis->active != NULL) {
+		MESA_VOID(query_end, vis->active);
+		vis->active = NULL;
+		vis->active_offset = 0;
+		vis->active_mode = 0;
+	}
+}
+
+static BOOL
+rw_vis_push(struct rw_vis_pass *vis, struct rwa_query *q, size_t offset, unsigned mode)
+{
+	if (vis->spans == NULL) {
+		vis->spans = vis->inline_spans;
+		vis->cap = 8;
+	}
+	if (vis->count == vis->cap) {
+		unsigned ncap = vis->cap * 2;
+		struct rw_vis_span *next;
+
+		if (vis->spans == vis->inline_spans) {
+			next = malloc(ncap * sizeof(*next));
+			if (next != NULL) {
+				memcpy(next, vis->inline_spans, vis->count * sizeof(*next));
+			}
+		} else {
+			next = realloc(vis->spans, ncap * sizeof(*next));
+		}
+		if (next == NULL) {
+			RW_ONCE("out of memory recording occlusion query results\n");
+			return NO;
+		}
+		vis->spans = next;
+		vis->cap = ncap;
+	}
+	vis->spans[vis->count++] = (struct rw_vis_span){
+		.query = q,
+		.offset = offset,
+		.mode = mode,
+		.samples = 0,
+	};
+	return YES;
+}
+
+static void
+rw_vis_finish_pass(struct rw_vis_pass *vis)
+{
+	rw_vis_end_active(vis);
+	for (unsigned i = 0; i < vis->count; i++) {
+		if (vis->spans[i].query != NULL) {
+			uint64_t s = 0;
+			char qwhy[256] = { 0 };
+
+			if (MESA(query_result, vis->spans[i].query, &s, qwhy, sizeof(qwhy)) != 0) {
+				rw_print("occlusion query result failed: %s\n", qwhy);
+				s = 0;
+			}
+			vis->spans[i].query = NULL;
+			vis->spans[i].samples = s;
+		}
+	}
+	if (vis->count > 0 && vis->buffer != nil) {
+		struct rwa_buffer *mb = [vis->buffer mesaBuffer];
+		uint8_t *base = (uint8_t *)[vis->buffer dtvContents];
+		size_t bufLen = [vis->buffer length];
+
+		if (mb != NULL && base != NULL) {
+			/* Synchronize buffer access as rwa_buffer_fill does so GPU and CPU stay coherent. */
+			[vis->buffer dtvWaitForGPU:YES];
+			for (unsigned i = 0; i < vis->count; i++) {
+				size_t off = vis->spans[i].offset;
+
+				if (off % 8 != 0 || bufLen < 8 || off > bufLen - 8) {
+					continue;
+				}
+				BOOL seen = NO;
+				for (unsigned j = 0; j < i; j++) {
+					if (vis->spans[j].offset == off) {
+						seen = YES;
+						break;
+					}
+				}
+				uint64_t cur = 0;
+				if (seen || vis->accumulate) {
+					memcpy(&cur, base + off, sizeof(cur));
+				}
+				if (vis->spans[i].mode == 2) {
+					cur += vis->spans[i].samples;
+				} else if (vis->spans[i].samples != 0) {
+					cur = vis->accumulate ? (cur | 1ull) : 1ull;
+				}
+				memcpy(base + off, &cur, sizeof(cur));
+			}
+		}
+	}
+	if (vis->spans != NULL && vis->spans != vis->inline_spans) {
+		free(vis->spans);
+	}
+	vis->spans = NULL;
+	vis->count = 0;
+	vis->cap = 0;
+	vis->pass_id = 0;
+	vis->buffer = nil;
+	vis->accumulate = NO;
 }
 
 - (void)dtvRunWork
@@ -10761,13 +11424,14 @@ rw_dtrace_dump(void)
 			blits++;
 		} else if (work->render != nil) {
 			draws++;
-		} else if (!work->clearOnly) {
+		} else if (!work->clearOnly && !work->visibilityOnly) {
 			dispatches++;
 		}
 	}
 	_status = RW_CB_COMMITTED;
 	/* noted as the next work begins, since a work's own targets are not yet drawn while it takes its textures in */
 	DtvMetalWork *before = nil;
+	struct rw_vis_pass vis = { 0 };
 
 	rw_run_written = [[NSMutableArray alloc] init];
 	for (DtvMetalWork *work in _work) {
@@ -10775,6 +11439,21 @@ rw_dtrace_dump(void)
 			rw_run_wrote(before);
 		}
 		before = work;
+		if (vis.pass_id != 0 && work->visibilityPass != vis.pass_id) {
+			rw_vis_finish_pass(&vis);
+		}
+		if (work->visibilityOnly) {
+			rw_vis_end_active(&vis);
+			if (work->visibilityBuffer != nil && work->visibilityMode != 0) {
+				if (vis.pass_id == 0) {
+					vis.pass_id = work->visibilityPass;
+					vis.buffer = (DtvMetalBuffer *)work->visibilityBuffer;
+					vis.accumulate = work->visibilityAccumulate;
+				}
+				(void)rw_vis_push(&vis, NULL, work->visibilityOffset, work->visibilityMode);
+			}
+			continue;
+		}
 		/* dtvmetal_stats: the start of this item in the run, for a draw's setup
 		 * counter (stats.h) -- one clock read an item when the counters are on,
 		 * one test of a static when they are off */
@@ -10814,6 +11493,39 @@ rw_dtrace_dump(void)
 			continue;
 		}
 		if (work->render != nil) {
+			if (work->visibilityMode != 0 && work->visibilityBuffer != nil) {
+				BOOL share = vis.active != NULL &&
+				    vis.pass_id == work->visibilityPass &&
+				    vis.buffer == work->visibilityBuffer &&
+				    vis.active_offset == work->visibilityOffset &&
+				    vis.active_mode == work->visibilityMode;
+
+				if (!share) {
+					rw_vis_end_active(&vis);
+					if (vis.pass_id == 0) {
+						vis.pass_id = work->visibilityPass;
+						vis.buffer = (DtvMetalBuffer *)work->visibilityBuffer;
+						vis.accumulate = work->visibilityAccumulate;
+					}
+					char qwhy[256] = { 0 };
+					struct rwa_query *q =
+					    MESA(query_begin, [[_queue device] mesaDevice], qwhy, sizeof(qwhy));
+
+					if (q == NULL) {
+						rw_print("occlusion query begin failed: %s\n", qwhy);
+					}
+					if (rw_vis_push(&vis, q, work->visibilityOffset, work->visibilityMode)) {
+						vis.active = q;
+						vis.active_offset = work->visibilityOffset;
+						vis.active_mode = work->visibilityMode;
+					} else if (q != NULL) {
+						MESA_VOID(query_end, q);
+						(void)MESA(query_result, q, NULL, qwhy, sizeof(qwhy));
+					}
+				}
+			} else if (vis.active != NULL) {
+				rw_vis_end_active(&vis);
+			}
 			(void)[self runDraw:work why:why size:sizeof(why) itemStart:t_item];   /* (a draw that fails is said and skipped) */
 			continue;
 		}
@@ -10912,6 +11624,9 @@ rw_dtrace_dump(void)
 	}
 	if (before != nil) {
 		rw_run_wrote(before);
+	}
+	if (vis.pass_id != 0) {
+		rw_vis_finish_pass(&vis);
 	}
 	if (_fenced) {
 		[self dtvLeaveToWaiter];
@@ -11294,7 +12009,7 @@ rw_bisect_start(void)
 		size_t size = sizeof(args) - 1;
 
 		known = 1;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && (at = strstr(args, "dtvmetal_bisect=")) != NULL) {
+		if (dtv_boot_args(args, &size) == 0 && (at = strstr(args, "dtvmetal_bisect=")) != NULL) {
 			start = strtoull(at + strlen("dtvmetal_bisect="), NULL, 10);
 		}
 	}
@@ -11558,7 +12273,7 @@ rw_bisect_skipped_group(void)
 	if (sync < 0) {
 		char args[1024] = "";
 		size_t sz = sizeof(args) - 1;
-		sync = sysctlbyname("kern.bootargs", args, &sz, NULL, 0) == 0 && strstr(args, "dtvmetal_sync=1") != NULL;
+		sync = dtv_boot_args(args, &sz) == 0 && strstr(args, "dtvmetal_sync=1") != NULL;
 	}
 	if (sync) {
 		rw_print("sync draw %s (%s): %u colours (formats %lu %lu %lu, the first %lux%lu), %u vertices "
@@ -11733,7 +12448,8 @@ rw_say_sync_inputs(DtvMetalWork *work)
 
 	RW_ONCE("the first -waitUntilScheduled comes from %s\n", rw_thread_say(who, sizeof(who)));
 	__atomic_store_n(&rw_waits_scheduled, YES, __ATOMIC_RELAXED);
-	if (rw_async_mode() >= 2 || rw_fence_mode([_queue device])) {
+	if (rw_async_mode() >= 2 || rw_fence_mode([_queue device]) ||
+	    __atomic_load_n(&_held, __ATOMIC_ACQUIRE)) {
 		[self dtvWaitRan:"waitUntilScheduled"];
 	}
 }
@@ -11766,7 +12482,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		dispatch_async(queue, ^{ handler(self); });
 		return;
 	}
-	if (_ran != nil) {
+	if (_ran != nil && rw_async_mode() != 0) {
 		/* dtvmetal_async: never on the submission thread, where a handler that waits on a later
 		 * buffer would wait for ever; in order, on a serial queue of this driver's */
 		dispatch_async(rw_handler_queue(), ^{ handler(self); });
@@ -11787,23 +12503,93 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	if (*list == nil) {
 		*list = [[NSMutableArray alloc] init];
 	}
-	[*list addObject:[[handler copy] autorelease]];
+	id copied = [handler copy];
+
+	[*list addObject:copied];
+	[copied release];
 	return YES;
 }
 
-/* With dtvmetal_async the run takes the lists (dtvDeliverHandlers) on the submission thread, so
- * keeping and taking are done under this buffer's lock; without it, both happen on one thread. */
 - (BOOL)dtvKeep:(void (^)(id))handler completed:(BOOL)completed
 {
 	BOOL kept;
 
-	if (rw_async_mode() == 0) {
-		return [self dtvKeepLocked:handler completed:completed];
-	}
-	@synchronized (self) {
-		kept = [self dtvKeepLocked:handler completed:completed];
-	}
+	pthread_mutex_lock(&_handlerLock);
+	kept = [self dtvKeepLocked:handler completed:completed];
+	pthread_mutex_unlock(&_handlerLock);
 	return kept;
+}
+
+/*
+ * Swift's "await commandBuffer.scheduled()" and "await commandBuffer.completed()" call
+ * -__waitUntilScheduledAsync: and -__waitUntilCompletedAsync:. Each block runs once, after every
+ * handler of that kind (including one added after the await), at once when all have already run,
+ * and never on the submission thread. After Project Malum 9b71ed39 (MIT).
+ */
+- (void)dtvAwait:(void (^)(id))block completed:(int)completed
+{
+	if (block == NULL) {
+		return;
+	}
+	BOOL over;
+
+	pthread_mutex_lock(&_handlerLock);
+	over = _awaitOver[completed];
+	if (!over) {
+		NSMutableArray **list = completed ? &_awaitCompleted : &_awaitScheduled;
+
+		if (*list == nil) {
+			*list = [[NSMutableArray alloc] init];
+		}
+		id copied = [block copy];
+
+		[*list addObject:copied];
+		[copied release];
+	}
+	pthread_mutex_unlock(&_handlerLock);
+	if (over) {
+		if (completed && _status == RW_CB_SCHEDULED) {
+			[self dtvFence];
+		}
+		if (rw_on_submission_thread) {
+			dispatch_async(rw_handler_queue(), ^{ block(self); });
+		} else {
+			block(self);
+		}
+	}
+}
+
+- (void)dtvFinishAwait:(int)completed
+{
+	pthread_mutex_lock(&_handlerLock);
+	BOOL needFence = completed && [_awaitCompleted count] > 0 && _status == RW_CB_SCHEDULED;
+	pthread_mutex_unlock(&_handlerLock);
+	if (needFence) {
+		[self dtvFence];
+	}
+	pthread_mutex_lock(&_handlerLock);
+	_awaitOver[completed] = YES;
+	NSMutableArray **list = completed ? &_awaitCompleted : &_awaitScheduled;
+	NSArray *waiting = *list;
+	*list = nil;
+	pthread_mutex_unlock(&_handlerLock);
+	if (completed && [waiting count] > 0 && _status == RW_CB_SCHEDULED) {
+		[self dtvFence];
+	}
+	for (id block in waiting) {
+		((void (^)(id))block)(self);
+	}
+	[waiting release];
+}
+
+- (void)__waitUntilScheduledAsync:(void (^)(id))block
+{
+	[self dtvAwait:block completed:0];
+}
+
+- (void)__waitUntilCompletedAsync:(void (^)(id))block
+{
+	[self dtvAwait:block completed:1];
 }
 
 - (void)addScheduledHandler:(void (^)(id))handler
@@ -11836,32 +12622,40 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	}
 }
 
-/* Called from the one place the work is done. The order is Metal's: scheduled first, then
- * the fence, then completed. */
+/* Called from the one place the work is done. The order is Metal's: scheduled handlers then
+ * scheduled awaits, then signals and the fence, then completed handlers then completed awaits. */
 - (void)dtvDeliverHandlers
 {
 	NSArray *scheduled, *completed, *signals;
+	BOOL hasAwaitCompleted;
 
-	if (rw_async_mode() != 0) {
-		@synchronized (self) {
-			scheduled = _scheduled;
-			completed = _completed;
-			signals = _signals;
-			_scheduled = nil;
-			_completed = nil;
-			_signals = nil;
+	pthread_mutex_lock(&_handlerLock);
+	scheduled = _scheduled;
+	completed = _completed;
+	signals = _signals;
+	_scheduled = nil;
+	_completed = nil;
+	_signals = nil;
+	if ([scheduled count] == 0 && [completed count] == 0 && [signals count] == 0 &&
+	    [_awaitScheduled count] == 0 && [_awaitCompleted count] == 0) {
+		_awaitOver[0] = YES;
+		_awaitOver[1] = YES;
+		pthread_mutex_unlock(&_handlerLock);
+		[scheduled release];
+		[completed release];
+		[signals release];
+		return;
+	}
+	hasAwaitCompleted = [_awaitCompleted count] > 0;
+	pthread_mutex_unlock(&_handlerLock);
+
+	[self dtvDeliver:^(id cb) {
+		for (id handler in scheduled) {
+			((void (^)(id))handler)(cb);
 		}
-	} else {
-		scheduled = _scheduled;
-		completed = _completed;
-		signals = _signals;
-		_scheduled = nil;
-		_completed = nil;
-		_signals = nil;
-	}
-	for (id handler in scheduled) {
-		[self dtvDeliver:(void (^)(id))handler];
-	}
+		[(DtvMetalCommandBuffer *)cb dtvFinishAwait:0];
+	}];
+	[scheduled release];
 	if ([signals count] > 0) {
 		[self dtvFence];
 		for (NSArray *pair in signals) {
@@ -11876,16 +12670,17 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		}
 		[signals release];
 	}
-	if ([completed count] > 0 && _status != RW_CB_ERROR) {
-		/* A completed handler is a promise about the GPU, so it is made true before it
-		 * is kept: -dtvFence (-waitUntilCompleted) is this driver's fence and sets the status the
-		 * handler will read. */
+	if (([completed count] > 0 || hasAwaitCompleted) && _status != RW_CB_ERROR) {
+		/* A completed handler or await is a promise about the GPU, so it is made true
+		 * before it is kept: -dtvFence (-waitUntilCompleted) sets the status it will read. */
 		[self dtvFence];
 	}
-	for (id handler in completed) {
-		[self dtvDeliver:(void (^)(id))handler];
-	}
-	[scheduled release];
+	[self dtvDeliver:^(id cb) {
+		for (id handler in completed) {
+			((void (^)(id))handler)(cb);
+		}
+		[(DtvMetalCommandBuffer *)cb dtvFinishAwait:1];
+	}];
 	[completed release];
 }
 
@@ -11901,7 +12696,8 @@ rw_say_sync_inputs(DtvMetalWork *work)
 - (BOOL)commitAndWaitUntilSubmitted
 {
 	[self commit];
-	if (rw_async_mode() >= 2 || rw_fence_mode([_queue device])) {
+	if (rw_async_mode() >= 2 || rw_fence_mode([_queue device]) ||
+	    __atomic_load_n(&_held, __ATOMIC_ACQUIRE)) {
 		RW_ONCE("dtvmetal_async: the first -commitAndWaitUntilSubmitted waits for its buffer's run\n");
 		[self dtvWait:_left != nil ? _left : _ran for:"commitAndWaitUntilSubmitted"];
 	}
@@ -11994,6 +12790,13 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	BOOL _anyPlanes, _planesCleared[8], _planesLost;
 	MTLScissorRect _reach;
 	NSUInteger _firstWork;
+	/* occlusion queries (setVisibilityResultMode:offset:), after Project Malum 1e73950d (MIT) */
+	id _visibilityBuffer;
+	BOOL _visibilityAccumulate;
+	unsigned _visibilityMode;
+	size_t _visibilityOffset;
+	uint64_t _visibilityPass;
+	BOOL _visibilityNamedDirty;
 }
 
 - (instancetype)initWithDtvCommandBuffer:(DtvMetalCommandBuffer *)commandBuffer
@@ -12107,6 +12910,21 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		if (stex != nil && [sa loadAction] == MTLLoadActionClear) {
 			_clearStencil = (unsigned)[sa clearStencil];
 			_clearsStencil = YES;
+		}
+	}
+	if (!rw_compositor() && rw_queries_available()) {
+		id vis = [descriptor visibilityResultBuffer];
+
+		if (vis != nil && [vis isKindOfClass:[DtvMetalBuffer class]]) {
+			static uint64_t rw_vis_pass_seq;
+			SEL typeSel = sel_registerName("visibilityResultType");
+
+			_visibilityBuffer = [vis retain];
+			_visibilityPass = __atomic_add_fetch(&rw_vis_pass_seq, 1, __ATOMIC_RELAXED);
+			if ([descriptor respondsToSelector:typeSel]) {
+				_visibilityAccumulate =
+				    ((NSUInteger (*)(id, SEL))objc_msgSend)(descriptor, typeSel) == 1;
+			}
 		}
 	}
 	return self;
@@ -12347,6 +13165,14 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	work->clearsStencil = _clearsStencil;
 	work->stencilReference[0] = _stencilReference[0];
 	work->stencilReference[1] = _stencilReference[1];
+	work->visibilityPass = _visibilityPass;
+	if (_visibilityMode != 0 && _visibilityBuffer != nil) {
+		work->visibilityBuffer = _visibilityBuffer;
+		work->visibilityOffset = _visibilityOffset;
+		work->visibilityMode = _visibilityMode;
+		work->visibilityAccumulate = _visibilityAccumulate;
+		_visibilityNamedDirty = NO;
+	}
 	work->depthRange[0] = _depthRange[0];
 	work->depthRange[1] = _depthRange[1];
 	work->hasDepthRange = _hasDepthRange;
@@ -12739,9 +13565,66 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	_stencilReference[0] = front;
 	_stencilReference[1] = back;
 }
+/* Record a named visibility place that saw no draw before mode/offset changed or pass ended. */
+- (void)dtvFlushVisibilityPlace
+{
+	if (!_visibilityNamedDirty || _visibilityMode == 0 || _visibilityBuffer == nil) {
+		_visibilityNamedDirty = NO;
+		return;
+	}
+	DtvMetalWork *work = [[DtvMetalWork alloc] init];
+
+	work->visibilityOnly = YES;
+	work->visibilityBuffer = _visibilityBuffer;
+	work->visibilityOffset = _visibilityOffset;
+	work->visibilityMode = _visibilityMode;
+	work->visibilityAccumulate = _visibilityAccumulate;
+	work->visibilityPass = _visibilityPass;
+	[_commandBuffer recordWork:work];
+	[work release];
+	_visibilityNamedDirty = NO;
+}
+/* Occlusion queries (semantics after Project Malum 1e73950d, MIT). */
 - (void)setVisibilityResultMode:(NSUInteger)mode offset:(NSUInteger)offset
 {
-	(void)mode; (void)offset;
+	if (rw_compositor() || !rw_queries_available()) {
+		return;
+	}
+	if (mode == _visibilityMode && (mode == 0 || offset == _visibilityOffset)) {
+		return;
+	}
+	[self dtvFlushVisibilityPlace];
+	_visibilityMode = 0;
+	_visibilityOffset = 0;
+	_visibilityNamedDirty = NO;
+	if (mode == 0) {
+		return;
+	}
+	if (mode > 2) {
+		RW_ONCE("setVisibilityResultMode:%lu: unknown mode, ignoring\n",
+			(unsigned long)mode);
+		return;
+	}
+	if (_visibilityBuffer == nil) {
+		RW_ONCE("setVisibilityResultMode: pass has no visibilityResultBuffer, ignoring\n");
+		return;
+	}
+	NSUInteger len = [(DtvMetalBuffer *)_visibilityBuffer length];
+
+	if (offset % 8 != 0) {
+		RW_ONCE("setVisibilityResultMode: offset %lu is not a multiple of 8, ignoring\n",
+			(unsigned long)offset);
+		return;
+	}
+	if (len < 8 || offset > len - 8) {
+		RW_ONCE("setVisibilityResultMode: offset %lu lies outside visibilityResultBuffer "
+			"of %lu bytes, ignoring\n",
+			(unsigned long)offset, (unsigned long)len);
+		return;
+	}
+	_visibilityMode = (unsigned)mode;
+	_visibilityOffset = (size_t)offset;
+	_visibilityNamedDirty = YES;
 }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const void *)mappings
 {
@@ -13501,11 +14384,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		work->clearStencil = _clearStencil;
 		work->clearsDepth = _clearsDepth;
 		work->clearsStencil = _clearsStencil;
+		work->visibilityPass = _visibilityPass;
 		[_commandBuffer recordWork:work];
 		[work release];
 		_clearMask = 0;
 		_clearsDepth = _clearsStencil = NO;
 	}
+	[self dtvFlushVisibilityPlace];
 	for (unsigned i = 0; i < _colorCount && i < 8; i++) {
 		id from = _color[i], to = _resolveTo[i];
 
@@ -13543,7 +14428,16 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[_depthView release];
 		_depthView = nil;
 	}
+	[_visibilityBuffer release];
+	_visibilityBuffer = nil;
 	[super endEncoding];
+}
+
+- (void)dealloc
+{
+	[_visibilityBuffer release];
+	_visibilityBuffer = nil;
+	[super dealloc];
 }
 
 @end
@@ -14737,7 +15631,7 @@ rw_function_constants_enabled(void)
 		size_t size = sizeof(args) - 1;
 		const char *at;
 
-		enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		enabled = dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_fc=")) != NULL && (at == args || at[-1] == ' ') &&
 		    at[strlen("dtvmetal_fc=")] == '1';
 	}
@@ -14844,7 +15738,7 @@ rw_generic_mode(void)
 		const char *at;
 
 		mode = 2;
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		if (dtv_boot_args(args, &size) == 0 &&
 		    (at = strstr(args, "dtvmetal_generic=")) != NULL && (at == args || at[-1] == ' ')) {
 			mode = at[strlen("dtvmetal_generic=")] - '0';
 			if (mode < 0 || mode > 2) {
@@ -14916,7 +15810,7 @@ rw_reads_framebuffer(id base, id values)
 		char args[1024] = "";
 		size_t size = sizeof(args) - 1;
 
-		off = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		off = dtv_boot_args(args, &size) == 0 &&
 		      strstr(args, "dtvmetal_fetch=0") != NULL;
 	}
 	if (off || !rw_constant_byte(base, values, @"fc_framebuffer_fetch", &given) || given != 0) {

@@ -9,6 +9,8 @@
  *   metal_reflection_host FILE.metallib compare   both reflections of every pipeline, in full
  *   metal_reflection_host FILE.metallib driver    the device's methods, one by one
  *   metal_reflection_host FILE.metallib missing NAME   Metal without NAME: nil and one line
+ *   metal_reflection_host FILE.metallib archive        MTLPipelineOptionFailOnBinaryArchiveMiss
+ *   metal_reflection_host FILE.metallib archive-ws     ... as WindowServer (never misses)
  *   metal_reflection_host FILE.metallib functions      each function against Apple's own
  *       -[MTLFunction reflectionWithOptions:], for a library that is not ours (SceneKit's)
  *
@@ -555,7 +557,7 @@ static void check_device(id<MTLDevice> device, id<MTLLibrary> library)
 		}
 		snprintf(what, sizeof(what), "render, options %lu", options);
 		check(state != nil &&
-			  ((options & 3) != 0 ? names_are([reflection vertexBindings], vertex) &&
+			  ((options & 7) != 0 ? names_are([reflection vertexBindings], vertex) &&
 						    names_are([reflection fragmentBindings], fragment)
 					      : reflection == nil),
 		      what);
@@ -717,6 +719,256 @@ static void check_device(id<MTLDevice> device, id<MTLLibrary> library)
 	}
 }
 
+static void check_archives(id<MTLDevice> device, id<MTLLibrary> library, BOOL compositor)
+{
+	NSError *error = nil;
+	const MTLPipelineOption fail = MTLPipelineOptionFailOnBinaryArchiveMiss;
+	MTLRenderPipelineDescriptor *rd =
+	    render(named(library, @"partly"), named(library, @"flat_fragment"));
+	rd.vertexDescriptor = corners();
+	MTLComputePipelineDescriptor *cd = [[[MTLComputePipelineDescriptor alloc] init] autorelease];
+	cd.computeFunction = named(library, @"small");
+
+	/* DtvMetalBinaryArchive basic contract: device, label, serializeToURL */
+	MTLBinaryArchiveDescriptor *bd = [[[MTLBinaryArchiveDescriptor alloc] init] autorelease];
+	id<MTLBinaryArchive> empty = [device newBinaryArchiveWithDescriptor:bd error:&error];
+	BOOL basic = empty != nil && error == nil && empty.device == device &&
+		     strcmp(object_getClassName(empty), "DtvMetalBinaryArchive") == 0;
+	empty.label = @"probe-archive";
+	basic = basic && [empty.label isEqualToString:@"probe-archive"];
+	NSError *ser_err = nil;
+	basic = basic &&
+		[empty serializeToURL:[NSURL fileURLWithPath:@"/dev/null"] error:&ser_err] &&
+		ser_err == nil;
+	check(basic, "newBinaryArchiveWithDescriptor: returns a DtvMetalBinaryArchive");
+
+	/* without binaryArchives, FailOnBinaryArchiveMiss builds as usual and returns reflection */
+	for (int empty_arr = 0; empty_arr < 2; empty_arr++) {
+		rd.binaryArchives = empty_arr ? @[] : nil;
+		cd.binaryArchives = empty_arr ? @[] : nil;
+		MTLRenderPipelineReflection *rr = nil;
+		MTLComputePipelineReflection *cr = nil;
+		NSError *re = nil, *ce = nil;
+		id rs = [device newRenderPipelineStateWithDescriptor:rd
+							     options:fail
+							  reflection:&rr
+							       error:&re];
+		id cs = [device newComputePipelineStateWithDescriptor:cd
+							      options:fail
+							   reflection:&cr
+								error:&ce];
+		__block BOOL r_async = NO, c_async = NO;
+		[device newRenderPipelineStateWithDescriptor:rd
+						     options:fail
+					   completionHandler:^(id<MTLRenderPipelineState> s,
+							       MTLRenderPipelineReflection *r,
+							       NSError *e) {
+					     r_async = s != nil && r != nil && e == nil;
+					   }];
+		[device newComputePipelineStateWithDescriptor:cd
+						      options:fail
+					    completionHandler:^(id<MTLComputePipelineState> s,
+								MTLComputePipelineReflection *r,
+								NSError *e) {
+					      c_async = s != nil && r != nil && e == nil;
+					    }];
+		check(rs != nil && rr != nil && re == nil && cs != nil && cr != nil && ce == nil &&
+			  r_async && c_async,
+		      empty_arr ? "empty binaryArchives array builds with reflection"
+				: "nil binaryArchives builds with reflection");
+		[rs release];
+		[cs release];
+	}
+
+	/* compute function with FailOnBinaryArchiveMiss returns reflection too */
+	{
+		MTLComputePipelineReflection *cr = nil;
+		NSError *ce = nil;
+		id cs = [device newComputePipelineStateWithFunction:named(library, @"small")
+							    options:fail
+							 reflection:&cr
+							      error:&ce];
+		__block BOOL c_async = NO;
+		[device newComputePipelineStateWithFunction:named(library, @"small")
+						    options:fail
+					  completionHandler:^(id<MTLComputePipelineState> s,
+							      MTLComputePipelineReflection *r,
+							      NSError *e) {
+					    c_async = s != nil && r != nil && e == nil;
+					  }];
+		check(cs != nil && cr != nil && ce == nil && c_async,
+		      "compute function with FailOnBinaryArchiveMiss returns reflection");
+		[cs release];
+	}
+
+	/* empty archive: misses with FailOnBinaryArchiveMiss (unless WindowServer), succeeds with 0 */
+	{
+		rd.binaryArchives = @[ empty ];
+		cd.binaryArchives = @[ empty ];
+		MTLRenderPipelineReflection *rr = (id)rd;
+		MTLComputePipelineReflection *cr = (id)cd;
+		NSError *re = nil, *ce = nil;
+		id rs = [device newRenderPipelineStateWithDescriptor:rd
+							     options:fail
+							  reflection:&rr
+							       error:&re];
+		id cs = [device newComputePipelineStateWithDescriptor:cd
+							      options:fail
+							   reflection:&cr
+								error:&ce];
+		__block BOOL r_async_made = NO, r_async_ok = NO;
+		__block BOOL c_async_made = NO, c_async_ok = NO;
+		[device newRenderPipelineStateWithDescriptor:rd
+						     options:fail
+					   completionHandler:^(id<MTLRenderPipelineState> s,
+							       MTLRenderPipelineReflection *r,
+							       NSError *e) {
+					     r_async_made = s != nil;
+					     r_async_ok = (s != nil) == (e == nil) &&
+							  (s != nil) == (r != nil);
+					   }];
+		[device newComputePipelineStateWithDescriptor:cd
+						      options:fail
+					    completionHandler:^(id<MTLComputePipelineState> s,
+								MTLComputePipelineReflection *r,
+								NSError *e) {
+					      c_async_made = s != nil;
+					      c_async_ok = (s != nil) == (e == nil) &&
+							   (s != nil) == (r != nil);
+					    }];
+		if (compositor) {
+			check(rs != nil && rr != nil && re == nil && r_async_made && r_async_ok &&
+				  cs != nil && cr != nil && ce == nil && c_async_made && c_async_ok,
+			      "WindowServer gets pipelines even with an empty archive");
+		} else {
+			check(rs == nil && rr == nil && re != nil && !r_async_made && r_async_ok &&
+				  cs == nil && cr == nil && ce != nil && !c_async_made &&
+				  c_async_ok,
+			      "empty archive with FailOnBinaryArchiveMiss returns nil, nil "
+			      "reflection, and error");
+		}
+		[rs release];
+		[cs release];
+
+		/* options = 0 ignores empty archive and builds normally */
+		re = nil;
+		ce = nil;
+		rs = [device newRenderPipelineStateWithDescriptor:rd
+							  options:0
+						       reflection:NULL
+							    error:&re];
+		cs = [device newComputePipelineStateWithDescriptor:cd
+							   options:0
+							reflection:NULL
+							     error:&ce];
+		check(rs != nil && re == nil && cs != nil && ce == nil,
+		      "empty archive with options 0 builds normally");
+		[rs release];
+		[cs release];
+	}
+
+	/* tile and mesh descriptors with empty archive and FailOnBinaryArchiveMiss fail cleanly */
+	{
+		MTLTileRenderPipelineDescriptor *td =
+		    [[[MTLTileRenderPipelineDescriptor alloc] init] autorelease];
+		td.binaryArchives = @[ empty ];
+		MTLRenderPipelineReflection *tr = (id)rd;
+		NSError *te = nil;
+		id ts = [device newRenderPipelineStateWithTileDescriptor:td
+								 options:fail
+							      reflection:&tr
+								   error:&te];
+		__block BOOL t_async = NO;
+		[device newRenderPipelineStateWithTileDescriptor:td
+							 options:fail
+					       completionHandler:^(id<MTLRenderPipelineState> s,
+								   MTLRenderPipelineReflection *r,
+								   NSError *e) {
+						 t_async = s == nil && r == nil && e != nil;
+					       }];
+		MTLMeshRenderPipelineDescriptor *md =
+		    [[[MTLMeshRenderPipelineDescriptor alloc] init] autorelease];
+		md.binaryArchives = @[ empty ];
+		MTLRenderPipelineReflection *mr = (id)rd;
+		NSError *me = nil;
+		id ms = [device newRenderPipelineStateWithMeshDescriptor:md
+								 options:fail
+							      reflection:&mr
+								   error:&me];
+		__block BOOL m_async = NO;
+		[device newRenderPipelineStateWithMeshDescriptor:md
+							 options:fail
+					       completionHandler:^(id<MTLRenderPipelineState> s,
+								   MTLRenderPipelineReflection *r,
+								   NSError *e) {
+						 m_async = s == nil && r == nil && e != nil;
+					       }];
+		check(ts == nil && tr == nil && te != nil && t_async && ms == nil && mr == nil &&
+			  me != nil && m_async,
+		      "tile and mesh forms with FailOnBinaryArchiveMiss fail cleanly");
+		[ts release];
+		[ms release];
+	}
+
+	/* each of the four add* methods marks an archive filled and lets pipelines build */
+	for (int kind = 0; kind < 4; kind++) {
+		id<MTLBinaryArchive> filled =
+		    [device newBinaryArchiveWithDescriptor:bd error:&error];
+		NSError *ae = nil;
+		BOOL added = NO;
+
+		if (kind == 0) {
+			added = [filled addRenderPipelineFunctionsWithDescriptor:rd error:&ae];
+		} else if (kind == 1) {
+			added = [filled addComputePipelineFunctionsWithDescriptor:cd error:&ae];
+		} else if (kind == 2) {
+			MTLTileRenderPipelineDescriptor *td =
+			    [[[MTLTileRenderPipelineDescriptor alloc] init] autorelease];
+			added = [filled addTileRenderPipelineFunctionsWithDescriptor:td error:&ae];
+		} else {
+			MTLFunctionDescriptor *fd =
+			    [[[MTLFunctionDescriptor alloc] init] autorelease];
+			fd.name = @"small";
+			added = [filled addFunctionWithDescriptor:fd library:library error:&ae];
+		}
+		rd.binaryArchives = @[ empty, filled ];
+		cd.binaryArchives = @[ empty, filled ];
+		MTLRenderPipelineReflection *rr = nil;
+		MTLComputePipelineReflection *cr = nil;
+		NSError *re = nil, *ce = nil;
+		id rs = [device newRenderPipelineStateWithDescriptor:rd
+							     options:fail
+							  reflection:&rr
+							       error:&re];
+		id cs = [device newComputePipelineStateWithDescriptor:cd
+							      options:fail
+							   reflection:&cr
+								error:&ce];
+		__block BOOL r_async = NO, c_async = NO;
+		[device newRenderPipelineStateWithDescriptor:rd
+						     options:fail
+					   completionHandler:^(id<MTLRenderPipelineState> s,
+							       MTLRenderPipelineReflection *r,
+							       NSError *e) {
+					     r_async = s != nil && r != nil && e == nil;
+					   }];
+		[device newComputePipelineStateWithDescriptor:cd
+						      options:fail
+					    completionHandler:^(id<MTLComputePipelineState> s,
+								MTLComputePipelineReflection *r,
+								NSError *e) {
+					      c_async = s != nil && r != nil && e == nil;
+					    }];
+		check(added && ae == nil && rs != nil && rr != nil && re == nil && cs != nil &&
+			  cr != nil && ce == nil && r_async && c_async,
+		      "filled archive builds render and compute pipelines with reflection");
+		[rs release];
+		[cs release];
+		[filled release];
+	}
+	[empty release];
+}
+
 int main(int argc, char **argv)
 {
 	static const char *const services[] = {
@@ -734,10 +986,15 @@ int main(int argc, char **argv)
 	}
 	missing_name = argc > 3 ? argv[3] : NULL;
 	old_library = is_missing("rwa_module_reflect");
+	BOOL archive_ws = strcmp(argv[2], "archive-ws") == 0;
+	if (archive_ws) {
+		setprogname("WindowServer");
+	}
 	@autoreleasepool {
 		NSError *error = nil;
 		NSURL *url = [NSURL fileURLWithPath:@(argv[1])];
-		bool ours = strcmp(argv[2], "driver") == 0 || strcmp(argv[2], "missing") == 0;
+		bool ours = strcmp(argv[2], "driver") == 0 || strcmp(argv[2], "missing") == 0 ||
+			    strcmp(argv[2], "archive") == 0 || archive_ws;
 		id<MTLDevice> device =
 		    ours ? (id<MTLDevice>)[[DtvMetalDevice alloc] initWithAcceleratorPort:IO_OBJECT_NULL]
 			 : MTLCreateSystemDefaultDevice();
@@ -761,6 +1018,8 @@ int main(int argc, char **argv)
 			functions(library);
 		} else if (strcmp(argv[2], "driver") == 0) {
 			check_device(device, library);
+		} else if (strcmp(argv[2], "archive") == 0 || archive_ws) {
+			check_archives(device, library, archive_ws);
 		} else if (strcmp(argv[2], "missing") == 0) {
 			MTLRenderPipelineDescriptor *d =
 			    render(named(library, @"partly"), named(library, @"flat_fragment"));

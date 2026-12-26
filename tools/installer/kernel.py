@@ -34,12 +34,10 @@ MAX_VNODES = 132096
 
 @dataclass(frozen=True)
 class Profile:
-    """A way to start: a line of ``configs/macos-27/profiles`` and what is changed in it."""
+    """A way to start: a line of ``configs/macos-27/profiles`` and what goes with it."""
 
     name: str
     line: str
-    settings: Mapping[str, str]
-    without: tuple[str, ...]
     sip_off: int  # /chosen/asmb/lp-sip0: 2 lifts the protection of the file system
     payload: str  # the file's name on BOOT
     about: str
@@ -49,17 +47,13 @@ PROFILES = {
     "everyday": Profile(
         "everyday",
         "daily",
-        {},
-        (),
         2,
         "payload.bin",
-        "the one used most; stand-ins answer for Apple's Sandbox and AMFI",
+        "stand-ins answer for Apple's Sandbox and AMFI; what is added to the system goes in here",
     ),
     "strict": Profile(
         "strict",
-        "daily",
-        {"dtvapplesec": "255"},
-        ("ipc_control_port_options", "dtvsbcheck"),
+        "strict",
         0,
         "payload-strict.bin",
         "Apple's own Sandbox, AMFI and System Integrity Protection; a start is slower",
@@ -224,17 +218,10 @@ def boot_line(profile: Profile, *, local_network: bool = False, split: bool = Fa
         split_arguments,
     )
 
-    settings = dict(profile.settings)
-    if local_network:
-        settings["dtvnet_open"] = "0"
+    settings = ["dtvnet_open=0"] if local_network else []
     kernel: list = []
     try:
-        arguments = apply_edits(
-            load_profile(profile.line),
-            [f"{name}={value}" for name, value in settings.items()],
-            list(profile.without),
-            [],
-        )
+        arguments = apply_edits(load_profile(profile.line), settings, [], [])
         if split:
             arguments, kernel = split_arguments(arguments)
         names = {argument.name for argument in arguments}

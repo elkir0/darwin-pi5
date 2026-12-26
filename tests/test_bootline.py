@@ -1,4 +1,4 @@
-"""tools/bootline: rendering, the edits, the bound, the errors, and the two profiles.
+"""tools/bootline: rendering, the edits, the bound, the errors, and the three profiles.
 
 The fixture is the boot line of the m27-hw-111 lot, the ``# cmdline:`` line of
 ``build/scratch/ref/manifest-111.txt``: ``daily.conf`` must render it with each
@@ -61,7 +61,7 @@ def write_profile(directory: Path, name: str, text: str) -> None:
     (directory / f"{name}.conf").write_text(text, encoding="utf-8")
 
 
-# --- the two profiles of the repository -----------------------------------------
+# --- the profiles of the repository -----------------------------------------
 
 
 # What the daily profile changed since that lot, on purpose: no list of programs any more
@@ -120,8 +120,19 @@ def test_daily_is_the_manifest_line_with_the_known_changes() -> None:
     assert tokens.count("dtvfbcost=10") == 1
 
 
+def test_strict_is_daily_with_apple_s_security() -> None:
+    """The line of m27-hw-280, now the usual one: three arguments apart, in place."""
+    daily = render_arguments(load_profile("daily")).split()
+    strict = render_arguments(load_profile("strict")).split()
+    relaxed = {"ipc_control_port_options=0", "dtvsbcheck=1"}
+    assert relaxed < set(daily)
+    assert strict == [token for token in daily if token not in relaxed] + ["dtvapplesec=255"]
+    # a program reads the mask (tools/guest-update/vaults.sh): it stays on the first line
+    assert "dtvapplesec=255" in render_split("strict")[0].split()
+
+
 def test_no_profile_names_a_program() -> None:
-    for name in ("daily", "minimal"):
+    for name in ("daily", "minimal", "strict"):
         assert not {arg.name for arg in load_profile(name)} & set(DAILY_REMOVED)
 
 
@@ -146,14 +157,14 @@ def test_minimal_is_a_subset_of_daily() -> None:
     )
 
 
-def test_both_profiles_render_within_the_bound(capsys: pytest.CaptureFixture[str]) -> None:
-    for name in ("daily", "minimal"):
+def test_every_profile_renders_within_the_bound(capsys: pytest.CaptureFixture[str]) -> None:
+    for name in ("daily", "minimal", "strict"):
         first, kernel = render_split(name)
         assert len(first) <= BOOT_LINE_MAX
         assert len(kernel) < 4096, "/chosen/dtv-kernel-args has no bound; this is common sense"
     assert main(["check"]) == 0
     out = capsys.readouterr().out
-    assert "daily:" in out and "minimal:" in out
+    assert "daily:" in out and "minimal:" in out and "strict:" in out
 
 
 # --- rendering -------------------------------------------------------------------
@@ -359,6 +370,34 @@ def test_include_comes_once_at_the_top(tmp_path: Path) -> None:
         load_profile("p", tmp_path)
     write_profile(tmp_path, "p", "include base\ninclude base\n")
     with pytest.raises(BootlineError, match="include comes once, at the top"):
+        load_profile("p", tmp_path)
+
+
+def test_without_leaves_out_an_included_argument(tmp_path: Path) -> None:
+    write_profile(tmp_path, "base", "a=1\n-b\nc=3\n")
+    write_profile(tmp_path, "p", "include base\nwithout a # why\nwithout -b\nd=4\n")
+    assert render_profile("p", tmp_path) == "c=3 d=4"
+    # left out, a name may come back with another value
+    write_profile(tmp_path, "p", "include base\nwithout a\na=2\n")
+    assert render_profile("p", tmp_path) == "-b c=3 a=2"
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("include base\nwithout zz\n", "'base' has no argument 'zz'"),
+        ("include base\nwithout a\nwithout a\n", "'base' has no argument 'a'"),
+        ("include base\nwithout a=1\n", "malformed without line"),
+        ("include base\nwithout\n", "malformed without line"),
+        ("include base\nwithout a c\n", "malformed without line"),
+        ("without a\n", "right under the include"),
+        ("include base\nd=4\nwithout a\n", "right under the include"),
+    ],
+)
+def test_a_wrong_without(tmp_path: Path, text: str, message: str) -> None:
+    write_profile(tmp_path, "base", "a=1\nc=3\n")
+    write_profile(tmp_path, "p", text)
+    with pytest.raises(BootlineError, match=message):
         load_profile("p", tmp_path)
 
 

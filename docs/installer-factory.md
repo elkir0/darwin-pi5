@@ -67,7 +67,7 @@ To add a file: a line in `kitlist.py` with its licence, its notice in `THIRD_PAR
 ## What the installer does
 
 The first start on the Pi runs `configs/installer/firstboot.sh` once, as root: the network services, the names, the time zone, then
-`quiet-services.sh` and `rest-services.sh on`, as the bench's update does. It then takes itself away.
+`quiet-services.sh`, `rest-services.sh on` and `network-time.sh`, as the bench's update does. It then takes itself away.
 
 `tools/installer/`, all of it in the kit but `kit.py`, `kitlist.py`, `refuse.py` and `__main__.py`. It runs with Python 3.9, the one a Mac
 has (`py39.py` gives the repository's tools what they use of 3.11).
@@ -78,7 +78,7 @@ has (`py39.py` gives the repository's tools what they use of 3.11).
 | the kernel | `kernel.py` | Apple's kexts joined (`tools.prelink`), the trust cache of Apple's three lists and our programs |
 | iSC | `rootfs.py` | 2 GiB, with the volumes xART, Preboot and Hardware |
 | macOS | `rootfs.py`, `filetree.py`, `apfs.py` | a clone of Apple's System image grown, with Data, Preboot and VM |
-| the payloads | `kernel.py` | `payload.bin` (*everyday*) and `payload-strict.bin`, from `configs/macos-27/profiles/daily.conf` |
+| the payloads | `kernel.py` | `payload.bin` (*everyday*) and `payload-strict.bin`, from `daily.conf` and `strict.conf` of `configs/macos-27/profiles` |
 | the disk | `boot.py`, `fat32.py`, `gpt.py`, `compose.py` | one file: BOOT, iSC, macOS |
 | the check | `verify.py` | our reading, then `fsck_msdos -n` and `fsck_apfs -n` |
 
@@ -118,7 +118,7 @@ The factory looks into both, and writes what it finds in the manifest; the insta
 | `loader.features`: `compressed-payload` | the loader's message for a corrupt LZ4 block, in `kernel8.img` | compresses both payloads (`tools.payload compress`) |
 | `kernel.features`: `kernel-args` | the name `dtv-kernel-args` in the kernel (patch 0238) | splits the boot line, as `tools.bootline render --split` does; without it, one line, from which what only measures (`dtvfbcost`, then `dtvmetal_stats`…) is taken out until it has 1,023 bytes |
 
-The network is `dtvnet_open=2`, the `daily` profile's: the web without Apple's servers. `--local-network` makes it `0`. There is no option for `1`,
+The network is `dtvnet_open=2`, the profiles' own: the web without Apple's servers. `--local-network` makes it `0`. There is no option for `1`,
 with which macOS would talk to Apple's servers by itself.
 
 ## In GitHub Actions
@@ -129,7 +129,8 @@ bundle, and it **publishes nothing**: a release is made by a person, from a comp
 
 ## Before a first publication
 
-- [ ] A disk made by the installer started on a Pi 5, from USB, without the bench; the same with *strict*.
+- [ ] A disk made by the installer started on a Pi 5, from USB, without the bench; the same with *strict*. Then make *strict* the
+      installer's own default, as it is the bench's since 2026-12-26 (`--profile` in `cli.py`, `docs/install.md`).
 - [ ] The first start's script (`firstboot.sh`) seen at work: macOS starts the jobs of `/Library` with the first session, and QEMU has no
       screen for one. Same for the names, the keyboard and the language that were chosen.
 - [ ] The programs built without the builder's paths, or the scrubbed ones tried on the board.

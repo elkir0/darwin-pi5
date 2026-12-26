@@ -1707,6 +1707,8 @@ test_bo_mmu(void)
 	    pt[pg_a + 1] == (pfns_a[1] | DTV_V3D_PTE_VALID | DTV_V3D_PTE_WRITEABLE) &&
 	    pt[pg_a + 2] == (pfns_a[2] | DTV_V3D_PTE_VALID | DTV_V3D_PTE_WRITEABLE),
 	    "BO A PTEs equal pfn | VALID | WRITEABLE (4 KiB only, no big/super bits)");
+	const uint32_t guard = (uint32_t)(hw.scratch.phys >> 12) | DTV_V3D_PTE_VALID;
+	check(pt[pg_a + 3] == guard, "the page behind BO A is the scratch page, to read only");
 	check(fg.mmuc_flush_count == flushes_before + 1u &&
 	    fg.mmu_tlb_clear_count == tlbs_before + 1u,
 	    "BO A map flushed MMUC and cleared TLB");
@@ -1714,16 +1716,17 @@ test_bo_mmu(void)
 	uint32_t pfns_b[5] = { 0x40000u, 0x40001u, 0x40002u, 0x40003u, 0x40004u };
 	uint32_t off_b = 0u;
 	rc = dtv_v3d_hw_map_bo(&hw, pfns_b, 5u, &off_b);
-	check(rc == DTV_V3D_OK && off_b == off_a + 3u * DTV_V3D_PAGE_SIZE,
-	    "BO B placed immediately after BO A");
+	check(rc == DTV_V3D_OK && off_b == off_a + 4u * DTV_V3D_PAGE_SIZE && pt[pg_a + 3] == guard &&
+	    pt[(off_b >> 12) + 5u] == guard, "BO B placed behind BO A and the page behind it");
 
 	/* Unmap BO A and check zeroing + flush. */
 	flushes_before = fg.mmuc_flush_count;
 	tlbs_before = fg.mmu_tlb_clear_count;
 	rc = dtv_v3d_hw_unmap_bo(&hw, off_a, 3u);
 	check(rc == DTV_V3D_OK, "BO A unmap succeeds");
-	check(pt[pg_a + 0] == 0u && pt[pg_a + 1] == 0u && pt[pg_a + 2] == 0u,
-	    "BO A PTEs zeroed after unmap");
+	check(pt[pg_a + 0] == 0u && pt[pg_a + 1] == 0u && pt[pg_a + 2] == 0u && pt[pg_a + 3] == 0u &&
+	    pt[pg_a + 4] == (pfns_b[0] | DTV_V3D_PTE_VALID | DTV_V3D_PTE_WRITEABLE),
+	    "BO A PTEs zeroed after unmap, the one behind it too, and BO B's left alone");
 	check(fg.mmuc_flush_count == flushes_before + 1u &&
 	    fg.mmu_tlb_clear_count == tlbs_before + 1u,
 	    "BO A unmap flushed MMUC and cleared TLB");
@@ -1776,20 +1779,21 @@ test_bo_mmu(void)
 		big_pfns[i] = 0x1000u + (i & 0xffffu);
 	}
 
-	uint32_t used_by_overflow = DTV_V3D_OVERFLOW_COUNT * DTV_V3D_OVERFLOW_PAGES;
+	/* each buffer takes one page more, the one behind it */
+	uint32_t used_by_overflow = DTV_V3D_OVERFLOW_COUNT * (DTV_V3D_OVERFLOW_PAGES + 1u);
 	uint32_t total_free = (DTV_V3D_PT_ENTRIES - 1u) - used_by_overflow;
 	uint32_t chunk_offs[5];
 	uint32_t chunk_lens[5];
 	uint32_t nchunks = 0u;
-	while (total_free > 0u) {
-		uint32_t n = (total_free > chunk_pages) ? chunk_pages : total_free;
+	while (total_free > 1u) {
+		uint32_t n = (total_free - 1u > chunk_pages) ? chunk_pages : total_free - 1u;
 		rc = dtv_v3d_hw_map_bo(&hw, big_pfns, n, &chunk_offs[nchunks]);
 		if (rc != DTV_V3D_OK) {
 			break;
 		}
 		chunk_lens[nchunks] = n;
 		nchunks++;
-		total_free -= n;
+		total_free -= n + 1u;
 	}
 	check(total_free == 0u && nchunks == 4u, "exhausted entire remaining 4 GiB GPU VA space");
 	check(pt[0] == 0u, "page 0 still unmapped even at full VA exhaustion");
@@ -4569,12 +4573,12 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 		uint32_t *pt = (uint32_t *)hw.pt.virt;
 		uint32_t mapped = 0u;
 
-		/* The table is full: 16 + 3 x 64 pages of PTEs, and nothing else (the overflow
-		 * BOs are elsewhere). */
+		/* The table is full: 16 + 3 x 64 pages of PTEs, the page behind each of the four, and
+		 * nothing else (the overflow BOs are elsewhere). */
 		for (uint32_t p = 0u; p < DTV_V3D_PT_ENTRIES; p++) {
 			mapped += (pt[p] & DTV_V3D_PTE_VALID) != 0u;
 		}
-		check(mapped == 16u + 3u * 64u + DTV_V3D_OVERFLOW_COUNT * DTV_V3D_OVERFLOW_PAGES,
+		check(mapped == 16u + 3u * 64u + 4u + DTV_V3D_OVERFLOW_COUNT * (DTV_V3D_OVERFLOW_PAGES + 1u),
 		    "table (%s): the page table holds the table's pages and the overflow pool's",
 		    mode);
 	}
@@ -4606,7 +4610,7 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 		for (uint32_t p = 0u; p < DTV_V3D_PT_ENTRIES; p++) {
 			mapped += (pt[p] & DTV_V3D_PTE_VALID) != 0u;
 		}
-		check(mapped == 4u * 64u + DTV_V3D_OVERFLOW_COUNT * DTV_V3D_OVERFLOW_PAGES,
+		check(mapped == 4u * 65u + DTV_V3D_OVERFLOW_COUNT * (DTV_V3D_OVERFLOW_PAGES + 1u),
 		    "table (%s): ... its 16 pages are out of the page table", mode);
 	}
 	/* The frame again: mapped anew, and now s[0] (found at clock 7, the surfaces 8 and 9

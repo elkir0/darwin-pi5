@@ -185,8 +185,8 @@ def test_the_v3d_is_given_fewer_tiles(tmp_path_factory):
         assert said.count("MULTICORE_RENDERING_SUPERTILE_CFG") == 1  # one job
         supertiles[switch] = len(re.findall(r"SUPERTILE_COORDS$", said, re.M))
 
-    # 20 by 12 of three tiles by two, and the two of them that the quads are in
-    assert supertiles == {"on": 2, "off": 240}
+    # 15 by 9 of two tiles by two, and the two of them that the quads are in
+    assert supertiles == {"on": 2, "off": 135}
 
 
 def test_both_copies_of_the_header_are_the_same():

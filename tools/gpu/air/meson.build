@@ -10,6 +10,7 @@ files_libair = files(
   'air_bitcode.h',
   'air_bounds.c',
   'air_bounds.h',
+  'boot_args.h',
   'air_cache.c',
   'air_cache.h',
   'air_layout.c',

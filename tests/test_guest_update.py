@@ -130,6 +130,16 @@ def test_refuses_the_system_volume_and_a_way_out(tmp_path: Path) -> None:
     assert refused.returncode == 1 and "not a path of the Data volume" in refused.stderr
 
 
+def test_what_a_start_cut_short_left_is_removed(tmp_path: Path) -> None:
+    (tmp_path / "lib").write_text("new")
+    update = pack(tmp_path, "--file", f"{tmp_path}/lib:/usr/local/lib/x.dylib:0755")
+    box = make_box(tmp_path, update)
+    left = box / "root/private/var/tmp/dtv-update.aB3xYz"
+    left.mkdir()
+    (left / "update.tgz").write_bytes(b"x")
+    assert "1 files installed, 0 refused" in run(box)  # (run() looks for what stays)
+
+
 def test_does_nothing_without_the_argument_or_the_blob(tmp_path: Path) -> None:
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()

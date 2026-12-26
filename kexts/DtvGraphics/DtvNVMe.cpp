@@ -68,6 +68,7 @@
 
 #include "dtv_nvme.h"
 #include "dtv_nvme_platform.h"
+#include "DtvDiskIdentity.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -1032,6 +1033,7 @@ bool DtvNVMe::start(IOService *provider)
 
 	setProperty("Physical Interconnect", "PCI-Express");
 	setProperty("Physical Interconnect Location", "External");
+	dtv_disk_is_solid_state(this);
 	setName("DtvNVMe");
 
 	/* The bring-up runs on its own thread: start() never waits, and the service

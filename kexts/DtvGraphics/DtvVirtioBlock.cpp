@@ -38,6 +38,7 @@
  * __TEXT is empty (ADR 0020).
  */
 #include "IOBlockStorageDevice.h"
+#include "DtvDiskIdentity.h"
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -459,6 +460,7 @@ bool DtvVirtioBlock::start(IOService *provider)
 
 	setProperty("Physical Interconnect", "Virtual Interface");
 	setProperty("Physical Interconnect Location", "Internal");
+	dtv_disk_is_solid_state(this);
 
 	IOLog("dtv virtio-blk: slot %u, %llu sectors, block size %u, features 0x%llx\n", fSlot,
 	      (unsigned long long)fCapacity, fBlockSize, (unsigned long long)fFeatures);

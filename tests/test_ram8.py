@@ -57,6 +57,11 @@ BUILD_FLAGS = [
 ]
 
 # Core C sources compiled standalone into objects and linked with tests/ram8_dma_host.c.
+needs_xnu = pytest.mark.skipif(
+    not (XNU_ARM / "dtv_v3d_hw.c").is_file(),
+    reason="the patched kernel sources are absent: scripts/fetch-xnu.sh, scripts/apply-patches.sh",
+)
+
 XNU_CORES_MACOSX = [
     XNU_ARM / "dtv_v3d_hw.c",
     XNU_ARM / "dtv_xhci.c",
@@ -331,6 +336,7 @@ def _run_limit(driver: Path, tmp_path: Path, tree: bytes, *, base: int, window: 
     return int(m.group(1), 16)
 
 
+@needs_xnu
 def test_dma_cores_above_4g(tmp_path: Path) -> None:
     """Every DMA core, quota scaler and sysinfo board-rev decoder handles > 4 GiB PAs."""
     cc = compiler()
@@ -644,6 +650,7 @@ def test_payload_default_mem_size_scales_to_16gb() -> None:
     assert parsed.mem_size == 0x400000000
 
 
+@needs_xnu
 def test_shell_and_kernel_ram8_invariants() -> None:
     """Verify IOKit/XNU files that cannot compile standalone keep > 4 GiB fixes."""
     # Mailbox buffer must exceed page_size (16 KiB) so IOKernelAllocateWithPhysicalRestrict

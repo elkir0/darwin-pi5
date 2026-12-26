@@ -804,6 +804,17 @@ int rwa_fence_wait(struct rwa_fence *fence, char *why, size_t why_size);
 void rwa_fence_destroy(struct rwa_fence *fence);
 
 /*
+ * Occlusion counter query (PIPE_QUERY_OCCLUSION_COUNTER): covers every rwa_render_draw between
+ * rwa_query_begin and rwa_query_end, across one job or several. rwa_query_result waits for the
+ * GPU, stores the passed sample count in *samples (when non-NULL), and frees the query even on
+ * failure.
+ */
+struct rwa_query;
+struct rwa_query *rwa_query_begin(struct rwa_device *device, char *why, size_t why_size);
+void rwa_query_end(struct rwa_query *query);
+int rwa_query_result(struct rwa_query *query, uint64_t *samples, char *why, size_t why_size);
+
+/*
  * Before the processor reads the bytes of rwa_buffer_map (write 0), or writes them (write 1),
  * with work of this device not finished: waits for the work that writes the buffer (that uses
  * it, for a write). Free when a buffer to be read was given to no shader to write. A call on

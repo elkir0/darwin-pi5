@@ -1,0 +1,29 @@
+From: DarwinTV <darwintv@local>
+Date: Fri, 25 Dec 2026 23:50:00 -0400
+Subject: [PATCH] nir: what is never a number meets no condition on its sign
+
+Without a promise to keep NaNs, a rule may drop the max(x, 0) of an x that is
+positive or NaN. A constant NaN met that condition too: the clamp was gone and
+the NaN went into the picture, where the same shader gives 0, as Apple's GPUs
+do, when it finds the NaN only as it runs. CoreAnimation's generic shader meets
+it once its configuration is compiled in: a second video plane that is not there
+leaves a constant NaN.
+
+The fault and the correction are Project Malum's (nan-clamp.patch, a0f0b1cd, MIT).
+
+Generated-by: LLM
+---
+diff --git a/src/compiler/nir/nir_search_helpers.h b/src/compiler/nir/nir_search_helpers.h
+index 08df237..5fa2ca2 100644
+--- a/src/compiler/nir/nir_search_helpers.h
++++ b/src/compiler/nir/nir_search_helpers.h
+@@ -925,6 +925,9 @@ xz_components_unused(const nir_alu_instr *instr)
+          }                                                                                           \
+       }                                                                                              \
+       const fp_class_mask fp_class = nir_analyze_fp_class(state->range_ht, instr->src[src].src.ssa); \
++      /* What is never a number has no sign and no size: max(NaN, 0) is 0. */                        \
++      if (!(fp_class & ~(FP_CLASS_NAN | FP_CLASS_NON_INTEGRAL)))                                     \
++         return false;                                                                               \
+       return (fp_class & exclude) == 0;                                                              \
+    }
+ 
