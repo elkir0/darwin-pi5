@@ -455,10 +455,11 @@ uint64_t DtvUSBBlock::__kexthdr_pure_284_reportMaxValidBlock(uint64_t a1, uint64
 uint64_t DtvUSBBlock::__kexthdr_pure_285_reportMediaState(uint64_t a1, uint64_t a2, uint64_t,
 							     uint64_t, uint64_t, uint64_t, uint64_t)
 {
-	/* slot 285, IOBlockStorageDevice::reportMediaState(bool*, bool*): the disk is
-	 * present, and nothing changed. */
+	/* slot 285, IOBlockStorageDevice::reportMediaState(bool*, bool*): present until the
+	 * disk leaves its port (the kernel then counts no disk until the next start), and
+	 * nothing changed. */
 	if (a1 != 0)
-		*(bool *)a1 = true;
+		*(bool *)a1 = dtv_usb_disk_count() > (int)kDtvUSBUnit;
 	if (a2 != 0)
 		*(bool *)a2 = false;
 	return kIOReturnSuccess;

@@ -65,6 +65,16 @@ def require_v3d() -> None:
         pytest.skip(V3D_HINT)
 
 
+def virtual_mac() -> bool:
+    """Whether this Mac is a virtual machine, as those of GitHub's Actions are: its GPU and its
+    video decoders are the host's, through a paravirtual device, and no reference for ours."""
+    asked = ["sysctl", "-n", "kern.hv_vmm_present"]
+    if platform.system() != "Darwin":
+        return False
+    done = subprocess.run(asked, capture_output=True, text=True, check=False)
+    return done.stdout.strip() == "1"
+
+
 def require_metal() -> None:
     """Skip when the Metal toolchain is absent, as the other AIR tests do."""
     if shutil.which("xcrun") is None:

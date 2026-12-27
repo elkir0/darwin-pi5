@@ -170,6 +170,19 @@ bool dtv_wcl_scan_wants(const struct dtv_wcl_scan *scan, const uint16_t *chanspe
 void dtv_wcl_bss_named(struct dtv_wcl_bss *bss, const uint8_t *ssid, uint32_t ssid_len);
 /* The payload of DTV_WCL_MSG_BEACON, also the first bytes of getWCL_BSS_INFO's answer.  Its length,
  * or 0 when something does not check (a bad BSSID, channel, level, list of elements, room). */
+/*
+ * The driver joins with a pre-shared key (WPA2) and has neither SAE nor protected management frames.
+ * macOS keeps the strongest security it reads under a name: it then asks for « a WPA3 password », and
+ * never asks us to join.  A box may send the same name twice on one channel, WPA2 and WPA3 alone
+ * (measured on 2026-12-27), so what cannot be joined hides what can.
+ *
+ * dtv_wcl_wpa3_alone: a personal network that we cannot join, not to be given to macOS.
+ * dtv_wcl_ies_as_wpa2: a network that takes both, as one of WPA2.  Takes out, in place, the SAE suites
+ * of the RSN element and what else says WPA3; returns the new length.  Any other list is left as it is.
+ */
+bool dtv_wcl_wpa3_alone(const uint8_t *ies, uint32_t ies_len);
+uint32_t dtv_wcl_ies_as_wpa2(uint8_t *ies, uint32_t ies_len);
+
 uint32_t dtv_wcl_beacon_write(const struct dtv_wcl_bss *bss, uint8_t *out, uint32_t capacity);
 /* getWCL_BSS_INFO: the beacon kept at the join with the level and the noise of now (0: keep). */
 bool dtv_wcl_bss_info(uint8_t out[DTV_WCL_BEACON_MAX], const uint8_t *beacon, uint32_t beacon_len,

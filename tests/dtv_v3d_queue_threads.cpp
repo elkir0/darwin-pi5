@@ -27,6 +27,7 @@
  */
 
 #include <atomic>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #include "DtvV3DQueue.h"
@@ -950,6 +951,14 @@ static void *slice_submitter_main(void *arg)
 	return nullptr;
 }
 
+static bool in_a_virtual_machine(void)
+{
+	int present = 0;
+	size_t size = sizeof(present);
+
+	return sysctlbyname("kern.hv_vmm_present", &present, &size, nullptr, 0) == 0 && present != 0;
+}
+
 /* (k) A closes between two slices, a present holding the queue meanwhile: the job is dropped as
  * a queued one is, and no slice more runs.  A closes while a slice runs: that slice ends, the
  * job is dropped, and its submitter, who waits for it, has CANCELLED. */
@@ -984,7 +993,9 @@ static void test_close_between_slices(void)
 	t0 = mach_absolute_time();
 	dtv_v3d_kq_close(&a.conn); /* the slice is 30 ms: it waits for it, not for the job */
 	elapsed = mach_absolute_time() - t0;
-	CHECK(elapsed < 60000000ULL);
+	if (!in_a_virtual_machine()) { /* there a thread may sleep longer than the whole job */
+		CHECK(elapsed < 60000000ULL);
+	}
 	pthread_join(thread, nullptr);
 	CHECK(s.ok && s.status == DTV_V3D_QUEUE_CANCELLED);
 	usleep(50000);

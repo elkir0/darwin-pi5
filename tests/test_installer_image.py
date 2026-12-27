@@ -224,19 +224,24 @@ def test_the_loader_says_whether_it_takes_a_compressed_payload() -> None:
 
 
 def test_the_radio_s_files_are_taken_by_their_names(tmp_path: Path) -> None:
-    with pytest.raises(InstallError, match="no firmware"):
+    with pytest.raises(InstallError, match="no firmware") as error:
         image.radio_files(tmp_path)
+    assert "radio --download" in error.value.hint
     (tmp_path / "BCM4345C0.hcd").write_bytes(b"bt")
     found = image.radio_files(tmp_path)
     assert list(found) == [image.BLUETOOTH]
-    assert [note.split()[0] for note in image.radio_notes(found)] == ["Wi-Fi"]
+    notes = image.radio_notes(found)
+    assert [note.split()[0] for note in notes] == ["Wi-Fi"]
+    assert "radio --download" in notes[0]
     (tmp_path / "brcmfmac43455-sdio.bin").write_bytes(b"fw")
-    with pytest.raises(InstallError, match="clm_blob"):
+    with pytest.raises(InstallError, match="clm_blob") as partial:
         image.radio_files(tmp_path)
+    assert "radio --download" in partial.value.hint
     for name in ("brcmfmac43455-sdio.txt", "brcmfmac43455-sdio.clm_blob"):
         (tmp_path / name).write_bytes(b"x")
     assert image.radio_notes(image.radio_files(tmp_path)) == []
-    assert len(image.radio_notes({})) == 2
+    empty_notes = image.radio_notes({})
+    assert len(empty_notes) == 2 and all("radio --download" in note for note in empty_notes)
 
 
 def test_the_boot_files_carry_their_digests(tmp_path: Path) -> None:
@@ -663,9 +668,12 @@ def test_a_dry_run_changes_nothing(
 ) -> None:
     monkeypatch.setattr(media, "find_ipsw", lambda _folders: tmp_path / "x.ipsw")
     work = tmp_path / "work"
+    assert options().profile == "strict"
     assert cli.main(["image", "--dry-run", "--work", str(work)]) == 0
     assert cli.main(["ipsw", "--dry-run", "--work", str(work)]) == 0
-    assert "7. would put it together" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "strict is the one that starts" in out
+    assert "7. would put it together" in out
     assert not work.exists()
 
 

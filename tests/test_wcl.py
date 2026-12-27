@@ -43,6 +43,7 @@ EXPECTED_CASES = [
     "== channel list parsing, per_chan_info flags, country, supported channels",
     "== scan request, channel selection, scan_wants, beacon_write, bss_info",
     "== the names that a scan asks for, a network that hides its own",
+    "== a network of WPA3 and WPA2, shown as one of WPA2",
     "== join request, candidates, embedded PMK, setCIPHER_KEY",
     "== association, set_ssid, connect, link_status and deauth events",
     "== rate decode, rate/mcs/vht/rssi/lqm/traffic/extended_bss",

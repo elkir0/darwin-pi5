@@ -695,7 +695,10 @@ class TestAnEntry:
     def test_every_variable_is_known(self) -> None:
         """A variable of the environment that the translator reads is in the key, or only prints."""
         printing = {"AIR_FIELD_DEBUG", "AIR_LIVE_DEBUG", "AIR_SPEC_DEBUG", "AIR_TIME"}
-        entries = json.loads((ak.mesa_host_tree(TREE) / "compile_commands.json").read_text())
+        tree = ak.mesa_host_tree(TREE)
+        if tree is None:
+            pytest.skip(ak.PATCHED_HINT)
+        entries = json.loads((tree / "compile_commands.json").read_text())
         names = {Path(e["file"]).name for e in entries if "/libair.a.p/" in e["output"]}
         read = set()
         for name in names:

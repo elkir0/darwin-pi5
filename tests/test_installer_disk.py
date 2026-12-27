@@ -136,6 +136,17 @@ def test_config_txt_with_two_payloads_or_none_is_refused() -> None:
             boot.chosen_payload(wrong)
 
 
+def test_a_long_line_of_config_txt_is_refused() -> None:
+    # after a comment of 98 characters the firmware skips the next line (docs/facts.md)
+    for size, good in ((boot.LONGEST_LINE, True), (boot.LONGEST_LINE + 1, False), (98, False)):
+        template = "#" * size + "\n" + TEMPLATE
+        if good:
+            assert boot.config_text(template, "strict").startswith("#" * size)
+        else:
+            with pytest.raises(InstallError, match="too long"):
+                boot.config_text(template, "strict")
+
+
 def words(profile: str, **more: bool) -> set[str]:
     line = boot_line(PROFILES[profile], **more)
     assert len(line.line) <= 1023

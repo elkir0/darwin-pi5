@@ -633,6 +633,7 @@ uint64_t DtvAirStation::__kexthdr_pure_615_setWCL_ASSOCIATE(DTV_AIR_ARGS(data, )
 	IOReturn rc = kIOReturnNotReady;
 
 	if (data == 0 || !dtv_wcl_join_read(bytesOf(data), DTV_WCL_ASSOCIATE_BYTES, &join)) {
+		IOLog("dtv air: macOS wants to join, by a request that cannot be read: refused\n");
 		return result(kIOReturnBadArgument);
 	}
 	IOLog("dtv air: macOS wants to join: authentication %u, %u access points, %s\n",

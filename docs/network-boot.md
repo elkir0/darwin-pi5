@@ -55,6 +55,23 @@ hil_tools/hil eeprom check          # read-only
 hil_tools/hil eeprom apply --yes
 ```
 
+### Without an operating system on the board
+
+The bootloader also updates itself from the TFTP root (done on the bench on 2026-12-27, `uart_20261227-073617`). Take the image of the release that
+the board has (its `BUILD_TIMESTAMP` is on the UART) and Raspberry Pi's two tools from
+[rpi-eeprom](https://github.com/raspberrypi/rpi-eeprom), change the configuration that the board has, and nothing else in it:
+
+```sh
+rpi-eeprom-config --config boot.conf --out pieeprom.upd pieeprom-2026-05-26.bin
+rpi-eeprom-digest -c 2712 -i pieeprom.upd -o pieeprom.sig
+```
+
+Serve the two files with a `config.txt`, start the board by the network, wait for `EEPROMs updated. Rebooting`, and **take them away at once**. Do not cut
+the power meanwhile: a board whose EEPROM is half written needs `recovery.bin` on an SD card.
+
+The bench has `BOOT_ORDER=0xf2461` since then: card, NVMe, USB, network. A disk of the installer starts by itself; the lab's disk, which has no
+partition that the firmware reads, still starts by the network, 25 s later than before.
+
 ## 2. Build the TFTP tree
 
 ```sh

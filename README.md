@@ -23,11 +23,11 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/overview-dark.webp">
-  <img src="docs/assets/readme/overview-light.webp" alt="A kernel built from source: Apple's XNU and 233 patches. 56 of 59 security checks answer as on a Mac. 60 images a second of WebGL on the Pi's own GPU. 4 GB are enough. Wi-Fi, Bluetooth and films by the Pi's HEVC decoder.">
+  <img src="docs/assets/readme/overview-light.webp" alt="A kernel built from source: Apple's XNU and 234 patches. 56 of 59 security checks answer as on a Mac. 60 images a second of WebGL on the Pi's own GPU. 4 GB are enough. Wi-Fi, Bluetooth and films by the Pi's HEVC decoder.">
 </picture>
 
 darwin-pi5 starts macOS 27.2.1 on a Raspberry Pi 5, without a virtual machine. Its kernel is not Apple's binary: it is Apple's published
-XNU source with 233 patches, compiled on a Mac in a couple of minutes. System Integrity Protection, the Sandbox and the code signing
+XNU source with 234 patches, compiled on a Mac in a couple of minutes. System Integrity Protection, the Sandbox and the code signing
 checks stay on ([the test](tools/bench/secparity/README.md)). It gets no security updates, and has run on one board only.
 
 To our knowledge, it is the first macOS desktop on a Raspberry Pi 5 over a kernel built from source.
@@ -64,10 +64,11 @@ patches apply to Apple's tag with `git am`.
 - **The desktop**: windows, glass, Dock, widgets and wallpaper, drawn by the Pi's GPU at 1920x1080.
 - **Applications**: Safari, Chrome, Visual Studio Code, LibreOffice, VLC, Photos, Maps without its maps, Chess in 3D.
 - **Films and sound**: HEVC by the Pi's own decoder, other formats by the processor; sound on HDMI or on a Bluetooth speaker.
-- **Networks**: Ethernet; Wi-Fi on a real home network (WPA2). macOS's own Wi-Fi menu lists the networks; joining one from it is still to be tried.
+- **Networks**: Ethernet; Wi-Fi from macOS's own menu (WPA2), joined again by itself after a restart.
 - **The rest of a computer**: USB disks, keyboards and mice, fan, clock, power button, restart and shut down, an encrypted swap.
 
-A second screen lights on the other HDMI port, with no monitor tried on it yet. Applications ran for eight hours and a half in a row
+**Since 27 December a Pi 5 starts by itself from a disk that our installer made**: a USB SSD, no network cable, the desktop in 1 min 45 s, then Wi-Fi and
+Safari. A second screen lights on the other HDMI port, with no monitor tried on it yet. Applications ran for eight hours and a half in a row
 without a crash on 22 December.
 
 | | | |
@@ -79,7 +80,7 @@ without a crash on 22 December.
 
 | | On a real Pi 5 (4 GB) |
 |---|---|
-| Boot to the desktop from a USB SSD | works; by the bench's network the kernel starts 37 s after the power and shows its first picture 13 s later, the desktop answers after some 80 s; the usual start has Apple's security on ([`docs/boot-profiles.md`](docs/boot-profiles.md)) |
+| Boot to the desktop from a USB SSD | works, by itself: the kernel runs 24 s after the power, the desktop is there at 1 min 45 s at the first start (once, 27 December); by the bench's network the kernel starts 37 s after the power and shows its first picture 13 s later, the desktop answers after some 80 s; the usual start has Apple's security on ([`docs/boot-profiles.md`](docs/boot-profiles.md)) |
 | Wallpaper, windows, text, shadows, Dock, glass | works, drawn by the GPU |
 | Clock and Control Center in the menu bar, icons of folders and disks | works |
 | Four cores | works |
@@ -89,7 +90,7 @@ without a crash on 22 December.
 | Ethernet | works; a guard of ours refuses Apple's servers, and with `dtvnet_open=0` all but the local network |
 | Restart and Shut Down | restart the board, and turn it off |
 | Fan, power button, real-time clock | works; macOS sets the clock from a public time server, not Apple's (tried against a server of the bench) |
-| Wi-Fi | **works on a home network**, WPA2 at 2.4 GHz, tried twice: 10 ms to the router, 3.85 MB/s, Safari on the open web; joined by our own tool. With `dtvwifi=2` the card is a Mac's for macOS, whose menu and System Settings list the networks around; **joining one from there is still to be tried** |
+| Wi-Fi | **works from macOS's own menu**, WPA2, in both bands: a home network joined in a quarter of a second, and again by macOS alone after a restart; 10 ms to the router and 3.85 MB/s in 2.4 GHz with our own tool the day before. A network that takes WPA2 and WPA3 is joined as WPA2; one of WPA3 alone does not show yet |
 | NVMe | the driver is in: macOS writes and reads a disk under QEMU; **no disk tried on the board yet** |
 | Two displays | the second port is driven from the pixels to the wires, up to 3840x2160, with its own desktop, sizes and sleep (`dtvscreen2=1`); it ran beside the first for hours **with no monitor plugged in**: a real one is the next trial |
 | Chess | works, drawn in 3D by the GPU, about 6 images a second during a game (it draws when its pieces move) |
@@ -138,12 +139,12 @@ Three projects run macOS 27 on a Raspberry Pi 5, without a virtual machine. They
 
 | On 27 December 2026 | darwin-pi5 | [Pectin](https://github.com/Cosmo/pectin) | [Project Malum](https://github.com/Cam396/ProjectMalum) |
 |---|---|---|---|
-| Kernel | **built from Apple's source**, 233 patches | Apple's binary, adapted | Apple's binary, adapted |
+| Kernel | **built from Apple's source**, 234 patches | Apple's binary, adapted | Apple's binary, adapted |
 | System Integrity Protection | **on** | off ([its setting](https://github.com/Cosmo/pectin/blob/76cb1c7/tools/prepare/26B131.json)) | off ([its page](https://github.com/Cam396/ProjectMalum/blob/9e7ee669/README.md#security)) |
-| Installer | not yet: a disk is made in 2 minutes, and starts in an emulator only | **yes** | **yes**, one command |
+| Installer | not yet to download: its disk is made in 2 minutes, and started one Pi 5 | **yes** | **yes**, one command |
 | Boards it ran on | one Pi 5, 4 GB | **Pi 5, CM5, Pi 500+** | Pi 5, 8 GB; a CM5 once |
-| Starts from | a USB disk; on our bench its kernel comes by the network | **USB, SD card, NVMe** | SD card; NVMe built in |
-| Wi-Fi | works, WPA2; from macOS's menu, seeing the networks only | **works, WPA2 and WPA3, hidden networks** ¹ | **works, WPA2** |
+| Starts from | a USB disk | **USB, SD card, NVMe** | SD card; NVMe built in |
+| Wi-Fi | **works, WPA2**, from macOS's menu | **works, WPA2 and WPA3, hidden networks** ¹ | **works, WPA2** |
 | Bluetooth | a speaker works; nothing else tried | **works** | starts; mice and headsets to be tested |
 | NVMe | driver written, tried in an emulator only | **works, over 500 MB/s** | built in, not measured |
 | Displays | one, 1080p at 60 Hz; a second lights, no monitor tried | **two, up to 4K** and 144 Hz | two, partly; up to 120 Hz |
@@ -184,10 +185,10 @@ Raspberry Pi 5 firmware
 
 ## Try it
 
-**The installer is close, and not there yet.** On 26 December our kit made a whole disk of macOS in 2 minutes 14 seconds on a Mac, from
-a restore image that was opened before. Apple's own checks find the disk sound, and in an emulator macOS opens its session from it, protections on.
-What is left is to start a real Pi from such a disk; the kit is published after that ([the guide](docs/install.md),
-[the factory](docs/installer-factory.md)). Watch the releases of this repository to know when.
+**The installer is close.** It makes a whole disk of macOS in about 2 minutes on a Mac, once the restore image was opened. On 27 December a Raspberry Pi 5
+started from such a disk for the first time, by itself, and it took a morning to find what an emulator had not shown
+([the journal](HIL_JOURNAL.md), `m27-ssd-01` to `-06`). What is left before the kit is published: a whole run from Apple's restore image, a few evenings of
+use, a second person, a second board ([the guide](docs/install.md), [the factory](docs/installer-factory.md)). Watch the releases of this repository to know when.
 
 Until then, the kernel and the loader build from a clean checkout, on an Apple silicon Mac with Xcode:
 

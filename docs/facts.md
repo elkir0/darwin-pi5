@@ -1243,6 +1243,18 @@ These boots still carry `dtv_permissive=1` and `dtvhidepath=`; up to `m27-sec-16
 | Apple's list and ours together fit in the length of Apple's XML file (3,445 bytes) as a binary property list: 105 labels | `tools/launchdlist.py`; `m27-hw-297` | Measured, A |
 | What the services at rest spare: 45 processes and 137 MB, 209 s after the start, and the four cores quiet from about 158 s instead of about 280 s | `m27-hw-296` and `-297`, one start each | Measured, B |
 
+### The first starts from a disk of the installer (2026-12-27, `m27-ssd-01` to `m27-ssd-06`)
+
+| Fact | Source | State |
+| --- | --- | --- |
+| **A long line of `config.txt`**: after a line of exactly 98 characters, a comment too, the firmware of the Pi 5 (EEPROM of 2026-05-26) skips the next one. After one of 99 the next was read; 97 was not looked at. Raspberry Pi's documentation gives 98 characters as the limit of a line | nine starts of the board with one difference each (`m27-ssd-01`) | Measured, A |
+| `ramfsfile` without `ramfsaddr` loads nothing, and the firmware's log has no line about it | the same | Measured, A |
+| The Pi 5's bootloader updates itself from the TFTP root: `pieeprom.sig` (SHA-256, `ts:`, `target-soc: 2712`) and `pieeprom.upd` beside a `config.txt`. It compares the time stamps, writes the 2 MiB in 6 s, reads them back (`Verify BOOT EEPROM`, `UPDATED`) and starts again. A partition `AB: P:B` became `P:N` | `uart_20261227-073617`; the image of the installed release with only `BOOT_ORDER` changed, made by Raspberry Pi's `rpi-eeprom-config` | Measured, A |
+| `BOOT_ORDER=0xf2461` tries the card, NVMe, USB, then the network; NVMe is passed over when nothing is on the connector. A USB disk without a partition that the firmware reads costs 25 s before the network | the same, and `m27-ssd-01` | Measured, A |
+| macOS's shutdown goes on for about nine seconds after the screen is dark, and writes until its end (`CPU halted`) | `m27-ssd-01`: 08:14:48 to 08:14:57 | Measured, B (one shutdown) |
+| macOS 27 joins its scan results by name and keeps the strongest security: when an access point sends one name as WPA2 and as WPA3 alone, it asks for a WPA3 password, and gives the driver no request to join if the card does not have SAE | `m27-ssd-03`, `-04`; the same access point read from a Mac with CoreWLAN | Measured, A |
+| Pectin's driver refuses WPA3 from macOS's menu too (`queue_associate()` answers `kIOReturnUnsupported` to SAE); it has the transport of SAE's frames to the firmware, for a tool of its own | Pectin `bc4962e`, `drivers/wifi/wifi_native_registry.cpp`, `cyw43455_link.cpp` | Read |
+
 ### A second display under Apple's `IOMobileFramebufferLegacy` (2026-12-26, read in `kc-vma2-27.2.1.bin`)
 
 | Fact | Source | State |

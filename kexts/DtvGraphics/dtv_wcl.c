@@ -667,6 +667,133 @@ void dtv_wcl_bss_named(struct dtv_wcl_bss *bss, const uint8_t *ssid, uint32_t ss
 	bss->ssid_len = ssid_len;
 }
 
+/* 00-0F-AC:8, :9 (SAE, and with fast transition), :24, :25 (the same with a group's own hash). */
+static bool wcl_sae_suite(const uint8_t *suite)
+{
+	return suite[0] == 0x00u && suite[1] == 0x0fu && suite[2] == 0xacu &&
+	       (suite[3] == 8u || suite[3] == 9u || suite[3] == 24u || suite[3] == 25u);
+}
+
+/* The key managements of an RSN element, its two first bytes included. */
+struct wcl_akms {
+	uint32_t list, count; /* where the suites are in the element */
+	bool psk, sae;	      /* 00-0F-AC:2, the only one the core joins with; any SAE */
+	bool frames_required; /* protected management frames, which the core does not have */
+};
+
+static bool wcl_akms_of(const uint8_t *ie, struct wcl_akms *out)
+{
+	uint32_t len = 2u + (uint32_t)ie[1], at = 8u, count;
+
+	out->list = out->count = 0u;
+	out->psk = out->sae = out->frames_required = false;
+	if (len < at + 2u || wcl_load_le16(ie + 2) != 1u) {
+		return false;
+	}
+	count = wcl_load_le16(ie + at);
+	if (count > (len - at - 2u) / 4u) {
+		return false;
+	}
+	at += 2u + count * 4u; /* the pairwise ciphers */
+	if (len < at + 2u) {
+		return false;
+	}
+	count = wcl_load_le16(ie + at);
+	if (count > (len - at - 2u) / 4u) {
+		return false;
+	}
+	out->list = at + 2u;
+	out->count = count;
+	for (uint32_t i = 0u; i < count; i++) {
+		const uint8_t *suite = ie + out->list + i * 4u;
+
+		out->sae = out->sae || wcl_sae_suite(suite);
+		out->psk = out->psk || (suite[0] == 0x00u && suite[1] == 0x0fu &&
+					suite[2] == 0xacu && suite[3] == 2u);
+	}
+	at = out->list + count * 4u;
+	out->frames_required = len - at >= 2u && (wcl_load_le16(ie + at) & (1u << 6)) != 0u;
+	return true;
+}
+
+bool dtv_wcl_wpa3_alone(const uint8_t *ies, uint32_t ies_len)
+{
+	struct wcl_akms akms;
+
+	if (!ies || !wcl_valid_ies(ies, ies_len)) {
+		return false;
+	}
+	for (uint32_t pos = 0u; pos < ies_len; pos += 2u + (uint32_t)ies[pos + 1u]) {
+		if (ies[pos] == 48u) {
+			return wcl_akms_of(ies + pos, &akms) &&
+			       (akms.sae || akms.psk) && (!akms.psk || akms.frames_required);
+		}
+	}
+	return false;
+}
+
+/* What says WPA3 beside the RSN element: the RSN extension (244), and the « RSN override » of the
+ * Wi-Fi Alliance (221, 50-6F-9A, types 0x29 to 0x2b), by which an access point announces WPA2 to
+ * the old stations and WPA3 to those that know the element. */
+static bool wcl_says_wpa3(const uint8_t *ie)
+{
+	return ie[0] == 244u || (ie[0] == 221u && ie[1] >= 4u && ie[2] == 0x50u && ie[3] == 0x6fu &&
+				 ie[4] == 0x9au && ie[5] >= 0x29u && ie[5] <= 0x2bu);
+}
+
+uint32_t dtv_wcl_ies_as_wpa2(uint8_t *ies, uint32_t ies_len)
+{
+	struct wcl_akms akms;
+	uint32_t from = 0u, to = 0u;
+	bool personal = false;
+
+	if (!ies || !wcl_valid_ies(ies, ies_len)) {
+		return ies_len;
+	}
+	for (uint32_t pos = 0u; pos < ies_len; pos += 2u + (uint32_t)ies[pos + 1u]) {
+		if (ies[pos] == 48u) {
+			personal = wcl_akms_of(ies + pos, &akms) && akms.psk && !akms.frames_required;
+			break;
+		}
+	}
+	if (!personal) {
+		return ies_len;
+	}
+	while (from < ies_len) {
+		uint8_t *ie = ies + from;
+		uint32_t step = 2u + (uint32_t)ie[1], cut = 0u;
+
+		from += step;
+		if (wcl_says_wpa3(ie)) {
+			continue;
+		}
+		if (ie[0] == 48u && wcl_akms_of(ie, &akms) && akms.sae) {
+			uint8_t *list = ie + akms.list;
+			uint32_t kept = 0u;
+
+			for (uint32_t i = 0u; i < akms.count; i++) {
+				if (!wcl_sae_suite(list + i * 4u)) {
+					for (uint32_t b = 0u; b < 4u; b++) {
+						list[kept * 4u + b] = list[i * 4u + b];
+					}
+					kept++;
+				}
+			}
+			cut = (akms.count - kept) * 4u;
+			wcl_store_le16(list - 2, (uint16_t)kept);
+			for (uint32_t i = akms.list + akms.count * 4u; i < step; i++) {
+				ie[i - cut] = ie[i];
+			}
+			ie[1] = (uint8_t)(step - cut - 2u);
+		}
+		for (uint32_t i = 0u; i < step - cut; i++) {
+			ies[to + i] = ie[i];
+		}
+		to += step - cut;
+	}
+	return to;
+}
+
 uint32_t dtv_wcl_beacon_write(const struct dtv_wcl_bss *bss, uint8_t *out, uint32_t capacity)
 {
 	uint32_t channel, flags;

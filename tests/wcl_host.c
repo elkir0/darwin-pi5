@@ -842,6 +842,131 @@ static void test_scan_and_beacon(void)
 
 /* ---- Join request, candidates, and cipher keys ---------------------------------------------- */
 
+/* An RSN element after a name: group CCMP, pairwise CCMP, `akms` types of 00-0F-AC, `caps`. */
+static uint32_t put_network(uint8_t *out, const uint8_t *akms, uint32_t count, uint16_t caps,
+			    bool pmf_group, bool extension)
+{
+	static const uint8_t name[] = {0u, 4u, 'h', 'o', 'm', 'e'};
+	static const uint8_t ccmp[] = {0x00u, 0x0fu, 0xacu, 4u};
+	uint32_t at = sizeof(name), rsn = at;
+
+	memcpy(out, name, sizeof(name));
+	out[at++] = 48u;
+	at++;
+	out[at++] = 1u;
+	out[at++] = 0u;
+	memcpy(out + at, ccmp, 4u);
+	at += 4u;
+	out[at++] = 1u;
+	out[at++] = 0u;
+	memcpy(out + at, ccmp, 4u);
+	at += 4u;
+	out[at++] = (uint8_t)count;
+	out[at++] = 0u;
+	for (uint32_t i = 0; i < count; i++) {
+		memcpy(out + at, ccmp, 3u);
+		out[at + 3u] = akms[i];
+		at += 4u;
+	}
+	out[at++] = (uint8_t)caps;
+	out[at++] = (uint8_t)(caps >> 8);
+	if (pmf_group) { /* no PMKID, the group's management cipher */
+		out[at++] = 0u;
+		out[at++] = 0u;
+		memcpy(out + at, ccmp, 3u);
+		out[at + 3u] = 6u;
+		at += 4u;
+	}
+	out[rsn + 1u] = (uint8_t)(at - rsn - 2u);
+	if (extension) {
+		static const uint8_t override[] = {221u, 5u, 0x50u, 0x6fu, 0x9au, 0x29u, 1u};
+		out[at++] = 244u;
+		out[at++] = 1u;
+		out[at++] = 0x20u;
+		memcpy(out + at, override, sizeof(override));
+		at += sizeof(override);
+	}
+	{ /* another element of the Wi-Fi Alliance, which stays */
+		static const uint8_t other[] = {221u, 5u, 0x50u, 0x6fu, 0x9au, 0x1cu, 1u};
+		memcpy(out + at, other, sizeof(other));
+		at += sizeof(other);
+	}
+	out[at++] = 7u; /* the country, after it */
+	out[at++] = 3u;
+	out[at++] = 'F';
+	out[at++] = 'R';
+	out[at++] = ' ';
+	return at;
+}
+
+static void test_wpa3_and_wpa2(void)
+{
+	static const uint8_t mixed[] = {2u, 8u}, turned[] = {8u, 2u}, many[] = {8u, 24u, 6u, 2u, 9u, 25u};
+	static const uint8_t two[] = {2u}, left[] = {6u, 2u}, alone[] = {8u}, sha256[] = {6u, 8u};
+	uint8_t got[256], want[256];
+	uint32_t n, m;
+
+	printf("== a network of WPA3 and WPA2, shown as one of WPA2\n");
+	for (uint32_t k = 0; k < 8u; k++) {
+		bool group = (k & 1u) != 0u, extension = (k & 2u) != 0u;
+		uint16_t caps = (k & 4u) != 0u ? 0x0080u : 0u; /* protected frames, if one can */
+
+		m = put_network(want, two, 1u, caps, group, false);
+		n = put_network(got, mixed, 2u, caps, group, extension);
+		CHECK(dtv_wcl_ies_as_wpa2(got, n) == m && memcmp(got, want, m) == 0);
+		CHECK(dtv_wcl_ies_as_wpa2(got, m) == m && memcmp(got, want, m) == 0); /* again */
+		n = put_network(got, turned, 2u, caps, group, extension);
+		CHECK(dtv_wcl_ies_as_wpa2(got, n) == m && memcmp(got, want, m) == 0);
+		m = put_network(want, left, 2u, caps, group, false);
+		n = put_network(got, many, 6u, caps, group, extension);
+		CHECK(dtv_wcl_ies_as_wpa2(got, n) == m && memcmp(got, want, m) == 0);
+		CHECK(!dtv_wcl_wpa3_alone(got, m));
+		/* WPA2 to the old stations, and an element that says WPA3 to the others */
+		m = put_network(want, two, 1u, caps, group, false);
+		n = put_network(got, two, 1u, caps, group, extension);
+		CHECK(!dtv_wcl_wpa3_alone(got, n));
+		CHECK(dtv_wcl_ies_as_wpa2(got, n) == m && memcmp(got, want, m) == 0);
+		/* left as they are: WPA3 alone, no plain pre-shared key, frames required */
+		n = put_network(got, alone, 1u, caps, group, extension);
+		memcpy(want, got, n);
+		CHECK(dtv_wcl_ies_as_wpa2(got, n) == n && memcmp(got, want, n) == 0);
+		CHECK(dtv_wcl_wpa3_alone(got, n));
+		n = put_network(got, sha256, 2u, caps, group, extension);
+		memcpy(want, got, n);
+		CHECK(dtv_wcl_ies_as_wpa2(got, n) == n && memcmp(got, want, n) == 0);
+		CHECK(dtv_wcl_wpa3_alone(got, n));
+		n = put_network(got, mixed, 2u, 0x00c0u, group, extension);
+		memcpy(want, got, n);
+		CHECK(dtv_wcl_ies_as_wpa2(got, n) == n && memcmp(got, want, n) == 0);
+		CHECK(dtv_wcl_wpa3_alone(got, n));
+	}
+	/* cut anywhere, or with a count that lies: nothing is read or written past the end */
+	for (uint32_t cut = 0; cut <= 40u; cut++) {
+		for (uint32_t count = 0; count < 256u; count += 5u) {
+			uint8_t *exact;
+
+			n = put_network(got, mixed, 2u, 0u, true, true);
+			got[6u + 2u + 2u + 4u + 2u + 4u] = (uint8_t)count;
+			got[7] = (uint8_t)(cut < 2u ? 0u : cut - 2u);
+			n = 6u + cut;
+			exact = malloc(n);
+			CHECK(exact != NULL);
+			memcpy(exact, got, n);
+			(void)dtv_wcl_wpa3_alone(exact, n);
+			CHECK(dtv_wcl_ies_as_wpa2(exact, n) <= n);
+			free(exact);
+		}
+	}
+	CHECK(dtv_wcl_ies_as_wpa2(NULL, 7u) == 7u && !dtv_wcl_wpa3_alone(NULL, 7u));
+	{ /* an open network, and one of a company (802.1X): neither is ours to keep back */
+		static const uint8_t open_one[] = {0u, 1u, 'a'}, company[] = {1u};
+
+		CHECK(!dtv_wcl_wpa3_alone(open_one, sizeof(open_one)));
+		n = put_network(got, company, 1u, 0x00c0u, false, false);
+		CHECK(!dtv_wcl_wpa3_alone(got, n));
+	}
+}
+
 static void test_join_and_keys(void)
 {
 	uint8_t wire[DTV_WCL_ASSOCIATE_BYTES];
@@ -1518,6 +1643,7 @@ int main(void)
 	test_channels_parse_flags_and_supported();
 	test_scan_and_beacon();
 	test_names();
+	test_wpa3_and_wpa2();
 	test_join_and_keys();
 	test_events();
 	test_link_telemetry();

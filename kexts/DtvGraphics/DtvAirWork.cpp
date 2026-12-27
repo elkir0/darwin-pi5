@@ -231,6 +231,7 @@ void dtv_air_heard(struct DtvAir *air, const struct dtv_cyw43455_heard *heard)
 	network->bss.ies_len = heard->ies_len;
 	memcpy(network->ssid, heard->ssid, heard->ssid_len);
 	memcpy(network->ies, heard->ies, heard->ies_len);
+	network->bss.ies_len = dtv_wcl_ies_as_wpa2(network->ies, heard->ies_len);
 }
 
 /* The network as dtv_wcl.h takes it.  A record without a noise is given the last one known. */
@@ -630,7 +631,7 @@ static void serviceJoin(struct DtvAir *air)
 /* The one end of a request: what it heard, then DTV_WCL_MSG_SCAN_DONE. */
 static void endScan(struct DtvAir *air, uint32_t status)
 {
-	uint32_t heard = 0, given = 0;
+	uint32_t heard = 0, given = 0, hidden = 0;
 
 	/* the networks of a request that was carried out, all of them on this thread's memory */
 	for (uint32_t i = 0; i < DTV_AIR_NETWORKS && air->scanPosted; i++) {
@@ -641,6 +642,10 @@ static void endScan(struct DtvAir *air, uint32_t status)
 		}
 		heard++;
 		struct dtv_wcl_bss bss = viewOf(air, network);
+		if (dtv_wcl_wpa3_alone(bss.ies, bss.ies_len)) {
+			hidden++;
+			continue;
+		}
 		if (!dtv_wcl_scan_wants(&air->scanView, air->chanspecs, air->chanspecCount, &bss)) {
 			continue;
 		}
@@ -650,10 +655,10 @@ static void endScan(struct DtvAir *air, uint32_t status)
 			dtvAirPost(air, DTV_WCL_MSG_BEACON, air->event, bytes);
 		}
 	}
-	IOLog("dtv air: scan: %u channels, %u names asked for, %u networks heard, %u given to "
-	      "macOS, status 0x%x\n",
+	IOLog("dtv air: scan: %u channels, %u names asked for, %u networks heard, %u of WPA3 "
+	      "alone kept back, %u given to macOS, status 0x%x\n",
 	      air->scanPosted ? air->chanspecCount : 0, air->scanPosted ? air->namesAsked : 0,
-	      heard, given, status);
+	      heard, hidden, given, status);
 	air->scanPosted = false;
 	air->chanspecCount = 0;
 	air->namesAsked = 0;

@@ -9,7 +9,7 @@ Engine, no server of Apple's), because they cost 100 s of processor in the first
 
 ## What it does
 
-- One switch a group, ten groups in plain words (Photos analysis, Messages and FaceTime, Find My...), on when its services run.
+- One switch a group, eleven groups in plain words (Photos analysis, Messages and FaceTime, Find My...), on when its services run.
 - Two presets: **Fast**, every group of the kind `rest` off, and **Full macOS**, every one of them on. The two special groups are
   left as they are by both.
 - A bar that says how many changes wait for a restart, with the button that restarts.

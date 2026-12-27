@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### A disk of the installer starts a Raspberry Pi 5 (2026-12-27)
+
+- **Added:** a board started from a disk of the installer for the first time, without a network cable: the desktop in 1 min 45 s, macOS's Wi-Fi, Safari (`m27-ssd-01` to `m27-ssd-06`).
+- **Changed:** `dtvwifi=2` is in the profiles: the Wi-Fi card is a Mac's own for macOS, joined from its menu, and joined again after a restart.
+- **Fixed:** `config.txt` of the installer had a comment of 98 characters, after which the firmware skips a line: no kernel was loaded. The installer now refuses a line over 80.
+- **Fixed:** a USB disk that was unplugged and plugged again was written on as if nothing were lost, which can damage its file system. It now stays away until the next start, as on a Mac (kernel patch 0249).
+- **Fixed:** a network sent as WPA2 and as WPA3 is shown to macOS as WPA2, the one the driver has; one of WPA3 alone is not shown.
+- **Security:** the USB keyboard's driver wrote the first eight reports after each start, what was typed, in the kernel's log and on the serial port. It no longer writes any.
+- **Fixed:** the tests no longer take the GPU, the video decoder and the pace of a virtual Mac for a reference (GitHub's Actions).
+
 ### Services that rest, an application for them, and a second screen (2026-12-27)
 
 - **Added:** **Pi Companion** (`tools/companion`), a small application in English and French: it wakes the forty services of macOS that darwin-pi5 puts to rest, or puts them back, by groups, in two clicks and a restart.

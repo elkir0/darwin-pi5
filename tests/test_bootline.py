@@ -38,7 +38,7 @@ MANIFEST_111_LINE = (
     "Preview,Grapher,glwin "
     "dtvgpu=1 dtvgpu_csd=1 dtvmetal_stderr=1 dtvsbcheck=1 dtvfbpid=1 dtvswapexact=2 "
     "dtvmetal_xrclamp=1 dtvfbcursor=1 ml-timeout-lock-scale=100 ml-timeout-ticket-lock-scale=100 "
-    "dtvmetal_stats=2 dtvfbcost=2 dtvrtc=1 dtvfan=1 dtvbutton=1 dtvwifi=1 dtvmetal_async=2 "
+    "dtvmetal_stats=2 dtvfbcost=2 dtvrtc=1 dtvfan=1 dtvbutton=1 dtvwifi=2 dtvmetal_async=2 "
     "dtvupdate=1 dtvfbgpu=1 dtveth=1 dtvnvme=1 dtvfbcost=10 dtvmetal_cache=1 "
     "dtvmetal_apple2=Chess dtvsmc=1 dtvclock=3 dtvsysinfo=1 dtvpacjit=1 "
     "dtvmetal_mac2=com.apple.WebKit.GPU dtvedid=1 dtvjscvt_fast=1 dtvmetal_ci=Preview dtvfbmode=1 "

@@ -87,6 +87,8 @@ class Runner:
     reference: bool = False
 
     def run(self, steps: list[str], tmp_path: Path) -> Outcome:
+        if self.reference and ak.virtual_mac():
+            pytest.skip("the GPU of a virtual Mac is not a reference")
         script = tmp_path / "steps.txt"
         script.write_text("\n".join(steps) + "\n")
         done = subprocess.run(

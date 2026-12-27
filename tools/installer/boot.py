@@ -25,6 +25,9 @@ CONFIG, LOADER, DEVICE_TREE, RECORD = (
 RECORD_FORMAT = 1
 FIRMWARE_CEILING = 0x2EFEC200  # the firmware's own device tree (docs/facts.md)
 RAM_CEILING = 0x3F400000  # the framebuffer begins there
+# After a line of 98 characters, a comment too, the firmware of the Pi 5 skips the next one: the
+# first disk lost ramfsaddr so, and started no kernel (docs/facts.md, "A long line of config.txt").
+LONGEST_LINE = 80
 CHOICE = re.compile(r"^(#?)ramfsfile=(\S+)$", re.M)
 
 
@@ -38,7 +41,11 @@ def config_text(template: str, profile: str) -> str:
     ]
     if template.count("@RAMFSFILE@") != 1:
         raise InstallError("boot/config.txt of the kit has no place for the profile")
-    return template.replace("@RAMFSFILE@", "\n".join(lines))
+    text = template.replace("@RAMFSFILE@", "\n".join(lines))
+    long = [line for line in text.splitlines() if len(line.encode()) > LONGEST_LINE]
+    if long:
+        raise InstallError(f"boot/config.txt of the kit has a line too long: {long[0]}")
+    return text
 
 
 def chosen_payload(config: str) -> str:

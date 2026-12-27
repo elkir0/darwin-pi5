@@ -39,6 +39,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import air_kernels as ak
+
 ROOT = Path(__file__).resolve().parents[1]
 VIDEO = ROOT / "tools" / "video"
 HEVC = VIDEO / "hevc"
@@ -288,6 +290,8 @@ def test_sand(clang: str, tmp_path: Path) -> None:
 
 def test_vt_spi_host(clang: str, tmp_path: Path) -> None:
     """dtv_vt_spi.h against the VideoToolbox of this Mac: the proof of the private interface."""
+    if ak.virtual_mac():
+        pytest.skip("VideoToolbox opens no session of ours in a virtual Mac")
     program = tmp_path / "vt_spi_host"
     built(
         [

@@ -46,6 +46,7 @@ DATA_FILES = (
     ("/usr/local/libexec/dtv/dtv-companion-helper", 0, 0, 0o755, 0),
     ("/Library/LaunchDaemons/org.darwin-pi5.companion.plist", 0, 0, 0o644, 0),
     (COMPANION, 0, 0, 0o755, 0),
+    ("/usr/local/bin/dtv-wifi", 0, 0, 0o755, 0),
     (METAL, 0, 0, 0o755, SF_RESTRICTED),
     ("/Library/GPUBundles", 0, 0, 0o755, SF_RESTRICTED),
 )

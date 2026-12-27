@@ -1,5 +1,7 @@
 # darwin-pi5 status
 
+**2026-12-27, day: a Raspberry Pi 5 started macOS by itself from a disk of the installer**, a USB SSD, with no network cable: a French desktop 1 min 45 s after the power, the services that rest at rest from the second start, **the Wi-Fi joined from macOS's own menu** (WPA2, 5 GHz) and joined again by itself after a restart, Safari on the web (`m27-ssd-01` to `m27-ssd-06`; kernel `w109`, prelink `g1-sb72`, strict profile, `dtvwifi=2`). On the way: a comment of 98 characters in `config.txt` kept the first disk from starting; a USB disk that was unplugged and came back was written on, which damaged its file system (patch 0249: it now stays away until the next start); a network that is sent as WPA2 and as WPA3 is joined as WPA2. One board, one morning. Not done: a network of WPA3 alone, a whole run of the installer from a restore image, a board with more than 4 GB.
+
 What comes next is in [`NEXT_TASK.md`](https://github.com/elkir0/darwin-pi5/blob/main/NEXT_TASK.md). This page is the log of how
 it got there, the latest state first; each entry was true on its date.
 

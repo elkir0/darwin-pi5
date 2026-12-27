@@ -30,6 +30,7 @@ python -m tools.installer check dist/….zip                 # both refusals and
 | `metal` | `scripts/build-metal-macos.sh`: `DtvMetal.bundle` with `libdtv-air.dylib` inside. The film decoder's front end is in it |
 | `hdmi-audio`, `null-audio` | `tools/audio/*/build.sh` |
 | `display-keep` | `tools/guest-update/display-keep` |
+| `wifi-tool` | `scripts/build-wifi-tool.sh` |
 | `companion` | `scripts/build-companion.sh`: `dtv-companion-helper` (`/usr/local/libexec/dtv/`) and `Pi Companion.app` (`/Applications/`); its launchd job (`org.darwin-pi5.companion.plist`) comes from the repository |
 | `apsl` | `APPLE_LICENSE` of the XNU sources: a binary of XNU travels with the whole text |
 

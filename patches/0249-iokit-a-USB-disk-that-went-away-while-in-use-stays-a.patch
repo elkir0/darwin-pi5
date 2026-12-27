@@ -1,0 +1,324 @@
+From bf9cfbb89dc414bb0bbbc7d28b6a38e346e6e1c3 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 27 Dec 2026 09:45:00 -0400
+Subject: [PATCH] iokit: a USB disk that went away while in use stays away
+ until the next start (macOS route)
+
+A kext reads the geometry of the disk once and gives it to a file system. When that disk was unplugged
+and plugged again, the driver went on under the same name: the writes of the meantime were lost, and the
+file system wrote a checkpoint that names them. Measured on the board on 2026-12-27: the root unplugged for
+four seconds during a shutdown, 353 writes lost, and an APFS container that no longer mounts. Now the disk
+answers ENODEV until the machine restarts, whatever is plugged, as on a Mac, where the old disk stays dead;
+a disk that leaves before a kext took it may be replaced. Requests that wait for the controller's mutex
+meanwhile fail too.
+---
+ iokit/Kernel/arm/DtvXHCI.cpp        | 97 +++++++++++++++++++++++------
+ iokit/Kernel/arm/dtv_usb_disk_use.h | 89 ++++++++++++++++++++++++++
+ 2 files changed, 167 insertions(+), 19 deletions(-)
+ create mode 100644 iokit/Kernel/arm/dtv_usb_disk_use.h
+
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index 0a6e885..4323120 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -54,6 +54,7 @@
+ #include "dtv_pcie_ecam.h"
+ #include "dtv_pcie_rp1.h"
+ #include "dtv_rp1_irq.h"
++#include "dtv_usb_disk_use.h"
+ #include "dtv_usb_msd.h"
+ #include "dtv_usbhost.h"
+ #include "dtv_xhci.h"
+@@ -128,6 +129,10 @@ static void *dtv_msd_data_va;
+ static uint32_t dtv_msd_data_bytes; /* of the allocation; the core may use less */
+ static uint64_t dtv_msd_data_bus;
+ static uint32_t dtv_msd_wait_event;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* The disk as the kexts have it: written under the mutex of its controller, dtv_msd_hc_idx. */
++static struct dtv_usb_disk_use dtv_msd_use;
++#endif
+ 
+ static void dtv_xhci_rp1_isr(void *ctx, uint32_t vec __unused)
+ {
+@@ -512,6 +517,20 @@ static void dtv_xhci_try_init_msd_locked(uint32_t idx)
+ 	if (rc != DTV_XHCI_OK) {
+ 		return;
+ 	}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (!dtv_usb_disk_use_may(&dtv_msd_use)) {
++		/*
++		 * It keeps its port, as a disk whose SCSI init failed does: no command goes to it,
++		 * and nothing is tried again before it is gone.
++		 */
++		dtv_msd_failed |= (uint8_t)(1u << idx);
++		if (dtv_usb_disk_use_say(&dtv_msd_use)) {
++			IOLog("dtv msd: the disk went away while in use: refused until the next "
++			      "start\n");
++		}
++		return;
++	}
++#endif
+ 	if (dtv_msd_cbw_va == NULL) {
+ 		dtv_msd_cbw_va = dtv_xhci_kern_dma_alloc(&dtv_xhci_ctxs[idx], DTV_MSD_CBW_BUF_MIN,
+ 							 64u, &dtv_msd_cbw_bus);
+@@ -546,6 +565,9 @@ static void dtv_xhci_try_init_msd_locked(uint32_t idx)
+ 	}
+ 	dtv_msd_hc_idx = idx;
+ 	__asm__ volatile("dmb ishst" ::: "memory");
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_usb_disk_use_came(&dtv_msd_use);
++#endif
+ 	dtv_msd_ready = true;
+ 	thread_wakeup((event_t)&dtv_msd_wait_event);
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+@@ -660,8 +682,12 @@ int dtv_xhci_usb_disk_read(void *buffer, uint64_t first_block, uint32_t block_co
+  *
+  * lba and nblocks are in native blocks of the block size dtv_usb_disk_geometry() reports;
+  * kbuf is a kernel virtual address holding nblocks * block_size bytes.  All four return 0,
+- * or an errno (ENODEV when no disk is ready, EINVAL on a bad argument or range); rw and
+- * flush may block and are serialized internally on the controller's mutex.
++ * or an errno (ENODEV when no disk is ready, EINVAL on a bad argument or range); geometry, rw
++ * and flush may block and are serialized internally on the controller's mutex.
++ *
++ * The geometry gives the disk to the caller.  When that disk leaves its port, count answers 0 and
++ * the others ENODEV until the machine restarts, whatever is plugged later: dtv_usb_disk_use.h
++ * says why.  A disk that leaves before that is replaced by the next one.
+  * -------------------------------------------------------------------------- */
+ extern "C" {
+ 
+@@ -671,18 +697,51 @@ int dtv_usb_disk_geometry(uint32_t unit, uint64_t *block_count, uint32_t *block_
+ int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks, void *kbuf);
+ int dtv_usb_disk_flush(uint32_t unit);
+ 
++/*
++ * Take the mutex of the disk's controller for one request.  NULL when there is no disk, or when
++ * the one that was there as the request came left while it waited, even if another came since.
++ */
++static lck_mtx_t *dtv_msd_lock_for_kext(uint32_t unit)
++{
++	uint32_t ticket;
++	uint32_t idx;
++	lck_mtx_t *mtx;
++
++	ticket = dtv_usb_disk_use_ticket(&dtv_msd_use);
++	if (unit != 0u || ticket == 0u) {
++		return NULL;
++	}
++	__asm__ volatile("dmb ishld" ::: "memory");
++	idx = dtv_msd_hc_idx;
++	mtx = dtv_xhci_lock_for(idx);
++	lck_mtx_lock(mtx);
++	if (!dtv_usb_disk_use_ok(&dtv_msd_use, ticket, dtv_xhci_states[idx].msd_present)) {
++		lck_mtx_unlock(mtx);
++		return NULL;
++	}
++	return mtx;
++}
++
++/* The errno of a request: the disk that left while it ran is ENODEV, as for the next ones. */
++static int dtv_msd_errno(int rc)
++{
++	return rc == DTV_MSD_ENODEVICE ? ENODEV : -rc;
++}
++
+ int dtv_usb_disk_count(void)
+ {
+-	return dtv_msd_ready ? 1 : 0;
++	return dtv_usb_disk_use_ticket(&dtv_msd_use) != 0u ? 1 : 0;
+ }
+ 
+ int dtv_usb_disk_geometry(uint32_t unit, uint64_t *block_count, uint32_t *block_size,
+ 			  char *vendor_product, size_t len)
+ {
+-	if (unit != 0u || !dtv_msd_ready) {
++	lck_mtx_t *mtx = dtv_msd_lock_for_kext(unit);
++
++	if (mtx == NULL) {
+ 		return ENODEV;
+ 	}
+-	__asm__ volatile("dmb ishld" ::: "memory");
++	dtv_usb_disk_use_take(&dtv_msd_use);
+ 	if (block_count != NULL) {
+ 		*block_count = dtv_msd_state.block_count;
+ 	}
+@@ -694,6 +753,7 @@ int dtv_usb_disk_geometry(uint32_t unit, uint64_t *block_count, uint32_t *block_
+ 			 dtv_msd_state.vendor[0] ? dtv_msd_state.vendor : "USB",
+ 			 dtv_msd_state.product[0] ? dtv_msd_state.product : "Disk");
+ 	}
++	lck_mtx_unlock(mtx);
+ 	return 0;
+ }
+ 
+@@ -704,7 +764,7 @@ int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks,
+ 	uint32_t other;
+ 	int rc;
+ 
+-	if (unit != 0u || !dtv_msd_ready) {
++	if (unit != 0u || dtv_usb_disk_count() == 0) {
+ 		return ENODEV;
+ 	}
+ 	if (nblocks == 0u) {
+@@ -713,10 +773,8 @@ int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks,
+ 	if (kbuf == NULL) {
+ 		return EINVAL;
+ 	}
+-	mtx = dtv_xhci_lock_for(dtv_msd_hc_idx);
+-	lck_mtx_lock(mtx);
+-	if (!dtv_msd_ready || !dtv_xhci_states[dtv_msd_hc_idx].msd_present) {
+-		lck_mtx_unlock(mtx);
++	mtx = dtv_msd_lock_for_kext(unit);
++	if (mtx == NULL) {
+ 		return ENODEV;
+ 	}
+ 	/* The core works in 512-byte sectors; the API speaks in native blocks. */
+@@ -733,7 +791,7 @@ int dtv_usb_disk_rw(uint32_t unit, int is_write, uint64_t lba, uint32_t nblocks,
+ 	}
+ 	dtv_xhci_request_end(dtv_msd_hc_idx, other);
+ 	lck_mtx_unlock(mtx);
+-	return rc == DTV_MSD_OK ? 0 : -rc;
++	return dtv_msd_errno(rc);
+ }
+ 
+ int dtv_usb_disk_flush(uint32_t unit)
+@@ -742,20 +800,15 @@ int dtv_usb_disk_flush(uint32_t unit)
+ 	uint32_t other;
+ 	int rc;
+ 
+-	if (unit != 0u || !dtv_msd_ready) {
+-		return ENODEV;
+-	}
+-	mtx = dtv_xhci_lock_for(dtv_msd_hc_idx);
+-	lck_mtx_lock(mtx);
+-	if (!dtv_msd_ready || !dtv_xhci_states[dtv_msd_hc_idx].msd_present) {
+-		lck_mtx_unlock(mtx);
++	mtx = dtv_msd_lock_for_kext(unit);
++	if (mtx == NULL) {
+ 		return ENODEV;
+ 	}
+ 	other = dtv_xhci_request_begin(dtv_msd_hc_idx);
+ 	rc = dtv_usb_msd_flush(&dtv_msd_state);
+ 	dtv_xhci_request_end(dtv_msd_hc_idx, other);
+ 	lck_mtx_unlock(mtx);
+-	return rc == DTV_MSD_OK ? 0 : -rc;
++	return dtv_msd_errno(rc);
+ }
+ 
+ } /* extern "C" */
+@@ -1328,6 +1381,9 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 			}
+ 			if (dtv_msd_ready && dtv_msd_hc_idx == i && !hc->msd_present) {
+ 				dtv_msd_ready = false;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				dtv_usb_disk_use_left(&dtv_msd_use);
++#endif
+ 				IOLog("dtv xhci[%u]: mass storage detached\n", (unsigned)i);
+ 			}
+ 			if (!hc->msd_present) {
+@@ -1422,6 +1478,9 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 			lck_mtx_lock(mtx);
+ 			if (dtv_msd_ready && dtv_msd_hc_idx == i) {
+ 				dtv_msd_ready = false;
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++				dtv_usb_disk_use_left(&dtv_msd_use);
++#endif
+ 			}
+ 			dtv_xhci_stop(&dtv_xhci_states[i]);
+ 			lck_mtx_unlock(mtx);
+diff --git a/iokit/Kernel/arm/dtv_usb_disk_use.h b/iokit/Kernel/arm/dtv_usb_disk_use.h
+new file mode 100644
+index 0000000..f35b92f
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_usb_disk_use.h
+@@ -0,0 +1,89 @@
++/*
++ * What becomes of the USB disk of a kext when it is unplugged (DtvXHCI.cpp, the macOS route only).
++ *
++ * A kext reads the geometry of the disk once and gives the disk to a file system, which keeps in
++ * memory what it believes to be on it.  Once that disk has left its port, the writes of the
++ * meantime are lost, and what is plugged next may be another disk: to go on under the same driver
++ * writes a file system that is wrong.  Measured on the board on 2026-12-27: a root unplugged for
++ * four seconds came back, and APFS wrote a checkpoint that names blocks which never got there.  On
++ * a Mac the old disk stays dead and what is plugged is a new one.  Here a kext has one disk, unit
++ * 0, for as long as the machine runs: once a disk whose geometry was given has gone, there is no
++ * disk until the next start.
++ *
++ * The decision alone: no kernel header, no lock and no log, so that tests/test_usb_disk_use.py
++ * runs it on the Mac.  The caller holds the mutex of the disk's controller for every call but
++ * dtv_usb_disk_use_ticket().  One thread, the driver's, brings the disks up and sees them leave.
++ *
++ * Only a port that lost its device counts as a departure.  A transfer that sleeps until its
++ * interrupt, or a long time without any, changes nothing here.
++ */
++
++#ifndef DTV_USB_DISK_USE_H
++#define DTV_USB_DISK_USE_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct dtv_usb_disk_use {
++	volatile uint32_t up; /* the number of the disk that is up, 0 when there is none */
++	uint32_t count;	      /* the disks brought up since the start */
++	bool taken;	      /* a kext was given the geometry of the one that is up */
++	bool refused;	      /* one that was taken went away: no disk until the next start */
++	bool said;	      /* and the log says so */
++};
++
++/* May what is plugged be brought up as the disk? */
++static inline bool dtv_usb_disk_use_may(const struct dtv_usb_disk_use *u)
++{
++	return !u->refused;
++}
++
++/* Something plugged was refused: true the first time, when the log has to say so. */
++static inline bool dtv_usb_disk_use_say(struct dtv_usb_disk_use *u)
++{
++	bool first = !u->said;
++
++	u->said = true;
++	return first;
++}
++
++/* A disk was brought up.  What the caller keeps about it is written before this. */
++static inline void dtv_usb_disk_use_came(struct dtv_usb_disk_use *u)
++{
++	u->count++;
++	u->taken = false;
++	u->up = u->count;
++}
++
++/* The disk that was up left its port. */
++static inline void dtv_usb_disk_use_left(struct dtv_usb_disk_use *u)
++{
++	if (u->taken) {
++		u->refused = true;
++	}
++	u->up = 0;
++}
++
++/*
++ * The disk a request is for, read before it waits for the mutex: 0 when there is none.  Once it
++ * has the mutex, dtv_usb_disk_use_ok() says whether that very disk is still there.
++ */
++static inline uint32_t dtv_usb_disk_use_ticket(const struct dtv_usb_disk_use *u)
++{
++	return u->up;
++}
++
++/* `present': the port still has its device, which the driver's thread may not have seen yet. */
++static inline bool dtv_usb_disk_use_ok(const struct dtv_usb_disk_use *u, uint32_t ticket,
++				       bool present)
++{
++	return ticket != 0u && u->up == ticket && present;
++}
++
++/* A kext is given the geometry of the disk that is up. */
++static inline void dtv_usb_disk_use_take(struct dtv_usb_disk_use *u)
++{
++	u->taken = true;
++}
++
++#endif /* DTV_USB_DISK_USE_H */
+-- 
+2.52.0
+

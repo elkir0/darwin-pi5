@@ -182,6 +182,9 @@ One kext, twelve classes (ADR 0018 point 2):
   A step of the start that fails is named in the log (`dtv air: … FAILED`), the steps before it are undone
   and the machine runs without Wi-Fi. The first time macOS asks for something that is not served, the log
   names it. No name of a network, no address and no key is logged.
+  Joined from the menu on the board on 2026-12-27, and again by macOS alone after a restart (`m27-ssd-05`, `-06`). A network that takes WPA3 and WPA2 is
+  given to macOS as WPA2, and one of WPA3 alone is kept back and counted in the scan's line: macOS keeps the strongest security that it
+  reads under a name, and then never asks us to join (`dtv_wcl_ies_as_wpa2()`, `dtv_wcl_wpa3_alone()`).
   Not done: WPA3 and open networks, a passphrase in place of a PMK, roaming, AWDL (AirDrop), an access
   point of ours, the transmit power. `IO80211Family` and CoreCapture join the closure by the kext's
   `OSBundleLibraries`, whatever the argument. On the board (`m27-hw-290`) every step passes, and macOS

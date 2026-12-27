@@ -63,6 +63,7 @@ INPUTS = (
     Input("hdmi-audio", "build/audio/DtvHdmiAudio.driver", "tools/audio/hdmi/build.sh", True),
     Input("null-audio", "build/audio/DtvNullAudio.driver", "tools/audio/null/build.sh", True),
     Input("display-keep", "build/tools/dtv-display-keep", "tools/guest-update/display-keep"),
+    Input("wifi-tool", "build/tools/dtv-wifi", "scripts/build-wifi-tool.sh"),
     Input(
         "companion",
         "build/companion",
@@ -138,6 +139,7 @@ BINARIES = (
         MIT,
     ),
     Item(f"{_LIBEXEC}/dtv-display-keep", "display-keep", "", MACHO, MIT, True),
+    Item(f"{GUEST}/usr/local/bin/dtv-wifi", "wifi-tool", "", MACHO, MIT, True),
     Item(f"{_LIBEXEC}/dtv-companion-helper", "companion", "dtv-companion-helper", MACHO, MIT, True),
     Item(
         f"{_APPS}/Pi Companion.app/Contents/MacOS/PiCompanion",

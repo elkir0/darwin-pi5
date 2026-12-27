@@ -2,6 +2,7 @@
 
     doctor        what this Mac has and lacks
     ipsw          find the restore image of macOS, or download it when you say so
+    radio         check or download the Wi-Fi and Bluetooth chip's firmware
     image         make the disk image, from the restore image and your answers
     verify FILE   check an image
     list-drives   the drives that may be written, and why the others may not
@@ -29,6 +30,7 @@ from tools.installer import (
     image,
     media,
     py39,  # noqa: F401 -- before the tools
+    radio,
     rootfs,
     verify,
 )
@@ -61,6 +63,10 @@ HOSTNAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 LANGUAGE = re.compile(r"[a-z]{2,3}(?:-[A-Z][a-z]{3})?-[A-Z]{2}")
 ZONE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*")
 RESERVED_NAMES = {"root", "daemon", "nobody", "admin", "guest", "wheel", "staff", "shared"}
+RADIO_QUESTION = (
+    "Take the firmware of the Wi-Fi and Bluetooth chip from its distributors "
+    "(4 files, 0.7 MB)? [Y/n]: "
+)
 
 
 def ask(question: str) -> str:
@@ -115,6 +121,12 @@ def doctor(options: argparse.Namespace) -> int:
         tell(True, f"{found}" + (", checked" if known else ", not checked yet (`ipsw` does)"))
     else:
         tell(None, f"{media.IPSW_NAME} is not here: `ipsw --download` takes it from Apple")
+    say("The radio")
+    radio_dir = options.work / "radio"
+    if radio.have(radio_dir):
+        tell(True, f"{radio_dir} ({len(radio.FILES)} files, checked)")
+    else:
+        tell(None, f"not in {radio_dir}: `radio --download` takes it from its distributors")
     say("Room")
     place = options.work
     while not place.exists():
@@ -155,6 +167,76 @@ def ipsw(options: argparse.Namespace) -> int:
     media.check_ipsw(path)
     say(f"{path}: macOS {media.VERSION} ({media.BUILD}), the SHA-256 is Apple's")
     return 0
+
+
+# ---- the radio firmware ----
+
+
+def radio_command(options: argparse.Namespace) -> int:
+    folder = options.work / "radio"
+    if options.dry_run:
+        if options.download:
+            missing = [entry for entry in radio.FILES if not radio.is_right(folder, entry)]
+            if not missing:
+                say(f"{folder}: all {len(radio.FILES)} files are there and right")
+            else:
+                total = sum(entry.size for entry in missing)
+                say(f"would download {len(missing)} files ({human(total)}) into {folder}")
+                for entry in missing:
+                    say(f"  {entry.name} ({human(entry.size)}) <- {entry.url}")
+        else:
+            say(f"would check the {len(radio.FILES)} firmware files in {folder}")
+        return 0
+    if options.download:
+        radio.download(folder)
+        say(f"{folder}: {len(radio.FILES)} files, each SHA-256 right")
+        return 0
+    present = radio.have(folder)
+    say(
+        f"Radio firmware in {folder}: all {len(radio.FILES)} files are there and right"
+        if present
+        else f"Radio firmware in {folder}: not all here yet"
+    )
+    for entry in radio.FILES:
+        path = folder / entry.name
+        if radio.is_right(folder, entry):
+            state = "ok"
+        elif path.is_file():
+            state = "wrong"
+        else:
+            state = "missing"
+        say(f"  {state:<8} {entry.name} ({human(entry.size)})  {entry.url}")
+    if not present:
+        say("run `radio --download` to take them from their distributors")
+    return 0
+
+
+def _ask_radio() -> bool:
+    while True:
+        answer = ask(RADIO_QUESTION).strip().lower()
+        if answer in ("", "y", "yes"):
+            return True
+        if answer in ("n", "no"):
+            return False
+        say("  answer y or n")
+
+
+def _resolve_radio(options: argparse.Namespace) -> dict[str, Path]:
+    if options.radio_firmware is not None:
+        return image.radio_files(options.radio_firmware)
+    if options.no_radio:
+        return {}
+    folder = options.work / "radio"
+    if radio.have(folder):
+        if not options.dry_run:
+            say(f"Using the radio firmware in {folder} ({len(radio.FILES)} files, checked).")
+        return image.radio_files(folder)
+    if options.dry_run or not sys.stdin.isatty():
+        return {}
+    if _ask_radio():
+        radio.download(folder)
+        return image.radio_files(folder)
+    return {}
 
 
 # ---- the image ----
@@ -260,6 +342,7 @@ def make_image(options: argparse.Namespace) -> int:
         raise InstallError(
             "there is no restore image", hint="`ipsw` finds it or downloads it", code=EXIT_MISSING
         )
+    radio_map = _resolve_radio(options)
     request = image.Request(
         kit=KIT,
         work=options.work,
@@ -269,7 +352,7 @@ def make_image(options: argparse.Namespace) -> int:
         local_network=options.local_network,
         ipsw=source,
         media=given,
-        radio=image.radio_files(options.radio_firmware) if options.radio_firmware else {},
+        radio=radio_map,
         choices=lambda: choices(options),
         again=options.again,
         keep_parts=options.keep_parts,
@@ -373,6 +456,9 @@ def parser() -> argparse.ArgumentParser:
     look = add("doctor", "what this Mac has and lacks", doctor)
     restore = add("ipsw", "find the restore image, or download it when you say so", ipsw)
     restore.add_argument("--download", action="store_true", help="from Apple's public server")
+    wireless = add("radio", "check or download the Wi-Fi and Bluetooth firmware", radio_command)
+    wireless.add_argument("--download", action="store_true", help="from their distributors")
+    wireless.add_argument("--work", type=Path, default=WORK, metavar="DIR", help=f"({WORK})")
     make = add("image", "make the disk image", make_image)
     for command in (look, restore, make):
         command.add_argument("--ipsw", type=Path, metavar="FILE", help="your restore image")
@@ -381,7 +467,7 @@ def parser() -> argparse.ArgumentParser:
     make.add_argument(
         "--size", type=parse_size, default=image.DEFAULT_SIZE, help="of macOS's part (56g)"
     )
-    make.add_argument("--profile", choices=tuple(PROFILES), default="everyday")
+    make.add_argument("--profile", choices=tuple(PROFILES), default="strict", help="(strict)")
     make.add_argument(
         "--local-network", action="store_true", help="keep the Pi off the Internet (no web)"
     )
@@ -389,7 +475,12 @@ def parser() -> argparse.ArgumentParser:
         *("--radio-firmware", "--wifi-firmware"),
         type=Path,
         metavar="DIR",
-        help="Raspberry Pi OS's files for Wi-Fi and Bluetooth",
+        help="folder of Wi-Fi and Bluetooth firmware (wins over WORK/radio)",
+    )
+    make.add_argument(
+        "--no-radio",
+        action="store_true",
+        help="leave Wi-Fi and Bluetooth off, without asking",
     )
     make.add_argument("--again", action="store_true", help="make everything anew")
     make.add_argument("--keep-parts", action="store_true", help="keep the parts of the disk")

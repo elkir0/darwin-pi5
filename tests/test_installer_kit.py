@@ -297,6 +297,7 @@ def test_companion_and_launchdlist_are_in_the_kit_and_checked(
     assert entries[f"{app}/Contents/Resources/de.lproj/Info.strings"]["mode"] == "644"
     assert entries[f"{app}/Contents/Resources/de.lproj/Info.strings"]["licence"] == "MIT"
     assert "tools/launchdlist.py" in entries
+    assert "tools/installer/radio.py" in entries
 
     # A stray Mach-O or personal data inside Pi Companion.app is refused.
     added.write_bytes(mach_o(signed=OURS))

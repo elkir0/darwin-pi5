@@ -24,14 +24,14 @@ Ethernet, the graphics chip, video and sound by HDMI, restart and shut down ([th
 | | State |
 |---|---|
 | macOS from a **USB drive** (an SSD, on a blue port) | the way that is used every day on the bench, there with its start by network |
-| The disk made by **this installer** | checked on the Mac by our own reading and by Apple's `fsck`; in an emulator macOS starts from it as far as the login window's program; **not started on a Pi yet** |
+| The disk made by **this installer** | checked on the Mac by our own reading and by Apple's `fsck`; **started on one Pi 5 of 4 GB, from a USB SSD and without a network cable** (2026-12-27): the desktop in 1 min 45 s, Wi-Fi, Safari |
 | macOS from an **NVMe disk** | the driver was tried in an emulator only, never with a disk on a board |
 | macOS from an **SD card** | **no**: this kernel has no driver that gives macOS the card. A card can only hold the start partition |
 | Pi 5 of 8 or 16 GB | prepared by reading and by calculation, **never run on such a board** ([what to look at](hardware/pi5-8gb.md)) |
 | Pi 5 of 2 GB | not tried |
-| Bluetooth | works in macOS's settings, with a firmware to be given apart: a speaker was paired and plays; no other device was tried yet |
+| Bluetooth | works in macOS's settings: a speaker was paired and plays; no other device was tried yet |
 | The camera, the 40-pin header | not driven |
-| Wi-Fi | a firmware to be given apart; a WPA2 network is joined with `dtv-wifi`; macOS's own menu shows the networks with `dtvwifi=2`, and joining from it was not tried yet |
+| Wi-Fi | a WPA2 network is joined from macOS's own Wi-Fi menu, and again by itself after a restart; a network that is WPA3 only does not show in the list yet; one that takes both is joined as WPA2 |
 | Safari | public sites open. Apple's own servers are refused by the kernel, so what needs them (the App Store, iCloud, maps) does not work ([the web on the Pi](web-access.md)) |
 
 ## What you need
@@ -84,11 +84,11 @@ in your home folder. If something stops it, run the same command again: it goes 
 
 | Option | What it does |
 |---|---|
-| `--profile strict` | starts with Apple's own Sandbox, AMFI and System Integrity Protection; the start is slower |
+| `--profile everyday` | starts with stand-ins in place of Apple's Sandbox and AMFI, and without System Integrity Protection. When nothing is said the disk starts *strict*: Apple's own protections, as on a Mac |
 | `--size 120g` | the size of macOS's part, 56 GB when nothing is said |
 | `--autologin` | opens the session without a password. Whoever holds the disk can then read the password back |
 | `--local-network` | keeps the Pi on your local network: no web at all. Without it, public sites open and Apple's servers stay refused ([how](web-access.md)) |
-| `--radio-firmware DIR` | a folder with files of Raspberry Pi OS, from its `/lib/firmware/brcm`: `brcmfmac43455-sdio.bin`, `.txt` and `.clm_blob` for Wi-Fi, `BCM4345C0.hcd` for Bluetooth. They are their maker's, not ours to give; without them the radio stays off |
+| `--radio-firmware DIR`, `--no-radio` | the firmware of the Wi-Fi and Bluetooth chip is its maker's, not ours to give: the installer asks, and your Mac takes the four files (0.7 MB) from their public collections, [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) and Raspberry Pi's [bluez-firmware](https://github.com/RPi-Distro/bluez-firmware), each checked by its SHA-256. Or give a folder with the same files of Raspberry Pi OS (`brcmfmac43455-sdio.bin`, `.txt`, `.clm_blob`, `BCM4345C0.hcd`); or say no, and the radio stays off |
 | `--work DIR` | another folder, on another disk of the Mac for example (it must be APFS) |
 
 `./darwin-pi5-install verify FILE` checks an image again at any time.
@@ -114,6 +114,12 @@ Count some 5 minutes on a fast SSD, and hours on a memory stick.
 2. Power it on. The first start takes several minutes, for macOS makes its caches and the graphics driver compiles; a black
    screen for two or three minutes is normal.
 
+The first start also asks which keyboard you have (macOS does so for each keyboard that it does not know): answer, or quit the window. The desktop
+picture comes after a minute or two. Then choose your Wi-Fi at the top right of the screen, as on a Mac.
+
+**To unplug the drive, shut the Pi down first (Apple menu), and wait half a minute after the screen goes dark**: macOS is still writing for some
+ten seconds then. A drive that is pulled out while macOS runs stops the Pi, and what was not yet written is lost.
+
 Pi Companion is in the Dock: it lets you wake or put back to rest the background macOS services that the installer disables to keep the Pi responsive.
 
 The Pi 5 finds the drive with its factory settings. Its bootloader reads disks partitioned as GPT, tries the SD card, then USB
@@ -121,15 +127,15 @@ The Pi 5 finds the drive with its factory settings. Its bootloader reads disks p
 NVMe, USB, again). **The installer never writes to the board's own memory (EEPROM)**, and nor does the disk. If you changed that
 order yourself, put USB (`4`) back in it.
 
-### Everyday or strict
+### Strict or everyday
 
 The disk has both. To change, open its partition `BOOT` on another computer (on a Mac: `diskutil list`, then
 `sudo diskutil mount disk4s1` with your drive's number), edit `config.txt`, and move the `#` from one of the two first lines to the
 other:
 
 ```text
-ramfsfile=payload.bin
-#ramfsfile=payload-strict.bin
+#ramfsfile=payload.bin
+ramfsfile=payload-strict.bin
 ```
 
 If you go to *strict* after using *everyday*, some folders made in between are refused by Apple's Sandbox. In *everyday* first run

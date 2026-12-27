@@ -661,12 +661,9 @@ void DtvUSBHIDDevice::handOver(const uint8_t *report, uint32_t len)
 	}
 	if (!empty && fNonEmptyLogged < kDtvHIDNonEmptyLog) {
 		fNonEmptyLogged++;
-		IOLog(
-		    "dtv usb-hid: unit %u: report to handleReport (0x%x): %02x %02x %02x %02x %02x "
-		    "%02x %02x %02x (%u bytes)\n",
-		    fUnit, rc, report[0], len > 1 ? report[1] : 0, len > 2 ? report[2] : 0,
-		    len > 3 ? report[3] : 0, len > 4 ? report[4] : 0, len > 5 ? report[5] : 0,
-		    len > 6 ? report[6] : 0, len > 7 ? report[7] : 0, len);
+		/* never what was typed: the first keys after a start may be a password */
+		IOLog("dtv usb-hid: unit %u: a report of %u bytes to handleReport (0x%x)\n", fUnit,
+		      len, rc);
 	}
 }
 

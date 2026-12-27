@@ -113,12 +113,13 @@ def radio_files(folder: Path) -> dict[str, Path]:
         missing = [FIRMWARE_FILES[blob][0] for blob in FIRMWARE_FILES if blob not in found]
         raise InstallError(
             f"{folder} has a part of the Wi-Fi's files only: no {', '.join(missing)}",
+            hint="`radio --download` takes all four files from their distributors",
             code=EXIT_MISSING,
         )
     if not found:
         raise InstallError(
             f"{folder} has no firmware of the radio",
-            hint="the names are in docs/install.md",
+            hint="`radio --download` takes it from its distributors, or see docs/install.md",
             code=EXIT_MISSING,
         )
     return found
@@ -128,9 +129,15 @@ def radio_notes(files: Mapping[str, Path]) -> list[str]:
     """What stays off, one line each."""
     notes = []
     if not set(files) - {BLUETOOTH}:
-        notes.append("Wi-Fi stays off: its firmware is not given (--radio-firmware DIR)")
+        notes.append(
+            "Wi-Fi stays off: its firmware is not given "
+            "(`radio --download`, or --radio-firmware DIR)"
+        )
     if BLUETOOTH not in files:
-        notes.append(f"Bluetooth stays off: no {FIRMWARE_FILES[BLUETOOTH][0]} (--radio-firmware)")
+        notes.append(
+            f"Bluetooth stays off: no {FIRMWARE_FILES[BLUETOOTH][0]} "
+            "(`radio --download`, or --radio-firmware DIR)"
+        )
     return notes
 
 
