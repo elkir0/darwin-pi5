@@ -172,13 +172,24 @@ def test_xhci_hid_keyboard_unchanged(tmp_path: Path) -> None:
     ran_new = run_host(new, "trace-kbd")
     assert ran_old.returncode == 0, ran_old.stdout.decode(errors="replace")
     assert ran_new.returncode == 0, ran_new.stdout.decode(errors="replace")
-    trace_old = ran_old.stdout.decode(errors="replace")
+    # a core older than patch 0252 printed what was typed after the number of bytes
+    trace_old = re.sub(r"(hid\d+: report \d+, \d+ bytes): .*", r"\1", ran_old.stdout.decode())
     trace_new = ran_new.stdout.decode(errors="replace")
     assert "CMD EnableSlot" in trace_old, "the legacy run traced nothing"
     diff = "\n".join(
         difflib.unified_diff(trace_old.splitlines(), trace_new.splitlines(), lineterm="")
     )
     assert trace_old == trace_new, f"the keyboard-alone trace changed:\n{diff}"
+
+
+def test_what_is_typed_is_never_in_the_log(tmp_path: Path) -> None:
+    """The log says that a report came and how long it is, never what is in it."""
+    ran = run_host(build_host(tmp_path, "xhci_hid_log", XNU_ARM, []), "trace-kbd")
+    assert ran.returncode == 0
+    said = [line for line in ran.stdout.decode().splitlines() if re.search(r"hid\d+: report", line)]
+    assert said, "the log tells of no report"
+    for line in said:
+        assert re.search(r"hid\d+: report \d+, \d+ bytes$", line), line
 
 
 def test_xhci_hid_core_compiles_standalone(tmp_path: Path) -> None:

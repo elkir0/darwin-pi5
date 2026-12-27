@@ -1,0 +1,50 @@
+sys7: pipe2 0: yes
+sys7: pipe2 read end: fd flags 0, block
+sys7: pipe2 write end: fd flags 0, block
+sys7: pipe2 carries a byte: yes
+sys7: pipe2 1: yes
+sys7: pipe2 read end: fd flags 1, block
+sys7: pipe2 write end: fd flags 1, block
+sys7: pipe2 carries a byte: yes
+sys7: pipe2 2: yes
+sys7: pipe2 read end: fd flags 2, block
+sys7: pipe2 write end: fd flags 2, block
+sys7: pipe2 carries a byte: yes
+sys7: pipe2 3: yes
+sys7: pipe2 read end: fd flags 0, nonblock
+sys7: pipe2 write end: fd flags 0, nonblock
+sys7: pipe2 carries a byte: yes
+sys7: pipe2 4: yes
+sys7: pipe2 read end: fd flags 3, nonblock
+sys7: pipe2 write end: fd flags 3, nonblock
+sys7: pipe2 carries a byte: yes
+sys7: pipe2 with a flag it does not know: Invalid argument
+sys7: dup3 0: yes
+sys7: dup3: fd flags 0, block
+sys7: dup3 1: yes
+sys7: dup3: fd flags 1, block
+sys7: dup3 2: yes
+sys7: dup3: fd flags 2, block
+sys7: dup3 on itself: Invalid argument
+sys7: dup3 of a closed one: Bad file descriptor
+sys7: dup3 with a flag it does not know: Invalid argument
+sys7: F_SETFD 2: yes, 2
+sys7: F_SETFD 3: yes, 3
+sys7: F_SETFD 0: yes, 0
+sys7: F_SETFD 1: yes, 1
+sys7: F_DUPFD_CLOFORK: yes
+sys7: F_DUPFD_CLOFORK: fd flags 2, block
+sys7: a child has the plain one yes, the close-on-fork one no
+sys7: getumask: 27, umask after it: 27
+sys7: guarded_open_np: yes
+sys7: guarded_ftruncate_np: yes, 12345 bytes
+sys7: guarded_ftruncate_np, wrong guard: Operation not permitted, 12345 bytes
+sys7: guarded_ftruncate_np, minus one: Invalid argument
+sys7: fsctl sync: yes
+sys7: fsctlat sync: yes
+sys7: fsctlat, no such file: No such file or directory
+sys7: fsctlat, closed folder: Bad file descriptor
+sys7: fsctlat, whole path: yes
+sys7: aio_readv on a closed one (may differ): Invalid argument
+sys7: aio_writev on a closed one (may differ): Invalid argument
+sys7: end

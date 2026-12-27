@@ -170,9 +170,17 @@ static void test_capabilities_and_availability(void)
 
 	printf("== card capabilities and driver availability\n");
 	memset(caps, 0xaa, sizeof(caps));
-	dtv_wcl_card_capabilities(caps);
+	dtv_wcl_card_capabilities(caps, false);
 	CHECK(memcmp(caps, want_caps, sizeof(want_caps)) == 0);
-	dtv_wcl_card_capabilities(NULL);
+	/* WPA3: the numbers 52 and 75, each at its bit behind the first word, and no other */
+	dtv_wcl_card_capabilities(caps, true);
+	for (uint32_t bit = 0; bit < (sizeof(caps) - 4u) * 8u; bit++) {
+		bool had = (want_caps[4u + bit / 8u] >> (bit % 8u) & 1u) != 0u;
+
+		CHECK(((caps[4u + bit / 8u] >> (bit % 8u) & 1u) != 0u) == (had || bit == 52u || bit == 75u));
+	}
+	CHECK(memcmp(caps, want_caps, 4u) == 0);
+	dtv_wcl_card_capabilities(NULL, true);
 
 	memset(avail, 0xaa, sizeof(avail));
 	memset(want_avail, 0, sizeof(want_avail));
@@ -903,6 +911,7 @@ static void test_wpa3_and_wpa2(void)
 {
 	static const uint8_t mixed[] = {2u, 8u}, turned[] = {8u, 2u}, many[] = {8u, 24u, 6u, 2u, 9u, 25u};
 	static const uint8_t two[] = {2u}, left[] = {6u, 2u}, alone[] = {8u}, sha256[] = {6u, 8u};
+	static const uint8_t fast[] = {9u}, hashed[] = {24u};
 	uint8_t got[256], want[256];
 	uint32_t n, m;
 
@@ -920,25 +929,34 @@ static void test_wpa3_and_wpa2(void)
 		m = put_network(want, left, 2u, caps, group, false);
 		n = put_network(got, many, 6u, caps, group, extension);
 		CHECK(dtv_wcl_ies_as_wpa2(got, n) == m && memcmp(got, want, m) == 0);
-		CHECK(!dtv_wcl_wpa3_alone(got, m));
+		CHECK(!dtv_wcl_wpa3_alone(got, m, false) && !dtv_wcl_wpa3_alone(got, m, true));
 		/* WPA2 to the old stations, and an element that says WPA3 to the others */
 		m = put_network(want, two, 1u, caps, group, false);
 		n = put_network(got, two, 1u, caps, group, extension);
-		CHECK(!dtv_wcl_wpa3_alone(got, n));
+		CHECK(!dtv_wcl_wpa3_alone(got, n, false));
 		CHECK(dtv_wcl_ies_as_wpa2(got, n) == m && memcmp(got, want, m) == 0);
-		/* left as they are: WPA3 alone, no plain pre-shared key, frames required */
+		/* left as they are: WPA3 alone, no plain pre-shared key, frames required.  Each is one
+		 * that a card with SAE joins, and another does not */
 		n = put_network(got, alone, 1u, caps, group, extension);
 		memcpy(want, got, n);
 		CHECK(dtv_wcl_ies_as_wpa2(got, n) == n && memcmp(got, want, n) == 0);
-		CHECK(dtv_wcl_wpa3_alone(got, n));
+		CHECK(dtv_wcl_wpa3_alone(got, n, false) && !dtv_wcl_wpa3_alone(got, n, true));
 		n = put_network(got, sha256, 2u, caps, group, extension);
 		memcpy(want, got, n);
 		CHECK(dtv_wcl_ies_as_wpa2(got, n) == n && memcmp(got, want, n) == 0);
-		CHECK(dtv_wcl_wpa3_alone(got, n));
+		CHECK(dtv_wcl_wpa3_alone(got, n, false) && !dtv_wcl_wpa3_alone(got, n, true));
 		n = put_network(got, mixed, 2u, 0x00c0u, group, extension);
 		memcpy(want, got, n);
 		CHECK(dtv_wcl_ies_as_wpa2(got, n) == n && memcmp(got, want, n) == 0);
-		CHECK(dtv_wcl_wpa3_alone(got, n));
+		CHECK(dtv_wcl_wpa3_alone(got, n, false) && !dtv_wcl_wpa3_alone(got, n, true));
+		/* and those that it does not either: a pre-shared key alone that requires protected
+		 * frames, SAE with fast transition alone, with a group's own hash */
+		n = put_network(got, two, 1u, 0x00c0u, group, extension);
+		CHECK(dtv_wcl_wpa3_alone(got, n, false) && dtv_wcl_wpa3_alone(got, n, true));
+		n = put_network(got, fast, 1u, 0x00c0u, group, extension);
+		CHECK(dtv_wcl_wpa3_alone(got, n, false) && dtv_wcl_wpa3_alone(got, n, true));
+		n = put_network(got, hashed, 1u, 0x00c0u, group, extension);
+		CHECK(dtv_wcl_wpa3_alone(got, n, false) && dtv_wcl_wpa3_alone(got, n, true));
 	}
 	/* cut anywhere, or with a count that lies: nothing is read or written past the end */
 	for (uint32_t cut = 0; cut <= 40u; cut++) {
@@ -952,19 +970,171 @@ static void test_wpa3_and_wpa2(void)
 			exact = malloc(n);
 			CHECK(exact != NULL);
 			memcpy(exact, got, n);
-			(void)dtv_wcl_wpa3_alone(exact, n);
+			(void)dtv_wcl_wpa3_alone(exact, n, (count & 1u) != 0u);
 			CHECK(dtv_wcl_ies_as_wpa2(exact, n) <= n);
 			free(exact);
 		}
 	}
-	CHECK(dtv_wcl_ies_as_wpa2(NULL, 7u) == 7u && !dtv_wcl_wpa3_alone(NULL, 7u));
+	CHECK(dtv_wcl_ies_as_wpa2(NULL, 7u) == 7u && !dtv_wcl_wpa3_alone(NULL, 7u, true));
 	{ /* an open network, and one of a company (802.1X): neither is ours to keep back */
 		static const uint8_t open_one[] = {0u, 1u, 'a'}, company[] = {1u};
 
-		CHECK(!dtv_wcl_wpa3_alone(open_one, sizeof(open_one)));
+		CHECK(!dtv_wcl_wpa3_alone(open_one, sizeof(open_one), true));
 		n = put_network(got, company, 1u, 0x00c0u, false, false);
-		CHECK(!dtv_wcl_wpa3_alone(got, n));
+		CHECK(!dtv_wcl_wpa3_alone(got, n, false));
 	}
+}
+
+/* A name that SAE failed with twice in a row is avoided until something else is joined by it. */
+static void test_sae_tries(void)
+{
+	static const uint8_t home[] = {'h', 'o', 'm', 'e'}, homes[] = {'h', 'o', 'm', 'e', 's'};
+	static const uint8_t two[] = {2u}, mixed[] = {2u, 8u}, alone[] = {8u}, company[] = {1u};
+	struct dtv_wcl_sae_tries t;
+	uint8_t ies[256], full[DTV_WCL_SSID_MAX + 1u];
+	uint32_t n;
+
+	printf("== WPA3 that does not work leaves WPA2 its place\n");
+	memset(&t, 0, sizeof(t));
+	CHECK(!dtv_wcl_sae_avoided(&t, home, 4u) && !dtv_wcl_sae_avoided(&t, home, 0u));
+	dtv_wcl_sae_over(&t, false); /* a WPA2 join that ends: nothing of ours is under way */
+	dtv_wcl_sae_over(&t, false);
+	CHECK(t.failures == 0u);
+	dtv_wcl_sae_asked(&t, home, 4u);
+	dtv_wcl_sae_over(&t, false);
+	dtv_wcl_sae_over(&t, false); /* one join ends once */
+	CHECK(t.failures == 1u && !dtv_wcl_sae_avoided(&t, home, 4u));
+	dtv_wcl_sae_asked(&t, home, 4u);
+	CHECK(!dtv_wcl_sae_avoided(&t, home, 4u));
+	dtv_wcl_sae_over(&t, true); /* it connects: the count begins again */
+	dtv_wcl_sae_over(&t, false); /* and the link that is lost later is no failure of SAE */
+	CHECK(t.failures == 0u);
+	for (uint32_t i = 0; i < 600u; i++) {
+		dtv_wcl_sae_asked(&t, home, 4u);
+		dtv_wcl_sae_over(&t, false);
+		CHECK(dtv_wcl_sae_avoided(&t, home, 4u) == (i >= 1u));
+	}
+	CHECK(!dtv_wcl_sae_avoided(&t, homes, 5u) && !dtv_wcl_sae_avoided(&t, home, 3u));
+	CHECK(!dtv_wcl_sae_avoided(&t, homes + 1, 4u) && !dtv_wcl_sae_avoided(&t, home, 0u));
+	dtv_wcl_sae_asked(&t, homes, 5u); /* another name: its own count */
+	dtv_wcl_sae_over(&t, false);
+	CHECK(!dtv_wcl_sae_avoided(&t, homes, 5u) && !dtv_wcl_sae_avoided(&t, home, 4u));
+	memset(full, 'x', sizeof(full));
+	for (uint32_t i = 0; i < 2u; i++) {
+		dtv_wcl_sae_asked(&t, full, DTV_WCL_SSID_MAX);
+		dtv_wcl_sae_asked(&t, full, DTV_WCL_SSID_MAX + 1u); /* too long: not looked at */
+		dtv_wcl_sae_asked(&t, full, 0u);
+		dtv_wcl_sae_over(&t, false);
+	}
+	CHECK(dtv_wcl_sae_avoided(&t, full, DTV_WCL_SSID_MAX));
+	CHECK(!dtv_wcl_sae_avoided(&t, full, DTV_WCL_SSID_MAX + 1u));
+	dtv_wcl_sae_asked(NULL, home, 4u);
+	dtv_wcl_sae_over(NULL, true);
+	CHECK(!dtv_wcl_sae_avoided(NULL, home, 4u));
+
+	n = put_network(ies, two, 1u, 0x0080u, false, false);
+	CHECK(dtv_wcl_takes_wpa2(ies, n) && !dtv_wcl_takes_wpa2(ies, n - 1u));
+	n = put_network(ies, mixed, 2u, 0x0080u, true, true);
+	CHECK(dtv_wcl_takes_wpa2(ies, n));
+	n = put_network(ies, two, 1u, 0x00c0u, false, false);
+	CHECK(!dtv_wcl_takes_wpa2(ies, n));
+	n = put_network(ies, alone, 1u, 0x00c0u, false, false);
+	CHECK(!dtv_wcl_takes_wpa2(ies, n));
+	n = put_network(ies, company, 1u, 0u, false, false);
+	CHECK(!dtv_wcl_takes_wpa2(ies, n) && !dtv_wcl_takes_wpa2(NULL, 7u));
+}
+
+/*
+ * The secret of a join once the card says that it does WPA3: the cipher 10.  A WPA2 join has the
+ * passphrase and, further on, its PMK, the only one of the two that is of use; one by SAE the password.
+ */
+static void test_join_by_password(void)
+{
+	static const uint32_t lengths[] = {0u, 1u, 7u, 8u, 9u, 62u, 63u, 64u, 65u, 264u, 0xffffffffu};
+	uint8_t *wire = calloc(1, DTV_WCL_ASSOCIATE_BYTES); /* exact: nothing is read past its end */
+	struct dtv_wcl_join join;
+
+	printf("== the secret of a join, once the card does WPA3\n");
+	CHECK(wire != NULL);
+	put_le32(wire + 0x1c, 4u);
+	memcpy(wire + 0x20, "home", 4u);
+	put_le16(wire + 0xd4, 22u);
+	wire[0xd6] = 48u;
+	wire[0xd7] = 20u;
+	put_le32(wire + 0x48, 10u);
+	memset(wire + 0x50, 'p', 64u);
+	memset(wire + 0x1f4, 0xa5, 32u);
+	put_le32(wire + 0x1f0, 32u);
+
+	for (uint32_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+		bool good = lengths[i] >= 8u && lengths[i] <= 63u;
+
+		put_le32(wire + 0x44, lengths[i]);
+		/* WPA2: the PMK from its own place, and the passphrase left where it is */
+		put_le32(wire + 0x14, 0x8u);
+		CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join));
+		CHECK(join.auth == DTV_WCL_AUTH_PSK && !join.sae && join.pmk == wire + 0x1f4u);
+		CHECK(join.password == NULL && join.password_len == 0u);
+		/* SAE: the password */
+		put_le32(wire + 0x14, 0x1000u);
+		CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join));
+		CHECK(join.auth == DTV_WCL_AUTH_SAE && join.sae);
+		CHECK(join.password == (good ? wire + 0x50u : NULL));
+		CHECK(join.password_len == (good ? lengths[i] : 0u));
+	}
+	put_le32(wire + 0x44, 12u);
+	/* either: both */
+	put_le32(wire + 0x14, 0x1008u);
+	CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join));
+	CHECK(join.pmk == wire + 0x1f4u && join.password == wire + 0x50u && join.password_len == 12u);
+	/* no PMK there but one of 32 bytes; nor there with the cipher 6, whose place is the other */
+	put_le32(wire + 0x14, 0x8u);
+	for (uint32_t len = 0; len < 66u; len++) {
+		put_le32(wire + 0x1f0, len);
+		CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join));
+		CHECK(join.pmk == (len == 32u ? wire + 0x1f4u : NULL));
+	}
+	put_le32(wire + 0x1f0, 32u);
+	put_le32(wire + 0x48, 6u);
+	CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join) && join.pmk == NULL);
+	put_le32(wire + 0x44, 32u);
+	CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join) && join.pmk == wire + 0x50u);
+	/* neither with any other cipher: 9 is an MSK */
+	for (uint32_t cipher = 0; cipher < 16u; cipher++) {
+		put_le32(wire + 0x48, cipher);
+		put_le32(wire + 0x14, 0x1008u);
+		CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join));
+		CHECK((join.pmk != NULL) == (cipher == 6u || cipher == 10u));
+		CHECK((join.password != NULL) == (cipher == 10u));
+	}
+	put_le32(wire + 0x48, 10u);
+
+	/* what the network takes: 0x0b is both, 0x0c WPA3 alone */
+	for (uint32_t word = 0; word < 16u; word++) {
+		put_le32(wire + 0x1e0, word);
+		CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join));
+		CHECK(join.mixed == ((word & 2u) != 0u));
+	}
+	CHECK(join.mixed);
+	/* elements that run over those places: they are elements then, and no key */
+	for (uint32_t len = 0x1e0u - 0xd6u - 2u; len <= 318u; len += 2u) {
+		bool over = len > 0x1e0u - 0xd6u;
+
+		memset(wire + 0xd6, 0, 0x214u - 0xd6u);
+		put_le32(wire + 0x1f0, 32u);
+		put_le32(wire + 0x1e0, 0x0bu);
+		put_le16(wire + 0xd4, (uint16_t)len);
+		if (over) {
+			for (uint32_t off = 0; off < len; off += 2u) wire[0xd6u + off] = 0xddu;
+			wire[0x1f0] = 32u; /* an element of the number 32 */
+			wire[0x1f1] = wire[0x1f2] = wire[0x1f3] = 0u;
+			wire[0x1e0] = 0x02u;
+		}
+		CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join));
+		CHECK(join.mixed == !over && (join.pmk != NULL) == !over);
+		CHECK(join.password == wire + 0x50u);
+	}
+	free(wire);
 }
 
 static void test_join_and_keys(void)
@@ -976,7 +1146,7 @@ static void test_join_and_keys(void)
 
 	printf("== join request, candidates, embedded PMK, setCIPHER_KEY\n");
 	memset(wire, 0, sizeof(wire));
-	put_le32(wire + 0x14, 0x80u); /* WPA2-PSK */
+	put_le32(wire + 0x14, 0x8u); /* WPA2-PSK */
 	put_le32(wire + 0x1c, 12u);
 	memcpy(wire + 0x20, "test-network", 12u);
 	/* Embedded PMK: cipher 6, length 32 */
@@ -1017,26 +1187,36 @@ static void test_join_and_keys(void)
 	CHECK(!dtv_wcl_join_candidate(&join, 0u, NULL, &chanspec));
 	CHECK(!dtv_wcl_join_candidate(&join, 0u, bssid, NULL));
 
-	/* Auth variants: Open (0, 1), PSK (0x2, 0x8, 0x80, 0x100), SAE (0x1000), OTHER (0x40) */
-	put_le32(wire + 0x14, 0u);
-	CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join) &&
-	      join.auth == DTV_WCL_AUTH_OPEN);
-	put_le32(wire + 0x14, 1u);
-	CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join) &&
-	      join.auth == DTV_WCL_AUTH_OPEN);
-	put_le32(wire + 0x14, 0x100u);
-	CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join) &&
-	      join.auth == DTV_WCL_AUTH_PSK);
-	put_le32(wire + 0x14, 0x1000u);
-	CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join) &&
-	      join.auth == DTV_WCL_AUTH_SAE);
-	put_le32(wire + 0x14, 0x40u);
-	CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join) &&
-	      join.auth == DTV_WCL_AUTH_OTHER);
-	put_le32(wire + 0x14, 0x80u);
+	/* The authentications: open (0, 1); WPA, WPA2, with fast transition, with SHA-256; SAE.  802.1X
+	 * with fast transition (0x80), WPS (0x100) and SAE with fast transition (0x2000) are others. */
+	{
+		static const struct {
+			uint32_t word;
+			enum dtv_wcl_auth want;
+			bool sae;
+		} t[] = {
+			{0u, DTV_WCL_AUTH_OPEN, false},	    {1u, DTV_WCL_AUTH_OPEN, false},
+			{2u, DTV_WCL_AUTH_PSK, false},	    {8u, DTV_WCL_AUTH_PSK, false},
+			{0x10u, DTV_WCL_AUTH_PSK, false},   {0x400u, DTV_WCL_AUTH_PSK, false},
+			{0x408u, DTV_WCL_AUTH_PSK, false},  {0x1000u, DTV_WCL_AUTH_SAE, true},
+			{0x1008u, DTV_WCL_AUTH_PSK, true},  {0x2000u, DTV_WCL_AUTH_OTHER, false},
+			{0x2008u, DTV_WCL_AUTH_PSK, false}, {0x3000u, DTV_WCL_AUTH_SAE, true},
+			{0x80u, DTV_WCL_AUTH_OTHER, false}, {0x100u, DTV_WCL_AUTH_OTHER, false},
+			{0x40u, DTV_WCL_AUTH_OTHER, false}, {4u, DTV_WCL_AUTH_OTHER, false},
+		};
+
+		for (uint32_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+			put_le32(wire + 0x14, t[i].word);
+			CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join) &&
+			      join.auth == t[i].want && join.sae == t[i].sae);
+			/* the cipher 6 is a PMK, whatever it is asked for */
+			CHECK(join.pmk == wire + 0x50u && join.password == NULL);
+		}
+	}
+	put_le32(wire + 0x14, 0x8u);
 
 	/* Embedded PMK only for cipher 6 with len == 32 */
-	put_le32(wire + 0x48, 9u); /* passphrase cipher */
+	put_le32(wire + 0x48, 9u); /* an MSK */
 	CHECK(dtv_wcl_join_read(wire, DTV_WCL_ASSOCIATE_BYTES, &join) && join.pmk == NULL);
 	put_le32(wire + 0x48, 6u);
 	put_le32(wire + 0x44, 31u);
@@ -1153,13 +1333,23 @@ static void test_events(void)
 			0x12, 0x04, 0x82, 0xe0, 0x07, 0x10, 0x82, 0xe0,
 		};
 
-		dtv_wcl_assoc_event(out, 0u, 0u, true, mac);
+		const uint8_t want_password[DTV_WCL_ASSOC_BYTES] = {
+			0x01, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00,
+			0x55, 0x00, 0x0f, 0x04, 0x82, 0xe0, 0x00, 0x00, 0x00, 0x00,
+			0x01, 0x04, 0x82, 0xe0, 0x01, 0x10, 0x82, 0xe0,
+		};
+
+		dtv_wcl_assoc_event(out, 0u, 0u, 0u, true, mac);
 		CHECK(memcmp(out, want_ok, sizeof(want_ok)) == 0);
-		dtv_wcl_assoc_event(out, 0x0112u, 7u, false, mac);
+		dtv_wcl_assoc_event(out, 0u, 0u, 15u, true, mac); /* made: no status is told */
+		CHECK(memcmp(out, want_ok, sizeof(want_ok)) == 0);
+		dtv_wcl_assoc_event(out, 0x0112u, 7u, 0u, false, mac);
 		CHECK(memcmp(out, want_err, sizeof(want_err)) == 0);
-		dtv_wcl_assoc_event(out, 0u, 0u, false, NULL);
+		dtv_wcl_assoc_event(out, 1u, 1u, DTV_WCL_STATUS_CHALLENGE, true, mac);
+		CHECK(memcmp(out, want_password, sizeof(want_password)) == 0);
+		dtv_wcl_assoc_event(out, 0u, 0u, 0u, false, NULL);
 		CHECK(all_zero(out, sizeof(out)));
-		dtv_wcl_assoc_event(NULL, 0u, 0u, true, mac);
+		dtv_wcl_assoc_event(NULL, 0u, 0u, 0u, true, mac);
 	}
 
 	/* set_ssid_event */
@@ -1589,6 +1779,10 @@ static void test_fuzz_readers(void)
 
 			if (dtv_wcl_join_read(buf, size, &join)) {
 				accepted_join++;
+				CHECK(join.pmk == NULL || join.pmk + 32u <= buf + size);
+				CHECK(join.password == NULL ||
+				      (join.sae && join.password_len >= 8u && join.password_len <= 63u &&
+				       join.password + join.password_len <= buf + size));
 				for (uint32_t i = 0; i <= join.candidate_count; i++) {
 					uint8_t b[6];
 					uint16_t cs = 0;
@@ -1644,7 +1838,9 @@ int main(void)
 	test_scan_and_beacon();
 	test_names();
 	test_wpa3_and_wpa2();
+	test_sae_tries();
 	test_join_and_keys();
+	test_join_by_password();
 	test_events();
 	test_link_telemetry();
 	test_fuzz_readers();

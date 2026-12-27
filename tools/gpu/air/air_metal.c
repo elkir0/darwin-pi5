@@ -544,6 +544,8 @@ struct rwa_compute {
     * once, with everything else that comes from the instructions.
     */
    bool compare_sampler[RWA_MAX_TEXTURES];
+   /* ... and on a software screen each texture's sampler, as struct rwa_render's frag_sw_pair */
+   uint8_t sw_pair[RWA_MAX_TEXTURES];
 
    /* The compiled states, the last RWA_COMPUTE_VARIANTS used. The threadgroup size is a
     * dispatch argument in Metal and a shader constant to both Gallium drivers here, so a
@@ -6023,6 +6025,8 @@ format_images_for(nir_shader *cs, const enum pipe_format formats[RWA_MAX_TEXTURE
       fflush(stderr);
 }
 
+static void software_pair_samplers(nir_shader *nir, uint8_t *pair);
+
 /* The compiled state for one threadgroup size, made on demand and kept.
  *
  * The size is baked in rather than left variable, and that is not optional: softpipe
@@ -6119,6 +6123,8 @@ compute_state_for(struct rwa_compute *compute, const unsigned block[3], struct r
                         compute->info.entry_point ? compute->info.entry_point : "the shader");
 
    finalize_for_gallium(cs, device->screen);
+   if (device->software)
+      software_pair_samplers(cs, compute->sw_pair);
 
    /* RWA_PRINT_CS: what this threadgroup's kernel is and what the driver is about to be
     * handed, before create_compute_state takes the shader (print_compute_cs above). */
@@ -8472,7 +8478,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
    struct rwa_bound bound = { 0 };
    if (keeps_bindings &&
        bind_stage(device, MESA_SHADER_COMPUTE, &compute->info, compute->own_sampler,
-                  compute->compare_sampler, NULL, NULL,
+                  compute->compare_sampler, compute->sw_pair, NULL,
                   bindings, table, table_count, name, &bound, why, why_size) != 0)
       return -1;
 
@@ -8482,7 +8488,7 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
 
       if (!keeps_bindings &&
           bind_stage(device, MESA_SHADER_COMPUTE, &compute->info, compute->own_sampler,
-                     compute->compare_sampler, NULL, NULL,
+                     compute->compare_sampler, compute->sw_pair, NULL,
                      bindings, table, table_count, name, &bound, why, why_size) != 0) {
          rc = -1;
          break;

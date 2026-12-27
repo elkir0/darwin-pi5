@@ -182,10 +182,19 @@ One kext, twelve classes (ADR 0018 point 2):
   A step of the start that fails is named in the log (`dtv air: … FAILED`), the steps before it are undone
   and the machine runs without Wi-Fi. The first time macOS asks for something that is not served, the log
   names it. No name of a network, no address and no key is logged.
-  Joined from the menu on the board on 2026-12-27, and again by macOS alone after a restart (`m27-ssd-05`, `-06`). A network that takes WPA3 and WPA2 is
-  given to macOS as WPA2, and one of WPA3 alone is kept back and counted in the scan's line: macOS keeps the strongest security that it
-  reads under a name, and then never asks us to join (`dtv_wcl_ies_as_wpa2()`, `dtv_wcl_wpa3_alone()`).
-  Not done: WPA3 and open networks, a passphrase in place of a PMK, roaming, AWDL (AirDrop), an access
+  Joined from the menu on the board on 2026-12-27, and again by macOS alone after a restart (`m27-ssd-05`, `-06`).
+  **WPA3** is the firmware's work: ours, 7.45.234, has a supplicant and SAE (`dtv_cyw43455_has_sae()` asks it; the 7.45.265 that
+  Pectin loads has neither). It is given the password, does SAE, the handshakes and the protection of the management frames, and says
+  when the keys are set; no EAPOL frame is ours then. macOS goes as far as asking us only when the card says two things, SAE and
+  protected management frames (`dtv_wcl_card_capabilities()`); it then gives the password with the join, and the secret of a WPA2
+  network in another place than before (`wcl_join_secret()`). `dtvwifi_sae` has three values: `1`, the default, where a network that
+  takes WPA3 and WPA2 is given to macOS as WPA2 (`dtv_wcl_ies_as_wpa2()`) and one of WPA3 alone as it is; `2`, both as they are; `0`,
+  the card is one of WPA2 and a network of WPA3 alone is kept back (`dtv_wcl_wpa3_alone()`), as with a firmware that has no SAE.
+  macOS keeps the strongest security that it reads under a name and never falls back: when SAE has failed twice in a row under a name
+  that another access point sends with WPA2, those of WPA3 alone are kept back until the next start (`struct dtv_wcl_sae_tries`).
+  **On the board** a network of WPA3 alone was joined from macOS's list at the first try, 0.6 s from the request to the
+  keys (`m27-ssd-08`).
+  Not done: open networks, hash-to-element, a passphrase in place of a PMK, roaming, AWDL (AirDrop), an access
   point of ours, the transmit power. `IO80211Family` and CoreCapture join the closure by the kext's
   `OSBundleLibraries`, whatever the argument. On the board (`m27-hw-290`) every step passes, and macOS
   lists the networks around with their level and their security, 46 minutes long, 419 scans, without a

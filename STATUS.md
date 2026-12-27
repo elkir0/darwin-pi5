@@ -1,5 +1,7 @@
 # darwin-pi5 status
 
+**2026-12-27, afternoon: WPA3, scrolling and the icons, on the same disk** (`m27-ssd-07`, `-08`; kernel `w112`, prelink `g1-sb76`, updates `u96` and `u97`). A network of WPA3 alone is joined from macOS's own list at the first try, the chip's firmware doing SAE. System Settings and the Finder died at the first live scroll, for the published kernel refuses AppKit a work interval that Apple's kernel gives: mended (patch 0251), as are the icons of System Settings that had no symbol. Seven system calls of macOS 27 are there (patch 0250): with the work intervals, 77 answers of 79 are a Mac's, the two others on purpose. The disk was updated by its start files alone, the board installing the rest by itself. One board. Not done: a restart on WPA3, `dtvwifi_sae=2`, an update without carrying the disk to a Mac.
+
 **2026-12-27, day: a Raspberry Pi 5 started macOS by itself from a disk of the installer**, a USB SSD, with no network cable: a French desktop 1 min 45 s after the power, the services that rest at rest from the second start, **the Wi-Fi joined from macOS's own menu** (WPA2, 5 GHz) and joined again by itself after a restart, Safari on the web (`m27-ssd-01` to `m27-ssd-06`; kernel `w109`, prelink `g1-sb72`, strict profile, `dtvwifi=2`). On the way: a comment of 98 characters in `config.txt` kept the first disk from starting; a USB disk that was unplugged and came back was written on, which damaged its file system (patch 0249: it now stays away until the next start); a network that is sent as WPA2 and as WPA3 is joined as WPA2. One board, one morning. Not done: a network of WPA3 alone, a whole run of the installer from a restore image, a board with more than 4 GB.
 
 What comes next is in [`NEXT_TASK.md`](https://github.com/elkir0/darwin-pi5/blob/main/NEXT_TASK.md). This page is the log of how
@@ -133,7 +135,7 @@ Pi 5; under QEMU, `dtvmetal_async` on four vCPUs (Q183): 0 panic and a desktop f
   the card's driver, Apple's HFS+ as a root, the GPU through Mesa's `v3d` (gates G2a and G2b,
   2026-12-08), four CPUs by PSCI `CPU_ON`, network boot by TFTP.
 
-## The board today (2026-12-22)
+## The board today (2026-12-27)
 
 On the bench unit (Pi 5 Model B, 4 GB, rev `c04171`), macOS 27.2.1 from a USB SSD with the `daily` profile
 ([`docs/boot-profiles.md`](boot-profiles.md)): each driver of ours is behind a boot argument, off without it (`kexts/README.md`). Every row was measured on the board and
@@ -145,15 +147,15 @@ written in `HIL_JOURNAL.md`, unless it says otherwise.
 | Memory | 4 GB, the only size tried | the bench unit |
 | GPU, V3D 7.1 | Metal through Mesa's `v3d` for WindowServer and every application, none being named (`dtvmetal_auto=31`); it executes at 1,150 MHz while it works, from a queue in the kernel (`dtvgpu_queue=1`); compute behind `dtvgpu_csd=1`; WebGL draws in Safari, Core Image runs and OpenGL draws in a window, Grapher's 3D included (`dtvgl=1`) | `m27-hw-49`, `-76`, `-80` to `-94`, `-112`, `-120`, `-122` |
 | Display (HVS, HDMI) | macOS draws 1920x1080 in the firmware's framebuffer (one display, 32 bits, pitch 7680); each frame copied by the TFU into one of three buffers of ours, which the HVS takes at its next frame (`dtvfbring=1`); smaller resolutions, from 1024x768 to 1600x900, scaled by the HVS on the same signal (`dtvfbmodes=1`); the monitor's EDID is read (`dtvedid=1`): the PiKVM's capture dongle on HDMI1, preferred 1920x1080 at 60 Hz | `m27-hw-75`, `-88`, `-91`, `-110`, `-112` |
-| USB on RP1 | the kernel's own stack: a keyboard and a mouse (HID) and the SuperSpeed SSD the system runs from; no other class, and Apple's USB stack is not used | `m27-hw-12b` |
+| USB on RP1 | the kernel's own stack: a keyboard and a mouse (HID) and the SuperSpeed SSD the system runs from; no other class. Apple's own USB stack ran the whole desktop too, behind `dtvusb=apple` (`m27-hw-251`, `-259`), without hubs or other devices yet | `m27-hw-12b` |
 | Ethernet (RP1's GEM) | DHCP, 220 pings of 220 (`dtveth=1`), kept on the local network by the guard | `m27-hw-12b` |
-| Wi-Fi (CYW43455) | joins a real WPA2 network in both bands: 10 ms to the router, 31 Mbit/s in 2.4 GHz, Safari on the web; joined with our tool, and not tried for more than about a minute; with `dtvwifi=2` macOS's own menu sees the card and the networks, none joined from there yet | `m27-hw-15`, `-16`, `-287`, `-289`, `-290` |
+| Wi-Fi (CYW43455) | a WPA2 or WPA3 network is joined from macOS's own menu (`dtvwifi=2`, in the profiles), a WPA2 one again by macOS alone after a restart, and held for 55 minutes until the shutdown; Safari on the web through a home router; with our own tool, 10 ms to the router and 31 Mbit/s in 2.4 GHz | `m27-hw-287`, `-289`, `m27-ssd-05`, `-06`, `-08` |
 | NVMe (PCIe 1) | 68 MiB written and read back under QEMU; on the board the connector is empty, no disk tried | `m27-nvme-01` (QEMU), `m27-hw-12` |
 | Fan, power button, sensors | the fan driven, the button heard by macOS, temperature and fan speed where a Mac's tools read them (`dtvsmc=1`) | `m27-hw-12b`, `-58` |
-| Real-time clock (PMIC) | read (`dtvrtc=1`); its rate-limited write was never tried on the board | `m27-hw-1` |
+| Real-time clock (PMIC) | read (`dtvrtc=1`); its rate-limited write was never tried on the board; the clock is set by a time server once there is a network (`m27-ssd-05`) | `m27-hw-1` |
 | Sound | applications play on HDMI1 through Core Audio, 48 kHz stereo, by DMA, and the volume acts (`DtvHdmiAudio`, `dtvhdmiaudio=3`, and the plug-in `tools/audio/hdmi`), heard only by the PiKVM's capture dongle; HDMI is the output when the screen says it has sound, a null device otherwise (`DtvNullAudio`) | `m27-hw-67`, `-101`, `-109`, `-122` |
 | HEVC decoder | films decoded by the chip for every program that plays through VideoToolbox, Safari included (`dtvhevc=1`, in `daily`): bit for bit the software decoder's pictures, 368 a second in 1920x1080, 85 in 3840x2160; in the strict profile too | `m27-hw-184`, `-187`, `-195` |
-| Bluetooth | on in macOS, with its switch in System Settings (`dtvbt=1`, in `daily`); a speaker paired there and heard; a keyboard, a mouse and a headset's microphone not tried (`docs/research/2026-12-24-bluetooth.md`) | `m27-hw-235`, `-237`, `-289` |
+| Bluetooth | on in macOS, with its switch in System Settings (`dtvbt=1`, in `daily`); a speaker paired there and heard, and Apple's Magic Mouse used (2026-12-27); a keyboard and a headset's microphone not tried (`docs/research/2026-12-24-bluetooth.md`) | `m27-hw-235`, `-237`, `-289` |
 | Not driven | the 40-pin header (GPIO, I2C, SPI); the camera and display connectors; the card reader (a root on the 13.5 route, 2026-12-11, not used by this one). The system never sleeps: the recipe sets `--sleep-disabled`, as the closure has no `IOCPU` to halt | — |
 
 What does not work yet above the devices:

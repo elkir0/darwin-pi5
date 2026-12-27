@@ -1924,6 +1924,13 @@ static void link_event(struct dtv_cyw43455 *w, const uint8_t *body, uint32_t byt
 				station_keep_event(w, type, status, net_u32(m + 12), eflags,
 						   m + 24); /* the peer's address */
 				return;
+			case DTV_CYW_EVENT_PSK_SUP:
+				if (w->sae) { /* else our supplicant is the one that counts */
+					station_keep_event(w, type, status, net_u32(m + 12), eflags,
+							   m + 24);
+					return;
+				}
+				break;
 			default:
 				break;
 			}
@@ -2768,6 +2775,73 @@ static void firmware_power_save_off(struct dtv_cyw43455 *w)
 	logv(w, "power save: %d (the firmware had %d)", w->power_save, found);
 }
 
+/* Whether the firmware's « cap », words between spaces, has this one, whole. */
+static bool cap_has(const uint8_t *caps, uint32_t bytes, const char *word)
+{
+	uint32_t at = 0;
+
+	while (at < bytes && caps[at] != 0u) {
+		uint32_t n = 0;
+
+		while (at + n < bytes && caps[at + n] > ' ' && word[n] != '\0' &&
+		       caps[at + n] == (uint8_t)word[n]) {
+			n++;
+		}
+		if (word[n] == '\0' && (at + n == bytes || caps[at + n] <= ' ')) {
+			return true;
+		}
+		while (at < bytes && caps[at] > ' ') {
+			at++;
+		}
+		while (at < bytes && caps[at] != 0u && caps[at] <= ' ') {
+			at++;
+		}
+	}
+	return false;
+}
+
+/* Whether the firmware knows an iovar: it answers, or refuses for another reason than the name. */
+static bool firmware_knows(struct dtv_cyw43455 *w, const char *name)
+{
+	uint8_t value[4] = {0, 0, 0, 0};
+
+	return iovar(w, DTV_CYW_WLC_GET_VAR, name, value, sizeof(value), true) == DTV_CYW43455_OK ||
+	       (w->firmware_status != 0u && w->firmware_status != DTV_CYW_STATUS_UNSUPPORTED);
+}
+
+/*
+ * Whether this firmware does WPA3 by itself, which takes three things: a supplicant, protected
+ * management frames, SAE.  Each is a word of its "cap" (L/feature.c, memory), or an iovar that only
+ * a firmware with it knows.  7.45.234 has the last two among its words and does not name the first
+ * (FW/); the 7.45.265 of Raspberry Pi OS knows no "sup_wpa", and is asked nothing more.  No
+ * password was given yet: asking for it shows none.
+ *
+ * The words are logged whole: they say what a firmware can do, and nothing of anybody.
+ */
+static void firmware_read_sae(struct dtv_cyw43455 *w)
+{
+	uint8_t *caps = w->chunk;
+	uint32_t length = 0;
+
+	if (exchange(w, DTV_CYW_WLC_GET_VAR, false, "cap", caps, DTV_CYW_CAP_BYTES, true, NULL, 0u,
+		     &length) != DTV_CYW43455_OK) {
+		length = 0;
+	}
+	for (uint32_t i = 0; i < length && caps[i] != 0u; i++) {
+		if (caps[i] < ' ' || caps[i] > '~') {
+			caps[i] = ' ';
+		}
+	}
+	caps[length] = 0;
+	logv(w, "the firmware's words: %s", (const char *)caps);
+	w->has_sae =
+	    (cap_has(caps, length, "idsup") || firmware_knows(w, "sup_wpa")) &&
+	    (cap_has(caps, length, "mfp") || firmware_knows(w, "mfp")) &&
+	    (cap_has(caps, length, "sae") || firmware_knows(w, "sae_pmk_expiry_timeout") ||
+	     firmware_knows(w, "sae_password"));
+	logv(w, "WPA3 (SAE) by the firmware: %s", w->has_sae ? "yes" : "no");
+}
+
 /* The event mask (the escan result bit), no power saving, and up: at the bring-up, and again when
  * the radio is switched on. */
 static bool firmware_interface_up(struct dtv_cyw43455 *w)
@@ -2927,6 +3001,7 @@ int dtv_cyw43455_download(struct dtv_cyw43455 *w, const char *country)
 			     mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 		}
 	}
+	firmware_read_sae(w);
 
 	/* The country: ours when it is given, else read back what the firmware took from its
 	 * NVRAM (M/cyw43455_link.cpp set_country). */
@@ -3260,6 +3335,12 @@ static void scan_finish(struct dtv_cyw43455 *w)
  * Everything that ends an association goes through station_end(): the port is closed first,
  * then the firmware leaves the network, then the keys go, whatever the reason.
  *
+ * A WPA3 network (SAE) is joined by a firmware that can do it (firmware_read_sae): it has the
+ * password, authenticates by SAE, runs the four-way and the group handshakes, sets the keys and
+ * protects the management frames.  Of all that we have the settings, the same join, and events:
+ * PSK_SUP says that the keys are set, or why they are not.  Our supplicant is not armed then, and
+ * no EAPOL frame is ours.  The rest is WPA2's: the retries, the times, the joins again, the wipes.
+ *
  * When macOS drives the station (managed), it is told the end of every scan it asked for, once:
  * scan_owed is set as the scan is accepted and falls as its end is published (scan_over).  The
  * radio, the country and the address have a place each beside the slot, and go before it.
@@ -3267,7 +3348,8 @@ static void scan_finish(struct dtv_cyw43455 *w)
  * Sources: M/cyw43455_link.cpp (prepare_station, join_native, station_event, set_ccmp_key,
  * disconnect), M/cyw43455_station.hpp (pack_station_join, station_join_chanspec, pack_ccmp_key,
  * rsn_personal, the event numbers), M/wifi_native_boot.cpp (flush_pending_eapol: M4 is sent,
- * then the pairwise key is set, then the group key, then the port opens).
+ * then the pairwise key is set, then the group key, then the port opens).  For SAE, the names, the
+ * layouts and the values of L/cfg80211.c, from memory.
  */
 
 #define STATION_REQUEST_NONE 0u
@@ -3364,12 +3446,13 @@ static void station_keep_event(struct dtv_cyw43455 *w, uint32_t type, uint32_t s
 }
 
 /* An EAPOL frame, from the receive path.  One that does not fit is lost: the access point sends
- * again. */
+ * again.  In an SAE association they are the firmware's, and one that comes up all the same goes
+ * nowhere. */
 static void station_keep_eapol(struct dtv_cyw43455 *w, const uint8_t *frame, uint32_t len)
 {
 	struct dtv_cyw43455_inbox *in;
 
-	if (!station_linked(w) || len > DTV_CYW_INBOX_FRAME) {
+	if (!station_linked(w) || w->sae || len > DTV_CYW_INBOX_FRAME) {
 		w->data_blocked_rx++;
 		return;
 	}
@@ -3420,16 +3503,56 @@ static bool rsn_list_has(const uint8_t *ie, uint32_t len, uint32_t *at, uint8_t 
 	return found;
 }
 
+/* How a network is joined. */
+struct station_way {
+	bool sae;	      /* by the firmware's SAE; else by WPA2 and our supplicant */
+	bool frames_required; /* protected management frames are, by the access point */
+	bool bip;	      /* it names the cipher of the group's: BIP-CMAC-128 */
+};
+
 /*
- * Why a network is not one we join, from its beacon (M/ rsn_personal): WPA2 with a pre-shared
- * key and CCMP, for the group as for us, and protected management frames not required.
+ * What follows the key managements in an RSN element, each part there or not (IEEE 802.11-2020
+ * §9.4.2.24): the capabilities, a count of PMKIDs and 16 bytes for each, the cipher of the group's
+ * management frames.  False when that does not fit, or when the cipher is not BIP-CMAC-128
+ * (00-0f-ac:6), the only one that we ask for.
  */
-static enum dtv_cyw43455_refusal station_network(const struct dtv_cyw43455_bss *b)
+static bool rsn_tail(const uint8_t *ie, uint32_t len, uint32_t at, struct station_way *way)
+{
+	uint32_t pmkids;
+
+	way->frames_required = len - at >= 2u && (load_le16(ie + at) & (1u << 6)) != 0u;
+	if (len - at < 4u) {
+		return true;
+	}
+	pmkids = load_le16(ie + at + 2u);
+	at += 4u;
+	if (pmkids > (len - at) / 16u) {
+		return false;
+	}
+	at += pmkids * 16u;
+	if (len - at < 4u) {
+		return true;
+	}
+	way->bip = rsn_suite(ie + at, 6u);
+	return way->bip;
+}
+
+/*
+ * How to join a network, from its beacon, or why not.  CCMP for the group as for us, then
+ * (M/ rsn_personal) WPA2 with a pre-shared key and protected management frames not required, if we
+ * have the PMK.  WPA3 (SAE, 00-0f-ac:8) goes first, frames required or not, when the firmware does
+ * it and we have the password.  A network is refused for its WPA3 when it leaves us nothing else
+ * and that cannot be done.
+ */
+static enum dtv_cyw43455_refusal station_network(const struct dtv_cyw43455 *w,
+						 const struct dtv_cyw43455_bss *b,
+						 struct station_way *way)
 {
 	const uint8_t *ie = b->rsn_ie;
-	uint32_t len = b->rsn_ie_len, at = 8u;
-	bool good = true, ccmp, psk;
+	uint32_t len = b->rsn_ie_len, at = 8u, akms;
+	bool good = true, ccmp, psk, sae;
 
+	way->sae = way->frames_required = way->bip = false;
 	if ((b->security & 4u) == 0u) {
 		return (b->security & 2u) != 0u ? DTV_CYW_REFUSED_TKIP
 		       : b->security != 0u	? DTV_CYW_REFUSED_WEP
@@ -3445,14 +3568,40 @@ static enum dtv_cyw43455_refusal station_network(const struct dtv_cyw43455_bss *
 	if (good && !ccmp) {
 		return DTV_CYW_REFUSED_TKIP;
 	}
+	akms = at;
 	psk = good && rsn_list_has(ie, len, &at, 2u, &good);
-	if (!good || !psk) {
+	sae = good && rsn_list_has(ie, len, &akms, 8u, &good);
+	if (!good) {
 		return DTV_CYW_REFUSED_WPA3;
 	}
-	if (len - at >= 2u && (load_le16(ie + at) & (1u << 6)) != 0u) {
-		return DTV_CYW_REFUSED_WPA3; /* protected management frames required */
+	way->sae = rsn_tail(ie, len, at, way) && sae && w->has_sae && w->join_password_len != 0u;
+	if (way->sae) {
+		return DTV_CYW_REFUSED_NONE;
 	}
-	return DTV_CYW_REFUSED_NONE;
+	if (!psk || way->frames_required) {
+		return DTV_CYW_REFUSED_WPA3;
+	}
+	return w->join_has_pmk ? DTV_CYW_REFUSED_NONE : DTV_CYW_REFUSED_NO_KEY;
+}
+
+/* The refusal of a network, for the log. */
+static const char *refusal_text(enum dtv_cyw43455_refusal refusal)
+{
+	switch (refusal) {
+	case DTV_CYW_REFUSED_NOT_FOUND:
+		return "no network of the table has that name";
+	case DTV_CYW_REFUSED_OPEN:
+		return "the network is open";
+	case DTV_CYW_REFUSED_WEP:
+		return "the network has WEP";
+	case DTV_CYW_REFUSED_TKIP:
+		return "the network has TKIP, not CCMP alone";
+	case DTV_CYW_REFUSED_NO_KEY:
+		return "the network takes WPA2, and no PMK was given";
+	default:
+		return "the network takes no WPA2-PSK that we can do, nor a WPA3 that this "
+		       "firmware can do with what was given";
+	}
 }
 
 /* Whether a BSS of the table has the name of the network asked for: compared, never logged. */
@@ -3468,7 +3617,8 @@ static bool station_named(const struct dtv_cyw43455 *w, const struct dtv_cyw4345
  * network, and the join says the name (P/cyw43455_link.cpp select_personal_bss, commit 7b9528a).
  */
 static enum dtv_cyw43455_refusal station_find_target(const struct dtv_cyw43455 *w,
-						     const struct dtv_cyw43455_bss **out)
+						     const struct dtv_cyw43455_bss **out,
+						     struct station_way *way)
 {
 	enum dtv_cyw43455_refusal refusal = DTV_CYW_REFUSED_NOT_FOUND;
 
@@ -3484,7 +3634,7 @@ static enum dtv_cyw43455_refusal station_find_target(const struct dtv_cyw43455 *
 			    (target->channel != 0u && target->channel != b->channel)) {
 				continue;
 			}
-			why = station_network(b);
+			why = station_network(w, b, way);
 			if (why == DTV_CYW_REFUSED_NONE) {
 				*out = b;
 				return DTV_CYW_REFUSED_NONE;
@@ -3499,17 +3649,18 @@ static enum dtv_cyw43455_refusal station_find_target(const struct dtv_cyw43455 *
 }
 
 /*
- * The BSS to join: one of the access points asked for, or, when none was named, the strongest BSS
- * of the table with that name that we may join; when there is none, why the strongest one with that
- * name is refused.
+ * The BSS to join, and how: one of the access points asked for, or, when none was named, the
+ * strongest BSS of the table with that name that we may join; when there is none, why the strongest
+ * one with that name is refused.
  */
 static enum dtv_cyw43455_refusal station_find(const struct dtv_cyw43455 *w,
-					      const struct dtv_cyw43455_bss **out)
+					      const struct dtv_cyw43455_bss **out,
+					      struct station_way *way)
 {
 	const struct dtv_cyw43455_bss *best = NULL, *refused = NULL;
 
 	if (w->join_target_count != 0u) {
-		return station_find_target(w, out);
+		return station_find_target(w, out, way);
 	}
 	for (uint32_t i = 0; i < w->bss_count; i++) {
 		const struct dtv_cyw43455_bss *b = &w->bss[i];
@@ -3517,7 +3668,7 @@ static enum dtv_cyw43455_refusal station_find(const struct dtv_cyw43455 *w,
 		if (!station_named(w, b)) {
 			continue;
 		}
-		if (station_network(b) == DTV_CYW_REFUSED_NONE) {
+		if (station_network(w, b, way) == DTV_CYW_REFUSED_NONE) {
 			if (best == NULL || b->rssi > best->rssi) {
 				best = b;
 			}
@@ -3526,9 +3677,10 @@ static enum dtv_cyw43455_refusal station_find(const struct dtv_cyw43455 *w,
 		}
 	}
 	*out = best;
-	return best != NULL	 ? DTV_CYW_REFUSED_NONE
-	       : refused != NULL ? station_network(refused)
-				 : DTV_CYW_REFUSED_NOT_FOUND;
+	if (best == NULL && refused == NULL) {
+		return DTV_CYW_REFUSED_NOT_FOUND;
+	}
+	return station_network(w, best != NULL ? best : refused, way); /* its way, not the last's */
 }
 
 /*
@@ -3538,6 +3690,22 @@ static enum dtv_cyw43455_refusal station_find(const struct dtv_cyw43455 *w,
  */
 static const uint8_t k_rsn_ie[] = {48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00,
 				   0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0};
+
+/*
+ * The same for WPA3: SAE alone (00-0f-ac:8), protected management frames possible and required
+ * (bits 7 and 6 of the capabilities).  Behind them, for an access point that names the cipher of
+ * the group's management frames, no PMKID and that cipher, BIP-CMAC-128 (00-0f-ac:6).
+ */
+static const uint8_t k_sae_rsn_ie[DTV_CYW_SAE_RSN_MAX] = {
+    48, 26, 1, 0, 0x00, 0x0f, 0xac, 4,	  1, 0, 0x00, 0x0f, 0xac, 4,
+    1,	0,  0, 0x0f, 0xac, 8, 0xc0, 0x00, 0, 0, 0x00, 0x0f, 0xac, 6};
+
+static void station_sae_rsn(struct dtv_cyw43455 *w, const struct station_way *way)
+{
+	copy(w->sae_rsn, k_sae_rsn_ie, sizeof(k_sae_rsn_ie));
+	w->sae_rsn_len = way->bip ? (uint8_t)sizeof(k_sae_rsn_ie) : (uint8_t)sizeof(k_rsn_ie);
+	w->sae_rsn[1] = (uint8_t)(w->sae_rsn_len - 2u);
+}
 
 /*
  * The join request (M/ pack_station_join; Project Malum, commit 85ae010, MIT): the name, the
@@ -3601,6 +3769,69 @@ static int station_set_key(struct dtv_cyw43455 *w, bool pairwise, uint8_t slot, 
 	return rc;
 }
 
+/* One of the two commands that give the firmware a password, zeros behind it.  The command, and an
+ * answer that repeats it, went through our two buffers. */
+static int station_password_by(struct dtv_cyw43455 *w, uint32_t command, const uint8_t *password,
+			       uint32_t len)
+{
+	uint8_t data[DTV_CYW_SAE_PASSWORD_BYTES];
+	int rc;
+
+	zero(data, sizeof(data));
+	store_le16(data, (uint16_t)len);
+	if (command == DTV_CYW_WLC_SET_VAR) {
+		copy(data + 2, password, len);
+		rc = iovar(w, command, "sae_password", data, sizeof(data), false);
+	} else {
+		store_le16(data + 2, len != 0u ? DTV_CYW_WSEC_PMK_PASSPHRASE : 0u);
+		copy(data + 4, password, len);
+		rc = exchange(w, command, true, NULL, data, DTV_CYW_WSEC_PMK_BYTES, false, NULL, 0u,
+			      NULL);
+	}
+	wipe(data, sizeof(data));
+	wipe(w->tx, DTV_CYW_BUF_TX);
+	wipe(w->rx, DTV_CYW_BUF_RX);
+	return rc;
+}
+
+/*
+ * Gives the firmware the password that it does SAE with: "sae_password" (L/cfg80211.c, struct
+ * brcmf_wsec_sae_pwd_le; memory), whose name our firmware has (FW/), or WLC_SET_WSEC_PMK, Apple's
+ * way, if it refuses that one.
+ */
+static bool station_give_password(struct dtv_cyw43455 *w)
+{
+	uint32_t command = DTV_CYW_WLC_SET_VAR;
+	int rc = station_password_by(w, command, w->join_password, w->join_password_len);
+
+	if (rc == DTV_CYW43455_EIO) {
+		command = DTV_CYW_WLC_SET_WSEC_PMK;
+		rc = station_password_by(w, command, w->join_password, w->join_password_len);
+	}
+	/* one that did not answer may have it */
+	w->firmware_password = rc != DTV_CYW43455_EIO ? command : 0u;
+	if (rc == DTV_CYW43455_OK) {
+		logv(w, "the firmware has the password, by %s",
+		     command == DTV_CYW_WLC_SET_VAR ? "sae_password" : "WLC_SET_WSEC_PMK");
+	}
+	return rc == DTV_CYW43455_OK;
+}
+
+/* Takes the password back from the firmware, by an empty one in its place. */
+static void station_take_password(struct dtv_cyw43455 *w)
+{
+	uint32_t command = w->firmware_password;
+
+	if (command == 0u || !w->firmware_up || w->gone) {
+		return; /* it holds none; or it is gone, and forgets with its power */
+	}
+	w->firmware_password = 0u;
+	if (station_password_by(w, command, NULL, 0u) != DTV_CYW43455_OK) {
+		logv(w, "the firmware did not give the password back: it keeps it until the "
+			"next one");
+	}
+}
+
 /* A group key of the access point.  The key id 0 is the pairwise key's slot: refused. */
 static bool station_set_group(struct dtv_cyw43455 *w, uint8_t id, const uint8_t *key,
 			      const uint8_t *rsc)
@@ -3654,8 +3885,9 @@ static void levels_forget(struct dtv_cyw43455 *w)
  *
  * again: the network is to be joined again when it had accepted us (the link was up in this
  * join), three times at most, after a pause that doubles; a link that was steady for a while
- * gives the three tries back.  Not when macOS drives the station: it decides.  Otherwise the name
- * and the PMK are wiped and the link stays refused, or idle when there is no refusal (a leave).
+ * gives the three tries back.  Not when macOS drives the station: it decides.  Otherwise the name,
+ * the PMK and the password are wiped, the firmware's copy too, and the link stays refused, or idle
+ * when there is no refusal (a leave).
  */
 static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusal, bool again)
 {
@@ -3696,6 +3928,9 @@ static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusa
 	w->group_keys = 0u;
 	w->m2_sent = false;
 	w->handshake_began = false;
+	w->sae = false;
+	w->sae_keyed = false;
+	w->sae_failure = DTV_CYW_REFUSED_NONE;
 	w->join_attempts = 0u;
 	w->join_retry_pending = false;
 	w->join_began_us = 0u;
@@ -3718,8 +3953,15 @@ static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusa
 		     w->rejoin_pause_us / 1000000u, w->join_tries, DTV_CYW_REJOIN_TRIES);
 		return;
 	}
+	if (answers) {
+		station_take_password(w);
+	}
 	wipe(w->join_ssid, sizeof(w->join_ssid));
 	wipe(w->join_pmk, sizeof(w->join_pmk));
+	w->join_has_pmk = false;
+	wipe(w->join_password, sizeof(w->join_password));
+	w->join_password_len = 0u;
+	w->join_frames_required = false;
 	wipe(w->join_targets, sizeof(w->join_targets));
 	w->join_ssid_len = 0u;
 	w->join_target_count = 0u;
@@ -3730,18 +3972,55 @@ static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusa
 
 /* ---- The join ------------------------------------------------------------------------------- */
 
-/* The firmware's settings for a station (M/ prepare_station, then join_native's for WPA2;
- * AUTH and ASSOC added from Project Malum, commit 85ae010, MIT). */
-static bool station_settings(struct dtv_cyw43455 *w)
+/*
+ * Whose supplicant makes the keys.  The firmware's is off as it starts: a WPA2 join asks nothing of
+ * it, but behind an SAE one, which had switched it on.
+ */
+static bool station_supplicant(struct dtv_cyw43455 *w)
+{
+	if (w->sae) {
+		w->firmware_supplicant = true; /* whatever the answer is */
+		return iovar_u32(w, "sup_wpa", 1u) == DTV_CYW43455_OK;
+	}
+	if (w->firmware_supplicant) {
+		if (iovar_u32(w, "sup_wpa", 0u) != DTV_CYW43455_OK) {
+			return false;
+		}
+		w->firmware_supplicant = false;
+	}
+	return true;
+}
+
+/*
+ * The firmware's settings for a station (M/ prepare_station, then join_native's for WPA2;
+ * AUTH and ASSOC added from Project Malum, commit 85ae010, MIT).  For SAE (L/cfg80211.c
+ * brcmf_cfg80211_connect, memory) the values are others, the supplicant's event is asked for, and
+ * the password goes last.  L/ empties "wpaie" there and leaves the element to the firmware; we give
+ * ours, so that what we ask for is known.
+ */
+static bool station_settings(struct dtv_cyw43455 *w, const struct station_way *way)
 {
 	static const uint8_t selected[] = {DTV_CYW_EVENT_SET_SSID,     DTV_CYW_EVENT_AUTH,
 					   DTV_CYW_EVENT_DEAUTH,       DTV_CYW_EVENT_DEAUTH_IND,
 					   DTV_CYW_EVENT_ASSOC,	       DTV_CYW_EVENT_DISASSOC_IND,
 					   DTV_CYW_EVENT_LINK};
-	uint8_t value[4], events[16], ie[sizeof(k_rsn_ie)];
+	const uint32_t auth = w->sae ? DTV_CYW_AUTH_SAE : DTV_CYW_AUTH_OPEN;
+	const uint32_t wpa_auth = w->sae ? DTV_CYW_WPA_AUTH_SAE : DTV_CYW_WPA_AUTH_WPA2_PSK;
+	const bool required = way->frames_required || w->join_frames_required;
+	const uint32_t mfp = !w->sae	? DTV_CYW_MFP_NONE
+			     : required ? DTV_CYW_MFP_REQUIRED
+					: DTV_CYW_MFP_CAPABLE;
+	const uint8_t sup_bit = (uint8_t)(1u << (DTV_CYW_EVENT_PSK_SUP % 8u));
+	const bool was_supplicant = w->firmware_supplicant;
+	uint8_t value[4], events[16], ie[DTV_CYW_SAE_RSN_MAX];
+	uint32_t ie_len = 0;
+	const uint8_t *ours = dtv_cyw43455_rsn_element(w, &ie_len);
 
 	zero(value, sizeof(value));
 	zero(events, sizeof(events));
+	if (!station_supplicant(w)) {
+		return false;
+	}
 	if (exchange(w, DTV_CYW_WLC_UP, true, NULL, value, sizeof(value), false, NULL, 0u, NULL) !=
 		    DTV_CYW43455_OK ||
 	    iovar(w, DTV_CYW_WLC_GET_VAR, "event_msgs", events, sizeof(events), false) !=
@@ -3751,23 +4030,29 @@ static bool station_settings(struct dtv_cyw43455 *w)
 	for (uint32_t i = 0; i < sizeof(selected); i++) {
 		events[selected[i] / 8u] |= (uint8_t)(1u << (selected[i] % 8u));
 	}
+	if (w->sae) {
+		events[DTV_CYW_EVENT_PSK_SUP / 8u] |= sup_bit;
+	} else if (was_supplicant) {
+		events[DTV_CYW_EVENT_PSK_SUP / 8u] &= (uint8_t)~sup_bit;
+	}
 	/* The frames for a group are ours to sort: the firmware drops those of a list that it was not
 	 * given, and with them IPv6's router advertisements and Bonjour, by which printers and
 	 * speakers are found (P/cyw43455_link.cpp prepare_station).  A refusal costs those only. */
 	(void)iovar_u32(w, "allmulti", 1u);
 	store_le32(value, 1u);
-	copy(ie, k_rsn_ie, sizeof(ie));
+	copy(ie, ours, ie_len);
 	return iovar(w, DTV_CYW_WLC_SET_VAR, "event_msgs", events, sizeof(events), false) ==
 		       DTV_CYW43455_OK &&
 	       exchange(w, DTV_CYW_WLC_SET_INFRA, true, NULL, value, sizeof(value), false, NULL, 0u,
 			NULL) == DTV_CYW43455_OK &&
 	       iovar_u32(w, "mpc", 0u) == DTV_CYW43455_OK &&
 	       iovar_u32(w, "roam_off", 1u) == DTV_CYW43455_OK &&
-	       iovar(w, DTV_CYW_WLC_SET_VAR, "wpaie", ie, sizeof(ie), false) == DTV_CYW43455_OK &&
-	       iovar_u32(w, "auth", DTV_CYW_AUTH_OPEN) == DTV_CYW43455_OK &&
+	       iovar(w, DTV_CYW_WLC_SET_VAR, "wpaie", ie, ie_len, false) == DTV_CYW43455_OK &&
+	       iovar_u32(w, "auth", auth) == DTV_CYW43455_OK &&
 	       iovar_u32(w, "wsec", DTV_CYW_WSEC_AES_CCM) == DTV_CYW43455_OK &&
-	       iovar_u32(w, "mfp", DTV_CYW_MFP_NONE) == DTV_CYW43455_OK &&
-	       iovar_u32(w, "wpa_auth", DTV_CYW_WPA_AUTH_WPA2_PSK) == DTV_CYW43455_OK;
+	       iovar_u32(w, "mfp", mfp) == DTV_CYW43455_OK &&
+	       iovar_u32(w, "wpa_auth", wpa_auth) == DTV_CYW43455_OK &&
+	       (!w->sae || station_give_password(w));
 }
 
 /*
@@ -3780,6 +4065,7 @@ static bool station_send_join(struct dtv_cyw43455 *w)
 	uint8_t request[DTV_CYW_JOIN_BYTES];
 
 	copy(request, w->join_request, sizeof(request));
+	w->sae_keyed = false;
 	w->join_retry_pending = false;
 	w->join_attempts++;
 	w->phase_us = now_us(w);
@@ -3800,18 +4086,33 @@ static bool station_join_can_retry(const struct dtv_cyw43455 *w, uint32_t status
 	       now_us(w) - w->join_began_us < DTV_CYW_JOIN_RETRY_WINDOW_US;
 }
 
-/* Joins the network of join_ssid with join_pmk: the first time, or again. */
-static void station_join(struct dtv_cyw43455 *w)
+/* Arms our supplicant for a WPA2 join.  Two RSN elements: ours, which M2 repeats, and the beacon's,
+ * which M3 must repeat byte for byte: that is how a beacon rewritten to have a weaker cipher chosen
+ * is found. */
+static bool station_arm(struct dtv_cyw43455 *w, const struct dtv_cyw43455_bss *bss)
 {
 	static const struct dtv_wpa2_ops wpa2_ops = {station_random};
+
+	if (!w->wpa2_ready) {
+		w->wpa2_ready = dtv_wpa2_init(&w->wpa2, &wpa2_ops, w) == 0;
+	}
+	return w->wpa2_ready &&
+	       dtv_wpa2_arm(&w->wpa2, w->join_pmk, w->join_bssid, w->mac, k_rsn_ie,
+			    sizeof(k_rsn_ie), bss->rsn_ie, bss->rsn_ie_len) == 0;
+}
+
+/* Joins the network of join_ssid with join_pmk or join_password: the first time, or again. */
+static void station_join(struct dtv_cyw43455 *w)
+{
 	const struct dtv_cyw43455_bss *bss = NULL;
-	enum dtv_cyw43455_refusal refusal = station_find(w, &bss);
+	struct station_way way = {false, false, false};
+	enum dtv_cyw43455_refusal refusal = station_find(w, &bss, &way);
 
 	w->end_reason = 0u;
+	w->end_status = 0u;
 	w->end_deauth = false;
 	if (refusal != DTV_CYW_REFUSED_NONE) {
-		logv(w, "join refused (%u): no network of the table with that name is WPA2-PSK "
-			"with CCMP", (unsigned)refusal);
+		logv(w, "join refused (%u): %s", (unsigned)refusal, refusal_text(refusal));
 		station_end(w, refusal, false);
 		return;
 	}
@@ -3820,19 +4121,16 @@ static void station_join(struct dtv_cyw43455 *w)
 	w->join_rssi = bss->rssi;
 	w->m2_sent = false;
 	w->handshake_began = false;
-	if (!w->wpa2_ready) {
-		w->wpa2_ready = dtv_wpa2_init(&w->wpa2, &wpa2_ops, w) == 0;
-	}
-	/* Two RSN elements: ours, which M2 repeats, and the beacon's, which M3 must repeat byte for
-	 * byte: that is how a beacon rewritten to have a weaker cipher chosen is found. */
-	if (!w->wpa2_ready ||
-	    dtv_wpa2_arm(&w->wpa2, w->join_pmk, w->join_bssid, w->mac, k_rsn_ie, sizeof(k_rsn_ie),
-			 bss->rsn_ie, bss->rsn_ie_len) != 0) {
+	w->sae = way.sae;
+	w->sae_failure = DTV_CYW_REFUSED_NONE;
+	if (w->sae) {
+		station_sae_rsn(w, &way); /* the firmware does the rest */
+	} else if (!station_arm(w, bss)) {
 		logv(w, "join refused: no random bytes for the handshake");
 		station_end(w, DTV_CYW_REFUSED_NO_ENTROPY, false);
 		return;
 	}
-	if (!station_settings(w)) {
+	if (!station_settings(w, &way)) {
 		logv(w, "join refused: the firmware does not take the station's settings");
 		station_end(w, DTV_CYW_REFUSED_FIRMWARE, true);
 		return;
@@ -3852,7 +4150,8 @@ static void station_join(struct dtv_cyw43455 *w)
 		station_end(w, DTV_CYW_REFUSED_FIRMWARE, true);
 		return;
 	}
-	logv(w, "join asked: channel %u, %d dBm", w->join_channel, w->join_rssi);
+	logv(w, "join asked: %s, channel %u, %d dBm", w->sae ? "WPA3 (SAE)" : "WPA2",
+	     w->join_channel, w->join_rssi);
 }
 
 /* ---- What the card brought ------------------------------------------------------------------ */
@@ -3862,7 +4161,76 @@ static bool station_ends(const struct dtv_cyw43455_inbox *in)
 {
 	return in->len == 0u && in->type != DTV_CYW_EVENT_SET_SSID &&
 	       in->type != DTV_CYW_EVENT_AUTH && in->type != DTV_CYW_EVENT_ASSOC &&
+	       in->type != DTV_CYW_EVENT_PSK_SUP &&
 	       !(in->type == DTV_CYW_EVENT_LINK && (in->flags & 1u) != 0u);
+}
+
+static void station_open_port(struct dtv_cyw43455 *w);
+
+/*
+ * What AUTH and ASSOC say of an SAE join.  The access point refuses our proof of the password by a
+ * status code: 15 says that, and as in WPA2 a password that was judged is not tried again; 1 says
+ * nothing, some give it for that all the same, and it is tried again.  One that does not answer has
+ * the firmware's own status.  A refused password stays the reason, whatever silence follows, until
+ * the access point takes us.  The end itself comes with SET_SSID, or with the time.
+ */
+static void station_sae_step(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbox *in)
+{
+	enum dtv_cyw43455_refusal failure = DTV_CYW_REFUSED_ASSOCIATION;
+
+	if (in->status == DTV_CYW_EVENT_STATUS_SUCCESS) {
+		w->sae_failure = DTV_CYW_REFUSED_NONE;
+		return;
+	}
+	if (in->status == DTV_CYW_EVENT_STATUS_TIMEOUT ||
+	    in->status == DTV_CYW_EVENT_STATUS_NO_ACK) {
+		failure = DTV_CYW_REFUSED_TIMEOUT;
+	} else if (in->type == DTV_CYW_EVENT_AUTH && in->status == DTV_CYW_EVENT_STATUS_FAILED &&
+		   (in->reason == DTV_CYW_DOT11_CHALLENGE ||
+		    in->reason == DTV_CYW_DOT11_UNSPECIFIED)) {
+		failure = DTV_CYW_REFUSED_MIC;
+		w->handshake_began =
+		    w->handshake_began || in->reason == DTV_CYW_DOT11_CHALLENGE;
+	}
+	if (w->sae_failure != DTV_CYW_REFUSED_MIC) {
+		w->sae_failure = failure;
+	}
+}
+
+/*
+ * What the firmware's supplicant says (PSK_SUP) in an SAE association: the keys are set, or it
+ * stopped.  It may say the first before SET_SSID, which is kept for then; the second, while we
+ * join, may be of the association before.  Once the link is up it speaks of new keys, and an end comes
+ * with the events of an end (L/cfg80211.c, memory, does not look at it either).
+ *
+ * A password that is wrong does not come this far: SAE proved it.
+ */
+static void station_supplicant_event(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbox *in)
+{
+	enum dtv_cyw43455_refusal refusal = DTV_CYW_REFUSED_ASSOCIATION;
+
+	if (in->status == DTV_CYW_SUP_KEYED) {
+		w->sae_keyed = true;
+		if (w->link_state == DTV_CYW_LINK_KEYS) {
+			station_open_port(w);
+		}
+		return;
+	}
+	logv(w, "the firmware's supplicant stopped (status=%u reason=%u)", in->status, in->reason);
+	if (w->link_state == DTV_CYW_LINK_JOINING) {
+		w->sae_keyed = false;
+	}
+	if (w->link_state != DTV_CYW_LINK_KEYS) {
+		return;
+	}
+	if (in->reason == DTV_CYW_SUP_REASON_RSN) {
+		refusal = DTV_CYW_REFUSED_RSN_MISMATCH;
+	} else if (in->reason == DTV_CYW_SUP_REASON_DEAUTH) {
+		refusal = DTV_CYW_REFUSED_DEAUTH;
+	} else if (in->status == DTV_CYW_SUP_TIMEOUT || in->reason == DTV_CYW_SUP_REASON_TIMEOUT) {
+		refusal = DTV_CYW_REFUSED_TIMEOUT;
+	}
+	station_end(w, refusal, refusal != DTV_CYW_REFUSED_RSN_MISMATCH);
 }
 
 /* An event of the link (M/ station_event; AUTH, ASSOC and join retries from Project Malum,
@@ -3876,7 +4244,17 @@ static void station_event(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbo
 			logv(w, "join step %s (status=%u reason=%u try=%u ms=%u)",
 			     in->type == DTV_CYW_EVENT_AUTH ? "auth" : "assoc", in->status,
 			     in->reason, w->join_attempts, ms);
+			w->end_status = in->status == DTV_CYW_EVENT_STATUS_FAILED
+					    ? (uint16_t)in->reason
+					    : (uint16_t)0u;
+			if (w->sae) {
+				station_sae_step(w, in);
+			}
 		}
+		return;
+	}
+	if (in->type == DTV_CYW_EVENT_PSK_SUP) {
+		station_supplicant_event(w, in);
 		return;
 	}
 	if (in->type == DTV_CYW_EVENT_SET_SSID) {
@@ -3894,11 +4272,19 @@ static void station_event(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbo
 				w->join_retry_pending = true;
 				return;
 			}
-			station_end(w, DTV_CYW_REFUSED_ASSOCIATION, true);
+			station_end(w,
+				    w->sae_failure != DTV_CYW_REFUSED_NONE
+					? w->sae_failure
+					: DTV_CYW_REFUSED_ASSOCIATION,
+				    true);
 		} else if (same_bytes(in->peer, w->join_bssid, 6u)) {
 			w->link_state = DTV_CYW_LINK_KEYS;
 			w->phase_us = now_us(w);
-			logv(w, "associated: the handshake starts");
+			logv(w, "associated: %s",
+			     w->sae ? "the firmware makes the keys" : "the handshake starts");
+			if (w->sae) {
+				station_open_port(w); /* it may have them already */
+			}
 		}
 		return;
 	}
@@ -3915,10 +4301,13 @@ static void station_event(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbo
 	station_end(w, w->m2_sent ? DTV_CYW_REFUSED_MIC : DTV_CYW_REFUSED_DEAUTH, true);
 }
 
-/* The port opens when the pairwise key and a group key are set, and not before. */
+/* The port opens when the pairwise key and a group key are set, and not before: we set them, or the
+ * firmware says that it did. */
 static void station_open_port(struct dtv_cyw43455 *w)
 {
-	if (w->associated || !w->pairwise_key || w->group_keys == 0u) {
+	bool keyed = w->sae ? w->sae_keyed : w->pairwise_key && w->group_keys != 0u;
+
+	if (w->associated || !keyed) {
 		return;
 	}
 	w->associated = true;
@@ -4052,6 +4441,10 @@ static void request_wipe(struct dtv_cyw43455 *w)
 {
 	wipe(w->request_ssid, sizeof(w->request_ssid));
 	wipe(w->request_pmk, sizeof(w->request_pmk));
+	w->request_has_pmk = false;
+	wipe(w->request_password, sizeof(w->request_password));
+	w->request_password_len = 0u;
+	w->request_frames_required = false;
 	wipe(w->request_targets, sizeof(w->request_targets));
 	w->request_target_count = 0u;
 	wipe(w->request_names, sizeof(w->request_names));
@@ -4225,12 +4618,13 @@ static void station_scan(struct dtv_cyw43455 *w, const struct scan_what *what, b
 static void station_request(struct dtv_cyw43455 *w)
 {
 	uint8_t kind, ssid[DTV_CYW_SSID_MAX], ssid_len = 0, pmk[DTV_WPA2_PMK_BYTES];
+	uint8_t password[DTV_CYW_PASSWORD_MAX], password_len = 0;
 	struct dtv_cyw43455_target targets[DTV_CYW_TARGET_MAX];
 	uint16_t chanspecs[DTV_CYW_SCAN_CHANNELS];
 	struct dtv_cyw43455_name names[DTV_CYW_SCAN_NAMES];
 	struct scan_what what = {chanspecs, 0u, names, 0u};
 	uint8_t target_count = 0;
-	bool counted = false, displaced;
+	bool counted = false, has_pmk = false, frames_required = false, displaced;
 
 	station_lock(w);
 	kind = w->request_kind;
@@ -4247,6 +4641,10 @@ static void station_request(struct dtv_cyw43455 *w)
 		ssid_len = w->request_ssid_len;
 		copy(ssid, w->request_ssid, sizeof(ssid));
 		copy(pmk, w->request_pmk, sizeof(pmk));
+		has_pmk = w->request_has_pmk;
+		copy(password, w->request_password, sizeof(password));
+		password_len = w->request_password_len;
+		frames_required = w->request_frames_required;
 		target_count = w->request_target_count;
 		for (uint32_t i = 0; i < target_count; i++) {
 			targets[i] = w->request_targets[i];
@@ -4284,12 +4682,17 @@ static void station_request(struct dtv_cyw43455 *w)
 		copy(w->join_ssid, ssid, sizeof(w->join_ssid));
 		w->join_ssid_len = ssid_len;
 		copy(w->join_pmk, pmk, sizeof(w->join_pmk));
+		w->join_has_pmk = has_pmk;
+		copy(w->join_password, password, sizeof(w->join_password));
+		w->join_password_len = password_len;
+		w->join_frames_required = frames_required;
 		for (uint32_t i = 0; i < target_count; i++) {
 			w->join_targets[i] = targets[i];
 		}
 		w->join_target_count = target_count;
 		wipe(ssid, sizeof(ssid));
 		wipe(pmk, sizeof(pmk));
+		wipe(password, sizeof(password));
 		wipe(targets, sizeof(targets));
 		station_join(w);
 		break;
@@ -4337,6 +4740,7 @@ static void station_publish(struct dtv_cyw43455 *w)
 	out->scan_status = w->scan_result;
 	out->end_reason = w->end_reason;
 	out->end_deauth = w->end_deauth;
+	out->end_status = w->end_status;
 	out->radio_on = !w->radio_off && !w->stopping;
 	out->countries = w->countries;
 	copy(out->address, w->mac, 6u);
@@ -4345,6 +4749,7 @@ static void station_publish(struct dtv_cyw43455 *w)
 	out->rate_mbps = w->rate_mbps;
 	out->nrate = w->nrate;
 	out->chanspec_now = w->chanspec_now;
+	out->sae = w->sae;
 	if (w->scan_told) {
 		w->scan_told = false;
 		w->scan_owed = false;
@@ -4511,7 +4916,10 @@ static void station_service(struct dtv_cyw43455 *w)
 	spent = now_us(w) - w->phase_us;
 	if (w->link_state == DTV_CYW_LINK_JOINING && spent >= DTV_CYW_JOIN_TIMEOUT_US) {
 		logv(w, "the association did not come in %u s", DTV_CYW_JOIN_TIMEOUT_US / 1000000u);
-		station_end(w, DTV_CYW_REFUSED_TIMEOUT, true);
+		station_end(w,
+			    w->sae_failure != DTV_CYW_REFUSED_NONE ? w->sae_failure
+								   : DTV_CYW_REFUSED_TIMEOUT,
+			    true);
 	} else if (w->link_state == DTV_CYW_LINK_KEYS && !dtv_wpa2_keys_pending(&w->wpa2) &&
 		   spent >= DTV_CYW_HANDSHAKE_TIMEOUT_US) {
 		/* An access point that does not accept our M2 does not say so: it is silent. */
@@ -4572,7 +4980,11 @@ struct station_ask {
 	uint8_t kind;
 	bool counted; /* a scan whose end is told, whatever happens */
 	uint8_t ssid_len;
-	const uint8_t *ssid, *pmk;
+	const uint8_t *ssid;
+	const uint8_t *pmk;	 /* NULL: none */
+	const uint8_t *password; /* NULL: none, or WPA3 is not wished */
+	uint8_t password_len;
+	bool frames_required;
 	const struct dtv_cyw43455_target *targets;
 	uint32_t count;	       /* of the targets */
 	struct scan_what what; /* of a scan */
@@ -4610,7 +5022,13 @@ static int station_post(struct dtv_cyw43455 *w, const struct station_ask *ask)
 		if (ask->kind == STATION_REQUEST_JOIN) {
 			copy(w->request_ssid, ask->ssid, ask->ssid_len);
 			w->request_ssid_len = ask->ssid_len;
-			copy(w->request_pmk, ask->pmk, DTV_WPA2_PMK_BYTES);
+			w->request_has_pmk = ask->pmk != NULL;
+			if (ask->pmk != NULL) {
+				copy(w->request_pmk, ask->pmk, DTV_WPA2_PMK_BYTES);
+			}
+			w->request_password_len = ask->password_len;
+			copy(w->request_password, ask->password, ask->password_len);
+			w->request_frames_required = ask->frames_required;
 			for (uint32_t i = 0; i < ask->count; i++) {
 				w->request_targets[i] = ask->targets[i];
 			}
@@ -4633,29 +5051,53 @@ static int station_post(struct dtv_cyw43455 *w, const struct station_ask *ask)
 	return rc;
 }
 
-int dtv_cyw43455_join_targets(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8_t ssid_len,
-			      const uint8_t pmk[DTV_WPA2_PMK_BYTES],
-			      const struct dtv_cyw43455_target *targets, uint32_t count)
+int dtv_cyw43455_join_secret(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8_t ssid_len,
+			     const struct dtv_cyw43455_secret *secret,
+			     const struct dtv_cyw43455_target *targets, uint32_t count)
 {
 	struct station_ask ask = {.kind = STATION_REQUEST_JOIN};
+	bool sae;
 
-	if (w == NULL || ssid == NULL || pmk == NULL || ssid_len == 0u ||
+	if (w == NULL || ssid == NULL || secret == NULL || ssid_len == 0u ||
 	    ssid_len > DTV_CYW_SSID_MAX || count > DTV_CYW_TARGET_MAX ||
 	    (count != 0u && targets == NULL)) {
 		return DTV_CYW43455_EINVAL;
 	}
+	sae = secret->sae && secret->password != NULL;
+	if ((secret->pmk == NULL && !sae) ||
+	    (sae && (secret->password_len < DTV_CYW_PASSWORD_MIN ||
+		     secret->password_len > DTV_CYW_PASSWORD_MAX))) {
+		return DTV_CYW43455_EINVAL;
+	}
 	ask.ssid = ssid;
 	ask.ssid_len = ssid_len;
-	ask.pmk = pmk;
+	ask.pmk = secret->pmk;
+	ask.password = sae ? secret->password : NULL;
+	ask.password_len = sae ? (uint8_t)secret->password_len : 0u;
+	ask.frames_required = sae && secret->frames_required;
 	ask.targets = targets;
 	ask.count = count;
 	return station_post(w, &ask);
+}
+
+int dtv_cyw43455_join_targets(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8_t ssid_len,
+			      const uint8_t pmk[DTV_WPA2_PMK_BYTES],
+			      const struct dtv_cyw43455_target *targets, uint32_t count)
+{
+	const struct dtv_cyw43455_secret secret = {.pmk = pmk};
+
+	return dtv_cyw43455_join_secret(w, ssid, ssid_len, &secret, targets, count);
 }
 
 int dtv_cyw43455_join(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8_t ssid_len,
 		      const uint8_t pmk[DTV_WPA2_PMK_BYTES])
 {
 	return dtv_cyw43455_join_targets(w, ssid, ssid_len, pmk, NULL, 0u);
+}
+
+bool dtv_cyw43455_has_sae(const struct dtv_cyw43455 *w)
+{
+	return w != NULL && w->has_sae;
 }
 
 int dtv_cyw43455_leave(struct dtv_cyw43455 *w)
@@ -4819,12 +5261,12 @@ const uint8_t *dtv_cyw43455_network_name(const struct dtv_cyw43455 *w, uint32_t 
 	return w->join_ssid;
 }
 
-const uint8_t *dtv_cyw43455_rsn_element(uint32_t *length)
+const uint8_t *dtv_cyw43455_rsn_element(const struct dtv_cyw43455 *w, uint32_t *length)
 {
 	if (length != NULL) {
-		*length = sizeof(k_rsn_ie);
+		*length = w->sae ? w->sae_rsn_len : (uint32_t)sizeof(k_rsn_ie);
 	}
-	return k_rsn_ie;
+	return w->sae ? w->sae_rsn : k_rsn_ie;
 }
 
 int dtv_cyw43455_link_state(struct dtv_cyw43455 *w, struct dtv_cyw43455_link *out)
@@ -5045,7 +5487,9 @@ static const uint8_t k_bdc_data_header[4] = {0x20, 0, 0,
  * padded (frame_padded), when a credit allows and the chip does not ask us to wait.
  *
  * The controlled port: a frame goes out only once the keys are set; before that the handshake's
- * EAPOL frames alone do.  Any other is refused and counted.
+ * EAPOL frames alone do.  Any other is refused and counted.  In an SAE association no EAPOL frame
+ * goes out, the handshakes being the firmware's; not by EBUSY, for which the caller would hold the
+ * frame, and those behind it, as long as the link is up.
  */
 int dtv_cyw43455_send_data(struct dtv_cyw43455 *w, const uint8_t *frame, uint32_t len)
 {
@@ -5055,6 +5499,10 @@ int dtv_cyw43455_send_data(struct dtv_cyw43455 *w, const uint8_t *frame, uint32_
 		return DTV_CYW43455_ENODEV;
 	}
 	if (frame == NULL || len < 14u || len > DTV_CYW_DATA_MAX) {
+		return DTV_CYW43455_EINVAL;
+	}
+	if (w->sae && station_is_eapol(frame, len)) {
+		w->data_blocked_tx++;
 		return DTV_CYW43455_EINVAL;
 	}
 	if (!(station_is_eapol(frame, len) ? station_linked(w) : w->associated)) {
@@ -5235,6 +5683,8 @@ static void link_forget(struct dtv_cyw43455 *w)
 	w->drain = false;
 	w->irq_held = 0u;
 	w->scan_version_known = false;
+	w->firmware_supplicant = false;
+	w->firmware_password = 0u;
 	w->radio_off = false; /* it starts with the radio on: station_radio puts it off again */
 }
 

@@ -92,20 +92,22 @@ static void tellConnected(struct DtvAir *air, uint16_t status, uint16_t reason)
 	dtvAirPost(air, DTV_WCL_MSG_CONNECT_COMPLETE, event, sizeof(event));
 }
 
-/* The two messages that say how an association went. */
-static void tellAssociated(struct DtvAir *air, uint16_t status, uint16_t reason)
+/* The two messages that say how an association went; ieeeStatus is the access point's word on it. */
+static void tellAssociated(struct DtvAir *air, uint16_t status, uint16_t reason,
+			   uint16_t ieeeStatus)
 {
 	uint8_t assoc[DTV_WCL_ASSOC_BYTES], name[DTV_WCL_SET_SSID_BYTES];
 
-	dtv_wcl_assoc_event(assoc, status, reason, true, air->bssid);
+	dtv_wcl_assoc_event(assoc, status, reason, ieeeStatus, true, air->bssid);
 	dtvAirPost(air, DTV_WCL_MSG_ASSOC_COMPLETE, assoc, sizeof(assoc));
 	dtv_wcl_set_ssid_event(name, status, reason, air->bssid);
 	dtvAirPost(air, DTV_WCL_MSG_SET_SSID_COMPLETE, name, sizeof(name));
 }
 
-static void tellJoinFailed(struct DtvAir *air, uint16_t reason)
+static void tellJoinFailed(struct DtvAir *air, uint16_t reason,
+			   uint16_t ieeeStatus = DTV_WCL_STATUS_UNSPECIFIED)
 {
-	tellAssociated(air, kFailed, reason);
+	tellAssociated(air, kFailed, reason, ieeeStatus);
 	tellConnected(air, kFailed, reason);
 }
 
@@ -231,7 +233,9 @@ void dtv_air_heard(struct DtvAir *air, const struct dtv_cyw43455_heard *heard)
 	network->bss.ies_len = heard->ies_len;
 	memcpy(network->ssid, heard->ssid, heard->ssid_len);
 	memcpy(network->ies, heard->ies, heard->ies_len);
-	network->bss.ies_len = dtv_wcl_ies_as_wpa2(network->ies, heard->ies_len);
+	if (air->sae != kDtvAirSaeWhole) {
+		network->bss.ies_len = dtv_wcl_ies_as_wpa2(network->ies, heard->ies_len);
+	}
 }
 
 /* The network as dtv_wcl.h takes it.  A record without a noise is given the last one known. */
@@ -276,7 +280,7 @@ static void rememberLink(struct DtvAir *air, const struct dtv_cyw43455_link *lin
 {
 	const struct DtvAirNetwork *network = findNetwork(air, air->bssid);
 	uint32_t beaconLen = 0, rsnLen = 0, nameLen = 0;
-	const uint8_t *rsn = dtv_cyw43455_rsn_element(&rsnLen);
+	const uint8_t *rsn = dtv_cyw43455_rsn_element(air->core, &rsnLen);
 	const uint8_t *name = dtv_cyw43455_network_name(air->core, &nameLen);
 	uint16_t chanspec = 0;
 
@@ -356,9 +360,9 @@ static void linkAssociated(struct DtvAir *air, const struct dtv_cyw43455_link *l
 {
 	rememberLink(air, link);
 	enterPhase(air, kDtvAirAssociated);
-	tellAssociated(air, 0, 0);
+	tellAssociated(air, 0, 0, 0);
 	tellLink(air, true, 0);
-	IOLog("dtv air: associated: macOS is told\n");
+	IOLog("dtv air: associated by %s: macOS is told\n", link->sae ? "SAE" : "WPA2");
 }
 
 /* The keys are set: frames pass. */
@@ -373,6 +377,7 @@ static void linkConnected(struct DtvAir *air, const struct dtv_cyw43455_link *li
 	takeLevels(air, link);
 	takeCountry(air);
 	enterPhase(air, kDtvAirConnected);
+	dtv_wcl_sae_over(&air->saeTries, true);
 	tellConnected(air, 0, 0);
 	IOLog("dtv air: connected on channel %u: macOS is told\n", link->channel);
 }
@@ -382,15 +387,19 @@ static void linkEnded(struct DtvAir *air, const struct dtv_cyw43455_link *link)
 {
 	enum DtvAirPhase was = air->phase;
 	uint16_t reason = link->end_reason != 0 ? link->end_reason : kReasonUnknown;
+	uint16_t status = link->refusal == DTV_CYW_REFUSED_MIC ? DTV_WCL_STATUS_CHALLENGE
+			  : link->end_status != 0	       ? link->end_status
+							       : DTV_WCL_STATUS_UNSPECIFIED;
 
 	IOLockLock(air->lock);
 	forgetLink(air);
 	IOLockUnlock(air->lock);
 	enterPhase(air, kDtvAirIdle);
+	dtv_wcl_sae_over(&air->saeTries, false);
 	if (was == kDtvAirJoining) {
-		IOLog("dtv air: the join failed (refusal %u, reason %u): macOS is told\n",
-		      (uint32_t)link->refusal, reason);
-		tellJoinFailed(air, reason);
+		IOLog("dtv air: the join failed (refusal %u, reason %u, status %u): macOS is told\n",
+		      (uint32_t)link->refusal, reason, status);
+		tellJoinFailed(air, reason, status);
 	} else if (was == kDtvAirAssociated) {
 		IOLog("dtv air: the handshake failed (refusal %u, reason %u): macOS is told\n",
 		      (uint32_t)link->refusal, reason);
@@ -462,6 +471,7 @@ static void serviceLeave(struct DtvAir *air)
 	/* a leave takes the place of what waits: there is always room */
 	(void)posted(air, dtv_cyw43455_leave(air->core), "a leave");
 	enterPhase(air, kDtvAirIdle);
+	dtv_wcl_sae_over(&air->saeTries, false); /* macOS does not wait for ever */
 	if (abort && was == kDtvAirJoining) {
 		tellJoinFailed(air, kReasonUnknown);
 	} else if (leave && was != kDtvAirJoining) {
@@ -557,6 +567,7 @@ static void serviceCountry(struct DtvAir *air, const struct dtv_cyw43455_link *l
 static void serviceJoin(struct DtvAir *air)
 {
 	struct dtv_cyw43455_target targets[DTV_CYW_TARGET_MAX];
+	struct dtv_cyw43455_secret secret = {nullptr, nullptr, 0, false, false};
 	struct dtv_wcl_join join;
 	uint8_t pmk[DTV_WPA2_PMK_BYTES];
 	uint32_t count = 0;
@@ -575,9 +586,22 @@ static void serviceJoin(struct DtvAir *air)
 	}
 
 	bzero(targets, sizeof(targets));
-	if (!dtv_wcl_join_read(air->join, sizeof(air->join), &join)) {
+	bool read = dtv_wcl_join_read(air->join, sizeof(air->join), &join);
+	if (read) {
+		/* each secret for what macOS asked: the PMK that was kept is not for a join by SAE */
+		if (join.auth == DTV_WCL_AUTH_PSK && havePmk) {
+			secret.pmk = pmk;
+		}
+		if (join.password != nullptr && air->sae != kDtvAirSaeOff) {
+			secret.password = join.password;
+			secret.password_len = join.password_len;
+			secret.sae = true;
+			secret.frames_required = !join.mixed;
+		}
+	}
+	if (!read) {
 		IOLog("dtv air: the join is malformed\n"); /* it was not when it was taken */
-	} else if (!havePmk) {
+	} else if (secret.pmk == nullptr && !secret.sae) {
 		IOLog("dtv air: macOS gave no key to join with\n");
 	} else {
 		for (uint32_t i = 0; i < join.candidate_count && count < DTV_CYW_TARGET_MAX; i++) {
@@ -588,8 +612,14 @@ static void serviceJoin(struct DtvAir *air)
 				count++;
 			}
 		}
-		rc = dtv_cyw43455_join_targets(air->core, join.ssid, (uint8_t)join.ssid_len, pmk,
-					       targets, count);
+		rc = dtv_cyw43455_join_secret(air->core, join.ssid, (uint8_t)join.ssid_len, &secret,
+					      targets, count);
+		if (rc == DTV_CYW43455_OK) {
+			dtv_wcl_sae_over(&air->saeTries, false); /* one that this one takes the place of */
+			if (secret.sae) {
+				dtv_wcl_sae_asked(&air->saeTries, join.ssid, join.ssid_len);
+			}
+		}
 	}
 	dtvAirWipe(pmk, sizeof(pmk));
 	dtvAirWipe(air->join, sizeof(air->join));
@@ -623,10 +653,37 @@ static void serviceJoin(struct DtvAir *air)
 		return;
 	}
 	enterPhase(air, kDtvAirJoining);
-	IOLog("dtv air: the join is under way, %u access points to choose from\n", count);
+	IOLog("dtv air: the join is under way, %s, %u access points to choose from\n",
+	      !secret.sae	      ? "WPA2"
+	      : secret.pmk == nullptr ? "SAE"
+				      : "SAE or WPA2",
+	      count);
 }
 
 /* ---- A scan ------------------------------------------------------------------------------ */
+
+/* Whether a network is to be kept from macOS: one that we cannot join, or one of WPA3 alone under a name
+ * that WPA3 failed with, when another access point of that name, heard at any time, takes WPA2. */
+static bool keptBack(const struct DtvAir *air, const struct dtv_wcl_bss *bss)
+{
+	if (dtv_wcl_wpa3_alone(bss->ies, bss->ies_len, air->sae != kDtvAirSaeOff)) {
+		return true;
+	}
+	if (!dtv_wcl_wpa3_alone(bss->ies, bss->ies_len, false) ||
+	    !dtv_wcl_sae_avoided(&air->saeTries, bss->ssid, bss->ssid_len)) {
+		return false;
+	}
+	for (uint32_t i = 0; i < DTV_AIR_NETWORKS; i++) {
+		const struct DtvAirNetwork *other = &air->networks[i];
+
+		if (other->scan != 0 && other->bss.ssid_len == bss->ssid_len &&
+		    memcmp(other->ssid, bss->ssid, bss->ssid_len) == 0 &&
+		    dtv_wcl_takes_wpa2(other->ies, other->bss.ies_len)) {
+			return true;
+		}
+	}
+	return false;
+}
 
 /* The one end of a request: what it heard, then DTV_WCL_MSG_SCAN_DONE. */
 static void endScan(struct DtvAir *air, uint32_t status)
@@ -642,7 +699,7 @@ static void endScan(struct DtvAir *air, uint32_t status)
 		}
 		heard++;
 		struct dtv_wcl_bss bss = viewOf(air, network);
-		if (dtv_wcl_wpa3_alone(bss.ies, bss.ies_len)) {
+		if (keptBack(air, &bss)) {
 			hidden++;
 			continue;
 		}
@@ -655,8 +712,8 @@ static void endScan(struct DtvAir *air, uint32_t status)
 			dtvAirPost(air, DTV_WCL_MSG_BEACON, air->event, bytes);
 		}
 	}
-	IOLog("dtv air: scan: %u channels, %u names asked for, %u networks heard, %u of WPA3 "
-	      "alone kept back, %u given to macOS, status 0x%x\n",
+	IOLog("dtv air: scan: %u channels, %u names asked for, %u networks heard, %u that we cannot "
+	      "join kept back, %u given to macOS, status 0x%x\n",
 	      air->scanPosted ? air->chanspecCount : 0, air->scanPosted ? air->namesAsked : 0,
 	      heard, hidden, given, status);
 	air->scanPosted = false;

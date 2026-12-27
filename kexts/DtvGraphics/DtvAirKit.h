@@ -364,6 +364,14 @@ struct DtvAirNetwork {
 	uint8_t ies[DTV_WCL_IE_MAX];
 };
 
+/*
+ * What of WPA3 macOS is told: the boot argument dtvwifi_sae, when the firmware does it.
+ *   0  nothing of it, whatever the firmware does: the card is one of WPA2;
+ *   1  the default: the card has SAE, and a network that takes both is shown as one of WPA2;
+ *   2  the same, and such a network is shown as it is, which has macOS join it by SAE.
+ */
+enum DtvAirSae { kDtvAirSaeOff = 0, kDtvAirSaeAlone = 1, kDtvAirSaeWhole = 2 };
+
 /* What macOS was last told of the association. */
 enum DtvAirPhase { kDtvAirIdle = 0, kDtvAirJoining, kDtvAirAssociated, kDtvAirConnected };
 
@@ -372,6 +380,7 @@ struct DtvAir {
 	void (*wake)(void *ctx);
 	void *wakeCtx;
 	struct dtv_cyw43455 *core;
+	enum DtvAirSae sae;	/* set before anything of ours is published, and never after */
 	uint8_t cardAddress[6]; /* the card's own, whatever address the station uses */
 
 	/* ---- Apple's objects: made and undone by DtvAir.cpp on the core's thread ---- */
@@ -406,7 +415,8 @@ struct DtvAir {
 	uint32_t scanEnd; /* not 0: the scan ends now, with that status */
 	bool joinPending, leavePending, abortPending;
 	bool havePmk;
-	uint8_t pmk[DTV_WPA2_PMK_BYTES]; /* the last one given: macOS may join again without it */
+	uint8_t pmk[DTV_WPA2_PMK_BYTES]; /* the last one given: macOS may join again without it; a
+					  * password for SAE is in its request alone */
 	uint8_t scanRequest[DTV_WCL_SCAN_BYTES];
 	uint8_t joinRequest[DTV_WCL_ASSOCIATE_BYTES];
 	enum DtvAirPhase phase; /* written by the core's thread alone, which reads it bare */
@@ -442,6 +452,7 @@ struct DtvAir {
 	uint8_t answer[1536];	       /* the firmware's channel list */
 	struct dtv_wcl_channels found; /* and what it says */
 	struct DtvAirNetwork networks[DTV_AIR_NETWORKS];
+	struct dtv_wcl_sae_tries saeTries; /* a name that WPA3 does not work with */
 	uint64_t reportedUs, reportedTx, reportedRx;
 	/* the packets; the two counts are read by macOS's threads, one word at a time */
 	struct DtvWiFiGuard guard;

@@ -143,7 +143,7 @@ uint64_t DtvAirController::__kexthdr_pure_416_getCARD_CAPABILITIES(DTV_AIR_ARGS(
 	if (data == 0) {
 		return result(kIOReturnBadArgument);
 	}
-	dtv_wcl_card_capabilities(bytesOf(data));
+	dtv_wcl_card_capabilities(bytesOf(data), fAir->sae != kDtvAirSaeOff);
 	return kIOReturnSuccess;
 }
 
@@ -592,7 +592,7 @@ uint64_t DtvAirStation::__kexthdr_pure_609_setWCL_SCAN_ABORT(DTV_AIR_ARGS(, ))
 }
 
 /* The key of the network to come.  The core does the handshake and gives the firmware its keys: of
- * all that macOS may give here, only the PMK is of use. */
+ * all that macOS may give here, only the PMK is of use.  A password for SAE comes with its join. */
 uint64_t DtvAirStation::__kexthdr_pure_562_setCIPHER_KEY(DTV_AIR_ARGS(data, ))
 {
 	struct DtvAir *air = fAir;
@@ -604,7 +604,7 @@ uint64_t DtvAirStation::__kexthdr_pure_562_setCIPHER_KEY(DTV_AIR_ARGS(data, ))
 	}
 	IOLog("dtv air: macOS gives a key: cipher %u, %u bytes\n", key.cipher, key.length);
 	if (key.cipher == 9) {
-		return result(kIOReturnUnsupported); /* a passphrase: nothing here derives a PMK */
+		return result(kIOReturnUnsupported); /* an MSK: 802.1X, which is not done here */
 	}
 	if (key.cipher != 6) {
 		return kIOReturnSuccess;
@@ -626,6 +626,20 @@ uint64_t DtvAirStation::__kexthdr_pure_562_setCIPHER_KEY(DTV_AIR_ARGS(data, ))
 	return result(rc);
 }
 
+static const char *authName(const struct dtv_wcl_join *join)
+{
+	switch (join->auth) {
+	case DTV_WCL_AUTH_OPEN:
+		return "open";
+	case DTV_WCL_AUTH_PSK:
+		return join->sae ? "WPA2 or SAE" : "WPA2";
+	case DTV_WCL_AUTH_SAE:
+		return "SAE";
+	default:
+		return "an authentication that we do not have";
+	}
+}
+
 uint64_t DtvAirStation::__kexthdr_pure_615_setWCL_ASSOCIATE(DTV_AIR_ARGS(data, ))
 {
 	struct DtvAir *air = fAir;
@@ -636,10 +650,12 @@ uint64_t DtvAirStation::__kexthdr_pure_615_setWCL_ASSOCIATE(DTV_AIR_ARGS(data, )
 		IOLog("dtv air: macOS wants to join, by a request that cannot be read: refused\n");
 		return result(kIOReturnBadArgument);
 	}
-	IOLog("dtv air: macOS wants to join: authentication %u, %u access points, %s\n",
-	      (uint32_t)join.auth, join.candidate_count,
-	      join.pmk != nullptr ? "with a key" : "no key");
-	if (join.auth != DTV_WCL_AUTH_PSK) {
+	IOLog("dtv air: macOS wants to join: %s, %u access points, %s\n", authName(&join),
+	      join.candidate_count,
+	      join.password != nullptr ? "with a password"
+	      : join.pmk != nullptr	? "with a key"
+					: "no key");
+	if (join.auth != DTV_WCL_AUTH_PSK && !(join.sae && air->sae != kDtvAirSaeOff)) {
 		return result(kIOReturnUnsupported);
 	}
 	IOLockLock(air->lock);
@@ -668,6 +684,7 @@ static uint64_t endLink(struct DtvAir *air, bool *pending, const char *what)
 	IOLockLock(air->lock);
 	*pending = true;
 	air->joinPending = false;
+	dtvAirWipe(air->joinRequest, sizeof(air->joinRequest)); /* and what was typed for it */
 	IOLockUnlock(air->lock);
 	air->wake(air->wakeCtx);
 	return kIOReturnSuccess;
@@ -1013,8 +1030,17 @@ void dtv_air_free(struct DtvAir *air)
 bool dtv_air_start(struct DtvAir *air, struct dtv_cyw43455 *core)
 {
 	struct dtv_cyw43455_link link;
+	int sae = kDtvAirSaeAlone;
 
 	air->core = core;
+	(void)PE_parse_boot_argn("dtvwifi_sae", &sae, sizeof(sae));
+	air->sae = !dtv_cyw43455_has_sae(core) || sae == 0 ? kDtvAirSaeOff
+		   : sae == 2				   ? kDtvAirSaeWhole
+							   : kDtvAirSaeAlone;
+	IOLog("dtv air: WPA3: %s\n",
+	      air->sae == kDtvAirSaeOff	    ? "no"
+	      : air->sae == kDtvAirSaeWhole ? "yes, and of a network that takes WPA2 too"
+					    : "yes, of a network that takes nothing else");
 	memcpy(air->cardAddress, core->mac, sizeof(air->cardAddress));
 	memcpy(air->address, core->mac, sizeof(air->address));
 	air->radioUp = true;

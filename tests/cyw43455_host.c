@@ -96,6 +96,14 @@ struct fake_join_outcome {
 	bool send_early_m1;
 };
 
+/* An event of a scripted SAE join, so long after the command. */
+struct fake_step {
+	uint32_t type, status, reason;
+	uint16_t flags;
+	uint32_t delay_ms;
+};
+#define F_STEPS_MAX 8u
+
 static unsigned int checks;
 static unsigned int failures;
 
@@ -328,6 +336,27 @@ struct fake {
 	uint32_t halt_in;	    /* the firmware halts at the n-th command from now, unanswered */
 	bool halted;
 	bool dead_for_good;	    /* a card that does not answer stays so, whatever is done */
+	/* ---- WPA3 by the firmware ---------------------------------------------------------------- */
+	const char *cap;	    /* what "cap" answers; NULL: refused */
+	bool fw_sup;		    /* the firmware has a supplicant, whether it says it or not */
+	const char *known;	    /* the iovars of WPA3 that it answers for, between spaces */
+	uint32_t cap_reads;
+	char asked[128];	    /* those that it was asked for */
+	uint32_t sup_wpa, auth, wsec, mfp, wpa_auth; /* as they were set last */
+	uint8_t sae_password[128];
+	uint32_t sae_password_len, sae_password_sets; /* with a password; without one it is not counted */
+	uint32_t password_by;	    /* the command that gave it */
+	const char *set_refuse;	    /* the iovar whose set is refused */
+	bool pmk_refuse;	    /* WLC_SET_WSEC_PMK is */
+	uint8_t ap_password[64];
+	uint32_t ap_password_len;
+	bool ap_mfpr, ap_bip;	    /* its beacon requires protected frames, names BIP-CMAC-128 */
+	uint32_t ap_sae_reason;	    /* how it refuses a wrong password */
+	uint32_t ap_sae_joins;	    /* the associations by SAE that it took */
+	struct fake_step script[F_STEPS_MAX]; /* what the next joins by SAE bring, instead of that */
+	uint32_t script_steps, script_joins;
+	bool tracing;		    /* each command goes to the trace, in the order it came */
+	char trace[4096];
 };
 
 static struct fake g;
@@ -1593,6 +1622,9 @@ static void card_powered_up(void)
 	g.escan_ends_at = 0u;
 	g.ap_joined = g.ap_join_failed = g.ap_associated = g.ap_handshake_done = false;
 	memset(g.key_set, 0, sizeof(g.key_set));
+	g.sup_wpa = g.auth = g.wsec = g.mfp = g.wpa_auth = 0u;
+	memset(g.sae_password, 0, sizeof(g.sae_password));
+	g.sae_password_len = 0u;
 }
 
 /*
@@ -1719,6 +1751,12 @@ static void send_response(uint32_t command, uint16_t id, const uint8_t *data, ui
 
 /* The iovars the bring-up asks for; the values of the fake. */
 static const char k_version[] = "7.45.265 (fake) wl0: Feb 27 2027 00:00:00\n";
+/* What "cap" says: a firmware without SAE, and 7.45.234, whose words are those of its image. */
+static const char k_cap_plain[] = "ap sta wme 802.11d 802.11h rm cqa cac dualband ampdu ampdu_tx ampdu_rx "
+				  "amsdurx p2p proptxstatus mchan stbc-tx stbc-rx-1ss wnm bsstrans mfp ";
+static const char k_cap_sae[] = "ap sta wme 802.11d 802.11h rm cqa cac dualband ampdu ampdu_tx ampdu_rx "
+				"amsdurx p2p proptxstatus mchan stbc-tx stbc-rx-1ss wnm bsstrans mfp sae "
+				"idauth ";
 
 /* data: what came behind the name (bytes of it), then the answer. */
 static bool iovar_get(const char *name, uint8_t *data, uint32_t bytes, uint32_t *len)
@@ -1791,6 +1829,9 @@ static struct dtv_cyw43455_name scan_hides[F_BSS_MAX];
 
 /* an RSN IE: id 48, 20 bytes (version, group cipher, one pairwise, one AKM, caps) */
 static const uint8_t rsnie[] = {48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0};
+
+/* the same with SAE beside the PSK, protected frames possible */
+static const uint8_t rsnie_both[] = {48, 24, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 8, 0x80, 0};
 
 static void bss_put(uint32_t n, const uint8_t bssid[6], const uint8_t *ssid, uint8_t ssid_len,
 		    uint16_t chanspec, uint8_t channel, int16_t rssi, const uint8_t *ies,
@@ -2415,6 +2456,91 @@ static uint32_t ap_event_frame(uint8_t *out, uint32_t type, uint32_t status, uin
 			   4u + sizeof(eth));
 }
 
+/* An association by SAE is the firmware's own affair: nothing of it passes through the host. */
+static bool ap_by_sae(void)
+{
+	return g.wpa_auth == DTV_CYW_WPA_AUTH_SAE;
+}
+
+/*
+ * What a join finds set, whichever it is.  WPA2 is as it was before the firmware's supplicant was
+ * ever used: it is off, it has no password, its event is not asked for.
+ */
+static void ap_check_settings(void)
+{
+	uint8_t want[28] = {48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4,
+			    1,	0,  0, 0x0f, 0xac, 2, 0, 0, 0, 0, 0, 0x0f, 0xac, 6};
+	uint32_t want_len = 22u;
+	bool sae = ap_by_sae();
+	bool told = (g.event_msgs[46u / 8u] & (1u << (46u % 8u))) != 0u;
+
+	if (sae) {
+		want[19] = 8u;	  /* SAE alone */
+		want[20] = 0xc0u; /* protected frames, possible and required */
+		if (g.ap_bip) {
+			want[1] = 26u;
+			want_len = 28u;
+		}
+	} else if (g.wpa_auth != 0x80u) {
+		strict("a join with wpa_auth %x", g.wpa_auth);
+	}
+	if (g.wsec != 4u || g.auth != (sae ? 3u : 0u) || g.sup_wpa != (sae ? 1u : 0u) ||
+	    g.mfp != (!sae ? 0u : g.ap_mfpr ? 2u : 1u) || told != sae) {
+		strict("a join by %s with wsec %u, auth %u, sup_wpa %u, mfp %u, its event %d",
+		       sae ? "SAE" : "WPA2", g.wsec, g.auth, g.sup_wpa, g.mfp, told);
+	}
+	if (sae != (g.sae_password_len != 0u)) {
+		strict("a join by %s with a password of %u bytes in the firmware", sae ? "SAE" : "WPA2",
+		       g.sae_password_len);
+	}
+	if (g.ap_wpaie_len != want_len || memcmp(g.ap_wpaie, want, want_len) != 0) {
+		strict("a join by %s with another RSN element", sae ? "SAE" : "WPA2");
+	}
+}
+
+/*
+ * The events of a join by SAE: the script's, or those of an access point that judges the password.
+ * With the right one the firmware authenticates, associates, says that the link is up, then that its
+ * supplicant has set the keys; and an M1 comes up to the host all the same, which must stay without
+ * an answer.
+ */
+static void ap_sae_join(void)
+{
+	static const struct fake_step good[] = {{DTV_CYW_EVENT_AUTH, 0u, 0u, 0u, 20u},
+						{DTV_CYW_EVENT_ASSOC, 0u, 0u, 0u, 30u},
+						{DTV_CYW_EVENT_LINK, 0u, 0u, 1u, 30u},
+						{DTV_CYW_EVENT_SET_SSID, 0u, 0u, 0u, 30u},
+						{DTV_CYW_EVENT_PSK_SUP, 6u, 0u, 0u, 300u}};
+	const struct fake_step wrong[] = {{DTV_CYW_EVENT_AUTH, 1u, g.ap_sae_reason, 0u, 20u},
+					  {DTV_CYW_EVENT_SET_SSID, 1u, 0u, 0u, 30u}};
+	bool right = g.sae_password_len == g.ap_password_len &&
+		     memcmp(g.sae_password, g.ap_password, g.ap_password_len) == 0;
+	const struct fake_step *steps = right ? good : wrong;
+	uint32_t count = right ? 5u : 2u, len;
+	uint8_t frame[DTV_CYW_BUF_RX];
+
+	if (g.script_joins != 0u) {
+		g.script_joins--;
+		steps = g.script;
+		count = g.script_steps;
+	}
+	g.ap_associated = false;
+	for (uint32_t i = 0; i < count; i++) {
+		if (steps[i].type == DTV_CYW_EVENT_SET_SSID) {
+			g.ap_associated = steps[i].status == 0u;
+			g.ap_join_failed = steps[i].status != 0u;
+			g.ap_sae_joins += g.ap_associated ? 1u : 0u;
+		}
+		len = ap_event_frame(frame, steps[i].type, steps[i].status, steps[i].reason,
+				     steps[i].flags);
+		timed_push(g.now + (uint64_t)steps[i].delay_ms * 1000u, frame, len);
+	}
+	if (g.ap_associated) {
+		len = ap_eapol_frame(frame, 0x008au, g.ap_anonce, NULL, 0u, false, g_w.mac);
+		timed_push(g.now + 100000u, frame, len);
+	}
+}
+
 /* Sends the SET_SSID event (association done) and then M1. */
 static void ap_send_associated(const uint8_t spa[6])
 {
@@ -2448,12 +2574,21 @@ static void ap_send_link_down(void)
 	queue_push(frame, ap_event_frame(frame, DTV_CYW_EVENT_LINK, 0u, 2u, 0u));
 }
 
+/* An association by SAE that ends before it was whole: the events to come do not. */
+static void ap_sae_cut(void)
+{
+	for (uint32_t i = 0; i < F_TIMED_MAX && ap_by_sae(); i++) {
+		g.timed[i].active = g.timed[i].active && g.timed[i].escan;
+	}
+}
+
 /* Sends a DEAUTH event (the AP drops the station). */
 static void ap_send_deauth(void)
 {
 	uint8_t frame[DTV_CYW_BUF_RX];
 	uint32_t len = ap_event_frame(frame, DTV_CYW_EVENT_DEAUTH_IND, 0u, 7u, 0u);
 
+	ap_sae_cut();
 	queue_push(frame, len);
 	g.ap_deauth_sent++;
 	g.ap_associated = false;
@@ -2480,6 +2615,9 @@ static bool ap_take_data(const uint8_t *payload, uint32_t len)
 	key_info = (uint16_t)((eth[19] << 8) | eth[20]);
 	if (memcmp(eth + 6, g.cur_mac, 6) != 0) {
 		strict("a handshake from another address than the station's");
+	}
+	if (ap_by_sae()) {
+		strict("an EAPOL frame of the host's in an association by SAE");
 	}
 
 	/* M2: desc_v2, pairwise, mic; no ack, no install, no secure, no encrypted.
@@ -2543,6 +2681,42 @@ static bool ap_take_data(const uint8_t *payload, uint32_t len)
 
 /* ---- The BCDC peer ------------------------------------------------------------------------- */
 
+/* Writes a command to the trace: an iovar's name, or !n, then what it sets; ?name, ?!n: a get.  Of a
+ * key its slot alone, and of the password its length: they are looked at elsewhere. */
+static void trace_command(const uint8_t *bcdc, uint32_t len)
+{
+	uint32_t command = load_le32(bcdc), bytes = load_le32(bcdc + 4);
+	bool set = (load_le32(bcdc + 8) & DTV_CYW_BCDC_SET) != 0u;
+	const uint8_t *data = bcdc + DTV_CYW_BCDC_HEADER;
+	size_t used = strlen(g.trace), room = sizeof(g.trace) - used;
+	uint32_t at = 0;
+
+	if (len < DTV_CYW_BCDC_HEADER + bytes || room < 2u * bytes + 80u) {
+		strict("a command too long for the trace");
+		return;
+	}
+	if (command == DTV_CYW_WLC_GET_VAR || command == DTV_CYW_WLC_SET_VAR) {
+		at = (uint32_t)strnlen((const char *)data, bytes) + 1u;
+		used += (size_t)snprintf(g.trace + used, room, "%s%s", set ? "" : "?", (const char *)data);
+	} else {
+		used += (size_t)snprintf(g.trace + used, room, "%s!%u", set ? "" : "?", command);
+	}
+	if (set && at < bytes) {
+		uint32_t shown = command == DTV_CYW_WLC_SET_WSEC_PMK		   ? 4u
+				 : at == 0u					   ? bytes
+				 : strcmp((const char *)data, "wsec_key") == 0	   ? 1u
+				 : strcmp((const char *)data, "sae_password") == 0 ? 2u
+										   : bytes - at;
+
+		used += (size_t)snprintf(g.trace + used, sizeof(g.trace) - used, "=");
+		for (uint32_t i = 0; i < shown; i++) {
+			used += (size_t)snprintf(g.trace + used, sizeof(g.trace) - used, "%02x",
+						 data[at + i]);
+		}
+	}
+	(void)snprintf(g.trace + used, sizeof(g.trace) - used, " ");
+}
+
 static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 {
 	uint32_t command = load_le32(bcdc), bytes = load_le32(bcdc + 4), flags = load_le32(bcdc + 8);
@@ -2566,6 +2740,9 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 	if (g.halt_in != 0u && --g.halt_in == 0u) {
 		firmware_halts();
 		return;
+	}
+	if (g.tracing) {
+		trace_command(bcdc, len);
 	}
 	if (data_len < bytes) {
 		strict("a BCDC request whose length (%u) is more than its frame (%u)", bytes, data_len);
@@ -2592,6 +2769,44 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 			g.iovar_refuse = 0;
 			g.status_refuse = 0xfffffff3u; /* -13: a firmware refusal */
 			send_response(command, id, NULL, 0);
+			return;
+		}
+		if (set && g.set_refuse != NULL && strcmp(name, g.set_refuse) == 0) {
+			g.status_refuse = 0xfffffffeu;
+			send_response(command, id, value, value_len);
+			return;
+		}
+		if (!set && strcmp(name, "cap") == 0) {
+			/* the whole room that was asked for, whatever is behind the words */
+			g.cap_reads++;
+			if (g.cap == NULL || value_len < strlen(g.cap) + 1u) {
+				g.status_refuse = 0xffffffe9u;
+				send_response(command, id, NULL, 0);
+				return;
+			}
+			memset(value, 0, value_len);
+			memcpy(value, g.cap, strlen(g.cap));
+			memcpy(value + value_len - 15u, " idsup mfp sae ", 15u);
+			send_response(command, id, value, value_len);
+			return;
+		}
+		if (!set && (strcmp(name, "sup_wpa") == 0 || strcmp(name, "mfp") == 0 ||
+			     strncmp(name, "sae_", 4u) == 0)) {
+			char word[80];
+			bool known;
+
+			snprintf(word, sizeof(word), " %s ", name);
+			known = g.known != NULL && strstr(g.known, word) != NULL;
+			if (g.sae_password_len != 0u) {
+				strict("%s asked for when a password is there to be shown", name);
+			}
+			snprintf(g.asked + strlen(g.asked), sizeof(g.asked) - strlen(g.asked), "%s ", name);
+			/* a password does not fit in four bytes: -14, and the name is known all the same */
+			g.status_refuse = !known ? 0xffffffe9u
+					  : strcmp(name, "sae_password") == 0 ? 0xfffffff2u
+									      : 0u;
+			store_le32(value, 0u);
+			send_response(command, id, value, g.status_refuse == 0u ? 4u : 0u);
 			return;
 		}
 		if (strcmp(name, "clmload") == 0) {
@@ -2759,8 +2974,43 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 			/* ---- The station's iovars (stage 2) ------------------------------------ */
 			if (strcmp(name, "roam_off") == 0 || strcmp(name, "auth") == 0 ||
 			    strcmp(name, "wsec") == 0 || strcmp(name, "mfp") == 0 ||
-			    strcmp(name, "wpa_auth") == 0) {
+			    strcmp(name, "wpa_auth") == 0 || strcmp(name, "sup_wpa") == 0) {
+				uint32_t word = load_le32(value);
+
+				if (value_len != 4u || (g.ap_joined && !g.ap_join_failed)) {
+					strict("%s set in %u bytes, or in a network", name, value_len);
+				}
+				if (strcmp(name, "auth") == 0) g.auth = word;
+				if (strcmp(name, "wsec") == 0) g.wsec = word;
+				if (strcmp(name, "mfp") == 0) g.mfp = word;
+				if (strcmp(name, "wpa_auth") == 0) g.wpa_auth = word;
+				if (strcmp(name, "sup_wpa") == 0) {
+					if (!g.fw_sup || word > 1u) {
+						strict("sup_wpa set to %u, of a firmware that has%s one",
+						       word, g.fw_sup ? "" : " not");
+					}
+					g.sup_wpa = word;
+				}
 				send_response(command, id, NULL, 0);
+				return;
+			}
+			if (strcmp(name, "sae_password") == 0) {
+				uint32_t bytes_in = load_le16(value);
+				bool clean = value_len == 130u && bytes_in <= 128u;
+
+				for (uint32_t i = bytes_in; clean && i < 128u; i++) {
+					clean = value[2u + i] == 0u;
+				}
+				if (!clean || !g.fw_sup || (bytes_in != 0u && g.sup_wpa != 1u)) {
+					strict("a sae_password of %u bytes, %u of them the password's",
+					       value_len, bytes_in);
+				}
+				memcpy(g.sae_password, value + 2, sizeof(g.sae_password));
+				g.password_by = command;
+				g.sae_password_len = bytes_in;
+				g.sae_password_sets += bytes_in != 0u ? 1u : 0u;
+				/* the worst of firmwares: its answer repeats what it was given */
+				send_response(command, id, value, value_len);
 				return;
 			}
 			if (strcmp(name, "allmulti") == 0) {
@@ -2829,6 +3079,7 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 				if (g.ap_joined && !g.ap_join_failed) {
 					strict("a join while the firmware is in a network");
 				}
+				ap_check_settings();
 				g.ap_join_cmds++;
 				memcpy(g.ap_last_join_req, value, DTV_CYW_JOIN_BYTES);
 				wire_record(WIRE_JOIN, (uint8_t)g.ap_join_cmds);
@@ -2836,6 +3087,11 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 				g.ap_join_failed = false;
 				g.ap_have_ptk = false;
 				g.ap_anonce[0]++;
+				if (ap_by_sae()) {
+					send_response(command, id, NULL, 0);
+					ap_sae_join();
+					return;
+				}
 				if (g.join_outcome_head != g.join_outcome_tail) {
 					struct fake_join_outcome o =
 					    g.join_outcomes[g.join_outcome_head % F_OUTCOMES_MAX];
@@ -2906,6 +3162,9 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 				const uint8_t *ea = value + 156;
 				static const uint8_t none[6];
 
+				if (ap_by_sae()) {
+					strict("a wsec_key in an association by SAE");
+				}
 				if (value_len != 164u || index > 3u || (key_len != 0u && key_len != 16u)) {
 					strict("a wsec_key of %u bytes, slot %u, key of %u", value_len, index, key_len);
 					index &= 3u;
@@ -3059,6 +3318,30 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 		send_response(command, id, NULL, 0);
 		return;
 	}
+	if (command == DTV_CYW_WLC_SET_WSEC_PMK) {
+		/* the other way: the length, a flag that says characters, 64 bytes */
+		uint32_t bytes_in = load_le16(data), flags_in = load_le16(data + 2);
+		bool clean = set && bytes == 68u && bytes_in <= 64u && flags_in == (bytes_in != 0u ? 1u : 0u);
+
+		for (uint32_t i = bytes_in; clean && i < 64u; i++) {
+			clean = data[4u + i] == 0u;
+		}
+		if (!clean || !g.fw_sup || (bytes_in != 0u && g.sup_wpa != 1u) || !ap_by_sae()) {
+			strict("a WLC_SET_WSEC_PMK of %u bytes, %u of them the password's", bytes, bytes_in);
+		}
+		memcpy(value, data, 68);
+		if (g.pmk_refuse) {
+			g.status_refuse = 0xfffffffeu;
+		} else {
+			memset(g.sae_password, 0, sizeof(g.sae_password));
+			memcpy(g.sae_password, data + 4, 64);
+			g.password_by = command;
+			g.sae_password_len = bytes_in;
+			g.sae_password_sets += bytes_in != 0u ? 1u : 0u;
+		}
+		send_response(command, id, value, 68u);
+		return;
+	}
 	if (command == DTV_CYW_WLC_DISASSOC) {
 		/* The leave: the AP drops the association, and the firmware says so, later. */
 		if (!g.ap_joined) {
@@ -3071,6 +3354,12 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 		g.ap_associated = false;
 		g.ap_handshake_done = false;
 		send_response(command, id, NULL, 0);
+		if (ap_by_sae()) { /* its supplicant stops, and says so as late as the link does */
+			uint8_t frame[DTV_CYW_BUF_RX];
+
+			ap_sae_cut();
+			queue_push(frame, ap_event_frame(frame, DTV_CYW_EVENT_PSK_SUP, 0u, 14u, 0u));
+		}
 		ap_send_link_down();
 		return;
 	}
@@ -3228,6 +3517,8 @@ static void fake_reset(void)
 	g.retry_srl = 7u; /* CYW43455 firmware defaults (Project Malum, commit c565e2c) */
 	g.retry_lrl = 6u;
 	g.pm = 2u; /* the test's choice: a firmware that saves power until it is told not to */
+	g.cap = k_cap_plain;
+	g.ap_sae_reason = 15u;
 	memcpy(g.cur_mac, k_mac, 6);
 	g.level_pass = UINT32_MAX;
 	g.gic_masked = true;
@@ -4154,6 +4445,10 @@ static void check_out(void)
 	CHECK(memcmp(g_w.wpa2.pmk, zeros, 32) == 0);
 	CHECK(memcmp(g_w.wpa2.ptk, zeros, 48) == 0);
 	CHECK(memcmp(g_w.join_ssid, zeros, 32) == 0);
+	CHECK(memcmp(g_w.join_password, zeros, sizeof(g_w.join_password)) == 0);
+	CHECK(memcmp(g_w.request_password, zeros, sizeof(g_w.request_password)) == 0);
+	CHECK(g_w.join_password_len == 0u && g_w.request_password_len == 0u && !g_w.sae);
+	CHECK(!g_w.join_has_pmk && !g_w.request_has_pmk);
 }
 
 static void scenario_join_works(void)
@@ -4310,19 +4605,102 @@ static void scenario_networks(void)
 		{5, 20, {48, 18, 1, 0, OUI, 4, 3, 0, OUI, 4, OUI, 4, OUI, 4}, DTV_CYW_REFUSED_WPA3},
 		{5, 0, {0}, DTV_CYW_REFUSED_WPA3},
 	};
+	/* the same with what we have: a PMK (1), a password (2), a firmware with SAE (4) */
+	static const struct {
+		uint8_t have, len;
+		uint8_t ie[64];
+		enum dtv_cyw43455_refusal want;
+		bool sae, required, bip;
+	} n[] = {
+/* the group and us in CCMP, one key management or two, the capabilities */
+#define ONE(akm, caps) 1, 0, OUI, 4, 1, 0, OUI, 4, 1, 0, OUI, akm, caps, 0
+#define TWO(caps) 1, 0, OUI, 4, 1, 0, OUI, 4, 2, 0, OUI, 2, OUI, 8, caps, 0
+#define PMKID 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+#define NO DTV_CYW_REFUSED_WPA3
+#define YES DTV_CYW_REFUSED_NONE
+#define KEY DTV_CYW_REFUSED_NO_KEY
+		/* WPA3 alone: the password and the firmware, both, and nothing else will do */
+		{7, 22, {48, 20, ONE(8, 0xc0)}, YES, true, true, false},
+		{6, 22, {48, 20, ONE(8, 0xc0)}, YES, true, true, false},
+		{6, 22, {48, 20, ONE(8, 0x80)}, YES, true, false, false},
+		{6, 20, {48, 18, 1, 0, OUI, 4, 1, 0, OUI, 4, 1, 0, OUI, 8}, YES, true, false, false},
+		{5, 22, {48, 20, ONE(8, 0xc0)}, NO, false, true, false},
+		{3, 22, {48, 20, ONE(8, 0xc0)}, NO, false, true, false},
+		{2, 22, {48, 20, ONE(8, 0x80)}, NO, false, false, false},
+		/* both: WPA3 when it can be, else WPA2 with a PMK */
+		{7, 26, {48, 24, TWO(0x80)}, YES, true, false, false},
+		{6, 26, {48, 24, TWO(0x80)}, YES, true, false, false},
+		{5, 26, {48, 24, TWO(0x80)}, YES, false, false, false},
+		{3, 26, {48, 24, TWO(0x80)}, YES, false, false, false},
+		{2, 26, {48, 24, TWO(0x80)}, KEY, false, false, false},
+		/* both, protected frames required: WPA2 has none here */
+		{7, 26, {48, 24, TWO(0xc0)}, YES, true, true, false},
+		{5, 26, {48, 24, TWO(0xc0)}, NO, false, true, false},
+		/* WPA2 alone, whatever the firmware has */
+		{7, 22, {48, 20, ONE(2, 0)}, YES, false, false, false},
+		{6, 22, {48, 20, ONE(2, 0)}, KEY, false, false, false},
+		{7, 22, {48, 20, ONE(2, 0xc0)}, NO, false, true, false},
+		/* SAE with fast transition alone, with a group's own hash, a company's: none is ours */
+		{7, 22, {48, 20, ONE(9, 0xc0)}, NO, false, true, false},
+		{7, 22, {48, 20, ONE(24, 0xc0)}, NO, false, true, false},
+		{7, 22, {48, 20, ONE(1, 0x80)}, NO, false, false, false},
+		/* the cipher of the group's management frames: behind no PMKID, behind one; another; a
+		 * count of PMKIDs that does not fit; one that stops before the cipher */
+		{7, 28, {48, 26, ONE(8, 0xc0), 0, 0, OUI, 6}, YES, true, true, true},
+		{7, 44, {48, 42, ONE(8, 0xc0), 1, 0, PMKID, OUI, 6}, YES, true, true, true},
+		{7, 40, {48, 38, ONE(8, 0xc0), 1, 0, PMKID}, YES, true, true, false},
+		{7, 28, {48, 26, ONE(8, 0xc0), 0, 0, OUI, 12}, NO, false, true, false},
+		{7, 28, {48, 26, ONE(8, 0xc0), 1, 0, OUI, 6}, NO, false, true, false},
+		{7, 24, {48, 22, ONE(8, 0xc0), 0, 0}, YES, true, true, false},
+		{7, 32, {48, 30, TWO(0x80), 0, 0, OUI, 12}, YES, false, false, false},
+		{7, 32, {48, 30, TWO(0x80), 0, 0, OUI, 6}, YES, true, false, true},
+		{5, 32, {48, 30, TWO(0x80), 9, 0, OUI, 6}, YES, false, false, false},
+		/* CCMP is asked of WPA3 too */
+		{7, 22, {48, 20, 1, 0, OUI, 2, 1, 0, OUI, 4, 1, 0, OUI, 8, 0xc0, 0}, DTV_CYW_REFUSED_TKIP,
+		 false, false, false},
+		{7, 22, {48, 20, 1, 0, OUI, 4, 1, 0, OUI, 8, 1, 0, OUI, 8, 0xc0, 0}, DTV_CYW_REFUSED_TKIP,
+		 false, false, false},
+	};
+#undef ONE
+#undef TWO
+#undef PMKID
+#undef NO
+#undef YES
+#undef KEY
 #undef OUI
 	uint8_t request[DTV_CYW_JOIN_BYTES];
 	struct dtv_cyw43455_bss b;
+	struct station_way way;
 
+	memset(&g_w, 0, sizeof(g_w));
+	for (unsigned i = 0; i < sizeof(n) / sizeof(n[0]); i++) {
+		g_w.join_has_pmk = (n[i].have & 1u) != 0u;
+		g_w.join_password_len = (n[i].have & 2u) != 0u ? 8u : 0u;
+		g_w.has_sae = (n[i].have & 4u) != 0u;
+		memset(&b, 0xee, sizeof(b));
+		b.security = 5u;
+		b.rsn_ie_len = n[i].len;
+		memcpy(b.rsn_ie, n[i].ie, n[i].len);
+		CHECK(station_network(&g_w, &b, &way) == n[i].want);
+		CHECK(way.sae == n[i].sae && way.frames_required == n[i].required && way.bip == n[i].bip);
+		if (station_network(&g_w, &b, &way) != n[i].want || way.sae != n[i].sae ||
+		    way.frames_required != n[i].required || way.bip != n[i].bip) {
+			printf("    network %u of the second list: %d, %d %d %d\n", i,
+			       station_network(&g_w, &b, &way), way.sae, way.frames_required, way.bip);
+		}
+	}
+	/* and the list above as it was before: a PMK, and a firmware without SAE */
+	memset(&g_w, 0, sizeof(g_w));
+	g_w.join_has_pmk = true;
 	for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
 		memset(&b, 0xee, sizeof(b));
 		b.security = t[i].security;
 		b.rsn_ie_len = t[i].len;
 		memcpy(b.rsn_ie, t[i].ie, t[i].len);
-		if (station_network(&b) != t[i].want) {
-			printf("    network %u: %d\n", i, station_network(&b));
+		if (station_network(&g_w, &b, &way) != t[i].want) {
+			printf("    network %u: %d\n", i, station_network(&g_w, &b, &way));
 		}
-		CHECK(station_network(&b) == t[i].want);
+		CHECK(station_network(&g_w, &b, &way) == t[i].want && !way.sae);
 	}
 	/* the chanspec in the 5 GHz band and dwell parameters (Project Malum, commit 85ae010) */
 	b.band_5g = 1;
@@ -5924,7 +6302,7 @@ static void scenario_macos_country_address(void)
 	CHECK(dtv_cyw43455_read_chanspecs(&g_w, NULL, 8u, &length) == DTV_CYW43455_EINVAL);
 	CHECK(dtv_cyw43455_read_channel_info(&g_w, 0xd02cu, &info) == 0 && info == 0x0bu);
 	CHECK(dtv_cyw43455_read_channel_info(&g_w, 0x1006u, &info) == 0 && info == 0x03u);
-	element = dtv_cyw43455_rsn_element(&length);
+	element = dtv_cyw43455_rsn_element(&g_w, &length);
 	CHECK(length == g.ap_wpaie_len && memcmp(element, g.ap_wpaie, length) == 0);
 	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
 	CHECK(dtv_cyw43455_read_chanspecs(&g_w, list, sizeof(list), &length) == DTV_CYW43455_ENODEV);
@@ -6528,6 +6906,13 @@ static bool macos_asks(uint32_t draw)
 	case 3:
 		return dtv_cyw43455_scan_request(&g_w) == 0;
 	case 4: case 5: case 6:
+		if (g.fw_sup && (draw & 48u) != 0u) { /* by SAE, but one time of four */
+			const struct dtv_cyw43455_secret both = {
+			    .pmk = k_pmk, .password = g.ap_password, .password_len = 8u, .sae = true};
+
+			(void)dtv_cyw43455_join_secret(&g_w, k_ap_ssid, sizeof(k_ap_ssid), &both, NULL, 0u);
+			return false;
+		}
 		(void)dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk);
 		return false;
 	case 7:
@@ -6578,6 +6963,17 @@ static void scenario_macos_any_order(void)
 		uint32_t seed = run * 7919u + 1u, accepted = 0, restarts = 0;
 
 		managed_bring_up();
+		if (run % 4u >= 2u) { /* SAE beside WPA2, whichever comes */
+			g.fw_sup = g_w.has_sae = true;
+			g.cap = k_cap_sae;
+			g.known = " sup_wpa ";
+			bss_put(0u, k_ap_bssid, k_ap_ssid, sizeof(k_ap_ssid), 0x1006u, 6u, -45, rsnie_both,
+				sizeof(rsnie_both));
+			ap_init(k_pmk, k_ap_bssid, k_ap_ssid, sizeof(k_ap_ssid), rsnie_both,
+				sizeof(rsnie_both));
+			memcpy(g.ap_password, "password", 8u);
+			g.ap_password_len = 8u;
+		}
 		g_w.quiet = true;
 		levels_set();
 		g.ap_expect_mic_refusal = true; /* a handshake cut short may leave an M1 behind */
@@ -6609,6 +7005,7 @@ static void scenario_macos_any_order(void)
 		}
 		CHECK(accepted > 20u && link_now().joins > 5u);
 		CHECK(run % 2u == 0u ? restarts == 0u : restarts > 10u);
+		CHECK(run % 4u >= 2u ? g.ap_sae_joins > 2u && g.ap_m2_received > 0u : g.ap_sae_joins == 0u);
 		g.halt_in = 0u;
 		check_still_good();
 	}
@@ -6663,6 +7060,831 @@ static void scenario_macos_threads(void)
 	for (unsigned i = 0; i < 200u && (link_now().scanning || i < 3u); i++) station_passes(1u);
 	CHECK(link_now().scans == __atomic_load_n(&macos_scans, __ATOMIC_RELAXED));
 	check_still_good();
+}
+
+/* ---- WPA3 by the firmware -------------------------------------------------------------------- */
+
+static const uint8_t k_password[] = "correct horse battery staple, sixty-three bytes of it: 12345678";
+#define PASSWORD_LEN 63u
+
+/* The secrets that a join may come with. */
+static struct dtv_cyw43455_secret secret_of(bool pmk, const uint8_t *password, uint32_t len)
+{
+	struct dtv_cyw43455_secret secret = {.pmk = pmk ? k_pmk : NULL,
+					     .password = password,
+					     .password_len = len,
+					     .sae = password != NULL};
+
+	return secret;
+}
+
+static int sae_ask(bool pmk, const uint8_t *password, uint32_t len)
+{
+	struct dtv_cyw43455_secret secret = secret_of(pmk, password, len);
+
+	return dtv_cyw43455_join_secret(&g_w, k_ap_ssid, sizeof(k_ap_ssid), &secret, NULL, 0u);
+}
+
+/* The access point's RSN element: those key managements of 00-0F-AC, those capabilities. */
+static uint32_t sae_beacon(uint8_t *ie, const char *akms, uint8_t caps, bool bip)
+{
+	static const uint8_t head[] = {48, 0, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4};
+	uint32_t at = sizeof(head), count = (uint32_t)strlen(akms);
+
+	memcpy(ie, head, sizeof(head));
+	ie[at++] = (uint8_t)count;
+	ie[at++] = 0u;
+	for (uint32_t i = 0; i < count; i++) {
+		memcpy(ie + at, head + 4, 3u);
+		ie[at + 3u] = (uint8_t)(akms[i] - '0');
+		at += 4u;
+	}
+	ie[at++] = caps;
+	ie[at++] = 0u;
+	if (bip) {
+		ie[at++] = 0u;
+		ie[at++] = 0u;
+		memcpy(ie + at, head + 4, 3u);
+		ie[at + 3u] = 6u;
+		at += 4u;
+	}
+	ie[1] = (uint8_t)(at - 2u);
+	return at;
+}
+
+/* The core up beside an access point that takes "8" (WPA3 alone), "28" (both) or "2", with a firmware
+ * that does SAE or not. */
+static void sae_bring_up(bool firmware, bool managed, const char *akms, uint8_t caps, bool bip)
+{
+	uint8_t ie[64];
+	uint32_t len = sae_beacon(ie, akms, caps, bip);
+
+	fake_reset();
+	bss_put(0u, k_ap_bssid, k_ap_ssid, sizeof(k_ap_ssid), 0x1006u, 6u, -45, ie, len);
+	if (firmware) {
+		g.fw_sup = true;
+		g.cap = k_cap_sae;
+		g.known = " sup_wpa ";
+	}
+	for (unsigned i = 0; i < 32u; i++) k_pmk[i] = (uint8_t)(i * 5u + 1u);
+	core_init();
+	g_w.managed = managed;
+	g.scan_lists = managed;
+	if (managed) {
+		CHECK(dtv_cyw43455_identify(&g_w) == DTV_CYW43455_OK);
+		CHECK(dtv_cyw43455_download(&g_w, NULL) == DTV_CYW43455_OK);
+		g.in_startup = false;
+		CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+		scan_ends(0u, 50u);
+	} else {
+		bring_up(NULL);
+	}
+	ap_init(k_pmk, k_ap_bssid, k_ap_ssid, sizeof(k_ap_ssid), ie, len);
+	memcpy(g.ap_password, k_password, PASSWORD_LEN);
+	g.ap_password_len = PASSWORD_LEN;
+	g.ap_mfpr = (caps & 0x40u) != 0u;
+	g.ap_bip = bip;
+	CHECK(dtv_cyw43455_has_sae(&g_w) == firmware);
+}
+
+/* How often a part of the password is in some bytes: eight in a row of it. */
+static uint32_t password_in(const void *bytes, size_t len)
+{
+	const uint8_t *p = bytes;
+	uint32_t n = 0;
+
+	for (size_t i = 0; i + 8u <= len; i++) {
+		for (uint32_t from = 0; from + 8u <= PASSWORD_LEN; from += 8u) {
+			n += memcmp(p + i, k_password + from, 8u) == 0 ? 1u : 0u;
+		}
+	}
+	return n;
+}
+
+/* The buffers and the log never keep it. */
+static void password_unseen(void)
+{
+	CHECK(password_in(buf_rx, sizeof(buf_rx)) == 0u && password_in(buf_tx, sizeof(buf_tx)) == 0u);
+	CHECK(password_in(buf_glom, sizeof(buf_glom)) == 0u);
+	CHECK(password_in(buf_chunk, sizeof(buf_chunk)) == 0u);
+	CHECK(password_in(buf_data, sizeof(buf_data)) == 0u);
+	CHECK(password_in(g.log_text, strlen(g.log_text)) == 0u && !log_has("NNNN"));
+}
+
+/* And once the network is given up, nothing of ours does, nor the firmware. */
+static void password_gone(void)
+{
+	password_unseen();
+	CHECK(password_in(&g_w, sizeof(g_w)) == 0u);
+	CHECK(g.sae_password_len == 0u && password_in(g.sae_password, sizeof(g.sae_password)) == 0u);
+	check_out();
+}
+
+static bool sae_up(bool pmk)
+{
+	CHECK(sae_ask(pmk, k_password, PASSWORD_LEN) == 0);
+	CHECK(link_now().state == DTV_CYW_LINK_JOINING);
+	return station_until(DTV_CYW_LINK_UP, 100u);
+}
+
+/* What the firmware's words, or its answers in their place, let us do. */
+static void scenario_sae_capability(void)
+{
+#define SAE_NAMES "sae_pmk_expiry_timeout sae_password "
+	static const struct {
+		const char *cap, *known;
+		bool want;
+		const char *asked;
+	} t[] = {
+		{k_cap_plain, NULL, false, "sup_wpa "},			 /* 7.45.265: one question */
+		{k_cap_sae, " sup_wpa ", true, "sup_wpa "},		 /* 7.45.234 */
+		{k_cap_sae, NULL, false, "sup_wpa "},			 /* SAE for another's supplicant */
+		{k_cap_plain, " sup_wpa ", false, "sup_wpa " SAE_NAMES}, /* a supplicant, no SAE */
+		/* the three words, none to ask for */
+		{"mfp idsup sae", NULL, true, ""},
+		{"sae idsup\n", NULL, false, "mfp "},
+		{"sae idsup\n", " mfp ", true, "mfp "},
+		/* no word at all: each by its iovar; the last answers that four bytes are too few */
+		{"", " sup_wpa mfp sae_pmk_expiry_timeout ", true, "sup_wpa mfp sae_pmk_expiry_timeout "},
+		{"ap sta", " sup_wpa mfp sae_password ", true, "sup_wpa mfp " SAE_NAMES},
+		{NULL, " sup_wpa mfp sae_password ", true, "sup_wpa mfp " SAE_NAMES},
+		{NULL, " sup_wpa mfp ", false, "sup_wpa mfp " SAE_NAMES},
+		{NULL, NULL, false, "sup_wpa "},
+		/* words that are others' */
+		{"mfpx idsup2 sae_ext xsae saes sa ", NULL, false, "sup_wpa "},
+		{"idsup mfp sae_ext xsae saes sa ", NULL, false, SAE_NAMES},
+	};
+#undef SAE_NAMES
+
+	for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		fake_reset();
+		g.cap = t[i].cap;
+		g.known = t[i].known;
+		core_init();
+		bring_up(NULL);
+		station_passes(20u);
+		CHECK(dtv_cyw43455_has_sae(&g_w) == t[i].want);
+		CHECK(g.cap_reads == 1u && strcmp(g.asked, t[i].asked) == 0);
+		CHECK(log_count("WPA3 (SAE) by the firmware: ") == 1u);
+		CHECK(log_count(t[i].want ? "firmware: yes" : "firmware: no") == 1u);
+		if (dtv_cyw43455_has_sae(&g_w) != t[i].want || strcmp(g.asked, t[i].asked) != 0) {
+			printf("    firmware %u: asked %s\n", i, g.asked);
+		}
+		CHECK(log_count("the firmware's words: ") == 1u);
+		if (t[i].cap == k_cap_sae) CHECK(log_count(k_cap_sae) == 1u); /* whole, on one line */
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+	CHECK(!dtv_cyw43455_has_sae(NULL));
+
+	/* words that end where the answer does, each in as many bytes as it has */
+	for (uint32_t len = 0; len <= 8u; len++) {
+		uint8_t *words = malloc(len != 0u ? len : 1u);
+
+		CHECK(words != NULL);
+		memcpy(words, "xs sae q", len);
+		CHECK(cap_has(words, len, "sae") == (len >= 6u));
+		CHECK(cap_has(words, len, "xs") == (len >= 2u));
+		CHECK(cap_has(words, len, "q") == (len >= 8u));
+		free(words);
+	}
+}
+
+/* The commands of a WPA2 join, as the core sent them before it knew of SAE (recorded then). */
+#define TRACE_JOIN                                                                                 \
+	"join=0d0000004e4e4e4e4e4e4e4e4e4e4e4e4e00000000000000000000000000000000000000ff000000"     \
+	"0300000096000000fa000000ffffffffd83add2233400000010000000610 "
+static const char k_wpa2_trace[] =
+	"!2=00000000 ?event_msgs allmulti=01000000 event_msgs=e9100100000000002000000000000000 "
+	"!20=01000000 mpc=00000000 roam_off=01000000 "
+	"wpaie=30140100000fac040100000fac040100000fac020000 auth=00000000 wsec=04000000 "
+	"mfp=00000000 wpa_auth=80000000 " TRACE_JOIN "wsec_key=00 wsec_key=01 ?!85 ";
+static const char k_leave_trace[] = "!52 wsec_key=00 wsec_key=01 ";
+/* Those of an SAE one: the event 46 is asked for, the values are others, the password is last. */
+#define TRACE_SAE_BY(ie, mfp, password)                                                            \
+	"sup_wpa=01000000 !2=00000000 ?event_msgs allmulti=01000000 "                              \
+	"event_msgs=e9100100004000002000000000000000 !20=01000000 mpc=00000000 roam_off=01000000 " \
+	"wpaie=" ie " auth=03000000 wsec=04000000 mfp=" mfp " wpa_auth=00000400 " password " "     \
+	TRACE_JOIN "?!85 "
+#define TRACE_SAE(ie, mfp) TRACE_SAE_BY(ie, mfp, "sae_password=3f00")
+#define RSN_SAE "0100000fac040100000fac040100000fac08c000"
+
+static void trace_is(const char *want)
+{
+	CHECK(strcmp(g.trace, want) == 0);
+	if (strcmp(g.trace, want) != 0) {
+		printf("    the commands: %s\n    expected:     %s\n", g.trace, want);
+	}
+	g.trace[0] = '\0';
+}
+
+static void scenario_sae_join(void)
+{
+	static const struct {
+		const char *akms;
+		uint8_t caps;
+		bool bip;
+		const char *trace;
+	} t[] = {
+		{"8", 0xc0u, true, TRACE_SAE("301a" RSN_SAE "0000000fac06", "02000000")},
+		{"8", 0xc0u, false, TRACE_SAE("3014" RSN_SAE, "02000000")},
+		{"28", 0x80u, true, TRACE_SAE("301a" RSN_SAE "0000000fac06", "01000000")},
+		{"28", 0x80u, false, TRACE_SAE("3014" RSN_SAE, "01000000")},
+	};
+	uint8_t frame[60] = {[12] = 0x08}, eapol[120] = {[12] = 0x88, [13] = 0x8e}, f[DTV_CYW_BUF_RX];
+	uint8_t got[DTV_CYW_DATA_MAX];
+	char want[sizeof(g.trace)];
+	const uint8_t *element;
+	struct dtv_cyw43455_secret secret;
+	struct dtv_cyw43455_link st;
+	uint32_t len = 0;
+
+	/* WPA2, with either firmware: the very commands of before, join after join */
+	for (unsigned i = 0; i < 2u; i++) {
+		sae_bring_up(i != 0u, false, i == 0u ? "2" : "28", i == 0u ? 0u : 0x80u, false);
+		g.tracing = true;
+		CHECK(station_up() && !link_now().sae);
+		trace_is(k_wpa2_trace);
+		CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 5u));
+		trace_is(k_leave_trace);
+		CHECK(station_up());
+		trace_is(k_wpa2_trace);
+		CHECK(log_count("join asked: WPA2, channel 6, -45 dBm") == 2u);
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+
+	for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		sae_bring_up(true, false, t[i].akms, t[i].caps, t[i].bip);
+		g.tracing = true;
+		CHECK(sae_ask(false, k_password, PASSWORD_LEN) == 0);
+		CHECK(link_now().state == DTV_CYW_LINK_JOINING);
+		/* associated, and no key yet: the port is closed both ways */
+		CHECK(station_until(DTV_CYW_LINK_KEYS, 20u));
+		CHECK(link_now().sae && !g_w.associated && !dtv_wpa2_armed(&g_w.wpa2));
+		CHECK(dtv_cyw43455_send_data(&g_w, frame, sizeof(frame)) == DTV_CYW43455_EBUSY);
+		queue_push(f, data_frame(f, 1));
+		station_passes(1u);
+		CHECK(dtv_cyw43455_receive_data(&g_w, got, sizeof(got), &len) == DTV_CYW43455_EBUSY);
+		CHECK(station_until(DTV_CYW_LINK_UP, 20u));
+		trace_is(t[i].trace);
+		CHECK(g.sae_password_len == PASSWORD_LEN);
+		CHECK(memcmp(g.sae_password, k_password, PASSWORD_LEN) == 0);
+		st = link_now();
+		CHECK(st.sae && st.refusal == DTV_CYW_REFUSED_NONE && st.joins == 1u && st.channel == 6u);
+		CHECK(g.ap_sae_joins == 1u && memcmp(st.bssid, k_ap_bssid, 6) == 0);
+		CHECK(log_count("join asked: WPA3 (SAE), channel 6, -45 dBm") == 1u);
+		CHECK(log_count("the firmware has the password, by sae_password") == 1u);
+		element = dtv_cyw43455_rsn_element(&g_w, &len);
+		CHECK(len == g.ap_wpaie_len && memcmp(element, g.ap_wpaie, len) == 0);
+		/* the M1 that came up had no answer (the fake's word), and is nobody's frame */
+		CHECK(st.eapol_received == 0u && st.eapol_sent == 0u && st.data_blocked_rx == 2u);
+		CHECK(dtv_cyw43455_receive_data(&g_w, got, sizeof(got), &len) == DTV_CYW43455_EBUSY);
+		/* one of the caller's is refused for good: held, it would stop those behind it */
+		CHECK(dtv_cyw43455_send_data(&g_w, eapol, sizeof(eapol)) == DTV_CYW43455_EINVAL);
+		CHECK(link_now().state == DTV_CYW_LINK_UP && g_w.data_blocked_tx == 2u);
+		CHECK(dtv_cyw43455_send_data(&g_w, frame, sizeof(frame)) == DTV_CYW43455_OK);
+		queue_push(f, data_frame(f, 7));
+		station_passes(1u);
+		CHECK(dtv_cyw43455_receive_data(&g_w, got, sizeof(got), &len) == DTV_CYW43455_OK);
+		CHECK(got[14] == 7u);
+		/* the password is kept once, for a join again, and nowhere else */
+		password_unseen();
+		CHECK(password_in(&g_w, sizeof(g_w)) == password_in(k_password, PASSWORD_LEN));
+
+		/* a leave: the firmware forgets it too */
+		CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 5u));
+		trace_is("!52 sae_password=0000 ");
+		CHECK(!link_now().sae && g.ap_disassoc == 1u);
+		password_gone();
+		element = dtv_cyw43455_rsn_element(&g_w, &len);
+		CHECK(len == sizeof(k_rsn_ie) && memcmp(element, k_rsn_ie, len) == 0);
+
+		/* again, then straight to WPA2 where it is taken: the firmware's supplicant goes off
+		 * first, once, and the rest is WPA2's */
+		CHECK(sae_up(false));
+		trace_is(t[i].trace);
+		if (strcmp(t[i].akms, "28") == 0) {
+			CHECK(station_up() && !link_now().sae && g.ap_handshake_done);
+			snprintf(want, sizeof(want), "!52 sae_password=0000 sup_wpa=00000000 %s",
+				 k_wpa2_trace);
+			trace_is(want);
+			CHECK(password_in(&g_w, sizeof(g_w)) == 0u && g.sae_password_len == 0u);
+			password_unseen();
+			CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 5u));
+			trace_is(k_leave_trace);
+			CHECK(station_up());
+			trace_is(k_wpa2_trace);
+		}
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+		password_gone();
+	}
+
+	/* protected frames that the caller requires, and the beacon does not */
+	sae_bring_up(true, false, "28", 0x80u, false);
+	g.ap_mfpr = true; /* so the fake expects them */
+	g.tracing = true;
+	secret = secret_of(true, k_password, PASSWORD_LEN);
+	secret.frames_required = true;
+	CHECK(dtv_cyw43455_join_secret(&g_w, k_ap_ssid, sizeof(k_ap_ssid), &secret, NULL, 0u) == 0);
+	CHECK(station_until(DTV_CYW_LINK_UP, 100u) && link_now().sae);
+	trace_is(TRACE_SAE("3014" RSN_SAE, "02000000"));
+	g.ap_mfpr = false; /* and the next join does not inherit it */
+	CHECK(sae_up(true));
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* a firmware that refuses "sae_password": Apple's command in its place, both ways */
+	sae_bring_up(true, false, "28", 0x80u, false);
+	g.set_refuse = "sae_password";
+	g.tracing = true;
+	CHECK(sae_up(false) && link_now().sae && g.password_by == DTV_CYW_WLC_SET_WSEC_PMK);
+	trace_is(TRACE_SAE_BY("3014" RSN_SAE, "01000000", "sae_password=3f00 !268=3f000100"));
+	CHECK(log_count("the firmware has the password, by WLC_SET_WSEC_PMK") == 1u);
+	password_unseen();
+	CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 5u));
+	trace_is("!52 !268=00000000 ");
+	password_gone();
+	CHECK(sae_up(false) && station_up() && !link_now().sae);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	password_gone();
+}
+
+/* Which of the two a network is joined by, and why not. */
+static void scenario_sae_choice(void)
+{
+	static const struct {
+		bool firmware;
+		const char *akms;
+		uint8_t caps;
+		bool pmk, password, wished;
+		bool sae; /* else WPA2 */
+		enum dtv_cyw43455_refusal want;
+	} t[] = {
+		/* both kinds in one network: WPA3 with a password, WPA2 with a PMK alone */
+		{true, "28", 0x80u, true, true, true, true, DTV_CYW_REFUSED_NONE},
+		{true, "82", 0x80u, true, true, true, true, DTV_CYW_REFUSED_NONE},
+		{true, "28", 0x80u, true, false, false, false, DTV_CYW_REFUSED_NONE},
+		{true, "28", 0x80u, true, true, false, false, DTV_CYW_REFUSED_NONE}, /* not wished */
+		{true, "28", 0xc0u, true, true, true, true, DTV_CYW_REFUSED_NONE},
+		{true, "28", 0xc0u, true, false, false, false, DTV_CYW_REFUSED_WPA3},
+		{false, "28", 0x80u, true, true, true, false, DTV_CYW_REFUSED_NONE},
+		{false, "28", 0x80u, false, true, true, false, DTV_CYW_REFUSED_NO_KEY},
+		/* WPA3 alone: as today without SAE in the firmware, or without a password */
+		{false, "8", 0xc0u, true, false, false, false, DTV_CYW_REFUSED_WPA3},
+		{false, "8", 0xc0u, true, true, true, false, DTV_CYW_REFUSED_WPA3},
+		{true, "8", 0xc0u, true, false, false, false, DTV_CYW_REFUSED_WPA3},
+		{true, "8", 0xc0u, false, true, true, true, DTV_CYW_REFUSED_NONE},
+		/* WPA2 alone, and beside it the PSK with SHA-256, which macOS prefers and we do not do */
+		{true, "2", 0u, true, true, true, false, DTV_CYW_REFUSED_NONE},
+		{true, "26", 0x80u, true, false, false, false, DTV_CYW_REFUSED_NONE},
+		{true, "2", 0u, false, true, true, false, DTV_CYW_REFUSED_NO_KEY},
+	};
+	static const uint8_t other[6] = {2, 0, 0, 0, 0, 7};
+	uint8_t ie[64];
+	uint32_t len;
+
+	for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		struct dtv_cyw43455_secret secret;
+
+		sae_bring_up(t[i].firmware, false, t[i].akms, t[i].caps, false);
+		secret = secret_of(t[i].pmk, t[i].password ? k_password : NULL,
+				   t[i].password ? PASSWORD_LEN : 0u);
+		secret.sae = t[i].wished;
+		CHECK(dtv_cyw43455_join_secret(&g_w, k_ap_ssid, sizeof(k_ap_ssid), &secret, NULL, 0u) == 0);
+		if (t[i].want == DTV_CYW_REFUSED_NONE) {
+			CHECK(station_until(DTV_CYW_LINK_UP, 100u));
+			CHECK(link_now().sae == t[i].sae && g.ap_sae_joins == (t[i].sae ? 1u : 0u));
+			CHECK(t[i].wished || password_in(&g_w, sizeof(g_w)) == 0u); /* not even looked at */
+		} else {
+			CHECK(station_until(DTV_CYW_LINK_REFUSED, 10u));
+			CHECK(link_now().refusal == t[i].want && g.ap_join_cmds == 0u && g.sup_wpa == 0u);
+			/* WPA3 is named when it is the obstacle, and only then */
+			CHECK(log_count("nor a WPA3") == (t[i].want == DTV_CYW_REFUSED_WPA3 ? 1u : 0u));
+			CHECK(log_count("no PMK was given") ==
+			      (t[i].want == DTV_CYW_REFUSED_NO_KEY ? 1u : 0u));
+			password_gone();
+		}
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+		password_gone();
+	}
+
+	/* two access points of one name, as some boxes have: the louder is WPA2's, the other WPA3's.  A
+	 * password alone goes to the second; a PMK alone, or both, to the louder */
+	for (unsigned i = 0; i < 3u; i++) {
+		sae_bring_up(true, false, "2", 0u, false);
+		len = sae_beacon(ie, "8", 0xc0u, false);
+		bss_put(3u, other, k_ap_ssid, sizeof(k_ap_ssid), 0x1006u, 6u, -60, ie, len);
+		station_passes(400u);
+		CHECK(g_w.bss_count == 4u);
+		if (i == 0u) {
+			ap_move(other, 0x1006u);
+			g.ap_mfpr = true;
+		}
+		CHECK(sae_ask(i != 0u, i != 1u ? k_password : NULL, i != 1u ? PASSWORD_LEN : 0u) == 0);
+		CHECK(station_until(DTV_CYW_LINK_UP, 100u));
+		CHECK(link_now().sae == (i == 0u) && link_now().rssi == (i == 0u ? -60 : -45));
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+		password_gone();
+	}
+}
+
+/* The next `joins` joins by SAE bring these events, and none when there is none. */
+static void sae_script(uint32_t joins, const struct fake_step *steps, uint32_t count)
+{
+	memset(g.script, 0, sizeof(g.script));
+	for (uint32_t i = 0; i < count; i++) g.script[i] = steps[i];
+	g.script_steps = count;
+	g.script_joins = joins;
+}
+
+static void scenario_sae_refused(void)
+{
+#define AUTH(status, reason) {DTV_CYW_EVENT_AUTH, status, reason, 0u, 20u}
+#define ASSOC(status, reason) {DTV_CYW_EVENT_ASSOC, status, reason, 0u, 25u}
+#define NAME(status) {DTV_CYW_EVENT_SET_SSID, status, 0u, 0u, 30u}
+#define SUP(status, reason, ms) {DTV_CYW_EVENT_PSK_SUP, status, reason, 0u, ms}
+#define END(type, reason, ms) {type, 0u, reason, 0u, ms}
+	static const struct {
+		uint32_t joins; /* how many follow the script; the next ones are good */
+		struct fake_step steps[5];
+		uint32_t count;
+		enum dtv_cyw43455_refusal want; /* NONE: the link comes up */
+		uint32_t tries;
+		uint16_t said; /* the access point's status code */
+		uint32_t least_ms, most_ms;
+	} t[] = {
+		/* the password: 15 says it, and it is not tried again; 1 may be anything, and is.  When
+		 * SET_SSID does not come behind it, the time ends the join, and the reason stays */
+		{9u, {AUTH(1u, 15u), NAME(1u)}, 2u, DTV_CYW_REFUSED_MIC, 1u, 15u, 0u, 1000u},
+		{9u, {AUTH(1u, 1u), NAME(1u)}, 2u, DTV_CYW_REFUSED_MIC, 3u, 1u, 0u, 2000u},
+		{1u, {AUTH(1u, 1u), NAME(1u)}, 2u, DTV_CYW_REFUSED_NONE, 2u, 0u, 0u, 2000u},
+		{9u, {AUTH(1u, 15u)}, 1u, DTV_CYW_REFUSED_MIC, 1u, 15u, 5900u, 6500u},
+		/* nobody answers: said by the firmware, or by its silence */
+		{9u, {AUTH(2u, 0u), NAME(2u)}, 2u, DTV_CYW_REFUSED_TIMEOUT, 3u, 0u, 0u, 2000u},
+		{9u, {AUTH(5u, 0u), NAME(5u)}, 2u, DTV_CYW_REFUSED_TIMEOUT, 3u, 0u, 0u, 2000u},
+		{9u, {AUTH(0u, 0u), ASSOC(2u, 0u), NAME(1u)}, 3u, DTV_CYW_REFUSED_TIMEOUT, 3u, 0u, 0u, 2000u},
+		{9u, {{0u}}, 0u, DTV_CYW_REFUSED_TIMEOUT, 1u, 0u, 5900u, 6500u},
+		{2u, {AUTH(2u, 0u), NAME(2u)}, 2u, DTV_CYW_REFUSED_NONE, 3u, 0u, 0u, 2000u},
+		/* it answers no, for something else: too many stations, a key management, nothing said.  A
+		 * 15 is about the password in AUTH alone, and there as the access point's answer */
+		{9u, {AUTH(1u, 17u), NAME(1u)}, 2u, DTV_CYW_REFUSED_ASSOCIATION, 3u, 17u, 0u, 2000u},
+		{9u, {AUTH(0u, 0u), ASSOC(1u, 43u), NAME(1u)}, 3u, DTV_CYW_REFUSED_ASSOCIATION, 3u, 43u, 0u, 2000u},
+		{9u, {ASSOC(1u, 15u), NAME(1u)}, 2u, DTV_CYW_REFUSED_ASSOCIATION, 3u, 15u, 0u, 2000u},
+		{9u, {AUTH(6u, 15u), NAME(1u)}, 2u, DTV_CYW_REFUSED_ASSOCIATION, 3u, 0u, 0u, 2000u},
+		{9u, {NAME(3u)}, 1u, DTV_CYW_REFUSED_ASSOCIATION, 3u, 0u, 0u, 2000u},
+		/* stopped on purpose: no other try, as in WPA2 */
+		{9u, {NAME(4u)}, 1u, DTV_CYW_REFUSED_ASSOCIATION, 1u, 0u, 0u, 1000u},
+		/* a refused password, then silence: the password is still the reason; not when the access
+		 * point took it meanwhile */
+		{9u, {AUTH(1u, 1u), AUTH(2u, 0u), NAME(2u)}, 3u, DTV_CYW_REFUSED_MIC, 3u, 0u, 0u, 2000u},
+		{9u, {AUTH(1u, 1u), AUTH(0u, 0u), NAME(1u)}, 3u, DTV_CYW_REFUSED_ASSOCIATION, 3u, 0u, 0u, 2000u},
+		/* associated: the keys do not come, or the firmware says why */
+		{9u, {NAME(0u)}, 1u, DTV_CYW_REFUSED_TIMEOUT, 1u, 0u, 4900u, 5500u},
+		{9u, {NAME(0u), SUP(8u, 15u, 900u)}, 2u, DTV_CYW_REFUSED_TIMEOUT, 1u, 0u, 800u, 1500u},
+		{9u, {NAME(0u), SUP(7u, 0u, 900u)}, 2u, DTV_CYW_REFUSED_TIMEOUT, 1u, 0u, 800u, 1500u},
+		{9u, {NAME(0u), SUP(8u, 7u, 60u)}, 2u, DTV_CYW_REFUSED_RSN_MISMATCH, 1u, 0u, 0u, 1000u},
+		{9u, {NAME(0u), SUP(0u, 14u, 60u)}, 2u, DTV_CYW_REFUSED_DEAUTH, 1u, 0u, 0u, 1000u},
+		{9u, {NAME(0u), SUP(5u, 1u, 60u)}, 2u, DTV_CYW_REFUSED_ASSOCIATION, 1u, 0u, 0u, 1000u},
+		{9u, {NAME(0u), END(DTV_CYW_EVENT_DEAUTH_IND, 2u, 60u)}, 2u, DTV_CYW_REFUSED_DEAUTH, 1u, 0u, 0u, 1000u},
+		{9u, {NAME(0u), END(DTV_CYW_EVENT_LINK, 2u, 60u)}, 2u, DTV_CYW_REFUSED_DEAUTH, 1u, 0u, 0u, 1000u},
+		/* the keys said before the association: kept for it; not when they were taken back */
+		{9u, {SUP(6u, 0u, 20u), NAME(0u)}, 2u, DTV_CYW_REFUSED_NONE, 1u, 0u, 0u, 1000u},
+		{9u, {SUP(6u, 0u, 20u), SUP(8u, 15u, 25u), NAME(0u)}, 3u, DTV_CYW_REFUSED_TIMEOUT, 1u, 0u, 4900u, 5500u},
+		/* the end of the association before, late: it is not this one's */
+		{9u, {SUP(0u, 14u, 5u), END(DTV_CYW_EVENT_LINK, 2u, 5u), NAME(0u), SUP(6u, 0u, 300u)}, 4u,
+		 DTV_CYW_REFUSED_NONE, 1u, 0u, 0u, 1000u},
+	};
+	static const struct fake_step keyed_and_lost[] = {SUP(6u, 0u, 20u), NAME(1u)};
+	static const struct fake_step no_keys[] = {NAME(0u)};
+#undef AUTH
+#undef ASSOC
+#undef NAME
+#undef SUP
+#undef END
+	static const char *const refused[] = {"sup_wpa", "wpaie", "auth", "wsec", "mfp", "wpa_auth", "sae_password"};
+	uint8_t wrong[PASSWORD_LEN];
+	uint64_t t0;
+
+	for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		unsigned before = failures;
+		struct dtv_cyw43455_link st;
+		uint64_t ms;
+
+		sae_bring_up(true, false, "8", 0xc0u, false);
+		sae_script(t[i].joins, t[i].steps, t[i].count);
+		CHECK(sae_ask(true, k_password, PASSWORD_LEN) == 0);
+		station_passes(1u); /* the join is asked in it */
+		t0 = g.now;
+		CHECK(station_until(t[i].want == DTV_CYW_REFUSED_NONE ? DTV_CYW_LINK_UP : DTV_CYW_LINK_REFUSED,
+				    200u));
+		ms = (g.now - t0) / 1000u;
+		st = link_now();
+		CHECK(st.refusal == t[i].want && st.rejoins == 0u && st.end_status == t[i].said);
+		CHECK(g.ap_join_cmds == t[i].tries && ms >= t[i].least_ms && ms <= t[i].most_ms);
+		if (failures != before) {
+			printf("    script %u: state %d, refusal %d, status %u, %u tries, %llu ms\n", i, st.state,
+			       st.refusal, st.end_status, g.ap_join_cmds, (unsigned long long)ms);
+		}
+		if (t[i].want == DTV_CYW_REFUSED_NONE) {
+			CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 5u));
+		}
+		password_gone();
+		/* and the right join after it, which forgets why */
+		g.script_joins = 0u;
+		CHECK(sae_up(false) && link_now().end_status == 0u);
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+		password_gone();
+	}
+
+	/* what one try was told of its keys is not the next one's */
+	sae_bring_up(true, false, "8", 0xc0u, false);
+	sae_script(1u, keyed_and_lost, 2u);
+	CHECK(sae_ask(false, k_password, PASSWORD_LEN) == 0);
+	for (unsigned i = 0; i < 20u && g.ap_join_cmds < 1u; i++) station_passes(1u);
+	sae_script(1u, no_keys, 1u);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 200u) && g.ap_join_cmds == 2u);
+	CHECK(link_now().refusal == DTV_CYW_REFUSED_TIMEOUT);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* a wrong password, to an access point that judges it: told at once, and not kept */
+	sae_bring_up(true, false, "28", 0x80u, true);
+	memcpy(wrong, k_password, sizeof(wrong));
+	wrong[PASSWORD_LEN - 1u] ^= 1u;
+	CHECK(sae_ask(true, wrong, sizeof(wrong)) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 10u));
+	CHECK(link_now().refusal == DTV_CYW_REFUSED_MIC && g.ap_join_cmds == 1u && g.ap_sae_joins == 0u);
+	password_gone();
+	/* the PMK does not take its place behind our back; asked for, it does */
+	station_passes(50u);
+	CHECK(link_now().state == DTV_CYW_LINK_REFUSED && g.ap_m1_sent == 0u);
+	CHECK(link_now().end_status == 15u);
+	CHECK(station_up() && !link_now().sae && link_now().end_status == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* a firmware that refuses one of the settings, and both ways to take the password for the last: no
+	 * join is asked, and nothing stays */
+	for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+		sae_bring_up(true, false, "28", 0x80u, false);
+		g.set_refuse = refused[i];
+		g.pmk_refuse = true;
+		CHECK(sae_ask(false, k_password, PASSWORD_LEN) == 0);
+		CHECK(station_until(DTV_CYW_LINK_REFUSED, 10u));
+		CHECK(link_now().refusal == DTV_CYW_REFUSED_FIRMWARE && g.ap_join_cmds == 0u);
+		CHECK(log_count("the firmware has the password") == 0u);
+		password_gone();
+		g.set_refuse = NULL;
+		CHECK(station_up() && !link_now().sae); /* its supplicant is off again (the fake's word) */
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+	/* one that does not switch its supplicant off: no WPA2 join beside it */
+	sae_bring_up(true, false, "28", 0x80u, false);
+	CHECK(sae_up(false));
+	g.set_refuse = "sup_wpa";
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 10u));
+	CHECK(link_now().refusal == DTV_CYW_REFUSED_FIRMWARE && g.ap_join_cmds == 1u);
+	g.set_refuse = NULL;
+	CHECK(station_up());
+	/* one that keeps the password: said, and ours are wiped all the same */
+	CHECK(sae_up(false));
+	g.set_refuse = "sae_password";
+	CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 5u));
+	CHECK(log_count("the firmware did not give the password back") == 1u);
+	CHECK(password_in(&g_w, sizeof(g_w)) == 0u);
+	password_unseen();
+	check_out();
+	g.set_refuse = NULL;
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/* An event of the firmware's supplicant, now. */
+static void sup_says(uint32_t status, uint32_t reason)
+{
+	uint8_t frame[DTV_CYW_BUF_RX];
+
+	queue_push(frame, ap_event_frame(frame, DTV_CYW_EVENT_PSK_SUP, status, reason, 0u));
+}
+
+static void scenario_sae_again(void)
+{
+	struct dtv_cyw43455_link st;
+	uint8_t frame[60] = {[12] = 0x08};
+	uint32_t halted = 0;
+
+	/* new keys, then a supplicant that stops, in a link that is up: its end is another event */
+	sae_bring_up(true, false, "8", 0xc0u, true);
+	CHECK(sae_up(false));
+	sup_says(6u, 0u);
+	sup_says(10u, 11u);
+	station_passes(80u);
+	CHECK(link_now().state == DTV_CYW_LINK_UP && link_now().joins == 1u);
+	/* the link lost: joined again with the password that was kept, given again */
+	ap_send_deauth();
+	ap_send_link_down();
+	CHECK(station_until(DTV_CYW_LINK_WAITING, 20u));
+	CHECK(link_now().refusal == DTV_CYW_REFUSED_DEAUTH && !g_w.associated);
+	CHECK(dtv_cyw43455_send_data(&g_w, frame, sizeof(frame)) == DTV_CYW43455_EBUSY);
+	password_unseen();
+	CHECK(station_until(DTV_CYW_LINK_UP, 100u));
+	CHECK(link_now().sae && link_now().rejoins == 1u && g.sae_password_sets == 2u);
+	/* gone for good: three tries, then nothing of it is kept */
+	sae_script(9u, NULL, 0u);
+	ap_send_link_down();
+	CHECK(station_until(DTV_CYW_LINK_WAITING, 20u));
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 2000u));
+	CHECK(link_now().refusal == DTV_CYW_REFUSED_TIMEOUT && link_now().joins == 4u);
+	password_gone();
+	g.script_joins = 0u;
+	/* a leave while it waits */
+	CHECK(sae_up(false));
+	ap_send_deauth();
+	CHECK(station_until(DTV_CYW_LINK_WAITING, 20u));
+	CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 3u));
+	password_gone();
+
+	/* the card halts, or stops answering: started again, it is told all of it again */
+	CHECK(sae_up(false));
+	for (unsigned i = 0; i < 2u; i++) {
+		uint32_t sets = g.sae_password_sets;
+
+		if (i == 0u) {
+			firmware_halts();
+		} else {
+			g.selected = false;
+		}
+		CHECK(card_stops(3u) == 1u);
+		st = link_now();
+		CHECK(st.state == DTV_CYW_LINK_WAITING && st.refusal == DTV_CYW_REFUSED_CARD);
+		password_unseen();
+		card_again();
+		CHECK(dtv_cyw43455_has_sae(&g_w) && g.sup_wpa == 0u && g.sae_password_len == 0u);
+		CHECK(g.cap_reads == i + 2u);
+		CHECK(station_until(DTV_CYW_LINK_UP, 100u));
+		CHECK(link_now().sae && g.sae_password_sets == sets + 1u);
+	}
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	password_gone();
+
+	/* WPA2 on a card started again after SAE is WPA2 on a card that never heard of the other */
+	sae_bring_up(true, false, "28", 0x80u, false);
+	CHECK(sae_up(false));
+	firmware_halts();
+	(void)card_stops(3u);
+	card_again();
+	g.tracing = true;
+	CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 3u));
+	trace_is(""); /* it is in no network and holds no password: nothing to ask of it */
+	password_gone();
+	CHECK(station_up());
+	trace_is(k_wpa2_trace);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* a card that does not come back: nothing is asked of it, and nothing stays */
+	sae_bring_up(true, false, "8", 0xc0u, false);
+	CHECK(sae_up(false));
+	g.scenario_dead = g.dead_for_good = true;
+	(void)card_stops(3u);
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) != DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	g.ap_joined = false; /* the network, and what the firmware held, went with the power */
+	memset(g.sae_password, 0, sizeof(g.sae_password));
+	g.sae_password_len = 0u;
+	password_gone();
+
+	/* macOS drives: a link lost is not joined again, and the password goes with it */
+	sae_bring_up(true, true, "8", 0xc0u, false);
+	CHECK(sae_up(false));
+	ap_send_deauth();
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 5u));
+	st = link_now();
+	CHECK(st.refusal == DTV_CYW_REFUSED_DEAUTH && st.end_reason == 7u && st.end_deauth && !st.sae);
+	password_gone();
+	/* the radio off in the middle of it, and on */
+	CHECK(sae_ask(false, k_password, PASSWORD_LEN) == 0);
+	CHECK(station_until(DTV_CYW_LINK_KEYS, 20u));
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	station_passes(2u);
+	CHECK(g.radio_off && link_now().state == DTV_CYW_LINK_IDLE);
+	password_gone();
+	CHECK(dtv_cyw43455_power(&g_w, true) == 0);
+	station_passes(2u);
+	CHECK(sae_up(false));
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	password_gone();
+
+	/* the firmware halts at any command of a join by SAE, a leave, one of WPA2 and SAE again: with the
+	 * first way to give the password, then with the second */
+	for (uint32_t n = 1u, way = 0u; way < 2u; n++) {
+		bool stopped = false;
+
+		sae_bring_up(true, true, "28", 0x80u, true);
+		g_w.quiet = true;
+		g.set_refuse = way == 0u ? NULL : "sae_password";
+		g.halt_in = n;
+		for (unsigned step = 0; step < 4u && !stopped; step++) {
+			if (step == 1u) {
+				CHECK(dtv_cyw43455_leave(&g_w) == 0);
+			} else {
+				CHECK(sae_ask(true, step == 2u ? NULL : k_password,
+					      step == 2u ? 0u : PASSWORD_LEN) == 0);
+			}
+			for (unsigned i = 0; i < 20u && !stopped; i++) {
+				stopped = dtv_cyw43455_service(&g_w) != DTV_CYW43455_OK;
+			}
+		}
+		if (!stopped) {
+			CHECK(link_now().state == DTV_CYW_LINK_UP && link_now().sae && g.halt_in != 0u);
+			g.halt_in = 0u; /* the stop is not what is looked at */
+			CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+			password_gone();
+			way++; /* it did all of it with fewer commands */
+			n = 0u;
+			continue;
+		}
+		halted++;
+		CHECK(!station_linked(&g_w) && password_in(&g_w, sizeof(g_w)) == 0u);
+		card_again();
+		password_gone();
+		CHECK(sae_up(true));
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+		password_gone();
+	}
+	CHECK(halted > 80u);
+}
+
+static void scenario_sae_password(void)
+{
+	static const uint32_t lengths[] = {8u, 9u, 32u, 62u, 63u};
+	static const uint32_t bad[] = {0u, 1u, 7u, 64u, 128u, 256u + 8u, 0xffffffffu};
+	uint8_t password[64], bytes[DTV_CYW_SAE_PASSWORD_BYTES];
+	struct dtv_cyw43455_secret secret;
+
+	sae_bring_up(true, false, "28", 0x80u, false);
+	for (unsigned way = 0; way < 2u; way++) {
+		g.set_refuse = way == 0u ? NULL : "sae_password";
+		for (unsigned i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+			for (uint32_t b = 0; b < sizeof(password); b++) {
+				password[b] = (uint8_t)(b * 37u + lengths[i]);
+			}
+			memcpy(g.ap_password, password, lengths[i]);
+			g.ap_password_len = lengths[i];
+			CHECK(sae_ask(false, password, lengths[i]) == 0);
+			memset(password, 0xeeu, sizeof(password)); /* the caller's copy is the caller's */
+			CHECK(station_until(DTV_CYW_LINK_UP, 100u) && link_now().sae);
+			CHECK(g_w.join_password_len == lengths[i] && g.sae_password_len == lengths[i]);
+		}
+		CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 5u));
+	}
+	g.set_refuse = NULL;
+	/* no other length, and nothing is asked */
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		CHECK(sae_ask(true, password, bad[i]) == DTV_CYW43455_EINVAL);
+		CHECK(g_w.request_kind == STATION_REQUEST_NONE);
+	}
+	/* nothing to join with; a password that is not wished is not looked at */
+	CHECK(sae_ask(false, NULL, 0u) == DTV_CYW43455_EINVAL);
+	secret = secret_of(false, password, 8u);
+	secret.sae = false;
+	CHECK(dtv_cyw43455_join_secret(&g_w, k_ap_ssid, sizeof(k_ap_ssid), &secret, NULL, 0u) ==
+	      DTV_CYW43455_EINVAL);
+	secret = secret_of(true, password, 3u);
+	secret.sae = false;
+	CHECK(dtv_cyw43455_join_secret(&g_w, k_ap_ssid, sizeof(k_ap_ssid), &secret, NULL, 0u) == 0);
+	CHECK(g_w.request_password_len == 0u);
+	CHECK(station_until(DTV_CYW_LINK_UP, 100u) && !link_now().sae);
+	CHECK(dtv_cyw43455_join_secret(&g_w, k_ap_ssid, sizeof(k_ap_ssid), NULL, NULL, 0u) ==
+	      DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), NULL) == DTV_CYW43455_EINVAL);
+	/* one that waits in the slot is wiped by what takes its place, and by the stop */
+	CHECK(sae_ask(false, k_password, PASSWORD_LEN) == 0);
+	CHECK(password_in(&g_w, sizeof(g_w)) != 0u);
+	CHECK(dtv_cyw43455_leave(&g_w) == 0 && password_in(&g_w, sizeof(g_w)) == 0u);
+	station_passes(2u);
+	CHECK(sae_ask(false, k_password, PASSWORD_LEN) == 0);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	password_gone();
+
+	/* the two commands, whose answers repeat the password: neither buffer has it after, whatever the
+	 * firmware said.  The first one is sent by hand to see that they had it */
+	sae_bring_up(true, false, "8", 0xc0u, false);
+	CHECK(iovar_u32(&g_w, "sup_wpa", 1u) == DTV_CYW43455_OK);
+	CHECK(iovar_u32(&g_w, "wpa_auth", DTV_CYW_WPA_AUTH_SAE) == DTV_CYW43455_OK);
+	memset(bytes, 0, sizeof(bytes));
+	bytes[0] = PASSWORD_LEN;
+	memcpy(bytes + 2, k_password, PASSWORD_LEN);
+	CHECK(iovar(&g_w, DTV_CYW_WLC_SET_VAR, "sae_password", bytes, sizeof(bytes), false) ==
+	      DTV_CYW43455_OK);
+	CHECK(password_in(buf_rx, sizeof(buf_rx)) != 0u && password_in(buf_tx, sizeof(buf_tx)) != 0u);
+	for (unsigned i = 0; i < 4u; i++) {
+		int rc;
+
+		g.set_refuse = i == 1u ? "sae_password" : NULL;
+		g.pmk_refuse = i == 3u;
+		rc = station_password_by(&g_w, i < 2u ? DTV_CYW_WLC_SET_VAR : DTV_CYW_WLC_SET_WSEC_PMK,
+					 k_password, PASSWORD_LEN);
+		CHECK(rc == (i % 2u == 0u ? DTV_CYW43455_OK : DTV_CYW43455_EIO));
+		CHECK(g.sae_password_len == PASSWORD_LEN);
+		password_unseen();
+	}
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
 }
 
 int main(void)
@@ -6755,6 +7977,18 @@ int main(void)
 	scenario_macos_any_order();
 	printf("== macOS: requests from another thread\n");
 	scenario_macos_threads();
+	printf("== WPA3 by the firmware: whether it can\n");
+	scenario_sae_capability();
+	printf("== WPA3 by the firmware: a join, a leave, WPA2 after it\n");
+	scenario_sae_join();
+	printf("== WPA3 by the firmware: WPA3 or WPA2, and which network\n");
+	scenario_sae_choice();
+	printf("== WPA3 by the firmware: the joins that fail\n");
+	scenario_sae_refused();
+	printf("== WPA3 by the firmware: a link lost, a card started again\n");
+	scenario_sae_again();
+	printf("== WPA3 by the firmware: the password\n");
+	scenario_sae_password();
 	free(g.bp);
 	free(g.tcm);
 	printf("%u checks, %u failed\n", checks, failures);

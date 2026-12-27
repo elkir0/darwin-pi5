@@ -559,7 +559,8 @@ store_ret_leaves(struct air_ctx *c, const struct air_type *t, const struct air_v
 }
 
 /* and the caller's: the value rebuilt from the out-parameters, as the tree of the struct's type
- * (what is not a number -- padding arrays, pointers -- is an undef element, as before) */
+ * (what is not a number -- padding arrays -- is an undef element, as before; a struct with a pointer
+ * in it is not returned this way: call_in_place) */
 static struct air_val *
 load_ret_leaves(struct air_ctx *c, const struct air_type *t, nir_variable **fields, unsigned *at)
 {
@@ -5693,6 +5694,8 @@ reverse_post_order(struct air_ctx *c, const struct air_function *f, unsigned *or
 }
 
 static bool translate_body(struct air_ctx *c);
+static bool keep_return(struct air_ctx *c, const struct air_inst *in, nir_cursor at);
+static bool same_place(const struct air_ptr *a, const struct air_ptr *b);
 static void materialise_globals(struct air_ctx *c);
 static void run_static_initializers(struct air_ctx *c);
 
@@ -5709,6 +5712,23 @@ val_holds_ptr(const struct air_val *v)
    for (unsigned i = 0; i < v->num_elems; i++)
       if (val_holds_ptr(v->elems[i]))
          return true;
+   return false;
+}
+
+/* Does a value of this type hold a pointer? metal::texture2d and metal::sampler are structs of one. */
+static bool
+type_holds_ptr(const struct air_type *t)
+{
+   if (!t)
+      return false;
+   if (t->kind == AIR_TYPE_POINTER)
+      return true;
+   if (t->kind == AIR_TYPE_ARRAY)
+      return type_holds_ptr(t->elem);
+   if (t->kind == AIR_TYPE_STRUCT)
+      for (unsigned i = 0; i < t->num_members; i++)
+         if (type_holds_ptr(t->members[i]))
+            return true;
    return false;
 }
 
@@ -6207,6 +6227,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    nir_deref_instr **saved_ret_fields = c->ret_fields;
    unsigned saved_num_ret_fields = c->num_ret_fields;
    const struct air_type *saved_ret_type = c->ret_type;
+   struct air_in_place *saved_in_place = c->in_place;
    /* a constant of the caller is a def of the caller's impl, so the place
     * constants are built belongs to the function being translated, like the
     * values table above */
@@ -6231,6 +6252,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->b.impl->structured = false;
    c->const_cursor = nir_before_impl(c->b.impl);
    c->imp = specialised ? &imp : NULL;
+   c->in_place = NULL;
    c->ret_deref = NULL;
    c->ret_fields = NULL;
    c->num_ret_fields = 0;
@@ -6329,6 +6351,7 @@ translate_callee(struct air_ctx *c, const struct air_function *f,
    c->ret_fields = saved_ret_fields;
    c->num_ret_fields = saved_num_ret_fields;
    c->ret_type = saved_ret_type;
+   c->in_place = saved_in_place;
    c->imp = saved_imp;
    /* for the call being built; and a callee that took anything is this call site's alone,
     * so not one a later call with the same key may reuse */
@@ -6483,6 +6506,194 @@ air_call_table_function(struct air_ctx *c, const struct air_inst *in, const stru
    return air_call_function(c, in, f, f->base.name);
 }
 
+/* A `ret` of a body translated in place: its value, and where in its block a store of it may go. */
+static bool
+keep_return(struct air_ctx *c, const struct air_inst *in, nir_cursor at)
+{
+   struct air_in_place *p = c->in_place;
+   struct air_val *v = in->num_operands ? air_get(c, in->operands[0]) : NULL;
+   if (!v)
+      return c->error[0] ? false : air_error(c, "instruction: a return of nothing, from a "
+                                                "function that returns a struct");
+   p->values = reralloc(c->mem_ctx, p->values, struct air_val *, p->num + 1);
+   p->at = reralloc(c->mem_ctx, p->at, nir_cursor, p->num + 1);
+   p->values[p->num] = v;
+   p->at[p->num++] = at;
+   return true;
+}
+
+/* One value of those `n` returns bring to the merge, where the cursor is. Of one return it is
+ * that value: its block is the merge's only way in. Of several, a number goes through a register, as
+ * a phi's does, and a pointer has to name the same place in all of them, its offset in a register.
+ * A member no return filled is undefined, NULL here as in any aggregate. */
+static struct air_val *
+join_returns(struct air_ctx *c, struct air_val **v, const nir_cursor *at, unsigned n)
+{
+   struct air_val *first = NULL;
+   bool same = true;
+   for (unsigned i = 0; i < n; i++) {
+      if (!first)
+         first = v[i];
+      same &= v[i] == first;
+   }
+   if (!first || same)
+      return first;
+   for (unsigned i = 0; i < n; i++) {
+      if (v[i] && (v[i]->kind != first->kind || v[i]->num_elems != first->num_elems ||
+                   v[i]->kind == AIR_VAL_PTR_SELECT)) {
+         air_error(c, "instruction: a function returning a struct whose pointer is chosen at run "
+                      "time on one of several paths");
+         return NULL;
+      }
+   }
+
+   if (first->kind == AIR_VAL_AGG) {
+      struct air_val *agg = air_val_agg(c, first->num_elems);
+      struct air_val **member = rzalloc_array(c->mem_ctx, struct air_val *, n);
+      for (unsigned m = 0; m < first->num_elems && !c->error[0]; m++) {
+         for (unsigned i = 0; i < n; i++)
+            member[i] = v[i] ? v[i]->elems[m] : NULL;
+         agg->elems[m] = join_returns(c, member, at, n);
+      }
+      return agg;
+   }
+
+   nir_cursor merge = c->b.cursor;
+   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
+   if (first->kind == AIR_VAL_SSA) {
+      nir_def *reg = nir_decl_reg(&entry, first->def->num_components, first->def->bit_size, 0);
+      for (unsigned i = 0; i < n; i++) {
+         c->b.cursor = at[i];
+         if (v[i])
+            nir_store_reg(&c->b, v[i]->def, reg);
+      }
+      c->b.cursor = merge;
+      return air_val_ssa(c, nir_load_reg(&c->b, reg));
+   }
+
+   /* (an offset worked out on the one path that fills the member reaches the merge by a register too) */
+   const bool fixed = !first->ptr.offset || nir_src_is_const(nir_src_for_ssa(first->ptr.offset));
+   bool equal = true;
+   for (unsigned i = 0; i < n; i++) {
+      if (!v[i]) {
+         equal &= fixed;
+         continue;
+      }
+      if (!same_place(&v[i]->ptr, &first->ptr) || v[i]->ptr.index != first->ptr.index ||
+          v[i]->fn != first->fn) {
+         air_error(c, "instruction: a function returning a struct whose pointer names different "
+                      "places on different paths");
+         return NULL;
+      }
+      equal &= same_ptr(&v[i]->ptr, &first->ptr);
+   }
+   struct air_ptr ptr = first->ptr;
+   if (!equal) {
+      ptr.offset = nir_decl_reg(&entry, 1, 32, 0);
+      for (unsigned i = 0; i < n; i++) {
+         c->b.cursor = at[i];
+         if (v[i])
+            nir_store_reg(&c->b, v[i]->ptr.offset ? air_u32(&c->b, v[i]->ptr.offset)
+                                                  : nir_imm_int(&c->b, 0), ptr.offset);
+      }
+      c->b.cursor = merge;
+      ptr.offset = nir_load_reg(&c->b, ptr.offset);
+   } else if (ptr.offset && nir_src_is_const(nir_src_for_ssa(ptr.offset))) {
+      /* equal constants may each be in the block that returns them: built again here */
+      ptr.offset = nir_imm_intN_t(&c->b, nir_src_as_uint(nir_src_for_ssa(ptr.offset)),
+                                  ptr.offset->bit_size);
+   }
+   struct air_val *joined = air_val_ptr(c, ptr);
+   joined->fn = first->fn;
+   return joined;
+}
+
+/* A call of a function whose result has a POINTER in it, translated where the call stands.
+ *
+ * A pointer is what this translator resolves while it translates -- a texture, a sampler, a place
+ * in a buffer -- and no number that an out-parameter of a nir_function could carry: such a member
+ * came back undefined, and the first use of it was refused. CoreImage's stitcher makes every kernel
+ * that samples its input out of such a function: _ci_sampler_builder puts the texture, the sampler
+ * and a pointer to their transform into a coreimage::Sampler_h, by value, and hands it to the
+ * kernel's own function. In the caller's own impl the members are the values they are, whatever they
+ * hold, and nothing has to be passed.
+ *
+ * The body's blocks go between the call's block and a merge where translation carries on, as those
+ * of a split do; the tables keyed on the function's own objects are its own, as in translate_callee.
+ */
+static bool
+call_in_place(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
+              struct air_val **argv)
+{
+   if (f->is_declaration) {
+      struct air_link_saved saved;
+      const struct air_function *g = link_visible(c, f, &saved);
+      if (g) {
+         bool ok = g->num_args == f->num_args
+                      ? call_in_place(c, in, g, argv)
+                      : air_error(c, "intrinsic: a call of a linked function with %u arguments, "
+                                     "wanting %u", f->num_args, g->num_args);
+         unlink_visible(c, &saved);
+         return ok;
+      }
+      if (c->error[0])
+         return false;
+   }
+   if (f->is_declaration || !f->num_blocks)
+      return air_error(c, "intrinsic: a call of %s, which the module only declares",
+                       f->base.name ? f->base.name : "a function");
+   /* Metal has no recursion, but a module is an application's */
+   for (const struct air_in_place *p = c->in_place; p; p = p->outer)
+      if (p->fn == f)
+         return air_error(c, "intrinsic: a call of %s inside itself",
+                          f->base.name ? f->base.name : "a function");
+
+   struct air_in_place here = {
+      .outer = c->in_place,
+      .fn = f,
+      .entry = air_new_block(c),
+      .merge = air_new_block(c),
+   };
+   const struct air_function *saved_fn = c->fn;
+   struct hash_table *sv = c->values, *sb = c->blocks, *sp = c->phi_cursors, *sr = c->phi_regs;
+
+   nir_goto(&c->b, here.entry);
+   c->b.cursor = nir_after_block(here.entry);
+   c->fn = f;
+   c->values = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->blocks = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->phi_cursors = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->phi_regs = _mesa_pointer_hash_table_create(c->mem_ctx);
+   c->in_place = &here;
+
+   materialise_globals(c);
+   if (c->link_init) {
+      c->link_init = false;
+      run_static_initializers(c);
+   }
+   for (unsigned i = 0; i < f->num_args; i++)
+      air_set(c, &f->args[i], argv[i]);
+   bool ok = !c->error[0] && translate_body(c);
+
+   c->fn = saved_fn;
+   c->values = sv;
+   c->blocks = sb;
+   c->phi_cursors = sp;
+   c->phi_regs = sr;
+   c->in_place = here.outer;
+   if (!ok)
+      return false;
+   if (!here.num)
+      return air_error(c, "intrinsic: a call of %s, which never returns",
+                       f->base.name ? f->base.name : "a function");
+   c->b.cursor = nir_after_block(here.merge);
+   struct air_val *v = join_returns(c, here.values, here.at, here.num);
+   if (c->error[0])
+      return false;
+   air_set(c, &in->base, v);
+   return true;
+}
+
 static bool
 air_call_function(struct air_ctx *c, const struct air_inst *in, const struct air_function *f,
                   const char *name)
@@ -6504,6 +6715,9 @@ air_call_function(struct air_ctx *c, const struct air_inst *in, const struct air
    const struct air_type *rt = f->fn_type->elem;   /* FUNCTION: the return type */
    bool has_ret = rt && rt->kind != AIR_TYPE_VOID;
    bool ret_struct = has_ret && (rt->kind == AIR_TYPE_STRUCT || ret_array_of_numbers(rt));
+
+   if (type_is_value_aggregate(rt) && type_holds_ptr(rt) && !visible_unlinked(c, f))
+      return call_in_place(c, in, f, argv);
 
    nir_variable *tmp = NULL;
    /* One local per member for a struct return, in the member order
@@ -7093,7 +7307,8 @@ translate_body(struct air_ctx *c)
    /* NIR's first block is the function's first; the rest are made as they
     * are reached, and nir_lower_goto_ifs puts them in order afterwards
     */
-   _mesa_hash_table_insert(c->blocks, &f->blocks[0], nir_start_block(c->b.impl));
+   _mesa_hash_table_insert(c->blocks, &f->blocks[0],
+                           c->in_place ? c->in_place->entry : nir_start_block(c->b.impl));
 
    unsigned *order = rzalloc_array(c->mem_ctx, unsigned, MAX2(f->num_blocks, 1));
    unsigned num_order = reverse_post_order(c, f, order);
@@ -7178,6 +7393,13 @@ translate_body(struct air_ctx *c)
       const struct air_inst *term = blk->insts[blk->num_insts - 1];
       switch (term->op) {
       case AIR_OP_RET:
+         if (c->in_place) {
+            /* back to the call, which this body stands in the place of (call_in_place) */
+            if (!keep_return(c, term, at_end))
+               return false;
+            nir_goto(&c->b, c->in_place->merge);
+            break;
+         }
          if (!emit_return(c, term))
             return false;
          nir_goto(&c->b, c->b.impl->end_block);

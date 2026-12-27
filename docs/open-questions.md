@@ -2331,6 +2331,13 @@ history; it is how the next agent knows what was already tried.
   second word was another thread's. Mesa patch 0026 keeps the switch out. The icons composed anew did not share the cause:
   they had two of their own, strips that were not cut at an index of all ones and a surface whose caches the kernel did
   not maintain (patch 0226); they are right since `m27-hw-161`.
+- **Q190 — why have most icons of System Settings a colour and no symbol?** Answered (2026-12-27), seen right on the board
+  (`m27-ssd-07`). At 52 pixels and under, CoreUI draws the symbol twice as large and CoreImage scales it down by two compute kernels. Its stitcher builds them on a function
+  that returns by value a struct with a texture, a sampler and a pointer; our translator returned the numbers of a struct and left its pointers undefined, so the pipeline was
+  refused, without a line in the log, and CoreImage gave an empty picture. Such a call is now translated in its place (`call_in_place`, `tools/gpu/air/air_to_nir.c`;
+  `tests/test_air_returned_pointers.py`, `tests/test_metal_coreimage.py`), and a refused compute pipeline is printed. At least 24 of CoreImage's kernels were refused so; none is now.
+  Not explained: on the board the symbols of several layers (`gear.badge`) were right before. **Open beside it:** RenderBox samples texels of new textures that nothing wrote,
+  which may leave a dark band in an icon; 11 of CoreImage's filters differ from a Mac's (softpipe); `CIDepthBlurEffect` crashes on our device.
 
 ## Bluetooth on the macOS 27 route (2026-12-24)
 

@@ -1,0 +1,67 @@
+From 9ba1b73a92d6ce166b73abb33f219ba42b547eb7 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 27 Dec 2026 14:29:24 -0400
+Subject: [PATCH] bsd, osfmk: any application may have its work interval (macOS
+ route)
+
+work_interval_ctl(2) of the published source asks for PRIV_WORK_INTERVAL whatever the type of the interval.
+The kernel of macOS 27.2.1 does what <sys/work_interval.h> says instead: a CA_CLIENT interval needs no
+privilege, and WORK_INTERVAL_FLAG_UNRESTRICTED skips the check for grouped intervals of three types. AppKit
+creates a CA_CLIENT interval in every application at the first live scroll, and aborts the application when
+it is refused: System Settings and the Finder died so on the board on 2026-12-27. And a program that is not
+an application gets macOS's branch, an interval that does nothing, instead of an error. The answers are those
+of a Mac of macOS 27.0.1, compared under QEMU and on the board: tests/guest/work_interval_guest.c.
+---
+ bsd/kern/sys_work_interval.c | 22 +++++++++++++++++++++-
+ osfmk/kern/work_interval.c   |  2 +-
+ 2 files changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index b544bf3..b7602fa 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -68,7 +68,27 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 			return error;
+ 		}
+ 
+-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
++		/*
++		 * Darwin on the Pi: the published source asks for the privilege whatever
++		 * the type.  The kernel of macOS 27.2.1 does what <sys/work_interval.h>
++		 * says instead: a CA_CLIENT interval needs none (AppKit creates one in any
++		 * application, and aborts it on EPERM: System Settings died while
++		 * scrolling), and WORK_INTERVAL_FLAG_UNRESTRICTED skips the check for
++		 * grouped intervals of the types DEFAULT, COREAUDIO and CA_CLIENT.
++		 */
++		const uint32_t create_type = create_params.wicp_create_flags & WORK_INTERVAL_TYPE_MASK;
++
++		if (create_params.wicp_create_flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
++			if (!(create_params.wicp_create_flags & WORK_INTERVAL_FLAG_GROUP)) {
++				return EINVAL;
++			}
++			if (create_type != WORK_INTERVAL_TYPE_DEFAULT &&
++			    create_type != WORK_INTERVAL_TYPE_COREAUDIO &&
++			    create_type != WORK_INTERVAL_TYPE_CA_CLIENT) {
++				return EINVAL;
++			}
++		} else if (create_type != WORK_INTERVAL_TYPE_CA_CLIENT &&
++		    (error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
+ 			return error;
+ 		}
+ 
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index 3829f5f..caef317 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -1125,7 +1125,7 @@ kern_work_interval_create(thread_t thread,
+ 			return KERN_FAILURE;
+ 		}
+ 		if (!task_is_app(creating_task)) {
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 			/*
+ 			 * Soft-fail the case of a non-app pretending to be an
+ 			 * app, by allowing it to press the buttons, but they're
+-- 
+2.52.0
+

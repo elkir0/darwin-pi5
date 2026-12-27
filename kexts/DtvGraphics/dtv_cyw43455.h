@@ -5,9 +5,12 @@
  * firmware, NVRAM and CLM blob, and scans the 2.4 and 5 GHz bands, passively, every 30 s at
  * most while it is in no network; the results are kept in a table.  On request it joins a
  * WPA2-PSK network of that table: the handshakes are dtv_wpa2.c's, the keys go to the
- * firmware, which encrypts, and data frames pass only while they are set.  When macOS drives the
+ * firmware, which encrypts, and data frames pass only while they are set.  A WPA3 network (SAE) is
+ * joined when the firmware has SAE and a supplicant of its own: it is given the password, and does
+ * all of it, the keys and the protection of management frames included.  When macOS drives the
  * station (managed), the core does what it is asked and nothing by itself.  It is given the
- * 32-byte PMK, never a passphrase, and logs neither it nor a network's name.  Under that are the
+ * 32-byte PMK of a WPA2 network and the password of a WPA3 one, keeps them no longer than the
+ * network, and logs neither them nor a network's name.  Under that are the
  * SDPCM layer (headers, sequence numbers, credits, glomming), the CDC layer (the ioctl and iovar
  * exchanges) and the firmware's events, all tested over the fake device of
  * tests/cyw43455_host.c.
@@ -38,7 +41,11 @@
  *   L/   Linux raspberrypi/linux rpi-6.18.y, GPL-2.0, read for how the hardware behaves and
  *        never copied: drivers/net/wireless/broadcom/brcm80211/brcmfmac/ (bcmsdh.c, chip.c,
  *        common.c, fweh.h, fwil_types.h, sdio.c), drivers/mmc/host/sdhci-brcmstb.c,
- *        include/linux/mmc/sdio.h.
+ *        include/linux/mmc/sdio.h.  And cfg80211.c, feature.c and brcmu_wifi.h of the same driver,
+ *        for the names, the layouts and the values of what it calls « SAE offload »: those marked
+ *        L/ (memory) were written down from memory, with no copy at hand, and no board said yet
+ *        that they are right.
+ *   FW/  The strings of the firmware 7.45.234 that the bench loads (its image, read as bytes).
  *   DTS  bcm2712.dtsi, bcm2712-ds.dtsi, bcm2712-rpi-5-b.dts of the same tree
  *        (third_party/refs/linux-rpi-f8b81668).
  *   SD/  SD Host Controller Simplified Specification 3.00 and the SDIO specification's
@@ -322,6 +329,22 @@ extern "C" {
 #define DTV_CYW_EVENT_LINK 16u		/* the link went up or down (flags bit 0: up) */
 #define DTV_CYW_EVENT_PSK_SUP 46u	/* the firmware's own supplicant (absent in 7.45.265) */
 
+/* What the events of an SAE join say.  The statuses are the firmware's (L/fweh.h BRCMF_E_STATUS_*;
+ * memory).  When the status of AUTH or ASSOC is « failed », its reason is the status code that the
+ * access point answered (IEEE 802.11-2020 Table 9-50). */
+#define DTV_CYW_EVENT_STATUS_FAILED 1u
+#define DTV_CYW_EVENT_STATUS_TIMEOUT 2u /* the access point did not answer */
+#define DTV_CYW_EVENT_STATUS_NO_ACK 5u	/* it does not even acknowledge */
+#define DTV_CYW_DOT11_UNSPECIFIED 1u	/* « unspecified failure » */
+#define DTV_CYW_DOT11_CHALLENGE 15u	/* « challenge failure »: the SAE confirm does not check */
+/* PSK_SUP's status is the state of the firmware's supplicant (L/fweh.h BRCMF_E_STATUS_FWSUP_*,
+ * memory; M/wifi_bcm43455.cpp has the 6 too), its reason why it stopped (BRCMF_E_REASON_FWSUP_*). */
+#define DTV_CYW_SUP_KEYED 6u	       /* every key is set */
+#define DTV_CYW_SUP_TIMEOUT 7u
+#define DTV_CYW_SUP_REASON_RSN 7u      /* M3's RSN element is not the beacon's */
+#define DTV_CYW_SUP_REASON_DEAUTH 14u  /* the access point ended it */
+#define DTV_CYW_SUP_REASON_TIMEOUT 15u /* a message of the handshake did not come */
+
 /* ---- The station: the join request (M/cyw43455_station.hpp pack_station_join, 70 bytes) ----- */
 #define DTV_CYW_JOIN_BYTES 70u
 #define DTV_CYW_JOIN_SSID_LEN_OFF 0u	/* le32: the SSID's length */
@@ -366,6 +389,24 @@ extern "C" {
 #define DTV_CYW_AUTH_OPEN 0u		/* auth = 0: open system authentication */
 #define DTV_CYW_MFP_NONE 0u		/* mfp = 0: no protected management frames */
 
+/* The same for WPA3, done by the firmware (L/cfg80211.c, brcmu_wifi.h; memory), and what tells
+ * whether it can: the words of its "cap" (L/feature.c; FW/ has "mfp " and "sae " among them, and no
+ * "idsup "), else whether it knows the iovars that go with them. */
+#define DTV_CYW_CAP_BYTES 768u		/* L: MAX_CAPS_BUFFER_SIZE */
+#define DTV_CYW_STATUS_UNSUPPORTED 0xffffffe9u /* -23: a name that the firmware does not know */
+#define DTV_CYW_AUTH_SAE 3u		/* auth = 3: SAE */
+#define DTV_CYW_MFP_CAPABLE 1u
+#define DTV_CYW_MFP_REQUIRED 2u
+#define DTV_CYW_WPA_AUTH_SAE 0x40000u	/* wpa_auth: L WPA3_AUTH_SAE_PSK */
+#define DTV_CYW_SAE_PASSWORD_BYTES 130u /* sae_password: the length on 16 bits, then 128 bytes */
+/* WLC_SET_WSEC_PMK, by which Apple's driver gives it (read in 26B131): the length and the flags on 16
+ * bits each, then 64 bytes. */
+#define DTV_CYW_WSEC_PMK_BYTES 68u
+#define DTV_CYW_WSEC_PMK_PASSPHRASE 1u	/* the flag: these are characters, not a key */
+#define DTV_CYW_PASSWORD_MIN 8u		/* what we take: as long as a WPA2 passphrase */
+#define DTV_CYW_PASSWORD_MAX 63u
+#define DTV_CYW_SAE_RSN_MAX 28u		/* our RSN element, the group's management cipher named */
+
 /* The EAPOL ethertype, for the controlled port (IEEE 802.1X-2020). */
 #define DTV_CYW_ETH_TYPE_EAPOL 0x888eu
 
@@ -386,15 +427,18 @@ enum dtv_cyw43455_refusal {
 	DTV_CYW_REFUSED_OPEN = 2,	  /* an open network */
 	DTV_CYW_REFUSED_WEP = 3,	  /* a WEP network */
 	DTV_CYW_REFUSED_TKIP = 4,	  /* TKIP, for us or for the group */
-	DTV_CYW_REFUSED_WPA3 = 5,	  /* no WPA2-PSK, or protected management frames required */
+	DTV_CYW_REFUSED_WPA3 = 5,	  /* no WPA2-PSK, or protected management frames required, and
+					   * no WPA3 either: the firmware has none, or no password */
 	DTV_CYW_REFUSED_NO_ENTROPY = 6,	  /* the random source failed */
 	DTV_CYW_REFUSED_FIRMWARE = 7,	  /* the firmware refused a command */
 	DTV_CYW_REFUSED_TIMEOUT = 8,	  /* no association, or no first message of the handshake */
 	DTV_CYW_REFUSED_DEAUTH = 9,	  /* the access point ended the link */
-	DTV_CYW_REFUSED_MIC = 10,	  /* our M2 was not accepted: a wrong passphrase, most often */
+	DTV_CYW_REFUSED_MIC = 10,	  /* our M2 was not accepted: a wrong passphrase, most often;
+					   * in WPA3, the access point refused our proof of it */
 	DTV_CYW_REFUSED_RSN_MISMATCH = 11, /* M3's RSN element is not the beacon's: a downgrade */
 	DTV_CYW_REFUSED_ASSOCIATION = 12,  /* the access point did not associate us */
 	DTV_CYW_REFUSED_CARD = 13,	   /* the card stopped answering, or its firmware halted */
+	DTV_CYW_REFUSED_NO_KEY = 14,	   /* a WPA2 network, and a password alone came, no PMK */
 };
 
 /* The escan request: version 1 is 72 bytes, version 2 is 80 (M/cyw43455_scan.hpp). */
@@ -638,12 +682,14 @@ struct dtv_cyw43455_link {
 	uint32_t scan_status;	/* of the last scan that ended: 0, the firmware's, or ~0 (timed out) */
 	uint16_t end_reason;	/* the 802.11 reason of the last link's end, 0: none came */
 	bool end_deauth;	/* it was a deauthentication, not a disassociation */
+	uint16_t end_status;	/* the 802.11 status that refused the join, 0: none came */
 	bool radio_on;		/* dtv_cyw43455_power */
 	uint32_t countries;	/* how many times the country was changed */
 	uint8_t address[6];	/* the station's address in use */
 	int16_t rssi_now, noise_now; /* dBm, read every 5 s while the link is up; 0: not known */
 	uint32_t rate_mbps, nrate;   /* the firmware's words, read at the same time; 0: not known */
 	uint16_t chanspec_now;	     /* the channel in use, as wide as both sides agreed; 0: not known */
+	bool sae;		     /* joining or joined by WPA3 (SAE), not WPA2 */
 };
 
 #define DTV_CYW_SCAN_CHANNELS 64u /* of dtv_cyw43455_scan_channels */
@@ -658,6 +704,16 @@ struct dtv_cyw43455_target {
 struct dtv_cyw43455_name {
 	uint8_t len; /* 0: any network */
 	uint8_t bytes[DTV_CYW_SSID_MAX];
+};
+
+/* What a network is joined with: a PMK, a password, or both.  The caller wipes its own copies. */
+struct dtv_cyw43455_secret {
+	const uint8_t *pmk;	 /* DTV_WPA2_PMK_BYTES, for WPA2; NULL: none */
+	const uint8_t *password; /* for WPA3 (SAE); NULL: none */
+	uint32_t password_len;	 /* DTV_CYW_PASSWORD_MIN to DTV_CYW_PASSWORD_MAX */
+	bool sae;		 /* WPA3 is wished; without it the password is not looked at */
+	bool frames_required;	 /* and with it protected management frames, not only when the access
+				  * point requires them */
 };
 
 /* Statistics, for one line a boot and the decades. */
@@ -749,6 +805,10 @@ struct dtv_cyw43455 {
 	uint8_t restarts;    /* how often in a row the card was started again */
 	uint64_t started_us; /* when its firmware last came up */
 	uint32_t firmware_status;
+	bool has_sae; /* the firmware does SAE and the handshakes: read once, as it comes up */
+	/* what it was told of them, and forgets with its power */
+	bool firmware_supplicant;  /* sup_wpa is 1 */
+	uint32_t firmware_password; /* the command that gave it a password, 0: it holds none */
 	/* the scan */
 	uint16_t scan_id;
 	uint8_t scan_generation;
@@ -796,12 +856,16 @@ struct dtv_cyw43455 {
 	uint8_t join_ssid[DTV_CYW_SSID_MAX];
 	uint8_t join_ssid_len;
 	uint8_t join_pmk[DTV_WPA2_PMK_BYTES];
+	bool join_has_pmk;
+	uint8_t join_password[DTV_CYW_PASSWORD_MAX];
+	uint8_t join_password_len; /* 0: none, WPA2 alone */
+	bool join_frames_required;
 	uint8_t join_bssid[6];
 	uint8_t join_channel;
 	int16_t join_rssi;
 	struct dtv_cyw43455_target join_targets[DTV_CYW_TARGET_MAX];
 	uint8_t join_target_count; /* 0: any access point of that name */
-	uint16_t end_reason;
+	uint16_t end_reason, end_status;
 	bool end_deauth;
 	/* the level and the rate of the link (managed): one is read a pass, all of them every 5 s */
 	uint8_t levels_step; /* the next to read, 0: none is under way */
@@ -826,6 +890,12 @@ struct dtv_cyw43455 {
 	bool pairwise_key;  /* slot 0 is set */
 	uint8_t group_keys; /* bit n: slot n is set, 1 to 3 */
 	uint32_t eapol_ignored; /* EAPOL frames ignored by the supplicant (M/0f63300) */
+	/* the association by SAE: the firmware has the handshakes and the keys, and says so */
+	bool sae;	/* this one is */
+	bool sae_keyed; /* the firmware's supplicant set the keys */
+	enum dtv_cyw43455_refusal sae_failure; /* what AUTH and ASSOC said of this join's failure */
+	uint8_t sae_rsn[DTV_CYW_SAE_RSN_MAX];  /* our RSN element */
+	uint8_t sae_rsn_len;
 	/* what the card brought, kept by the receive path for service(); the counts run free */
 	struct dtv_cyw43455_inbox {
 		uint16_t len; /* an EAPOL frame's length; 0: an event */
@@ -841,6 +911,10 @@ struct dtv_cyw43455 {
 	uint8_t request_ssid[DTV_CYW_SSID_MAX];
 	uint8_t request_ssid_len;
 	uint8_t request_pmk[DTV_WPA2_PMK_BYTES];
+	bool request_has_pmk;
+	uint8_t request_password[DTV_CYW_PASSWORD_MAX];
+	uint8_t request_password_len;
+	bool request_frames_required;
 	struct dtv_cyw43455_target request_targets[DTV_CYW_TARGET_MAX];
 	uint8_t request_target_count;
 	uint16_t request_chanspecs[DTV_CYW_SCAN_CHANNELS];
@@ -949,10 +1023,14 @@ int dtv_cyw43455_stop(struct dtv_cyw43455 *w);
  * the core's thread.
  */
 
-/* Joins a network by its name with the 32-byte PMK (the caller wipes its own copy).  It leaves
- * the network it was in.  How it ended is in dtv_cyw43455_link_state. */
+/* Joins a WPA2 network by its name with the 32-byte PMK (the caller wipes its own copy).  It
+ * leaves the network it was in.  How it ended is in dtv_cyw43455_link_state. */
 int dtv_cyw43455_join(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8_t ssid_len,
 		      const uint8_t pmk[DTV_WPA2_PMK_BYTES]);
+
+/* Whether the firmware joins WPA3 networks by itself: SAE, protected management frames and a
+ * supplicant, all three.  Known once dtv_cyw43455_download is over. */
+bool dtv_cyw43455_has_sae(const struct dtv_cyw43455 *w);
 
 /* Leaves the network, and forgets it. */
 int dtv_cyw43455_leave(struct dtv_cyw43455 *w);
@@ -987,6 +1065,13 @@ int dtv_cyw43455_join_targets(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8
 			      const uint8_t pmk[DTV_WPA2_PMK_BYTES],
 			      const struct dtv_cyw43455_target *targets, uint32_t count);
 
+/* The same with a password beside the PMK or in its place.  Each access point is joined by WPA3 when
+ * it takes it, the firmware has it and it is wished; else by WPA2 when it takes that and there is a
+ * PMK; else it is refused.  EINVAL for a password of another length than those above. */
+int dtv_cyw43455_join_secret(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8_t ssid_len,
+			     const struct dtv_cyw43455_secret *secret,
+			     const struct dtv_cyw43455_target *targets, uint32_t count);
+
 /* The radio on or off (off ends the link and the scan), the country (two capital letters), the
  * station's address (a private one of macOS's, or the card's own again; unicast): each has a place
  * of its own and the last asked wins.  The country and the address wait until no network is being
@@ -1008,8 +1093,8 @@ int dtv_cyw43455_read_channel_info(struct dtv_cyw43455 *w, uint16_t chanspec, ui
  * that hides its name is shown by it.  Never logged. */
 const uint8_t *dtv_cyw43455_network_name(const struct dtv_cyw43455 *w, uint32_t *length);
 
-/* The RSN element that we associate with, for who shows it. */
-const uint8_t *dtv_cyw43455_rsn_element(uint32_t *length);
+/* The RSN element that we associate with, for who shows it: WPA2's but in a WPA3 association. */
+const uint8_t *dtv_cyw43455_rsn_element(const struct dtv_cyw43455 *w, uint32_t *length);
 
 #if defined(__cplusplus)
 }

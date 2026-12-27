@@ -153,7 +153,7 @@ def build_reference(out: Path, shaders: Path) -> Runner:
     return Runner(program, shaders, {}, reference=True)
 
 
-def build_program(out: Path, source: Path) -> Path:
+def build_program(out: Path, source: Path, *more_frameworks: str) -> Path:
     """`source`, which includes DtvMetalDevice.m, and the plug-in's other files, as
     tests/test_metal_device.py builds them; TEST_AIR_LIBRARY names the compiler library."""
     metal = ["xcrun", "--sdk", "macosx", "metal"]
@@ -165,7 +165,7 @@ def build_program(out: Path, source: Path) -> Path:
             f"static const unsigned char {name}_air[] = {{{', '.join(map(str, data))}}};\n"
             f"static const unsigned int {name}_air_len = {len(data)}u;\n"
         )
-    frameworks = ("CoreFoundation", "Foundation", "IOKit", "IOSurface", "Metal")
+    frameworks = ("CoreFoundation", "Foundation", "IOKit", "IOSurface", "Metal", *more_frameworks)
     sources = ("drawable", "stitchable", "glcoreir", "gldrawable", "DtvMetalReflection")
     command(
         *("xcrun", "--sdk", "macosx", "clang", "-fno-objc-arc", "-O1", "-g"),

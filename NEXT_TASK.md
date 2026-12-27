@@ -14,7 +14,7 @@
 > 9. Still open from before: a real television for the sound and for the Underscan slider, HiDPI modes and the list in System Settings by hand.
 >
 > A group of more than 256 threads is refused by our driver, which says so (`maxTotalThreadsPerThreadgroup` = 256); Apple's GPUs, Pectin and Malum take 1,024.
-> 10. **The installer, before it is given to others** (`docs/installer-factory.md`, its list): a whole run from a restore image, with a kit that was unpacked elsewhere; the login window without the automatic login; three more starts and an evening of use; a second person; WPA3 (SAE); what the screen says while macOS shuts down, so that nobody unplugs the drive too soon.
+> 10. **The installer, before it is given to others** (`docs/installer-factory.md`, its list): a whole run from a restore image, with a kit that was unpacked elsewhere; the login window without the automatic login; three more starts and an evening of use; a second person; a real `update` command, from what brought `u96` and `u97` to the disk (`m27-ssd-07`); what the screen says while macOS shuts down, so that nobody unplugs the drive too soon.
 >
 > Done on 2026-12-27: the first starts of a board from a disk of the installer, macOS's Wi-Fi menu, a USB disk that goes away stays away (`m27-ssd-01` to `m27-ssd-06`).
 >

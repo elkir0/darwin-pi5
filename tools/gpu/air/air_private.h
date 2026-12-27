@@ -255,6 +255,18 @@ struct air_ctx {
    unsigned num_ret_fields;
    const struct air_type *ret_type;   /* the struct the leaves above are the numbers of */
 
+   /* The callee whose body is being translated in the place of its call (call_in_place), or NULL:
+    * the blocks it starts at and returns to, and what each `ret` met returns, with where in its
+    * block a store of it may go. `outer` is the one its own call is in. */
+   struct air_in_place {
+      struct air_in_place *outer;
+      const struct air_function *fn;
+      nir_block *entry, *merge;
+      struct air_val **values;
+      nir_cursor *at;
+      unsigned num;
+   } *in_place;
+
    /* What each module global resolves to, decided once (plan_globals) and
     * turned into a value in whichever function needs it (materialise_globals).
     * The two are separate because the deciding half has side effects that must

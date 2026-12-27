@@ -19,6 +19,11 @@ asserts it, two million register accesses without a delay (a busy loop), and the
 network's name in a log line.  Every check prints one line on failure; the last line is
 "N checks, F failed".
 
+WPA3 is the firmware's own work, so the fake plays that firmware (7.45.234's words) or one without
+it (7.45.265's), and an access point that judges the password.  Each join finds the settings of its
+kind, checked at the fake: a WPA2 one is compared command by command with what the core sent before
+it knew of SAE.  The password is looked for in the core's state, its buffers and the log.
+
 Nothing proprietary enters the tests: the firmware, the NVRAM and the CLM the fake serves are
 bytes of its own.
 """
@@ -95,6 +100,12 @@ EXPECTED_CASES = [
     "== macOS: the card stops at any command, and is started again",
     "== macOS: requests in any order",
     "== macOS: requests from another thread",
+    "== WPA3 by the firmware: whether it can",
+    "== WPA3 by the firmware: a join, a leave, WPA2 after it",
+    "== WPA3 by the firmware: WPA3 or WPA2, and which network",
+    "== WPA3 by the firmware: the joins that fail",
+    "== WPA3 by the firmware: a link lost, a card started again",
+    "== WPA3 by the firmware: the password",
 ]
 
 # A boot's worth of the core under ASan: well under this on the host.  A core with an unbounded

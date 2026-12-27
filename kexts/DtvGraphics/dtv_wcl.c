@@ -40,6 +40,23 @@
 #define WCL_JOIN_CAND_FIRST_OFF 0x218u
 #define WCL_JOIN_CAND_STRIDE 18u
 #define WCL_JOIN_IE_MAX (WCL_JOIN_CAND_COUNT_OFF - WCL_JOIN_IE_FIRST_OFF)
+/* Read in 26B131.  The secret: its length, its cipher, its bytes.  Behind the elements, which are
+ * macOS's one RSN element: what the network takes, and the PMK of a passphrase. */
+#define WCL_JOIN_AUTH_OFF 0x14u
+#define WCL_JOIN_KEY_LEN_OFF 0x44u
+#define WCL_JOIN_KEY_CIPHER_OFF 0x48u
+#define WCL_JOIN_KEY_OFF 0x50u
+#define WCL_JOIN_TAKES_OFF 0x1e0u
+#define WCL_JOIN_PMK_LEN_OFF 0x1f0u
+#define WCL_JOIN_PMK_OFF 0x1f4u
+#define WCL_JOIN_TAKES_MIXED 0x02u /* 0x0b for WPA3 and WPA2, 0x0c for WPA3 alone */
+#define WCL_CIPHER_PMK 6u
+#define WCL_CIPHER_PASSWORD 10u
+#define WCL_PMK_BYTES 32u
+/* The authentications that begin from a pre-shared key: WPA, WPA2, with fast transition, with SHA-256.
+ * 0x80 is 802.1X with fast transition and 0x100 is WPS: not among them. */
+#define WCL_AUTH_ANY_PSK (0x2u | 0x8u | 0x10u | 0x400u)
+#define WCL_AUTH_SAE 0x1000u /* 0x2000: with fast transition, which the card does not do */
 
 #define WCL_KEY_MAX_LEN 64u
 #define WCL_RSN_IE_MAX 257u
@@ -162,7 +179,7 @@ static uint16_t wcl_wide_flag(uint32_t chanspec)
 
 /* ---- Card capabilities and driver availability ---------------------------------------------- */
 
-void dtv_wcl_card_capabilities(uint8_t out[DTV_WCL_CARD_CAPS_BYTES])
+void dtv_wcl_card_capabilities(uint8_t out[DTV_WCL_CARD_CAPS_BYTES], bool wpa3)
 {
 	if (!out) {
 		return;
@@ -176,6 +193,10 @@ void dtv_wcl_card_capabilities(uint8_t out[DTV_WCL_CARD_CAPS_BYTES])
 	out[9] = 0x40u;
 	out[12] = 0x01u;
 	out[13] = 0x02u;
+	if (wpa3) {
+		out[10] |= 0x10u; /* number 52: protected management frames */
+		out[13] |= 0x08u; /* number 75: SAE */
+	}
 }
 
 void dtv_wcl_available(uint8_t out[DTV_WCL_AVAILABLE_BYTES], bool available, uint32_t reason)
@@ -677,8 +698,9 @@ static bool wcl_sae_suite(const uint8_t *suite)
 /* The key managements of an RSN element, its two first bytes included. */
 struct wcl_akms {
 	uint32_t list, count; /* where the suites are in the element */
-	bool psk, sae;	      /* 00-0F-AC:2, the only one the core joins with; any SAE */
-	bool frames_required; /* protected management frames, which the core does not have */
+	bool psk, sae;	      /* 00-0F-AC:2, by which the core joins; any SAE */
+	bool plain_sae;	      /* 00-0F-AC:8, the only one that the firmware does, if it does any */
+	bool frames_required; /* protected management frames, which the core has in WPA3 alone */
 };
 
 static bool wcl_akms_of(const uint8_t *ie, struct wcl_akms *out)
@@ -686,7 +708,7 @@ static bool wcl_akms_of(const uint8_t *ie, struct wcl_akms *out)
 	uint32_t len = 2u + (uint32_t)ie[1], at = 8u, count;
 
 	out->list = out->count = 0u;
-	out->psk = out->sae = out->frames_required = false;
+	out->psk = out->sae = out->plain_sae = out->frames_required = false;
 	if (len < at + 2u || wcl_load_le16(ie + 2) != 1u) {
 		return false;
 	}
@@ -708,6 +730,7 @@ static bool wcl_akms_of(const uint8_t *ie, struct wcl_akms *out)
 		const uint8_t *suite = ie + out->list + i * 4u;
 
 		out->sae = out->sae || wcl_sae_suite(suite);
+		out->plain_sae = out->plain_sae || (wcl_sae_suite(suite) && suite[3] == 8u);
 		out->psk = out->psk || (suite[0] == 0x00u && suite[1] == 0x0fu &&
 					suite[2] == 0xacu && suite[3] == 2u);
 	}
@@ -716,7 +739,7 @@ static bool wcl_akms_of(const uint8_t *ie, struct wcl_akms *out)
 	return true;
 }
 
-bool dtv_wcl_wpa3_alone(const uint8_t *ies, uint32_t ies_len)
+bool dtv_wcl_wpa3_alone(const uint8_t *ies, uint32_t ies_len, bool wpa3)
 {
 	struct wcl_akms akms;
 
@@ -725,11 +748,66 @@ bool dtv_wcl_wpa3_alone(const uint8_t *ies, uint32_t ies_len)
 	}
 	for (uint32_t pos = 0u; pos < ies_len; pos += 2u + (uint32_t)ies[pos + 1u]) {
 		if (ies[pos] == 48u) {
-			return wcl_akms_of(ies + pos, &akms) &&
-			       (akms.sae || akms.psk) && (!akms.psk || akms.frames_required);
+			return wcl_akms_of(ies + pos, &akms) && (akms.sae || akms.psk) &&
+			       (!akms.psk || akms.frames_required) && !(wpa3 && akms.plain_sae);
 		}
 	}
 	return false;
+}
+
+bool dtv_wcl_takes_wpa2(const uint8_t *ies, uint32_t ies_len)
+{
+	struct wcl_akms akms;
+
+	if (!ies || !wcl_valid_ies(ies, ies_len)) {
+		return false;
+	}
+	for (uint32_t pos = 0u; pos < ies_len; pos += 2u + (uint32_t)ies[pos + 1u]) {
+		if (ies[pos] == 48u) {
+			return wcl_akms_of(ies + pos, &akms) && akms.psk && !akms.frames_required;
+		}
+	}
+	return false;
+}
+
+static bool wcl_sae_named(const struct dtv_wcl_sae_tries *tries, const uint8_t *ssid,
+			  uint32_t ssid_len)
+{
+	return ssid_len != 0u && ssid_len == tries->ssid_len &&
+	       wcl_same(tries->ssid, ssid, ssid_len);
+}
+
+void dtv_wcl_sae_asked(struct dtv_wcl_sae_tries *tries, const uint8_t *ssid, uint32_t ssid_len)
+{
+	if (!tries || !ssid || ssid_len == 0u || ssid_len > sizeof(tries->ssid)) {
+		return;
+	}
+	if (!wcl_sae_named(tries, ssid, ssid_len)) {
+		wcl_copy(tries->ssid, ssid, ssid_len);
+		tries->ssid_len = (uint8_t)ssid_len;
+		tries->failures = 0u;
+	}
+	tries->under_way = true;
+}
+
+void dtv_wcl_sae_over(struct dtv_wcl_sae_tries *tries, bool connected)
+{
+	if (!tries || !tries->under_way) {
+		return;
+	}
+	tries->under_way = false;
+	if (connected) {
+		tries->failures = 0u;
+	} else if (tries->failures < DTV_WCL_SAE_TRIES) {
+		tries->failures++;
+	}
+}
+
+bool dtv_wcl_sae_avoided(const struct dtv_wcl_sae_tries *tries, const uint8_t *ssid,
+			 uint32_t ssid_len)
+{
+	return tries && ssid && tries->failures >= DTV_WCL_SAE_TRIES &&
+	       wcl_sae_named(tries, ssid, ssid_len);
 }
 
 /* What says WPA3 beside the RSN element: the RSN extension (244), and the « RSN override » of the
@@ -854,9 +932,39 @@ bool dtv_wcl_bss_info(uint8_t out[DTV_WCL_BEACON_MAX], const uint8_t *beacon, ui
 
 /* ---- Join and keys -------------------------------------------------------------------------- */
 
+/*
+ * The secret of a join.  A PMK is where the cipher 6 puts it; once the card says that it does WPA3,
+ * every join has the cipher 10 instead: the characters that somebody typed, and for WPA2 the PMK made of
+ * them, further on.  The characters are for SAE alone.  What is behind the elements is not looked at
+ * when they run over it.
+ */
+static void wcl_join_secret(const uint8_t *wire, uint32_t ie_len, struct dtv_wcl_join *req)
+{
+	uint32_t len = wcl_load_le32(wire + WCL_JOIN_KEY_LEN_OFF);
+	uint32_t cipher = wcl_load_le32(wire + WCL_JOIN_KEY_CIPHER_OFF);
+	bool behind = ie_len <= WCL_JOIN_TAKES_OFF - WCL_JOIN_IE_FIRST_OFF;
+
+	req->mixed =
+	    behind && (wcl_load_le32(wire + WCL_JOIN_TAKES_OFF) & WCL_JOIN_TAKES_MIXED) != 0u;
+	req->pmk = 0;
+	req->password = 0;
+	req->password_len = 0u;
+	if (cipher == WCL_CIPHER_PMK && len == WCL_PMK_BYTES) {
+		req->pmk = wire + WCL_JOIN_KEY_OFF;
+	} else if (cipher == WCL_CIPHER_PASSWORD) {
+		if (behind && wcl_load_le32(wire + WCL_JOIN_PMK_LEN_OFF) == WCL_PMK_BYTES) {
+			req->pmk = wire + WCL_JOIN_PMK_OFF;
+		}
+		if (req->sae && len >= DTV_WCL_PASSWORD_MIN && len <= DTV_WCL_PASSWORD_MAX) {
+			req->password = wire + WCL_JOIN_KEY_OFF;
+			req->password_len = len;
+		}
+	}
+}
+
 bool dtv_wcl_join_read(const uint8_t *wire, uint32_t bytes, struct dtv_wcl_join *out)
 {
-	uint32_t ssid_len, candidates, ie_len, auth, key_len, key_cipher;
+	uint32_t ssid_len, candidates, ie_len, auth;
 	struct dtv_wcl_join req;
 
 	if (!wire || !out || bytes != DTV_WCL_ASSOCIATE_BYTES) {
@@ -869,13 +977,13 @@ bool dtv_wcl_join_read(const uint8_t *wire, uint32_t bytes, struct dtv_wcl_join 
 	    ie_len > WCL_JOIN_IE_MAX || !wcl_valid_ies(wire + WCL_JOIN_IE_FIRST_OFF, ie_len)) {
 		return false;
 	}
-	/* 26B131 upper auth bits: 0/1 Open, 0x2/0x8/0x80/0x100 WPA/WPA2-PSK, 0x1000 WPA3-SAE. */
-	auth = wcl_load_le32(wire + 0x14u);
+	auth = wcl_load_le32(wire + WCL_JOIN_AUTH_OFF);
+	req.sae = (auth & WCL_AUTH_SAE) != 0u;
 	if (auth == 0u || auth == 1u) {
 		req.auth = DTV_WCL_AUTH_OPEN;
-	} else if ((auth & 0x18au) != 0u) {
+	} else if ((auth & WCL_AUTH_ANY_PSK) != 0u) {
 		req.auth = DTV_WCL_AUTH_PSK;
-	} else if ((auth & 0x1000u) != 0u) {
+	} else if (req.sae) {
 		req.auth = DTV_WCL_AUTH_SAE;
 	} else {
 		req.auth = DTV_WCL_AUTH_OTHER;
@@ -886,9 +994,7 @@ bool dtv_wcl_join_read(const uint8_t *wire, uint32_t bytes, struct dtv_wcl_join 
 	req.candidates = wire + WCL_JOIN_CAND_FIRST_OFF;
 	req.ies = wire + WCL_JOIN_IE_FIRST_OFF;
 	req.ies_len = ie_len;
-	key_len = wcl_load_le32(wire + 0x44u);
-	key_cipher = wcl_load_le32(wire + 0x48u);
-	req.pmk = (key_cipher == 6u && key_len == 32u) ? (wire + 0x50u) : 0;
+	wcl_join_secret(wire, ie_len, &req);
 	for (uint32_t i = 0; i < candidates; i++) {
 		uint8_t bssid[6];
 		uint16_t chanspec;
@@ -898,6 +1004,8 @@ bool dtv_wcl_join_read(const uint8_t *wire, uint32_t bytes, struct dtv_wcl_join 
 		}
 	}
 	out->auth = req.auth;
+	out->sae = req.sae;
+	out->mixed = req.mixed;
 	out->ssid = req.ssid;
 	out->ssid_len = req.ssid_len;
 	out->candidate_count = req.candidate_count;
@@ -905,6 +1013,8 @@ bool dtv_wcl_join_read(const uint8_t *wire, uint32_t bytes, struct dtv_wcl_join 
 	out->ies = req.ies;
 	out->ies_len = req.ies_len;
 	out->pmk = req.pmk;
+	out->password = req.password;
+	out->password_len = req.password_len;
 	return true;
 }
 
@@ -951,7 +1061,7 @@ bool dtv_wcl_key_read(const uint8_t *data, uint32_t bytes, struct dtv_wcl_key *o
 /* ---- Events --------------------------------------------------------------------------------- */
 
 void dtv_wcl_assoc_event(uint8_t out[DTV_WCL_ASSOC_BYTES], uint16_t status, uint16_t reason,
-			 bool is_assoc, const uint8_t bssid[6])
+			 uint16_t ieee_status, bool is_assoc, const uint8_t bssid[6])
 {
 	if (!out) {
 		return;
@@ -964,6 +1074,11 @@ void dtv_wcl_assoc_event(uint8_t out[DTV_WCL_ASSOC_BYTES], uint16_t status, uint
 		wcl_copy(out + 5u, bssid, 6u);
 	}
 	if (status != 0u) {
+		/* the kernel's updateAuthAssocStatus reads this one of an association (out[4]); that
+		 * it has the form of the next is inferred, not seen */
+		if (ieee_status != 0u) {
+			wcl_store_le32(out + 12u, 0xe0820400u | ((uint32_t)ieee_status & 0xffu));
+		}
 		wcl_store_le32(out + 20u, 0xe0820400u | ((uint32_t)status & 0xffu));
 	}
 	if (reason != 0u) {

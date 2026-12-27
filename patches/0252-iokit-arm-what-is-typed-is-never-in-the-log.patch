@@ -1,0 +1,35 @@
+From 4597c80a1b8129cc1011be993f737eabc72fbb78 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sun, 27 Dec 2026 14:29:24 -0400
+Subject: [PATCH] iokit/arm: what is typed is never in the log (macOS route)
+
+The line of the 1st, 10th, 100th... report of a USB keyboard or mouse gave its first eight bytes: one key now
+and then, in the kernel's log and on the serial port. It gives the number of bytes only.
+---
+ iokit/Kernel/arm/dtv_xhci.c | 10 +++-------
+ 1 file changed, 3 insertions(+), 7 deletions(-)
+
+diff --git a/iokit/Kernel/arm/dtv_xhci.c b/iokit/Kernel/arm/dtv_xhci.c
+index 371ff1a..50a409f 100644
+--- a/iokit/Kernel/arm/dtv_xhci.c
++++ b/iokit/Kernel/arm/dtv_xhci.c
+@@ -747,13 +747,9 @@ static void on_hid_report(struct dtv_xhci *x, uint32_t unit, uint64_t trb, uint3
+ 		from_device(x, buf, got);
+ 		h->reports_seen++;
+ 		if (hid_decade(h->reports_seen)) {
+-			x->ops->log(
+-			    x->ctx,
+-			    "dtv xhci: hid%u: report %u, %u bytes: %02x %02x %02x %02x %02x "
+-			    "%02x %02x %02x\n",
+-			    unit, h->reports_seen, got, buf[0], got > 1u ? buf[1] : 0u,
+-			    got > 2u ? buf[2] : 0u, got > 3u ? buf[3] : 0u, got > 4u ? buf[4] : 0u,
+-			    got > 5u ? buf[5] : 0u, got > 6u ? buf[6] : 0u, got > 7u ? buf[7] : 0u);
++			/* never what is in it: a keyboard's report is what is being typed */
++			x->ops->log(x->ctx, "dtv xhci: hid%u: report %u, %u bytes\n", unit,
++				    h->reports_seen, got);
+ 		}
+ 		if (x->hid_report != NULL) {
+ 			x->hid_report(x->hid_report_ctx, unit, buf, got);
+-- 
+2.52.0
+

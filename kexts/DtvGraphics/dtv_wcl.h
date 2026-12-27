@@ -66,8 +66,10 @@ extern "C" {
 
 /* ---- What the card can do, and that it is there ------------------------------------------------ */
 
-/* apple80211_capability_data: WPA2-PSK with CCMP, 802.11n/ac, scans that say when they are done. */
-void dtv_wcl_card_capabilities(uint8_t out[DTV_WCL_CARD_CAPS_BYTES]);
+/* apple80211_capability_data: WPA2-PSK with CCMP, 802.11n/ac, scans that say when they are done.
+ * wpa3: the card does SAE and protected management frames, both.  macOS then gives the secret of every
+ * personal network, of a WPA2 one too, by the cipher 10 (dtv_wcl_join_read). */
+void dtv_wcl_card_capabilities(uint8_t out[DTV_WCL_CARD_CAPS_BYTES], bool wpa3);
 void dtv_wcl_available(uint8_t out[DTV_WCL_AVAILABLE_BYTES], bool available, uint32_t reason);
 
 /* ---- The channels ------------------------------------------------------------------------------- */
@@ -171,17 +173,42 @@ void dtv_wcl_bss_named(struct dtv_wcl_bss *bss, const uint8_t *ssid, uint32_t ss
 /* The payload of DTV_WCL_MSG_BEACON, also the first bytes of getWCL_BSS_INFO's answer.  Its length,
  * or 0 when something does not check (a bad BSSID, channel, level, list of elements, room). */
 /*
- * The driver joins with a pre-shared key (WPA2) and has neither SAE nor protected management frames.
- * macOS keeps the strongest security it reads under a name: it then asks for « a WPA3 password », and
+ * The driver joins with a pre-shared key (WPA2), without protected management frames; by SAE too, with
+ * them, when the firmware does it (wpa3).  macOS keeps the strongest security it reads under a name, and
+ * never falls back on another: of a network that we cannot join so, it asks for « a WPA3 password », and
  * never asks us to join.  A box may send the same name twice on one channel, WPA2 and WPA3 alone
  * (measured on 2026-12-27), so what cannot be joined hides what can.
  *
- * dtv_wcl_wpa3_alone: a personal network that we cannot join, not to be given to macOS.
+ * dtv_wcl_wpa3_alone: a personal network that we cannot join, not to be given to macOS: WPA3 alone
+ * without SAE here, or a pre-shared key alone that requires protected frames.
  * dtv_wcl_ies_as_wpa2: a network that takes both, as one of WPA2.  Takes out, in place, the SAE suites
  * of the RSN element and what else says WPA3; returns the new length.  Any other list is left as it is.
  */
-bool dtv_wcl_wpa3_alone(const uint8_t *ies, uint32_t ies_len);
+bool dtv_wcl_wpa3_alone(const uint8_t *ies, uint32_t ies_len, bool wpa3);
 uint32_t dtv_wcl_ies_as_wpa2(uint8_t *ies, uint32_t ies_len);
+
+/*
+ * WPA3 that does not work must not take away the WPA2 that does.  macOS never falls back by itself: a
+ * name that was joined by SAE DTV_WCL_SAE_TRIES times in a row without a connection is remembered until
+ * the next start, and its access points of WPA3 alone are kept back when another of that name takes
+ * WPA2 (dtv_wcl_takes_wpa2).  One name is remembered, the last.
+ */
+#define DTV_WCL_SAE_TRIES 2u
+#define DTV_WCL_SSID_MAX 32u
+
+struct dtv_wcl_sae_tries {
+	uint8_t ssid[DTV_WCL_SSID_MAX];
+	uint8_t ssid_len;
+	uint8_t failures;
+	bool under_way;
+};
+
+bool dtv_wcl_takes_wpa2(const uint8_t *ies, uint32_t ies_len);
+void dtv_wcl_sae_asked(struct dtv_wcl_sae_tries *tries, const uint8_t *ssid, uint32_t ssid_len);
+/* The end of the join, if one by SAE is under way: connected, or not, given up included. */
+void dtv_wcl_sae_over(struct dtv_wcl_sae_tries *tries, bool connected);
+bool dtv_wcl_sae_avoided(const struct dtv_wcl_sae_tries *tries, const uint8_t *ssid,
+			 uint32_t ssid_len);
 
 uint32_t dtv_wcl_beacon_write(const struct dtv_wcl_bss *bss, uint8_t *out, uint32_t capacity);
 /* getWCL_BSS_INFO: the beacon kept at the join with the level and the noise of now (0: keep). */
@@ -190,19 +217,27 @@ bool dtv_wcl_bss_info(uint8_t out[DTV_WCL_BEACON_MAX], const uint8_t *beacon, ui
 
 /* ---- A join --------------------------------------------------------------------------------------- */
 #define DTV_WCL_CANDIDATE_MAX 10u
+#define DTV_WCL_PASSWORD_MIN 8u /* of a password for SAE */
+#define DTV_WCL_PASSWORD_MAX 63u
 
+/* PSK: any that begins from a pre-shared key; the access point must take WPA2-PSK itself, which the core
+ * looks at.  SAE with fast transition is OTHER. */
 enum dtv_wcl_auth { DTV_WCL_AUTH_OPEN, DTV_WCL_AUTH_PSK, DTV_WCL_AUTH_SAE, DTV_WCL_AUTH_OTHER };
 
 /* A join that macOS asks for.  Everything points inside the request. */
 struct dtv_wcl_join {
 	enum dtv_wcl_auth auth;
+	bool sae;   /* SAE is asked for: DTV_WCL_AUTH_SAE, or DTV_WCL_AUTH_PSK that allows both */
+	bool mixed; /* the network takes WPA2 beside WPA3 */
 	const uint8_t *ssid;
 	uint32_t ssid_len;
 	uint32_t candidate_count;
 	const uint8_t *candidates;
 	const uint8_t *ies; /* the elements for the association request */
 	uint32_t ies_len;
-	const uint8_t *pmk; /* the 32 bytes of a PMK that came with it, or NULL */
+	const uint8_t *pmk;	 /* the 32 bytes of a PMK that came with it, or NULL */
+	const uint8_t *password; /* of a join by SAE alone, or NULL: a passphrase of WPA2's is left */
+	uint32_t password_len;
 };
 
 /* False when it is malformed.  An authentication that we do not know is DTV_WCL_AUTH_OTHER. */
@@ -212,7 +247,7 @@ bool dtv_wcl_join_candidate(const struct dtv_wcl_join *join, uint32_t index, uin
 
 /* setCIPHER_KEY (apple80211_key).  key points inside data. */
 struct dtv_wcl_key {
-	uint32_t cipher; /* 0 none, 5 and 8 CCMP, 6 PMK, 9 a passphrase */
+	uint32_t cipher; /* 0 none, 5 and 8 CCMP, 6 PMK, 9 MSK (802.1X), 10 a password */
 	uint32_t length;
 	uint16_t flags, index;
 	const uint8_t *key;
@@ -221,8 +256,12 @@ struct dtv_wcl_key {
 bool dtv_wcl_key_read(const uint8_t *data, uint32_t bytes, struct dtv_wcl_key *out);
 
 /* ---- What became of it ----------------------------------------------------------------------------- */
+#define DTV_WCL_STATUS_UNSPECIFIED 1u /* IEEE 802.11 status codes: « unspecified failure » */
+#define DTV_WCL_STATUS_CHALLENGE 15u  /* « challenge failure »: a wrong password */
+
+/* ieee_status: the access point's own status code, of an association that failed (status not 0). */
 void dtv_wcl_assoc_event(uint8_t out[DTV_WCL_ASSOC_BYTES], uint16_t status, uint16_t reason,
-			 bool is_assoc, const uint8_t bssid[6]);
+			 uint16_t ieee_status, bool is_assoc, const uint8_t bssid[6]);
 void dtv_wcl_set_ssid_event(uint8_t out[DTV_WCL_SET_SSID_BYTES], uint16_t status, uint16_t reason,
 			    const uint8_t bssid[6]);
 void dtv_wcl_connect_event(uint8_t out[DTV_WCL_CONNECT_BYTES], uint16_t status, uint16_t reason,

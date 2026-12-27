@@ -29,9 +29,9 @@ Ethernet, the graphics chip, video and sound by HDMI, restart and shut down ([th
 | macOS from an **SD card** | **no**: this kernel has no driver that gives macOS the card. A card can only hold the start partition |
 | Pi 5 of 8 or 16 GB | prepared by reading and by calculation, **never run on such a board** ([what to look at](hardware/pi5-8gb.md)) |
 | Pi 5 of 2 GB | not tried |
-| Bluetooth | works in macOS's settings: a speaker was paired and plays; no other device was tried yet |
+| Bluetooth | works in macOS's settings: a speaker was paired and plays, and Apple's Magic Mouse works; keyboards, headphones and microphones were not tried yet |
 | The camera, the 40-pin header | not driven |
-| Wi-Fi | a WPA2 network is joined from macOS's own Wi-Fi menu, and again by itself after a restart; a network that is WPA3 only does not show in the list yet; one that takes both is joined as WPA2 |
+| Wi-Fi | a WPA2 or WPA3 network is joined from macOS's own Wi-Fi menu; a WPA2 one again by itself after a restart (not looked at yet for WPA3); a network that takes both is joined as WPA2. Take it from the list: by "Other…" macOS may answer "incorrect security type" |
 | Safari | public sites open. Apple's own servers are refused by the kernel, so what needs them (the App Store, iCloud, maps) does not work ([the web on the Pi](web-access.md)) |
 
 ## What you need

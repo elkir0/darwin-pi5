@@ -1,0 +1,29 @@
+wi: a program: DEFAULT: Operation not permitted
+wi: a program: DEFAULT joinable: Operation not permitted
+wi: a program: DEFAULT joinable group: Operation not permitted
+wi: a program: DEFAULT joinable group unrestricted: yes
+wi: a program: DEFAULT joinable group unrestricted: given back: yes
+wi: a program: DEFAULT joinable unrestricted: Invalid argument
+wi: a program: COREAUDIO joinable group: Operation not permitted
+wi: a program: COREAUDIO joinable group unrestricted: yes
+wi: a program: COREAUDIO joinable group unrestricted: given back: yes
+wi: a program: COREAUDIO joinable unrestricted: Invalid argument
+wi: a program: RENDER_SERVER joinable: Operation not permitted
+wi: a program: RENDER_SERVER joinable group unrestricted: Invalid argument
+wi: a program: HID joinable group unrestricted: Invalid argument
+wi: a program: COREMEDIA joinable group unrestricted: Invalid argument
+wi: a program: FRAME_COMPOSITOR joinable: Operation not permitted
+wi: a program: FRAME_COMPOSITOR joinable group unrestricted: Invalid argument
+wi: a program: CA_CLIENT group: Operation already in progress
+wi: a program: CA_CLIENT group unrestricted: Operation already in progress
+wi: a program: CA_CLIENT unrestricted: Invalid argument
+wi: a program: CA_CLIENT (as AppKit): yes
+wi: a program: CA_CLIENT (as AppKit): told of a frame: yes
+wi: a program: CA_CLIENT (as AppKit): given back: yes
+wi: a program: CA_CLIENT again: Operation already in progress
+wi: an application: CA_CLIENT (as AppKit): yes
+wi: an application: CA_CLIENT (as AppKit): told of a frame: yes
+wi: an application: CA_CLIENT (as AppKit): given back: yes
+wi: an application: CA_CLIENT again: Operation already in progress
+wi: the application: ran, 0
+wi: end

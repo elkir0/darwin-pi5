@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Scrolling, WPA3, and the icons of System Settings (2026-12-27)
+
+- **Added:** WPA3 networks, by the Wi-Fi chip's own firmware (`dtvwifi_sae`, `kexts/README.md`): macOS is told that the card has SAE, and gives it the password. When it fails twice under a name that WPA2 has too, WPA2 has its place back. **On the board a network of WPA3 alone was joined from macOS's own list at the first try, in 0.6 s** (`m27-ssd-08`).
+- **Fixed:** most icons of System Settings had their colour and no symbol: the kernels by which CoreImage scales a small picture were refused, for they are built on a function that returns a struct with a pointer (Q190). Seen right on the board (`m27-ssd-07`).
+- **Changed:** a compute pipeline that is refused says so in the log.
+- **Fixed:** an application died at its first live scroll, System Settings and the Finder among them: AppKit asks the kernel for a work interval, and the published kernel wants an entitlement for it that no application has. Apple's own kernel does not; ours no longer does either (kernel patch 0251, `tests/guest/work_interval_guest.c`). Seen on the board (`m27-ssd-08`).
+- **Added:** seven system calls that macOS 27 has and the published kernel has not: `pipe2`, `dup3`, `getumask`, `fsctlat`, `guarded_ftruncate_np`, and `aio_readv` and `aio_writev`, which answer that they are not supported; and the close-on-fork mark of `fcntl(2)` (kernel patch 0250, after UniXNU's; `tests/guest/new_syscalls_guest.c`).
+
 ### A disk of the installer starts a Raspberry Pi 5 (2026-12-27)
 
 - **Added:** a board started from a disk of the installer for the first time, without a network cable: the desktop in 1 min 45 s, macOS's Wi-Fi, Safari (`m27-ssd-01` to `m27-ssd-06`).
@@ -14,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed:** `config.txt` of the installer had a comment of 98 characters, after which the firmware skips a line: no kernel was loaded. The installer now refuses a line over 80.
 - **Fixed:** a USB disk that was unplugged and plugged again was written on as if nothing were lost, which can damage its file system. It now stays away until the next start, as on a Mac (kernel patch 0249).
 - **Fixed:** a network sent as WPA2 and as WPA3 is shown to macOS as WPA2, the one the driver has; one of WPA3 alone is not shown.
-- **Security:** the USB keyboard's driver wrote the first eight reports after each start, what was typed, in the kernel's log and on the serial port. It no longer writes any.
+- **Security:** the USB keyboard's driver wrote the first eight reports after each start, what was typed, in the kernel's log and on the serial port. It no longer writes any. The kernel's own USB driver wrote one more now and then, the 1st, 10th, 100th and so on of each device; it writes their length only (kernel patch 0252).
 - **Fixed:** the tests no longer take the GPU, the video decoder and the pace of a virtual Mac for a reference (GitHub's Actions).
 
 ### Services that rest, an application for them, and a second screen (2026-12-27)

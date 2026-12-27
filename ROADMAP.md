@@ -70,12 +70,12 @@ integers are slow (3,357 ms with `dtvjscvt_fast=1`, `m27-hw-92`) and WebGL draws
 
 | Step | Why | Size |
 |---|---|---|
-| An hour on a real Wi-Fi network | joined twice, for about a minute (`m27-hw-287`, `-289`) | S |
+| An evening on a real Wi-Fi network | **55 minutes done** (`m27-ssd-06`), until the shutdown; the speed from macOS's menu was not measured | S |
 | A real NVMe disk on the board | used under QEMU only; the lost wake-up seen on GitHub's Mac runner is **done** (it was the test's fake in `tests/nvme_host.c`, guarded by `test_wakeup_window`); remaining: a real disk on the board, then PCIe Gen 3 and one mapping a request, as Pectin did | S to M |
 | A FAT or exFAT key | `diskutil` offers both; never tried | S |
 | Sound on HDMI | **Works**, behind `dtvhdmiaudio=3` (`DtvHdmiAudio`, after Pectin `drivers/audio/`, and the Core Audio plug-in `tools/audio/hdmi`, `m27-hw-101`): a 1 kHz tone played by `afplay` is recorded whole by the PiKVM's capture dongle, -23.0 dBFS RMS as expected, with Chess open too. The DMA plays it, once given this stepping's request line, 13: 47,975 frames a second, none lost, about 5 ms of processor a second; the volume and the mute act (`m27-hw-109`). Left: an endurance with sound, a real television | M |
-| Apple's own USB stack on RP1 | every class of device at once, as Malum and Pectin run it | L |
-| Join from the macOS Wi-Fi menu | it sees the card and the networks (`dtvwifi=2`, `m27-hw-290`); none joined from there yet. **Bluetooth is done** in macOS's own settings, a speaker paired and heard (`m27-hw-289`) | M |
+| Apple's own USB stack on RP1 | **the whole desktop ran on it**, disk included, behind `dtvusb=apple` (`m27-hw-251`, `-259`); left: hubs, keys, audio devices, then the everyday profile | M |
+| Join from the macOS Wi-Fi menu | **done**: WPA2 and WPA3 networks joined from there (`dtvwifi=2`, `m27-ssd-05`, `-08`). **Bluetooth is done** in macOS's own settings, a speaker paired and heard (`m27-hw-289`), Apple's Magic Mouse used (2026-12-27) | done |
 | Small properties | **Done** (`DtvSysInfo` and `IOPrimaryInterface`, `m27-hw-65`, `m27-hw-66`). `IOPrimaryInterface` reads Yes on `en0`; `DtvSysInfo` (`dtvsysinfo=1`) publishes `effective-production-status-ap`, the memory's maker (Micron, JEDEC `0xff`), the firmware's version, and `cluster-type` / `p-core-count` on the live registry (`cluster-type` does not change System Information, which reads `hw.perflevel0.name`) | Done |
 
 ## 6. The kernel
@@ -91,7 +91,7 @@ integers are slow (3,357 ms with `dtvjscvt_fast=1`, `m27-hw-92`) and WebGL draws
 | Step | Why | Size |
 |---|---|---|
 | The image made end to end by the recipe | parts are still done by hand | M |
-| An installer | from your own restore image to a disk, in one command, as Malum and Pectin have | L |
+| An installer | **written** (`tools/installer`): its disk started a Pi 5 by itself on 2026-12-27 (`m27-ssd-01` to `-08`); left: a whole run from the restore image, an `update` command, a second person, a second board | M |
 
 ## The small faults
 

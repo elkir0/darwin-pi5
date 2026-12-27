@@ -4384,7 +4384,10 @@ rw_compute_reflection(id function, MTLStageInputOutputDescriptor *stage_in, NSUI
 	}
 	if (compute == NULL) {
 		/* The front end's own sentence, passed through rather than replaced: it says
-		 * which construct it refused, and an application can act on that. */
+		 * which construct it refused, and an application can act on that. Said here too, as a
+		 * render pipeline's is: CoreImage draws nothing then, and System Settings' icons had lost
+		 * their symbols without a line about it on the board's console. */
+		RW_AGAIN("the compute pipeline %s is refused: %s\n", [[function name] UTF8String], why);
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
 	DtvMetalComputePipeline *made = [[DtvMetalComputePipeline alloc] initWithDtvDevice:self

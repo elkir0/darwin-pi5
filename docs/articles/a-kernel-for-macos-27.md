@@ -4,8 +4,8 @@ Apple publishes the source of its kernel, XNU. It does not publish it on the day
 belongs to the generation of macOS 26. darwin-pi5 compiles that tag for a Raspberry Pi 5, and starts macOS 27.2.1 on it, whole, from
 Apple's own restore image: the desktop, Safari, System Settings, with System Integrity Protection on.
 
-It takes 233 patches. Most of them are drivers, because a Raspberry Pi has none of a Mac's devices. The interesting ones are the others:
-the places where macOS sat on our kernel, asked for something, and got an iPhone's answer, or no answer at all. Here are five of them.
+It takes 237 patches. Most of them are drivers, because a Raspberry Pi has none of a Mac's devices. The interesting ones are the others:
+the places where macOS sat on our kernel, asked for something, and got an iPhone's answer, or no answer at all. Here are six of them.
 
 ## A phone's kernel, asked to be a Mac's
 
@@ -76,7 +76,7 @@ lets the person choose which ones to wake.
 
 ## The second screen that wanted to be first
 
-The most recent one is about displays. We wrote a driver for the Pi's second HDMI port. The port came up at the first try (with no monitor on
+This one is about displays. We wrote a driver for the Pi's second HDMI port. The port came up at the first try (with no monitor on
 it yet: that test is still to come), and macOS gave it the Dock and the menu bar. Nothing we declared made it the main one.
 
 The answer was in how a program asks the kernel for "all the displays". The kernel puts the services that match in a set and hands them out from the **end** of it. The last
@@ -84,6 +84,18 @@ one published comes out first, and WindowServer takes the first display it recei
 
 With the source, the repair is a function of a few lines: once the second screen is published, the first is taken out of the set and put back, so that it is the last, and
 therefore the first (0247). It took longer to believe than to write.
+
+## The scroll that closed the window
+
+On the day the Pi first started by itself from its own disk, System Settings closed as soon as its list was scrolled. So did the Finder. macOS had left its last words in the
+log: `Failed to create performance regulator work interval (error 1)`. Error 1 means "not permitted".
+
+A work interval tells the kernel that a thread is drawing one picture after another. In macOS 27, AppKit asks for one in every application, at the first live scroll,
+and ends the application if the answer is no. The source that Apple publishes says no to every program without a private entitlement. The header beside it says
+otherwise: for some kinds of interval, the check is skipped. So we looked at what the kernel of macOS 27.2.1 really does. It does what the header says.
+
+The repair is a dozen lines (0251), and it was not enough. A small program now asks the same questions of a Mac and of our kernel. In an emulator, before the
+Pi saw anything, it found a second refusal a little further on, behind an `#if` for macOS that our build did not take. The answers are the same since, and the windows stay open.
 
 ## What it gives
 
