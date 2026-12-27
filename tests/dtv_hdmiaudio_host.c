@@ -600,8 +600,10 @@ static void test_probe(void)
 	struct fake f;
 
 	fake_reset(&f);
-	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u) == 1); /* HDMI1 is up, HDMI0 is not */
-	CHECK(f.nwrites == 0u);				    /* the probe touches nothing */
+	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u, -1) == 1); /* HDMI1 is up, HDMI0 is not */
+	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u, 0) == 1);	/* the console's port is down */
+	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u, 1) == 1);
+	CHECK(f.nwrites == 0u); /* the probe touches nothing */
 	CHECK(log_has(&f, "HDMI0 link: hotplug=0x00000000 scheduler=0x00000000"));
 	CHECK(log_has(&f, "HDMI1 link: hotplug=0x00000001 scheduler=0x00000002"));
 	CHECK(log_has(&f, "HDMI1 TMDS 74250000 Hz: 48000 Hz would use N=6144 CTS=74250"));
@@ -611,15 +613,20 @@ static void test_probe(void)
 	/* Neither port up: -1, and said. */
 	fake_reset(&f);
 	set_reg(&f, 1u, DTV_HDMIAUDIO_BLK_HDMI, DTV_HDMI_HOTPLUG, 0u);
-	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u) == -1);
+	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u, -1) == -1);
+	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u, 1) == -1);
 	CHECK(f.nwrites == 0u);
 	CHECK(log_has(&f, "no port's link checks pass"));
-	/* Both up: the first is picked. */
+	/* Both up: the first is picked, or the one that shows the console's frame. */
 	fake_reset(&f);
 	set_reg(&f, 0u, DTV_HDMIAUDIO_BLK_HDMI, DTV_HDMI_HOTPLUG, 1u);
 	set_reg(&f, 0u, DTV_HDMIAUDIO_BLK_HDMI, DTV_HDMI_SCHEDULER, 2u);
-	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u) == 0);
+	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u, -1) == 0);
 	CHECK(log_has(&f, "HDMI0 carries the picture"));
+	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u, 0) == 0);
+	CHECK(!log_has(&f, "HDMI1 carries the picture"));
+	CHECK(dtv_hdmiaudio_probe(&kOps, &f, 48000u, 1) == 1);
+	CHECK(log_has(&f, "HDMI1 carries the picture"));
 }
 
 /* ---- The start and the stop ----------------------------------------------------------------- */

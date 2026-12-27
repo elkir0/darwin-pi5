@@ -16,8 +16,9 @@ without its prefix or repeated more often than by decade, and anything but
 ``dtv_gem_interrupt`` run from the hard handler's context.  The scenarios cover the
 bring-up, a received frame across the ring's end, both rings full, a receive overrun, a
 transmit error, a link that drops and comes back at another speed, a PHY that stops
-answering, the stop with packets in flight, the cache rules, and the race of a frame that
-arrives between the last look at the ring and the unmask.
+answering, a PHY at the address of a Compute Module 5, the stop with packets in flight, the
+cache rules, and the race of a frame that arrives between the last look at the ring and the
+unmask.
 
 The core must also compile alone, strictly, as C11.
 """
@@ -60,6 +61,7 @@ EXPECTED_SCENARIOS = [
     "scenario_tx_error",
     "scenario_link_change",
     "scenario_phy_fault",
+    "scenario_phy_address",
     "scenario_stop_in_flight",
     "scenario_cache_rules",
     "scenario_unmask_race",
@@ -67,7 +69,7 @@ EXPECTED_SCENARIOS = [
 ]
 
 # Checks the suite runs today: it may only grow.
-MIN_CHECKS = 472
+MIN_CHECKS = 482
 
 
 def compiler() -> str:

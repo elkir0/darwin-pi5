@@ -10,7 +10,8 @@
 #
 # Steps, all outputs under build/kexts/:
 #   1. tools/kexthdr generate writes the C++ declarations of Apple's IOMobileFramebufferLegacy,
-#      IOAccelerator, IOEthernetController, IONetworkInterface/IOEthernetInterface,
+#      IOAccelerator, IOEthernetController, IO80211Controller, IO80211InfraProtocol (the Wi-Fi
+#      card as macOS's own), IONetworkInterface/IOEthernetInterface,
 #      IOBlockStorageDevice, IOHIDDevice, IOHIDEventDriver, IOPCIHostBridge and
 #      IOSerialStreamSync/IORS232SerialStreamSync (the port of Bluetooth)
 #      into build/kexts/gen/ (read from the collection at build time, never committed);
@@ -120,6 +121,19 @@ python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_S
     --chain IOService:IONetworkController:IOEthernetController \
     --pure-name 362=__ZN20IOEthernetController18getHardwareAddressEP17IOEthernetAddress \
     --output "$GEN/IOEthernetController.h" --report "$GEN/IOEthernetController.json"
+# macOS's own Wi-Fi, which DtvAirController and DtvAirStation subclass (dtvwifi=2): the pure slots
+# are named from Apple's driver of the same chips, which implements them (all but the station's 483,
+# setMacAddress, implemented below it).
+python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_SYMBOLS" \
+    --chain IOService:IONetworkController:IOEthernetController:IO80211Controller \
+    --pure-names-from AppleBCMWLANCore \
+    --output "$GEN/IO80211Controller.h" --report "$GEN/IO80211Controller.json"
+WIFI_STATION=IOService:IOSkywalkInterface:IOSkywalkNetworkInterface:IOSkywalkEthernetInterface
+WIFI_STATION+=:IO80211SkywalkInterface:IO80211InfraInterface:IO80211InfraProtocol
+python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_SYMBOLS" \
+    --chain "$WIFI_STATION" \
+    --pure-names-from AppleBCMWLANInfraProtocol \
+    --output "$GEN/IO80211InfraProtocol.h" --report "$GEN/IO80211InfraProtocol.json"
 python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_SYMBOLS" \
     --chain IOService:IONetworkInterface:IOEthernetInterface \
     --output "$GEN/IOEthernetInterface.h" --report "$GEN/IOEthernetInterface.json"
@@ -196,11 +210,14 @@ for flag in json.load(open(sys.argv[1]))["ld_flags"]:
 # 5. Our classes' vtables against Apple's, slot by slot: "our class:Apple's class".
 for pair in \
     DtvMobileFramebuffer:IOMobileFramebufferLegacy \
+    DtvScreenFramebuffer:IOMobileFramebufferLegacy \
     DtvMetalAccelerator:IOAccelerator \
     DtvNVMe:IOBlockStorageDevice \
     DtvNullEthernet:IOEthernetController \
     DtvEthernet:IOEthernetController \
     DtvWiFiInterface:IOEthernetController \
+    DtvAirController:IO80211Controller \
+    DtvAirStation:IO80211InfraProtocol \
     DtvVirtioBlock:IOBlockStorageDevice \
     DtvUSBBlock:IOBlockStorageDevice \
     DtvUSBHIDDevice:IOHIDDevice \
@@ -219,7 +236,8 @@ for pair in \
     DtvHdmiAudioUserClient:IOUserClient \
     AppleSMC:IOService \
     DtvWiFi:IOService \
-    DtvHvs:IOService; do
+    DtvHvs:IOService \
+    DtvScreen:IOService; do
     python3 -m tools.kexthdr check --collection "$COLLECTION" --class "${pair#*:}" \
         --kext "$KEXT" --kext-class "${pair%%:*}"
 done

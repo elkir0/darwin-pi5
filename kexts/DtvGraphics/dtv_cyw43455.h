@@ -5,7 +5,8 @@
  * firmware, NVRAM and CLM blob, and scans the 2.4 and 5 GHz bands, passively, every 30 s at
  * most while it is in no network; the results are kept in a table.  On request it joins a
  * WPA2-PSK network of that table: the handshakes are dtv_wpa2.c's, the keys go to the
- * firmware, which encrypts, and data frames pass only while they are set.  It is given the
+ * firmware, which encrypts, and data frames pass only while they are set.  When macOS drives the
+ * station (managed), the core does what it is asked and nothing by itself.  It is given the
  * 32-byte PMK, never a passphrase, and logs neither it nor a network's name.  Under that are the
  * SDPCM layer (headers, sequence numbers, credits, glomming), the CDC layer (the ioctl and iovar
  * exchanges) and the firmware's events, all tested over the fake device of
@@ -29,6 +30,11 @@
  *        Cosmo; used with permission", MIT), tested on the board.  The device logic comes
  *        from there; the way into the kernel (vma2_kpi.hpp, hand-made vtables, the EL2 relay)
  *        does not.
+ *   P/   Pectin, github.com/Cosmo/pectin, commit 8faf196, drivers/wifi/, MIT: what macOS needs
+ *        of the station (cyw43455_scan.hpp, cyw43455_link.cpp, wifi_native_boot.cpp): a scan of
+ *        chosen channels, the whole record of a network, the radio, the country, the address, the
+ *        level and the rate of the link.  And, read at 76cb1c7: a frame to send in one transfer,
+ *        networks that hide their names, the card started again when its firmware halts.
  *   L/   Linux raspberrypi/linux rpi-6.18.y, GPL-2.0, read for how the hardware behaves and
  *        never copied: drivers/net/wireless/broadcom/brcm80211/brcmfmac/ (bcmsdh.c, chip.c,
  *        common.c, fweh.h, fwil_types.h, sdio.c), drivers/mmc/host/sdhci-brcmstb.c,
@@ -269,6 +275,7 @@ extern "C" {
 
 /* ---- The firmware's ioctls (M/wifi_bcm43455.cpp kWlc*), iovars and events ------------------- */
 #define DTV_CYW_WLC_UP 2u /* bring the interface up */
+#define DTV_CYW_WLC_GET_RATE 12u /* P/cyw43455_link.cpp read_rate: in units of 500 kb/s */
 #define DTV_CYW_WLC_SET_INFRA 20u
 #define DTV_CYW_WLC_GET_BSSID 23u
 #define DTV_CYW_WLC_SET_SSID 26u
@@ -279,9 +286,15 @@ extern "C" {
 #define DTV_CYW_WLC_GET_LRL 33u
 #define DTV_CYW_WLC_SET_LRL 34u
 #define DTV_CYW_FRAME_TRIES 15u
+/* The firmware's 802.11 power save (L/brcmfmac fwil.h BRCMF_C_GET_PM and BRCMF_C_SET_PM; M/
+ * cyw43455_link.cpp tune_radio): 0 is off (PM_OFF), 1 and 2 let the radio sleep between beacons. */
+#define DTV_CYW_WLC_GET_PM 85u
+#define DTV_CYW_WLC_SET_PM 86u
 #define DTV_CYW_WLC_DISASSOC 52u
 #define DTV_CYW_WLC_SET_RADIO 11u /* M/cyw43455_link.cpp set_radio_power */
+#define DTV_CYW_WLC_GET_RSSI 127u /* P/ read_rssi: 12 bytes, the level in the first four */
 #define DTV_CYW_WLC_SET_WSEC 134u
+#define DTV_CYW_WLC_GET_PHY_NOISE 135u /* P/ read_noise */
 #define DTV_CYW_WLC_SET_WPA_AUTH 165u
 #define DTV_CYW_WLC_GET_VAR 262u
 #define DTV_CYW_WLC_SET_VAR 263u
@@ -381,14 +394,17 @@ enum dtv_cyw43455_refusal {
 	DTV_CYW_REFUSED_MIC = 10,	  /* our M2 was not accepted: a wrong passphrase, most often */
 	DTV_CYW_REFUSED_RSN_MISMATCH = 11, /* M3's RSN element is not the beacon's: a downgrade */
 	DTV_CYW_REFUSED_ASSOCIATION = 12,  /* the access point did not associate us */
+	DTV_CYW_REFUSED_CARD = 13,	   /* the card stopped answering, or its firmware halted */
 };
 
 /* The escan request: version 1 is 72 bytes, version 2 is 80 (M/cyw43455_scan.hpp). */
 #define DTV_CYW_ESCAN_V1_BYTES 72u
 #define DTV_CYW_ESCAN_V2_BYTES 80u
 #define DTV_CYW_ESCAN_ACTION_START 1u
+#define DTV_CYW_ESCAN_ACTION_ABORT 3u /* M/9e7ee66 abort_escan */
 #define DTV_CYW_ESCAN_BSS_TYPE_ANY 2u /* DOT11_BSSTYPE_ANY */
 #define DTV_CYW_ESCAN_PASSIVE 1u      /* scan_type 0 is active, 1 passive */
+#define DTV_CYW_ESCAN_SSID_BYTES 36u  /* P/ targeted_escan: a length on 32 bits, 32 bytes */
 
 /* The scan result: struct brcmf_bss_info_le as the 7.45 firmware lays it out (L/fwil_types.h,
  * M/cyw43455_scan.hpp parse_bss_info). */
@@ -426,9 +442,16 @@ enum dtv_cyw43455_refusal {
 #define DTV_CYW_MAILBOX_US 1000000u	   /* the firmware's first mailbox */
 #define DTV_CYW_EXCHANGE_US 300000u	   /* one ioctl or iovar exchange */
 #define DTV_CYW_SCAN_US 6000000u	   /* one escan */
+#define DTV_CYW_SCAN_LINKED_US 10000000u   /* one in a network: M/9e7ee66 measured up to 6 s */
+#define DTV_CYW_LEVELS_US 5000000u	   /* between two readings of the link's level and rate */
+#define DTV_CYW_LEVELS_BUSY_US 15000000u   /* the same on a busy link (P/ worker) */
 #define DTV_CYW_STEP_US 2u		   /* between two polls of the host */
 #define DTV_CYW_SCAN_INTERVAL_US 30000000u /* between two scans, at least */
 #define DTV_CYW_POLL_US 100000u		   /* the safety net under the interrupt */
+#define DTV_CYW_HELD_PASSES 8u		   /* passes in a row for a card that still asserts */
+#define DTV_CYW_HELD_US 1000u		   /* then one every ms (M/wifi_sdio_dat1.cpp) */
+#define DTV_CYW_RESTART_MAX 3u		   /* restarts in a row of a card that stops */
+#define DTV_CYW_RESTART_STEADY_US 60000000u /* one that ran that long has them all again */
 
 /* ---- The station's bounds -------------------------------------------------------------------- */
 #define DTV_CYW_JOIN_TIMEOUT_US 6000000u      /* one association attempt (matches 6 s retry window) */
@@ -472,13 +495,28 @@ enum dtv_cyw43455_refusal {
 
 struct dtv_cyw43455;
 
+/* One network as the card heard it, with all the elements of its beacon (ops->heard). */
+struct dtv_cyw43455_heard {
+	uint8_t bssid[6];
+	uint8_t ssid_len;
+	const uint8_t *ssid;
+	uint16_t chanspec;	 /* D11AC, as wide as the network is */
+	uint8_t control_channel; /* 0: the record does not say */
+	uint8_t flags;		 /* the record's: 0x04, 0x10 (the rssi is not valid) */
+	int16_t rssi, noise, snr; /* dBm, dBm (0: not known), dB */
+	uint16_t beacon_interval, capability;
+	const uint8_t *ies;
+	uint32_t ies_len;
+};
+
 /*
  * The card interrupt (DAT1, GIC SPI 274).  The caller owns the kernel's line: irq_arm enables
  * it (the caller's handler calls dtv_cyw43455_interrupt) and answers 0 or an errno; irq_mask
  * and irq_unmask mask and unmask a level-triggered line; irq_disarm disables it for good.
  * The core masks the line once it has seen the card and unmasks it once it has drained it,
- * so that the level comes again.  When irq_arm is NULL or fails, the core polls: it asks for
- * sleeps of at most DTV_CYW_POLL_US.
+ * so that the level comes again; the host's own enables of the card interrupt, without which
+ * nothing reaches the line, are the core's.  When irq_arm is NULL or fails, the core polls: it
+ * asks for sleeps of at most DTV_CYW_POLL_US.
  */
 struct dtv_cyw43455_ops {
 	/* Device memory at the CPU physical address phys, size bytes; NULL when it cannot be
@@ -509,10 +547,12 @@ struct dtv_cyw43455_ops {
 	 */
 	void (*log)(void *ctx, const char *fmt, va_list ap);
 	/*
-	 * The thread sleeps until the card interrupts or us have passed.  NULL makes the core
-	 * sleep for the given time instead (sleep_us), the poll safety net.
+	 * The thread sleeps until the card interrupts, the caller has work for it (a frame to
+	 * send, a request) or us have passed; false when only the time ended it.  A wake that came
+	 * before the call counts.  NULL makes the core sleep for the given time instead
+	 * (sleep_us), the poll safety net.
 	 */
-	void (*wait_irq)(void *ctx, uint32_t us);
+	bool (*wait_irq)(void *ctx, uint32_t us);
 	/*
 	 * The lock of what several threads touch: the request slot, the scan table, the link's
 	 * state as it is shown.  A mutex: it is never taken from the interrupt, nor twice, and
@@ -537,6 +577,13 @@ struct dtv_cyw43455_ops {
 	 */
 	void (*shared_lock)(void *ctx);
 	void (*shared_unlock)(void *ctx);
+	/*
+	 * Each network that a scan hears, whole, as it is heard (the same one more than once): on the
+	 * core's thread, inside service(), under no lock.  What it points to is gone when it returns.
+	 * It may be called while a command waits for its answer: it copies, it never calls the core
+	 * nor waits.  NULL: nobody listens.
+	 */
+	void (*heard)(void *ctx, const struct dtv_cyw43455_heard *bss);
 };
 
 /* One BSS of the scan table.  The network's name is personal data of the neighbours: it is
@@ -557,6 +604,23 @@ struct dtv_cyw43455_bss {
 	uint8_t rsn_ie[DTV_WPA2_RSN_IE_MAX]; /* the beacon's RSN element, never logged */
 };
 
+/*
+ * How the thread was woken and what it moved since the link last came up (since the start before
+ * that): numbers alone.  A link that answers slowly shows here why: irqs at 0, the card's interrupt
+ * does not come; late, frames waited for the safety net; irq_held, the card still asserted once
+ * drained; credit_waits, the firmware had no room; power_save not 0, the radio sleeps.
+ */
+struct dtv_cyw43455_counters {
+	uint32_t irqs;				    /* interrupts taken */
+	uint32_t wakes_irq, wakes_work, wakes_poll; /* by the card, the caller, the safety net */
+	uint32_t late;	   /* passes that found frames after a wake by the safety net */
+	uint32_t irq_held; /* passes after which the card still asserted its interrupt */
+	uint32_t rx_data, tx_data;
+	uint32_t credit_waits, data_dropped;
+	int32_t power_save;	  /* the firmware's mode, read back; -1: not known */
+	int32_t power_save_found; /* what it was when it had to be set, the last time */
+};
+
 /* What dtv_cyw43455_link_state answers. */
 struct dtv_cyw43455_link {
 	enum dtv_cyw43455_link_state state;
@@ -569,12 +633,37 @@ struct dtv_cyw43455_link {
 	uint32_t eapol_sent, eapol_received;
 	uint32_t data_blocked_tx, data_blocked_rx;
 	uint32_t joins, leaves, rejoins, mic_failures;
+	struct dtv_cyw43455_counters counters;
+	/* for macOS (managed), all of them as the last pass of service() left them */
+	uint32_t scan_status;	/* of the last scan that ended: 0, the firmware's, or ~0 (timed out) */
+	uint16_t end_reason;	/* the 802.11 reason of the last link's end, 0: none came */
+	bool end_deauth;	/* it was a deauthentication, not a disassociation */
+	bool radio_on;		/* dtv_cyw43455_power */
+	uint32_t countries;	/* how many times the country was changed */
+	uint8_t address[6];	/* the station's address in use */
+	int16_t rssi_now, noise_now; /* dBm, read every 5 s while the link is up; 0: not known */
+	uint32_t rate_mbps, nrate;   /* the firmware's words, read at the same time; 0: not known */
+	uint16_t chanspec_now;	     /* the channel in use, as wide as both sides agreed; 0: not known */
+};
+
+#define DTV_CYW_SCAN_CHANNELS 64u /* of dtv_cyw43455_scan_channels */
+#define DTV_CYW_SCAN_NAMES 10u	  /* of dtv_cyw43455_scan_names (P/ kEscanMaxSsids) */
+#define DTV_CYW_TARGET_MAX 10u	  /* of dtv_cyw43455_join_targets */
+struct dtv_cyw43455_target {
+	uint8_t bssid[6];
+	uint8_t channel; /* its control channel; 0: any */
+};
+
+/* The name of a network to ask for; never logged. */
+struct dtv_cyw43455_name {
+	uint8_t len; /* 0: any network */
+	uint8_t bytes[DTV_CYW_SSID_MAX];
 };
 
 /* Statistics, for one line a boot and the decades. */
 struct dtv_cyw43455_stats {
 	uint32_t irqs;	    /* interrupts of the card taken */
-	uint32_t polls;	    /* wakes of the thread */
+	uint32_t polls;	    /* passes of the thread */
 	uint32_t rx_frames; /* SDPCM frames received, all channels */
 	uint32_t rx_bytes;
 	uint32_t rx_events; /* firmware events */
@@ -592,6 +681,7 @@ struct dtv_cyw43455_stats {
 	uint32_t scan_invalid;	  /* escan results refused */
 	uint32_t rx_events_other; /* the events that are not scan results */
 	uint32_t data_dropped;	  /* data frames received while one was waiting */
+	uint32_t wakes_irq, wakes_work, wakes_poll, late, irq_held; /* dtv_cyw43455_counters */
 };
 
 struct dtv_cyw43455_core { /* one core the enumeration found */
@@ -609,6 +699,9 @@ struct dtv_cyw43455 {
 	 * scan logs one line with the count and no bss line: a neighbour's network (its OUI,
 	 * its name's length) is personal data. */
 	bool quiet;
+	/* Set by the caller after init too: macOS drives the station (dtvwifi=2).  The core then
+	 * never scans nor joins again of its own; it reads the level and the rate of the link. */
+	bool managed;
 	volatile void *host;
 	volatile void *cfg;
 	volatile void *pinctrl;
@@ -635,6 +728,8 @@ struct dtv_cyw43455 {
 	bool dat1_available;
 	volatile uint32_t irq_pending; /* set by the interrupt, taken by the thread */
 	uint8_t cccr_int_enable_saved;
+	uint8_t irq_held; /* passes in a row that moved no frame and left the card asserting */
+	uint32_t irq_frames; /* the frames moved when the last of them ended */
 	/* the chip */
 	uint32_t chip_id, chip_rev, tcm_bytes;
 	struct dtv_cyw43455_core cr4, sdio, d11[2];
@@ -650,6 +745,9 @@ struct dtv_cyw43455 {
 	bool global_flow;      /* the chip asks us to stop sending */
 	uint16_t request;      /* the next BCDC request id */
 	bool firmware_up;
+	bool gone; /* the firmware halted, or the card does not answer: it is asked nothing more */
+	uint8_t restarts;    /* how often in a row the card was started again */
+	uint64_t started_us; /* when its firmware last came up */
 	uint32_t firmware_status;
 	/* the scan */
 	uint16_t scan_id;
@@ -662,17 +760,28 @@ struct dtv_cyw43455 {
 	uint32_t scan_reports;
 	uint8_t bss_count;
 	struct dtv_cyw43455_bss bss[DTV_CYW_BSS_MAX];
+	uint32_t bss_seen[DTV_CYW_BSS_MAX]; /* when each was last heard, in records */
+	uint32_t bss_records;
+	bool scan_version2;	/* the escan request that the firmware takes */
+	bool scan_version_known;
+	bool scan_counted;	/* somebody waits for the end of the one that runs */
+	bool scan_told;		/* that end is counted, and not published yet */
+	uint32_t scan_limit_us; /* how long the one that runs may take */
+	uint32_t scan_result;	/* struct dtv_cyw43455_link's scan_status */
 	/* the data path: a ring of the received frames */
 	uint8_t data_head, data_tail; /* tail: where the next goes; head: the next to take */
 	uint16_t data_len[DTV_CYW_DATA_SLOTS];
 	bool associated; /* the link is up: the data path checks it */
-	/* the MAC and the country, as the firmware took them */
+	/* the MAC and the country in use, as the firmware took them */
 	uint8_t mac[6];
 	char country[3];
+	uint32_t countries;
 	/* the frame retry limits read back from the firmware (M/c565e2c; 0 if unknown) */
 	uint32_t short_tries, long_tries;
+	int32_t power_save, power_save_found; /* as struct dtv_cyw43455_counters has them */
 	bool stopping;
 	struct dtv_cyw43455_stats stats;
+	struct dtv_cyw43455_stats stats_up; /* stats when the link last came up */
 	uint8_t decade_bad_header, decade_bad_glom, decade_truncated, decade_io_errors;
 	uint8_t decade_credit;
 	/* ---- The station: the core's thread alone, but for what the lock guards ---- */
@@ -690,6 +799,18 @@ struct dtv_cyw43455 {
 	uint8_t join_bssid[6];
 	uint8_t join_channel;
 	int16_t join_rssi;
+	struct dtv_cyw43455_target join_targets[DTV_CYW_TARGET_MAX];
+	uint8_t join_target_count; /* 0: any access point of that name */
+	uint16_t end_reason;
+	bool end_deauth;
+	/* the level and the rate of the link (managed): one is read a pass, all of them every 5 s */
+	uint8_t levels_step; /* the next to read, 0: none is under way */
+	uint64_t levels_next_us;
+	int16_t rssi_now, noise_now;
+	uint32_t rate_mbps, nrate;
+	uint16_t chanspec_now;
+	bool levels_reading;	/* the command under way is one of them */
+	uint32_t levels_failed; /* how many failed, for the log */
 	/* the join in progress, for retries without rescanning (Project Malum, commit 85ae010,
 	 * MIT): up to DTV_CYW_JOIN_RETRY_MAX tries within DTV_CYW_JOIN_RETRY_WINDOW_US, never
 	 * once the handshake has begun. */
@@ -720,6 +841,20 @@ struct dtv_cyw43455 {
 	uint8_t request_ssid[DTV_CYW_SSID_MAX];
 	uint8_t request_ssid_len;
 	uint8_t request_pmk[DTV_WPA2_PMK_BYTES];
+	struct dtv_cyw43455_target request_targets[DTV_CYW_TARGET_MAX];
+	uint8_t request_target_count;
+	uint16_t request_chanspecs[DTV_CYW_SCAN_CHANNELS];
+	uint8_t request_chanspec_count;
+	struct dtv_cyw43455_name request_names[DTV_CYW_SCAN_NAMES];
+	uint8_t request_name_count;
+	bool request_counted;	/* the scan of the slot is one whose end is told */
+	bool request_displaced; /* such a scan waited, and a leave took its place */
+	bool scan_owed;		/* such a scan was accepted, and its end is not in shown yet */
+	/* under it too, a place each: what macOS asked last of the radio, the country, the address */
+	bool radio_ask_off, radio_off;
+	char request_country[2]; /* [0] 0: none waits */
+	uint8_t request_address[6];
+	bool request_address_set;
 	struct dtv_cyw43455_link shown;
 	/* the counters */
 	uint32_t eapol_sent, eapol_received;
@@ -759,12 +894,28 @@ int dtv_cyw43455_identify(struct dtv_cyw43455 *w);
 int dtv_cyw43455_download(struct dtv_cyw43455 *w, const char *country);
 
 /*
- * One pass of the thread: takes the interrupt or the poll, drains the card, logs what the
- * firmware said, keeps the scan table fresh (a scan every DTV_CYW_SCAN_INTERVAL_US at most)
- * and returns.  It never waits longer than a scan needs; the caller calls it again.  Returns
- * 0, or the error that ends the driver (the card stopped answering, the firmware halted).
+ * One pass of the thread: sleeps until there is something to do, takes the interrupt or the
+ * poll, drains the card, logs what the firmware said, keeps the scan table fresh (a scan every
+ * DTV_CYW_SCAN_INTERVAL_US at most) and returns.  The sleep comes FIRST: what the pass drained
+ * and the credits it brought are the caller's when it returns, and the caller takes every
+ * received frame and sends what it holds before it calls again.  It never waits longer than a
+ * scan needs.  Returns
+ * 0, or an error when the card stopped answering or its firmware halted, whichever command found
+ * it: the link and the scan have ended then, and who looks is told.  The caller has the card
+ * started again (dtv_cyw43455_restart), or stops.
  */
 int dtv_cyw43455_service(struct dtv_cyw43455 *w);
+
+/*
+ * After an error of dtv_cyw43455_service: the card switched off and on, its firmware loaded again
+ * from the payload, the country and the address that macOS had chosen asked for again, the radio
+ * off if it wants it off; the lost network is joined again as after any other loss, unless macOS
+ * drives the station.  country is the caller's, as for dtv_cyw43455_download.  The interrupt's
+ * handler stays registered.  It takes about a second, on the core's thread.  Returns 0, EBUSY when
+ * the card has stopped DTV_CYW_RESTART_MAX times in a row, or the error of the step that failed:
+ * the caller then stops.
+ */
+int dtv_cyw43455_restart(struct dtv_cyw43455 *w, const char *country);
 
 /* Starts a scan now; returns 0, or EBUSY while one runs.  A scan completes inside service(). */
 int dtv_cyw43455_scan_start(struct dtv_cyw43455 *w);
@@ -812,6 +963,53 @@ int dtv_cyw43455_scan_request(struct dtv_cyw43455 *w);
 
 /* The link's state as the last pass of service() left it, or as it was asked to become. */
 int dtv_cyw43455_link_state(struct dtv_cyw43455 *w, struct dtv_cyw43455_link *out);
+
+/* ---- For macOS, which drives the station (managed): from any thread ----------------------------
+ *
+ * The same rules: posted, then carried out by service(); 0, EBUSY, ENODEV or EINVAL.
+ */
+
+/* A passive scan of those 20 MHz channels (D11AC chanspecs), of all when count is 0; at most
+ * DTV_CYW_SCAN_CHANNELS.  In a network too, but not while one is being joined.  EBUSY while a scan
+ * runs or another request waits.  scans moves when it ended, scan_status says how. */
+int dtv_cyw43455_scan_channels(struct dtv_cyw43455 *w, const uint16_t *chanspecs, uint32_t count);
+
+/* The same, asking for those networks by their names, at most DTV_CYW_SCAN_NAMES: one that hides
+ * its name answers nothing else.  The names go out on the air, but on the channels where the
+ * firmware may only listen (radars).  With no name it is the passive scan above. */
+int dtv_cyw43455_scan_names(struct dtv_cyw43455 *w, const uint16_t *chanspecs, uint32_t count,
+			    const struct dtv_cyw43455_name *names, uint32_t name_count);
+
+/* Joins the first of these access points that the scan table has with that name, or that hides its
+ * name, and that we may join, in the order given; with count 0, the strongest of that name
+ * (dtv_cyw43455_join). */
+int dtv_cyw43455_join_targets(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8_t ssid_len,
+			      const uint8_t pmk[DTV_WPA2_PMK_BYTES],
+			      const struct dtv_cyw43455_target *targets, uint32_t count);
+
+/* The radio on or off (off ends the link and the scan), the country (two capital letters), the
+ * station's address (a private one of macOS's, or the card's own again; unicast): each has a place
+ * of its own and the last asked wins.  The country and the address wait until no network is being
+ * joined; the address waits until the station is in none. */
+int dtv_cyw43455_power(struct dtv_cyw43455 *w, bool on);
+int dtv_cyw43455_country(struct dtv_cyw43455 *w, const char country[2]);
+int dtv_cyw43455_address(struct dtv_cyw43455 *w, const uint8_t address[6]);
+
+/* ---- The same, from the core's thread alone, between two calls of service() -------------------- */
+
+/* The firmware's answers as they come: "chanspecs" (a count, then as many words; its length in
+ * *length), the 12 bytes of "country", and the "per_chan_info" word of a 20 MHz chanspec. */
+int dtv_cyw43455_read_chanspecs(struct dtv_cyw43455 *w, uint8_t *out, uint32_t max,
+				uint32_t *length);
+int dtv_cyw43455_read_country(struct dtv_cyw43455 *w, uint8_t out[12]);
+int dtv_cyw43455_read_channel_info(struct dtv_cyw43455 *w, uint16_t chanspec, uint32_t *info);
+
+/* The name of the network that is being joined or in use, *length 0 when there is none: a network
+ * that hides its name is shown by it.  Never logged. */
+const uint8_t *dtv_cyw43455_network_name(const struct dtv_cyw43455 *w, uint32_t *length);
+
+/* The RSN element that we associate with, for who shows it. */
+const uint8_t *dtv_cyw43455_rsn_element(uint32_t *length);
 
 #if defined(__cplusplus)
 }

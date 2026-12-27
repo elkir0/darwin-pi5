@@ -1861,6 +1861,7 @@ rw_bisect_within(void)
 	size_t indirectOffset;
 	/* the encoder's raster state at the draw (rwa_draw.cull_mode and after) */
 	unsigned cullMode, winding, fillMode, depthClamp;
+	BOOL openGLClip;                /* rwa_draw.opengl_clip */
 	float depthBias[3];
 	unsigned threadgroupBytes[32];  /* -setThreadgroupMemoryLength:atIndex:, by index */
 	/* a blit (DtvMetalBlitEncoder): which kind, from what to what, where */
@@ -12251,6 +12252,7 @@ rw_bisect_skipped_group(void)
 		.winding = work->winding,
 		.fill_mode = work->fillMode,
 		.depth_clamp = work->depthClamp,
+		.opengl_clip = work->openGLClip,
 		.depth_bias = work->depthBias[0],
 		.depth_slope_scale = work->depthBias[1],
 		.depth_bias_clamp = work->depthBias[2],
@@ -12756,6 +12758,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	id _indirect;                   /* the next draw's arguments are here (an indirect draw) */
 	NSUInteger _indirectOffset;
 	unsigned _cullMode, _winding, _fillMode, _depthClamp;   /* raster state, Metal's enums */
+	BOOL _openGLClip;               /* the pass is OpenGL's: rwa_draw.opengl_clip */
 	float _blendColor[4];
 	float _depthBias[3];
 	id _depth;
@@ -12807,6 +12810,11 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		return nil;
 	}
 	_commandBuffer = commandBuffer;
+	/* macOS's OpenGL sets it, and leaves clip z as OpenGL has it: with Metal's volume all that lies in front of
+	 * z = 0 was cut away, a VLC film first (its quad is at -1), where the pass has a depth attachment */
+	SEL openGL = sel_getUid("openGLModeEnabled");
+	_openGLClip = [descriptor respondsToSelector:openGL] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(descriptor, openGL);
 
 	/* What the pass is drawing into, and whether it begins by clearing. Metal keeps this in
 	 * the pass descriptor rather than in the pipeline, so it belongs to the encoder. */
@@ -13196,6 +13204,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	work->winding = _winding;
 	work->fillMode = _fillMode;
 	work->depthClamp = _depthClamp;
+	work->openGLClip = _openGLClip;
 	memcpy(work->depthBias, _depthBias, sizeof(_depthBias));
 	work->vertexBufferCount = _vertexBufferCount;
 	for (unsigned i = 0; i < _vertexBufferCount; i++) {

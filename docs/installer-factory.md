@@ -30,6 +30,7 @@ python -m tools.installer check dist/….zip                 # both refusals and
 | `metal` | `scripts/build-metal-macos.sh`: `DtvMetal.bundle` with `libdtv-air.dylib` inside. The film decoder's front end is in it |
 | `hdmi-audio`, `null-audio` | `tools/audio/*/build.sh` |
 | `display-keep` | `tools/guest-update/display-keep` |
+| `companion` | `scripts/build-companion.sh`: `dtv-companion-helper` (`/usr/local/libexec/dtv/`) and `Pi Companion.app` (`/Applications/`); its launchd job (`org.darwin-pi5.companion.plist`) comes from the repository |
 | `apsl` | `APPLE_LICENSE` of the XNU sources: a binary of XNU travels with the whole text |
 
 Options worth knowing:
@@ -77,10 +78,12 @@ has (`py39.py` gives the repository's tools what they use of 3.11).
 | the restore image | `media.py` | System, SystemOS, AppOS images, the kernel collection, three trust caches; digests pinned |
 | the kernel | `kernel.py` | Apple's kexts joined (`tools.prelink`), the trust cache of Apple's three lists and our programs |
 | iSC | `rootfs.py` | 2 GiB, with the volumes xART, Preboot and Hardware |
-| macOS | `rootfs.py`, `filetree.py`, `apfs.py` | a clone of Apple's System image grown, with Data, Preboot and VM |
-| the payloads | `kernel.py` | `payload.bin` (*everyday*) and `payload-strict.bin`, from `daily.conf` and `strict.conf` of `configs/macos-27/profiles` |
+| macOS | `rootfs.py`, `filetree.py`, `apfs.py` | a clone of Apple's System image grown, with Data, Preboot and VM; the administrator account, Pi Companion in `/Applications` and the Dock; `launchd-list.plist` (`tools.launchdlist`) |
+| the payloads | `kernel.py` | `payload.bin` (*everyday*) and `payload-strict.bin`, from `daily.conf` and `strict.conf` of `configs/macos-27/profiles`, with `launchd-list` as a blob |
 | the disk | `boot.py`, `fat32.py`, `gpt.py`, `compose.py` | one file: BOOT, iSC, macOS |
 | the check | `verify.py` | our reading, then `fsck_msdos -n` and `fsck_apfs -n` |
+
+With System Integrity Protection on, `launchd` ignores `launchctl disable` for Apple's services that are not in its `RemovableServices` list, so step 5 extends Apple's file with the kit's `services.tsv` and step 6 packs the result as the `launchd-list` blob for the kernel to substitute in memory at boot without touching the System volume. Pi Companion's root helper answers only an administrator of the machine, which `rootfs.add_account` makes the new account already.
 
 `state.json` in the work folder has the digest of what each step was made from, never the password.
 
@@ -131,7 +134,9 @@ bundle, and it **publishes nothing**: a release is made by a person, from a comp
 
 - [ ] A disk made by the installer started on a Pi 5, from USB, without the bench; the same with *strict*. Then make *strict* the
       installer's own default, as it is the bench's since 2026-12-26 (`--profile` in `cli.py`, `docs/install.md`).
-- [ ] The first start's script (`firstboot.sh`) seen at work: macOS starts the jobs of `/Library` with the first session, and QEMU has no
+- [x] A whole disk made from a full kit of the day (kernel `w105`, update `u91`, then `w107` and `w108` with `u95` and Pi Companion, 2026-12-26): right for our reading and for Apple's `fsck`, and a session
+      opened from it under QEMU in the *strict* profile. The bench's own Pi has `BOOT_ORDER=0xf12` (network, card): it starts such a disk with `BOOT` on a card, or with another order.
+- [ ] The first start's script (`firstboot.sh`) seen at work to its end (under QEMU it was putting the services to rest, one in thirty seconds, when the trial of 15 minutes ended; launchd had our list, and the helper of Pi Companion ran): macOS starts the jobs of `/Library` with the first session, and QEMU has no
       screen for one. Same for the names, the keyboard and the language that were chosen.
 - [ ] The programs built without the builder's paths, or the scrubbed ones tried on the board.
 - [ ] `write` tried on a real drive: only files and a made-up `diskutil` were used so far.

@@ -7,6 +7,7 @@ import os
 import random
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -356,6 +357,35 @@ def test_a_drive_too_small_is_not_written(
     mark = drives.list_drives(ask)[1].fingerprint
     with pytest.raises(InstallError, match="too small"):
         drives.write_as_root(image, "disk4", mark, ask, folder=str(tmp_path))
+
+
+def test_a_drive_that_is_in_use_can_be_tried_again(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    busy = b"Unmount of disk4 failed: at least one volume could not be unmounted\n"
+    busy += b"Unmount was dissented by PID 957 (/System/Library/CoreServices/Finder.app)\n"
+    answers = [subprocess.CompletedProcess([], 1, b"", busy)] * 2
+    answers.append(subprocess.CompletedProcess([], 0, b"", b""))
+    questions: list[str] = []
+    calls: list[list[str]] = []
+
+    def run(command: list[str], **_more: object) -> subprocess.CompletedProcess:
+        calls.append(command)
+        return answers[len(calls) - 1]
+
+    monkeypatch.setattr(drives.subprocess, "run", run)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", questions.append)
+    drives.unmount("disk4")
+    assert calls == [["diskutil", "unmountDisk", "disk4"]] * 3 and len(questions) == 2
+    assert "Finder.app" in capsys.readouterr().out
+
+    # a script has nobody to ask: it ends with the same words
+    calls.clear()
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+    with pytest.raises(InstallError, match="Finder.app") as stopped:
+        drives.unmount("disk4")
+    assert "run the same command again" in stopped.value.hint
 
 
 class Faulty(io.BytesIO):

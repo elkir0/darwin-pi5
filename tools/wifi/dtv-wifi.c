@@ -48,6 +48,7 @@ static const char *const k_refusals[] = {
     "the access point does not accept the passphrase",
     "the access point signs other ciphers than it announces: not safe",
     "the access point refused the association",
+    "the card stopped answering, or its firmware halted",
 };
 enum { STATE_UP = 3, STATE_REFUSED = 5 };
 
@@ -64,9 +65,11 @@ word(const char *const *words, size_t count, uint32_t n)
 static int
 fail(const char *what, kern_return_t kr)
 {
-	const char *why = kr == kIOReturnBusy	    ? "another request waits"
-			  : kr == kIOReturnNotReady ? "its firmware does not run"
-						    : "see the kernel's log";
+	const char *why = kr == kIOReturnBusy		   ? "another request waits"
+			  : kr == kIOReturnNotReady	   ? "its firmware does not run"
+			  : kr == kIOReturnExclusiveAccess ? "macOS drives it (dtvwifi=2): "
+							     "use the Wi-Fi menu"
+							   : "see the kernel's log";
 
 	fprintf(stderr, "dtv-wifi: %s: %s (0x%x)\n", what, why, kr);
 	return 1;
@@ -275,6 +278,7 @@ static int
 do_status(void)
 {
 	struct dtv_wifi_uc_status st;
+	struct dtv_wifi_uc_counters n;
 
 	if (!status(&st)) {
 		return 1;
@@ -292,6 +296,19 @@ do_status(void)
 	printf("closed port: %u frames not sent, %u not taken\n", st.data_blocked_tx,
 	    st.data_blocked_rx);
 	printf("joins:      %u, %u of them again; %u leaves\n", st.joins, st.rejoins, st.leaves);
+	/* an older driver does not have them */
+	if (call(DTV_WIFI_UC_COUNTERS, NULL, 0, &n, sizeof(n)) != KERN_SUCCESS) {
+		return 0;
+	}
+	printf("since the link last came up:\n");
+	printf("interrupts: %u, %u passes with the card still asserting after\n", n.irqs, n.irq_held);
+	printf("wakes:      %u by the card, %u by something to send or do, %u by the 100 ms poll\n",
+	    n.wakes_irq, n.wakes_work, n.wakes_poll);
+	printf("late:       %u polls that found frames the interrupt had not announced\n", n.late);
+	printf("frames:     %u in, %u out; %u waits for a credit, %u received and dropped\n", n.rx_data,
+	    n.tx_data, n.credit_waits, n.data_dropped);
+	printf("power save: %d, the firmware had %d (0: off; -1: not known)\n", n.power_save,
+	    n.power_save_found);
 	return 0;
 }
 

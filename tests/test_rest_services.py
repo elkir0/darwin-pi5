@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "guest-update" / "rest-services.sh"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "tools" / "guest-update" / "rest-services.sh"
+CATALOGUE = ROOT / "tools" / "guest-update" / "services.tsv"
 
 LAUNCHCTL = """#!/bin/sh
 echo "$@" >> {box}/calls
@@ -37,6 +40,23 @@ KEPT = re.compile(
 )
 
 
+def rest_rows() -> list[tuple[str, str, str]]:
+    """Return (group, domain, label) for every kind 'rest' row in services.tsv."""
+    rows: list[tuple[str, str, str]] = []
+    for raw in CATALOGUE.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        group, kind, domain, label = raw.split("\t")
+        if kind == "rest":
+            rows.append((group, domain, label))
+    return rows
+
+
+def labels(domain: str) -> list[str]:
+    return [label for _, row_domain, label in rest_rows() if row_domain == domain]
+
+
 @pytest.fixture
 def box(tmp_path: Path) -> Path:
     (tmp_path / "bin").mkdir()
@@ -44,15 +64,20 @@ def box(tmp_path: Path) -> Path:
     path = tmp_path / "bin" / "launchctl"
     path.write_text(LAUNCHCTL.format(box=tmp_path))
     path.chmod(0o755)
+    shutil.copy(CATALOGUE, tmp_path / "services.tsv")
     return tmp_path
 
 
-def run(box: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+def run(
+    box: Path, *arguments: str, env_extra: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ,
         "PATH": f"{box}/bin:{os.environ['PATH']}",
         "REST_STATE": str(box / "dtv" / "taken"),
     }
+    if env_extra:
+        env.update(env_extra)
     script = SCRIPT.read_text().replace("PATH=/usr/bin:/bin:/usr/sbin:/sbin", ":")
     copy = box / "rest-services.sh"
     copy.write_text(script)
@@ -66,21 +91,15 @@ def run(box: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def labels(name: str) -> list[str]:
-    found = re.search(rf'^{name}="\n(.*?)^"$', SCRIPT.read_text(), re.M | re.S)
-    assert found
-    return found[1].split()
-
-
 def test_no_service_that_the_desktop_needs_is_named() -> None:
-    names = labels("SYSTEM") + labels("AGENTS")
+    names = labels("system") + labels("user")
     assert len(names) == len(set(names)) > 30
     assert all(n.startswith("com.apple.") for n in names)
     assert [n for n in names if KEPT.search(n)] == []
 
 
 def test_on_then_off_gives_back_what_was_taken_and_no_more(box: Path) -> None:
-    system, agents = labels("SYSTEM"), labels("AGENTS")
+    system, agents = labels("system"), labels("user")
     done = run(box, "on")
     assert done.returncode == 0, done.stderr
     taken = (box / "dtv" / "taken").read_text().splitlines()
@@ -97,6 +116,55 @@ def test_on_then_off_gives_back_what_was_taken_and_no_more(box: Path) -> None:
     assert re.findall(r'"(.*)" => disabled', state) == ["com.apple.apsd"]
     assert not (box / "dtv" / "taken").exists()
     assert "nothing was put to rest" in run(box, "off").stdout
+
+
+def test_group_argument_changes_only_that_group(box: Path) -> None:
+    photos = [label for group, _, label in rest_rows() if group == "photos"]
+    assert len(photos) >= 3
+
+    assert run(box, "on").returncode == 0
+    all_taken = (box / "dtv" / "taken").read_text().splitlines()
+
+    off_photos = run(box, "off", "photos")
+    assert off_photos.returncode == 0, off_photos.stderr
+    assert f"{len(photos)} services run again" in off_photos.stdout
+
+    remaining = (box / "dtv" / "taken").read_text().splitlines()
+    assert len(remaining) == len(all_taken) - len(photos)
+    for label in photos:
+        assert f"user/501 {label}" not in remaining
+
+    show_photos = run(box, "show", "photos")
+    assert show_photos.returncode == 0
+    assert show_photos.stdout.count("runs") == len(photos)
+    assert "rests" not in show_photos.stdout
+
+    on_photos = run(box, "on", "photos")
+    assert on_photos.returncode == 0, on_photos.stderr
+    after = (box / "dtv" / "taken").read_text().splitlines()
+    assert set(after) == set(all_taken)
+    assert "runs" not in run(box, "show", "photos").stdout
+
+
+def test_unknown_group_is_refused(box: Path) -> None:
+    for bad in ("nope", "protected", "spotlight"):
+        done = run(box, "on", bad)
+        assert done.returncode == 2
+        assert bad in done.stderr
+    assert not (box / "calls").exists()
+
+
+def test_missing_catalogue_fails_without_changing_anything(box: Path) -> None:
+    (box / "services.tsv").unlink()
+    done = run(box, "on")
+    assert done.returncode == 1
+    assert "services.tsv" in done.stderr
+    assert not (box / "calls").exists()
+    assert not (box / "dtv" / "taken").exists()
+
+    overridden = run(box, "show", env_extra={"REST_LIST": str(box / "missing.tsv")})
+    assert overridden.returncode == 1
+    assert "missing.tsv" in overridden.stderr
 
 
 def test_a_refusal_is_not_counted(box: Path) -> None:

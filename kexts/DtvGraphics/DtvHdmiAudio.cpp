@@ -37,6 +37,7 @@
  * strings keep at least one constant in __TEXT: ld -kext -segaddr asserts when __TEXT is empty
  * (ADR 0020).
  */
+#include "DtvHdmiPorts.h"
 #include "DtvPlatform.h"
 #include "dtv_hdmiaudio.h"
 #include "dtv_hdmiaudio_ring.h"
@@ -499,7 +500,7 @@ void DtvHdmiAudio::bringUp()
 		return;
 	}
 	IOLog("DtvHdmiAudio: dtvhdmiaudio=%u: HVS revision 0x%02x\n", fMode, hvs);
-	port = dtv_hdmiaudio_probe(&kOps, this, kRateHz);
+	port = dtv_hdmiaudio_probe(&kOps, this, kRateHz, dtvHdmiConsolePort());
 	if (port < 0) {
 		return; /* the probe logged both ports; there is nothing to do */
 	}
@@ -530,7 +531,9 @@ void DtvHdmiAudio::bringUp()
 		releaseRing();
 		return;
 	}
+	dtvHdmiClocksTake();
 	rc = dtv_hdmiaudio_start(&fAudio, fPort, kRateHz);
+	dtvHdmiClocksGive();
 	if (rc != 0) {
 		IOLog("DtvHdmiAudio: the start failed (errno %d): nothing plays\n", -rc);
 		releaseRing();
@@ -584,7 +587,9 @@ void DtvHdmiAudio::bringUpFeed(uint32_t hvs)
 		return;
 	}
 	fInited = true;
+	dtvHdmiClocksTake();
 	rc = dtv_hdmiaudio_start(&fAudio, fPort, kRateHz);
+	dtvHdmiClocksGive();
 	if (rc != 0) {
 		IOLog("DtvHdmiAudio: the start failed (errno %d): off\n", -rc);
 		releaseRing(); /* it keeps the ring when the DMA is stuck */
@@ -649,8 +654,11 @@ void DtvHdmiAudio::poll()
 
 void DtvHdmiAudio::finish()
 {
-	int rc = dtv_hdmiaudio_stop(&fAudio);
+	int rc;
 
+	dtvHdmiClocksTake();
+	rc = dtv_hdmiaudio_stop(&fAudio);
+	dtvHdmiClocksGive();
 	fPlaying = false;
 	IOLog("DtvHdmiAudio: stopped after %u s (errno %d)\n", fSecs, -rc);
 	releaseRing();
@@ -940,7 +948,9 @@ void DtvHdmiAudio::stop(IOService *provider)
 		(void)thread_call_cancel_wait(fTick);
 	}
 	if (fInited) {
+		dtvHdmiClocksTake();
 		(void)dtv_hdmiaudio_stop(&fAudio);
+		dtvHdmiClocksGive();
 		fPlaying = false;
 		releaseRing();
 	}
@@ -968,7 +978,9 @@ void DtvHdmiAudio::systemWillShutdown(IOOptionBits specifier)
 	feedStop();
 	if (fInited) {
 		fInited = false; /* no feed starts after this */
+		dtvHdmiClocksTake();
 		(void)dtv_hdmiaudio_stop(&fAudio);
+		dtvHdmiClocksGive();
 		fPlaying = false;
 	}
 	IOService::systemWillShutdown(specifier);

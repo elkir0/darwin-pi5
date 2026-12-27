@@ -50,6 +50,7 @@ from tools.installer.kitlist import (
     PYTHON,
     PYTHON_FACTORY_ONLY,
     REPOSITORY,
+    Input,
     Item,
 )
 from tools.installer.refuse import DATA, MACHO, TEXT, Subject, apple_problems, personal_problems
@@ -216,12 +217,17 @@ def gather(plan: Plan) -> tuple[list[KitFile], list[str]]:
             hint="build them, say where they are (--input NAME=PATH), or make a --partial kit",
             code=EXIT_MISSING,
         )
-    files = []
-    for item in (*FILES, *_python_items(), *BINARIES):
+    items = (*FILES, *_python_items(), *BINARIES)
+    explicit = {item.path for item in items if not item.folder}
+    files: list[KitFile] = []
+    for item in items:
         if item.source in missing:
             continue
         base = ROOT if item.source == REPOSITORY else plan.inputs[item.source]
         path = base / item.part if item.part else base
+        if item.folder:
+            files.extend(_gather_folder(item, path, explicit))
+            continue
         if path.is_symlink() or not path.is_file():
             raise InstallError(f"{item.path}: {path} is not a file", code=EXIT_MISSING)
         origin = f"{REPOSITORY}:{item.part}" if item.source == REPOSITORY else item.source
@@ -230,21 +236,59 @@ def gather(plan: Plan) -> tuple[list[KitFile], list[str]]:
         )
     for entry in INPUTS:
         if entry.folder and entry.name not in missing:
-            _nothing_else(entry.name, plan.inputs[entry.name])
+            _nothing_else(entry, plan.inputs[entry.name])
     return files, missing
 
 
-def _nothing_else(name: str, folder: Path) -> None:
+def _gather_folder(item: Item, folder: Path, explicit: set[str]) -> list[KitFile]:
+    """Expand a folder item into sorted files; explicit items inside it keep their own entry."""
+    if folder.is_symlink() or not folder.is_dir():
+        raise InstallError(f"{item.path}: {folder} is not a folder", code=EXIT_MISSING)
+    gathered: list[KitFile] = []
+    any_file = False
+    for child in sorted(folder.rglob("*")):
+        if child.name == ".DS_Store":
+            continue
+        rel = child.relative_to(folder).as_posix()
+        kit_path = f"{item.path}/{rel}"
+        if child.is_symlink():
+            raise InstallError(f"{kit_path}: {child} is not a file", code=EXIT_MISSING)
+        if child.is_dir():
+            continue
+        any_file = True
+        if kit_path in explicit:
+            continue
+        part = f"{item.part}/{rel}" if item.part else rel
+        origin = f"{REPOSITORY}:{part}" if item.source == REPOSITORY else item.source
+        gathered.append(
+            KitFile(kit_path, child.read_bytes(), item.kind, item.licence, origin, item.executable)
+        )
+    if not any_file:
+        raise InstallError(f"{item.path}: {folder} has no files", code=EXIT_MISSING)
+    return gathered
+
+
+def _nothing_else(entry: Input, folder: Path) -> None:
     """A folder given as an input holds what the list says and no more."""
-    listed = {item.part for item in BINARIES if item.source == name}
+    listed = {
+        item.part for item in BINARIES if item.source == entry.name and not item.folder
+    } | set(entry.ignored)
+    folders = tuple(
+        f"{item.part}/" if item.part else ""
+        for item in BINARIES
+        if item.source == entry.name and item.folder
+    )
     found = {
         path.relative_to(folder).as_posix()
         for path in folder.rglob("*")
         if (path.is_file() or path.is_symlink()) and path.name != ".DS_Store"
     }
-    if extra := sorted(found - listed):
+    extra = sorted(
+        name for name in found if name not in listed and not (folders and name.startswith(folders))
+    )
+    if extra:
         raise InstallError(
-            f"the input {name} has files that the list does not: {', '.join(extra)}",
+            f"the input {entry.name} has files that the list does not: {', '.join(extra)}",
             hint="add them to tools/installer/kitlist.py, with their licence, or take them out",
             code=EXIT_REFUSED,
         )

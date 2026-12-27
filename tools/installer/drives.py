@@ -248,6 +248,25 @@ def read_back(image: BinaryIO, target: BinaryIO, table: gpt.Table) -> None:
         raise InstallError("the partition table of the drive is not right", code=EXIT_CHECK)
 
 
+def unmount(device: str) -> None:
+    """Take the drive from the Mac. Who still uses it is named, and the user may try again: the
+    image is checked and the name of the drive typed already (Pectin, issue 62)."""
+    while True:
+        done = subprocess.run(["diskutil", "unmountDisk", device], capture_output=True)
+        if done.returncode == 0:
+            return
+        said = (done.stderr + done.stdout).decode("utf-8", "replace").strip().splitlines()
+        problem = "\n  ".join([f"{device} is in use on this Mac, nothing was written:", *said])
+        close = "close what uses it: a window of the Finder, a program, a copy"
+        if not sys.stdin.isatty():
+            raise InstallError(problem, hint=f"{close}; then run the same command again")
+        say(problem)
+        try:
+            input(f"  -> {close}; then press Return (Ctrl-C stops): ")
+        except EOFError:
+            raise InstallError("no answer: nothing was written", code=EXIT_USAGE) from None
+
+
 def write_as_root(
     image: Path, device: str, fingerprint: str, ask: Diskutil = diskutil, *, folder: str = "/dev"
 ) -> None:
@@ -259,7 +278,7 @@ def write_as_root(
             f"{device} is now another drive ({drive.name}): nothing was written", code=EXIT_REFUSED
         )
     if folder == "/dev":
-        subprocess.run(["diskutil", "unmountDisk", device], check=True, capture_output=True)
+        unmount(device)
     flags = os.O_RDWR | (O_EXLOCK if sys.platform == "darwin" and folder == "/dev" else 0)
     try:
         descriptor = os.open(os.path.join(folder, f"r{device}"), flags)

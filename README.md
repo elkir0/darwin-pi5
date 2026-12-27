@@ -4,12 +4,14 @@
   <p><strong>macOS on a Raspberry Pi 5, on a kernel you can read, change and build.</strong></p>
   <p>
     <a href="#why-a-kernel-from-source">Why a kernel from source</a> ·
-    <a href="#which-project-is-for-you">Compare</a> ·
     <a href="#what-works">What works</a> ·
+    <a href="#pi-companion">Pi Companion</a> ·
+    <a href="#which-project-is-for-you">Compare</a> ·
     <a href="#try-it">Try it</a> ·
+    <a href="#questions">Questions</a> ·
     <a href="docs/">Docs</a>
   </p>
-  <img src="docs/assets/demo.webp" width="860" alt="The macOS 27.2.1 desktop of a Raspberry Pi 5: a Terminal that says Raspberry Pi 5 Model B, Broadcom BCM2712 and System Integrity Protection enabled, then LibreOffice, Visual Studio Code, WebGL in Chrome, a film in Safari and Chess">
+  <img src="docs/assets/demo.webp" width="860" alt="The macOS 27.2.1 desktop of a Raspberry Pi 5: a Terminal that says Raspberry Pi 5 Model B, Broadcom BCM2712 and System Integrity Protection enabled, then Visual Studio Code, WebGL in Chrome, a film in Safari and in VLC, Pi Companion with its switches, and Chess">
   <p><sub>Filmed on the HDMI output of a Pi 5 with 4 GB. The waits are cut; the 3D scene and the film run at their own speed.</sub></p>
   <p>
     <img alt="status" src="https://img.shields.io/badge/status-research%2C%20pre--alpha-orange">
@@ -19,10 +21,14 @@
   </p>
 </div>
 
-- **Its own kernel.** Not Apple's binary: Apple's published XNU source and 230 patches, compiled on a Mac in a couple of minutes.
-- **Apple's protections on.** System Integrity Protection, the Sandbox and the code signing checks work as on a Mac: 56 of 59
-  checks of [our test](tools/bench/secparity/README.md) give the same answer.
-- **The Pi's own chips at work.** The GPU draws the desktop, and WebGL at 60 images a second; the HEVC decoder plays the films.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/overview-dark.webp">
+  <img src="docs/assets/readme/overview-light.webp" alt="A kernel built from source: Apple's XNU and 233 patches. 56 of 59 security checks answer as on a Mac. 60 images a second of WebGL on the Pi's own GPU. 4 GB are enough. Wi-Fi, Bluetooth and films by the Pi's HEVC decoder.">
+</picture>
+
+darwin-pi5 starts macOS 27.2.1 on a Raspberry Pi 5, without a virtual machine. Its kernel is not Apple's binary: it is Apple's published
+XNU source with 233 patches, compiled on a Mac in a couple of minutes. System Integrity Protection, the Sandbox and the code signing
+checks stay on ([the test](tools/bench/secparity/README.md)). It gets no security updates, and has run on one board only.
 
 To our knowledge, it is the first macOS desktop on a Raspberry Pi 5 over a kernel built from source.
 If you know of an earlier one, open an issue and this sentence will change.
@@ -35,15 +41,17 @@ If you know of an earlier one, open an issue and this sentence will change.
 ## Why a kernel from source
 
 Two other projects run macOS on a Pi 5 by adapting the kernel that Apple ships, a program without its source. This one compiles
-the kernel instead. It is a longer road, since Apple has not published macOS 27's kernel: the newest source,
+the kernel instead ([the story, with its surprises](docs/articles/a-kernel-for-macos-27.md)). It is a longer road, since Apple has not published macOS 27's kernel: the newest source,
 `xnu-12377.121.6`, is of the macOS 26 generation, and has to be taught what macOS 27 asks of it. What it gives back:
 
 | You can… | An example from here |
 |---|---|
-| **find a fault and mend it where it is** | the Pi stopped for good once 2 GB of memory were in use; macOS now [swaps to the disk as on a Mac](docs/patches.md), encrypted, three patches later, in one night |
+| **find a fault and mend it where it is** | the Pi stopped for good once 2 GB of memory were in use; macOS now [swaps to the disk as on a Mac](docs/patches.md), encrypted, a few patches later, in one night |
 | **turn on what was left out** | Notepad Next needed System V semaphores: a line of the kernel's configuration |
-| **keep Apple's security** | the kernel gives Apple's six security modules what they expect, so System Integrity Protection stays on |
+| **keep Apple's security** | the kernel gives Apple's security modules what they expect, so System Integrity Protection stays on |
 | **follow the hardware** | the four cores, the GPU, the HEVC decoder, PCIe and USB have their code [in the open](patches/), one change a patch |
+| **know why** | our second screen took the Dock from the first; the reason was the order in which the kernel lists its services, and the repair [a function of a few lines](patches/) |
+| **bend one rule, not all of them** | macOS's protection stays on, and yet the forty services that cannot serve here may rest ([Pi Companion](#pi-companion)) |
 | **learn and try** | add a `printf`, build, start: the kernel's own words come out on the serial port |
 
 The kernel also carries what the Pi lacks: Apple's pointer authentication, which its processor does not have, is taken out of each
@@ -51,45 +59,20 @@ page as it is read, after its signature was checked
 ([how](docs/decisions/0023-whole-system-on-apfs-apple-security-pac-after-validation.md)). No fork and no binary: the
 patches apply to Apple's tag with `git am`.
 
-## Which project is for you
-
-Three projects run macOS 27 on a Raspberry Pi 5, without a virtual machine. They read each other's work and share fixes.
-
-- **You want to use macOS on a Pi today:** take [**Pectin**](https://github.com/Cosmo/pectin), which is simple and has good
-  defaults, or [**Project Malum**](https://github.com/Cam396/ProjectMalum), which has more to tune. Both have an installer, more
-  boards and more devices.
-- **You want to read, change or build the kernel, or keep Apple's protections on:** you are in the right place.
-
-| On 26 December 2026 | darwin-pi5 | [Pectin](https://github.com/Cosmo/pectin) | [Project Malum](https://github.com/Cam396/ProjectMalum) |
-|---|---|---|---|
-| Kernel | **built from Apple's source**, 230 patches | Apple's binary, adapted | Apple's binary, adapted |
-| System Integrity Protection | **on** | off ([its setting](https://github.com/Cosmo/pectin/blob/8faf196d/tools/prepare/26B131.json)) | off ([its page](https://github.com/Cam396/ProjectMalum/blob/9e7ee669/README.md#security)) |
-| Installer | not yet: a disk is made in 2 minutes, and starts in an emulator only | **yes** | **yes**, one command |
-| Boards it ran on | one Pi 5, 4 GB | **Pi 5, CM5, Pi 500+** | Pi 5, 8 GB; a CM5 once |
-| Starts from | a USB disk; on our bench its kernel comes by the network | **USB, SD card, NVMe** | SD card; NVMe built in |
-| Wi-Fi | driver written, hears the networks; no access point tried | **works, WPA2 and WPA3** ¹ | **works, WPA2** |
-| Bluetooth | on, finds devices; none paired | **works** | starts; mice and headsets to be tested |
-| NVMe | driver written, tried in an emulator only | **works, over 500 MB/s** | built in, not measured |
-| Displays | one, 1080p at 60 Hz | **two, up to 4K** and 144 Hz | two, partly; up to 120 Hz |
-| Films in HEVC | **decoded by the Pi's chip** | **decoded by the Pi's chip** | by the processor |
-| Shown running | VS Code, Chrome, LibreOffice, Safari | Safari, Metal apps, camera, GPIO | **Xcode, the iPhone Simulator**, Firefox, Spotify, Minecraft |
-
-<sub>From each project's own pages at [Pectin `8faf196d`](https://github.com/Cosmo/pectin/blob/8faf196d/README.md) and [Malum `9e7ee669`](https://github.com/Cam396/ProjectMalum/blob/9e7ee669/docs/STATUS.md); nothing was
-measured side by side. ¹ Shown on an earlier build, says Pectin. A mistake, or news? [Open an
-issue](https://github.com/elkir0/darwin-pi5/issues/new), we will mend the table.</sub>
-
-**We owe them a lot.** The logic of our Ethernet, Wi-Fi, NVMe, HEVC, Bluetooth, fan and power button drivers comes from Project
-Malum, by [Cam396](https://github.com/Cam396), and from Pectin, by [Cosmo](https://github.com/Cosmo). What we find that helps them goes back as pull requests.
-
 ## What works
 
-The desktop, its windows, glass and widgets; Safari with WebGL; Visual Studio Code, Chrome and LibreOffice; films in HEVC;
-sound on HDMI; Ethernet; restart and shut down; an encrypted swap on the disk. Eight hours and a half of applications in a row
-went without a crash on 22 December.
+- **The desktop**: windows, glass, Dock, widgets and wallpaper, drawn by the Pi's GPU at 1920x1080.
+- **Applications**: Safari, Chrome, Visual Studio Code, LibreOffice, VLC, Photos, Maps without its maps, Chess in 3D.
+- **Films and sound**: HEVC by the Pi's own decoder, other formats by the processor; sound on HDMI or on a Bluetooth speaker.
+- **Networks**: Ethernet; Wi-Fi on a real home network (WPA2). macOS's own Wi-Fi menu lists the networks; joining one from it is still to be tried.
+- **The rest of a computer**: USB disks, keyboards and mice, fan, clock, power button, restart and shut down, an encrypted swap.
+
+A second screen lights on the other HDMI port, with no monitor tried on it yet. Applications ran for eight hours and a half in a row
+without a crash on 22 December.
 
 | | | |
 |---|---|---|
-| ![Safari](docs/assets/screens/2026-12-20-safari.jpg) | ![Chess](docs/assets/screens/2026-12-20-chess.jpg) | ![Visual Studio Code](docs/assets/screens/2026-12-26-visual-studio-code.jpg) |
+| ![WebGL in Chrome](docs/assets/screens/2026-12-26-webgl.jpg) | ![Pi Companion](docs/assets/screens/2026-12-26-pi-companion.jpg) | ![Chess](docs/assets/screens/2026-12-20-chess.jpg) |
 
 <details>
 <summary><b>The whole table, with what is missing and what was never tried</b></summary>
@@ -106,20 +89,20 @@ went without a crash on 22 December.
 | Ethernet | works; a guard of ours refuses Apple's servers, and with `dtvnet_open=0` all but the local network |
 | Restart and Shut Down | restart the board, and turn it off |
 | Fan, power button, real-time clock | works; macOS sets the clock from a public time server, not Apple's (tried against a server of the bench) |
-| Wi-Fi | the driver is in: it hears the networks of both bands on the board, and joins a WPA2 network in our tests, against a fake card; **no real access point tried yet**, and macOS's Wi-Fi menu does not drive it |
+| Wi-Fi | **works on a home network**, WPA2 at 2.4 GHz, tried twice: 10 ms to the router, 3.85 MB/s, Safari on the open web; joined by our own tool. With `dtvwifi=2` the card is a Mac's for macOS, whose menu and System Settings list the networks around; **joining one from there is still to be tried** |
 | NVMe | the driver is in: macOS writes and reads a disk under QEMU; **no disk tried on the board yet** |
-| Two displays | one for now; a second is not written |
+| Two displays | the second port is driven from the pixels to the wires, up to 3840x2160, with its own desktop, sizes and sleep (`dtvscreen2=1`); it ran beside the first for hours **with no monitor plugged in**: a real one is the next trial |
 | Chess | works, drawn in 3D by the GPU, about 6 images a second during a game (it draws when its pieces move) |
 | Sensors, `diskutil`, speech voices | temperature and fan speed where macOS looks for them; disks are listed and mounted |
 | Apple's applications | Photos, Calculator, TextEdit, Freeform, System Settings, Activity Monitor open and draw; Maps draws, without maps; QuickTime Player shows a movie it is given; Preview shows a PNG and a HEIC; OpenGL draws in a window on the GPU: Grapher shows its 3D and 2D documents, the heaviest tried at 4.3 images a second; SceneKit and SpriteKit draw, Music opens; the desktop's widgets and the icons that macOS composes anew are right |
-| Other applications | **Visual Studio Code, Google Chrome, LibreOffice and Notepad Next open and stay**; VLC opens and runs through a film, but **the picture is black** (a fault of our graphics driver, being mended);  Chrome draws WebGL at 60 images a second and plays a film of 1080p at 30 images a second with a fifth of the processor; a page full of animations runs there at 30 images a second (Safari: 58) |
+| Other applications | **Visual Studio Code, Google Chrome, LibreOffice, Notepad Next and VLC open and stay**; VLC plays a film with its sound; Chrome draws WebGL at 60 images a second and plays a film of 1080p at 30 images a second with a fifth of the processor; a page full of animations runs there at 30 images a second (Safari: 58) |
 | Films | HEVC is decoded by the Pi's own decoder, for every program that plays through VideoToolbox, Safari and QuickTime Player included: 368 images a second in 1920x1080, 85 in 3840x2160, each the same as the software decoder's; of a film at 60 images a second in Safari, 47 to 49 are seen, 39 to 46 while Safari's glass toolbar lies over it; other formats are decoded by the processor |
 | The web | every public site opens in Safari, but Apple's, whose servers are refused ([`docs/web-access.md`](docs/web-access.md)); tried through the bench's relay, not on a home router yet; Apple's Sandbox is around it in the usual start. CSS and canvas animate at 58 to 60 images a second; JavaScript's floats and sorting take about 250 ms on our test page, whole-number arithmetic is slow (one instruction the Pi's processor lacks, computed by the kernel); WebGL 1 and 2 draw, at 58 images a second, occlusion queries included; no WebGPU yet |
 | Resolutions | 1920x1080, and five smaller sizes down to 1024x768, scaled by the display hardware; the one chosen in a session is kept over a restart (changed by a program; System Settings not tried) |
 | A television that crops its edges | macOS's Underscan slider shrinks the desktop, and its value is kept over a restart; the picture is a little soft from a move of the slider to the next restart (tried on a capture dongle, not on a television yet) |
 | A Mac's security | **the usual start since 26 December**: Apple's own Sandbox, AMFI, Quarantine, EndpointSecurity and AppleSystemPolicy, with System Integrity Protection on; 56 of the 59 checks of [`tools/bench/secparity`](tools/bench/secparity/README.md) give what a Mac gives; an hour of applications went without a crash. Not there: the sealed system volume, pointer authentication, a Secure Enclave ([what is still missing](docs/security-debt.md)) |
 | Metal features | heaps, texture views with a swizzle, and 4x MSAA (offered only to programs named at boot); compute grids of any size, barriers in partial groups included; a long compute job runs in slices, so the desktop keeps moving; groups of more than 256 threads are refused |
-| Bluetooth | macOS's own is on, with its switch in System Settings, and finds devices; **none was paired yet**; the chip's firmware is Raspberry Pi OS's, to be given by you |
+| Bluetooth | macOS's own, with its switch in System Settings: **a speaker (B&O Beoplay) was found, paired and connected by a click there, and plays music and films**; other devices not tried yet; the chip's firmware is Raspberry Pi OS's, to be given by you |
 | Sound | apps play on HDMI, 48 kHz stereo, when the screen says it has sound, and the volume acts (recorded by a capture dongle, not tried on a television yet) |
 | A Raspberry Pi 5 with 8 or 16 GB | prepared by reading and by tests on a computer, **never started on one** ([`docs/hardware/pi5-8gb.md`](docs/hardware/pi5-8gb.md)) |
 | App Store, Apple ID | not there |
@@ -129,6 +112,50 @@ The drivers for the board's devices are recent, each behind a boot argument that
 The journal of every run is [`HIL_JOURNAL.md`](HIL_JOURNAL.md), failures included.
 
 </details>
+
+## Pi Companion
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/companion-dark.webp">
+  <img src="docs/assets/readme/companion-light.webp" alt="Pi Companion, a window with two presets, Fast and Full macOS, and a switch for each group of services: Siri, Suggestions, Photos analysis, Messages and FaceTime, Find My, Wallet. 45 processes fewer, 137 MB of memory back.">
+</picture>
+
+A Mac runs some forty services that can do nothing on a Pi: there is no Neural Engine, and no Apple account. darwin-pi5 leaves them at rest, and
+[Pi Companion](tools/companion/README.md), a small application in English and French, wakes the ones you want. On our board, measured once three minutes and a half after the start, that
+is 45 processes and 137 MB less, and the processor calms down two minutes sooner.
+
+It is also a good example of what a kernel from source is for: with its protection on, macOS refuses to let these services rest, and
+[a hundred lines or so of ours](patches/0248-bsd-launchd-is-given-a-longer-list-of-the-services-that-may-rest-macOS-route.patch) make it accept those forty, and no other.
+
+## Which project is for you
+
+Three projects run macOS 27 on a Raspberry Pi 5, without a virtual machine. They read each other's work and share fixes.
+
+- **You want to use macOS on a Pi today:** take [**Pectin**](https://github.com/Cosmo/pectin), which is simple and has good
+  defaults, or [**Project Malum**](https://github.com/Cam396/ProjectMalum), which has more to tune. Both have an installer, more
+  boards and more devices.
+- **You want to read, change or build the kernel, or keep Apple's protections on:** you are in the right place.
+
+| On 27 December 2026 | darwin-pi5 | [Pectin](https://github.com/Cosmo/pectin) | [Project Malum](https://github.com/Cam396/ProjectMalum) |
+|---|---|---|---|
+| Kernel | **built from Apple's source**, 233 patches | Apple's binary, adapted | Apple's binary, adapted |
+| System Integrity Protection | **on** | off ([its setting](https://github.com/Cosmo/pectin/blob/76cb1c7/tools/prepare/26B131.json)) | off ([its page](https://github.com/Cam396/ProjectMalum/blob/9e7ee669/README.md#security)) |
+| Installer | not yet: a disk is made in 2 minutes, and starts in an emulator only | **yes** | **yes**, one command |
+| Boards it ran on | one Pi 5, 4 GB | **Pi 5, CM5, Pi 500+** | Pi 5, 8 GB; a CM5 once |
+| Starts from | a USB disk; on our bench its kernel comes by the network | **USB, SD card, NVMe** | SD card; NVMe built in |
+| Wi-Fi | works, WPA2; from macOS's menu, seeing the networks only | **works, WPA2 and WPA3, hidden networks** ¹ | **works, WPA2** |
+| Bluetooth | a speaker works; nothing else tried | **works** | starts; mice and headsets to be tested |
+| NVMe | driver written, tried in an emulator only | **works, over 500 MB/s** | built in, not measured |
+| Displays | one, 1080p at 60 Hz; a second lights, no monitor tried | **two, up to 4K** and 144 Hz | two, partly; up to 120 Hz |
+| Films in HEVC | **decoded by the Pi's chip** | **decoded by the Pi's chip** | by the processor |
+| Shown running | VS Code, Chrome, LibreOffice, VLC, Safari | Safari, Metal apps, camera, GPIO | **Xcode, the iPhone Simulator**, Firefox, Spotify, Minecraft |
+
+<sub>From each project's own pages at [Pectin `76cb1c7`](https://github.com/Cosmo/pectin/blob/76cb1c7/README.md) and [Malum `9e7ee669`](https://github.com/Cam396/ProjectMalum/blob/9e7ee669/docs/STATUS.md); nothing was
+measured side by side. ¹ Shown on an earlier build, says Pectin. A mistake, or news? [Open an
+issue](https://github.com/elkir0/darwin-pi5/issues/new), we will mend the table.</sub>
+
+**We owe them a lot.** The logic of our Ethernet, Wi-Fi, NVMe, HEVC, Bluetooth, fan and power button drivers comes from Project
+Malum, by [Cam396](https://github.com/Cam396), and from Pectin, by [Cosmo](https://github.com/Cosmo). What we find that helps them goes back as pull requests.
 
 ## How it fits together
 
@@ -148,11 +175,12 @@ Raspberry Pi 5 firmware
 | [`patches/`](patches/) | the kernel: the series on Apple's XNU |
 | [`bootloader/`](bootloader/) | the bare-metal loader |
 | [`kexts/`](kexts/) | our drivers: display, HEVC decoder, USB disk and input, Ethernet, Wi-Fi, Bluetooth, NVMe, fan, power button, sensors |
+| [`tools/companion/`](tools/companion/) | Pi Companion, the application |
 | [`tools/gpu/`](tools/gpu/) | Metal plug-in, AIR to NIR compiler, Mesa patches, a dry run of the GPU on a Mac |
 | [`tools/`](tools/) | device tree, prelinker, PAC rewriter, root image, trust cache |
 | [`docs/`](docs/) | facts with their sources, open questions, decisions, research notes |
 | [`hil_tools/`](hil_tools/) | the bench: power, serial console, HDMI captures |
-| [`tests/`](tests/) | more than 4,200 tests that run without a board |
+| [`tests/`](tests/) | more than 4,300 tests that run without a board |
 
 ## Try it
 
@@ -177,6 +205,48 @@ make loader BOARD=pi5
 
 **Help is welcome**, most of all from who has another board, an NVMe disk or a Bluetooth keyboard:
 [`CONTRIBUTING.md`](CONTRIBUTING.md), and [the next tasks](NEXT_TASK.md).
+
+## Questions
+
+<details>
+<summary><b>Is it a virtual machine, or an emulator?</b></summary>
+
+Neither. The board starts our loader, then our kernel, then Apple's `launchd`, on the Pi's own four cores.
+</details>
+
+<details>
+<summary><b>Is it fast?</b></summary>
+
+As a desktop, it is comfortable: applications open in 1 to 10 seconds, WebGL runs at about 60 images a second. Pages that
+count a lot in JavaScript are slow, for want of one instruction in the Pi's processor.
+</details>
+
+<details>
+<summary><b>What does "a kernel built from source" change for me?</b></summary>
+
+If you only want to use macOS on a Pi, not much: take one of [the two others](#which-project-is-for-you). If you want to know why something
+fails, or to change it, everything: the line is there, and the build takes a couple of minutes.
+</details>
+
+<details>
+<summary><b>Is it legal?</b></summary>
+
+Apple's licence allows macOS on Apple's computers only. This is research. The repository holds no file of Apple's: you bring your own copy of
+macOS, and what you do with it is your choice.
+</details>
+
+<details>
+<summary><b>Can I sign in with my Apple Account, or use the App Store?</b></summary>
+
+No. The board has no Secure Enclave, and our network guard refuses Apple's servers on purpose.
+</details>
+
+<details>
+<summary><b>Does it run on a Pi 4, a Pi 500, a Compute Module 5?</b></summary>
+
+Not on a Pi 4. The Pi 500 and the CM5 have the same chip and were never tried; Pectin supports them. A Pi 5 with 8 or 16 GB
+[is prepared](docs/hardware/pi5-8gb.md), and nobody has started one yet: yours could be the first.
+</details>
 
 ## Thanks
 

@@ -88,6 +88,7 @@ void loader_main(uint64_t dtb)
 	uint64_t pfr0;
 	uint32_t secondaries;
 	uint32_t core;
+	int uart_unset;
 
 	/* MPIDR_EL1 as the kernel reads it at EL1: on the way down from EL2,
 	 * start.S copies the value of the boot CPU into VMPIDR_EL2. Which field
@@ -125,7 +126,7 @@ void loader_main(uint64_t dtb)
 	 * without asking it; this is what the core says. */
 	__asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(pfr0));
 
-	pl011_init(PL011_BASE);
+	uart_unset = pl011_init(PL011_BASE);
 
 	pl011_puts(PL011_BASE, "\n");
 	pl011_puts(PL011_BASE, "DarwinTV loader\n");
@@ -135,7 +136,7 @@ void loader_main(uint64_t dtb)
 	pl011_puts(PL011_BASE, "\n");
 	pl011_puts(PL011_BASE, "uart:    ");
 	pl011_put_hex(PL011_BASE, (uintptr_t)PL011_BASE);
-	pl011_puts(PL011_BASE, "\n");
+	pl011_puts(PL011_BASE, uart_unset ? " (set to 115200 here: the firmware had not)\n" : "\n");
 	pl011_puts(PL011_BASE, "dtb:     ");
 	pl011_put_hex(PL011_BASE, (uintptr_t)dtb);
 	pl011_puts(PL011_BASE, "\ncntfrq:  ");

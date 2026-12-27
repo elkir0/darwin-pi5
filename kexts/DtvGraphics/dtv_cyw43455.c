@@ -17,6 +17,14 @@
  * safety net around the DAT1 interrupt instead of Malum's probe-time IRQ object; the scan
  * table of ours, which logs an OUI's three bytes and the length of a name, never its text.
  *
+ * What macOS asks of the station when it drives it (P/ below) follows Pectin, commit 8faf196
+ * (drivers/wifi/, MIT): cyw43455_scan.hpp (a scan of chosen channels, the whole record),
+ * cyw43455_link.cpp (the radio, the country, the address, the level and the rate) and
+ * wifi_native_boot.cpp (when each is done).  From its commit 76cb1c7 come, each cited at its
+ * place: a frame to send padded to blocks, a rest only when no frame moves, the level read less
+ * often, a halt remembered and the card started again, a network that hides its name found by its
+ * address and asked for by its name.
+ *
  * Linux (GPL-2.0) was read for how the hardware behaves and never copied.
  */
 
@@ -215,6 +223,17 @@ static bool log_nth(uint32_t n)
 static uint32_t round_block(uint32_t bytes)
 {
 	return (bytes + DTV_CYW_F2_BLOCK - 1u) & ~(DTV_CYW_F2_BLOCK - 1u);
+}
+
+/*
+ * What a frame of ours takes on F2: whole blocks when it is longer than one, so that a single
+ * transfer carries it, else words.  A data frame rounded to words went in two, its blocks and then
+ * its tail in byte mode, each with its command and its wait (P/cyw43455_link.cpp send_data, commit
+ * e46f20b).
+ */
+static uint32_t frame_padded(uint32_t bytes)
+{
+	return bytes > DTV_CYW_F2_BLOCK ? round_block(bytes) : (bytes + 3u) & ~3u;
 }
 
 /* ---- The SDIO host -------------------------------------------------------------------------- */
@@ -1754,13 +1773,18 @@ static bool bdc_parse(const uint8_t *frame, uint32_t length, const uint8_t **pay
  * The card's interrupt status and mailbox (M/cyw43455_link.cpp poll): the SDIO core's status
  * is read, the bits of the host mask acknowledged, the frame indication remembered, and a
  * mailbox data read and acknowledged; the firmware says there it is ready (the version), or
- * that it halted.
+ * that it halted.  It says that once, and to whatever command reads it: it is remembered, or each
+ * command after that one would wait for an answer that does not come (P/cyw43455_link.cpp poll,
+ * commit 0a64020).
  */
 static int link_poll(struct dtv_cyw43455 *w, uint32_t *signals, uint32_t *mailbox)
 {
 	uint32_t ack;
 
 	*mailbox = 0;
+	if (w->gone) {
+		return DTV_CYW43455_EIO;
+	}
 	if (bp_read32(w, w->sdio.base + DTV_CYW_SDREG_INT_STATUS, signals) != DTV_CYW43455_OK) {
 		return DTV_CYW43455_EIO;
 	}
@@ -1780,6 +1804,7 @@ static int link_poll(struct dtv_cyw43455 *w, uint32_t *signals, uint32_t *mailbo
 	if ((*mailbox & DTV_CYW_SDREG_MAILBOX_FWHALT) != 0u) {
 		logv(w, "firmware halted (mailbox=%08x)", *mailbox);
 		w->stats.firmware_halt++;
+		w->gone = true;
 		return DTV_CYW43455_EIO;
 	}
 	return DTV_CYW43455_OK;
@@ -1809,6 +1834,7 @@ static void station_keep_event(struct dtv_cyw43455 *w, uint32_t type, uint32_t s
 			       uint32_t reason, uint16_t flags, const uint8_t *peer);
 static void station_lock(const struct dtv_cyw43455 *w);
 static void station_unlock(const struct dtv_cyw43455 *w);
+static bool station_linked(const struct dtv_cyw43455 *w);
 static void station_service(struct dtv_cyw43455 *w);
 static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusal, bool again);
 
@@ -1956,18 +1982,92 @@ static const uint8_t *ie_find(const uint8_t *ies, uint32_t count, uint8_t id, ui
 }
 
 /*
+ * The place in the table of a network that a scan heard: its own, or a free one, or NULL when
+ * there is none.  When macOS drives the station its scans alone fill the table, for as long as the
+ * driver runs: a full one gives the place of the network heard the longest ago, but never that of
+ * the one in use.  Called under the lock.
+ */
+static struct dtv_cyw43455_bss *scan_slot(struct dtv_cyw43455 *w, const uint8_t bssid[6])
+{
+	uint32_t slot, oldest = DTV_CYW_BSS_MAX, age = 0;
+
+	for (slot = 0; slot < w->bss_count; slot++) {
+		if (same_bytes(w->bss[slot].bssid, bssid, 6)) {
+			break;
+		}
+		if (w->bss_records - w->bss_seen[slot] >= age &&
+		    !(station_linked(w) && same_bytes(w->bss[slot].bssid, w->join_bssid, 6))) {
+			age = w->bss_records - w->bss_seen[slot];
+			oldest = slot;
+		}
+	}
+	if (slot >= DTV_CYW_BSS_MAX) {
+		slot = w->managed ? oldest : DTV_CYW_BSS_MAX;
+		if (slot >= DTV_CYW_BSS_MAX) {
+			return NULL;
+		}
+	} else if (slot == w->bss_count) {
+		w->bss_count++;
+	}
+	w->bss_seen[slot] = ++w->bss_records;
+	return &w->bss[slot];
+}
+
+/* Whether a network hides its name: its beacons have none, or zeros in its place
+ * (P/cyw43455_station.hpp hidden_ssid, commit 7b9528a). */
+static bool name_hidden(const uint8_t *ssid, uint32_t len)
+{
+	for (uint32_t i = 0; i < len; i++) {
+		if (ssid[i] != 0u) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Gives the caller the whole record, which was checked (P/cyw43455_scan.hpp parse_bss_info: the
+ * noise is a signed byte, the SNR at 124 and the flags at 96), with the name that is known.  Under
+ * no lock. */
+static void scan_heard(const struct dtv_cyw43455 *w, const uint8_t *record, const uint8_t *ssid,
+		       uint8_t ssid_len)
+{
+	struct dtv_cyw43455_heard bss;
+
+	if (w->ops->heard == NULL) {
+		return;
+	}
+	copy(bss.bssid, record + 8, 6);
+	bss.ssid_len = ssid_len;
+	bss.ssid = ssid;
+	bss.chanspec = load_le16(record + 72);
+	bss.control_channel = record[88];
+	bss.flags = record[96];
+	bss.rssi = (int16_t)load_le16(record + 78);
+	bss.noise = (int8_t)record[80];
+	bss.snr = (int16_t)load_le16(record + 124);
+	bss.beacon_interval = load_le16(record + 14);
+	bss.capability = load_le16(record + 16);
+	bss.ies = record + load_le16(record + 116);
+	bss.ies_len = load_le32(record + 120);
+	w->ops->heard(w->ctx, &bss);
+}
+
+/*
  * One BSS record of an escan result (M/cyw43455_scan.hpp parse_bss_info; the layout is
  * struct brcmf_bss_info_le, L/fwil_types.h): version and length, the BSSID, the beacon
  * period and the capability, the SSID's length and 32 bytes, the rate set, the chanspec, the
  * RSSI, the control channel, then the information elements' offset and length.  The record
  * enters the scan table, keyed by its BSS.  The network's name is not logged: its length is.
+ *
+ * A network that hides its name says it when it is asked by it, and not in its beacons: one of
+ * them heard after that answer, in the same scan, does not take the name back.
  */
 static bool scan_record(struct dtv_cyw43455 *w, const uint8_t *record, uint32_t count)
 {
 	uint32_t bss_size, ie_offset, ie_size, length;
 	const uint8_t *ie;
-	struct dtv_cyw43455_bss *entry = NULL;
-	uint8_t slot;
+	struct dtv_cyw43455_bss *entry;
+	bool named;
 
 	if (record == NULL || count < DTV_CYW_BSS_INFO_MIN) {
 		return false;
@@ -1987,25 +2087,22 @@ static bool scan_record(struct dtv_cyw43455 *w, const uint8_t *record, uint32_t 
 	/* The entry: an existing one with this BSSID, or a free one.  Under the lock from here on:
 	 * another thread may be reading the table. */
 	station_lock(w);
-	for (slot = 0; slot < w->bss_count; slot++) {
-		if (same_bytes(w->bss[slot].bssid, record + 8, 6)) {
-			entry = &w->bss[slot];
-			break;
-		}
-	}
+	entry = scan_slot(w, record + 8);
 	if (entry == NULL) {
-		if (w->bss_count >= DTV_CYW_BSS_MAX) {
-			station_unlock(w);
-			return false; /* the table is full: the result is counted as refused */
-		}
-		entry = &w->bss[w->bss_count++];
+		station_unlock(w);
+		scan_heard(w, record, record + 19, record[18]);
+		return false; /* the table is full: the result is counted as refused */
 	}
+	named = entry->seen_scan == w->scan_generation && same_bytes(entry->bssid, record + 8, 6) &&
+		!name_hidden(entry->ssid, entry->ssid_len) && name_hidden(record + 19, record[18]);
 	copy(entry->bssid, record + 8, 6);
-	entry->ssid_len = record[18];
 	/* The SSID's bytes (record + 19, record[18] of them) are kept for the station to match
 	 * a join against; they are never logged: only the length is. */
-	zero(entry->ssid, sizeof(entry->ssid));
-	copy(entry->ssid, record + 19, entry->ssid_len);
+	if (!named) {
+		entry->ssid_len = record[18];
+		zero(entry->ssid, sizeof(entry->ssid));
+		copy(entry->ssid, record + 19, entry->ssid_len);
+	}
 	entry->capability = load_le16(record + 16);
 	entry->beacon_interval = load_le16(record + 14);
 	entry->rssi = (int16_t)load_le16(record + 78);
@@ -2042,6 +2139,7 @@ static bool scan_record(struct dtv_cyw43455 *w, const uint8_t *record, uint32_t 
 	entry->seen_scan = w->scan_generation;
 	station_unlock(w);
 	w->scan_reports++;
+	scan_heard(w, record, entry->ssid, entry->ssid_len); /* this thread alone writes them */
 	return true;
 }
 
@@ -2179,6 +2277,7 @@ static int receive(struct dtv_cyw43455 *w, struct sdpcm_header *header)
 
 	if (f2_fifo(w, false, w->rx, DTV_CYW_SDPCM_FIRST_READ) != DTV_CYW43455_OK) {
 		w->stats.truncated++;
+		(void)sdio_write8(w, 1u, DTV_CYW_SB_FRAME_CTRL, DTV_CYW_SB_FRAMECTRL_RF_TERM);
 		return DTV_CYW43455_EIO;
 	}
 	header->size = 0;
@@ -2225,25 +2324,27 @@ static int receive(struct dtv_cyw43455 *w, struct sdpcm_header *header)
 	return DTV_CYW43455_OK;
 }
 
-/* Drains what the card has, at most a bound of frames per pass, and logs the outcome of a
- * refused frame once per decade. */
 /*
  * Drains what the card has, at most 32 frames a pass.  A frame that does not check is
  * terminated, counted and logged once a decade (receive does it): the card is left clean and
- * the pass goes on, as brcmfmac's rxfail does -- one bad frame does not end the driver.  What
- * ends it is the card gone: a command that fails (EIO), which receive tells apart.
+ * the pass goes on, as brcmfmac's rxfail does -- one bad frame does not end the driver, nor
+ * leaves the good ones behind it, whose interrupt was acknowledged already.  32 bad ones do end
+ * the pass.  What ends the driver is the card gone: a command that fails (EIO), which receive
+ * tells apart.  A full ring ends the pass too, w->drain still set: the caller empties it and the
+ * next pass comes at once.
  */
 static int drain(struct dtv_cyw43455 *w)
 {
-	for (unsigned n = 0; n < 32u && w->drain; n++) {
+	unsigned refused = 0;
+
+	for (unsigned n = 0;
+	     n < 32u && w->drain && (w->data_tail + 1u) % DTV_CYW_DATA_SLOTS != w->data_head; n++) {
 		struct sdpcm_header header;
 		int rc = receive(w, &header);
 
 		if (rc == RX_REFUSED) {
-			/* The frame is refused; whether the card still has work is read again next
-			 * pass, where the status bit says it. */
-			w->drain = false;
-			return DTV_CYW43455_OK;
+			w->drain = ++refused < 32u;
+			continue;
 		}
 		if (rc != DTV_CYW43455_OK) {
 			w->drain = false;
@@ -2252,6 +2353,13 @@ static int drain(struct dtv_cyw43455 *w)
 		w->drain = header.size != 0u;
 	}
 	return DTV_CYW43455_OK;
+}
+
+/* Whether a command that failed is logged: always, but for the readings of the link's level, which
+ * come every few seconds: those once a decade. */
+static bool exchange_logs(struct dtv_cyw43455 *w)
+{
+	return !w->levels_reading || log_nth(++w->levels_failed);
 }
 
 /*
@@ -2304,22 +2412,22 @@ static int exchange(struct dtv_cyw43455 *w, uint32_t command, bool set, const ch
 				logv(w, "the card failed a read while waiting for %s", label);
 				return got;
 			}
-			if (got == RX_REFUSED) {
-				w->drain =
-				    false; /* a bad frame: the response is still waited for */
-				continue;
-			}
-			w->drain = rx.size != 0u;
-			if (w->drain && rx.channel == DTV_CYW_SDPCM_CHANNEL_CONTROL && sent) {
+			/* behind a bad frame the response may wait: it is read on */
+			w->drain = got == RX_REFUSED || rx.size != 0u;
+			if (got == DTV_CYW43455_OK && w->drain &&
+			    rx.channel == DTV_CYW_SDPCM_CHANNEL_CONTROL && sent) {
 				uint32_t available = rx.size - rx.offset;
 				const uint8_t *bcdc = w->rx + rx.offset;
 
 				if (!bcdc_match(bcdc, available, command, request,
 						&w->firmware_status) ||
 				    w->firmware_status != 0u) {
-					logv(w,
-					     "the firmware refused %s (cmd=%u id=%u status=%08x)",
-					     label, command, request, w->firmware_status);
+					if (exchange_logs(w)) {
+						logv(w,
+						     "the firmware refused %s (cmd=%u id=%u "
+						     "status=%08x)",
+						     label, command, request, w->firmware_status);
+					}
 					return DTV_CYW43455_EIO;
 				}
 				if (!set) {
@@ -2342,7 +2450,7 @@ static int exchange(struct dtv_cyw43455 *w, uint32_t command, bool set, const ch
 		}
 		if (!sent && link_may_send(w)) {
 			size = payload_offset + name_bytes + bytes;
-			padded = size > DTV_CYW_F2_BLOCK ? round_block(size) : ((size + 3u) & ~3u);
+			padded = frame_padded(size);
 			if (padded > DTV_CYW_BUF_TX) {
 				return DTV_CYW43455_EINVAL;
 			}
@@ -2373,8 +2481,10 @@ static int exchange(struct dtv_cyw43455 *w, uint32_t command, bool set, const ch
 			delay_us(w, 1000u);
 		}
 		if (i >= polls || now_us(w) - start >= DTV_CYW_EXCHANGE_US) {
-			logv(w, "no answer to %s (cmd=%u id=%u sent=%u)", label, command, request,
-			     sent ? 1u : 0u);
+			if (exchange_logs(w)) {
+				logv(w, "no answer to %s (cmd=%u id=%u sent=%u)", label, command,
+				     request, sent ? 1u : 0u);
+			}
 			return DTV_CYW43455_ETIMEDOUT;
 		}
 	}
@@ -2435,8 +2545,29 @@ static int clm_load(struct dtv_cyw43455 *w, const uint8_t *clm, uint32_t clm_byt
 	return DTV_CYW43455_OK;
 }
 
+/*
+ * The host's half of the card interrupt (M/wifi_sdio_bcm2712.cpp enable_dat1, first Pectin's).
+ * Two enables, and both are needed: the status enable makes the host sample DAT1 and latch the
+ * bit, the signal enable puts the latched bit on the host's interrupt line, GIC SPI 274
+ * (L/sdhci.c sdhci_enable_sdio_irq_nolock writes both).  The bit is not cleared by a write to the
+ * status: dropping its status enable does it, so off then on is what takes one interrupt and
+ * waits for the next.  Commands stay polled: no other signal is enabled.
+ */
+static void host_card_irq(const struct dtv_cyw43455 *w, bool on)
+{
+	uint32_t status = rd32(w, w->host, DTV_CYW_SDHCI_INTSTATEN) & ~DTV_CYW_SDHCI_INT_CARD_INT;
+
+	if (on) {
+		wr32(w, w->host, DTV_CYW_SDHCI_INTSTATEN, status | DTV_CYW_SDHCI_INT_CARD_INT);
+		wr32(w, w->host, DTV_CYW_SDHCI_INTSIGEN, DTV_CYW_SDHCI_INT_CARD_INT);
+	} else {
+		wr32(w, w->host, DTV_CYW_SDHCI_INTSIGEN, 0);
+		wr32(w, w->host, DTV_CYW_SDHCI_INTSTATEN, status);
+	}
+}
+
 /* Enables the card's interrupt generation: the CCCR's master and function bits
- * (M/wifi_sdio_dat1.cpp start), and the host's status enable for the card interrupt. */
+ * (M/wifi_sdio_dat1.cpp start). */
 static int dat1_enable(struct dtv_cyw43455 *w)
 {
 	uint8_t enable = 0;
@@ -2450,8 +2581,6 @@ static int dat1_enable(struct dtv_cyw43455 *w)
 				  DTV_CYW_CCCR_IEN_FUNC2)) != DTV_CYW43455_OK) {
 		return DTV_CYW43455_EIO;
 	}
-	wr32(w, w->host, DTV_CYW_SDHCI_INTSTATEN,
-	     rd32(w, w->host, DTV_CYW_SDHCI_INTSTATEN) | DTV_CYW_SDHCI_INT_CARD_INT);
 	return DTV_CYW43455_OK;
 }
 
@@ -2607,6 +2736,90 @@ static void firmware_set_retries(struct dtv_cyw43455 *w)
 	logv(w, "frame retry limits: short=%d long=%d", brief, extended);
 }
 
+static int32_t power_save_read(struct dtv_cyw43455 *w)
+{
+	uint8_t value[4] = {0, 0, 0, 0};
+
+	return exchange(w, DTV_CYW_WLC_GET_PM, false, NULL, value, sizeof(value), false, NULL, 0u,
+			NULL) == DTV_CYW43455_OK
+		   ? (int32_t)load_le32(value)
+		   : -1;
+}
+
+/*
+ * The firmware's 802.11 power save off: with it the access point keeps our frames until the
+ * radio wakes for a beacon, 102.4 ms or more apart, and this is a desktop's interface.  Set when
+ * the interface comes up and before any join, as L/cfg80211.c brcmf_config_dongle and
+ * M/cyw43455_link.cpp tune_radio do, and looked at again when a link is up.  What the firmware
+ * had is logged; one that refuses is not an error.
+ */
+static void firmware_power_save_off(struct dtv_cyw43455 *w)
+{
+	uint8_t off[4] = {0, 0, 0, 0};
+	int32_t found = power_save_read(w);
+
+	w->power_save = found;
+	if (found != 0) {
+		w->power_save_found = found;
+		(void)exchange(w, DTV_CYW_WLC_SET_PM, true, NULL, off, sizeof(off), false, NULL, 0u,
+			       NULL);
+		w->power_save = power_save_read(w);
+	}
+	logv(w, "power save: %d (the firmware had %d)", w->power_save, found);
+}
+
+/* The event mask (the escan result bit), no power saving, and up: at the bring-up, and again when
+ * the radio is switched on. */
+static bool firmware_interface_up(struct dtv_cyw43455 *w)
+{
+	uint8_t events[16];
+
+	zero(events, sizeof(events));
+	if (iovar(w, DTV_CYW_WLC_GET_VAR, "event_msgs", events, sizeof(events), false) !=
+	    DTV_CYW43455_OK) {
+		return false;
+	}
+	events[DTV_CYW_EVENT_ESCAN_RESULT / 8u] |=
+	    (uint8_t)(1u << (DTV_CYW_EVENT_ESCAN_RESULT % 8u));
+	if (iovar(w, DTV_CYW_WLC_SET_VAR, "event_msgs", events, sizeof(events), false) !=
+		DTV_CYW43455_OK ||
+	    iovar_u32(w, "mpc", 0u) != DTV_CYW43455_OK ||
+	    exchange(w, DTV_CYW_WLC_UP, true, NULL, NULL, 0u, false, NULL, 0u, NULL) !=
+		DTV_CYW43455_OK) {
+		logv(w, "the firmware could not be brought up");
+		return false;
+	}
+	return true;
+}
+
+/* The "country" iovar (M/cyw43455_link.cpp set_country): the abbreviation, a revision of its
+ * rules, the code.  The second revision is tried when the firmware refuses the first. */
+static bool firmware_set_country(struct dtv_cyw43455 *w, const char code[2], uint32_t revision,
+				 uint32_t second)
+{
+	uint8_t payload[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+	payload[0] = (uint8_t)code[0];
+	payload[1] = (uint8_t)code[1];
+	store_le32(payload + 4, revision);
+	payload[8] = (uint8_t)code[0];
+	payload[9] = (uint8_t)code[1];
+	if (iovar(w, DTV_CYW_WLC_SET_VAR, "country", payload, sizeof(payload), false) !=
+	    DTV_CYW43455_OK) {
+		store_le32(payload + 4, second);
+		if (iovar(w, DTV_CYW_WLC_SET_VAR, "country", payload, sizeof(payload), false) !=
+		    DTV_CYW43455_OK) {
+			return false;
+		}
+	}
+	w->country[0] = code[0];
+	w->country[1] = code[1];
+	return true;
+}
+
+#define COUNTRY_REVISION_NONE 0u
+#define COUNTRY_REVISION_DEFAULT 0xffffffffu /* -1: the one that the firmware's rules prefer */
+
 /*
  * Step 3 and 4 (M/cyw43455_firmware.cpp start_radio, M/wifi_bcm43455.cpp boot_firmware): the
  * three blobs are asked for, the firmware and the NVRAM downloaded and verified, the chip
@@ -2622,7 +2835,6 @@ int dtv_cyw43455_download(struct dtv_cyw43455 *w, const char *country)
 	uint8_t mac[6] = {0, 0, 0, 0, 0, 0};
 	uint8_t board[6];
 	uint8_t version[128];
-	uint8_t events[16];
 	bool have_mac = false;
 	int rc;
 
@@ -2721,26 +2933,9 @@ int dtv_cyw43455_download(struct dtv_cyw43455 *w, const char *country)
 	w->country[0] = 0;
 	w->country[1] = 0;
 	w->country[2] = 0;
-	if (country_code_valid(country)) {
-		uint8_t payload[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-
-		payload[0] = (uint8_t)country[0];
-		payload[1] = (uint8_t)country[1];
-		payload[8] = (uint8_t)country[0];
-		payload[9] = (uint8_t)country[1];
-		rc = iovar(w, DTV_CYW_WLC_SET_VAR, "country", payload, sizeof(payload), false);
-		if (rc != DTV_CYW43455_OK) {
-			store_le32(payload + 4, 0xffffffffu); /* revision -1: the fallback */
-			rc = iovar(w, DTV_CYW_WLC_SET_VAR, "country", payload, sizeof(payload),
-				   false);
-		}
-		if (rc == DTV_CYW43455_OK) {
-			w->country[0] = country[0];
-			w->country[1] = country[1];
-		} else {
-			logv(w, "country %c%c refused: the NVRAM's is kept", country[0],
-			     country[1]);
-		}
+	if (country_code_valid(country) &&
+	    !firmware_set_country(w, country, COUNTRY_REVISION_NONE, COUNTRY_REVISION_DEFAULT)) {
+		logv(w, "country %c%c refused: the NVRAM's is kept", country[0], country[1]);
 	}
 	if (w->country[0] == 0) {
 		uint8_t payload[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -2763,64 +2958,79 @@ int dtv_cyw43455_download(struct dtv_cyw43455 *w, const char *country)
 	if (rc != DTV_CYW43455_OK) {
 		return rc;
 	}
-	zero(events, sizeof(events));
-	if (iovar(w, DTV_CYW_WLC_GET_VAR, "event_msgs", events, sizeof(events), false) !=
-	    DTV_CYW43455_OK) {
-		return DTV_CYW43455_EIO;
-	}
-	events[DTV_CYW_EVENT_ESCAN_RESULT / 8u] |=
-	    (uint8_t)(1u << (DTV_CYW_EVENT_ESCAN_RESULT % 8u));
-	if (iovar(w, DTV_CYW_WLC_SET_VAR, "event_msgs", events, sizeof(events), false) !=
-		DTV_CYW43455_OK ||
-	    iovar_u32(w, "mpc", 0u) != DTV_CYW43455_OK ||
-	    exchange(w, DTV_CYW_WLC_UP, true, NULL, NULL, 0u, false, NULL, 0u, NULL) !=
-		DTV_CYW43455_OK) {
-		logv(w, "the firmware could not be brought up");
+	if (!firmware_interface_up(w)) {
 		return DTV_CYW43455_EIO;
 	}
 	firmware_set_retries(w);
+	firmware_power_save_off(w);
 	logv(w, "the interface is up: ready to scan");
 	if (dat1_enable(w) != DTV_CYW43455_OK) {
 		logv(w, "the card's interrupt could not be enabled: polling");
 		w->dat1_available = false;
 	} else if (w->dat1_available && w->ops->irq_unmask != NULL) {
 		w->dat1_armed = true;
+		host_card_irq(w, true);
 		w->ops->irq_unmask(w->ctx);
 		logv(w, "card interrupt enabled (DAT1, SPI %u)", (uint32_t)DTV_CYW_DAT1_SPI);
 	} else {
 		logv(w, "card interrupt unavailable: polling every %u ms", DTV_CYW_POLL_US / 1000u);
 	}
+	w->started_us = now_us(w);
+	station_lock(w);
+	w->shown.radio_on = true;
+	copy(w->shown.address, w->mac, 6);
+	station_unlock(w);
 	return DTV_CYW43455_OK;
 }
 
 /* ---- The scan (step 5) ---------------------------------------------------------------------- */
 
+/* The longest escan request: version 2 with its lists of channels and of names. */
+#define ESCAN_BYTES_MAX                                                                            \
+	(DTV_CYW_ESCAN_V2_BYTES + 2u * DTV_CYW_SCAN_CHANNELS +                                     \
+	 DTV_CYW_SCAN_NAMES * DTV_CYW_ESCAN_SSID_BYTES)
+
+/* What a scan looks for: those channels (none: all of them), and those names (none: it listens). */
+struct scan_what {
+	const uint16_t *chanspecs;
+	uint32_t count;
+	const struct dtv_cyw43455_name *names;
+	uint32_t name_count;
+};
+
 /*
- * The escan request (M/cyw43455_scan.hpp passive_escan): a header of version, action START and
+ * The escan request (M/cyw43455_scan.hpp passive_escan): a header of version, action and
  * our sync id, then the scan parameters: no SSID (a broadcast), the wildcard BSSID, any BSS
- * type, passive, the dwell times left to the firmware (-1), and no channel list (all the
- * channels of both bands).  Version 2's parameters carry their own version and length.
+ * type, passive, the dwell times left to the firmware (-1), and the channels (P/ targeted_escan):
+ * how many in the low half of the last word, then the list, padded to a word; none means all the
+ * channels of both bands.  Version 2's parameters carry their own version and length.
+ *
+ * With names the scan is an active one: how many in the high half of that word, and behind the
+ * channels 36 bytes each, the length then the name.
  */
-static uint32_t escan_pack(uint8_t *request, bool version2, uint16_t sync_id)
+static uint32_t escan_pack(uint8_t *request, bool version2, uint16_t action, uint16_t sync_id,
+			   const struct scan_what *what)
 {
 	uint32_t fixed = version2 ? DTV_CYW_ESCAN_V2_BYTES : DTV_CYW_ESCAN_V1_BYTES;
+	uint32_t names = fixed + ((2u * what->count + 3u) & ~3u);
+	uint32_t bytes = names + what->name_count * DTV_CYW_ESCAN_SSID_BYTES;
 	uint8_t *scan;
 
-	zero(request, fixed);
+	zero(request, bytes);
 	store_le32(request, version2 ? 2u : 1u);
-	store_le16(request + 4, DTV_CYW_ESCAN_ACTION_START);
+	store_le16(request + 4, action);
 	store_le16(request + 6, sync_id);
 	scan = request + 8;
 	if (version2) {
 		store_le16(scan, 2u);
-		store_le16(scan + 2, 72u);
+		store_le16(scan + 2, (uint16_t)(bytes - 8u));
 		scan += 4;
 	}
 	for (unsigned i = 36; i < 42; i++) {
 		scan[i] = 0xffu; /* the wildcard BSSID */
 	}
 	scan[42] = DTV_CYW_ESCAN_BSS_TYPE_ANY;
-	scan[version2 ? 44u : 43u] = DTV_CYW_ESCAN_PASSIVE;
+	scan[version2 ? 44u : 43u] = what->name_count == 0u ? DTV_CYW_ESCAN_PASSIVE : 0u;
 	{
 		uint32_t times = version2 ? 48u : 44u;
 
@@ -2829,33 +3039,45 @@ static uint32_t escan_pack(uint8_t *request, bool version2, uint16_t sync_id)
 			    0xffu; /* nprobes, active, passive and home times: the defaults */
 		}
 	}
-	return fixed;
+	store_le32(request + fixed - 4u, (what->name_count << 16) | what->count);
+	for (uint32_t i = 0; i < what->count; i++) {
+		store_le16(request + fixed + 2u * i, what->chanspecs[i]);
+	}
+	for (uint32_t i = 0; i < what->name_count; i++) {
+		uint8_t *entry = request + names + i * DTV_CYW_ESCAN_SSID_BYTES;
+
+		store_le32(entry, what->names[i].len);
+		copy(entry + 4, what->names[i].bytes, what->names[i].len);
+	}
+	return bytes;
 }
 
-int dtv_cyw43455_scan_start(struct dtv_cyw43455 *w)
+static int scan_begin(struct dtv_cyw43455 *w, const struct scan_what *what)
 {
-	uint8_t request[DTV_CYW_ESCAN_V2_BYTES];
+	uint8_t request[ESCAN_BYTES_MAX];
 	uint8_t value[4] = {0, 0, 0, 0};
 	uint32_t bytes;
-	bool version2 = false;
+	bool version2;
 	int rc;
 
-	if (!w->firmware_up) {
+	if (!w->firmware_up || w->radio_off) {
 		return DTV_CYW43455_ENODEV;
 	}
 	if (w->scan_pending) {
 		return DTV_CYW43455_EBUSY;
 	}
-	zero(value, sizeof(value));
-	rc = iovar(w, DTV_CYW_WLC_GET_VAR, "scan_ver", value, sizeof(value), false);
-	if (rc != DTV_CYW43455_OK) {
-		if (w->firmware_status != 0xffffffe9u) { /* -23, ENOTSUP: the iovar is unknown */
+	/* Asked once: macOS scans every few seconds while its Wi-Fi settings are open. */
+	if (!w->scan_version_known) {
+		zero(value, sizeof(value));
+		rc = iovar(w, DTV_CYW_WLC_GET_VAR, "scan_ver", value, sizeof(value), false);
+		if (rc != DTV_CYW43455_OK &&
+		    w->firmware_status != 0xffffffe9u) { /* -23, ENOTSUP: the iovar is unknown */
 			return rc;
 		}
-		version2 = false;
-	} else {
-		version2 = true;
+		w->scan_version2 = rc == DTV_CYW43455_OK;
+		w->scan_version_known = true;
 	}
+	version2 = w->scan_version2;
 	zero(value, sizeof(value));
 	/* The interface stays up, and no power saving while the scan runs. */
 	if (exchange(w, DTV_CYW_WLC_UP, true, NULL, value, sizeof(value), false, NULL, 0u, NULL) !=
@@ -2868,22 +3090,41 @@ int dtv_cyw43455_scan_start(struct dtv_cyw43455 *w)
 	w->scan_reports = 0;
 	w->scan_pending = true;
 	w->scan_status = 0xffffffffu;
-	bytes = escan_pack(request, version2, w->scan_id);
+	/* in a network the radio comes back to its channel between two others: it takes longer */
+	w->scan_limit_us =
+	    w->scan_counted && w->associated ? DTV_CYW_SCAN_LINKED_US : DTV_CYW_SCAN_US;
+	bytes = escan_pack(request, version2, DTV_CYW_ESCAN_ACTION_START, w->scan_id, what);
 	rc = iovar(w, DTV_CYW_WLC_SET_VAR, "escan", request, bytes, false);
 	if (rc != DTV_CYW43455_OK) {
 		w->scan_pending = false;
 		return rc;
 	}
 	w->scan_started_us = now_us(w);
-	logv(w, "passive escan started (ABI=%u, token=%04x, 2.4 and 5 GHz)", version2 ? 2u : 1u,
-	     w->scan_id);
+	if (w->managed && w->quiet) {
+		/* the shell says one line for each of macOS's */
+	} else if (what->count == 0u) {
+		logv(w, "%s escan started (ABI=%u, token=%04x, 2.4 and 5 GHz)",
+		     what->name_count == 0u ? "passive" : "active", version2 ? 2u : 1u, w->scan_id);
+	} else {
+		logv(w, "%s escan started (ABI=%u, token=%04x, %u channels)",
+		     what->name_count == 0u ? "passive" : "active", version2 ? 2u : 1u, w->scan_id,
+		     what->count);
+	}
 	return DTV_CYW43455_OK;
 }
 
-/* Whether a scan is due: none running, 30 s since the last started. */
+int dtv_cyw43455_scan_start(struct dtv_cyw43455 *w)
+{
+	const struct scan_what everything = {NULL, 0u, NULL, 0u};
+
+	return scan_begin(w, &everything);
+}
+
+/* Whether a scan is due: none running, 30 s since the last started.  Never one of ours when macOS
+ * drives the station, nor with the radio off. */
 static bool scan_due(const struct dtv_cyw43455 *w)
 {
-	if (!w->firmware_up || w->scan_pending) {
+	if (!w->firmware_up || w->scan_pending || w->managed || w->radio_off) {
 		return false;
 	}
 	/* Not while the station is in a network or on its way to one: a scan leaves the channel. */
@@ -2925,7 +3166,9 @@ static void scan_log_results(struct dtv_cyw43455 *w)
 	    "open", "WEP", "WPA", "WEP+WPA", "WPA2/WPA3", "WEP+RSN", "WPA+RSN", "WEP+WPA+RSN"};
 
 	if (w->quiet) {
-		scan_log_table(w);
+		if (!w->managed) {
+			scan_log_table(w);
+		}
 		return;
 	}
 	logv(w, "escan complete (status=%u, reports=%u, refused=%u)", w->scan_status,
@@ -2943,11 +3186,61 @@ static void scan_log_results(struct dtv_cyw43455 *w)
 	}
 }
 
+/*
+ * The end of a scan that somebody waits for (scan_counted), whatever ended it, even if it never
+ * began: scans moves once, with its status, at the next station_publish().
+ */
+static void scan_over(struct dtv_cyw43455 *w, uint32_t status)
+{
+	w->scan_counted = false;
+	w->scan_result = status;
+	w->stats.scans++;
+	w->scan_told = true;
+}
+
+/* Has the firmware stop a scan that we do not wait for any more: it would go on with it, and refuse
+ * the next (M/9e7ee66 stop_scan).  What it still sends of it has another token. */
+static void scan_abort(struct dtv_cyw43455 *w)
+{
+	const struct scan_what nothing = {NULL, 0u, NULL, 0u};
+	uint8_t request[ESCAN_BYTES_MAX];
+	uint32_t bytes;
+
+	w->scan_pending = false;
+	w->scan_ended = false;
+	bytes = escan_pack(request, w->scan_version2, DTV_CYW_ESCAN_ACTION_ABORT, ++w->scan_id,
+			   &nothing);
+	(void)iovar(w, DTV_CYW_WLC_SET_VAR, "escan", request, bytes, false);
+}
+
 /* Ends a scan that the firmware did not end. */
 static void scan_timeout(struct dtv_cyw43455 *w)
 {
 	w->scan_pending = false;
+	w->scan_result = 0xffffffffu;
 	logv(w, "escan timed out (reports=%u, refused=%u)", w->scan_reports, w->stats.scan_invalid);
+	if (w->scan_counted) {
+		scan_abort(w);
+		scan_over(w, 0xffffffffu);
+	}
+}
+
+/* Ends the scan that ran when the firmware said its end, or when its time is over. */
+static void scan_finish(struct dtv_cyw43455 *w)
+{
+	if (w->scan_pending && now_us(w) - w->scan_started_us >= w->scan_limit_us) {
+		scan_timeout(w);
+	}
+	if (!w->scan_pending && w->scan_ended) {
+		w->scan_ended = false;
+		if (w->scan_counted) {
+			scan_over(w, w->scan_status);
+		} else {
+			w->scan_result = w->scan_status;
+			w->stats.scans++;
+		}
+		scan_log_results(w);
+	}
 }
 
 /* ---- The station ------------------------------------------------------------------------------
@@ -2966,6 +3259,10 @@ static void scan_timeout(struct dtv_cyw43455 *w)
  *
  * Everything that ends an association goes through station_end(): the port is closed first,
  * then the firmware leaves the network, then the keys go, whatever the reason.
+ *
+ * When macOS drives the station (managed), it is told the end of every scan it asked for, once:
+ * scan_owed is set as the scan is accepted and falls as its end is published (scan_over).  The
+ * radio, the country and the address have a place each beside the slot, and go before it.
  *
  * Sources: M/cyw43455_link.cpp (prepare_station, join_native, station_event, set_ccmp_key,
  * disconnect), M/cyw43455_station.hpp (pack_station_join, station_join_chanspec, pack_ccmp_key,
@@ -3158,20 +3455,66 @@ static enum dtv_cyw43455_refusal station_network(const struct dtv_cyw43455_bss *
 	return DTV_CYW_REFUSED_NONE;
 }
 
+/* Whether a BSS of the table has the name of the network asked for: compared, never logged. */
+static bool station_named(const struct dtv_cyw43455 *w, const struct dtv_cyw43455_bss *b)
+{
+	return b->ssid_len == w->join_ssid_len && same_bytes(b->ssid, w->join_ssid, b->ssid_len);
+}
+
 /*
- * The strongest BSS of the table with that name that we may join; when there is none, why the
- * strongest one with that name is refused.  The name is compared here and never logged.
+ * The first of the access points asked for that the table has with that name and that we may join
+ * (P/wifi_native_wcl_join.cpp candidate_rank); when there is none, why the first one that it has is
+ * refused.  One that hides its name is taken too: macOS chose that very access point for this
+ * network, and the join says the name (P/cyw43455_link.cpp select_personal_bss, commit 7b9528a).
+ */
+static enum dtv_cyw43455_refusal station_find_target(const struct dtv_cyw43455 *w,
+						     const struct dtv_cyw43455_bss **out)
+{
+	enum dtv_cyw43455_refusal refusal = DTV_CYW_REFUSED_NOT_FOUND;
+
+	for (uint32_t n = 0; n < w->join_target_count; n++) {
+		const struct dtv_cyw43455_target *target = &w->join_targets[n];
+
+		for (uint32_t i = 0; i < w->bss_count; i++) {
+			const struct dtv_cyw43455_bss *b = &w->bss[i];
+			enum dtv_cyw43455_refusal why;
+
+			if (!same_bytes(b->bssid, target->bssid, 6u) ||
+			    !(station_named(w, b) || name_hidden(b->ssid, b->ssid_len)) ||
+			    (target->channel != 0u && target->channel != b->channel)) {
+				continue;
+			}
+			why = station_network(b);
+			if (why == DTV_CYW_REFUSED_NONE) {
+				*out = b;
+				return DTV_CYW_REFUSED_NONE;
+			}
+			if (refusal == DTV_CYW_REFUSED_NOT_FOUND) {
+				refusal = why;
+			}
+		}
+	}
+	*out = NULL;
+	return refusal;
+}
+
+/*
+ * The BSS to join: one of the access points asked for, or, when none was named, the strongest BSS
+ * of the table with that name that we may join; when there is none, why the strongest one with that
+ * name is refused.
  */
 static enum dtv_cyw43455_refusal station_find(const struct dtv_cyw43455 *w,
 					      const struct dtv_cyw43455_bss **out)
 {
 	const struct dtv_cyw43455_bss *best = NULL, *refused = NULL;
 
+	if (w->join_target_count != 0u) {
+		return station_find_target(w, out);
+	}
 	for (uint32_t i = 0; i < w->bss_count; i++) {
 		const struct dtv_cyw43455_bss *b = &w->bss[i];
 
-		if (b->ssid_len != w->join_ssid_len ||
-		    !same_bytes(b->ssid, w->join_ssid, b->ssid_len)) {
+		if (!station_named(w, b)) {
 			continue;
 		}
 		if (station_network(b) == DTV_CYW_REFUSED_NONE) {
@@ -3275,22 +3618,63 @@ static bool station_set_group(struct dtv_cyw43455 *w, uint8_t id, const uint8_t 
 
 /* ---- The end of an association -------------------------------------------------------------- */
 
+/* The counters since the link last came up. */
+static void station_counters(const struct dtv_cyw43455 *w, struct dtv_cyw43455_counters *out)
+{
+	const struct dtv_cyw43455_stats *now = &w->stats, *up = &w->stats_up;
+
+	out->irqs = now->irqs - up->irqs;
+	out->wakes_irq = now->wakes_irq - up->wakes_irq;
+	out->wakes_work = now->wakes_work - up->wakes_work;
+	out->wakes_poll = now->wakes_poll - up->wakes_poll;
+	out->late = now->late - up->late;
+	out->irq_held = now->irq_held - up->irq_held;
+	out->rx_data = now->rx_data - up->rx_data;
+	out->tx_data = now->tx_data - up->tx_data;
+	out->credit_waits = now->credit_waits - up->credit_waits;
+	out->data_dropped = now->data_dropped - up->data_dropped;
+	out->power_save = w->power_save;
+	out->power_save_found = w->power_save_found;
+}
+
+/* The level and the rate are those of a link: gone with it. */
+static void levels_forget(struct dtv_cyw43455 *w)
+{
+	w->levels_step = 0u;
+	w->rssi_now = 0;
+	w->noise_now = 0;
+	w->rate_mbps = 0u;
+	w->nrate = 0u;
+	w->chanspec_now = 0u;
+}
+
 /*
  * Ends whatever association there is.  The port is closed and what it let in is dropped, the
  * firmware leaves the network, the keys are cleared, the supplicant forgets its own.
  *
  * again: the network is to be joined again when it had accepted us (the link was up in this
  * join), three times at most, after a pause that doubles; a link that was steady for a while
- * gives the three tries back.  Otherwise the name and the PMK are wiped and the link stays
- * refused, or idle when there is no refusal (a leave).
+ * gives the three tries back.  Not when macOS drives the station: it decides.  Otherwise the name
+ * and the PMK are wiped and the link stays refused, or idle when there is no refusal (a leave).
  */
 static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusal, bool again)
 {
 	uint64_t now = now_us(w);
 	bool answers = true;
 
+	if (w->link_state == DTV_CYW_LINK_UP) {
+		struct dtv_cyw43455_counters n;
+
+		station_counters(w, &n);
+		logv(w,
+		     "the link was up: %u interrupts; wakes: %u interrupt, %u work, %u poll (%u "
+		     "late); frames: %u in, %u out; power save %d",
+		     n.irqs, n.wakes_irq, n.wakes_work, n.wakes_poll, n.late, n.rx_data, n.tx_data,
+		     n.power_save);
+	}
 	w->associated = false;
 	w->data_head = w->data_tail;
+	levels_forget(w);
 	if (w->in_network) {
 		w->in_network = false;
 		answers = exchange(w, DTV_CYW_WLC_DISASSOC, true, NULL, NULL, 0u, false, NULL, 0u,
@@ -3324,7 +3708,7 @@ static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusa
 	if (w->link_state == DTV_CYW_LINK_UP && now - w->phase_us >= DTV_CYW_STEADY_US) {
 		w->join_tries = 0u;
 	}
-	if (again && w->was_up && w->join_tries < DTV_CYW_REJOIN_TRIES) {
+	if (again && !w->managed && w->was_up && w->join_tries < DTV_CYW_REJOIN_TRIES) {
 		w->phase_us = now;
 		w->rejoin_pause_us = DTV_CYW_REJOIN_PAUSE_US << w->join_tries;
 		w->join_tries++;
@@ -3336,7 +3720,9 @@ static void station_end(struct dtv_cyw43455 *w, enum dtv_cyw43455_refusal refusa
 	}
 	wipe(w->join_ssid, sizeof(w->join_ssid));
 	wipe(w->join_pmk, sizeof(w->join_pmk));
+	wipe(w->join_targets, sizeof(w->join_targets));
 	w->join_ssid_len = 0u;
+	w->join_target_count = 0u;
 	w->join_tries = 0u;
 	w->was_up = false;
 	w->link_state = refusal == DTV_CYW_REFUSED_NONE ? DTV_CYW_LINK_IDLE : DTV_CYW_LINK_REFUSED;
@@ -3365,6 +3751,10 @@ static bool station_settings(struct dtv_cyw43455 *w)
 	for (uint32_t i = 0; i < sizeof(selected); i++) {
 		events[selected[i] / 8u] |= (uint8_t)(1u << (selected[i] % 8u));
 	}
+	/* The frames for a group are ours to sort: the firmware drops those of a list that it was not
+	 * given, and with them IPv6's router advertisements and Bonjour, by which printers and
+	 * speakers are found (P/cyw43455_link.cpp prepare_station).  A refusal costs those only. */
+	(void)iovar_u32(w, "allmulti", 1u);
 	store_le32(value, 1u);
 	copy(ie, k_rsn_ie, sizeof(ie));
 	return iovar(w, DTV_CYW_WLC_SET_VAR, "event_msgs", events, sizeof(events), false) ==
@@ -3417,6 +3807,8 @@ static void station_join(struct dtv_cyw43455 *w)
 	const struct dtv_cyw43455_bss *bss = NULL;
 	enum dtv_cyw43455_refusal refusal = station_find(w, &bss);
 
+	w->end_reason = 0u;
+	w->end_deauth = false;
 	if (refusal != DTV_CYW_REFUSED_NONE) {
 		logv(w, "join refused (%u): no network of the table with that name is WPA2-PSK "
 			"with CCMP", (unsigned)refusal);
@@ -3516,6 +3908,10 @@ static void station_event(struct dtv_cyw43455 *w, const struct dtv_cyw43455_inbo
 		return;
 	}
 	logv(w, "the access point ended the link (event=%u reason=%u)", in->type, in->reason);
+	/* The reason of a LINK event is a number of the firmware's own (L/fweh.h
+	 * BRCMF_E_REASON_LINK_BSSCFG_DIS), not an 802.11 one: none came. */
+	w->end_reason = in->type == DTV_CYW_EVENT_LINK ? 0u : (uint16_t)in->reason;
+	w->end_deauth = in->type == DTV_CYW_EVENT_DEAUTH || in->type == DTV_CYW_EVENT_DEAUTH_IND;
 	station_end(w, w->m2_sent ? DTV_CYW_REFUSED_MIC : DTV_CYW_REFUSED_DEAUTH, true);
 }
 
@@ -3530,7 +3926,10 @@ static void station_open_port(struct dtv_cyw43455 *w)
 	w->refusal = DTV_CYW_REFUSED_NONE;
 	w->link_state = DTV_CYW_LINK_UP;
 	w->phase_us = now_us(w);
+	w->stats_up = w->stats;
+	w->levels_next_us = w->phase_us;
 	logv(w, "link up: the keys are set, the port is open");
+	firmware_power_save_off(w);
 }
 
 /*
@@ -3648,15 +4047,197 @@ out:
 
 /* ---- The pass of service() ------------------------------------------------------------------ */
 
+/* Wipes what a join or a scan left in the slot.  Under the lock. */
+static void request_wipe(struct dtv_cyw43455 *w)
+{
+	wipe(w->request_ssid, sizeof(w->request_ssid));
+	wipe(w->request_pmk, sizeof(w->request_pmk));
+	wipe(w->request_targets, sizeof(w->request_targets));
+	w->request_target_count = 0u;
+	wipe(w->request_names, sizeof(w->request_names));
+	w->request_name_count = 0u;
+}
+
+/* Gives up the join or the scan that waits in the slot, and answers which it was.  A leave stays:
+ * it is carried out whatever happens. */
+static uint8_t request_drop(struct dtv_cyw43455 *w)
+{
+	uint8_t kind;
+	bool counted;
+
+	station_lock(w);
+	kind = w->request_kind;
+	counted = kind == STATION_REQUEST_SCAN && w->request_counted;
+	if (kind == STATION_REQUEST_JOIN || kind == STATION_REQUEST_SCAN) {
+		request_wipe(w);
+		w->request_kind = STATION_REQUEST_NONE;
+	}
+	station_unlock(w);
+	if (counted) {
+		scan_over(w, DTV_CYW_EVENT_STATUS_ABORTED);
+	}
+	return kind;
+}
+
+/* The firmware's radio switch (P/ set_radio_power).  One that refuses is said, and no obstacle: on
+ * the way down mpc makes it sleep, on the way up the interface's own commands decide. */
+static void radio_switch(struct dtv_cyw43455 *w, uint32_t word)
+{
+	uint8_t value[4];
+
+	store_le32(value, word);
+	if (exchange(w, DTV_CYW_WLC_SET_RADIO, true, NULL, value, sizeof(value), false, NULL, 0u,
+		     NULL) != DTV_CYW43455_OK) {
+		logv(w, "the firmware did not take the radio's switch (%08x)", word);
+	}
+}
+
+/* The firmware's side of a radio that is off (P/ set_radio_power: mpc, then the switch). */
+static void radio_sleep(struct dtv_cyw43455 *w)
+{
+	(void)iovar_u32(w, "mpc", 1u);
+	radio_switch(w, DTV_CYW_WLC_RADIO_OFF);
+}
+
+/* The radio off, once the link and the scan ended. */
+static void radio_down(struct dtv_cyw43455 *w)
+{
+	(void)request_drop(w);
+	station_end(w, DTV_CYW_REFUSED_NONE, false);
+	if (w->scan_pending) {
+		bool counted = w->scan_counted;
+
+		scan_abort(w);
+		if (counted) {
+			scan_over(w, DTV_CYW_EVENT_STATUS_ABORTED);
+		}
+	}
+	radio_sleep(w);
+	w->radio_off = true;
+	logv(w, "radio off: asked for");
+}
+
+/* The radio on, and the interface as the bring-up left it.  The firmware ran all along: it kept the
+ * country, the address and the retry limits. */
+static void radio_up(struct dtv_cyw43455 *w)
+{
+	radio_switch(w, DTV_CYW_WLC_RADIO_ON);
+	if (!firmware_interface_up(w)) {
+		/* it stays off until it is asked for again, and what was accepted meanwhile ends */
+		radio_sleep(w);
+		station_lock(w);
+		w->radio_ask_off = true;
+		station_unlock(w);
+		if (request_drop(w) == STATION_REQUEST_JOIN) {
+			w->refusal = DTV_CYW_REFUSED_FIRMWARE;
+			w->link_state = DTV_CYW_LINK_REFUSED;
+		}
+		return;
+	}
+	firmware_power_save_off(w);
+	w->radio_off = false;
+	logv(w, "radio on: asked for");
+}
+
+/* The country that was asked for (P/wifi_native_boot.cpp service_country): not while a network is
+ * being joined, nor under a scan, which it would end. */
+static void station_country(struct dtv_cyw43455 *w)
+{
+	char code[2];
+
+	if (w->scan_pending || w->link_state == DTV_CYW_LINK_JOINING ||
+	    w->link_state == DTV_CYW_LINK_KEYS) {
+		return;
+	}
+	station_lock(w);
+	code[0] = w->request_country[0];
+	code[1] = w->request_country[1];
+	w->request_country[0] = 0;
+	station_unlock(w);
+	if (code[0] == 0) {
+		return;
+	}
+	if (!firmware_set_country(w, code, COUNTRY_REVISION_DEFAULT, COUNTRY_REVISION_NONE)) {
+		logv(w, "country %c%c refused: the one in use is kept", code[0], code[1]);
+		return;
+	}
+	w->countries++;
+	logv(w, "country %c%c (asked for)", code[0], code[1]);
+}
+
+/* The address that was asked for (P/ service_mac_address, set_cur_etheraddr): in no network, for
+ * the handshake is bound to it, nor under a scan.  A private address is not logged. */
+static void station_address(struct dtv_cyw43455 *w)
+{
+	uint8_t address[6];
+	bool asked;
+
+	if (w->scan_pending || station_linked(w)) {
+		return;
+	}
+	station_lock(w);
+	asked = w->request_address_set;
+	copy(address, w->request_address, sizeof(address));
+	w->request_address_set = false;
+	station_unlock(w);
+	if (!asked || same_bytes(address, w->mac, sizeof(address))) {
+		return;
+	}
+	if (iovar(w, DTV_CYW_WLC_SET_VAR, "cur_etheraddr", address, sizeof(address), false) !=
+	    DTV_CYW43455_OK) {
+		logv(w, "the station's new address was refused: the one in use is kept");
+		return;
+	}
+	copy(w->mac, address, sizeof(address));
+	logv(w, "the station's address was changed");
+}
+
+/* What was asked of the radio, the country and the address: before the slot, so that a scan or a
+ * join asked after them finds them done. */
+static void station_radio(struct dtv_cyw43455 *w)
+{
+	bool off;
+
+	station_lock(w);
+	off = w->radio_ask_off;
+	station_unlock(w);
+	if (off && !w->radio_off) {
+		radio_down(w);
+	} else if (!off && w->radio_off) {
+		radio_up(w);
+	}
+	station_country(w);
+	station_address(w);
+}
+
+/* Starts the scan that was asked for.  One that somebody waits for has an end even when it does not
+ * begin: the firmware's refusal, or ~0 when it did not answer. */
+static void station_scan(struct dtv_cyw43455 *w, const struct scan_what *what, bool counted)
+{
+	w->scan_counted = counted;
+	if (scan_begin(w, what) != DTV_CYW43455_OK && counted) {
+		w->scan_ended = false;
+		scan_over(w, w->firmware_status != 0u ? w->firmware_status : 0xffffffffu);
+	}
+}
+
 /* Takes the posted request, when the station can carry it out now. */
 static void station_request(struct dtv_cyw43455 *w)
 {
 	uint8_t kind, ssid[DTV_CYW_SSID_MAX], ssid_len = 0, pmk[DTV_WPA2_PMK_BYTES];
+	struct dtv_cyw43455_target targets[DTV_CYW_TARGET_MAX];
+	uint16_t chanspecs[DTV_CYW_SCAN_CHANNELS];
+	struct dtv_cyw43455_name names[DTV_CYW_SCAN_NAMES];
+	struct scan_what what = {chanspecs, 0u, names, 0u};
+	uint8_t target_count = 0;
+	bool counted = false, displaced;
 
 	station_lock(w);
 	kind = w->request_kind;
-	/* the firmware takes no join and no other scan during a scan, which has an end */
-	if ((kind == STATION_REQUEST_JOIN && w->scan_pending) ||
+	/* The firmware takes no join and no other scan during a scan, which has an end; and none
+	 * with the radio off: it was asked on again, and this behind it, while it went off. */
+	if ((kind != STATION_REQUEST_LEAVE && w->radio_off) ||
+	    (kind == STATION_REQUEST_JOIN && w->scan_pending) ||
 	    (kind == STATION_REQUEST_SCAN &&
 	     (w->scan_pending || w->link_state == DTV_CYW_LINK_JOINING ||
 	      w->link_state == DTV_CYW_LINK_KEYS))) {
@@ -3666,24 +4247,50 @@ static void station_request(struct dtv_cyw43455 *w)
 		ssid_len = w->request_ssid_len;
 		copy(ssid, w->request_ssid, sizeof(ssid));
 		copy(pmk, w->request_pmk, sizeof(pmk));
-		wipe(w->request_ssid, sizeof(w->request_ssid));
-		wipe(w->request_pmk, sizeof(w->request_pmk));
+		target_count = w->request_target_count;
+		for (uint32_t i = 0; i < target_count; i++) {
+			targets[i] = w->request_targets[i];
+		}
+		request_wipe(w);
+	} else if (kind == STATION_REQUEST_SCAN) {
+		counted = w->request_counted;
+		what.count = w->request_chanspec_count;
+		for (uint32_t i = 0; i < what.count; i++) {
+			chanspecs[i] = w->request_chanspecs[i];
+		}
+		what.name_count = w->request_name_count;
+		for (uint32_t i = 0; i < what.name_count; i++) {
+			names[i] = w->request_names[i];
+		}
+		request_wipe(w);
 	}
 	if (kind != STATION_REQUEST_NONE) {
 		w->request_kind = STATION_REQUEST_NONE;
 		/* until the pass is over, a reader is told what was asked, not what was before */
 		w->request_taken = kind;
 	}
+	displaced = w->request_displaced;
+	w->request_displaced = false;
 	station_unlock(w);
 
+	if (displaced) {
+		scan_over(w, DTV_CYW_EVENT_STATUS_ABORTED);
+	}
 	switch (kind) {
 	case STATION_REQUEST_JOIN:
 		station_end(w, DTV_CYW_REFUSED_NONE, false);
+		/* in no network now: an address asked for with this join is this join's */
+		station_address(w);
 		copy(w->join_ssid, ssid, sizeof(w->join_ssid));
 		w->join_ssid_len = ssid_len;
 		copy(w->join_pmk, pmk, sizeof(w->join_pmk));
+		for (uint32_t i = 0; i < target_count; i++) {
+			w->join_targets[i] = targets[i];
+		}
+		w->join_target_count = target_count;
 		wipe(ssid, sizeof(ssid));
 		wipe(pmk, sizeof(pmk));
+		wipe(targets, sizeof(targets));
 		station_join(w);
 		break;
 	case STATION_REQUEST_LEAVE:
@@ -3692,7 +4299,8 @@ static void station_request(struct dtv_cyw43455 *w)
 		logv(w, "left: the link is idle");
 		break;
 	case STATION_REQUEST_SCAN:
-		(void)dtv_cyw43455_scan_start(w);
+		station_scan(w, &what, counted);
+		wipe(names, sizeof(names));
 		break;
 	default:
 		break;
@@ -3725,8 +4333,127 @@ static void station_publish(struct dtv_cyw43455 *w)
 	out->leaves = w->leaves;
 	out->rejoins = w->rejoins;
 	out->mic_failures = w->mic_failures;
+	station_counters(w, &out->counters);
+	out->scan_status = w->scan_result;
+	out->end_reason = w->end_reason;
+	out->end_deauth = w->end_deauth;
+	out->radio_on = !w->radio_off && !w->stopping;
+	out->countries = w->countries;
+	copy(out->address, w->mac, 6u);
+	out->rssi_now = w->rssi_now;
+	out->noise_now = w->noise_now;
+	out->rate_mbps = w->rate_mbps;
+	out->nrate = w->nrate;
+	out->chanspec_now = w->chanspec_now;
+	if (w->scan_told) {
+		w->scan_told = false;
+		w->scan_owed = false;
+	}
 	w->request_taken = STATION_REQUEST_NONE;
 	station_unlock(w);
+}
+
+/*
+ * Whether one of the link's values is to be read now: every 5 s, one a pass, when macOS drives the
+ * station.  Not during a scan (the radio is elsewhere), nor when the command would wait for a
+ * credit.  Each of the five holds the thread until its answer comes, a millisecond at least, and
+ * the frames that come before it go to the ring, which the caller empties between two passes: so it
+ * is read once the card was found empty and half the ring is free, or else some would be lost.  A
+ * link too busy for that has it read all the same after 15 s: without the level macOS leaves the
+ * network after a minute.  (P/wifi_native_boot.cpp worker, commit e46f20b: the same two times,
+ * where every second was too much for a transfer.)
+ */
+static bool levels_due(const struct dtv_cyw43455 *w)
+{
+	uint32_t held = (w->data_tail + DTV_CYW_DATA_SLOTS - w->data_head) % DTV_CYW_DATA_SLOTS;
+	uint64_t now = now_us(w);
+
+	if (!w->managed || w->link_state != DTV_CYW_LINK_UP || w->scan_pending ||
+	    !link_may_send(w) || (w->levels_step == 0u && now < w->levels_next_us)) {
+		return false;
+	}
+	return (!w->drain && held < DTV_CYW_DATA_SLOTS / 2u) ||
+	       now >= w->levels_next_us + (DTV_CYW_LEVELS_BUSY_US - DTV_CYW_LEVELS_US);
+}
+
+/* A level as the firmware gives it, or 0 when it is none (P/ read_rssi). */
+static int16_t levels_dbm(uint32_t word)
+{
+	int32_t dbm = (int32_t)word;
+
+	return dbm < 0 && dbm >= -127 ? (int16_t)dbm : (int16_t)0;
+}
+
+/*
+ * Reads one of the link's values (P/ read_rssi, read_noise, read_rate, read_nrate, read_chanspec).
+ * One that the firmware refuses is 0, and the link goes on; when it does not answer at all, all of
+ * them are, and it is left alone until the next time.
+ */
+static void station_levels(struct dtv_cyw43455 *w)
+{
+	uint32_t word;
+	uint8_t value[12];
+	int rc;
+
+	if (!levels_due(w)) {
+		return;
+	}
+	zero(value, sizeof(value));
+	w->levels_reading = true;
+	switch (w->levels_step) {
+	case 0u:
+		rc = exchange(w, DTV_CYW_WLC_GET_RSSI, false, NULL, value, 12u, true, NULL, 0u,
+			      NULL);
+		break;
+	case 1u:
+		rc = exchange(w, DTV_CYW_WLC_GET_PHY_NOISE, false, NULL, value, 4u, true, NULL, 0u,
+			      NULL);
+		break;
+	case 2u:
+		rc =
+		    exchange(w, DTV_CYW_WLC_GET_RATE, false, NULL, value, 4u, true, NULL, 0u, NULL);
+		break;
+	case 3u:
+		rc = iovar(w, DTV_CYW_WLC_GET_VAR, "nrate", value, 4u, false);
+		break;
+	default:
+		rc = iovar(w, DTV_CYW_WLC_GET_VAR, "chanspec", value, 4u, false);
+		break;
+	}
+	w->levels_reading = false;
+	if (w->gone) {
+		return; /* the pass ends with it */
+	}
+	if (rc == DTV_CYW43455_ETIMEDOUT) {
+		levels_forget(w);
+		w->levels_next_us = now_us(w) + DTV_CYW_LEVELS_US;
+		station_publish(w);
+		return;
+	}
+	word = rc == DTV_CYW43455_OK ? load_le32(value) : 0u;
+	switch (w->levels_step) {
+	case 0u:
+		w->rssi_now = levels_dbm(word);
+		break;
+	case 1u:
+		w->noise_now = levels_dbm(word);
+		break;
+	case 2u:
+		w->rate_mbps = (word + 1u) / 2u; /* it counts by 500 kb/s; ~0 is none */
+		break;
+	case 3u:
+		w->nrate = word;
+		break;
+	default:
+		w->chanspec_now = (uint16_t)word;
+		break;
+	}
+	w->levels_step = w->levels_step < 4u ? (uint8_t)(w->levels_step + 1u) : 0u;
+	if (w->levels_step == 0u) {
+		/* from the last one: on a busy link too, the others follow the first at once */
+		w->levels_next_us = now_us(w) + DTV_CYW_LEVELS_US;
+	}
+	station_publish(w);
 }
 
 /* Whether the end of the link waits in the inbox. */
@@ -3745,6 +4472,7 @@ static void station_service(struct dtv_cyw43455 *w)
 {
 	uint64_t spent;
 
+	station_radio(w);
 	station_request(w);
 	while (w->inbox_head != w->inbox_tail && station_linked(w)) {
 		const struct dtv_cyw43455_inbox *in = &w->inbox[w->inbox_head % DTV_CYW_INBOX_SLOTS];
@@ -3800,18 +4528,28 @@ static void station_service(struct dtv_cyw43455 *w)
 /*
  * How long service() asks the shell to sleep before the next tick (Project Malum, commit
  * 0f63300, MIT): at most DTV_CYW_POLL_US, shortened when pending keys need an earlier wake so
- * they are installed at the exact deadline without sleeping inside the core.
+ * they are installed at the exact deadline without sleeping inside the core.  Not at all while
+ * the card is known to hold frames (a command's own loop acknowledges their interrupt with its
+ * answer's, and it does not come again) or still asserts its interrupt, whose line is then
+ * masked: nothing would end the sleep.
  */
 static uint32_t station_wait_us(const struct dtv_cyw43455 *w)
 {
 	uint32_t wait = DTV_CYW_POLL_US;
 	uint64_t now = now_us(w);
 
-	if (w->join_retry_pending && w->link_state == DTV_CYW_LINK_JOINING) {
+	if (w->gone || w->drain ||
+	    (w->join_retry_pending && w->link_state == DTV_CYW_LINK_JOINING)) {
 		return 0u;
+	}
+	if (w->irq_held != 0u) {
+		return w->irq_held <= DTV_CYW_HELD_PASSES ? 0u : DTV_CYW_HELD_US;
 	}
 	if (w->inbox_head != w->inbox_tail && station_linked(w) && link_may_send(w) &&
 	    (w->priority_flow & (1u << 2)) == 0u) {
+		return 0u;
+	}
+	if (levels_due(w)) {
 		return 0u;
 	}
 	if (w->wpa2_ready && dtv_wpa2_keys_pending(&w->wpa2)) {
@@ -3829,52 +4567,264 @@ static uint32_t station_wait_us(const struct dtv_cyw43455 *w)
 
 /* ---- The public API of the station: from any thread ----------------------------------------- */
 
-/* Posts a request.  A leave takes the place of what waits; nothing else does. */
-static int station_post(struct dtv_cyw43455 *w, uint8_t kind, const uint8_t *ssid, uint8_t ssid_len,
-			const uint8_t *pmk)
+/* What a caller asks for, checked. */
+struct station_ask {
+	uint8_t kind;
+	bool counted; /* a scan whose end is told, whatever happens */
+	uint8_t ssid_len;
+	const uint8_t *ssid, *pmk;
+	const struct dtv_cyw43455_target *targets;
+	uint32_t count;	       /* of the targets */
+	struct scan_what what; /* of a scan */
+};
+
+/* Whether a scan whose end is told cannot be accepted: there is one at a time, and none while a
+ * network is being joined.  Under the lock. */
+static bool station_scan_busy(const struct dtv_cyw43455 *w)
 {
+	return w->scan_owed || w->shown.scanning || w->request_taken == STATION_REQUEST_SCAN ||
+	       w->request_taken == STATION_REQUEST_JOIN || w->shown.state == DTV_CYW_LINK_JOINING ||
+	       w->shown.state == DTV_CYW_LINK_KEYS;
+}
+
+/* Posts a request.  A leave takes the place of what waits; nothing else does. */
+static int station_post(struct dtv_cyw43455 *w, const struct station_ask *ask)
+{
+	bool leave = ask->kind == STATION_REQUEST_LEAVE;
 	int rc = DTV_CYW43455_OK;
 
 	if (!w->firmware_up || w->stopping) {
 		return DTV_CYW43455_ENODEV;
 	}
 	station_lock(w);
-	if (w->request_kind != STATION_REQUEST_NONE && kind != STATION_REQUEST_LEAVE) {
+	if (!leave && w->radio_ask_off) {
+		rc = DTV_CYW43455_ENODEV;
+	} else if ((!leave && w->request_kind != STATION_REQUEST_NONE) ||
+		   (ask->counted && station_scan_busy(w))) {
 		rc = DTV_CYW43455_EBUSY;
 	} else {
-		wipe(w->request_ssid, sizeof(w->request_ssid));
-		wipe(w->request_pmk, sizeof(w->request_pmk));
-		if (kind == STATION_REQUEST_JOIN) {
-			copy(w->request_ssid, ssid, ssid_len);
-			w->request_ssid_len = ssid_len;
-			copy(w->request_pmk, pmk, DTV_WPA2_PMK_BYTES);
+		if (w->request_kind == STATION_REQUEST_SCAN && w->request_counted) {
+			w->request_displaced = true; /* its end is told all the same */
 		}
-		w->request_kind = kind;
+		request_wipe(w);
+		if (ask->kind == STATION_REQUEST_JOIN) {
+			copy(w->request_ssid, ask->ssid, ask->ssid_len);
+			w->request_ssid_len = ask->ssid_len;
+			copy(w->request_pmk, ask->pmk, DTV_WPA2_PMK_BYTES);
+			for (uint32_t i = 0; i < ask->count; i++) {
+				w->request_targets[i] = ask->targets[i];
+			}
+			w->request_target_count = (uint8_t)ask->count;
+		} else if (ask->kind == STATION_REQUEST_SCAN) {
+			for (uint32_t i = 0; i < ask->what.count; i++) {
+				w->request_chanspecs[i] = ask->what.chanspecs[i];
+			}
+			w->request_chanspec_count = (uint8_t)ask->what.count;
+			for (uint32_t i = 0; i < ask->what.name_count; i++) {
+				w->request_names[i] = ask->what.names[i];
+			}
+			w->request_name_count = (uint8_t)ask->what.name_count;
+			w->request_counted = ask->counted;
+			w->scan_owed = w->scan_owed || ask->counted;
+		}
+		w->request_kind = ask->kind;
 	}
 	station_unlock(w);
 	return rc;
 }
 
+int dtv_cyw43455_join_targets(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8_t ssid_len,
+			      const uint8_t pmk[DTV_WPA2_PMK_BYTES],
+			      const struct dtv_cyw43455_target *targets, uint32_t count)
+{
+	struct station_ask ask = {.kind = STATION_REQUEST_JOIN};
+
+	if (w == NULL || ssid == NULL || pmk == NULL || ssid_len == 0u ||
+	    ssid_len > DTV_CYW_SSID_MAX || count > DTV_CYW_TARGET_MAX ||
+	    (count != 0u && targets == NULL)) {
+		return DTV_CYW43455_EINVAL;
+	}
+	ask.ssid = ssid;
+	ask.ssid_len = ssid_len;
+	ask.pmk = pmk;
+	ask.targets = targets;
+	ask.count = count;
+	return station_post(w, &ask);
+}
+
 int dtv_cyw43455_join(struct dtv_cyw43455 *w, const uint8_t *ssid, uint8_t ssid_len,
 		      const uint8_t pmk[DTV_WPA2_PMK_BYTES])
 {
-	if (w == NULL || ssid == NULL || pmk == NULL || ssid_len == 0u ||
-	    ssid_len > DTV_CYW_SSID_MAX) {
-		return DTV_CYW43455_EINVAL;
-	}
-	return station_post(w, STATION_REQUEST_JOIN, ssid, ssid_len, pmk);
+	return dtv_cyw43455_join_targets(w, ssid, ssid_len, pmk, NULL, 0u);
 }
 
 int dtv_cyw43455_leave(struct dtv_cyw43455 *w)
 {
-	return w == NULL ? DTV_CYW43455_EINVAL
-			 : station_post(w, STATION_REQUEST_LEAVE, NULL, 0u, NULL);
+	const struct station_ask ask = {.kind = STATION_REQUEST_LEAVE};
+
+	return w == NULL ? DTV_CYW43455_EINVAL : station_post(w, &ask);
 }
 
 int dtv_cyw43455_scan_request(struct dtv_cyw43455 *w)
 {
-	return w == NULL ? DTV_CYW43455_EINVAL
-			 : station_post(w, STATION_REQUEST_SCAN, NULL, 0u, NULL);
+	struct station_ask ask = {.kind = STATION_REQUEST_SCAN};
+
+	if (w == NULL) {
+		return DTV_CYW43455_EINVAL;
+	}
+	ask.counted = w->managed;
+	return station_post(w, &ask);
+}
+
+/* A 20 MHz channel in its D11AC form (P/wifi_native_channels.hpp primary_scan_chanspec). */
+static bool chanspec_scannable(uint16_t chanspec)
+{
+	uint32_t channel = chanspec & 0xffu, rest = chanspec & 0xff00u;
+
+	return (rest == (DTV_CYW_CHANSPEC_2G | DTV_CYW_CHANSPEC_20MHZ) && channel >= 1u &&
+		channel <= 14u) ||
+	       (rest == (DTV_CYW_CHANSPEC_5G | DTV_CYW_CHANSPEC_20MHZ) && channel >= 34u &&
+		channel <= 196u);
+}
+
+int dtv_cyw43455_scan_names(struct dtv_cyw43455 *w, const uint16_t *chanspecs, uint32_t count,
+			    const struct dtv_cyw43455_name *names, uint32_t name_count)
+{
+	const struct station_ask ask = {.kind = STATION_REQUEST_SCAN,
+					.counted = true,
+					.what = {chanspecs, count, names, name_count}};
+
+	if (w == NULL || count > DTV_CYW_SCAN_CHANNELS || (count != 0u && chanspecs == NULL) ||
+	    name_count > DTV_CYW_SCAN_NAMES || (name_count != 0u && names == NULL)) {
+		return DTV_CYW43455_EINVAL;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		if (!chanspec_scannable(chanspecs[i])) {
+			return DTV_CYW43455_EINVAL;
+		}
+	}
+	for (uint32_t i = 0; i < name_count; i++) {
+		if (names[i].len > DTV_CYW_SSID_MAX) {
+			return DTV_CYW43455_EINVAL;
+		}
+	}
+	return station_post(w, &ask);
+}
+
+int dtv_cyw43455_scan_channels(struct dtv_cyw43455 *w, const uint16_t *chanspecs, uint32_t count)
+{
+	return dtv_cyw43455_scan_names(w, chanspecs, count, NULL, 0u);
+}
+
+int dtv_cyw43455_power(struct dtv_cyw43455 *w, bool on)
+{
+	if (w == NULL) {
+		return DTV_CYW43455_EINVAL;
+	}
+	if (!w->firmware_up || w->stopping) {
+		return DTV_CYW43455_ENODEV;
+	}
+	station_lock(w);
+	w->radio_ask_off = !on;
+	station_unlock(w);
+	return DTV_CYW43455_OK;
+}
+
+int dtv_cyw43455_country(struct dtv_cyw43455 *w, const char country[2])
+{
+	if (w == NULL || !country_code_valid(country)) {
+		return DTV_CYW43455_EINVAL;
+	}
+	if (!w->firmware_up || w->stopping) {
+		return DTV_CYW43455_ENODEV;
+	}
+	station_lock(w);
+	w->request_country[0] = country[0];
+	w->request_country[1] = country[1];
+	station_unlock(w);
+	return DTV_CYW43455_OK;
+}
+
+int dtv_cyw43455_address(struct dtv_cyw43455 *w, const uint8_t address[6])
+{
+	static const uint8_t none[6];
+
+	if (w == NULL || address == NULL || (address[0] & 1u) != 0u ||
+	    same_bytes(address, none, sizeof(none))) {
+		return DTV_CYW43455_EINVAL;
+	}
+	if (!w->firmware_up || w->stopping) {
+		return DTV_CYW43455_ENODEV;
+	}
+	station_lock(w);
+	copy(w->request_address, address, sizeof(w->request_address));
+	w->request_address_set = true;
+	station_unlock(w);
+	return DTV_CYW43455_OK;
+}
+
+/* ---- The same, from the core's thread between two passes: no exchange is under way ---------- */
+
+int dtv_cyw43455_read_chanspecs(struct dtv_cyw43455 *w, uint8_t *out, uint32_t max,
+				uint32_t *length)
+{
+	static const char name[] = "chanspecs";
+	uint32_t room = DTV_CYW_CONTROL_PAYLOAD_MAX - sizeof(name);
+
+	if (w == NULL || out == NULL || length == NULL || max < 4u) {
+		return DTV_CYW43455_EINVAL;
+	}
+	*length = 0u;
+	if (!w->firmware_up || w->stopping) {
+		return DTV_CYW43455_ENODEV;
+	}
+	return exchange(w, DTV_CYW_WLC_GET_VAR, false, name, out, max < room ? max : room, true,
+			NULL, 0u, length);
+}
+
+int dtv_cyw43455_read_country(struct dtv_cyw43455 *w, uint8_t out[12])
+{
+	if (w == NULL || out == NULL) {
+		return DTV_CYW43455_EINVAL;
+	}
+	if (!w->firmware_up || w->stopping) {
+		return DTV_CYW43455_ENODEV;
+	}
+	return iovar(w, DTV_CYW_WLC_GET_VAR, "country", out, 12u, false);
+}
+
+int dtv_cyw43455_read_channel_info(struct dtv_cyw43455 *w, uint16_t chanspec, uint32_t *info)
+{
+	uint8_t asked[4], value[4] = {0, 0, 0, 0};
+	int rc;
+
+	if (w == NULL || info == NULL) {
+		return DTV_CYW43455_EINVAL;
+	}
+	if (!w->firmware_up || w->stopping) {
+		return DTV_CYW43455_ENODEV;
+	}
+	store_le32(asked, chanspec);
+	rc = exchange(w, DTV_CYW_WLC_GET_VAR, false, "per_chan_info", value, sizeof(value), false,
+		      asked, sizeof(asked), NULL);
+	if (rc == DTV_CYW43455_OK) {
+		*info = load_le32(value);
+	}
+	return rc;
+}
+
+const uint8_t *dtv_cyw43455_network_name(const struct dtv_cyw43455 *w, uint32_t *length)
+{
+	*length = station_linked(w) ? w->join_ssid_len : 0u;
+	return w->join_ssid;
+}
+
+const uint8_t *dtv_cyw43455_rsn_element(uint32_t *length)
+{
+	if (length != NULL) {
+		*length = sizeof(k_rsn_ie);
+	}
+	return k_rsn_ie;
 }
 
 int dtv_cyw43455_link_state(struct dtv_cyw43455 *w, struct dtv_cyw43455_link *out)
@@ -3893,6 +4843,7 @@ int dtv_cyw43455_link_state(struct dtv_cyw43455 *w, struct dtv_cyw43455_link *ou
 	} else if (asked == STATION_REQUEST_SCAN) {
 		out->scanning = true;
 	}
+	out->scanning = out->scanning || w->scan_owed; /* until its end is in scans */
 	station_unlock(w);
 	return DTV_CYW43455_OK;
 }
@@ -3909,25 +4860,39 @@ void dtv_cyw43455_interrupt(struct dtv_cyw43455 *w)
  * The DAT1 line (M/wifi_sdio_dat1.cpp): the card's interrupt is level-triggered, so the host
  * masks it once seen and the core unmasks it when the card has been drained and has nothing
  * more pending; re-arming while the card still asserts would storm.  The re-arm reads CCCR
- * INTx: a function still pending keeps the line masked and the drain going.
+ * INTx: a function still pending keeps the line masked and the passes going (station_wait_us).
+ * A card that asserts after that read is seen as soon as the enables are on: it is a level.
+ *
+ * The passes take a rest when the card asserts for long and brings nothing.  One that asserts
+ * because the next frame is there already does bring something: as long as frames move, in or
+ * out, the count starts again, or a long transfer would sleep a millisecond in every pass
+ * (P/sdio_bcm2712_dat1.cpp note_progress, commit e46f20b).
  */
 static void dat1_rearm(struct dtv_cyw43455 *w)
 {
+	uint32_t frames = w->stats.rx_frames + w->stats.tx_data;
 	uint8_t pending = 0;
 
-	if (!w->dat1_available) {
-		return;
+	if (!w->dat1_available || w->drain) {
+		return; /* no line, or frames that wait: the next pass comes at once */
 	}
 	if (sdio_read8(w, 0u, DTV_CYW_CCCR_INT_PENDING, &pending) != DTV_CYW43455_OK) {
 		return;
 	}
 	if ((pending & (DTV_CYW_CCCR_INT_FUNC1 | DTV_CYW_CCCR_INT_FUNC2)) != 0u) {
-		w->drain = true; /* the card still has work: drain again before re-arming */
-		w->irq_pending = 1;
+		/* the card still has work: look again before re-arming */
+		if (frames != w->irq_frames) {
+			w->irq_held = 0u;
+		}
+		w->irq_frames = frames;
+		w->irq_held += w->irq_held <= DTV_CYW_HELD_PASSES ? 1u : 0u;
+		w->stats.irq_held++;
 		return;
 	}
+	w->irq_held = 0u;
 	if (!w->dat1_armed) {
 		w->dat1_armed = true;
+		host_card_irq(w, true);
 		w->ops->irq_unmask(w->ctx);
 	}
 }
@@ -3936,24 +4901,56 @@ static void dat1_take(struct dtv_cyw43455 *w)
 {
 	if (w->dat1_available && w->dat1_armed) {
 		w->dat1_armed = false;
+		host_card_irq(w, false);
 		w->ops->irq_mask(w->ctx);
 	}
 	w->irq_pending = 0;
 }
 
-/*
- * One pass of the thread.  The interrupt or the poll wakes it; the status is polled (the
- * SDIO core's interrupt status, the mailbox), what waits is drained, a scan is started when
- * one is due, and one that runs is ended by its event or by its timeout.  The card is asked
- * for nothing when it has not interrupted and nothing is due: a poll reads two words.
- */
-int dtv_cyw43455_service(struct dtv_cyw43455 *w)
+/* Sleeps until there is something to do, and counts what ended the sleep; true when the safety
+ * net did.  ops->wait_irq serves without the card's interrupt too: the caller's work wakes it. */
+static bool service_wait(struct dtv_cyw43455 *w)
 {
-	uint32_t signals = 0, mailbox = 0;
+	uint32_t wait_us = station_wait_us(w);
+	bool woken = false;
+
+	if (wait_us == 0u) {
+		return false;
+	}
+	if (w->ops->wait_irq != NULL) {
+		woken = w->ops->wait_irq(w->ctx, wait_us);
+	} else {
+		delay_us(w, wait_us);
+	}
+	if (w->irq_pending != 0u) {
+		w->stats.wakes_irq++;
+	} else if (woken) {
+		w->stats.wakes_work++;
+	} else if (wait_us == DTV_CYW_POLL_US) {
+		w->stats.wakes_poll++;
+		return true;
+	}
+	return false;
+}
+
+/*
+ * One pass of the thread.  The interrupt, the caller's work or the poll wakes it; the status is
+ * polled (the SDIO core's interrupt status, the mailbox), what waits is drained, a scan is
+ * started when one is due, and one that runs is ended by its event or by its timeout.  The card
+ * is asked for nothing when it has not interrupted and nothing is due: a poll reads two words.
+ * Nothing sleeps after the drain: a frame received, or one that waited for the credit it
+ * brought, would wait for the next wake with it.
+ */
+static int service_pass(struct dtv_cyw43455 *w)
+{
+	uint32_t signals = 0, mailbox = 0, frames, latched = 0, signalled = 0;
+	bool polled;
 	int rc;
 
-	if (!w->firmware_up || w->stopping) {
-		return DTV_CYW43455_ENODEV;
+	polled = service_wait(w);
+	if (polled) {
+		latched = rd32(w, w->host, DTV_CYW_SDHCI_INTSTAT);
+		signalled = rd32(w, w->host, DTV_CYW_SDHCI_INTSIGEN);
 	}
 	w->stats.polls++;
 	dat1_take(w);
@@ -3961,38 +4958,78 @@ int dtv_cyw43455_service(struct dtv_cyw43455 *w)
 	if (rc != DTV_CYW43455_OK) {
 		return rc;
 	}
+	frames = w->stats.rx_frames;
 	rc = drain(w);
 	if (rc != DTV_CYW43455_OK) {
 		return rc;
 	}
+	if (polled && w->stats.rx_frames != frames) {
+		w->stats.late++;
+		if (w->dat1_available && log_nth(w->stats.late)) {
+			/* where the interrupt was lost: the card, the host, or the line after it */
+			logv(w,
+			     "frames found by the poll, not by the interrupt: %u times (card %08x, "
+			     "host %08x, signal %08x)",
+			     w->stats.late, signals, latched, signalled);
+		}
+	}
+	/* the end of a scan that somebody waits for goes with this pass's state */
+	if (w->scan_counted) {
+		scan_finish(w);
+	}
 	/* what was asked and what the card brought, now that no exchange is under way */
 	station_service(w);
-	if (w->scan_pending && now_us(w) - w->scan_started_us >= DTV_CYW_SCAN_US) {
-		scan_timeout(w);
+	scan_finish(w);
+	if (w->scan_told) {
+		station_publish(w); /* it ended under a command of the station's */
 	}
-	if (!w->scan_pending && w->scan_ended) {
-		w->scan_ended = false;
-		w->stats.scans++;
-		scan_log_results(w);
-	}
+	station_levels(w);
 	if (scan_due(w)) {
 		rc = dtv_cyw43455_scan_start(w);
 		if (rc == DTV_CYW43455_EBUSY) {
 			rc = DTV_CYW43455_OK;
 		}
 	}
+	if (w->gone) {
+		return DTV_CYW43455_EIO; /* it halted, and a command of this pass was told */
+	}
 	dat1_rearm(w);
-	if (rc == DTV_CYW43455_OK) {
-		uint32_t wait_us = station_wait_us(w);
+	return rc;
+}
 
-		if (wait_us != 0u) {
-			if (w->ops->wait_irq != NULL && w->dat1_available) {
-				/* Sleep until the card interrupts or wait_us pass. */
-				w->ops->wait_irq(w->ctx, wait_us);
-			} else {
-				delay_us(w, wait_us);
-			}
-		}
+/*
+ * The card is gone: what depended on it ends now, so that who looks is told at once, and nothing
+ * more is asked of it (link_poll).  The link is lost as when the access point ends it; the join or
+ * the scan that waits in the slot, and the scan that runs, end too.
+ */
+static void card_lost(struct dtv_cyw43455 *w)
+{
+	bool scanned = w->scan_pending && w->scan_counted;
+
+	w->gone = true;
+	w->scan_pending = false;
+	w->scan_ended = false;
+	if (scanned) {
+		scan_over(w, 0xffffffffu);
+	}
+	if (request_drop(w) == STATION_REQUEST_JOIN) {
+		station_end(w, DTV_CYW_REFUSED_CARD, false);
+	} else if (station_linked(w)) {
+		station_end(w, DTV_CYW_REFUSED_CARD, true);
+	}
+	station_publish(w);
+}
+
+int dtv_cyw43455_service(struct dtv_cyw43455 *w)
+{
+	int rc;
+
+	if (!w->firmware_up || w->stopping) {
+		return DTV_CYW43455_ENODEV;
+	}
+	rc = service_pass(w);
+	if (rc != DTV_CYW43455_OK) {
+		card_lost(w);
 	}
 	return rc;
 }
@@ -4005,7 +5042,7 @@ static const uint8_t k_bdc_data_header[4] = {0x20, 0, 0,
 /*
  * An Ethernet frame to the firmware (M/cyw43455_link.cpp send_data, M/cyw43455_station.hpp
  * pack_station_data): an SDPCM header on the data channel and a BDC header before the frame,
- * padded to a word, when a credit allows and the chip does not ask us to wait.
+ * padded (frame_padded), when a credit allows and the chip does not ask us to wait.
  *
  * The controlled port: a frame goes out only once the keys are set; before that the handshake's
  * EAPOL frames alone do.  Any other is refused and counted.
@@ -4029,7 +5066,7 @@ int dtv_cyw43455_send_data(struct dtv_cyw43455 *w, const uint8_t *frame, uint32_
 		return DTV_CYW43455_EBUSY;
 	}
 	size = DTV_CYW_SDPCM_HEADER + 4u + len;
-	padded = (size + 3u) & ~3u;
+	padded = frame_padded(size);
 	if (padded > DTV_CYW_BUF_TX) {
 		return DTV_CYW43455_EINVAL;
 	}
@@ -4082,6 +5119,43 @@ uint32_t dtv_cyw43455_scan_table(struct dtv_cyw43455 *w, struct dtv_cyw43455_bss
 /* ---- Stop (step 6) -------------------------------------------------------------------------- */
 
 /*
+ * The host stopped, the pins as they were and WL_REG_ON low: the chip is held in reset, and what
+ * it had loaded goes with its power.  Every step is tried; the first error is answered.
+ */
+static int card_off(struct dtv_cyw43455 *w)
+{
+	int first = DTV_CYW43455_OK;
+
+	if (w->host_configured) {
+		/* As M/wifi_sdio_bcm2712.cpp ~Bcm2712Host does: the signal and status enables off,
+		 * the clock stopped, the host control cleared, then the command and data lines
+		 * reset. */
+		wr32(w, w->host, DTV_CYW_SDHCI_INTSIGEN, 0);
+		wr32(w, w->host, DTV_CYW_SDHCI_INTSTATEN, 0);
+		wr32(w, w->host, DTV_CYW_SDHCI_CLOCK, 0);
+		wr16(w, w->host, DTV_CYW_SDHCI_HOSTCTL1, 0);
+		if (host_reset(w, 1u) != DTV_CYW43455_OK) {
+			logv(w, "SDIO2 reset failed while stopping");
+			first = DTV_CYW43455_EIO;
+		}
+		wr32(w, w->cfg, DTV_CYW_SDHCI_CFG_CTRL, w->saved_cfg_ctrl);
+		wr32(w, w->cfg, DTV_CYW_SDHCI_CFG_PIN_SELECT, w->saved_cfg_pin_select);
+		wr32(w, w->cfg, DTV_CYW_SDHCI_CFG_CQ_CAPABILITY, w->saved_cfg_cq);
+		w->host_configured = false;
+	}
+	/* WL_REG_ON low, 50 ms, then the pins as they were: the firmware could be running. */
+	(void)replace_bits(w, w->gpio, GPIO_DATA, WL_ON_BIT, 0u);
+	delay_us(w, 50000u);
+	pins_restore(w);
+	(void)replace_bits(w, w->gpio, GPIO_ODEN, WL_ON_BIT, w->saved_gpio_oden);
+	(void)replace_bits(w, w->gpio, GPIO_DIR, WL_ON_BIT, w->saved_gpio_dir);
+	(void)replace_bits(w, w->gpio, GPIO_DATA, WL_ON_BIT, 0u);
+	bp_invalidate(w);
+	w->f2_enabled = false;
+	return first;
+}
+
+/*
  * The radio off, the chip held in reset, the host stopped, the pins restored and WL_REG_ON
  * dropped (M/wifi_sdio_bcm2712.cpp ~Bcm2712Host, M/cyw43455_link.cpp set_radio_power).  Every
  * step is tried; the first error is answered.  The firmware is told to disable its radio
@@ -4092,22 +5166,27 @@ uint32_t dtv_cyw43455_scan_table(struct dtv_cyw43455 *w, struct dtv_cyw43455_bss
 int dtv_cyw43455_stop(struct dtv_cyw43455 *w)
 {
 	int first = DTV_CYW43455_OK, rc;
+	bool owed;
 
 	if (w->stopping && !w->host_configured && !w->pins_configured) {
 		return DTV_CYW43455_OK; /* already stopped */
 	}
 	w->stopping = true;
+	/* out of the network before the radio goes off, and no secret left behind: also after a
+	 * restart that failed, when a network waits to be joined again and no firmware runs */
+	station_end(w, DTV_CYW_REFUSED_NONE, false);
+	station_lock(w);
+	request_wipe(w);
+	w->request_kind = STATION_REQUEST_NONE;
+	owed = w->scan_owed;
+	station_unlock(w);
+	if (owed && !w->scan_told) {
+		scan_over(w, DTV_CYW_EVENT_STATUS_ABORTED);
+	}
+	station_publish(w);
 	if (w->firmware_up) {
 		uint8_t value[4];
 
-		/* out of the network before the radio goes off, and no secret left behind */
-		station_end(w, DTV_CYW_REFUSED_NONE, false);
-		station_lock(w);
-		wipe(w->request_ssid, sizeof(w->request_ssid));
-		wipe(w->request_pmk, sizeof(w->request_pmk));
-		w->request_kind = STATION_REQUEST_NONE;
-		station_unlock(w);
-		station_publish(w);
 		store_le32(value, DTV_CYW_WLC_RADIO_OFF);
 		rc = exchange(w, DTV_CYW_WLC_SET_RADIO, true, NULL, value, sizeof(value), false,
 			      NULL, 0u, NULL);
@@ -4133,36 +5212,86 @@ int dtv_cyw43455_stop(struct dtv_cyw43455 *w)
 	if (w->cccr_int_enable_saved != 0u || w->dat1_available) {
 		(void)sdio_write8(w, 0u, DTV_CYW_CCCR_INT_ENABLE, w->cccr_int_enable_saved);
 	}
-	if (w->host_configured) {
-		/* As M/wifi_sdio_bcm2712.cpp ~Bcm2712Host does: the signal and status enables off,
-		 * the clock stopped, the host control cleared, then the command and data lines
-		 * reset. */
-		wr32(w, w->host, DTV_CYW_SDHCI_INTSIGEN, 0);
-		wr32(w, w->host, DTV_CYW_SDHCI_INTSTATEN, 0);
-		wr32(w, w->host, DTV_CYW_SDHCI_CLOCK, 0);
-		wr16(w, w->host, DTV_CYW_SDHCI_HOSTCTL1, 0);
-		if (host_reset(w, 1u) != DTV_CYW43455_OK) {
-			logv(w, "SDIO2 reset failed while stopping");
-			if (first == DTV_CYW43455_OK) {
-				first = DTV_CYW43455_EIO;
-			}
-		}
-		wr32(w, w->cfg, DTV_CYW_SDHCI_CFG_CTRL, w->saved_cfg_ctrl);
-		wr32(w, w->cfg, DTV_CYW_SDHCI_CFG_PIN_SELECT, w->saved_cfg_pin_select);
-		wr32(w, w->cfg, DTV_CYW_SDHCI_CFG_CQ_CAPABILITY, w->saved_cfg_cq);
-		w->host_configured = false;
+	rc = card_off(w);
+	if (rc != DTV_CYW43455_OK && first == DTV_CYW43455_OK) {
+		first = rc;
 	}
-	/* WL_REG_ON low, 50 ms, then the pins as they were: the firmware could be running. */
-	(void)replace_bits(w, w->gpio, GPIO_DATA, WL_ON_BIT, 0u);
-	delay_us(w, 50000u);
-	pins_restore(w);
-	(void)replace_bits(w, w->gpio, GPIO_ODEN, WL_ON_BIT, w->saved_gpio_oden);
-	(void)replace_bits(w, w->gpio, GPIO_DIR, WL_ON_BIT, w->saved_gpio_dir);
-	(void)replace_bits(w, w->gpio, GPIO_DATA, WL_ON_BIT, 0u);
-	bp_invalidate(w);
-	w->f2_enabled = false;
 	logv(w, "stopped: the chip is held in reset (WL_REG_ON low)");
 	return first;
+}
+
+/* ---- The card started again ----------------------------------------------------------------- */
+
+/* What the link remembers of a firmware that no longer runs. */
+static void link_forget(struct dtv_cyw43455 *w)
+{
+	w->firmware_up = false;
+	w->gone = false;
+	w->tx_sequence = 0u;
+	w->tx_credit = DTV_CYW_SDPCM_CREDIT_START;
+	w->last_rx_sequence = 0u;
+	w->priority_flow = 0u;
+	w->global_flow = false;
+	w->drain = false;
+	w->irq_held = 0u;
+	w->scan_version_known = false;
+	w->radio_off = false; /* it starts with the radio on: station_radio puts it off again */
+}
+
+/*
+ * The card off and on, its firmware loaded again (P/wifi_native_boot.cpp restart_firmware and
+ * sdio_bcm2712.cpp restart, commit 0a64020).  card_lost told already what ended.  The interrupt's
+ * handler was registered once, by dtv_cyw43455_identify, and the kernel takes no second one for
+ * the line: the pass that failed left it masked, and it is unmasked when the firmware is up.
+ * Bluetooth's half of the chip has an enable of its own (BT_ON) and is not touched.
+ *
+ * Pectin starts it again however often it stops.  A firmware that halts each time it runs would
+ * have the radio come and go for ever: three times in a row are enough here.
+ */
+int dtv_cyw43455_restart(struct dtv_cyw43455 *w, const char *country)
+{
+	uint8_t address[6];
+	char chosen[2] = {w->country[0], w->country[1]};
+	int rc;
+
+	if (!w->firmware_up || w->stopping || !w->gone) {
+		return DTV_CYW43455_EINVAL;
+	}
+	if (now_us(w) - w->started_us >= DTV_CYW_RESTART_STEADY_US) {
+		w->restarts = 0u;
+	}
+	if (w->restarts >= DTV_CYW_RESTART_MAX) {
+		logv(w, "the card stopped again after %u restarts: it stays off", w->restarts);
+		return DTV_CYW43455_EBUSY;
+	}
+	w->restarts++;
+	logv(w, "the card is started again (%u of %u)", w->restarts, DTV_CYW_RESTART_MAX);
+	copy(address, w->mac, sizeof(address));
+	(void)card_off(w);
+	link_forget(w);
+	rc = host_init(w);
+	if (rc == DTV_CYW43455_OK) {
+		rc = chip_identify(w);
+	}
+	if (rc == DTV_CYW43455_OK) {
+		rc = dtv_cyw43455_download(w, country);
+	}
+	if (rc != DTV_CYW43455_OK) {
+		return rc;
+	}
+	/* What macOS had chosen, unless it chose again meanwhile: the next pass asks for it. */
+	station_lock(w);
+	if (w->countries != 0u && w->request_country[0] == 0) {
+		w->request_country[0] = chosen[0];
+		w->request_country[1] = chosen[1];
+	}
+	if (!w->request_address_set && !same_bytes(address, w->mac, sizeof(address))) {
+		copy(w->request_address, address, sizeof(address));
+		w->request_address_set = true;
+	}
+	station_unlock(w);
+	logv(w, "the card runs again");
+	return DTV_CYW43455_OK;
 }
 
 /* ---- Init, identify ------------------------------------------------------------------------- */

@@ -193,7 +193,7 @@ static int mdio_xfer(struct dtv_gem *g, uint32_t frame, uint32_t *data)
 	if (rc != DTV_GEM_OK) {
 		return rc;
 	}
-	wr(g, DTV_GEM_MAN, frame | DTV_GEM_MAN_CODE | DTV_GEM_MAN_PHY(DTV_GEM_PHY_ADDR) |
+	wr(g, DTV_GEM_MAN, frame | DTV_GEM_MAN_CODE | DTV_GEM_MAN_PHY(g->phy_addr) |
 		     DTV_GEM_MAN_TAR);
 	rc = wait_mdio(g);
 	if (rc != DTV_GEM_OK) {
@@ -853,6 +853,26 @@ void dtv_gem_release(struct dtv_gem *g)
 	free_all(g);
 }
 
+/*
+ * The PHY, at the address where one answers: the Pi 5's first, so that a Pi 5 makes the accesses
+ * it always made (Project Malum, pull request 51).  An address without a PHY reads as all ones.
+ */
+static bool find_phy(struct dtv_gem *g, int *id1, int *id2)
+{
+	static const uint32_t addresses[] = {DTV_GEM_PHY_ADDR, DTV_GEM_PHY_ADDR_CM5};
+	uint32_t i;
+
+	for (i = 0; i < sizeof(addresses) / sizeof(addresses[0]); i++) {
+		g->phy_addr = addresses[i];
+		*id1 = mdio_read(g, DTV_GEM_PHY_ID1);
+		*id2 = mdio_read(g, DTV_GEM_PHY_ID2);
+		if (mdio_ok(*id1) && mdio_ok(*id2) && (*id1 != 0xFFFF || *id2 != 0xFFFF)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 int dtv_gem_init(struct dtv_gem *g, const struct dtv_gem_ops *ops, void *ctx,
 		 const struct dtv_gem_config *cfg)
 {
@@ -904,11 +924,9 @@ int dtv_gem_init(struct dtv_gem *g, const struct dtv_gem_ops *ops, void *ctx,
 	/* MDIO needs the management port: the firmware left MPE on, and it is made sure of. */
 	wr(g, DTV_GEM_NCR, DTV_GEM_NCR_MPE);
 	wr(g, DTV_GEM_NCFGR, DTV_GEM_NCFGR_CLK(DTV_GEM_MDC_DIV) | DTV_GEM_NCFGR_DBW(DTV_GEM_DBW_128));
-	phy_id1 = mdio_read(g, DTV_GEM_PHY_ID1);
-	phy_id2 = mdio_read(g, DTV_GEM_PHY_ID2);
-	if (phy_id1 < 0 || phy_id2 < 0 || (phy_id1 == 0xFFFF && phy_id2 == 0xFFFF)) {
-		say(g, "the PHY at MDIO %u does not answer (ID %#x:%#x)", DTV_GEM_PHY_ADDR,
-		    phy_id1 < 0 ? 0xFFFFu : (uint32_t)phy_id1,
+	if (!find_phy(g, &phy_id1, &phy_id2)) {
+		say(g, "no PHY answers at MDIO %u nor %u (ID %#x:%#x)", DTV_GEM_PHY_ADDR,
+		    DTV_GEM_PHY_ADDR_CM5, phy_id1 < 0 ? 0xFFFFu : (uint32_t)phy_id1,
 		    phy_id2 < 0 ? 0xFFFFu : (uint32_t)phy_id2);
 		return DTV_GEM_ENODEV;
 	}
@@ -990,9 +1008,9 @@ int dtv_gem_init(struct dtv_gem *g, const struct dtv_gem_ops *ops, void *ctx,
 	mac_config(g, &g->link);
 	(void)rd(g, DTV_GEM_NCR);
 
-	say(g, "RP1 GEM %#x, DCFG1 %#x, DCFG6 %#x, PHY ID %#x:%#x, %u x %u receive, %u x %u "
+	say(g, "RP1 GEM %#x, DCFG1 %#x, DCFG6 %#x, PHY@%u ID %#x:%#x, %u x %u receive, %u x %u "
 	       "transmit, 64-bit DMA",
-	    g->module_id, g->dcfg1, g->dcfg6, (uint32_t)phy_id1, (uint32_t)phy_id2,
+	    g->module_id, g->dcfg1, g->dcfg6, g->phy_addr, (uint32_t)phy_id1, (uint32_t)phy_id2,
 	    DTV_GEM_RX_DESCS, DTV_GEM_RX_BUFFER_BYTES, DTV_GEM_TX_DESCS, DTV_GEM_TX_BUFFER_BYTES);
 	return DTV_GEM_OK;
 }

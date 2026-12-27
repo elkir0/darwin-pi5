@@ -1,0 +1,4 @@
+/* What Finder and the menu bar call the application. */
+"CFBundleDisplayName" = "Pi Companion";
+"CFBundleName" = "Pi Companion";
+"NSAppleEventsUsageDescription" = "To restart this computer when you press Restart.";

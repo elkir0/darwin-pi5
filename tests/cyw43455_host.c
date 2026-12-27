@@ -61,6 +61,7 @@
 #define F_WIRE_MAX 128u
 #define F_TIMED_MAX 32u
 #define F_OUTCOMES_MAX 8u
+#define F_BSS_MAX 80u				 /* the networks of a scan */
 
 enum wire_kind {
 	WIRE_M2 = 1,
@@ -80,6 +81,7 @@ struct wire_event {
 
 struct fake_timed {
 	bool active;
+	bool escan; /* a result of the scan that runs: gone when it is stopped */
 	uint64_t at_us;
 	uint8_t frame[DTV_CYW_BUF_RX];
 	uint32_t len;
@@ -217,6 +219,7 @@ struct fake {
 	uint32_t ap_rsn_ie_len;
 	uint8_t ap_wpaie[64];	   /* the wpaie the core sent (OURS, not the beacon's) */
 	uint32_t ap_wpaie_len;
+	uint32_t allmulti; /* the frames for a group are given to us */
 	bool ap_m3_rsn_override;	   /* the scenario: M3 carries a different RSN element */
 	bool ap_ignore_m2;	   /* the attack scenarios: M2 is dropped, not answered */
 	uint8_t ap_m3_rsn[64];	   /* the RSN element M3 carries when the override is on */
@@ -272,10 +275,59 @@ struct fake {
 	bool in_startup;
 	uint32_t frames_sent;
 	uint32_t escan_events;
-	uint32_t irq_pending;
+	/* DAT1: the host latches the card's level, its line to the GIC follows its two enables, and
+	 * the kernel masks that line before it runs the handler */
+	bool dat1_latched, gic_masked;
+	uint8_t intx_read;    /* CCCR INTx as the core last read it */
+	uint32_t irq_pending; /* the shell's fWake */
 	uint32_t irqs_delivered;
-	bool mailbox_pending;
+	/* the data path's timing */
+	bool scenario_no_poll;	 /* the safety net is 10 s away */
+	uint32_t echo_us;	 /* the peer answers each data frame after that long; 0: never */
+	uint64_t work_at;	 /* when the interface gives the shell a frame to send; 0: none */
+	bool push_at_arm;	 /* a frame comes as the core turns the host's enables on */
+	bool data_behind_answer; /* a data frame right behind the answer to the escan */
+	uint32_t pm;		 /* the firmware's power save mode */
+	bool scenario_refuse_pm;
 	uint8_t rx_sequence; /* the peer's own sequence on what it sends */
+	/* ---- What macOS asks through the core (managed) ------------------------------------------ */
+	bool scan_lists;	    /* a scan may name its channels */
+	bool scan_v1;		    /* the firmware takes the first version of the request alone */
+	uint16_t escan_channels[DTV_CYW_SCAN_CHANNELS]; /* the last request's */
+	uint32_t escan_count, escan_aborts;
+	uint32_t escan_refuse;	    /* the status that refuses the next escan */
+	bool escan_mute;	    /* the next escan has no answer at all */
+	uint32_t escan_status;	    /* what the end of a scan says */
+	uint32_t escan_step_us;	    /* between two results, and before the end; 0: all at once */
+	uint64_t escan_ends_at;	    /* the firmware scans until then */
+	uint8_t escan_mac[6];	    /* the address in use when the last one started */
+	uint8_t cur_mac[6];	    /* cur_etheraddr */
+	uint32_t address_sets;
+	bool address_refuse;
+	uint8_t country[12];	    /* the iovar's, as it was set last */
+	uint32_t country_sets, country_refuse; /* taken; how many more are refused */
+	bool radio_off;
+	uint32_t mpc, ups;	    /* the iovar's value, the WLC_UP taken */
+	bool radio_refuse;
+	void (*on_radio_off)(void); /* what another thread does as the radio goes off */
+	uint16_t ap_chanspec;	    /* the access point's channel; 0: 6 at 2.4 GHz */
+	uint8_t key_peer[6];	    /* whose key the slot 0 has */
+	uint32_t level[5];	    /* rssi, noise, rate, nrate, chanspec */
+	uint32_t level_reads[5];
+	uint32_t level_refuse;	    /* a bit each: refused */
+	bool level_mute;	    /* no answer to any of them */
+	uint32_t level_pass;	    /* the pass of the last one */
+	/* ---- Names asked for, a card that stops ------------------------------------------------- */
+	uint8_t escan_type;	    /* the last request's */
+	uint32_t escan_name_count;
+	struct dtv_cyw43455_name escan_names[DTV_CYW_SCAN_NAMES];
+	uint32_t f2_writes;	    /* the CMD53 that wrote to function 2 */
+	uint32_t frames_at_look;    /* so many frames come, each as the core looks at INTx */
+	bool powered;		    /* WL_REG_ON was high once: what follows is another power-up */
+	uint32_t power_ups;
+	uint32_t halt_in;	    /* the firmware halts at the n-th command from now, unanswered */
+	bool halted;
+	bool dead_for_good;	    /* a card that does not answer stays so, whatever is done */
 };
 
 static struct fake g;
@@ -371,9 +423,15 @@ static int fake_irq_arm(void *ctx)
 		return ENODEV;
 	}
 	fake_irq_masked = false;
+	g.gic_masked = false;
 	return 0;
 }
 
+static void dat1_update(void);
+static void card_powered_up(void);
+
+/* The core's mask: as in the shell, a note alone.  The GIC's line is masked by the handler, and
+ * the core has the host stop signalling first. */
 static void fake_irq_mask(void *ctx)
 {
 	(void)ctx;
@@ -389,17 +447,21 @@ static void fake_irq_unmask(void *ctx)
 	if (!fake_irq_masked) {
 		strict("the interrupt line unmasked twice");
 	}
-	if ((g.f0[DTV_CYW_CCCR_INT_PENDING] & 7u) != 0u && !g.scenario_irq_storm) {
+	/* a card that asserts after that read is no fault: the level comes through at once */
+	if ((g.intx_read & 7u) != 0u) {
 		strict("the interrupt line unmasked while the card still asserts it (INTx=%02x)",
-		       g.f0[DTV_CYW_CCCR_INT_PENDING]);
+		       g.intx_read);
 	}
 	fake_irq_masked = false;
+	g.gic_masked = false;
+	dat1_update();
 }
 
 static void fake_irq_disarm(void *ctx)
 {
 	(void)ctx;
 	fake_irq_masked = true;
+	g.gic_masked = true;
 	fake_irq_armed = 0;
 }
 
@@ -518,12 +580,16 @@ static int fake_board_mac(void *ctx, uint8_t mac[6])
 	return 0;
 }
 
-/* The wait of the thread: the card's interrupt, or the timeout (or the next scheduled event). */
-static void fake_wait_irq(void *ctx, uint32_t us)
+/* The wait of the thread: the card's interrupt or the shell's work, or the timeout.  What the card
+ * does meanwhile happens in its time, and ends the wait only if it interrupts. */
+static bool fake_wait_irq(void *ctx, uint32_t us)
 {
+	uint64_t end = g.now + (g.scenario_no_poll && us == DTV_CYW_POLL_US ? 10000000u : us);
+	bool woken;
+
 	(void)ctx;
-	if (!g.irq_pending) {
-		uint64_t target = g.now + us;
+	while (!g.irq_pending && g.now < end) {
+		uint64_t target = g.work_at != 0u && g.work_at < end ? g.work_at : end;
 
 		for (uint32_t i = 0; i < F_TIMED_MAX; i++) {
 			if (g.timed[i].active && g.timed[i].at_us < target) {
@@ -536,20 +602,23 @@ static void fake_wait_irq(void *ctx, uint32_t us)
 		card_appear();
 		timed_events_deliver();
 	}
+	woken = g.irq_pending != 0u;
 	g.irq_pending = 0;
 	g.idle_since = g.now;
 	g_accesses = 0;
+	return woken;
 }
 
 /* ---- The register windows ------------------------------------------------------------------- */
 
 static struct dtv_cyw43455 g_w; /* the core's state, shared with the interrupt */
+static struct dtv_cyw43455_ops fake_ops;
 
 static void host_status_or(uint32_t bits);
 static void peer_frame(const uint8_t *frame, uint32_t len);
+static void queue_push(const uint8_t *frame, uint32_t len);
+static uint32_t data_frame(uint8_t *out, uint32_t n);
 static void firmware_start(void);
-static void dat1_update(void);
-
 static uint32_t g_xfer_function, g_xfer_address, g_xfer_size, g_xfer_done, g_xfer_block;
 static bool g_xfer_write, g_xfer_increment, g_xfer_active;
 static uint8_t g_xfer[65536];
@@ -563,8 +632,6 @@ static void access_tick(void)
 		g_accesses = 0;
 	}
 }
-
-static void card_interrupt(bool assert);
 
 static uint8_t *win_bytes(volatile void *win, uint32_t off, uint32_t size)
 {
@@ -797,6 +864,8 @@ static void fake_bp_write32(uint32_t address, uint32_t value)
 			strict("the to-SB mailbox written %08x, not the acknowledge", value);
 		}
 		g.int_status &= ~DTV_CYW_SDREG_INT_MAILBOX_IND;
+		g.to_host_data = 0u; /* it is said once */
+		dat1_update();
 		return;
 	}
 	if (address == g.sdio.base + DTV_CYW_SDREG_TO_SB_DATA) {
@@ -814,6 +883,7 @@ static void fake_bp_write32(uint32_t address, uint32_t value)
 			strict("an interrupt status write %08x outside the host mask", value);
 		}
 		g.int_status &= ~value;
+		dat1_update();
 		return;
 	}
 	struct fake_core *c = &g.cr4;
@@ -836,6 +906,7 @@ static void fake_bp_write32(uint32_t address, uint32_t value)
 
 		*w = value;
 		cr4_update();
+		dat1_update(); /* the host interrupt mask is one of them */
 		for (unsigned d = 0; d < 2u; d++) {
 			g.d11_in_reset[d] = (g.d11[d].reset & 1u) != 0u;
 		}
@@ -1070,6 +1141,15 @@ static uint8_t card_rw8(bool write, uint32_t function, uint32_t address, uint8_t
 		}
 		if (write) {
 			*p = value;
+			dat1_update();
+		} else if (address == DTV_CYW_CCCR_INT_PENDING) {
+			if (g.frames_at_look != 0u) {
+				uint8_t f[DTV_CYW_BUF_RX];
+
+				g.frames_at_look--;
+				queue_push(f, data_frame(f, 0));
+			}
+			g.intx_read = *p;
 		}
 		return *p;
 	}
@@ -1144,6 +1224,7 @@ static bool card_cmd53(uint32_t arg, uint32_t blksize, uint32_t blkcount)
 			strict("a CMD53 to F2 before the function is enabled");
 			return false;
 		}
+		g.f2_writes += write ? 1u : 0u;
 	} else if (function == 1u) {
 		if (!g.f1_enabled) {
 			strict("a CMD53 to F1 before the function is enabled");
@@ -1268,12 +1349,10 @@ static uint32_t fake_rdN(void *ctx, volatile void *win, uint32_t off, uint32_t s
 		return data_port_read();
 	}
 	if (win == (volatile void *)g.host && off == DTV_CYW_SDHCI_INTSTAT) {
-		/* The card interrupt bit: set while the card asserts DAT1 and the line is not masked. */
 		uint32_t v = rd_le(p, size);
-		bool asserted = (g.f0[DTV_CYW_CCCR_INT_PENDING] & 7u) != 0u &&
-				(g.f0[DTV_CYW_CCCR_INT_ENABLE] & 7u) != 0u && !fake_irq_masked;
 
-		return asserted ? (v | DTV_CYW_SDHCI_INT_CARD_INT) : (v & ~DTV_CYW_SDHCI_INT_CARD_INT);
+		return g.dat1_latched ? (v | DTV_CYW_SDHCI_INT_CARD_INT)
+				      : (v & ~DTV_CYW_SDHCI_INT_CARD_INT);
 	}
 	return rd_le(p, size);
 }
@@ -1288,25 +1367,33 @@ static uint16_t fake_rd16(void *ctx, volatile void *win, uint32_t off)
 	return (uint16_t)fake_rdN(ctx, win, off, 2u);
 }
 
-static void card_interrupt(bool assert)
+/*
+ * The way of the card's interrupt, a level from end to end.  The SDIO core's status, through the
+ * host's mask, is function 1's bit of INTx: the acknowledge clears it, whatever still waits in the
+ * FIFO.  The CCCR's enables let it out on DAT1.  The SDHCI host samples DAT1 while its status
+ * enable is on and keeps the bit until that enable is dropped; its signal enable lets the bit out
+ * to the GIC, where the kernel masks the line, then runs the handler.
+ */
+static void dat1_update(void)
 {
-	if (assert) {
+	const uint8_t enables = DTV_CYW_CCCR_IEN_FUNC0 | DTV_CYW_CCCR_IEN_FUNC1;
+	bool pending = g.firmware_up && ((g.int_status & g.int_mask) != 0u || g.scenario_irq_storm);
+
+	g.f0[DTV_CYW_CCCR_INT_PENDING] = pending ? DTV_CYW_CCCR_INT_FUNC1 : 0u;
+	if ((host_rd(DTV_CYW_SDHCI_INTSTATEN) & DTV_CYW_SDHCI_INT_CARD_INT) == 0u) {
+		g.dat1_latched = false;
+	} else if (pending && (g.f0[DTV_CYW_CCCR_INT_ENABLE] & enables) == enables) {
+		g.dat1_latched = true;
+	}
+	if (g.dat1_latched && !g.gic_masked &&
+	    (host_rd(DTV_CYW_SDHCI_INTSIGEN) & DTV_CYW_SDHCI_INT_CARD_INT) != 0u) {
+		if (!g_w.dat1_armed) {
+			strict("an interrupt between the core's take and its re-arm");
+		}
+		g.gic_masked = true;
 		g.irq_pending = 1u;
 		g.irqs_delivered++;
 		dtv_cyw43455_interrupt(&g_w);
-	}
-}
-
-/* What the card has pending decides DAT1: the fake asserts it when a frame is queued and the
- * card's interrupt is enabled, and the core's thread is woken when the line is not masked. */
-static void dat1_update(void)
-{
-	bool pending = (g.queue_head != g.queue_tail || g.mailbox_pending) &&
-		       (g.f0[DTV_CYW_CCCR_INT_ENABLE] & 7u) != 0u && g.firmware_up;
-
-	g.f0[DTV_CYW_CCCR_INT_PENDING] = pending ? DTV_CYW_CCCR_INT_FUNC1 : 0u;
-	if (pending && !fake_irq_masked) {
-		card_interrupt(true);
 	}
 }
 
@@ -1387,13 +1474,20 @@ static void fake_wrN(void *ctx, volatile void *win, uint32_t off, uint32_t val, 
 			}
 			return;
 		}
-		if (off == DTV_CYW_SDHCI_INTSIGEN) {
-			/* The signal enable of the card interrupt is the line: masked means 0. */
-			if ((val & DTV_CYW_SDHCI_INT_CARD_INT) != 0u && !fake_irq_masked) {
-				strict("the card interrupt signalled while the line is masked");
-			}
+		if (off == DTV_CYW_SDHCI_INTSIGEN && (val & ~DTV_CYW_SDHCI_INT_CARD_INT) != 0u) {
+			strict("a signal enable %08x: the commands are polled", val);
 		}
 		wr_le(p, size, val);
+		if (off == DTV_CYW_SDHCI_INTSTATEN && g.push_at_arm &&
+		    (val & DTV_CYW_SDHCI_INT_CARD_INT) != 0u) {
+			uint8_t f[DTV_CYW_BUF_RX];
+
+			g.push_at_arm = false;
+			queue_push(f, data_frame(f, 0));
+		}
+		if (off == DTV_CYW_SDHCI_INTSTATEN || off == DTV_CYW_SDHCI_INTSIGEN) {
+			dat1_update();
+		}
 		return;
 	}
 	if (win == (volatile void *)g.gpio || win == (volatile void *)g.pin) {
@@ -1409,6 +1503,7 @@ static void fake_wrN(void *ctx, volatile void *win, uint32_t off, uint32_t val, 
 		if ((val & WL_ON_BIT) != 0u && !g.wl_on) {
 			g.wl_on = true;
 			g.wl_on_at = g.now;
+			card_powered_up();
 		} else if ((val & WL_ON_BIT) == 0u && g.wl_on) {
 			g.wl_on = false;
 			g.card_present = false;
@@ -1417,7 +1512,6 @@ static void fake_wrN(void *ctx, volatile void *win, uint32_t off, uint32_t val, 
 			g.firmware_up = false;
 			g.fw_ready_sent = false;
 			g.queue_head = g.queue_tail = 0u;
-			g.mailbox_pending = false;
 		}
 		return;
 	}
@@ -1436,12 +1530,69 @@ static void fake_wr16(void *ctx, volatile void *win, uint32_t off, uint16_t val)
 
 /* ---- The SDPCM peer ------------------------------------------------------------------------- */
 
+static const uint8_t k_mac[6] = { 0xd8, 0x3a, 0xdd, 0x11, 0x22, 0x34 }; /* the card's own */
+
+/* The firmware halts, and says so once, in its mailbox. */
+static void firmware_halts(void)
+{
+	g.halted = true;
+	g.to_host_data = DTV_CYW_SDREG_MAILBOX_FWHALT;
+	g.int_status |= DTV_CYW_SDREG_INT_MAILBOX_IND;
+	dat1_update();
+}
+
 /* The card appears once WL_REG_ON has been high for its 150 ms: checked on every delay. */
 static void card_appear(void)
 {
 	if (g.wl_on && !g.card_present && g.now - g.wl_on_at >= DTV_CYW_WL_ON_DELAY_US) {
 		g.card_present = true;
 	}
+}
+
+/*
+ * The chip's power comes: it is as fake_reset() left it, whatever it was told before.  Its memory
+ * holds nothing, the firmware has its defaults, and what the core set there it must set again.
+ */
+static void card_powered_up(void)
+{
+	g.power_ups++;
+	if (!g.powered) {
+		g.powered = true;
+		return; /* the first time: fake_reset() did it, and the scenario chose the rest */
+	}
+	g.scenario_dead = g.dead_for_good;
+	g.halted = false;
+	memset(g.tcm, 0xa5, F_TCM_BYTES);
+	g.vector_written = 0u;
+	memset(g.f1, 0, sizeof(g.f1));
+	g.bp_window = DTV_CYW_BP_ENUM_BASE;
+	g.cr4.reset = 0u;
+	g.cr4.ioctl = DTV_CYW_BP_IOCTL_CLK;
+	g.cr4_halted = false;
+	g.sdio.reset = g.sdio.ioctl = 0u;
+	g.int_status = g.int_mask = g.to_host_data = g.to_sb_data = 0u;
+	g.f0[DTV_CYW_CCCR_IO_ENABLE] = g.f0[DTV_CYW_CCCR_IO_READY] = 0u;
+	g.f0[DTV_CYW_CCCR_INT_ENABLE] = g.f0[DTV_CYW_CCCR_INT_PENDING] = 0u;
+	g.intx_read = 0u; /* what was read before the card went off says nothing of it now */
+	g.f0[DTV_CYW_CCCR_BUS_INTERFACE] = 0u;
+	g.f0[DTV_CYW_CCCR_BUS_SPEED] = 0x01u;
+	g.f2_watermark_set = g.mesbusy_set = g.devctl_set = false;
+	g.clm_chunks = g.clm_bytes_seen = 0u;
+	g.f2_len = g_tx_len = 0u;
+	g.rx_sequence = 0u;
+	g.control_pending = false;
+	memset(g.timed, 0, sizeof(g.timed));
+	memset(g.event_msgs, 0, sizeof(g.event_msgs));
+	memset(g.country, 0, sizeof(g.country));
+	memcpy(g.cur_mac, k_mac, 6);
+	g.retry_srl = 7u;
+	g.retry_lrl = 6u;
+	g.pm = 2u;
+	g.mpc = 1u;
+	g.radio_off = false;
+	g.escan_ends_at = 0u;
+	g.ap_joined = g.ap_join_failed = g.ap_associated = g.ap_handshake_done = false;
+	memset(g.key_set, 0, sizeof(g.key_set));
 }
 
 /*
@@ -1475,7 +1626,7 @@ static void queue_push(const uint8_t *frame, uint32_t len)
 	queue_push_padded(frame, len, padded);
 }
 
-static void timed_push(uint64_t at_us, const uint8_t *frame, uint32_t len)
+static void timed_push_as(uint64_t at_us, const uint8_t *frame, uint32_t len, bool escan)
 {
 	if (at_us <= g.now) {
 		queue_push(frame, len);
@@ -1484,6 +1635,7 @@ static void timed_push(uint64_t at_us, const uint8_t *frame, uint32_t len)
 	for (uint32_t i = 0; i < F_TIMED_MAX; i++) {
 		if (!g.timed[i].active) {
 			g.timed[i].active = true;
+			g.timed[i].escan = escan;
 			g.timed[i].at_us = at_us;
 			memcpy(g.timed[i].frame, frame, len);
 			g.timed[i].len = len;
@@ -1493,8 +1645,25 @@ static void timed_push(uint64_t at_us, const uint8_t *frame, uint32_t len)
 	strict("the fake's timed event queue overflows");
 }
 
+static void timed_push(uint64_t at_us, const uint8_t *frame, uint32_t len)
+{
+	timed_push_as(at_us, frame, len, false);
+}
+
+/* The shell's side of the data path: what the interface gave it, what it got. */
+static struct fake_shell {
+	uint32_t queued, got;
+	bool held; /* a frame waits for a credit */
+	uint64_t sent_at, got_at;
+} g_shell;
+
 static void timed_events_deliver(void)
 {
+	if (g.work_at != 0u && g.work_at <= g.now) {
+		g.work_at = 0u;
+		g_shell.queued++;
+		g.irq_pending = 1u; /* interfaceWake */
+	}
 	for (uint32_t i = 0; i < F_TIMED_MAX; i++) {
 		if (g.timed[i].active && g.timed[i].at_us <= g.now) {
 			g.timed[i].active = false;
@@ -1550,19 +1719,18 @@ static void send_response(uint32_t command, uint16_t id, const uint8_t *data, ui
 
 /* The iovars the bring-up asks for; the values of the fake. */
 static const char k_version[] = "7.45.265 (fake) wl0: Feb 27 2027 00:00:00\n";
-static uint8_t k_mac[6] = { 0xd8, 0x3a, 0xdd, 0x11, 0x22, 0x34 };
 
+/* data: what came behind the name (bytes of it), then the answer. */
 static bool iovar_get(const char *name, uint8_t *data, uint32_t bytes, uint32_t *len)
 {
 	*len = 0;
-	(void)bytes;
 	if (strcmp(name, "ver") == 0) {
 		*len = (uint32_t)strlen(k_version);
 		memcpy(data, k_version, *len);
 		return true;
 	}
 	if (strcmp(name, "cur_etheraddr") == 0) {
-		memcpy(data, k_mac, 6);
+		memcpy(data, g.cur_mac, 6);
 		*len = 6;
 		return true;
 	}
@@ -1580,7 +1748,28 @@ static bool iovar_get(const char *name, uint8_t *data, uint32_t bytes, uint32_t 
 		memset(data, 0, 12);
 		data[0] = 'D';
 		data[1] = 'E';
+		if (g.country[0] != 0u) {
+			memcpy(data, g.country, 12);
+		}
 		*len = 12;
+		return true;
+	}
+	if (strcmp(name, "chanspecs") == 0) {
+		/* a count, then as many words: 6, 44, and the 80 MHz one that 44 is in */
+		static const uint32_t list[4] = {3u, 0x1006u, 0xd02cu, 0xe22au};
+
+		*len = bytes < sizeof(list) ? bytes : (uint32_t)sizeof(list);
+		memcpy(data, list, *len);
+		return true;
+	}
+	if (strcmp(name, "per_chan_info") == 0) {
+		uint32_t spec = load_le32(data);
+
+		if (bytes != 4u || (spec != 0x1006u && spec != 0xd02cu)) {
+			strict("per_chan_info of the chanspec %08x, in %u bytes", spec, bytes);
+		}
+		store_le32(data, spec == 0x1006u ? 0x03u : 0x0bu); /* 44: a radar channel, here */
+		*len = 4;
 		return true;
 	}
 	if (strcmp(name, "clmload_status") == 0) {
@@ -1591,14 +1780,46 @@ static bool iovar_get(const char *name, uint8_t *data, uint32_t bytes, uint32_t 
 	return false;
 }
 
-/* The scan the fake answers: three networks, one glommed with the second, an event each. */
-static uint8_t scan_bss[3][160];
-static uint32_t scan_bss_len[3];
+/* The scan the fake answers: three networks, one glommed with the second, an event each.  The
+ * scenarios may change them, and add others (bss_put). */
+static uint8_t scan_bss[F_BSS_MAX][240];
+static uint32_t scan_bss_len[F_BSS_MAX];
+static uint32_t scan_bss_count;
+/* The name that a network hides (len 0: it hides none): its record has zeros or nothing there, and
+ * the name only when the scan asks for it by it. */
+static struct dtv_cyw43455_name scan_hides[F_BSS_MAX];
+
+/* an RSN IE: id 48, 20 bytes (version, group cipher, one pairwise, one AKM, caps) */
+static const uint8_t rsnie[] = {48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0};
+
+static void bss_put(uint32_t n, const uint8_t bssid[6], const uint8_t *ssid, uint8_t ssid_len,
+		    uint16_t chanspec, uint8_t channel, int16_t rssi, const uint8_t *ies,
+		    uint32_t ie_len)
+{
+	uint8_t *b = scan_bss[n];
+
+	memset(b, 0, sizeof(scan_bss[n]));
+	store_le32(b, 109);
+	store_le32(b + 4, DTV_CYW_BSS_INFO_MIN + ie_len);
+	memcpy(b + 8, bssid, 6);
+	store_le16(b + 14, 100);
+	store_le16(b + 16, 0x0011u);
+	b[18] = ssid_len;
+	memcpy(b + 19, ssid, ssid_len);
+	store_le16(b + 72, chanspec);
+	store_le16(b + 78, (uint16_t)rssi);
+	b[80] = (uint8_t)-92;
+	b[88] = channel;
+	store_le16(b + 116, DTV_CYW_BSS_INFO_MIN);
+	store_le32(b + 120, ie_len);
+	store_le16(b + 124, 40u);
+	memcpy(b + DTV_CYW_BSS_INFO_MIN, ies, ie_len);
+	scan_bss_len[n] = DTV_CYW_BSS_INFO_MIN + ie_len;
+	if (n >= scan_bss_count) scan_bss_count = n + 1u;
+}
 
 static void scan_bss_build(void)
 {
-	/* an RSN IE: id 48, 20 bytes (version, group cipher, one pairwise, one AKM, caps) */
-	static const uint8_t rsnie[] = {48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0};
 	/* a WPA IE: the vendor id 221, 22 bytes (the OUI 00:50:f2, type 1, then the suites) */
 	static const uint8_t wpaie[] = {221, 22, 0, 0x50, 0xf2, 1, 1, 0, 0, 0x50, 0xf2, 2, 1, 0, 0, 0x50, 0xf2, 4, 1, 0, 0, 0x50, 0xf2, 2};
 	const uint8_t *ies[3] = {rsnie, NULL, wpaie};
@@ -1632,6 +1853,8 @@ static void scan_bss_build(void)
 		}
 		scan_bss_len[n] = len;
 	}
+	scan_bss_count = 3u;
+	memset(scan_hides, 0, sizeof(scan_hides));
 }
 
 static void store_be16(uint8_t *p, uint16_t v)
@@ -1794,7 +2017,6 @@ static void firmware_start(void)
 	g.to_host_data = DTV_CYW_SDREG_MAILBOX_DEVREADY | DTV_CYW_SDREG_MAILBOX_FWREADY |
 			 (DTV_CYW_SDPCM_VERSION << 16);
 	g.int_status |= DTV_CYW_SDREG_INT_MAILBOX_IND;
-	g.mailbox_pending = true;
 	/* The peer starts with credit 4: the host may send sequences 0..3 before an answer. */
 	g.credit = DTV_CYW_SDPCM_CREDIT_START;
 	g.tx_sequence_expected = 0;
@@ -1802,14 +2024,61 @@ static void firmware_start(void)
 }
 
 
+/* Whether the firmware is still scanning. */
+static bool escan_runs(void)
+{
+	return g.now < g.escan_ends_at;
+}
+
+/* Whether the last request's channels, if it named some, have that network's. */
+static bool escan_visits(uint32_t n)
+{
+	for (uint32_t i = 0; i < g.escan_count; i++) {
+		if ((g.escan_channels[i] & 0xffu) == scan_bss[n][88]) return true;
+	}
+	return g.escan_count == 0u;
+}
+
+/* Whether the last request asks for the network that hides that name. */
+static bool escan_asks(const struct dtv_cyw43455_name *hidden)
+{
+	for (uint32_t i = 0; i < g.escan_name_count && hidden->len != 0u; i++) {
+		if (g.escan_names[i].len == hidden->len &&
+		    memcmp(g.escan_names[i].bytes, hidden->bytes, hidden->len) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The scan is stopped on purpose: what was to come does not, but for one result that was on its way
+ * and the end that says so, both with the token of the scan that was. */
+static void escan_stop(void)
+{
+	uint8_t frame[DTV_CYW_SDPCM_HEADER + 4u + DTV_CYW_EVENT_HEADER + 256];
+
+	g.escan_aborts++;
+	for (uint32_t i = 0; i < F_TIMED_MAX; i++) {
+		if (g.timed[i].active && g.timed[i].escan) g.timed[i].active = false;
+	}
+	if (escan_runs()) {
+		queue_push(frame, event_frame(frame, g.scan_sync_id, DTV_CYW_EVENT_STATUS_PARTIAL, 0));
+		queue_push(frame, event_frame(frame, g.scan_sync_id, DTV_CYW_EVENT_STATUS_ABORTED, 0));
+	}
+	g.escan_ends_at = 0u;
+}
+
 /* The escan: the firmware sends its results, the last event ends the scan. */
 static void escan_run(void)
 {
 	uint8_t frame[DTV_CYW_SDPCM_HEADER + 4u + DTV_CYW_EVENT_HEADER + 256];
+	uint64_t at = g.now;
 	uint32_t len;
 
 	g.escans_started++;
+	memcpy(g.escan_mac, g.cur_mac, 6);
 	if (g.scenario_scan_timeout) {
+		g.escan_ends_at = UINT64_MAX;
 		return; /* the firmware never answers: the host must time the scan out */
 	}
 	if (g.scenario_glom) {
@@ -1824,14 +2093,115 @@ static void escan_run(void)
 		g.escan_events += 4u;
 		return;
 	}
-	for (uint32_t n = 0; n < 3u; n++) {
+	for (uint32_t n = 0; n < scan_bss_count; n++) {
+		if (!escan_visits(n)) continue;
+		at += g.escan_step_us;
+		if (escan_asks(&scan_hides[n])) {
+			/* the answer to the question first, then a beacon, which does not say it */
+			uint8_t *b = scan_bss[n], beacon[1u + DTV_CYW_SSID_MAX];
+
+			memcpy(beacon, b + 18, sizeof(beacon));
+			b[18] = scan_hides[n].len;
+			memcpy(b + 19, scan_hides[n].bytes, scan_hides[n].len);
+			len = event_frame(frame, g.scan_sync_id, DTV_CYW_EVENT_STATUS_PARTIAL, n);
+			timed_push_as(at, frame, len, true);
+			memcpy(b + 18, beacon, sizeof(beacon));
+			g.escan_events++;
+		}
 		len = event_frame(frame, g.scan_sync_id, DTV_CYW_EVENT_STATUS_PARTIAL, n);
-		queue_push(frame, len);
+		timed_push_as(at, frame, len, true);
 		g.escan_events++;
 	}
-	len = event_frame(frame, g.scan_sync_id, DTV_CYW_EVENT_STATUS_SUCCESS, 0);
-	queue_push(frame, len);
+	at += g.escan_step_us;
+	len = event_frame(frame, g.scan_sync_id, g.escan_status, 0);
+	timed_push_as(at, frame, len, true);
+	g.escan_ends_at = at;
 	g.escan_events++;
+}
+
+/* The channels and the names of an escan request (P/cyw43455_scan.hpp targeted_escan): how many
+ * channels in the low half of the fixed part's last word, how many names in the high one, then the
+ * channels, padded to a word, then the names, a length and 32 bytes each. */
+static void escan_take_list(const uint8_t *value, uint32_t value_len, uint32_t version)
+{
+	uint32_t fixed = version == 2u ? 80u : 72u, word, count, names, end, at;
+
+	g.escan_count = 0u;
+	g.escan_name_count = 0u;
+	if (value_len < fixed) {
+		strict("an escan of version %u in %u bytes", version, value_len);
+		return;
+	}
+	word = load_le32(value + fixed - 4u);
+	count = word & 0xffffu;
+	names = word >> 16;
+	end = fixed + 2u * count;
+	at = (end + 3u) & ~3u;
+	if (names > DTV_CYW_SCAN_NAMES || count > DTV_CYW_SCAN_CHANNELS ||
+	    (word != 0u && !g.scan_lists)) {
+		strict("the escan names channels or SSIDs (%08x)", word);
+		return;
+	}
+	if (value_len != at + 36u * names) {
+		strict("an escan of %u channels and %u names in %u bytes", count, names, value_len);
+		return;
+	}
+	for (uint32_t i = 0; i < names; i++, at += 36u) {
+		uint32_t len = load_le32(value + at);
+
+		if (len > 32u) {
+			strict("the escan names a network of %u bytes", len);
+			return;
+		}
+		for (uint32_t k = len; k < 32u; k++) {
+			if (value[at + 4u + k] != 0u) {
+				strict("bytes behind a name of the escan");
+				break;
+			}
+		}
+		g.escan_names[i].len = (uint8_t)len;
+		memcpy(g.escan_names[i].bytes, value + at + 4u, 32);
+	}
+	g.escan_name_count = names;
+	if (version == 2u && (load_le16(value + 8) != 2u || load_le16(value + 10) != value_len - 8u)) {
+		strict("the parameters of an escan say version %u and %u bytes, of %u",
+		       load_le16(value + 8), load_le16(value + 10), value_len - 8u);
+	}
+	if ((count & 1u) != 0u && load_le16(value + end) != 0u) {
+		strict("the padding of the channel list is not zero");
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		uint16_t spec = load_le16(value + fixed + 2u * i);
+		uint32_t channel = spec & 0xffu;
+
+		if (!((spec & 0xff00u) == 0x1000u && channel >= 1u && channel <= 14u) &&
+		    !((spec & 0xff00u) == 0xd000u && channel >= 34u && channel <= 196u)) {
+			strict("the escan names the chanspec %04x, not a 20 MHz channel", spec);
+		}
+		g.escan_channels[i] = spec;
+	}
+	g.escan_count = count;
+}
+
+/* One of the link's values, asked for by the core: only when macOS drives the station, in a network,
+ * with the radio at home, and one a pass. */
+static bool level_take(uint32_t n, uint32_t *word)
+{
+	if (!g_w.managed || !g.ap_associated || escan_runs()) {
+		strict("the link's value %u is asked for (managed=%d associated=%d scan=%d)", n,
+		       g_w.managed, g.ap_associated, escan_runs());
+	}
+	if (g.level_pass == g_w.stats.polls) {
+		strict("two of the link's values in one pass");
+	}
+	g.level_pass = g_w.stats.polls;
+	g.level_reads[n]++;
+	if (g.scenario_halt) {
+		g.scenario_halt = false;
+		firmware_halts();
+	}
+	*word = g.level[n];
+	return (g.level_refuse & (1u << n)) == 0u;
 }
 
 /* ---- The access point (stage 2) -------------------------------------------------------------
@@ -2108,6 +2478,9 @@ static bool ap_take_data(const uint8_t *payload, uint32_t len)
 	if (eth_len < 14u || ((uint32_t)eth[12] << 8 | eth[13]) != 0x888eu) return false;
 	if (eth_len < 14u + 4u + 95u) return false;
 	key_info = (uint16_t)((eth[19] << 8) | eth[20]);
+	if (memcmp(eth + 6, g.cur_mac, 6) != 0) {
+		strict("a handshake from another address than the station's");
+	}
 
 	/* M2: desc_v2, pairwise, mic; no ack, no install, no secure, no encrypted.
 	 * The mask 0x13cf covers every bit that identifies the message (IEEE 802.11-2020
@@ -2182,10 +2555,18 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 	uint8_t value[DTV_CYW_CONTROL_PAYLOAD_MAX];
 	uint32_t got = 0;
 
+	if (g.halted) {
+		strict("the command %u asked of a firmware that halted", command);
+		return;
+	}
 	if (g.control_pending) {
 		strict("the command %u while another waits for its answer", command);
 	}
 	g.control_pending = true;
+	if (g.halt_in != 0u && --g.halt_in == 0u) {
+		firmware_halts();
+		return;
+	}
 	if (data_len < bytes) {
 		strict("a BCDC request whose length (%u) is more than its frame (%u)", bytes, data_len);
 		g.status_refuse = 1;
@@ -2257,29 +2638,60 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 			}
 			return;
 		}
+		if (strcmp(name, "scan_ver") == 0 && g.scan_v1) {
+			g.status_refuse = 0xffffffe9u; /* -23: this firmware does not know the name */
+			send_response(command, id, NULL, 0);
+			return;
+		}
 		if (strcmp(name, "escan") == 0) {
 			uint32_t version = load_le32(value);
 			uint16_t action = load_le16(value + 4);
 
-			g.scan_sync_id = load_le16(value + 6);
-			if (action != DTV_CYW_ESCAN_ACTION_START || (version != 1u && version != 2u)) {
+			if ((action != DTV_CYW_ESCAN_ACTION_START &&
+			     action != DTV_CYW_ESCAN_ACTION_ABORT) ||
+			    version != (g.scan_v1 ? 1u : 2u)) {
 				strict("an escan request of version %u and action %u", version, action);
 			}
+			escan_take_list(value, value_len, version);
+			if (action == DTV_CYW_ESCAN_ACTION_ABORT) {
+				if (g.escan_count != 0u || g.escan_name_count != 0u) {
+					strict("the end of a scan names channels or networks");
+				}
+				escan_stop();
+				send_response(command, id, NULL, 0);
+				return;
+			}
+			if (g.radio_off || g.mpc != 0u ||
+			    (g.event_msgs[69u / 8u] & (1u << (69u % 8u))) == 0u) {
+				strict("a scan with the radio off, asleep, or its event masked (%d, %u)",
+				       g.radio_off, g.mpc);
+			}
+			if (g_w.managed && escan_runs()) {
+				strict("a scan while the firmware scans");
+			}
+			if (g.escan_mute) {
+				g.escan_mute = false;
+				g.control_pending = false;
+				return;
+			}
+			if (g.escan_refuse != 0u) {
+				g.status_refuse = g.escan_refuse;
+				g.escan_refuse = 0u;
+				send_response(command, id, NULL, 0);
+				return;
+			}
+			g.scan_sync_id = load_le16(value + 6);
 			{
 				/* scan_type passive: at 43 (v1) or 44 (v2) after the parameters' start */
 				uint32_t at = (version == 2u ? 12u : 8u) + (version == 2u ? 44u : 43u);
 				uint8_t type = at < value_len ? value[at] : 0xffu;
 
-				if (type != DTV_CYW_ESCAN_PASSIVE) {
-					strict("the escan is not passive (scan_type=%u)", type);
+				/* it speaks only to ask for a network by its name */
+				if (type != (g.escan_name_count == 0u ? DTV_CYW_ESCAN_PASSIVE : 0u)) {
+					strict("an escan with %u names of the scan_type %u",
+					       g.escan_name_count, type);
 				}
-				/* the channel list: empty (all channels, both bands) */
-				/* channel_num: v1 at 60 of the parameters, v2 at 64 (its version and
-				 * length take the first four bytes, and scan_type is a word) */
-				at = (version == 2u ? 12u : 8u) + (version == 2u ? 64u : 60u);
-				if (at < value_len && load_le32(value + at) != 0u) {
-					strict("the escan names channels or SSIDs (%08x)", load_le32(value + at));
-				}
+				g.escan_type = type;
 				/* the BSSID: the wildcard */
 				at = (version == 2u ? 12u : 8u) + 36u;
 				for (unsigned i = 0; i < 6u; i++) {
@@ -2290,11 +2702,57 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 				}
 			}
 			send_response(command, id, NULL, 0);
+			if (g.data_behind_answer) {
+				uint8_t f[DTV_CYW_BUF_RX];
+
+				g.data_behind_answer = false;
+				queue_push(f, data_frame(f, 0));
+			}
 			escan_run();
 			return;
 		}
 		if (set) {
-			if (strcmp(name, "mpc") == 0 || strcmp(name, "country") == 0) {
+			if (strcmp(name, "mpc") == 0) {
+				g.mpc = load_le32(value);
+				send_response(command, id, NULL, 0);
+				return;
+			}
+			if (strcmp(name, "country") == 0) {
+				/* the abbreviation, the revision (none, or -1), the code */
+				uint32_t revision = load_le32(value + 4);
+
+				if (value_len != 12u || memcmp(value, value + 8, 4) != 0 ||
+				    value[2] != 0u || value[3] != 0u || value[0] < 'A' ||
+				    value[1] < 'A' || (revision != 0u && revision != 0xffffffffu)) {
+					strict("a country of %u bytes, revision %08x", value_len, revision);
+				}
+				if (g_w.managed &&
+				    (escan_runs() || g_w.link_state == DTV_CYW_LINK_JOINING ||
+				     g_w.link_state == DTV_CYW_LINK_KEYS)) {
+					strict("the country changed under a scan or a join");
+				}
+				if (g.country_refuse != 0u) {
+					g.country_refuse--;
+					g.status_refuse = 0xfffffffeu;
+				} else {
+					memcpy(g.country, value, 12);
+					g.country_sets++;
+				}
+				send_response(command, id, NULL, 0);
+				return;
+			}
+			if (strcmp(name, "cur_etheraddr") == 0) {
+				if (value_len != 6u || (value[0] & 1u) != 0u || g.ap_joined ||
+				    escan_runs()) {
+					strict("an address of %u bytes set (joined=%d scan=%d)", value_len,
+					       g.ap_joined, escan_runs());
+				}
+				if (g.address_refuse) {
+					g.status_refuse = 0xfffffffeu;
+				} else {
+					memcpy(g.cur_mac, value, 6);
+					g.address_sets++;
+				}
 				send_response(command, id, NULL, 0);
 				return;
 			}
@@ -2302,6 +2760,11 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 			if (strcmp(name, "roam_off") == 0 || strcmp(name, "auth") == 0 ||
 			    strcmp(name, "wsec") == 0 || strcmp(name, "mfp") == 0 ||
 			    strcmp(name, "wpa_auth") == 0) {
+				send_response(command, id, NULL, 0);
+				return;
+			}
+			if (strcmp(name, "allmulti") == 0) {
+				g.allmulti = load_le32(value);
 				send_response(command, id, NULL, 0);
 				return;
 			}
@@ -2327,6 +2790,9 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 				if (value_len < DTV_CYW_JOIN_BYTES) {
 					strict("a join of %u bytes", value_len);
 				}
+				if (g.radio_off || g.mpc != 0u || (g_w.managed && escan_runs())) {
+					strict("a join with the radio off, asleep, or away in a scan");
+				}
 				if (ssid_len > 32u) {
 					strict("a join with an SSID of %u bytes", ssid_len);
 				}
@@ -2347,7 +2813,9 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 				if (memcmp(bssid, g.ap_bssid, 6u) != 0) {
 					strict("a join to another BSSID");
 				}
-				if (load_le32(value + 64) != 1u || load_le16(value + 68) != 0x1006u) {
+				if (load_le32(value + 64) != 1u ||
+				    load_le16(value + 68) !=
+					(g.ap_chanspec != 0u ? g.ap_chanspec : 0x1006u)) {
 					strict("a join on the chanspec %04x", load_le16(value + 68));
 				}
 				if (load_le32(value + 40) != DTV_CYW_JOIN_NPROBES ||
@@ -2442,7 +2910,8 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 					strict("a wsec_key of %u bytes, slot %u, key of %u", value_len, index, key_len);
 					index &= 3u;
 				}
-				if (index == 0u ? memcmp(ea, g.ap_bssid, 6) != 0 || load_le32(value + 116) != 0u
+				if (index == 0u ? memcmp(ea, key_len == 0u ? g.key_peer : g.ap_bssid, 6) != 0 ||
+							  load_le32(value + 116) != 0u
 						: memcmp(ea, none, 6) != 0 || load_le32(value + 116) != 2u) {
 					strict("a wsec_key of slot %u with the wrong address or flags", index);
 				}
@@ -2465,6 +2934,7 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 					}
 					g.ap_keys_installed++;
 					g.key_set[index] = true;
+					if (index == 0u) memcpy(g.key_peer, ea, 6);
 					memcpy(g.key[index], value + 8, 16u);
 					wire_record(index == 0u ? WIRE_KEY_PTK : WIRE_KEY_GTK,
 						    (uint8_t)index);
@@ -2477,7 +2947,23 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 			send_response(command, id, NULL, 0);
 			return;
 		}
-		if (iovar_get(name, value, sizeof(value), &got)) {
+		if (strcmp(name, "nrate") == 0 || strcmp(name, "chanspec") == 0) {
+			uint32_t word;
+			bool taken = level_take(name[0] == 'n' ? 3u : 4u, &word);
+
+			if (value_len != 4u) {
+				strict("%s asked for in %u bytes", name, value_len);
+			}
+			if (g.level_mute) {
+				g.control_pending = false;
+				return;
+			}
+			g.status_refuse = taken ? 0u : 0xffffffe9u;
+			store_le32(value, word);
+			send_response(command, id, value, taken ? 4u : 0u);
+			return;
+		}
+		if (iovar_get(name, value, value_len, &got)) {
 			send_response(command, id, value, got);
 			return;
 		}
@@ -2512,10 +2998,63 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 		send_response(command, id, value, 4u);
 		return;
 	}
+	if (command == DTV_CYW_WLC_GET_PM || command == DTV_CYW_WLC_SET_PM) {
+		if (g.scenario_refuse_pm) {
+			g.status_refuse = 0xffffffe9u;
+		} else if (set) {
+			g.pm = load_le32(data);
+		}
+		store_le32(value, g.pm);
+		send_response(command, id, value, set || g.scenario_refuse_pm ? 0u : 4u);
+		return;
+	}
+	if (command == DTV_CYW_WLC_GET_RSSI || command == DTV_CYW_WLC_GET_PHY_NOISE ||
+	    command == DTV_CYW_WLC_GET_RATE) {
+		uint32_t n = command == DTV_CYW_WLC_GET_RSSI ? 0u : command == DTV_CYW_WLC_GET_RATE ? 2u : 1u;
+		uint32_t word;
+		bool taken = level_take(n, &word);
+
+		if (set || bytes != (n == 0u ? 12u : 4u)) {
+			strict("the command %u with %u bytes", command, bytes);
+		}
+		if (g.level_mute) {
+			g.control_pending = false;
+			return;
+		}
+		g.status_refuse = taken ? 0u : 0xffffffe9u;
+		memset(value, 0, 12);
+		store_le32(value, word);
+		send_response(command, id, value, taken ? bytes : 0u);
+		return;
+	}
 	if (command == DTV_CYW_WLC_UP || command == DTV_CYW_WLC_SET_RADIO ||
 	    command == DTV_CYW_WLC_SET_INFRA) {
+		g.ups += command == DTV_CYW_WLC_UP ? 1u : 0u;
 		if (set && data_len >= 4u && command == DTV_CYW_WLC_SET_RADIO) {
-			g.radio_value = load_le32(data);
+			uint32_t word = load_le32(data);
+
+			if (word != DTV_CYW_WLC_RADIO_ON && word != DTV_CYW_WLC_RADIO_OFF) {
+				strict("the radio's switch set to %08x", word);
+			}
+			if (word == DTV_CYW_WLC_RADIO_OFF && (g.ap_joined || (g_w.managed && escan_runs()))) {
+				strict("the radio off in a network, or under a scan");
+			}
+			if (g.radio_refuse) {
+				g.status_refuse = 0xfffffffeu;
+				send_response(command, id, NULL, 0);
+				return;
+			}
+			g.radio_value = word;
+			g.radio_off = word == DTV_CYW_WLC_RADIO_OFF;
+			if (g.radio_off) {
+				/* the test's choice: what the core must set again, whatever is kept */
+				memset(g.event_msgs, 0, sizeof(g.event_msgs));
+				g.pm = 2u;
+				if (g.on_radio_off != NULL) {
+					g.on_radio_off();
+					g.on_radio_off = NULL;
+				}
+			}
 		}
 		send_response(command, id, NULL, 0);
 		return;
@@ -2602,6 +3141,13 @@ static void peer_frame(const uint8_t *frame, uint32_t len)
 		memcpy(g.last_data, frame + offset + 4u, g.last_data_len);
 		g.data_frames_rx++;
 		/* Data takes a credit; the firmware grants one back with its next header. */
+		if (g.echo_us != 0u) {
+			uint8_t f[DTV_CYW_BUF_RX];
+			uint32_t n = data_frame(f, g.data_frames_rx);
+
+			/* a radio that sleeps takes its answer behind the next beacon */
+			timed_push(g.now + g.echo_us + (g.pm != 0u ? 102400u : 0u), f, n);
+		}
 		break;
 	default:
 		strict("the host sent on channel %u", channel);
@@ -2681,6 +3227,12 @@ static void fake_reset(void)
 	g.bp_window = DTV_CYW_BP_ENUM_BASE;
 	g.retry_srl = 7u; /* CYW43455 firmware defaults (Project Malum, commit c565e2c) */
 	g.retry_lrl = 6u;
+	g.pm = 2u; /* the test's choice: a firmware that saves power until it is told not to */
+	memcpy(g.cur_mac, k_mac, 6);
+	g.level_pass = UINT32_MAX;
+	g.gic_masked = true;
+	fake_ops.heard = NULL;
+	memset(&g_shell, 0, sizeof(g_shell));
 	/* the cores, at the addresses the 43455 has them (M/wifi_bcm43455.cpp logs them) */
 	g.cr4.base = 0x18408000u;
 	g.cr4.wrapper = 0x18409000u;
@@ -2807,7 +3359,7 @@ static void fake_shared_unlock(void *ctx)
 }
 
 static struct dtv_cyw43455_ops fake_ops = {
-	.map = fake_map,
+	.map = fake_map, /* .heard is the managed scenarios' */
 	.rd32 = fake_rd32,
 	.wr32 = fake_wr32,
 	.rd16 = fake_rd16,
@@ -2903,6 +3455,8 @@ static void port_open(void)
 {
 	g_w.associated = true;
 }
+
+static void station_passes(unsigned passes);
 
 /* Brings the whole thing up: identify, download, the first scan done. */
 static void bring_up(const char *country)
@@ -3253,6 +3807,33 @@ static void scenario_data_path(void)
 	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
 }
 
+/* A frame goes to the card in one transfer, whatever its length, and nothing follows it but zeros
+ * (the fake's word). */
+static void scenario_one_transfer(void)
+{
+	static const uint32_t length[] = {14u, 60u, 495u, 496u, 497u, 700u, 1008u, 1009u, DTV_CYW_DATA_MAX};
+	uint8_t frame[DTV_CYW_DATA_MAX], f[DTV_CYW_BUF_RX];
+
+	fake_reset();
+	core_init();
+	bring_up(NULL);
+	port_open();
+	memset(frame, 0xe7, sizeof(frame));
+	store_be16(frame + 12, 0x0800);
+	for (unsigned i = 0; i < sizeof(length) / sizeof(length[0]); i++) {
+		uint32_t writes;
+
+		queue_push(f, data_frame(f, i)); /* it brings a credit */
+		station_passes(1u);
+		writes = g.f2_writes;
+		CHECK(dtv_cyw43455_send_data(&g_w, frame, length[i]) == DTV_CYW43455_OK);
+		CHECK(g.f2_writes - writes == 1u);
+		CHECK(g.data_frames_rx == i + 1u && g.last_data_len == length[i]);
+		CHECK(memcmp(g.last_data, frame, length[i]) == 0);
+	}
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
 static void scenario_glom(void)
 {
 	fake_reset();
@@ -3291,9 +3872,9 @@ static void scenario_truncated(void)
 		for (uint32_t i = 0; i < 100u && g.scenario_truncate; i++) {
 			rc = dtv_cyw43455_service(&g_w);
 		}
-		/* the frame is dropped, counted, and the driver goes on: the card still answers */
-		CHECK(rc == DTV_CYW43455_OK || rc == DTV_CYW43455_EIO);
-		CHECK(g_w.stats.bad_header + g_w.stats.truncated >= 1u);
+		/* a command failed: the pass says so, once, and the card is started again */
+		CHECK(rc == DTV_CYW43455_EIO && g_w.stats.truncated == 1u);
+		CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_OK);
 		CHECK(run_until(scans_at_least_2, 4000u));
 	}
 	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
@@ -3400,6 +3981,10 @@ static void scenario_credits(void)
 	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
 }
 
+static void station_bring_up(void);
+static bool station_up(void);
+static void shell_pass(void);
+
 static void scenario_irq_storm(void)
 {
 	fake_reset();
@@ -3408,16 +3993,44 @@ static void scenario_irq_storm(void)
 	g.in_startup = false;
 	/* the card keeps DAT1 asserted after the drain: the line must stay masked */
 	g.scenario_irq_storm = true;
-	g.f0[DTV_CYW_CCCR_INT_PENDING] = DTV_CYW_CCCR_INT_FUNC1;
+	dat1_update();
 	{
+		uint64_t began = g.now;
 		int rc = DTV_CYW43455_OK;
 
 		for (uint32_t i = 0; i < 20u; i++) {
 			rc = dtv_cyw43455_service(&g_w);
 		}
 		CHECK(rc == DTV_CYW43455_OK);
+		/* it goes on looking, every ms and not without a rest */
+		CHECK(g.now - began >= 5u * DTV_CYW_HELD_US &&
+		      g.now - began <= 20u * DTV_CYW_HELD_US);
 	}
 	CHECK(fake_irq_masked);
+	CHECK(g.irqs_delivered <= 1u + g_w.stats.wakes_irq && g_w.stats.irq_held >= 19u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* it asserts because the next frame is there already, and again after that one: a transfer.
+	 * No pass rests as long as frames move; once they stop, it does */
+	station_bring_up();
+	CHECK(station_up());
+	g.frames_at_look = 200u;
+	{
+		uint64_t began = g.now;
+		uint32_t got = g_shell.got;
+
+		for (uint32_t i = 0; i < 400u && g_shell.got - got < 200u; i++) {
+			shell_pass();
+		}
+		CHECK(g_shell.got - got == 200u && g_w.stats.irq_held >= 199u);
+		CHECK(g.now - began < DTV_CYW_POLL_US + 10u * DTV_CYW_HELD_US);
+		g.scenario_irq_storm = true;
+		dat1_update();
+		station_passes(DTV_CYW_HELD_PASSES + 1u);
+		began = g.now;
+		station_passes(10u);
+		CHECK(g.now - began >= 10u * DTV_CYW_HELD_US);
+	}
 	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
 }
 
@@ -3570,6 +4183,7 @@ static void scenario_join_works(void)
 		CHECK(memcmp(g.key[0], g.ap_ptk + 32, 16) == 0 && memcmp(g.key[1], g.ap_gtk, 16) == 0);
 		/* what we asked for: CCMP and PSK alone */
 		CHECK(g.ap_wpaie_len == sizeof(k_rsn_ie) && memcmp(g.ap_wpaie, k_rsn_ie, sizeof(k_rsn_ie)) == 0);
+		CHECK(g.allmulti == 1u); /* Bonjour, IPv6's router advertisements */
 		CHECK(dtv_cyw43455_send_data(&g_w, frame, sizeof(frame)) == DTV_CYW43455_OK);
 		queue_push(f, data_frame(f, 2));
 		station_passes(2u);
@@ -4401,6 +5015,1656 @@ static void scenario_join_retry(void)
 	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
 }
 
+/* ---- The timing of the data path ------------------------------------------------------------- */
+
+/* One turn of the shell's loop (DtvWiFi.cpp, run()). */
+static void shell_pass(void)
+{
+	static const uint8_t frame[60] = {[12] = 0x08};
+	uint8_t in[DTV_CYW_DATA_MAX];
+	uint32_t len;
+
+	CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+	while (g_shell.held || g_shell.queued != 0u) {
+		if (!g_shell.held) {
+			g_shell.queued--;
+		}
+		g_shell.held =
+		    dtv_cyw43455_send_data(&g_w, frame, sizeof(frame)) == DTV_CYW43455_EBUSY &&
+		    g_w.associated;
+		if (g_shell.held) {
+			break;
+		}
+		g_shell.sent_at = g.now;
+	}
+	while (dtv_cyw43455_receive_data(&g_w, in, sizeof(in), &len) == DTV_CYW43455_OK) {
+		g_shell.got++;
+		g_shell.got_at = g.now;
+	}
+}
+
+/* The interface gives a frame while the thread sleeps, in_us from now; how long after that n more
+ * frames have reached the stack. */
+static uint64_t shell_answer_us(uint32_t in_us, uint32_t n)
+{
+	uint64_t at = g.now + in_us;
+	uint32_t want = g_shell.got + n;
+
+	g.work_at = at;
+	for (unsigned i = 0; i < 200u && g_shell.got < want; i++) {
+		shell_pass();
+	}
+	return g_shell.got < want ? UINT64_MAX : g_shell.got_at - at;
+}
+
+/* No safety net: what follows is answered because the thread was woken, or not at all. */
+static void scenario_latency(void)
+{
+	struct dtv_cyw43455_counters n;
+	uint64_t began;
+	uint32_t polls;
+
+	station_bring_up();
+	g.scenario_no_poll = true;
+	CHECK(station_up());
+	g.echo_us = 2000u;
+	for (unsigned i = 0; i < 20u; i++) {
+		CHECK(shell_answer_us(200000u, 1u) < 5000u);
+	}
+	station_passes(1u);
+	n = link_now().counters;
+	CHECK(n.tx_data == 20u && n.rx_data == 20u);
+	CHECK(n.irqs >= 20u && n.wakes_irq >= 20u && n.wakes_work == 20u);
+	CHECK(n.late == 0u && n.irq_held == 0u && n.data_dropped == 0u);
+	CHECK(log_count("frames found by the poll") == 0u);
+
+	/* more frames than the window: each goes out with the credit it waited for */
+	g_shell.queued = 11u;
+	CHECK(shell_answer_us(1000u, 12u) < 15000u);
+	CHECK(g_w.stats.credit_waits != 0u);
+
+	/* a frame that comes once the card was found quiet, before the thread sleeps */
+	g.echo_us = 0u;
+	g.push_at_arm = true;
+	CHECK(shell_answer_us(1000u, 1u) < 5000u);
+
+	/* a frame behind the answer to a command: its interrupt went with the answer's */
+	g.scenario_scan_timeout = true;
+	g.data_behind_answer = true;
+	CHECK(dtv_cyw43455_scan_request(&g_w) == 0);
+	CHECK(shell_answer_us(1000u, 1u) < 5000u);
+
+	/* a frame behind one that does not check: one interrupt for the two */
+	{
+		uint8_t bad[128] = {128u, 0, 0x34, 0x12}, f[DTV_CYW_BUF_RX];
+		uint32_t got = g_shell.got;
+
+		began = g.now;
+		queue_push(bad, sizeof(bad));
+		queue_push(f, data_frame(f, 0));
+		shell_pass();
+		CHECK(g_shell.got == got + 1u && g.now - began < 5000u);
+		CHECK(g_w.stats.bad_header == 1u);
+	}
+
+	/* more frames at once than the ring holds: none is dropped */
+	for (unsigned i = 0; i < 40u; i++) {
+		uint8_t f[DTV_CYW_BUF_RX];
+
+		queue_push(f, data_frame(f, i));
+	}
+	began = g_shell.got;
+	for (unsigned i = 0; i < 4u && g_shell.got - began < 40u; i++) {
+		shell_pass();
+	}
+	CHECK(g_shell.got - began == 40u && g_w.stats.data_dropped == 0u);
+
+	/* the level stays up after the drain (the chip asks us to stop sending): frames still come,
+	 * the thread rests between its looks, and the interrupt works again after */
+	g.int_status |= 1u << 4;
+	dat1_update();
+	began = g.now;
+	polls = g_w.stats.polls;
+	{
+		uint8_t f[DTV_CYW_BUF_RX];
+		uint32_t got = g_shell.got;
+
+		timed_push(g.now + 20000u, f, data_frame(f, 0));
+		while (g_shell.got == got && g.now - began < 1000000u) {
+			shell_pass();
+		}
+		CHECK(g_shell.got == got + 1u && g_shell.got_at - began < 25000u);
+	}
+	CHECK(g_w.stats.polls - polls < 40u && g_w.stats.irq_held != 0u);
+	g.int_status &= ~(1u << 4);
+	dat1_update();
+	g.echo_us = 2000u;
+	CHECK(shell_answer_us(200000u, 1u) < 5000u);
+	CHECK(shell_answer_us(200000u, 1u) < 5000u);
+
+	/* the end of the link says it in one line */
+	CHECK(dtv_cyw43455_leave(&g_w) == 0);
+	g.scenario_no_poll = false;
+	CHECK(station_until(DTV_CYW_LINK_IDLE, 5u));
+	CHECK(log_count("the link was up: ") == 1u);
+	CHECK(log_count("frames: 78 in, 36 out; power save 0") == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/* The interrupt is lost: the safety net alone.  A frame still leaves at once, its answer waits for
+ * one poll and not for two, and the counters and one line say why. */
+static void scenario_latency_poll(void)
+{
+	for (unsigned lost = 0; lost < 2u; lost++) {
+		uint64_t took;
+
+		station_bring_up();
+		CHECK(station_up());
+		if (lost != 0u) {
+			g.int_mask = 0u; /* the card does not say any more that a frame waits */
+		} else {
+			CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+			fake_reset();
+			core_init();
+			g.scenario_irq_refused = true; /* the kernel gives no line */
+			bring_up(NULL);
+			ap_init(k_pmk, k_ap_bssid, k_ap_ssid, sizeof(k_ap_ssid), g_w.bss[0].rsn_ie,
+				g_w.bss[0].rsn_ie_len);
+			CHECK(station_up());
+		}
+		g.echo_us = 2000u;
+		for (unsigned i = 0; i < 3u; i++) {
+			uint64_t at = g.now + 30000u;
+
+			took = shell_answer_us(30000u, 1u);
+			CHECK(g_shell.sent_at == at);
+			CHECK(took >= 5000u && took <= DTV_CYW_POLL_US + 1000u);
+		}
+		station_passes(1u);
+		CHECK(link_now().counters.late >= 3u && link_now().counters.wakes_work == 3u);
+		CHECK((log_count("frames found by the poll, not by the interrupt") != 0u) ==
+		      (lost != 0u));
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+}
+
+static void scenario_power_save(void)
+{
+	/* off before the first join, and still off once the link is up */
+	station_bring_up();
+	CHECK(g.pm == 0u && log_count("power save: 0 (the firmware had 2)") == 1u);
+	CHECK(station_up());
+	CHECK(log_count("power save: 0 (the firmware had 0)") == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	/* a firmware that turned it on again with the join */
+	station_bring_up();
+	g.pm = 1u;
+	CHECK(station_up());
+	station_passes(1u);
+	CHECK(g.pm == 0u && link_now().counters.power_save == 0 &&
+	      link_now().counters.power_save_found == 1);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	/* one that refuses the commands: said, and no obstacle */
+	fake_reset();
+	g.scenario_refuse_pm = true;
+	core_init();
+	bring_up(NULL);
+	CHECK(log_count("power save: -1 (the firmware had -1)") == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/* ---- macOS drives the station (managed) ------------------------------------------------------ */
+
+/* What ops->heard was given, copied as the shell does. */
+static struct heard_copy {
+	struct dtv_cyw43455_heard bss;
+	uint8_t ssid[DTV_CYW_SSID_MAX], ies[256];
+} g_heard[2u * F_BSS_MAX];
+static uint32_t g_heard_count;
+
+static void fake_heard(void *ctx, const struct dtv_cyw43455_heard *bss)
+{
+	struct heard_copy *h = &g_heard[g_heard_count % (2u * F_BSS_MAX)];
+
+	(void)ctx;
+	if (fake_held != 0u || fake_shared_held != 0u) {
+		strict("a network is given under a lock");
+	}
+	if (bss->ssid_len > sizeof(h->ssid) || bss->ies_len > sizeof(h->ies)) {
+		strict("a network with a name of %u bytes and %u of elements", bss->ssid_len,
+		       bss->ies_len);
+		return;
+	}
+	h->bss = *bss;
+	memcpy(h->ssid, bss->ssid, bss->ssid_len);
+	memcpy(h->ies, bss->ies, bss->ies_len);
+	g_heard_count++;
+}
+
+/* The core up for macOS, its table empty, the access point ready. */
+static void managed_bring_up(void)
+{
+	fake_reset();
+	core_init();
+	g_w.managed = true;
+	g.scan_lists = true;
+	fake_ops.heard = fake_heard;
+	g_heard_count = 0u;
+	CHECK(dtv_cyw43455_identify(&g_w) == DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_power(&g_w, true) == DTV_CYW43455_ENODEV);
+	CHECK(dtv_cyw43455_download(&g_w, NULL) == DTV_CYW43455_OK);
+	g.in_startup = false;
+	for (unsigned i = 0; i < 32u; i++) k_pmk[i] = (uint8_t)(i * 5u + 1u);
+	ap_init(k_pmk, k_ap_bssid, k_ap_ssid, sizeof(k_ap_ssid), rsnie, sizeof(rsnie));
+}
+
+/* Runs until the scan that was accepted ends: until then it is said to run and scans does not move,
+ * then both change at once, with the status. */
+static void scan_ends(uint32_t status, unsigned passes)
+{
+	struct dtv_cyw43455_link st = link_now();
+	uint32_t before = st.scans;
+
+	CHECK(st.scanning);
+	for (unsigned i = 0; i < passes && st.scans == before; i++) {
+		CHECK(st.scanning);
+		CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+		st = link_now();
+	}
+	CHECK(st.scans == before + 1u && !st.scanning && st.scan_status == status);
+	if (st.scan_status != status) printf("    the scan's status: %08x\n", st.scan_status);
+}
+
+/* The table filled by a scan of macOS's, then the link up. */
+static bool managed_up(void)
+{
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	scan_ends(0u, 50u);
+	return station_up();
+}
+
+static void scenario_macos_heard(void)
+{
+	static const uint8_t two[] = {48, 2, 1, 0, 221, 3, 1, 2, 3, 7, 6, 'F', 'R', ' ', 1, 13, 20};
+	struct dtv_cyw43455_link st;
+
+	/* nothing by itself, however long; what is shown from the start */
+	managed_bring_up();
+	st = link_now();
+	CHECK(st.radio_on && memcmp(st.address, k_mac, 6) == 0 && st.countries == 0u);
+	station_passes(700u);
+	st = link_now();
+	CHECK(g.escans_started == 0u && st.scans == 0u && !st.scanning && g_heard_count == 0u);
+	CHECK(st.radio_on && memcmp(st.address, k_mac, 6) == 0);
+
+	/* every field and every element of each record */
+	bss_put(1u, scan_bss[1] + 8, (const uint8_t *)"NNN", 3u, 0xe22au, 44u, -71, two, sizeof(two));
+	scan_bss[1][80] = (uint8_t)-97;
+	store_le16(scan_bss[1] + 124, 26u);
+	scan_bss[1][96] = 0x14u;
+	store_le16(scan_bss[1] + 14, 300u);
+	store_le16(scan_bss[1] + 16, 0x1511u);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	scan_ends(0u, 50u);
+	CHECK(g.escans_started == 1u && g.escan_count == 0u && g_heard_count == 3u);
+	for (uint32_t n = 0; n < 3u; n++) {
+		const struct heard_copy *h = &g_heard[n];
+		const uint8_t *b = scan_bss[n];
+
+		CHECK(memcmp(h->bss.bssid, b + 8, 6) == 0);
+		CHECK(h->bss.ssid_len == b[18] && memcmp(h->ssid, b + 19, b[18]) == 0);
+		CHECK(h->bss.chanspec == load_le16(b + 72) && h->bss.control_channel == b[88]);
+		CHECK(h->bss.rssi == (int16_t)load_le16(b + 78));
+		CHECK(h->bss.beacon_interval == load_le16(b + 14));
+		CHECK(h->bss.capability == load_le16(b + 16));
+		CHECK(h->bss.ies_len == load_le32(b + 120));
+		CHECK(memcmp(h->ies, b + 128, h->bss.ies_len) == 0);
+	}
+	CHECK(g_heard[1].bss.noise == -97 && g_heard[1].bss.snr == 26 && g_heard[1].bss.flags == 0x14u);
+	CHECK(g_heard[1].bss.ies_len == sizeof(two) && g_heard[1].bss.chanspec == 0xe22au);
+	CHECK(g_heard[0].bss.noise == 0 && g_heard[0].bss.flags == 0u);
+	CHECK(dtv_cyw43455_scan_table(&g_w, NULL, 0u) == 3u && !log_has("NNN"));
+
+	/* a record that does not check is not given: an element longer than the list */
+	scan_bss[1][129] = 200u;
+	g_heard_count = 0u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	scan_ends(0u, 50u);
+	CHECK(g_heard_count == 2u && g_w.stats.scan_invalid == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+static void scenario_macos_scan(void)
+{
+	static const uint16_t three[] = {0x1006u, 0xd02cu, 0x100bu};
+	static const uint16_t bad[] = {0x1000u, 0x100fu, 0xd021u, 0xd0c5u, 0x1806u, 0xe22au, 0x002cu, 0x5006u};
+	uint16_t many[DTV_CYW_SCAN_CHANNELS + 1u];
+	uint64_t began;
+
+	managed_bring_up();
+	/* what is no list of 20 MHz channels */
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		CHECK(dtv_cyw43455_scan_channels(&g_w, &bad[i], 1u) == DTV_CYW43455_EINVAL);
+	}
+	for (unsigned i = 0; i < DTV_CYW_SCAN_CHANNELS + 1u; i++) many[i] = (uint16_t)(0xd022u + i);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, many, DTV_CYW_SCAN_CHANNELS + 1u) == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 1u) == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_scan_channels(NULL, three, 3u) == DTV_CYW43455_EINVAL);
+	CHECK(!link_now().scanning);
+
+	/* three channels, in both forms of the request; one scan at a time, waiting or running */
+	for (unsigned v = 0; v < 2u; v++) {
+		g.scan_v1 = v != 0u;
+		g_w.scan_version_known = false; /* another firmware: it is asked once, not at each scan */
+		g.escan_step_us = 300000u;
+		g_heard_count = 0u;
+		CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+		CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == DTV_CYW43455_EBUSY);
+		CHECK(dtv_cyw43455_scan_request(&g_w) == DTV_CYW43455_EBUSY);
+		station_passes(2u);
+		CHECK(link_now().scanning && link_now().scans == 2u * v);
+		CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == DTV_CYW43455_EBUSY);
+		scan_ends(0u, 50u);
+		CHECK(g.escan_count == 3u && memcmp(g.escan_channels, three, sizeof(three)) == 0);
+		CHECK(g_heard_count == 3u && log_count("3 channels)") == 1u + v);
+		/* one channel: its network alone */
+		CHECK(dtv_cyw43455_scan_channels(&g_w, three + 1, 1u) == 0);
+		scan_ends(0u, 50u);
+		CHECK(g_heard_count == 4u && g_heard[3].bss.control_channel == 44u);
+		CHECK(log_count("refused scan_ver") == v);
+	}
+	g.scan_v1 = false;
+	g_w.scan_version_known = false;
+	g.escan_step_us = 0u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, many, DTV_CYW_SCAN_CHANNELS) == 0);
+	scan_ends(0u, 50u);
+	CHECK(g.escan_count == DTV_CYW_SCAN_CHANNELS && g.escan_channels[63] == many[63]);
+	/* the other way to ask gives an end too */
+	CHECK(dtv_cyw43455_scan_request(&g_w) == 0);
+	scan_ends(0u, 50u);
+
+	/* it ends whatever happens.  The firmware refuses it, refuses what comes before it, ends it
+	 * with an error, does not answer at all */
+	g.escan_refuse = 0xfffffff0u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+	scan_ends(0xfffffff0u, 3u);
+	g.iovar_refuse = 1u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+	scan_ends(0xfffffff3u, 3u);
+	g.escan_status = 11u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+	scan_ends(11u, 50u);
+	g.escan_status = 0u;
+	g.escan_mute = true;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+	scan_ends(0xffffffffu, 3u);
+	/* it starts it and never ends it: 6 s, then the firmware is told to stop, or it would refuse
+	 * the next; what it still had to say of it is not heard */
+	g.scenario_scan_timeout = true;
+	g_heard_count = 0u;
+	began = g.now;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+	scan_ends(0xffffffffu, 200u);
+	CHECK(g.now - began >= DTV_CYW_SCAN_US && g.now - began < DTV_CYW_SCAN_US + 400000u);
+	CHECK(g.escan_aborts == 1u && log_count("escan timed out") == 1u);
+	g.scenario_scan_timeout = false;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 1u) == 0);
+	scan_ends(0u, 50u);
+	CHECK(g_heard_count == 1u);
+	/* a leave takes its place before it began */
+	{
+		uint32_t started = g.escans_started, scans = link_now().scans;
+
+		CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+		CHECK(dtv_cyw43455_leave(&g_w) == 0);
+		CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == DTV_CYW43455_EBUSY);
+		scan_ends(DTV_CYW_EVENT_STATUS_ABORTED, 3u);
+		CHECK(link_now().leaves == 1u && g.escans_started == started);
+		station_passes(100u);
+		CHECK(link_now().scans == scans + 1u); /* once */
+	}
+	/* not while a network is being joined, nor under the keys */
+	g.ap_assoc_status = 0xffffffffu;
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == DTV_CYW43455_EBUSY);
+	station_passes(2u);
+	CHECK(link_now().state == DTV_CYW_LINK_JOINING);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == DTV_CYW43455_EBUSY);
+	g.ap_assoc_status = 0u;
+	g.ap_delay_m1 = true;
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_KEYS, 20u));
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == DTV_CYW43455_EBUSY);
+	CHECK(!link_now().scanning);
+	CHECK(dtv_cyw43455_leave(&g_w) == 0);
+	station_passes(2u);
+	/* the driver stops with a scan that waits */
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+	{
+		uint32_t scans = link_now().scans;
+
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+		CHECK(link_now().scans == scans + 1u && !link_now().scanning && !link_now().radio_on);
+		CHECK(link_now().scan_status == DTV_CYW_EVENT_STATUS_ABORTED);
+	}
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == DTV_CYW43455_ENODEV);
+
+	/* macOS does not drive the station: the same request has its end too, beside our own scans */
+	station_bring_up();
+	station_passes(1u); /* the end of our own is seen a pass later, as ever */
+	g.scan_lists = true;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+	scan_ends(0u, 50u);
+	CHECK(g.escan_count == 3u);
+	g.escan_refuse = 0xfffffff0u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, three, 3u) == 0);
+	scan_ends(0xfffffff0u, 3u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+static void scenario_macos_scan_linked(void)
+{
+	uint32_t scans, got;
+	uint64_t began;
+
+	managed_bring_up();
+	CHECK(managed_up());
+	scans = link_now().scans;
+	g.echo_us = 2000u;
+	/* eight seconds of it, as the radio comes home between two channels: more than a scan alone may
+	 * take.  Frames go and come all along, and the link's level is let alone (the fake's word). */
+	g.escan_step_us = 2000000u;
+	began = g.now;
+	got = g_shell.got;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	while (link_now().scans == scans && g.now - began < 12000000u) {
+		CHECK(link_now().scanning && link_now().state == DTV_CYW_LINK_UP);
+		CHECK(shell_answer_us(100000u, 1u) < 5000u);
+	}
+	CHECK(link_now().scans == scans + 1u && link_now().scan_status == 0u);
+	CHECK(g.now - began >= 8000000u && g.now - began < 8300000u && g_shell.got - got >= 70u);
+	/* one that has no end: ten seconds, and the link is not touched */
+	g.scenario_scan_timeout = true;
+	began = g.now;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	scan_ends(0xffffffffu, 300u);
+	CHECK(g.now - began >= DTV_CYW_SCAN_LINKED_US &&
+	      g.now - began < DTV_CYW_SCAN_LINKED_US + 400000u);
+	CHECK(shell_answer_us(100000u, 1u) < 5000u);
+	/* a leave under a scan, and the link lost under one: the scan still has its end */
+	g.scenario_scan_timeout = false;
+	g.escan_step_us = 100000u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	station_passes(2u);
+	CHECK(dtv_cyw43455_leave(&g_w) == 0);
+	scan_ends(0u, 50u);
+	CHECK(link_now().state == DTV_CYW_LINK_IDLE);
+	CHECK(station_up());
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	station_passes(2u);
+	ap_send_deauth();
+	scan_ends(0u, 50u);
+	CHECK(link_now().state == DTV_CYW_LINK_REFUSED && link_now().scans == scans + 4u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/* The access point that answers is another of the networks. */
+static void ap_move(const uint8_t bssid[6], uint16_t chanspec)
+{
+	memcpy(g.ap_bssid, bssid, 6);
+	g.ap_chanspec = chanspec;
+}
+
+static void scenario_macos_targets(void)
+{
+	static const uint8_t sae[] = {48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0xc0, 0};
+	static const uint8_t zeros[sizeof(g_w.join_targets)];
+	static const struct dtv_cyw43455_target near = {{0xd8, 0x3a, 0xdd, 0x22, 0x33, 0x40}, 6},
+						far = {{2, 0, 0, 0, 0, 1}, 0}, wpa3 = {{2, 0, 0, 0, 0, 2}, 36},
+						other = {{2, 0, 0, 0, 0, 3}, 6}, gone = {{2, 0, 0, 0, 0, 9}, 0};
+	struct dtv_cyw43455_target list[DTV_CYW_TARGET_MAX + 1u];
+	uint32_t joins;
+
+	managed_bring_up();
+	bss_put(3u, far.bssid, k_ap_ssid, sizeof(k_ap_ssid), 0xd095u, 149u, -80, rsnie, sizeof(rsnie));
+	bss_put(4u, wpa3.bssid, k_ap_ssid, sizeof(k_ap_ssid), 0xd024u, 36u, -30, sae, sizeof(sae));
+	bss_put(5u, other.bssid, (const uint8_t *)"MMMM", 4u, 0x1006u, 6u, -20, rsnie, sizeof(rsnie));
+	/* none is named: the strongest that we may join, as ever */
+	CHECK(managed_up());
+	CHECK(memcmp(link_now().bssid, near.bssid, 6) == 0);
+
+#define JOIN(...)                                                                                  \
+	dtv_cyw43455_join_targets(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk,                       \
+				  (const struct dtv_cyw43455_target[]){__VA_ARGS__},               \
+				  sizeof((const struct dtv_cyw43455_target[]){__VA_ARGS__}) /      \
+				      sizeof(struct dtv_cyw43455_target))
+	/* the first of the list, not the strongest; from one network straight to the next */
+	ap_move(far.bssid, 0xd095u);
+	CHECK(JOIN(far, near) == 0);
+	CHECK(station_until(DTV_CYW_LINK_UP, 50u));
+	CHECK(memcmp(link_now().bssid, far.bssid, 6) == 0 && link_now().channel == 149u);
+	/* past one that the table does not have, one of another name, one that is WPA3 only */
+	ap_move(near.bssid, 0x1006u);
+	CHECK(JOIN(gone, other, wpa3, near, far) == 0);
+	CHECK(station_until(DTV_CYW_LINK_UP, 50u));
+	CHECK(memcmp(link_now().bssid, near.bssid, 6) == 0 && link_now().rssi == -45);
+	/* none left: why the first that is there is refused, and nothing else is joined instead */
+	joins = link_now().joins;
+	CHECK(JOIN(gone, wpa3) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 5u) && link_now().refusal == DTV_CYW_REFUSED_WPA3);
+	CHECK(JOIN(gone, other) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 5u));
+	CHECK(link_now().refusal == DTV_CYW_REFUSED_NOT_FOUND);
+	CHECK(JOIN({{0xd8, 0x3a, 0xdd, 0x22, 0x33, 0x40}, 11}) == 0); /* it is on the channel 6 */
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 5u));
+	CHECK(link_now().refusal == DTV_CYW_REFUSED_NOT_FOUND && link_now().joins == joins);
+	check_out();
+	CHECK(memcmp(g_w.join_targets, zeros, sizeof(zeros)) == 0);
+	CHECK(memcmp(g_w.request_targets, zeros, sizeof(zeros)) == 0 && !log_has("MMMM"));
+	/* and the list does not outlive its join */
+	CHECK(station_up());
+#undef JOIN
+
+	/* a join asked during a scan waits for its end */
+	g.escan_step_us = 500000u;
+	joins = g.ap_join_cmds;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	station_passes(1u);
+	for (unsigned i = 0; i < DTV_CYW_TARGET_MAX + 1u; i++) list[i] = near;
+	CHECK(dtv_cyw43455_join_targets(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk, list,
+					DTV_CYW_TARGET_MAX) == 0);
+	while (link_now().scanning) {
+		CHECK(g.ap_join_cmds == joins && link_now().state == DTV_CYW_LINK_JOINING);
+		CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+	}
+	CHECK(station_until(DTV_CYW_LINK_UP, 50u) && g.ap_join_cmds == joins + 1u);
+
+	CHECK(dtv_cyw43455_join_targets(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk, list,
+					DTV_CYW_TARGET_MAX + 1u) == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_join_targets(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk, NULL, 1u) ==
+	      DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+static void ap_send_end(uint32_t type, uint32_t reason)
+{
+	uint8_t frame[DTV_CYW_BUF_RX];
+
+	queue_push(frame, ap_event_frame(frame, type, 0u, reason, 0u));
+	g.ap_associated = false;
+	g.ap_handshake_done = false;
+}
+
+static void scenario_macos_link_lost(void)
+{
+	static const struct {
+		uint32_t type, reason;
+		uint16_t want;
+		bool deauth;
+	} t[] = {
+		{DTV_CYW_EVENT_DEAUTH_IND, 7u, 7u, true},
+		{DTV_CYW_EVENT_DEAUTH, 3u, 3u, true},
+		{DTV_CYW_EVENT_DISASSOC_IND, 8u, 8u, false},
+		{DTV_CYW_EVENT_LINK, 1u, 0u, false}, /* the beacons lost: no 802.11 reason */
+	};
+	struct dtv_cyw43455_link st;
+
+	managed_bring_up();
+	for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+		CHECK(i == 0u ? managed_up() : station_up());
+		st = link_now();
+		CHECK(st.end_reason == 0u && !st.end_deauth); /* the join forgot the one before */
+		ap_send_end(t[i].type, t[i].reason);
+		ap_send_end(DTV_CYW_EVENT_LINK, 2u); /* what comes after the end says nothing more */
+		CHECK(station_until(DTV_CYW_LINK_REFUSED, 5u));
+		station_passes(200u); /* 20 s: longer than the three tries take when they are ours */
+		st = link_now();
+		CHECK(st.state == DTV_CYW_LINK_REFUSED && st.refusal == DTV_CYW_REFUSED_DEAUTH);
+		CHECK(st.end_reason == t[i].want && st.end_deauth == t[i].deauth);
+		CHECK(st.rejoins == 0u && st.joins == i + 1u && g.ap_join_cmds == i + 1u);
+		CHECK(g.escans_started == 1u);
+		check_out();
+	}
+	/* a join that finds nothing forgets it too */
+	ap_send_end(DTV_CYW_EVENT_DEAUTH_IND, 7u);
+	CHECK(station_up());
+	ap_send_deauth();
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 5u) && link_now().end_reason == 7u);
+	CHECK(dtv_cyw43455_join(&g_w, (const uint8_t *)"XY", 2u, k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 5u));
+	st = link_now();
+	CHECK(st.refusal == DTV_CYW_REFUSED_NOT_FOUND && st.end_reason == 0u && !st.end_deauth);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	/* the core on its own joins again, as ever, and says the reason meanwhile */
+	station_bring_up();
+	CHECK(station_up());
+	ap_send_deauth();
+	CHECK(station_until(DTV_CYW_LINK_WAITING, 5u) && link_now().end_reason == 7u);
+	CHECK(station_until(DTV_CYW_LINK_UP, 100u) && link_now().end_reason == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/* The radio is off, for the firmware and for who looks; nothing is accepted but its return. */
+static void check_radio_off(void)
+{
+	static const uint16_t one = 0x1006u;
+	uint32_t cmds = g.escans_started + g.ap_join_cmds;
+
+	CHECK(!link_now().radio_on && !link_now().scanning);
+	CHECK(link_now().state == DTV_CYW_LINK_IDLE && link_now().refusal == DTV_CYW_REFUSED_NONE);
+	CHECK(g.radio_off && g.mpc == 1u);
+	check_out();
+	CHECK(dtv_cyw43455_scan_channels(&g_w, &one, 1u) == DTV_CYW43455_ENODEV);
+	CHECK(dtv_cyw43455_scan_request(&g_w) == DTV_CYW43455_ENODEV);
+	CHECK(dtv_cyw43455_scan_start(&g_w) == DTV_CYW43455_ENODEV);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == DTV_CYW43455_ENODEV);
+	station_passes(400u);
+	CHECK(g.escans_started + g.ap_join_cmds == cmds && !link_now().radio_on);
+}
+
+/* On again: in one pass, as the bring-up left it, and what is asked with it is carried out. */
+static void radio_returns(void)
+{
+	uint32_t ups = g.ups, sets = g.country_sets;
+	char country[2] = {g_w.country[0], g_w.country[1]};
+
+	CHECK(dtv_cyw43455_power(&g_w, true) == 0);
+	CHECK(!link_now().radio_on);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+	CHECK(link_now().radio_on && !g.radio_off && g.radio_value == DTV_CYW_WLC_RADIO_ON);
+	CHECK(g.mpc == 0u && g.pm == 0u && g.ups > ups && g.country_sets == sets);
+	CHECK((g.event_msgs[69u / 8u] & (1u << (69u % 8u))) != 0u);
+	CHECK(memcmp(country, g_w.country, 2) == 0);
+	scan_ends(0u, 50u);
+	CHECK(station_up());
+}
+
+/* Another thread, while the core's is in the command that switches the radio off. */
+static void on_again_and_join(void)
+{
+	CHECK(dtv_cyw43455_power(&g_w, true) == 0);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+}
+
+static void on_again_and_scan(void)
+{
+	CHECK(dtv_cyw43455_power(&g_w, true) == 0);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+}
+
+static void scenario_macos_radio(void)
+{
+	uint32_t scans, heard;
+
+	managed_bring_up();
+	CHECK(managed_up());
+	/* off in a network: out of it first; twice changes nothing more */
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == DTV_CYW43455_ENODEV);
+	CHECK(link_now().radio_on && link_now().state == DTV_CYW_LINK_UP); /* not yet */
+	station_passes(1u);
+	CHECK(g.ap_disassoc == 1u && link_now().leaves == 0u && link_now().rssi_now == 0);
+	check_radio_off();
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	CHECK(dtv_cyw43455_leave(&g_w) == 0);
+	station_passes(1u);
+	CHECK(link_now().leaves == 1u);
+	check_radio_off();
+	radio_returns();
+
+	/* off, then on before the thread looked: the last word counts, and the link stays */
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0 && dtv_cyw43455_power(&g_w, true) == 0);
+	station_passes(3u);
+	CHECK(link_now().state == DTV_CYW_LINK_UP && link_now().radio_on && g.ap_disassoc == 1u);
+
+	/* asked on again while it goes off, and a join or a scan behind it: they wait for it */
+	g.on_radio_off = on_again_and_join;
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	station_passes(1u);
+	CHECK(!link_now().radio_on && link_now().state == DTV_CYW_LINK_JOINING);
+	CHECK(station_until(DTV_CYW_LINK_UP, 50u) && link_now().radio_on && g.ap_disassoc == 2u);
+	g.on_radio_off = on_again_and_scan;
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	station_passes(1u);
+	CHECK(!link_now().radio_on);
+	scan_ends(0u, 50u);
+	CHECK(link_now().radio_on && station_up());
+
+	/* off during a scan, in a network then in none: it ends, once, and is not heard any more */
+	for (unsigned i = 0; i < 2u; i++) {
+		g.escan_step_us = 500000u;
+		CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+		station_passes(8u);
+		scans = link_now().scans;
+		heard = g_heard_count;
+		CHECK(link_now().scanning && dtv_cyw43455_power(&g_w, false) == 0);
+		scan_ends(DTV_CYW_EVENT_STATUS_ABORTED, 1u);
+		check_radio_off();
+		CHECK(link_now().scans == scans + 1u && g.escan_aborts == i + 1u);
+		CHECK(g_heard_count == heard);
+		g.escan_step_us = 0u;
+		radio_returns();
+		if (i == 0u) {
+			CHECK(dtv_cyw43455_leave(&g_w) == 0);
+			station_passes(2u);
+		}
+	}
+	/* with a scan that waits its turn, with a join that waits for the end of a scan */
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	scan_ends(DTV_CYW_EVENT_STATUS_ABORTED, 1u);
+	check_radio_off();
+	radio_returns();
+	g.escan_step_us = 500000u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	station_passes(1u);
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	scan_ends(DTV_CYW_EVENT_STATUS_ABORTED, 1u);
+	check_radio_off();
+	g.escan_step_us = 0u;
+	radio_returns();
+	/* during a join, then under the keys */
+	for (unsigned i = 0; i < 2u; i++) {
+		g.ap_assoc_status = i == 0u ? 0xffffffffu : 0u;
+		g.ap_delay_m1 = true;
+		CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+		CHECK(station_until(i == 0u ? DTV_CYW_LINK_JOINING : DTV_CYW_LINK_KEYS, 5u));
+		station_passes(2u);
+		CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+		station_passes(1u);
+		check_radio_off();
+		g.ap_assoc_status = 0u;
+		g.ap_delay_m1 = false;
+		radio_returns();
+	}
+	/* a firmware that does not take the switch: mpc and the interface decide */
+	g.radio_refuse = true;
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	station_passes(1u);
+	CHECK(!link_now().radio_on && g.mpc == 1u && link_now().state == DTV_CYW_LINK_IDLE);
+	CHECK(dtv_cyw43455_power(&g_w, true) == 0);
+	station_passes(1u);
+	CHECK(link_now().radio_on && g.mpc == 0u);
+	g.radio_refuse = false;
+	/* one whose interface does not come up: still off, and what was accepted with it ends */
+	for (unsigned i = 0; i < 2u; i++) {
+		CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+		station_passes(1u);
+		CHECK(dtv_cyw43455_power(&g_w, true) == 0);
+		g.iovar_refuse = 1u;
+		if (i == 0u) {
+			CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+			scan_ends(DTV_CYW_EVENT_STATUS_ABORTED, 1u);
+		} else {
+			CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+			station_passes(1u);
+			CHECK(link_now().state == DTV_CYW_LINK_REFUSED &&
+			      link_now().refusal == DTV_CYW_REFUSED_FIRMWARE);
+		}
+		CHECK(!link_now().radio_on);
+		CHECK(dtv_cyw43455_scan_request(&g_w) == DTV_CYW43455_ENODEV);
+		radio_returns();
+	}
+	/* stopped with the radio off */
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	station_passes(1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_power(&g_w, true) == DTV_CYW43455_ENODEV);
+	CHECK(dtv_cyw43455_power(NULL, true) == DTV_CYW43455_EINVAL);
+
+	/* the core on its own does not scan either while it is off, and does again after */
+	station_bring_up();
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	station_passes(1u);
+	check_radio_off();
+	scans = g.escans_started;
+	CHECK(dtv_cyw43455_power(&g_w, true) == 0);
+	station_passes(3u);
+	CHECK(g.escans_started == scans + 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+static void scenario_macos_country_address(void)
+{
+	static const uint8_t mine[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, second[6] = {0x06, 1, 2, 3, 4, 5};
+	static const uint8_t many[6] = {0x03, 0x11, 0x22, 0x33, 0x44, 0x55}, none[6];
+	static const uint8_t fr[12] = {'F', 'R', 0, 0, 0xff, 0xff, 0xff, 0xff, 'F', 'R', 0, 0};
+	uint8_t list[DTV_CYW_CONTROL_PAYLOAD_MAX + 64u], answer[12];
+	uint32_t length = 0, info = 0;
+	const uint8_t *element;
+
+	managed_bring_up();
+	/* ---- the country */
+	CHECK(dtv_cyw43455_country(&g_w, "fr") == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_country(&g_w, "F") == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_country(&g_w, NULL) == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_country(&g_w, "US") == 0 && dtv_cyw43455_country(&g_w, "FR") == 0);
+	CHECK(link_now().countries == 0u);
+	station_passes(1u);
+	CHECK(link_now().countries == 1u && g.country_sets == 1u); /* the last asked, alone */
+	CHECK(memcmp(g.country, fr, 12) == 0);
+	CHECK(dtv_cyw43455_read_country(&g_w, answer) == 0 && memcmp(answer, fr, 12) == 0);
+	station_passes(20u);
+	CHECK(g.country_sets == 1u);
+	/* refused with the revision -1: 0 is tried; refused with both: the one in use is kept */
+	g.country_refuse = 1u;
+	CHECK(dtv_cyw43455_country(&g_w, "GP") == 0);
+	station_passes(1u);
+	CHECK(link_now().countries == 2u && g.country[0] == 'G' && load_le32(g.country + 4) == 0u);
+	g.country_refuse = 2u;
+	CHECK(dtv_cyw43455_country(&g_w, "US") == 0);
+	station_passes(2u);
+	CHECK(link_now().countries == 2u && g.country_refuse == 0u && g_w.country[0] == 'G');
+	CHECK(log_count("country US refused") == 1u);
+	/* not under a scan (the fake's word), at its end; not while a network is being joined; but in
+	 * one */
+	g.escan_step_us = 200000u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	station_passes(1u);
+	CHECK(dtv_cyw43455_country(&g_w, "DE") == 0 && dtv_cyw43455_address(&g_w, second) == 0);
+	station_passes(3u);
+	CHECK(link_now().countries == 2u && g.address_sets == 0u);
+	scan_ends(0u, 50u);
+	CHECK(link_now().countries == 3u && memcmp(link_now().address, second, 6) == 0);
+	g.escan_step_us = 0u;
+	g.ap_delay_m1 = true;
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_KEYS, 20u));
+	CHECK(dtv_cyw43455_country(&g_w, "FR") == 0);
+	station_passes(5u);
+	CHECK(link_now().countries == 3u);
+	ap_send_m1(g.cur_mac);
+	CHECK(station_until(DTV_CYW_LINK_UP, 50u));
+	station_passes(2u);
+	CHECK(link_now().countries == 4u && link_now().state == DTV_CYW_LINK_UP);
+	g.ap_delay_m1 = false;
+
+	/* ---- the address: the handshake is this one's (the fake refuses any other in M2 and M4, and
+	 * its keys come from it) */
+	CHECK(dtv_cyw43455_address(&g_w, many) == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_address(&g_w, none) == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_address(&g_w, NULL) == DTV_CYW43455_EINVAL);
+	/* it waits for the end of the link; with a join that follows, it is that join's */
+	CHECK(dtv_cyw43455_address(&g_w, mine) == 0);
+	station_passes(30u);
+	CHECK(g.address_sets == 1u && memcmp(link_now().address, second, 6) == 0);
+	CHECK(station_up());
+	CHECK(g.address_sets == 2u && memcmp(g.cur_mac, mine, 6) == 0);
+	CHECK(memcmp(link_now().address, mine, 6) == 0 && memcmp(g.ap_last_m2 + 6, mine, 6) == 0);
+	/* a scan asked with a new one goes out under it */
+	CHECK(dtv_cyw43455_leave(&g_w) == 0);
+	station_passes(2u);
+	CHECK(dtv_cyw43455_address(&g_w, second) == 0);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	scan_ends(0u, 50u);
+	CHECK(memcmp(g.escan_mac, second, 6) == 0);
+	/* refused: the one in use stays, in the handshake too; the same again is not a change */
+	g.address_refuse = true;
+	CHECK(dtv_cyw43455_address(&g_w, mine) == 0);
+	station_passes(1u);
+	CHECK(memcmp(link_now().address, second, 6) == 0);
+	CHECK(station_up() && memcmp(g.ap_last_m2 + 6, second, 6) == 0);
+	g.address_refuse = false;
+	CHECK(dtv_cyw43455_leave(&g_w) == 0 && dtv_cyw43455_address(&g_w, second) == 0);
+	station_passes(3u);
+	CHECK(g.address_sets == 3u);
+	/* the card's own again */
+	CHECK(dtv_cyw43455_address(&g_w, k_mac) == 0);
+	CHECK(station_up());
+	CHECK(memcmp(link_now().address, k_mac, 6) == 0 && memcmp(g.ap_last_m2 + 6, k_mac, 6) == 0);
+	CHECK(!log_has("02:11:22") && !log_has("06:01:02"));
+
+	/* ---- what the firmware says of its channels */
+	CHECK(dtv_cyw43455_read_chanspecs(&g_w, list, sizeof(list), &length) == 0 && length == 16u);
+	CHECK(load_le32(list) == 3u && load_le32(list + 12) == 0xe22au);
+	CHECK(dtv_cyw43455_read_chanspecs(&g_w, list, 8u, &length) == 0 && length == 8u);
+	CHECK(dtv_cyw43455_read_chanspecs(&g_w, list, 3u, &length) == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_read_chanspecs(&g_w, NULL, 8u, &length) == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_read_channel_info(&g_w, 0xd02cu, &info) == 0 && info == 0x0bu);
+	CHECK(dtv_cyw43455_read_channel_info(&g_w, 0x1006u, &info) == 0 && info == 0x03u);
+	element = dtv_cyw43455_rsn_element(&length);
+	CHECK(length == g.ap_wpaie_len && memcmp(element, g.ap_wpaie, length) == 0);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_read_chanspecs(&g_w, list, sizeof(list), &length) == DTV_CYW43455_ENODEV);
+	CHECK(dtv_cyw43455_read_country(&g_w, answer) == DTV_CYW43455_ENODEV);
+	CHECK(dtv_cyw43455_read_channel_info(&g_w, 0x1006u, &info) == DTV_CYW43455_ENODEV);
+	CHECK(dtv_cyw43455_country(&g_w, "FR") == DTV_CYW43455_ENODEV);
+	CHECK(dtv_cyw43455_address(&g_w, mine) == DTV_CYW43455_ENODEV);
+}
+
+static bool levels_are(int16_t rssi, int16_t noise, uint32_t rate, uint32_t nrate, uint16_t chanspec)
+{
+	struct dtv_cyw43455_link st = link_now();
+
+	return st.rssi_now == rssi && st.noise_now == noise && st.rate_mbps == rate &&
+	       st.nrate == nrate && st.chanspec_now == chanspec;
+}
+
+static void levels_set(void)
+{
+	static const uint32_t words[5] = {(uint32_t)-52, (uint32_t)-91, 1733u, 0xc2420009u, 0xe22au};
+
+	memcpy(g.level, words, sizeof(words));
+}
+
+/* That long of the shell's loop; with a frame of the peer's every 10 ms, or none. */
+static void shell_run_us(uint64_t us, bool frames)
+{
+	uint64_t end = g.now + us;
+
+	while (g.now < end) {
+		if (frames) {
+			uint8_t f[DTV_CYW_BUF_RX];
+
+			timed_push(g.now + 10000u, f, data_frame(f, 0));
+		}
+		shell_pass();
+	}
+}
+
+static void scenario_macos_levels(void)
+{
+	uint32_t before[5], pushed;
+
+	managed_bring_up();
+	levels_set();
+	CHECK(managed_up());
+	/* at once, then every 5 s: one a pass (the fake's word) */
+	station_passes(6u);
+	CHECK(levels_are(-52, -91, 867u, 0xc2420009u, 0xe22au));
+	memcpy(before, g.level_reads, sizeof(before));
+	shell_run_us(100000000u, false);
+	for (unsigned i = 0; i < 5u; i++) {
+		CHECK(g.level_reads[i] - before[i] >= 18u && g.level_reads[i] - before[i] <= 20u);
+	}
+	g.level[0] = (uint32_t)-60;
+	shell_run_us(5300000u, false);
+	CHECK(levels_are(-60, -91, 867u, 0xc2420009u, 0xe22au));
+	/* what is no level, no rate */
+	g.level[0] = 5u;
+	g.level[1] = (uint32_t)-300;
+	g.level[2] = 0xffffffffu;
+	shell_run_us(5300000u, false);
+	CHECK(levels_are(0, 0, 0u, 0xc2420009u, 0xe22au));
+	levels_set();
+	/* refused, one then all: 0, the others as they are, the link up, and the log not filled */
+	g.level_refuse = 1u << 3;
+	shell_run_us(5300000u, false);
+	CHECK(levels_are(-52, -91, 867u, 0u, 0xe22au));
+	g.level_refuse = 0x1fu;
+	shell_run_us(60000000u, false);
+	CHECK(levels_are(0, 0, 0u, 0u, 0u) && link_now().state == DTV_CYW_LINK_UP);
+	CHECK(log_count("the firmware refused") <= 4u);
+	g.level_refuse = 0u;
+	shell_run_us(5300000u, false);
+	CHECK(levels_are(-52, -91, 867u, 0xc2420009u, 0xe22au));
+	/* no answer at all: a third of a second lost each time, not more, and the link stays (the
+	 * frames bring the credits that the answers do not) */
+	g.level_mute = true;
+	memcpy(before, g.level_reads, sizeof(before));
+	shell_run_us(50000000u, true);
+	CHECK(g.level_reads[0] - before[0] >= 6u && g.level_reads[0] - before[0] <= 10u);
+	CHECK(g.level_reads[1] - before[1] <= 1u);
+	CHECK(levels_are(0, 0, 0u, 0u, 0u) && link_now().state == DTV_CYW_LINK_UP);
+	g.level_mute = false;
+	shell_run_us(10500000u, false);
+	CHECK(levels_are(-52, -91, 867u, 0xc2420009u, 0xe22au));
+
+	/* a busy link: more frames wait than the ring holds, and none is lost for a level */
+	memcpy(before, g.level_reads, sizeof(before));
+	pushed = g_w.stats.rx_data;
+	shell_run_us(15000000u, false);
+	for (unsigned i = 0; i < 600u; i++) {
+		for (unsigned k = 0; k < (i % 6u == 0u ? 45u : 0u); k++) {
+			uint8_t f[DTV_CYW_BUF_RX];
+
+			queue_push(f, data_frame(f, k));
+		}
+		shell_pass();
+	}
+	CHECK(g_w.stats.data_dropped == 0u && g_w.stats.rx_data == pushed + 4500u);
+	CHECK(g.level_reads[4] - before[4] >= 5u);
+	/* one that never leaves half the ring free: read all the same, after 15 s and not before */
+	shell_run_us(10000000u, false);
+	while (g_w.levels_step != 0u || g_w.levels_next_us < g.now + 4500000u) station_passes(1u);
+	for (unsigned k = 0; k < 10u; k++) {
+		uint8_t f[DTV_CYW_BUF_RX];
+
+		queue_push(f, data_frame(f, k));
+	}
+	memcpy(before, g.level_reads, sizeof(before));
+	station_passes(140u); /* nobody takes them */
+	CHECK(g.level_reads[0] == before[0]);
+	station_passes(20u);
+	CHECK(g.level_reads[4] - before[4] == 1u && g_w.stats.data_dropped == 0u);
+
+	/* the end of the link: none of it is left */
+	ap_send_deauth();
+	CHECK(station_until(DTV_CYW_LINK_REFUSED, 5u));
+	CHECK(levels_are(0, 0, 0u, 0u, 0u));
+	station_passes(50u); /* nor asked for (the fake's word) */
+	/* the firmware halts, and says so to such a command: the pass ends with it, as it does
+	 * otherwise */
+	CHECK(station_up());
+	g.scenario_halt = true;
+	{
+		int rc = DTV_CYW43455_OK;
+
+		for (unsigned i = 0; i < 20u && rc == DTV_CYW43455_OK; i++) {
+			rc = dtv_cyw43455_service(&g_w);
+		}
+		CHECK(rc == DTV_CYW43455_EIO && g_w.stats.firmware_halt == 1u);
+	}
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* the core on its own asks for none */
+	station_bring_up();
+	levels_set();
+	CHECK(station_up());
+	station_passes(50u);
+	CHECK(levels_are(0, 0, 0u, 0u, 0u) && g.level_reads[0] == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/* Where a network is in the table, or -1. */
+static int table_has(const uint8_t bssid[6])
+{
+	static struct dtv_cyw43455_bss table[DTV_CYW_BSS_MAX];
+	uint32_t count = dtv_cyw43455_scan_table(&g_w, table, DTV_CYW_BSS_MAX);
+
+	CHECK(count <= DTV_CYW_BSS_MAX);
+	for (uint32_t i = 0; i < count; i++) {
+		if (memcmp(table[i].bssid, bssid, 6) == 0) return (int)i;
+	}
+	return -1;
+}
+
+static void crowd_put(uint32_t n, uint8_t id)
+{
+	const uint8_t bssid[6] = {0x02, 0xaa, 0, 0, 0, id};
+
+	bss_put(n, bssid, (const uint8_t *)"MMMM", 4u, 0x1001u, 1u, -60, rsnie, sizeof(rsnie));
+}
+
+static void scenario_macos_table_full(void)
+{
+	uint8_t id[6] = {0x02, 0xaa, 0, 0, 0, 0};
+
+	managed_bring_up();
+	g_w.quiet = true;
+	/* the access point first, then 63 others: full */
+	for (uint32_t n = 1; n < DTV_CYW_BSS_MAX; n++) crowd_put(n, (uint8_t)n);
+	CHECK(managed_up());
+	CHECK(g_w.bss_count == DTV_CYW_BSS_MAX && g_heard_count == DTV_CYW_BSS_MAX);
+	/* all heard again but the access point, the longest unheard now, and the numbers 5 and 9 */
+	scan_bss[0][88] = scan_bss[5][88] = scan_bss[9][88] = 13u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, (const uint16_t[]){0x1001u}, 1u) == 0);
+	scan_ends(0u, 50u);
+	/* two new ones take the places of 5 and 9, never that of the network in use */
+	scan_bss_count = 0u;
+	crowd_put(0u, 100u);
+	crowd_put(1u, 101u);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	scan_ends(0u, 50u);
+	for (unsigned n = 1; n < 102u; n++) {
+		bool there = (n < DTV_CYW_BSS_MAX && n != 5u && n != 9u) || n >= 100u;
+
+		id[5] = (uint8_t)n;
+		CHECK((table_has(id) >= 0) == there);
+	}
+	CHECK(table_has(k_ap_bssid) == 0 && g_w.bss_count == DTV_CYW_BSS_MAX);
+	CHECK(g_w.stats.scan_invalid == 0u);
+	/* out of it, its place is one like the others: it is the next to go */
+	CHECK(dtv_cyw43455_leave(&g_w) == 0);
+	station_passes(2u);
+	scan_bss_count = 0u;
+	crowd_put(0u, 102u);
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	scan_ends(0u, 50u);
+	id[5] = 102u;
+	CHECK(table_has(k_ap_bssid) == -1 && table_has(id) == 0);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* the core on its own refuses the 65th, as ever; who listens hears it */
+	fake_reset();
+	core_init();
+	g_w.quiet = true;
+	fake_ops.heard = fake_heard;
+	g_heard_count = 0u;
+	for (uint32_t n = 0; n < DTV_CYW_BSS_MAX + 1u; n++) crowd_put(n, (uint8_t)n);
+	bring_up(NULL);
+	id[5] = DTV_CYW_BSS_MAX;
+	CHECK(g_w.bss_count == DTV_CYW_BSS_MAX && g_w.stats.scan_invalid == 1u && table_has(id) == -1);
+	CHECK(g_heard_count == DTV_CYW_BSS_MAX + 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/* ---- Networks that hide their names --------------------------------------------------------------- */
+
+static struct dtv_cyw43455_name name_of(const char *text)
+{
+	struct dtv_cyw43455_name name = {.len = (uint8_t)strlen(text)};
+
+	memcpy(name.bytes, text, name.len);
+	return name;
+}
+
+/* The last network that ops->heard gave with that address. */
+static const struct heard_copy *heard_last(const uint8_t bssid[6])
+{
+	for (uint32_t i = g_heard_count; i-- != 0u;) {
+		if (memcmp(g_heard[i].bss.bssid, bssid, 6) == 0) return &g_heard[i];
+	}
+	return NULL;
+}
+
+static void scenario_macos_names(void)
+{
+	/* a passive scan of everything, in both forms, byte for byte as it always was */
+	static const uint8_t v1[72] = {1, 0, 0, 0, 1, 0, 7, 0, [44] = 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 1,
+				       0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				       0xff, 0xff, 0xff, 0xff};
+	static const uint8_t v2[80] = {2, 0, 0, 0, 1, 0, 7, 0, 2, 0, 72, 0, [48] = 0xff, 0xff, 0xff, 0xff, 0xff,
+				       0xff, 2, 0, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				       0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+	static const struct scan_what everything = {NULL, 0u, NULL, 0u};
+	static const uint16_t three[] = {0x1006u, 0xd02cu, 0x100bu};
+	static const uint8_t zeros[DTV_CYW_SSID_MAX], secret[] = {'S', 'E', 'C', 'R', 'E', 'T'};
+	static const uint8_t none[sizeof(g_w.request_names)];
+	static const struct dtv_cyw43455_target target = {{0xd8, 0x3a, 0xdd, 0x22, 0x33, 0x40}, 6};
+	struct dtv_cyw43455_name names[DTV_CYW_SCAN_NAMES + 1u];
+	uint8_t request[ESCAN_BYTES_MAX];
+	uint32_t length = 99u;
+
+	CHECK(escan_pack(request, false, 1u, 7u, &everything) == 72u && memcmp(request, v1, 72) == 0);
+	CHECK(escan_pack(request, true, 1u, 7u, &everything) == 80u && memcmp(request, v2, 80) == 0);
+
+	/* the access point hides its name: nothing in the beacon's place for it, then zeros there */
+	for (unsigned z = 0; z < 2u; z++) {
+		managed_bring_up();
+		memcpy(g.ap_ssid, secret, sizeof(secret));
+		g.ap_ssid_len = sizeof(secret);
+		scan_hides[0] = name_of("SECRET");
+		bss_put(0u, k_ap_bssid, zeros, z == 0u ? 0u : sizeof(secret), 0x1006u, 6u, -45, rsnie,
+			sizeof(rsnie));
+		/* a scan that names nobody listens, and hears a network without a name */
+		CHECK(dtv_cyw43455_scan_names(&g_w, three, 3u, NULL, 0u) == 0);
+		scan_ends(0u, 50u);
+		CHECK(g.escan_type == DTV_CYW_ESCAN_PASSIVE && g.escan_name_count == 0u);
+		CHECK(heard_last(k_ap_bssid)->bss.ssid_len == (z == 0u ? 0u : sizeof(secret)));
+		CHECK(z == 0u || heard_last(k_ap_bssid)->ssid[0] == 0u);
+		/* asked for by its name, in both forms of the request, it says it; its beacon of the
+		 * same scan, which comes after, does not take it back */
+		for (unsigned v = 0; v < 2u; v++) {
+			g.scan_v1 = v != 0u;
+			g_w.scan_version_known = false;
+			names[0] = name_of("other");
+			names[1] = name_of("SECRET");
+			names[2] = name_of("");
+			CHECK(dtv_cyw43455_scan_names(&g_w, three, v == 0u ? 3u : 2u, names, 3u) == 0);
+			memset(names, 0xee, sizeof(names)); /* they were copied */
+			scan_ends(0u, 50u);
+			CHECK(g.escan_name_count == 3u && g.escan_count == (v == 0u ? 3u : 2u));
+			CHECK(g.escan_names[0].len == 5u && g.escan_names[2].len == 0u);
+			CHECK(memcmp(g.escan_channels, three, 4) == 0);
+			CHECK(heard_last(k_ap_bssid)->bss.ssid_len == sizeof(secret));
+			CHECK(memcmp(heard_last(k_ap_bssid)->ssid, secret, sizeof(secret)) == 0);
+			CHECK(memcmp(g_w.request_names, none, sizeof(none)) == 0);
+		}
+		g.scan_v1 = false;
+		g_w.scan_version_known = false;
+		/* a later scan that only listens forgets it: macOS joins the access point that it chose,
+		 * and the join says the name */
+		CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+		scan_ends(0u, 50u);
+		CHECK(heard_last(k_ap_bssid)->bss.ssid_len == (z == 0u ? 0u : sizeof(secret)));
+		CHECK(z == 0u || heard_last(k_ap_bssid)->ssid[0] == 0u);
+		(void)dtv_cyw43455_network_name(&g_w, &length);
+		CHECK(length == 0u);
+		CHECK(dtv_cyw43455_join_targets(&g_w, secret, sizeof(secret), k_pmk, &target, 1u) == 0);
+		CHECK(station_until(DTV_CYW_LINK_UP, 50u));
+		CHECK(load_le32(g.ap_last_join_req) == sizeof(secret));
+		CHECK(memcmp(g.ap_last_join_req + 4, secret, sizeof(secret)) == 0);
+		CHECK(memcmp(dtv_cyw43455_network_name(&g_w, &length), secret, sizeof(secret)) == 0);
+		CHECK(length == sizeof(secret));
+		/* without an access point that macOS chose, no network without a name is taken for it */
+		CHECK(dtv_cyw43455_join(&g_w, secret, sizeof(secret), k_pmk) == 0);
+		CHECK(station_until(DTV_CYW_LINK_REFUSED, 5u));
+		CHECK(link_now().refusal == DTV_CYW_REFUSED_NOT_FOUND);
+		(void)dtv_cyw43455_network_name(&g_w, &length);
+		CHECK(length == 0u);
+		check_out();
+		CHECK(!log_has("SECRET") && !log_has("other"));
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+
+	/* the longest request there is: 64 channels and ten names of 32 bytes */
+	managed_bring_up();
+	{
+		uint16_t many[DTV_CYW_SCAN_CHANNELS];
+
+		for (unsigned i = 0; i < DTV_CYW_SCAN_CHANNELS; i++) many[i] = (uint16_t)(0xd022u + i);
+		for (unsigned i = 0; i < DTV_CYW_SCAN_NAMES + 1u; i++) {
+			names[i].len = DTV_CYW_SSID_MAX;
+			memset(names[i].bytes, 'a' + (int)i, DTV_CYW_SSID_MAX);
+		}
+		CHECK(dtv_cyw43455_scan_names(&g_w, many, DTV_CYW_SCAN_CHANNELS, names,
+					      DTV_CYW_SCAN_NAMES) == 0);
+		scan_ends(0u, 50u);
+		CHECK(g.escan_count == DTV_CYW_SCAN_CHANNELS && g.escan_channels[63] == many[63]);
+		CHECK(g.escan_name_count == DTV_CYW_SCAN_NAMES);
+		CHECK(memcmp(g.escan_names, names, sizeof(g.escan_names)) == 0);
+	}
+	/* one that waits and is given up leaves no name behind */
+	CHECK(dtv_cyw43455_scan_names(&g_w, NULL, 0u, names, 1u) == 0);
+	CHECK(dtv_cyw43455_leave(&g_w) == 0);
+	CHECK(memcmp(g_w.request_names, none, sizeof(none)) == 0);
+	scan_ends(DTV_CYW_EVENT_STATUS_ABORTED, 3u);
+	/* arguments */
+	CHECK(dtv_cyw43455_scan_names(&g_w, NULL, 0u, names, DTV_CYW_SCAN_NAMES + 1u) ==
+	      DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_scan_names(&g_w, NULL, 0u, NULL, 1u) == DTV_CYW43455_EINVAL);
+	names[1].len = DTV_CYW_SSID_MAX + 1u;
+	CHECK(dtv_cyw43455_scan_names(&g_w, NULL, 0u, names, 2u) == DTV_CYW43455_EINVAL);
+	CHECK(dtv_cyw43455_scan_names(NULL, NULL, 0u, names, 1u) == DTV_CYW43455_EINVAL);
+	CHECK(!link_now().scanning);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/* ---- The card stops, and is started again -------------------------------------------------------- */
+
+/* Runs until a pass says that the card is gone; answers in how many. */
+static unsigned card_stops(unsigned passes)
+{
+	unsigned n = 0;
+
+	while (n < passes) {
+		n++;
+		if (dtv_cyw43455_service(&g_w) != DTV_CYW43455_OK) break;
+	}
+	CHECK(g_w.gone && !g_w.associated && !g_w.scan_pending);
+	return n;
+}
+
+/* The same words as the shell's: the pass failed, the card is started again. */
+static void card_again(void)
+{
+	uint32_t ups = g.power_ups, halts = g_w.stats.firmware_halt;
+	uint64_t began = g.now;
+
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_OK);
+	CHECK(g.power_ups == ups + 1u && g.firmware_up && !g_w.gone);
+	/* off for 50 ms, then the 150 ms that the chip takes; and the handler is not registered again */
+	CHECK(g.now - began >= 200000u && g.now - began < 2000000u);
+	CHECK(fake_irq_armed == 1u && g_w.dat1_available);
+	/* all that the firmware must be told again */
+	CHECK(g.clm_bytes_seen == F_CLM_BYTES && g.retry_srl == 15u && g.retry_lrl == 15u);
+	CHECK(g.pm == 0u && g.mpc == 0u && g_w.stats.firmware_halt == halts);
+	CHECK((g.event_msgs[69u / 8u] & (1u << (69u % 8u))) != 0u);
+}
+
+static void scenario_card_stops(void)
+{
+	uint8_t frame[60] = {[12] = 0x08};
+	struct dtv_cyw43455_link st;
+
+	/* not asked for when the card runs, nor before it does */
+	fake_reset();
+	core_init();
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_EINVAL);
+	station_bring_up();
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_EINVAL);
+
+	/* in a network, twice: the firmware halts, then no command is answered.  The port closes, the
+	 * link is lost and said to be, and once the card runs the network is joined again by itself */
+	CHECK(station_up());
+	for (unsigned i = 0; i < 2u; i++) {
+		if (i == 0u) {
+			firmware_halts();
+		} else {
+			g.selected = false;
+		}
+		CHECK(card_stops(3u) == 1u);
+		st = link_now();
+		CHECK(st.state == DTV_CYW_LINK_WAITING && st.refusal == DTV_CYW_REFUSED_CARD);
+		CHECK(dtv_cyw43455_send_data(&g_w, frame, sizeof(frame)) == DTV_CYW43455_EBUSY);
+		CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_EIO); /* it is remembered */
+		card_again();
+		CHECK(station_until(DTV_CYW_LINK_UP, 100u));
+		CHECK(link_now().rejoins == i + 1u && g_w.restarts == i + 1u);
+		/* the interrupt works: no frame waits for the poll */
+		g.scenario_no_poll = true;
+		g.echo_us = 2000u;
+		CHECK(shell_answer_us(200000u, 1u) < 5000u && shell_answer_us(200000u, 1u) < 5000u);
+		g.scenario_no_poll = false;
+		g.echo_us = 0u;
+	}
+	CHECK(log_count("firmware halted") == 1u && log_count("the card runs again") == 2u);
+	/* a third time in a row, and not a fourth: the driver stops, and nothing is left behind */
+	firmware_halts();
+	(void)card_stops(3u);
+	card_again();
+	CHECK(station_until(DTV_CYW_LINK_UP, 100u));
+	firmware_halts();
+	(void)card_stops(3u);
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_EBUSY);
+	CHECK(log_count("the card stopped again after 3 restarts: it stays off") == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	CHECK(link_now().state == DTV_CYW_LINK_IDLE && !link_now().radio_on && !g.wl_on);
+	g.ap_joined = false; /* the network went with the power */
+	memset(g.key_set, 0, sizeof(g.key_set));
+	check_out();
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_EINVAL);
+
+	/* one that ran for a minute has its three restarts again */
+	station_bring_up();
+	for (unsigned i = 0; i < 5u; i++) {
+		firmware_halts();
+		(void)card_stops(3u);
+		CHECK(link_now().state == DTV_CYW_LINK_IDLE); /* in no network: none was lost */
+		card_again();
+		CHECK(g_w.restarts == 1u);
+		station_passes(DTV_CYW_RESTART_STEADY_US / DTV_CYW_POLL_US + 20u);
+	}
+	CHECK(station_up());
+	/* a card that does not come back: the step that failed is said, and the driver stops */
+	g.scenario_dead = g.dead_for_good = true;
+	(void)card_stops(3u);
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) != DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	CHECK(!g.wl_on && link_now().state == DTV_CYW_LINK_IDLE);
+	g.ap_joined = false;
+	memset(g.key_set, 0, sizeof(g.key_set));
+	check_out();
+
+	/* a firmware that halts while it is started again, wherever that is */
+	for (uint32_t n = 1u; n <= 12u; n++) {
+		station_bring_up();
+		firmware_halts();
+		(void)card_stops(3u);
+		g.halt_in = n;
+		CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_EIO);
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK && !g.wl_on);
+	}
+}
+
+/* What macOS asks of a card in a while: a scan with a name, a country, an address, a join, the level,
+ * the radio off and on.  Each step waits for its end, or for the card to stop. */
+static bool macos_does(unsigned step)
+{
+	static const uint8_t mine[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+	struct dtv_cyw43455_name name = name_of("MMMM");
+
+	switch (step) {
+	case 0:
+		return dtv_cyw43455_scan_names(&g_w, NULL, 0u, &name, 1u) == 0;
+	case 1:
+		return dtv_cyw43455_country(&g_w, "FR") == 0 && dtv_cyw43455_address(&g_w, mine) == 0;
+	case 2:
+		return dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0;
+	case 3:
+		return dtv_cyw43455_power(&g_w, false) == 0;
+	default:
+		return dtv_cyw43455_power(&g_w, true) == 0;
+	}
+}
+
+static void scenario_macos_card_stops(void)
+{
+	static const uint8_t mine[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+	struct dtv_cyw43455_link st;
+	uint32_t halted = 0, scans;
+
+	/* in a network and under a scan, with a country and an address of macOS's: both end, once and at
+	 * once, and what macOS chose is there again; it joins, not the core */
+	managed_bring_up();
+	levels_set();
+	CHECK(macos_does(1u));
+	CHECK(managed_up());
+	station_passes(8u);
+	CHECK(link_now().rssi_now == -52 && link_now().countries == 1u);
+	g.escan_step_us = 500000u;
+	CHECK(dtv_cyw43455_scan_channels(&g_w, NULL, 0u) == 0);
+	station_passes(2u);
+	scans = link_now().scans;
+	firmware_halts();
+	CHECK(card_stops(3u) == 1u);
+	st = link_now();
+	CHECK(st.state == DTV_CYW_LINK_REFUSED && st.refusal == DTV_CYW_REFUSED_CARD);
+	CHECK(st.scans == scans + 1u && !st.scanning && st.scan_status == 0xffffffffu);
+	CHECK(st.rssi_now == 0 && st.end_reason == 0u);
+	card_again();
+	CHECK(memcmp(g.cur_mac, k_mac, 6) == 0 && g.country[0] == 0u);
+	g.escan_step_us = 0u;
+	station_passes(1u);
+	CHECK(memcmp(g.cur_mac, mine, 6) == 0 && memcmp(link_now().address, mine, 6) == 0);
+	CHECK(g.country[0] == 'F' && link_now().countries == 2u);
+	station_passes(300u);
+	CHECK(link_now().state == DTV_CYW_LINK_REFUSED && link_now().joins == 1u);
+	CHECK(link_now().scans == scans + 1u);
+	CHECK(managed_up());
+	/* what macOS chooses while the card is away counts, not what was before; the radio too */
+	g.scenario_dead = true;
+	(void)card_stops(3u);
+	CHECK(dtv_cyw43455_country(&g_w, "GP") == 0 && dtv_cyw43455_address(&g_w, k_mac) == 0);
+	CHECK(dtv_cyw43455_power(&g_w, false) == 0);
+	card_again();
+	station_passes(1u);
+	CHECK(!link_now().radio_on && g.radio_off && g.country[0] == 'G');
+	CHECK(memcmp(g.cur_mac, k_mac, 6) == 0);
+	CHECK(dtv_cyw43455_power(&g_w, true) == 0);
+	station_passes(1u);
+	CHECK(managed_up());
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* what waits in the slot ends too: a scan, a join */
+	for (unsigned i = 0; i < 2u; i++) {
+		managed_bring_up();
+		station_passes(1u);
+		CHECK(macos_does(i == 0u ? 0u : 2u));
+		firmware_halts();
+		CHECK(card_stops(3u) == 1u);
+		st = link_now();
+		CHECK(!st.scanning && st.scans == (i == 0u ? 1u : 0u));
+		CHECK(st.state == (i == 0u ? DTV_CYW_LINK_IDLE : DTV_CYW_LINK_REFUSED));
+		CHECK(st.refusal == (i == 0u ? DTV_CYW_REFUSED_NONE : DTV_CYW_REFUSED_CARD));
+		check_out();
+		card_again();
+		CHECK(managed_up());
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+
+	/* the firmware halts at any of the commands of all that: the pass that asked it ends, nothing
+	 * more is asked of it (the fake's word), and the card does all it is asked after */
+	for (uint32_t n = 1u;; n++) {
+		bool stopped = false;
+
+		managed_bring_up();
+		levels_set();
+		g_w.quiet = true;
+		g.halt_in = n;
+		for (unsigned step = 0; step < 6u && !stopped; step++) {
+			CHECK(macos_does(step == 5u ? 2u : step));
+			for (unsigned i = 0; i < 30u && !stopped; i++) {
+				stopped = dtv_cyw43455_service(&g_w) != DTV_CYW43455_OK;
+			}
+		}
+		if (!stopped) {
+			CHECK(g.halt_in != 0u);
+			CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+			break; /* it did all of it with fewer commands */
+		}
+		halted++;
+		CHECK(g_w.gone && g_w.stats.firmware_halt == 1u);
+		st = link_now();
+		CHECK(!st.scanning && st.state != DTV_CYW_LINK_UP && st.state != DTV_CYW_LINK_JOINING &&
+		      st.state != DTV_CYW_LINK_KEYS && st.state != DTV_CYW_LINK_WAITING);
+		card_again();
+		CHECK(dtv_cyw43455_power(&g_w, true) == 0);
+		station_passes(3u);
+		CHECK(managed_up());
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+		check_out();
+	}
+	CHECK(halted > 50u);
+}
+
+/* What macOS may ask, in any order: each scan accepted ends once, and nothing that the fake refuses
+ * is sent.  Answers whether a scan was accepted. */
+static bool macos_asks(uint32_t draw)
+{
+	static const uint8_t mine[2][6] = {{2, 1, 1, 1, 1, 1}, {2, 2, 2, 2, 2, 2}};
+	static const struct dtv_cyw43455_target target = {{0xd8, 0x3a, 0xdd, 0x22, 0x33, 0x40}, 6};
+	static const uint16_t two[2] = {0x1006u, 0xd02cu};
+	static const struct dtv_cyw43455_name name = {4u, "MMMM"};
+
+	switch (draw % 16u) {
+	case 0: case 1:
+		return dtv_cyw43455_scan_channels(&g_w, two, draw % 3u) == 0;
+	case 2:
+		return dtv_cyw43455_scan_names(&g_w, two, draw % 3u, &name, 1u) == 0;
+	case 3:
+		return dtv_cyw43455_scan_request(&g_w) == 0;
+	case 4: case 5: case 6:
+		(void)dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk);
+		return false;
+	case 7:
+		(void)dtv_cyw43455_join_targets(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk, &target, 1u);
+		return false;
+	case 8: case 9:
+		(void)dtv_cyw43455_leave(&g_w);
+		return false;
+	case 10:
+		(void)dtv_cyw43455_power(&g_w, false);
+		return false;
+	case 11: case 12:
+		(void)dtv_cyw43455_power(&g_w, true);
+		return false;
+	case 13:
+		(void)dtv_cyw43455_country(&g_w, (draw & 16u) != 0u ? "FR" : "GP");
+		return false;
+	default:
+		(void)dtv_cyw43455_address(&g_w, mine[(draw >> 4) & 1u]);
+		return false;
+	}
+}
+
+static uint32_t draw_next(uint32_t *seed)
+{
+	*seed = *seed * 1103515245u + 12345u;
+	return *seed >> 8;
+}
+
+/* After any of it, the station still does what it is asked. */
+static void check_still_good(void)
+{
+	g.escan_step_us = 0u;
+	g.escan_refuse = 0u;
+	g.scenario_scan_timeout = false;
+	g.iovar_refuse = 0u;
+	CHECK(dtv_cyw43455_power(&g_w, true) == 0 && dtv_cyw43455_leave(&g_w) == 0);
+	for (unsigned i = 0; i < 200u && (link_now().scanning || i < 3u); i++) station_passes(1u);
+	CHECK(link_now().radio_on && link_now().state == DTV_CYW_LINK_IDLE);
+	CHECK(managed_up());
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	check_out();
+}
+
+static void scenario_macos_any_order(void)
+{
+	for (uint32_t run = 0; run < 12u; run++) {
+		uint32_t seed = run * 7919u + 1u, accepted = 0, restarts = 0;
+
+		managed_bring_up();
+		g_w.quiet = true;
+		levels_set();
+		g.ap_expect_mic_refusal = true; /* a handshake cut short may leave an M1 behind */
+		for (unsigned i = 0; i < 1500u; i++) {
+			struct dtv_cyw43455_link st;
+			uint32_t draw = draw_next(&seed);
+
+			g.escan_step_us = (draw % 5u) * 70000u;
+			g.scenario_scan_timeout = draw % 41u == 0u;
+			if (draw % 37u == 0u) g.escan_refuse = 0xfffffff0u;
+			if (draw % 53u == 0u) g.iovar_refuse = 1u;
+			if (draw % 29u == 0u && g.ap_associated) ap_send_deauth();
+			/* one run of two on a card that stops now and then, at any command or at none */
+			if (run % 2u != 0u && draw % 101u == 0u) g.halt_in = 1u + draw % 13u;
+			if (run % 2u != 0u && draw % 211u == 0u) firmware_halts();
+			if (draw % 4u == 0u) accepted += macos_asks(draw_next(&seed)) ? 1u : 0u;
+			if (dtv_cyw43455_service(&g_w) != DTV_CYW43455_OK) {
+				CHECK(run % 2u != 0u && !g_w.associated);
+				g.halt_in = g.iovar_refuse = 0u; /* the bring-up is not refused */
+				g_w.restarts = 0u;		 /* as many as it takes */
+				CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_OK);
+				restarts++;
+			}
+			st = link_now();
+			CHECK(accepted - st.scans <= 1u && st.scanning == (accepted != st.scans));
+			CHECK(st.radio_on == !g.radio_off && memcmp(st.address, g.cur_mac, 6) == 0);
+			CHECK(st.state != DTV_CYW_LINK_UP || g_w.associated);
+			CHECK(st.rejoins == 0u);
+		}
+		CHECK(accepted > 20u && link_now().joins > 5u);
+		CHECK(run % 2u == 0u ? restarts == 0u : restarts > 10u);
+		g.halt_in = 0u;
+		check_still_good();
+	}
+}
+
+/* The same from another thread, as the shell does: it sees each scan that it asked for end, once. */
+static uint32_t macos_scans;
+static bool macos_torn;
+
+static void *macos_thread(void *arg)
+{
+	uint32_t seed = 4242u, accepted = 0;
+
+	(void)arg;
+	while (!__atomic_load_n(&others_stop, __ATOMIC_RELAXED)) {
+		struct dtv_cyw43455_link st;
+
+		(void)dtv_cyw43455_link_state(&g_w, &st);
+		if (accepted - st.scans > 1u || st.scanning != (accepted != st.scans)) {
+			__atomic_store_n(&macos_torn, true, __ATOMIC_RELAXED);
+		}
+		accepted += macos_asks(draw_next(&seed)) ? 1u : 0u;
+		__atomic_store_n(&macos_scans, accepted, __ATOMIC_RELAXED);
+		usleep(50);
+	}
+	return NULL;
+}
+
+static void scenario_macos_threads(void)
+{
+	pthread_t t;
+
+	managed_bring_up();
+	g_w.quiet = true;
+	levels_set();
+	g.ap_expect_mic_refusal = true;
+	g.escan_step_us = 20000u;
+	__atomic_store_n(&others_stop, false, __ATOMIC_RELAXED);
+	__atomic_store_n(&macos_scans, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&macos_torn, false, __ATOMIC_RELAXED);
+	CHECK(pthread_create(&t, NULL, macos_thread, NULL) == 0);
+	for (unsigned round = 0; round < 40u; round++) {
+		station_passes(2000u);
+		if (link_now().joins > 5u && link_now().scans > 10u) break;
+	}
+	__atomic_store_n(&others_stop, true, __ATOMIC_RELAXED);
+	pthread_join(t, NULL);
+	CHECK(!__atomic_load_n(&macos_torn, __ATOMIC_RELAXED));
+	CHECK(link_now().joins > 5u && link_now().scans > 10u);
+	g.escan_step_us = 0u;
+	CHECK(dtv_cyw43455_power(&g_w, true) == 0 && dtv_cyw43455_leave(&g_w) == 0);
+	for (unsigned i = 0; i < 200u && (link_now().scanning || i < 3u); i++) station_passes(1u);
+	CHECK(link_now().scans == __atomic_load_n(&macos_scans, __ATOMIC_RELAXED));
+	check_still_good();
+}
+
 int main(void)
 {
 	printf("== identify: the host, the pins, the card and the chip\n");
@@ -4413,6 +6677,8 @@ int main(void)
 	scenario_scan_quiet();
 	printf("== the data path: twenty frames out, three in\n");
 	scenario_data_path();
+	printf("== a frame goes to the card in one transfer\n");
+	scenario_one_transfer();
 	printf("== a glommed superframe\n");
 	scenario_glom();
 	printf("== a truncated frame\n");
@@ -4455,6 +6721,40 @@ int main(void)
 	scenario_key_delay();
 	printf("== the station: failed join retried up to 3 tries in 6 s, never after handshake\n");
 	scenario_join_retry();
+	printf("== the data path answers without the safety net\n");
+	scenario_latency();
+	printf("== the interrupt is lost: one poll, not two, and it is said\n");
+	scenario_latency_poll();
+	printf("== the firmware's power save is turned off\n");
+	scenario_power_save();
+	printf("== macOS: every network heard whole, and nothing by itself\n");
+	scenario_macos_heard();
+	printf("== macOS: a scan of chosen channels, and its one end whatever happens\n");
+	scenario_macos_scan();
+	printf("== macOS: a scan in a network, with traffic\n");
+	scenario_macos_scan_linked();
+	printf("== macOS: the access points asked for, in their order\n");
+	scenario_macos_targets();
+	printf("== macOS: a link lost is not joined again, and says why\n");
+	scenario_macos_link_lost();
+	printf("== macOS: the radio off in any state, and on again\n");
+	scenario_macos_radio();
+	printf("== macOS: the country, a private address, the channels\n");
+	scenario_macos_country_address();
+	printf("== macOS: the level and the rate, every 5 s\n");
+	scenario_macos_levels();
+	printf("== macOS: a full table keeps the network in use\n");
+	scenario_macos_table_full();
+	printf("== macOS: networks that hide their names\n");
+	scenario_macos_names();
+	printf("== the card stops, and is started again\n");
+	scenario_card_stops();
+	printf("== macOS: the card stops at any command, and is started again\n");
+	scenario_macos_card_stops();
+	printf("== macOS: requests in any order\n");
+	scenario_macos_any_order();
+	printf("== macOS: requests from another thread\n");
+	scenario_macos_threads();
 	free(g.bp);
 	free(g.tcm);
 	printf("%u checks, %u failed\n", checks, failures);

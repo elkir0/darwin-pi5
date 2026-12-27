@@ -47,6 +47,10 @@ full Metal object graph (`DtvMetalBuffer`, `DtvMetalTexture`, `DtvMetalSampler`,
   for and written into `visibilityResultBuffer` when the pass ends (before any following blit,
   dispatch or pass), and `WindowServer` or an older `libdtv-air.dylib` without the query symbols
   ignores the call at no cost.
+- A pass whose descriptor has the private `openGLModeEnabled`, as all of macOS's OpenGL have, is
+  clipped from z = -w to w and not from 0 (`rwa_draw.opengl_clip`): OpenGL leaves clip z as the
+  program computed it and gives its viewport the depths 0.5 to 1. Measured on an M4: the pass's flag
+  decides, the pipeline descriptor's of the same name changes nothing. `tests/test_metal_opengl.py`.
 
 ## Heaps
 

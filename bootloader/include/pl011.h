@@ -26,8 +26,17 @@
 
 #define PL011_UARTCLK 9216000u
 #define PL011_MAX_BAUD (PL011_UARTCLK / 16u)
+#define PL011_BAUD 115200u
 
-void pl011_init(uintptr_t base);
+/*
+ * Reads of FR that a wait for the transmitter lasts at the most. A character
+ * takes 87 us at 115200, fewer than a thousand reads: after a million of them
+ * the UART transmits nothing.
+ */
+#define PL011_POLLS 1000000u
+
+/* 1 when the firmware had left the UART without a divisor and it was set here. */
+int pl011_init(uintptr_t base);
 void pl011_set_baud(uintptr_t base, uint32_t uartclk, uint32_t baud);
 void pl011_putc(uintptr_t base, char c);
 void pl011_put_hex(uintptr_t base, uintptr_t value);

@@ -1,0 +1,51 @@
+From bfed912cbc4c9cb014672fa30b7d20f420dc461f Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 26 Dec 2026 22:25:21 -0400
+Subject: [PATCH] iokit: the GPU sends its frames to the buffers of two
+ displays (BCM2712, macOS route)
+
+The V3D's service maps the buffers of the display's once for good, three of them, and keeps the last
+four surfaces it was given.  A second display has three buffers of its own, and its surfaces would
+throw out those of the first at each frame: six buffers and eight surfaces now.
+---
+ iokit/Kernel/arm/dtv_v3d_hw.h     | 4 ++--
+ iokit/Kernel/arm/dtv_v3d_kernel.h | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/iokit/Kernel/arm/dtv_v3d_hw.h b/iokit/Kernel/arm/dtv_v3d_hw.h
+index 71836f7..94491f9 100644
+--- a/iokit/Kernel/arm/dtv_v3d_hw.h
++++ b/iokit/Kernel/arm/dtv_v3d_hw.h
+@@ -357,14 +357,14 @@ extern "C" {
+  * least recently found thrown out when the table is full.  Project Malum keeps its display
+  * buffers the same way, one slot for each (malum-kext/v3d_display_mapping.hpp:8-31, MIT).
+  */
+-#define DTV_V3D_PRESENT_SOURCES     4u
++#define DTV_V3D_PRESENT_SOURCES     8u /* the surfaces of two displays */
+ /*
+  * The buffers of the display's that are destinations of the presents, mapped once for good
+  * and never unmapped while the service lives (DtvV3D.cpp).  The same number as
+  * dtv_v3d_kernel.h gives the drivers that send frames to them: DtvV3D.cpp includes both
+  * headers, so a difference between the two does not compile.
+  */
+-#define DTV_V3D_PRESENT_TARGETS     3u
++#define DTV_V3D_PRESENT_TARGETS     6u /* three buffers for each of two displays */
+ /*
+  * The BO handles of all the clients together, 0 excluded (DtvV3D.cpp's table).  The desktop
+  * of macOS 27 alone holds 824 at once (icons and WindowServer, m27-hw-35), so 1,024 left no
+diff --git a/iokit/Kernel/arm/dtv_v3d_kernel.h b/iokit/Kernel/arm/dtv_v3d_kernel.h
+index bf6bde7..7cb8df3 100644
+--- a/iokit/Kernel/arm/dtv_v3d_kernel.h
++++ b/iokit/Kernel/arm/dtv_v3d_kernel.h
+@@ -55,7 +55,7 @@ int dtv_v3d_present(IOMemoryDescriptor *src, uint64_t offset, uint32_t stride,
+  * dtv_v3d_present_to().  DTV_V3D_PRESENT_BESIDE is a flag of dtv_v3d_present_to(): the
+  * GPU's jobs run beside the copy instead of after it.
+  */
+-#define DTV_V3D_PRESENT_TARGETS 3u
++#define DTV_V3D_PRESENT_TARGETS 6u /* three buffers for each of two displays */
+ #define DTV_V3D_PRESENT_BESIDE  1u  /* flag: the GPU's jobs run beside the copy */
+ 
+ /*
+-- 
+2.52.0
+

@@ -524,17 +524,17 @@ PI5 = Board(
     gic_compatible="arm,gic-400",
     # Example only: the Pi 5 DTS does not give the ARM generic timer frequency.
     timebase_hz=54_000_000,
-    # Not what the trees say.  The firmware's tree and Linux's give `uart10:
-    # serial@7d001000` the SPI 121 (`interrupts = <0 0x79 4>`), and on the board of
-    # the bench the line of the console answers at 120: taken there when characters
-    # arrive, its pending state gone when the UART masks its interrupt, and nothing
-    # at 121 (docs/facts.md, "The interrupt of the console UART on the board").
+    # The line of the D0 chip.  The base tree gives `uart10: serial@7d001000` the SPI
+    # 121 (`interrupts = <0 0x79 4>`), the C0's, and overlays/bcm2712d0.dtbo makes it
+    # 120, where the board of the bench answers: taken there when characters arrive,
+    # its pending state gone when the UART masks its interrupt, and nothing at 121
+    # (docs/facts.md, "The interrupt of the console UART on the board").  On a Pi 5
+    # rev 1.0, a C1, it would not come: the kernel's poll, every 16 ms, reads the console.
     uart_spi=120,
     # The firmware's tree: `mmc@fff000`, `interrupts = <0 273 4>`, whose second
     # region is `cfg` (docs/facts.md, "microSD controller").  273 is what the trees
-    # say.  For the console the trees say one more than the board answers
-    # (uart_spi above, docs/open-questions.md, Q54): the first boot from the card
-    # reads the line of the driver on the UART to learn whether it is the same here.
+    # say, for both chips: the overlay of the D0, which moves the console's line
+    # (uart_spi above), leaves this one alone.
     # Below the window of the console: the controller is at 0x10_00fff000 and the
     # base of the window at 0x10_7c000000 (docs/hardware/pi5.md).  The offsets are
     # -0x7b001000 and -0x7b000c00, written as the 64-bit words they are.

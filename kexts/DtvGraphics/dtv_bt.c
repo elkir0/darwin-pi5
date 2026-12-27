@@ -15,6 +15,9 @@
  * GPIO and pin-controller words are changed under the lock the Wi-Fi driver shares; a break of the
  * stream is followed down to the parser of the caller; the waits bounded twice.
  *
+ * What a port that opens and closes leaves of a packet, on both sides of the wire, is after Pectin,
+ * commit 9339450 (MIT): a packet that began is finished, or read to its end and dropped.
+ *
  * Linux (GPL-2.0) was read for how the hardware behaves and never copied.
  */
 
@@ -250,9 +253,13 @@ lsr_count(struct dtv_bt *b, bool *overrun)
 	return value;
 }
 
-/* One byte out, when the transmit FIFO is empty: at most timeout_us, by the clock and by polls. */
+/*
+ * One byte out, when the transmit FIFO is empty: at most timeout_us, by the clock and by polls.
+ * Only the first byte of a command heeds an abort: the chip would take the next command for the
+ * bytes missing from one that was cut.
+ */
 static int
-tx_byte(struct dtv_bt *b, uint8_t byte, uint32_t timeout_us)
+tx_byte(struct dtv_bt *b, uint8_t byte, uint32_t timeout_us, bool first)
 {
 	uint64_t start = now_us(b);
 	uint32_t polls = timeout_us / DTV_BT_STEP_US + 1u;
@@ -264,7 +271,7 @@ tx_byte(struct dtv_bt *b, uint8_t byte, uint32_t timeout_us)
 			b->stats.tx_bytes++;
 			return DTV_BT_OK;
 		}
-		if (b->aborted != 0u) {
+		if (first && b->aborted != 0u) {
 			return DTV_BT_EINTR;
 		}
 		if (i >= polls || now_us(b) - start >= timeout_us) {
@@ -299,6 +306,38 @@ rx_byte(struct dtv_bt *b, uint8_t *out, uint32_t timeout_us)
 			return DTV_BT_ETIMEDOUT;
 		}
 		delay_us(b, now_us(b) - start < DTV_BT_RX_FIRST_US ? DTV_BT_STEP_US : 1000u);
+	}
+}
+
+/*
+ * Reads away what the chip had left to send when the port was closed.  RTS stopped it at any byte,
+ * the rest comes as soon as the FIFO is read, and taken for a new packet it hides the answer to the
+ * reset that follows: a 0x04 in it reads as an event of up to 255 bytes (P/9339450).  Ends when the
+ * line is silent; a chip that never is goes on to the reset all the same.
+ */
+static void
+drain_rx(struct dtv_bt *b)
+{
+	uint64_t start = now_us(b), last = start;
+	uint32_t polls = DTV_BT_DRAIN_US / DTV_BT_STEP_US + 1u, before = b->stats.rx_stale;
+	bool overrun;
+
+	for (uint32_t i = 0; i < polls && b->aborted == 0u; i++) {
+		for (uint32_t n = 0;
+		    n < DTV_BT_FIFO_MAX && (lsr_count(b, &overrun) & DTV_BT_LSR_DATA) != 0u; n++) {
+			(void)rd32(b, b->uart, DTV_BT_UART_DR);
+			b->stats.rx_bytes++;
+			b->stats.rx_stale++;
+			last = now_us(b);
+		}
+		if (now_us(b) - last >= DTV_BT_SILENT_US || now_us(b) - start >= DTV_BT_DRAIN_US) {
+			break;
+		}
+		delay_us(b, DTV_BT_STEP_US);
+	}
+	if (b->stats.rx_stale != before) {
+		logv(b, "%u bytes of the chip's for the last client read away before the open",
+		    b->stats.rx_stale - before);
 	}
 }
 
@@ -400,13 +439,13 @@ hci_command(struct dtv_bt *b, uint16_t opcode, const uint8_t *params, uint8_t pl
 	int rc;
 
 	for (uint32_t i = 0; i < 4u; i++) {
-		rc = tx_byte(b, header[i], left_us(b, deadline));
+		rc = tx_byte(b, header[i], left_us(b, deadline), i == 0u);
 		if (rc != DTV_BT_OK) {
 			return rc;
 		}
 	}
 	for (uint32_t i = 0; i < plen; i++) {
-		rc = tx_byte(b, params[i], left_us(b, deadline));
+		rc = tx_byte(b, params[i], left_us(b, deadline), false);
 		if (rc != DTV_BT_OK) {
 			return rc;
 		}
@@ -802,6 +841,30 @@ h4_step(struct dtv_bt_h4 *h, uint8_t byte)
 	return h->left == 0u ? DTV_BT_H4_END : DTV_BT_H4_INSIDE;
 }
 
+/* A command has the shape of an SCO packet: three bytes of header, the last one its length. */
+bool
+dtv_bt_follow(struct dtv_bt_h4 *h, uint8_t byte)
+{
+	bool command = h->type == 0u && h->left == 0u && byte == DTV_BT_H4_COMMAND;
+
+	(void)h4_step(h, command ? (uint8_t)DTV_BT_H4_SCO : byte);
+	return h->type == 0u && h->left == 0u;
+}
+
+uint32_t
+dtv_bt_rest(const struct dtv_bt_h4 *h, const uint8_t *ring, uint32_t size, uint32_t head, uint32_t n)
+{
+	struct dtv_bt_h4 at = *h;
+	bool between = at.type == 0u && at.left == 0u;
+	uint32_t rest = 0u;
+
+	while (!between && rest < n) {
+		between = dtv_bt_follow(&at, ring[(head + rest) & (size - 1u)]);
+		rest++;
+	}
+	return rest;
+}
+
 /* ---- The rings and the FIFOs: under ops->hw_lock ---------------------------------------------- */
 
 static inline uint32_t
@@ -861,6 +924,7 @@ rings_clear_locked(struct dtv_bt *b)
 	b->rx_break = 0u;
 	b->tx_stall_us = 0u;
 	b->edge = (struct dtv_bt_h4){0u, 0u, 0u, 0u};
+	b->wire = (struct dtv_bt_h4){0u, 0u, 0u, 0u};
 	/* what the ring held is dropped unparsed: the parser's position follows the stream's */
 	b->stream_at = b->rx_given;
 	b->h4 = (struct dtv_bt_h4){0u, 0u, 0u, 0u};
@@ -938,8 +1002,10 @@ pump_locked(struct dtv_bt *b)
 			uint32_t n = 0u;
 
 			while (n < b->fifo && tx_count(b) != 0u) {
-				wr32(b, b->uart, DTV_BT_UART_DR,
-				    b->tx[b->tx_head & (DTV_BT_TX_RING - 1u)]);
+				uint8_t byte = b->tx[b->tx_head & (DTV_BT_TX_RING - 1u)];
+
+				wr32(b, b->uart, DTV_BT_UART_DR, byte);
+				(void)dtv_bt_follow(&b->wire, byte);
 				b->tx_head++;
 				b->stats.tx_bytes++;
 				n++;
@@ -1457,6 +1523,7 @@ dtv_bt_open(struct dtv_bt *b)
 
 	rc = DTV_BT_OK;
 	if (b->loaded) {
+		drain_rx(b);
 		rc = hci_reset_retry(b, 2u);
 	}
 	if (!b->loaded || (rc != DTV_BT_OK && rc != DTV_BT_EINTR)) {
@@ -1517,9 +1584,44 @@ dtv_bt_abort(struct dtv_bt *b)
 	b->aborted = 1u;
 }
 
+/*
+ * The packet the chip has seen the start of, finished; those behind it dropped.  Cut there, the
+ * chip takes the next HCI_Reset for the bytes it still waits for, and past eight of them the two
+ * tries of dtv_bt_open() are lost and the firmware is loaded again (P/9339450).  A chip that
+ * keeps CTS low, or a packet whose end the client never gave, still goes that way.
+ */
+static void
+finish_packet(struct dtv_bt *b)
+{
+	uint32_t polls = DTV_BT_FINISH_US / DTV_BT_STEP_US + 1u, rest, left;
+	uint64_t start = now_us(b);
+
+	hw_lock(b);
+	rest = left = dtv_bt_rest(&b->wire, b->tx, DTV_BT_TX_RING, b->tx_head, tx_count(b));
+	b->tx_tail = b->tx_head + rest;
+	hw_unlock(b);
+	for (uint32_t i = 0; left != 0u && i < polls && now_us(b) - start < DTV_BT_FINISH_US; i++) {
+		hw_lock(b);
+		(void)pump_locked(b);
+		left = tx_count(b);
+		hw_unlock(b);
+		if (left != 0u) {
+			delay_us(b, DTV_BT_STEP_US);
+		}
+	}
+	b->stats.tx_finished += rest - left;
+	if (rest != 0u) {
+		logv(b, "the port closed inside a packet: %u of the %u bytes left of it sent",
+		    rest - left, rest);
+	}
+}
+
 void
 dtv_bt_close(struct dtv_bt *b)
 {
+	if (b->run == DTV_BT_RUNNING) {
+		finish_packet(b);
+	}
 	hw_lock(b);
 	b->run = DTV_BT_IDLE;
 	write_ier(b, 0u);

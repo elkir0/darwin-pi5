@@ -31,19 +31,33 @@
  *
  * and what uses them:
  *
- *   kernel K FUNCTION                                   run K X Y Z [t:T | b:B | a:B ...]
+ *   kernel K FUNCTION [INDEX=VALUE ...]                 run K X Y Z [t:T | b:B | a:B ...]
  *   argtex B FUNCTION INDEX ID T                        mips T
  *   whole T T                                           passat T LEVEL SLICE [R G B A]
  *   resolve T T LEVEL SLICE R G B A                     zpass T LEVEL SLICE DEPTH
  *   shade P FORMAT FUNCTION                             bind T
  *   send
  *
+ * and passes as macOS's OpenGL makes them (MODE 1 is MTLRenderPassDescriptor's private
+ * openGLModeEnabled), over a surface of video:
+ *
+ *   planes S WIDTH HEIGHT                               planeput S PLANE HEX
+ *   planeget S PLANE B
+ *   onplane T S PLANE FORMAT USAGE                      viewport X Y W H NEAR FAR
+ *   stages P FORMAT DEPTH_FORMAT VERTEX FRAGMENT        bindat T INDEX
+ *   glpass MODE T Z R G B A DEPTH                       glpass MODE T - R G B A
+ *   vbuf B INDEX                                        fbuf B INDEX
+ *   indexed P COUNT B                                   strip P COUNT
+ *
  * `run` dispatches X Y Z threads and binds textures and buffers in the order they are given, a:B
- * being an argument buffer that `argtex` filled. A `view` that is nil prints "view V nil", `props`
- * one line of what a texture says of itself, `answers` whether the device responds to a selector.
- * `shade` makes a pipeline of a fragment function of the library, with no blending, and `bind`
- * gives the pass that is open its texture 0. `send` commits and does not wait: the next `commit`
- * does, for all of them.
+ * being an argument buffer that `argtex` filled; INDEX=VALUE gives a kernel a uint function
+ * constant. A `view` that is nil prints "view V nil", `props` one line of what a texture says of
+ * itself, `answers` whether the device responds to a selector. `shade` makes a pipeline of a
+ * fragment function of the library, with no blending, and `bind` gives the pass that is open its
+ * texture 0. `send` commits and does not wait: the next `commit` does, for all of them. `planes`
+ * makes a '420v' surface, `glpass` clears what it draws into and keeps the depth, `bindat` binds a
+ * sampler of texels, not normalized, with the texture, and `indexed` draws triangles of 16-bit
+ * indices.
  *
  * Blits, passes and kernels go into one command buffer until `commit`, which prints "commit ok" or
  * the error. `dump` prints "B HEX".
@@ -541,12 +555,28 @@ static void say_properties(char **w)
 	       swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha);
 }
 
-static void make_kernel(char **w)
+static void make_kernel(char **w, int words)
 {
 	NSError *error = nil;
-	id<MTLFunction> function = [[library newFunctionWithName:@(w[2])] autorelease];
-	id<MTLComputePipelineState> state =
-	    [[device newComputePipelineStateWithFunction:function error:&error] autorelease];
+	MTLFunctionConstantValues *values = [[[MTLFunctionConstantValues alloc] init] autorelease];
+
+	for (int i = 3; i < words; i++) {
+		unsigned index = 0, value = 0;
+
+		if (sscanf(w[i], "%u=%u", &index, &value) != 2) {
+			bad(w[i]);
+		}
+		[values setConstantValue:&value type:MTLDataTypeUInt atIndex:index];
+	}
+	id<MTLFunction> function = words > 3 ? [library newFunctionWithName:@(w[2])
+							     constantValues:values
+								      error:&error]
+					     : [library newFunctionWithName:@(w[2])];
+	id<MTLComputePipelineState> state = nil;
+	if (function != nil) {
+		state = [[device newComputePipelineStateWithFunction:[function autorelease]
+							       error:&error] autorelease];
+	}
 
 	if (state == nil) {
 		printf("pipe %s refused: %s\n", w[1], error.localizedDescription.UTF8String);
@@ -661,6 +691,181 @@ static void clear_depth(char **w)
 	[[current() renderCommandEncoderWithDescriptor:d] endEncoding];
 }
 
+static void make_planes(char **w)
+{
+	const int width = atoi(w[2]), height = atoi(w[3]);
+	NSDictionary *luma = @{
+		(id)kIOSurfacePlaneWidth : @(width),
+		(id)kIOSurfacePlaneHeight : @(height),
+		(id)kIOSurfacePlaneBytesPerElement : @1,
+	};
+	NSDictionary *chroma = @{
+		(id)kIOSurfacePlaneWidth : @(width / 2),
+		(id)kIOSurfacePlaneHeight : @(height / 2),
+		(id)kIOSurfacePlaneBytesPerElement : @2,
+	};
+	IOSurfaceRef surface = IOSurfaceCreate((CFDictionaryRef) @{
+		(id)kIOSurfaceWidth : @(width),
+		(id)kIOSurfaceHeight : @(height),
+		(id)kIOSurfacePixelFormat : @((uint32_t)'420v'),
+		(id)kIOSurfacePlaneInfo : @[ luma, chroma ],
+	});
+
+	if (surface == NULL) {
+		bad(w[1]);
+	}
+	made[@(w[1])] = [(id)surface autorelease];
+}
+
+/* A plane's rows, packed: from HEX, or to a buffer. */
+static void copy_plane(char **w, BOOL write)
+{
+	IOSurfaceRef surface = (IOSurfaceRef)made[@(w[1])];
+	const size_t plane = (size_t)atoi(w[2]);
+	const IOSurfaceLockOptions how = write ? 0 : kIOSurfaceLockReadOnly;
+	uint8_t *bytes = write ? NULL : [(id<MTLBuffer>)made[@(w[3])] contents];
+
+	IOSurfaceLock(surface, how, NULL);
+	const size_t row = IOSurfaceGetWidthOfPlane(surface, plane) *
+			   IOSurfaceGetBytesPerElementOfPlane(surface, plane);
+	for (size_t y = 0; y < IOSurfaceGetHeightOfPlane(surface, plane); y++) {
+		uint8_t *at = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, plane) +
+			      y * IOSurfaceGetBytesPerRowOfPlane(surface, plane);
+
+		if (write) {
+			bytes_of_hex(at, w[3] + 2 * y * row, row);
+		} else {
+			memcpy(bytes + y * row, at, row);
+		}
+	}
+	IOSurfaceUnlock(surface, how, NULL);
+}
+
+static void make_texture_on_plane(char **w)
+{
+	IOSurfaceRef surface = (IOSurfaceRef)made[@(w[2])];
+	const size_t plane = (size_t)atoi(w[3]);
+	MTLTextureDescriptor *d = [[[MTLTextureDescriptor alloc] init] autorelease];
+
+	d.pixelFormat = (MTLPixelFormat)atoi(w[4]);
+	d.width = IOSurfaceGetWidthOfPlane(surface, plane);
+	d.height = IOSurfaceGetHeightOfPlane(surface, plane);
+	d.storageMode = MTLStorageModeShared;
+	d.usage = (MTLTextureUsage)atoi(w[5]);
+	id<MTLTexture> texture = [[device newTextureWithDescriptor:d iosurface:surface
+							     plane:plane] autorelease];
+
+	if (texture == nil) {
+		bad(w[1]);
+	}
+	made[@(w[1])] = texture;
+}
+
+static void make_pipeline_of_stages(char **w)
+{
+	MTLRenderPipelineDescriptor *d = [[[MTLRenderPipelineDescriptor alloc] init] autorelease];
+	NSError *error = nil;
+
+	d.vertexFunction = [[library newFunctionWithName:@(w[4])] autorelease];
+	d.fragmentFunction = [[library newFunctionWithName:@(w[5])] autorelease];
+	d.colorAttachments[0].pixelFormat = (MTLPixelFormat)atoi(w[2]);
+	d.depthAttachmentPixelFormat = (MTLPixelFormat)atoi(w[3]);
+	id<MTLRenderPipelineState> state =
+	    [[device newRenderPipelineStateWithDescriptor:d error:&error] autorelease];
+
+	if (state == nil) {
+		printf("pipe %s refused: %s\n", w[1], error.localizedDescription.UTF8String);
+		return;
+	}
+	made[@(w[1])] = state;
+}
+
+@protocol TestPassSPI
+- (void)setOpenGLModeEnabled:(BOOL)enabled;
+@end
+
+static void begin_opengl_pass(char **w, int words)
+{
+	MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+
+	[(id<TestPassSPI>)d setOpenGLModeEnabled:atoi(w[1]) != 0];
+	d.colorAttachments[0].texture = made[@(w[2])];
+	d.colorAttachments[0].storeAction = MTLStoreActionStore;
+	d.colorAttachments[0].loadAction = MTLLoadActionClear;
+	d.colorAttachments[0].clearColor =
+	    MTLClearColorMake(atof(w[4]), atof(w[5]), atof(w[6]), atof(w[7]));
+	if (words == 9) {
+		d.depthAttachment.texture = made[@(w[3])];
+		d.depthAttachment.storeAction = MTLStoreActionStore;
+		d.depthAttachment.loadAction = MTLLoadActionClear;
+		d.depthAttachment.clearDepth = atof(w[8]);
+	}
+	pass = [[current() renderCommandEncoderWithDescriptor:d] retain];
+	if (words == 9) {
+		MTLDepthStencilDescriptor *z =
+		    [[[MTLDepthStencilDescriptor alloc] init] autorelease];
+
+		z.depthCompareFunction = MTLCompareFunctionAlways;
+		z.depthWriteEnabled = YES;
+		made[@"depth kept"] = [[device newDepthStencilStateWithDescriptor:z] autorelease];
+		[pass setDepthStencilState:made[@"depth kept"]];
+	}
+}
+
+static void bind_texels(char **w)
+{
+	MTLSamplerDescriptor *d = [[[MTLSamplerDescriptor alloc] init] autorelease];
+	NSString *kept = [@"sampler of " stringByAppendingString:@(w[1])];
+	const NSUInteger index = (NSUInteger)atoi(w[2]);
+
+	d.normalizedCoordinates = NO;
+	made[kept] = [[device newSamplerStateWithDescriptor:d] autorelease];
+	[pass setFragmentTexture:made[@(w[1])] atIndex:index];
+	[pass setFragmentSamplerState:made[kept] atIndex:index];
+}
+
+/* The steps of OpenGL's passes; NO for another step. */
+static BOOL step_of_opengl(char **w, int words)
+{
+	if (strcmp(w[0], "planes") == 0 && words == 4) {
+		make_planes(w);
+	} else if (strcmp(w[0], "planeput") == 0 && words == 4) {
+		copy_plane(w, YES);
+	} else if (strcmp(w[0], "planeget") == 0 && words == 4) {
+		copy_plane(w, NO);
+	} else if (strcmp(w[0], "onplane") == 0 && words == 6) {
+		make_texture_on_plane(w);
+	} else if (strcmp(w[0], "stages") == 0 && words == 6) {
+		make_pipeline_of_stages(w);
+	} else if (strcmp(w[0], "glpass") == 0 && (words == 8 || words == 9)) {
+		begin_opengl_pass(w, words);
+	} else if (strcmp(w[0], "viewport") == 0 && words == 7) {
+		[pass setViewport:(MTLViewport){atof(w[1]), atof(w[2]), atof(w[3]), atof(w[4]),
+						atof(w[5]), atof(w[6])}];
+	} else if (strcmp(w[0], "vbuf") == 0 && words == 3) {
+		[pass setVertexBuffer:made[@(w[1])] offset:0 atIndex:(NSUInteger)atoi(w[2])];
+	} else if (strcmp(w[0], "fbuf") == 0 && words == 3) {
+		[pass setFragmentBuffer:made[@(w[1])] offset:0 atIndex:(NSUInteger)atoi(w[2])];
+	} else if (strcmp(w[0], "bindat") == 0 && words == 3) {
+		bind_texels(w);
+	} else if (strcmp(w[0], "indexed") == 0 && words == 4) {
+		[pass setRenderPipelineState:made[@(w[1])]];
+		[pass drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+				 indexCount:(NSUInteger)atoi(w[2])
+				  indexType:MTLIndexTypeUInt16
+				indexBuffer:made[@(w[3])]
+			  indexBufferOffset:0];
+	} else if (strcmp(w[0], "strip") == 0 && words == 3) {
+		[pass setRenderPipelineState:made[@(w[1])]];
+		[pass drawPrimitives:MTLPrimitiveTypeTriangleStrip
+			 vertexStart:0
+			 vertexCount:(NSUInteger)atoi(w[2])];
+	} else {
+		return NO;
+	}
+	return YES;
+}
+
 /* The steps of textures made on something, of views and of what uses them; NO for another step. */
 static BOOL step_of_views(char **w, int words)
 {
@@ -688,8 +893,8 @@ static BOOL step_of_views(char **w, int words)
 	} else if (strcmp(w[0], "answers") == 0 && words == 2) {
 		printf("answers %s %d\n", w[1],
 		       [(NSObject *)device respondsToSelector:sel_registerName(w[1])]);
-	} else if (strcmp(w[0], "kernel") == 0 && words == 3) {
-		make_kernel(w);
+	} else if (strcmp(w[0], "kernel") == 0 && words >= 3) {
+		make_kernel(w, words);
 	} else if (strcmp(w[0], "run") == 0 && words >= 5) {
 		run_kernel(w, words);
 	} else if (strcmp(w[0], "argtex") == 0 && words == 6) {
@@ -794,7 +999,7 @@ static void step(char *line)
 		commit();
 	} else if (strcmp(w[0], "dump") == 0 && words == 2) {
 		dump(w);
-	} else if (!step_of_views(w, words)) {
+	} else if (!step_of_views(w, words) && !step_of_opengl(w, words)) {
 		bad(line);
 	}
 }

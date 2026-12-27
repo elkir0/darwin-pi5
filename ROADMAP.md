@@ -70,12 +70,12 @@ integers are slow (3,357 ms with `dtvjscvt_fast=1`, `m27-hw-92`) and WebGL draws
 
 | Step | Why | Size |
 |---|---|---|
-| Join a real Wi-Fi network | tested only against a fake card | S |
+| An hour on a real Wi-Fi network | joined twice, for about a minute (`m27-hw-287`, `-289`) | S |
 | A real NVMe disk on the board | used under QEMU only; the lost wake-up seen on GitHub's Mac runner is **done** (it was the test's fake in `tests/nvme_host.c`, guarded by `test_wakeup_window`); remaining: a real disk on the board, then PCIe Gen 3 and one mapping a request, as Pectin did | S to M |
 | A FAT or exFAT key | `diskutil` offers both; never tried | S |
 | Sound on HDMI | **Works**, behind `dtvhdmiaudio=3` (`DtvHdmiAudio`, after Pectin `drivers/audio/`, and the Core Audio plug-in `tools/audio/hdmi`, `m27-hw-101`): a 1 kHz tone played by `afplay` is recorded whole by the PiKVM's capture dongle, -23.0 dBFS RMS as expected, with Chess open too. The DMA plays it, once given this stepping's request line, 13: 47,975 frames a second, none lost, about 5 ms of processor a second; the volume and the mute act (`m27-hw-109`). Left: an endurance with sound, a real television | M |
 | Apple's own USB stack on RP1 | every class of device at once, as Malum and Pectin run it | L |
-| The macOS Wi-Fi menu | today a root tool. **Bluetooth is done** in macOS's own settings (`dtvbt=1`, `m27-hw-237`): devices are still to be paired by hand | L |
+| Join from the macOS Wi-Fi menu | it sees the card and the networks (`dtvwifi=2`, `m27-hw-290`); none joined from there yet. **Bluetooth is done** in macOS's own settings, a speaker paired and heard (`m27-hw-289`) | M |
 | Small properties | **Done** (`DtvSysInfo` and `IOPrimaryInterface`, `m27-hw-65`, `m27-hw-66`). `IOPrimaryInterface` reads Yes on `en0`; `DtvSysInfo` (`dtvsysinfo=1`) publishes `effective-production-status-ap`, the memory's maker (Micron, JEDEC `0xff`), the firmware's version, and `cluster-type` / `p-core-count` on the live registry (`cluster-type` does not change System Information, which reads `hw.perflevel0.name`) | Done |
 
 ## 6. The kernel

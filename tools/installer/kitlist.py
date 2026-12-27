@@ -26,7 +26,10 @@ MACOS_VERSION, MACOS_BUILD = "27.2.1", "26B131"
 
 @dataclass(frozen=True)
 class Item:
-    """One file of the kit. ``part`` is the path inside an input that is a folder."""
+    """One file of the kit, or a whole folder when ``folder`` is true.
+
+    ``part`` is the path inside an input that is a folder.
+    """
 
     path: str
     source: str  # REPOSITORY, or the name of an input
@@ -34,6 +37,7 @@ class Item:
     kind: str
     licence: str
     executable: bool = False
+    folder: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,7 @@ class Input:
     default: str
     made_by: str
     folder: bool = False
+    ignored: tuple[str, ...] = ()
 
 
 INPUTS = (
@@ -58,11 +63,19 @@ INPUTS = (
     Input("hdmi-audio", "build/audio/DtvHdmiAudio.driver", "tools/audio/hdmi/build.sh", True),
     Input("null-audio", "build/audio/DtvNullAudio.driver", "tools/audio/null/build.sh", True),
     Input("display-keep", "build/tools/dtv-display-keep", "tools/guest-update/display-keep"),
+    Input(
+        "companion",
+        "build/companion",
+        "scripts/build-companion.sh",
+        True,
+        ("org.darwin-pi5.companion.plist",),
+    ),
     Input("apsl", "third_party/xnu/APPLE_LICENSE", "make xnu-fetch"),
 )
 INPUT_NAMES = tuple(entry.name for entry in INPUTS)
 
 GUEST = "guest"  # its files go to the Data volume, at the same paths (tools/installer/rootfs.py)
+_APPS = f"{GUEST}/Applications"
 _METAL = f"{GUEST}/Library/GPUBundles/DtvMetal.bundle"
 _HAL = f"{GUEST}/Library/Audio/Plug-Ins/HAL"
 _LIBEXEC = f"{GUEST}/usr/local/libexec/dtv"
@@ -125,6 +138,16 @@ BINARIES = (
         MIT,
     ),
     Item(f"{_LIBEXEC}/dtv-display-keep", "display-keep", "", MACHO, MIT, True),
+    Item(f"{_LIBEXEC}/dtv-companion-helper", "companion", "dtv-companion-helper", MACHO, MIT, True),
+    Item(
+        f"{_APPS}/Pi Companion.app/Contents/MacOS/PiCompanion",
+        "companion",
+        "Pi Companion.app/Contents/MacOS/PiCompanion",
+        MACHO,
+        MIT,
+        True,
+    ),
+    Item(f"{_APPS}/Pi Companion.app", "companion", "Pi Companion.app", DATA, MIT, folder=True),
     Item("licences/APPLE_LICENSE", "apsl", "", TEXT, APSL),
 )
 
@@ -152,6 +175,7 @@ FILES = (
     Item(
         f"{_LIBEXEC}/rest-services.sh", REPOSITORY, f"{_UPDATE}/rest-services.sh", TEXT, MIT, True
     ),
+    Item(f"{_LIBEXEC}/services.tsv", REPOSITORY, f"{_UPDATE}/services.tsv", TEXT, MIT),
     Item(f"{_LIBEXEC}/network-time.sh", REPOSITORY, f"{_UPDATE}/network-time.sh", TEXT, MIT, True),
     Item(f"{_LIBEXEC}/firstboot.sh", REPOSITORY, "configs/installer/firstboot.sh", TEXT, MIT, True),
     Item(
@@ -175,6 +199,13 @@ FILES = (
         TEXT,
         MIT,
     ),
+    Item(
+        f"{_DAEMONS}/org.darwin-pi5.companion.plist",
+        REPOSITORY,
+        "tools/companion/org.darwin-pi5.companion.plist",
+        TEXT,
+        MIT,
+    ),
     *(
         Item(path, REPOSITORY, path, TEXT, MIT)
         for path in (
@@ -192,6 +223,7 @@ FILES = (
 PYTHON = (
     "tools/__init__.py",
     "tools/bootline.py",
+    "tools/launchdlist.py",
     "tools/adt/*.py",
     "tools/pacstrip/__init__.py",
     "tools/pacstrip/rewrite.py",

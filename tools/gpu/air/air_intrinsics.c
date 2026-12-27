@@ -3140,6 +3140,14 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
          return air_error(c, "intrinsic: air.%s at a second mip level of an image taken out "
                              "of an array", n->part[0]);
       tex.binding = at;
+      /* A half says so: one that was only moved from memory to the image has nothing else to tell
+       * widen_16bit that it is a number, and its bits were stored as one, about 0 (VideoToolbox's
+       * pixel transfer between two formats, whose results wait in a private array). */
+      const struct air_type *vt = in->operands[arg - 1]->type;
+      if (vt->kind == AIR_TYPE_VECTOR)
+         vt = vt->elem;
+      if (vt->kind == AIR_TYPE_HALF)
+         dest_type = nir_type_float16;
       nir_image_store(&c->b, tex.index ? nir_iadd_imm(&c->b, tex.index, tex.binding)
                                        : nir_imm_int(&c->b, tex.binding),
                       nir_pad_vector(&c->b, nir_u2u32(&c->b, coord), 4),

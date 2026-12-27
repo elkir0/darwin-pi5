@@ -262,6 +262,7 @@ def make_payload(
     sip_off: int,
     disk: DiskIdentity,
     firmware: Mapping[str, Path] | None = None,
+    blobs: Mapping[str, Path] | None = None,
     compress: bool = False,
     when: int | None = None,
 ) -> None:
@@ -279,6 +280,8 @@ def make_payload(
         arguments += ["--blob", f"{name}={path}"]
         if name.endswith("-bt"):
             arguments.append("--bluetooth")  # the chip's port, in the kernel's device tree
+    for name, path in (blobs or {}).items():
+        arguments += ["--blob", f"{name}={path}"]
     arguments += ["--cmdline", line.line]
     if line.kernel:
         arguments += ["--kernel-args", line.kernel]

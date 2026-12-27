@@ -159,6 +159,35 @@ DtvWiFiUserClient::status(IOExternalMethodArguments *args)
 }
 
 IOReturn
+DtvWiFiUserClient::counters(IOExternalMethodArguments *args)
+{
+	struct dtv_wifi_uc_counters *out =
+	    static_cast<struct dtv_wifi_uc_counters *>(args->structureOutput);
+	struct dtv_cyw43455_link link;
+
+	if (out == nullptr || args->structureOutputSize != sizeof(*out)) {
+		return kIOReturnBadArgument;
+	}
+	if (dtv_cyw43455_link_state(fCore, &link) != DTV_CYW43455_OK) {
+		return kIOReturnError;
+	}
+	bzero(out, sizeof(*out));
+	out->irqs = link.counters.irqs;
+	out->wakes_irq = link.counters.wakes_irq;
+	out->wakes_work = link.counters.wakes_work;
+	out->wakes_poll = link.counters.wakes_poll;
+	out->late = link.counters.late;
+	out->irq_held = link.counters.irq_held;
+	out->rx_data = link.counters.rx_data;
+	out->tx_data = link.counters.tx_data;
+	out->credit_waits = link.counters.credit_waits;
+	out->data_dropped = link.counters.data_dropped;
+	out->power_save = link.counters.power_save;
+	out->power_save_found = link.counters.power_save_found;
+	return kIOReturnSuccess;
+}
+
+IOReturn
 DtvWiFiUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
     IOExternalMethodDispatch *, OSObject *, void *)
 {
@@ -171,11 +200,14 @@ DtvWiFiUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
 	case DTV_WIFI_UC_TABLE:
 		return table(arguments);
 	case DTV_WIFI_UC_JOIN:
-		return join(arguments);
+		/* dtvwifi=2: macOS drives the station, and nobody else */
+		return fCore->managed ? kIOReturnExclusiveAccess : join(arguments);
 	case DTV_WIFI_UC_LEAVE:
-		return post(dtv_cyw43455_leave(fCore));
+		return fCore->managed ? kIOReturnExclusiveAccess : post(dtv_cyw43455_leave(fCore));
 	case DTV_WIFI_UC_STATUS:
 		return status(arguments);
+	case DTV_WIFI_UC_COUNTERS:
+		return counters(arguments);
 	default:
 		return kIOReturnUnsupported;
 	}

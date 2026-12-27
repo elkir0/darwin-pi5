@@ -36,12 +36,16 @@ from tools.installer.kernel import PROFILES, DiskIdentity
 Report = Callable[[str], None]
 
 METAL = "/Library/GPUBundles/DtvMetal.bundle/Contents/MacOS/DtvMetal"
+COMPANION = "/Applications/Pi Companion.app/Contents/MacOS/PiCompanion"
 # (path on Data, owner, group, permission bits, flags that must be there)
 DATA_FILES = (
     ("/private/var/db/dslocal/nodes/Default/users/root.plist", 0, 0, 0o600, 0),
     ("/private/var/db/dslocal/nodes/Default", 0, 0, 0o600, 0),
     ("/private/var/db/.AppleSetupDone", 0, 0, 0o644, 0),
     ("/Library/LaunchDaemons/com.darwintv.display-keep.plist", 0, 0, 0o644, 0),
+    ("/usr/local/libexec/dtv/dtv-companion-helper", 0, 0, 0o755, 0),
+    ("/Library/LaunchDaemons/org.darwin-pi5.companion.plist", 0, 0, 0o644, 0),
+    (COMPANION, 0, 0, 0o755, 0),
     (METAL, 0, 0, 0o755, SF_RESTRICTED),
     ("/Library/GPUBundles", 0, 0, 0o755, SF_RESTRICTED),
 )

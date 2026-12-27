@@ -2572,7 +2572,7 @@ translate_argument_buffer(struct air_ctx *c, const struct air_md *node, unsigned
 
    int li = md_key(node, "air.location_index");
    uint64_t set_index = 0, span = 1, size = 0;
-   if (li < 0 || !md_int(node, li + 1, &set_index))
+   if (li < 0 || !md_int_or_eval(c, node, li + 1, &set_index))
       return air_error(c, "interface: an argument buffer (%s) with no air.location_index",
                        name ? name : "unnamed");
    if (md_int(node, li + 2, &span) && span != 1)
@@ -3589,6 +3589,22 @@ md_int_or_eval(struct air_ctx *c, const struct air_md *node, unsigned i, uint64_
    return true;
 }
 
+/* The n of an argument's [[buffer(n)]], [[texture(n)]] or [[sampler(n)]]: 0 without one, and an error where it
+ * is there and cannot be worked out. It may be an expression of function constants, which was taken for 0:
+ * VideoToolbox numbers the six textures of its pixel transfer so, and the kernel read and wrote the first plane
+ * of its own source while its targets stayed empty (a film of HEVC in VLC, plain green). */
+static bool
+argument_index(struct air_ctx *c, const struct air_md *node, uint64_t *index)
+{
+   int at = md_key(node, "air.location_index");
+   *index = 0;
+   if (at < 0 || md_int_or_eval(c, node, at + 1, index))
+      return true;
+   const char *name = md_key_str(node, "air.arg_name");
+   return air_error(c, "interface: the index of an argument (%s) is not known from the function constants",
+                    name ? name : "unnamed");
+}
+
 /* Whether `node` -- an entry point's argument or result -- is one its function-constant
  * predicate leaves out: `[[function_constant(p)]]`, metadata
  * `!"air.function_constant", !{ptr @pred, !"bool", !"name"}`, with p false for the constants
@@ -3653,7 +3669,8 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    if (md_key(node, "air.buffer") >= 0) {
       uint64_t as = 0, index = 0, size = 0;
       bool has_as = md_key_int(node, "air.address_space", &as);
-      md_key_int(node, "air.location_index", &index);
+      if (!argument_index(c, node, &index))
+         return false;
       md_key_int(node, "air.buffer_size", &size);
       bool read = md_key(node, "air.read") >= 0 || md_key(node, "air.read_write") >= 0;
       bool write = md_key(node, "air.write") >= 0 || md_key(node, "air.read_write") >= 0;
@@ -3701,8 +3718,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
     * pipeline links (nir_air.h, air_shader_info.function_tables) -- read where the shader takes a
     * function out of it (air.get_function_pointer_visible_function_table) */
    if (md_key(node, "air.visible_function_table") >= 0) {
-      uint64_t index = 0;
-      md_key_int(node, "air.location_index", &index);
+      uint64_t index;
+      if (!argument_index(c, node, &index))
+         return false;
       if (index >= 32)
          return air_error(c, "interface: a visible function table at index %u", (unsigned)index);
       add_resource(c, AIR_RESOURCE_DEVICE_BUFFER, index, 0, true, false, param, node);
@@ -3715,12 +3733,12 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
       return translate_argument_buffer(c, node, param);
 
    if (md_key(node, "air.texture") >= 0) {
-      uint64_t index = 0, span = 1;
+      uint64_t index, span = 1;
       int tli = md_key(node, "air.location_index");
-      if (tli >= 0) {
-         md_int(node, tli + 1, &index);
+      if (!argument_index(c, node, &index))
+         return false;
+      if (tli >= 0)
          md_int(node, tli + 2, &span);
-      }
       if (span < 1 || span > 128)
          return air_error(c, "interface: a texture array of %u", (unsigned)span);
       bool sample = md_key(node, "air.sample") >= 0;
@@ -3745,8 +3763,9 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
    }
 
    if (md_key(node, "air.sampler") >= 0) {
-      uint64_t index = 0;
-      md_key_int(node, "air.location_index", &index);
+      uint64_t index;
+      if (!argument_index(c, node, &index))
+         return false;
       struct air_ptr p = { .class = AIR_PTR_SAMPLER, .binding = index };
       add_resource(c, AIR_RESOURCE_SAMPLER, index, 0, true, false, param, node);
       c->params[param] = air_val_ptr(c, p);
@@ -8231,6 +8250,102 @@ scratch_to_words(nir_shader *nir)
    return nir_progress(true, impl, nir_metadata_none);
 }
 
+/* `first`, true on a loop's first turn and false on the others (or the other way round), as a count of the
+ * turns: LLVM makes such a flag of the index of a loop of two, and Mesa's analysis counts indices only. */
+static bool
+count_first_turns(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+
+   nir_foreach_block_safe(block, impl) {
+      nir_cf_node *parent = block->cf_node.parent;
+      if (parent->type != nir_cf_node_loop || nir_loop_first_block(nir_cf_node_as_loop(parent)) != block)
+         continue;
+      nir_block *before = nir_cf_node_as_block(nir_cf_node_prev(parent));
+      nir_foreach_phi_safe(phi, block) {
+         nir_phi_src *in = nir_phi_get_src_from_block(phi, before), *back = NULL;
+         nir_foreach_phi_src(src, phi)
+            back = src != in ? src : back;
+         if (phi->def.bit_size != 1 || phi->def.num_components != 1 || exec_list_length(&phi->srcs) != 2 ||
+             !nir_src_is_const(in->src) || !nir_src_is_const(back->src) ||
+             nir_src_as_bool(in->src) == nir_src_as_bool(back->src))
+            continue;
+         const bool first = nir_src_as_bool(in->src);
+         nir_phi_instr *turn = nir_phi_instr_create(nir);
+         nir_def_init(&turn->instr, &turn->def, 1, 32);
+         b.cursor = nir_after_block_before_jump(before);
+         nir_phi_instr_add_src(turn, before, nir_imm_int(&b, 0));
+         b.cursor = nir_after_phis(block);
+         nir_phi_instr_add_src(turn, back->pred, nir_iadd_imm(&b, &turn->def, 1));
+         nir_def *flag = first ? nir_ieq_imm(&b, &turn->def, 0) : nir_ine_imm(&b, &turn->def, 0);
+         nir_instr_insert_before_block(block, &turn->instr);
+         nir_def_replace(&phi->def, flag);
+         progress = true;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+/* The most instructions a kernel's loops may become in unroll_private_loops. */
+#define MOST_UNROLLED 16384
+
+/* A kernel's arrays, once no loop is left to index them: private memory is the GPU's memory, a load or a store of
+ * it an access like a buffer's, and VideoToolbox's pixel transfer made 900 of them for eight pixels, all of its
+ * numbers known but for two loops of eight turns and of two -- 95 ms a frame on the Pi 5, ten frames a second,
+ * and VLC, which leaves out a picture that comes too late, showed the first one of a film for ever. So the loops
+ * of a small fixed count are unrolled, and what comes out is kept only when the private memory is gone. */
+static void
+unroll_private_loops(nir_shader *nir)
+{
+   if (!nir->scratch_size)
+      return;
+   nir_shader *tried = nir_shader_clone(NULL, nir);
+   nir_function_impl *impl = nir_shader_get_entrypoint(tried);
+   NIR_PASS(_, tried, count_first_turns);
+   bool progress;
+   unsigned rounds = 0;
+   do {
+      progress = false;
+      nir_metadata_require(impl, nir_metadata_loop_analysis, (nir_variable_mode)0, 0);
+      nir_foreach_block(block, impl) {
+         nir_cf_node *parent = block->cf_node.parent;
+         nir_loop *loop = parent->type == nir_cf_node_loop ? nir_cf_node_as_loop(parent) : NULL;
+         if (loop && loop->info && loop->info->max_trip_count && loop->info->max_trip_count <= 16 &&
+             loop->info->instr_cost * loop->info->max_trip_count <= MOST_UNROLLED)
+            loop->control = nir_loop_control_unroll;
+      }
+      NIR_PASS(progress, tried, nir_opt_loop_unroll);
+      NIR_PASS(progress, tried, nir_opt_copy_prop);
+      NIR_PASS(progress, tried, nir_opt_constant_folding);
+      NIR_PASS(progress, tried, nir_opt_algebraic);
+      NIR_PASS(progress, tried, nir_opt_dead_cf);
+      NIR_PASS(progress, tried, nir_opt_remove_phis);
+      NIR_PASS(progress, tried, nir_opt_dce);
+      NIR_PASS(progress, tried, nir_opt_cse);
+   } while (progress && ++rounds < 32);
+   if (scratch_to_words(tried)) {
+      NIR_PASS(_, tried, nir_lower_vars_to_ssa);
+      NIR_PASS(_, tried, nir_remove_dead_variables, nir_var_function_temp, NULL);
+      rounds = 0;
+      do {
+         progress = false;
+         NIR_PASS(progress, tried, nir_opt_copy_prop);
+         NIR_PASS(progress, tried, nir_opt_constant_folding);
+         NIR_PASS(progress, tried, nir_opt_algebraic);
+         NIR_PASS(progress, tried, nir_opt_dead_cf);
+         NIR_PASS(progress, tried, nir_opt_remove_phis);
+         NIR_PASS(progress, tried, nir_opt_dce);
+         NIR_PASS(progress, tried, nir_opt_cse);
+         NIR_PASS(progress, tried, nir_opt_undef);
+      } while (progress && ++rounds < 32);
+      nir_shader_replace(nir, tried);
+   } else {
+      ralloc_free(tried);
+   }
+}
+
 #include <time.h>
 static double
 air_ms(void)
@@ -8669,6 +8784,8 @@ air_to_nir_attempt(void *mem_ctx, const void *bitcode, size_t size, const char *
       NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, c.nir, nir_opt_dce);
    }
+   if (stage == MESA_SHADER_COMPUTE && !getenv("AIR_KEEP_LOOPS"))
+      unroll_private_loops(c.nir);
    if (!getenv("AIR_NARROW_SCRATCH") && widen_scratch(c.nir)) {
       NIR_PASS(_, c.nir, nir_opt_constant_folding);
       NIR_PASS(_, c.nir, nir_opt_cse);

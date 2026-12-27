@@ -1,0 +1,57 @@
+# services.tsv: the services of macOS that darwin-pi5 puts to rest, by group.  The one list, read by rest-services.sh, by the
+# companion application and by its helper (tools/companion/README.md).
+#
+# GROUP	KIND	DOMAIN	LABEL
+# KIND    rest   does nothing here without an Apple account, a Neural Engine or Apple's servers, and costs processor time and
+#                memory: put to rest by the installer, and by the preset "Fast".  Spotlight's own search, Photos, Music, Maps,
+#                Safari and iCloud's daemons that Finder and System Settings ask are not in it
+#         quiet  can only fail here, and is started again for ever: put to rest by quiet-services.sh; no preset wakes it
+#         keep   runs; to be put to rest by hand only, because something else goes with it: com.apple.campo ("Siri AI") is the
+#                dearest of all, but macOS 27 has put Spotlight's window and its magnifying glass of the menu bar in it
+#                (seen on the board, m27-hw-234)
+# DOMAIN  system, or user (the session of the person who asks)
+#
+# SPDX-License-Identifier: MIT
+siri	rest	system	com.apple.modelcatalogd
+siri	rest	system	com.apple.modelmanagerd
+siri	rest	user	com.apple.assistantd
+siri	rest	user	com.apple.siri.context.service
+siri	rest	user	com.apple.siriinferenced
+siri	rest	user	com.apple.sirittsd
+siri	rest	user	com.apple.intelligenceflowd
+siri	rest	user	com.apple.intelligenceplatformd
+siri	rest	user	com.apple.generativeexperiencesd
+siri	rest	user	com.apple.ModelCatalogAgent
+siri	rest	user	com.apple.mlhostd
+suggestions	rest	user	com.apple.duetexpertd
+suggestions	rest	user	com.apple.suggestd
+suggestions	rest	user	com.apple.knowledge-agent
+suggestions	rest	user	com.apple.parsecd
+suggestions	rest	user	com.apple.hybridsearchd
+suggestions	rest	user	com.apple.spotlightknowledged.updater
+photos	rest	user	com.apple.mediaanalysisd
+photos	rest	user	com.apple.photoanalysisd
+photos	rest	user	com.apple.visualintelligenced
+messages	rest	system	com.apple.apsd
+messages	rest	user	com.apple.identityservicesd
+messages	rest	user	com.apple.imagent
+messages	rest	user	com.apple.telephonyutilities.callservicesd
+messages	rest	user	com.apple.rapportd
+findmy	rest	system	com.apple.icloud.searchpartyd
+findmy	rest	user	com.apple.findmy.findmylocateagent
+findmy	rest	user	com.apple.icloud.findmydeviced.findmydevice-user-agent
+findmy	rest	user	com.apple.icloud.searchpartyuseragent
+wallet	rest	user	com.apple.passd
+wallet	rest	user	com.apple.financed
+games	rest	user	com.apple.gamed
+advertising	rest	system	com.apple.cloudtelemetryd
+advertising	rest	system	com.apple.triald.system
+advertising	rest	user	com.apple.ap.adprivacyd
+advertising	rest	user	com.apple.ap.promotedcontentd
+advertising	rest	user	com.apple.amsengagementd
+advertising	rest	user	com.apple.triald
+home	rest	user	com.apple.homeenergyd
+home	rest	user	com.apple.studentd
+protected	quiet	system	com.apple.fairplayd
+protected	quiet	system	com.apple.lskdd
+spotlight	keep	user	com.apple.campo

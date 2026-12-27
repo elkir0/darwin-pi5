@@ -43,7 +43,7 @@ One kext, twelve classes (ADR 0018 point 2):
   `tools/kexthdr generate --pure-name`.
 - `DtvEthernet`, a subclass of Apple's `IOEthernetController` driving the Pi 5's real
   Ethernet — RP1's Cadence GEM at RP1 offset `0x100000` with the BCM54213PE PHY in RGMII-ID
-  at MDIO address 1, interrupt RP1 vector 6 — over the core `dtv_gem.c` (After Project
+  at MDIO address 1 (0 on a Compute Module 5), interrupt RP1 vector 6 — over the core `dtv_gem.c` (After Project
   Malum's `eth_rp1_macb.cpp`, MIT). Off by default: without the boot argument `dtveth=1` its
   `start()` logs nothing and returns false, and `DtvNullEthernet` starts instead (the two
   share the one reading of the argument in `DtvEthArg.h`, so two controllers are never both
@@ -118,7 +118,7 @@ One kext, twelve classes (ADR 0018 point 2):
 
 - `DtvWiFi`, a plain `IOService` over the core `dtv_cyw43455.c`: the Pi 5's CYW43455 on
   BCM2712's SDIO2 (`0x10_01100000`; `docs/research/2026-12-19-wifi-cyw43455.md`). Matched on
-  `IOResources` with `IOResourceMatch IOKit`; without the boot argument `dtvwifi=1` its `start()`
+  `IOResources` with `IOResourceMatch IOKit`; without the boot argument `dtvwifi=1` or `2` its `start()`
   logs nothing and returns false; `dtvwifi_country=XX` sets the regulatory country. Everything the
   board gives it comes through `DtvPlatform.h` (kernel patch 0178): the register windows, the
   card's interrupt (DAT1, GIC SPI 274, unmasked once the card is drained; a 100 ms poll under it),
@@ -134,11 +134,59 @@ One kext, twelve classes (ADR 0018 point 2):
   never gives the passphrase away; the driver keeps the PMK while the network is wanted, wipes it
   after, and logs neither it nor a network's name (a name is personal data of the neighbours).
   Frames pass only while the keys are set. The handshakes are `dtv_wpa2.c`'s.
+  The card's interrupt needs the SDHCI host's two enables, status and signal, and is taken by turning
+  both off and on again (after Project Malum's `wifi_sdio_bcm2712.cpp`, `enable_dat1`, MIT, read at
+  `95b707d` and `9e7ee669`, ported there from Pectin `60541f9`). `dtv_cyw43455_service` sleeps first
+  and drains after, so that what it received and the credits it brought are used before the next sleep.
+  The firmware's power save is turned off when the interface comes up, and looked at again with the
+  link (Malum's `tune_radio`, Linux's `brcmf_config_dongle`). `dtv-wifi status`, and one line of the
+  log when a link ends, count since the link came up: the interrupts, the wakes by the card, by work and
+  by the poll, the frames that only the poll found (`late`; the log then says how far the interrupt
+  went), the frames in and out, and the power save mode.
+  When the firmware halts or the card stops answering, the link ends at once and the card is started
+  again on the same thread (`dtv_cyw43455_restart`, after Pectin's `0a64020`, MIT): WL_REG_ON off and
+  on, the firmware loaded again, the country and the address that macOS had chosen asked for again; a
+  network joined by `dtv-wifi` is joined again. Three times in a row at most, counted anew once the card
+  has run for a minute; then the driver stops, as it did before at the first error. A frame to send goes
+  in one transfer, padded to the 512-byte block (Pectin's `e46f20b`). **None of this ran on the board.**
   The core is C11 over a struct of ops, tested over the strict fake of `tests/cyw43455_host.c`:
   a firmware that refuses a command sent while another waits for its answer, a key set twice, a key
-  set before the access point has M4, an access to the card under the lock. On the board, with the
-  firmware 7.45.234 of Raspberry Pi OS, which is not ours to give, it scans both bands (`m27-hw-15`,
-  `m27-hw-16`); **no network was joined there yet**.
+  set before the access point has M4, an access to the card under the lock, a frame that would wait for
+  the poll. On the board, with the firmware 7.45.234 of Raspberry Pi OS, which is not ours to give, it
+  scans both bands (`m27-hw-15`, `m27-hw-16`) and joined a WPA2 network on 2026-12-26, where a ping took
+  two polls, 200 ms: the signal enable was missing and the sleep came between the drain and the
+  delivery. With both mended (`m27-hw-289`) a ping takes 10 ms on average, 50 MB come at 31 Mbit/s in
+  2.4 GHz, and no frame waits for the poll.
+- `DtvAirController`, an `IO80211Controller`, and `DtvAirStation`, an `IO80211InfraProtocol` (Apple's
+  `IO80211Family`, declared by the headers `tools/kexthdr` generates): the same card, core and thread
+  with `dtvwifi=2`, as a Mac's own Wi-Fi card, so that macOS's Wi-Fi menu, airportd and System Settings
+  drive it. They stand in place of `DtvWiFiInterface`; `dtvwifi=1` is unchanged. After
+  [Pectin](https://github.com/Cosmo/pectin) (MIT, read at `8faf196`: `drivers/wifi/wifi_native_*.cpp`),
+  which found the order of the calls, their values and the messages on the same build of macOS, and
+  Project Malum's port of it (MIT, read at `9e7ee669`). Pectin copies Apple's vtables as it starts; ours
+  are C++ subclasses, checked slot by slot by `scripts/build-kext.sh`. The bytes exchanged with macOS are
+  laid out by `dtv_wcl.c`, but for the answers of a word or two (`DtvAir.cpp`).
+  macOS calls on threads of its own: a getter answers from the shell's state, a setter copies the
+  request and wakes the core's thread, which carries it out after its next pass and posts what happened
+  under the controller's command gate, our lock never held (`DtvAirWork.cpp`). A scan only
+  listens, unless macOS names the networks that it looks for: one that hides its name answers nothing
+  else, so the scan then asks for them by name, on the air (Pectin's `250624d` and `76cb1c7`), and a join
+  takes an access point without a name when macOS chose that very one (`7b9528a`). What a scan
+  hears goes to a table and to macOS when it is over, and each request has its one end, also when it is
+  given up. A join takes the PMK that macOS gives; the core does the four-way handshake. macOS decides
+  whether a link that was lost is joined again, sets the country, and may give the station a private
+  address. While the card is started again the driver is said to be gone, then back. The packets are `IOSkywalkFamily`'s, from four queues through a ring of 128
+  (`DtvAirPackets.cpp`), and **every frame passes the network guard both ways**, by the code
+  `DtvWiFiInterface` calls (`DtvWiFiGuard.h`), with the same `dtvnet_open`. `dtv-wifi` still shows the
+  state and scans; its `join` and `leave` are refused.
+  A step of the start that fails is named in the log (`dtv air: … FAILED`), the steps before it are undone
+  and the machine runs without Wi-Fi. The first time macOS asks for something that is not served, the log
+  names it. No name of a network, no address and no key is logged.
+  Not done: WPA3 and open networks, a passphrase in place of a PMK, roaming, AWDL (AirDrop), an access
+  point of ours, the transmit power. `IO80211Family` and CoreCapture join the closure by the kext's
+  `OSBundleLibraries`, whatever the argument. On the board (`m27-hw-290`) every step passes, and macOS
+  lists the networks around with their level and their security, 46 minutes long, 419 scans, without a
+  fault. **No network was joined from the menu yet.**
 - `DtvBluetooth`, an `IORS232SerialStreamSync` (Apple's `IOSerialFamily`, declared by the header
   `tools/kexthdr` generates) named `BLTH` over the core `dtv_bt.c`: the Bluetooth half of the
   same CYW43455 on BCM2712's UARTA (`0x10_7d50c000`, GIC SPI 276), as `/dev/cu.BLTH` for macOS's
@@ -152,8 +200,9 @@ One kext, twelve classes (ADR 0018 point 2):
   only moves the FIFOs under the UART's spin lock, with the thread's poll as the safety net. The
   core is C11 over a struct of ops, tested over the strict fake of `tests/bt_host.c`: the
   bring-up, a chip that does not answer, CTS held low, an interrupt that never comes, a lost
-  byte, a storm of 200,000 bytes, a port closed while it opens, and 20,000 mutated H4 streams
-  under the sanitizers. **Nothing ran on the board.** `tools/bt/dtv-btprobe.c`
+  byte, a storm of 200,000 bytes, a port closed while it opens or in the middle of a packet, and
+  20,000 mutated H4 streams under the sanitizers; the port itself over `tests/bt_port_host.cpp`: a
+  flush, a close and a slow reader. **Nothing ran on the board.** `tools/bt/dtv-btprobe.c`
   (`scripts/build-bt-tool.sh`) sends HCI_Reset and Read_Local_Version and prints the answers.
 - `AppleSMC`, a plain `IOService` over the core `dtv_smc.c`, with the user client
   `AppleSMCClient` (the name Apple's Sandbox profiles allow): the SMC service this machine does not have. libSMC finds the service by
@@ -441,6 +490,39 @@ and the linked `build/kexts/DtvGraphics`.
   directly in `DisplayAttributes`), and `DefaultColorSpaceIsSRGB` from byte 24 bit 2 when EDID
   primaries are used. Absent, 0, no EDID, a bad header or a bad checksum keeps the fixed values
   bit for bit. Tested on the host (`tests/dtv_ident_host.c`).
+- `DtvScreen` (`DtvScreen.cpp` over the cores `dtv_kms.c`, `dtv_timings.c` and `dtv_screen.c`; `dtvscreen2=1|2`, off and silent
+  without it) and `DtvScreenFramebuffer` (`DtvScreenFramebuffer.cpp`, `DtvScreenFrames.cpp`), a second subclass of Apple's
+  `IOMobileFramebufferLegacy`: a second screen, on the HDMI port that does not show the console's frame, its signal ours from
+  the pixels to the wires. The first display's file, `DtvMobileFramebuffer.cpp`, is not touched and its object file is the same to
+  the byte: a step of the second one that fails says so in one line, prefix `dtv screen2: `, and leaves it out. One thread of its
+  own does all that touches the port or takes time. It waits for the first display to have started; takes the port that
+  `dtv_kms_init` finds free, and only if the other one shows the console; takes three buffers of 3840x2160 in one piece each
+  (99 MB; or of 2560x1600, 1920x1200, 1920x1080 when there is no room, and then the larger signals are not offered) and gives them
+  to the GPU as targets 3 to 5; and makes the framebuffer, before any monitor is known, with a node
+  `/arm-io/disp-hdmi-secondary` by which `IOMobileFramebuffer.framework` counts two displays: WindowServer looks once, as it starts.
+  Then it reads the hot-plug line every second. Two readings that agree make a change. A monitor: its EDID, its list of signals as
+  timing elements with `dtv_timings.h`'s IDs, the preferred one lit on a black picture, then macOS is told by Apple's own
+  `hotPlug_notify()`. No monitor any more: macOS is told, then the port goes dark. A mode chosen in System Settings changes the
+  signal (slot 291 waits for the thread), and the one before comes back when it does not start. The display's sleep, which macOS
+  asks through the power state that `AppleParavirtDisplay` lets programs change, and the machine's stop make the port dark.
+  What comes next is decided in `dtv_screen.c`, tested on the host (`tests/dtv_screen_host.c`: scenarios, a random walk, 34
+  mutations all caught). `dtv_kms_start` answering that there is no room beside the first screen, or a port that does not go dark,
+  end the second screen for the boot; in the last case its buffers may still be read, so nothing is written there again.
+  The frames go as with `dtvfbring=2 dtvfbcursor=1 dtvfbpace=1`, at the signal's own rate, and are always copied whole: the
+  kernel's record of what changed in a surface is forgotten once read, and the first display would miss what the second one
+  took. A picture smaller than the signal is scaled by the HVS, for which the signal has to be lit again: a dark moment at each
+  change of size. HiDPI sizes are offered up to the signal's own size (`IOMFBMaxSrcPixels`, `IOMFBScalingLimits`), not above,
+  because the HVS only enlarges here. No Underscan slider. `dtvscreen2=2` lights the port with no monitor on it, 1920x1080 at 60 Hz,
+  and tells macOS that a display is there: for the bench. `dtvscreen2_cob=1` lets the HVS's line buffer be shared out anew under the
+  first screen when nothing is left of it. `dtvfbcost=N` gives it a line of its own. The HDMI sound keeps to the port of the
+  console's frame (`DtvHdmiPorts.h`), and the two drivers take turns on the register that has the clocks of both ports. After
+  Pectin (MIT, commit `8faf196`, `drivers/display/display_bcm2712.cpp`, `display_hotplug.hpp`) and Project Malum's port of it
+  (MIT, `9e7ee66`): the framebuffer that waits for its monitor, the node, the properties, the order at a hot plug.
+  A program is given the services that were there before it the last one first, and WindowServer takes the first display it gets
+  for the main one: once ours is published, `dtv_metaclass_instance_last()` of our kernel puts the first display after it, which
+  keeps the menus and the Dock. **On the board with no monitor on the port** (`m27-hw-291` to `293`): lit beside the first
+  display, two desktops, the change of size, the sleep and the halt; a real monitor, and one plugged in while it runs, are to be
+  tried.
 - `DtvEdid` (`DtvEdid.cpp` over the core `dtv_edid.c`; `dtvedid=1`, off without it): the
   monitor's EDID, read once through the firmware and logged. It publishes `DtvEDID` (the raw
   bytes), `DtvEDIDPreferred` and `DtvEDIDAudio` (OSBoolean, true when the sink takes 2-channel

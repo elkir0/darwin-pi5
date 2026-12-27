@@ -1689,8 +1689,12 @@ static void test_present_target(void)
 
 	/* Given: the slot under fPresentLock, as a present holds it, the map under fBoLock. */
 	trace.clear();
-	CHECK(give(0, &target[0]) == 0 && give(1, &target[1]) == 0 && give(2, &target[2]) == 0);
-	CHECK(so_far() == "P+ B+ map B- P- P+ B+ map B- P- P+ B+ map B- P-");
+	std::string given_all;
+	for (uint32_t i = 0; i < DTV_V3D_PRESENT_TARGETS; i++) {
+		CHECK(give(i, &target[i]) == 0);
+		given_all += i == 0 ? "P+ B+ map B- P-" : " P+ B+ map B- P-";
+	}
+	CHECK(so_far() == given_all);
 	for (uint32_t i = 0; i < DTV_V3D_PRESENT_TARGETS; i++) {
 		const struct dtv_v3d_present_target &given = dtv_v3d_present_targets[i];
 
@@ -1702,7 +1706,7 @@ static void test_present_target(void)
 	/* The index is taken: EBUSY; the first giving stands, and nothing more is kept. */
 	trace.clear();
 	CHECK(give(1, &target[0]) == EBUSY);
-	CHECK(so_far() == "P+ P-" && maps == 3);
+	CHECK(so_far() == "P+ P-" && maps == DTV_V3D_PRESENT_TARGETS);
 	CHECK(target[0].held == 2 && target[0].wired == 1 && target[1].held == 2);
 	CHECK(holds == 0 && held_locks == 0);
 	printf("test_present_target\n");
@@ -1720,7 +1724,9 @@ static void test_present_to(void)
 	CHECK(blits == 1 && holds == 0 && held_locks == 0 && frame.wired == 0 && frame.held == 1);
 	/* One line a boot: how many buffers there are, when the first frame goes to one. */
 	CHECK(log_lines == 1);
-	CHECK(log_first == "dtv gpu: present: frames go to 3 buffers of the display's");
+	CHECK(log_first == "dtv gpu: present: frames go to " +
+				   std::to_string(DTV_V3D_PRESENT_TARGETS) +
+				   " buffers of the display's");
 	CHECK(copy(0) == 0 && log_lines == 1);
 
 	/* Without the queue. */
@@ -1788,8 +1794,9 @@ static void test_present_beside(void)
 	CHECK(frame.wired == 0 && frame.held == 1 && service.fPresents == 1);
 	CHECK(service.fPresentFailed == 0);
 	CHECK(log_lines == 1);
-	CHECK(log_first ==
-	      "dtv gpu: present: frames go to 3 buffers of the display's, beside the GPU's jobs");
+	CHECK(log_first == "dtv gpu: present: frames go to " +
+				   std::to_string(DTV_V3D_PRESENT_TARGETS) +
+				   " buffers of the display's, beside the GPU's jobs");
 
 	/* Without the queue there is no worker: fJobLock only. */
 	presents(1, false);

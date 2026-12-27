@@ -128,6 +128,10 @@ reads them, and where an operation makes or reads a member as the other kind a c
 NIR gives to a copy or a vector (uint, which only means "bits") was taken at its word, and a half that went through one
 reached its reader as its raw bits. `tests/test_air_half.py`.
 
+A half that is only moved, from a private array to a texture, has the store alone to say what it is: `air.write_texture`
+of halves is now a store of `float16`, and the pass reads that type for the value (an `image_store`'s fourth source).
+Before, its bits were stored as a number, about 0 (`tests/test_metal_pixel_transfer.py`).
+
 ### Numbers that are not 32 bits wide (DarwinTV, 2026-12-20)
 
 Found by running Project Malum's AIR test shaders (`tests/graphics/air-unit`, MIT) through this directory, then
@@ -150,6 +154,33 @@ about 180 small kernels of our own on softpipe and on the board:
 Not taken: a threadgroup pointer made into an integer and back, refused with a sentence.
 `tests/test_air_int64.py`, `test_air_narrow.py`, `test_air_v3d_code.py`, `test_air_address_space.py`,
 `test_air_malum.py`.
+
+### OpenGL's `texture2D()` on the V3D (DarwinTV, 2026-12-26)
+
+Apple's converter of GLSL programs (`tools/gpu/metal/glcoreir.m`) has each `texture2D()` add to its LOD bias a float of
+the uniform buffer, at the offset -1: in front of the buffer (macOS 27, whether the GL state has a bias or not). The
+second texture unit's is 48 bytes further, at 47, and is read as it is there, off its place, as on a Mac.
+Metal leaves such a read undefined; it is 0 here, no bias, on the V3D as on softpipe (`zero_before_ubo_instr`).
+Before that, V3D's compiler was given a float off its place, split it for ever and died: VLC did each time a film
+started. `tools/gpu/mesa-patches/0032` mends the splitting for any float whose known offset is no multiple of 4.
+Tests: `tests/test_air_alignment.py`.
+
+### Arguments numbered by function constants (DarwinTV, 2026-12-26)
+
+`[[texture(n)]]` may be an expression of function constants: the metadata then names a global that a constructor
+computes, not a number. `argument_index()` works it out for buffers, textures, samplers and tables, and refuses by name
+what it cannot. It was 0 for all of them when the driver specialises functions itself (`dtvmetal_fc=1`): VideoToolbox's
+pixel transfer (`VTMTSComputeFunction`) read and wrote texture 0, the first plane of its source, and left its target
+empty. With this, on a Mac, the same transfer through this driver over softpipe gives Apple's bytes.
+Tests: `tests/test_metal_pixel_transfer.py`.
+
+### Private arrays and small loops of a kernel (DarwinTV, 2026-12-26)
+
+Private memory is the V3D's memory, so an array that stays there is paid at every access. `unroll_private_loops()`
+unrolls a kernel's loops of at most 16 turns whose count is fixed, a loop of two ended by a flag among them
+(`count_first_turns`), and keeps the result only if no private memory is left. VideoToolbox's transfer of a film's
+picture went from 2,917 instructions of the V3D with 909 accesses to private memory to 791 with none; it had taken 95 ms
+a picture on the board. `AIR_KEEP_LOOPS=1` on the Mac leaves the loops. Tests: `tests/test_air_private_loops.py`.
 
 ### What a function takes (DarwinTV, 2026-12-22)
 

@@ -1,0 +1,32 @@
+From: DarwinTV <darwintv@local>
+Date: Sat, 26 Dec 2026 09:00:00 -0400
+Subject: [PATCH] broadcom/compiler: a word off its place ends in bytes
+
+A 32-bit access known not to start on a multiple of 4 bytes is split: a byte,
+a half, up to the next multiple of 4. From there the callback asked for words
+again, and of the one to three bytes that were left it made no component at
+all. nir_lower_mem_access_bit_sizes() asserts that there is one; without
+assertions it went round for ever, wrote its list of 128 pieces over the stack
+and died on the builder it had overwritten. What is left now goes in a half
+and a byte, for loads and for stores.
+
+Generated-by: LLM
+---
+diff --git a/src/broadcom/compiler/v3d_nir_lower_load_store_bitsize.c b/src/broadcom/compiler/v3d_nir_lower_load_store_bitsize.c
+index 709343c..5aa919d 100644
+--- a/src/broadcom/compiler/v3d_nir_lower_load_store_bitsize.c
++++ b/src/broadcom/compiler/v3d_nir_lower_load_store_bitsize.c
+@@ -160,6 +160,12 @@ v3d_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
+         else if (align == 2)
+                 bit_size = MIN2(bit_size, 16);
+ 
++        /* Nor more than what is left: a word that does not start on a multiple
++         * of 4 bytes ends one to three bytes past the next one.
++         */
++        if (bytes < bit_size / 8)
++                bit_size = bytes >= 2 ? 16 : 8;
++
+         /* But we only support single component loads for anything below 32 bit.
+          * And only up to 4 components for 32 bit.
+          */
+

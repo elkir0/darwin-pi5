@@ -1,0 +1,64 @@
+From e649bac7c43c770896e881fb517105fbf99558e2 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 26 Dec 2026 22:25:21 -0400
+Subject: [PATCH] libkern: a published service may be put after the others of
+ its class (macOS route)
+
+A program that asks for the services that are there is given the last one first
+(IOServiceUserNotification::copyNextObject), and WindowServer takes the first display it gets for the
+main one: with two displays published by one driver, the second had the Dock and the menu bar.
+dtv_metaclass_instance_last() puts an instance back at the end of those its class keeps, under the
+lock of the sets, so that DtvGraphics gives that place to its first display once the second is
+published.
+---
+ config/Private.arm64.darwintv.exports |  3 +++
+ libkern/c++/OSMetaClass.cpp           | 22 ++++++++++++++++++++++
+ 2 files changed, 25 insertions(+)
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index 5b21f4b..b95ea64 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -569,3 +569,6 @@ _dtv_usbhost_cfg_write
+ _dtv_usbhost_cpu
+ _dtv_usbhost_nub
+ __ZN14AppleSMCFamily9metaClassE
++# A published service put after the others that its class keeps, so that the first display is still
++# the one a program is given first (libkern/c++/OSMetaClass.cpp, kexts/DtvGraphics/DtvScreen.cpp).
++_dtv_metaclass_instance_last
+diff --git a/libkern/c++/OSMetaClass.cpp b/libkern/c++/OSMetaClass.cpp
+index b7ce8ca..04dbe33 100644
+--- a/libkern/c++/OSMetaClass.cpp
++++ b/libkern/c++/OSMetaClass.cpp
+@@ -1086,6 +1086,28 @@ OSMetaClass::removeInstance(const OSObject * instance, bool super) const
+ 	}
+ }
+ 
++/*
++ * macOS route: an instance that is published goes to the end of those its class keeps, and its class
++ * to the end of its superclass's when it has no other, at once for whoever looks.  A program that
++ * asks for the services that are there gets the last one first
++ * (IOServiceUserNotification::copyNextObject), and takes the first display it gets for the main one:
++ * DtvGraphics gives that place back to the first display once the second is published
++ * (kexts/DtvGraphics/DtvScreen.cpp).  The caller holds a reference on the instance.
++ */
++extern "C" __attribute__((visibility("default"))) void
++dtv_metaclass_instance_last(const OSObject * instance);
++
++extern "C" void
++dtv_metaclass_instance_last(const OSObject * instance)
++{
++	const OSMetaClass * metaClass = instance->getMetaClass();
++
++	IOLockLock(sInstancesLock);
++	metaClass->removeInstance(instance, true);
++	metaClass->addInstance(instance, true);
++	IOLockUnlock(sInstancesLock);
++}
++
+ void
+ OSMetaClass::applyToInstances(OSOrderedSet * set,
+     OSMetaClassInstanceApplierFunction  applier,
+-- 
+2.52.0
+

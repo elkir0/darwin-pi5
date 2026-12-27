@@ -208,8 +208,11 @@ void dtv_hdmiaudio_feed_step(struct dtv_hdmiaudio_feed *f, struct dtv_hdmiaudio_
  */
 
 /* Both ports' link checks and register state, logged; nothing is written.  Returns the port
- * whose link checks pass (the hot-plug and scheduler bits), or -1 when neither does. */
-int dtv_hdmiaudio_probe(const struct dtv_hdmiaudio_ops *ops, void *ctx, uint32_t rate_hz);
+ * whose link checks pass (the hot-plug and scheduler bits), or -1 when neither does.  When both
+ * do, `console`, the port that shows the console's frame, or the first one when that is not
+ * known (-1). */
+int dtv_hdmiaudio_probe(const struct dtv_hdmiaudio_ops *ops, void *ctx, uint32_t rate_hz,
+			int console);
 
 /* Wire the state to the ops and validate the config; 0 or the negative of an errno. */
 int dtv_hdmiaudio_init(struct dtv_hdmiaudio_state *s, const struct dtv_hdmiaudio_ops *ops,

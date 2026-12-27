@@ -15,10 +15,14 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_launchdlist import fake_rootless_plist
 from tests.test_payload import make_macho
-from tools.installer import boot, cli, image, kernel, media, rootfs
+from tools import launchdlist
+from tools.adt.adt import blob_value
+from tools.installer import apfs, boot, cli, image, kernel, media, rootfs, verify
 from tools.installer.common import InstallError
 from tools.installer.kernel import DiskIdentity
+from tools.payload.payload import parse_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 DISK = DiskIdentity(
@@ -188,6 +192,31 @@ def test_a_payload_names_the_volumes_and_fits(payload: bytes) -> None:
         boot.check_payload(payload[:-1] + bytes([payload[-1] ^ 1]), config, "payload.bin")
 
 
+def test_a_payload_carries_blobs_such_as_launchd_list(tmp_path: Path) -> None:
+    macho, _, _ = make_macho()
+    (tmp_path / "kernel").write_bytes(macho)
+    (tmp_path / "cache").write_bytes(struct.pack("<II", 1, 8) + bytes(24))
+    apples, _ = fake_rootless_plist()
+    services = (ROOT / "tools/guest-update/services.tsv").read_text(encoding="utf-8")
+    list_file = tmp_path / "launchd-list.plist"
+    list_file.write_bytes(launchdlist.extend(apples, launchdlist.labels(services)))
+    out = tmp_path / "payload.bin"
+    kernel.make_payload(
+        out,
+        kernel=tmp_path / "kernel",
+        cache=tmp_path / "cache",
+        line=kernel.boot_line(kernel.PROFILES["strict"], split=True),
+        sip_off=0,
+        disk=DISK,
+        blobs={launchdlist.BLOB: list_file},
+        when=1,
+    )
+    raw = out.read_bytes()
+    assert boot.check_payload(raw, "ramfsaddr=0x10000000\n", "payload.bin") == DISK
+    _, _, adt, _ = parse_payload(raw)
+    assert blob_value(adt, launchdlist.BLOB) == list_file.read_bytes()
+
+
 def test_the_loader_says_whether_it_takes_a_compressed_payload() -> None:
     assert not kernel.can_compress({"loader": {"features": []}})
     assert not kernel.can_compress({})
@@ -298,15 +327,27 @@ def test_the_settings_say_what_was_chosen(data: FakeTree) -> None:
     )
     choice = store["SystemDefault"]["Linked"]["Content"]["Choices"][0]
     assert choice["Files"][0]["path"] == rootfs.WALLPAPER
+    dock_apps = [
+        tile["tile-data"]["file-data"]["_CFURLString"]
+        for tile in data.plist("/Users/marie/Library/Preferences/com.apple.dock.plist")[
+            "persistent-apps"
+        ]
+    ]
+    settings_index = dock_apps.index("/System/Applications/System Settings.app")
+    assert dock_apps[settings_index + 1] == "/Applications/Pi Companion.app"
 
 
 def test_the_metal_bundle_is_protected_and_the_rest_is_not(data: FakeTree, tmp_path: Path) -> None:
     metal = "Library/GPUBundles/DtvMetal.bundle/Contents/MacOS/DtvMetal"
-    for name in (metal, "Library/LaunchDaemons/a.plist"):
+    helper = "usr/local/libexec/dtv/dtv-companion-helper"
+    app_bin = "Applications/Pi Companion.app/Contents/MacOS/PiCompanion"
+    app_info = "Applications/Pi Companion.app/Contents/Info.plist"
+    for name in (metal, helper, app_bin, app_info, "Library/LaunchDaemons/a.plist"):
         path = tmp_path / "kit" / "guest" / name
-        path.parent.mkdir(parents=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")
-    (tmp_path / "kit/guest" / metal).chmod(0o755)
+    for exe in (metal, helper, app_bin):
+        (tmp_path / "kit/guest" / exe).chmod(0o755)
     rootfs.add_kit_files(data, tmp_path / "kit")  # type: ignore[arg-type]
     assert data.files["/" + metal] == {
         "mode": 0o755,
@@ -315,6 +356,86 @@ def test_the_metal_bundle_is_protected_and_the_rest_is_not(data: FakeTree, tmp_p
     }
     assert data.files["/Library/GPUBundles/DtvMetal.bundle"]["flags"] == rootfs.SF_RESTRICTED
     assert data.files["/Library/LaunchDaemons/a.plist"]["flags"] == 0
+    assert data.files["/" + helper]["mode"] == 0o755 and data.files["/" + helper]["flags"] == 0
+    assert data.files["/" + app_bin]["mode"] == 0o755 and data.files["/" + app_bin]["flags"] == 0
+    assert data.files["/" + app_info]["mode"] == 0o644 and data.files["/" + app_info]["flags"] == 0
+
+
+def test_verify_check_data_checks_companion_files() -> None:
+    class FakeVolume:
+        def __init__(self, entries: dict[str, apfs.Inode]) -> None:
+            self._paths = {path: idx for idx, path in enumerate(entries, start=10)}
+            self._inodes = [(idx, entries[path]) for path, idx in self._paths.items()]
+
+        def paths(self) -> dict[str, int]:
+            return dict(self._paths)
+
+        def inodes(self) -> list[tuple[int, apfs.Inode]]:
+            return list(self._inodes)
+
+    good = {
+        path: apfs.Inode(uid, gid, 0o100000 | mode, flags)
+        for path, uid, gid, mode, flags in verify.DATA_FILES
+    }
+    good["/Users/marie"] = apfs.Inode(501, 20, 0o40755, 0)
+    messages: list[str] = []
+    verify.check_data(FakeVolume(good), messages.append)  # type: ignore[arg-type]
+    assert any("owners and flags right" in line for line in messages)
+
+    for required in (
+        "/usr/local/libexec/dtv/dtv-companion-helper",
+        "/Library/LaunchDaemons/org.darwin-pi5.companion.plist",
+        "/Applications/Pi Companion.app/Contents/MacOS/PiCompanion",
+    ):
+        missing = {k: v for k, v in good.items() if k != required}
+        with pytest.raises(InstallError, match="has no"):
+            verify.check_data(FakeVolume(missing), lambda _line: None)  # type: ignore[arg-type]
+        wrong_mode = dict(good)
+        inode = good[required]
+        wrong_mode[required] = apfs.Inode(inode.uid, inode.gid, 0o100600, inode.flags)
+        with pytest.raises(InstallError, match="not 0:0"):
+            verify.check_data(FakeVolume(wrong_mode), lambda _line: None)  # type: ignore[arg-type]
+
+
+def test_make_launchd_list_and_warnings(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    kit = tmp_path / "kit"
+    services = kit / "guest/usr/local/libexec/dtv/services.tsv"
+    services.parent.mkdir(parents=True)
+    shutil.copy(ROOT / "tools/guest-update/services.tsv", services)
+
+    system = tmp_path / "system"
+    target = system / launchdlist.PATH
+    out = tmp_path / "launchd-list.plist"
+
+    # Missing Apple file -> one-line warning, no output
+    assert not rootfs.make_launchd_list(system, kit, out)
+    assert not out.exists()
+    warn = capsys.readouterr().out.strip().splitlines()
+    assert len(warn) == 1 and "warning:" in warn[0]
+
+    # Valid Apple file -> written with same size and all services
+    apples, base_labels = fake_rootless_plist()
+    target.parent.mkdir(parents=True)
+    target.write_bytes(apples)
+    assert rootfs.make_launchd_list(system, kit, out)
+    assert out.stat().st_size == 3445
+    assert set(base_labels) <= set(plistlib.loads(out.read_bytes())["RemovableServices"])
+
+    # Another form -> one-line warning, stale output removed
+    target.write_bytes(plistlib.dumps({"Other": True}, fmt=plistlib.FMT_XML))
+    assert not rootfs.make_launchd_list(system, kit, out)
+    assert not out.exists()
+    warn = capsys.readouterr().out.strip().splitlines()
+    assert len(warn) == 1 and "warning:" in warn[0]
+
+    # No room -> one-line warning, no output
+    target.write_bytes(
+        plistlib.dumps({"RemovableServices": {"org.demo.only": True}}, fmt=plistlib.FMT_BINARY)
+    )
+    assert not rootfs.make_launchd_list(system, kit, out)
+    assert not out.exists()
+    warn = capsys.readouterr().out.strip().splitlines()
+    assert len(warn) == 1 and "warning:" in warn[0]
 
 
 # ---- the state and the command line ----
@@ -376,6 +497,167 @@ def test_there_is_no_default_password(tmp_path: Path, monkeypatch: pytest.Monkey
             cli.choices(options("--name", "marie", "--password-file", str(tmp_path / "password")))
 
 
+def test_a_slip_in_the_password_is_asked_again(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    typed = iter(["a secret!", "a secrte!", "abc", "abc", "a secret!", "a secret!"])
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _question: next(typed))
+    assert cli._password(options()) == "a secret!"
+    said = capsys.readouterr().out
+    assert "not the same" in said and "4 characters" in said and "secret" not in said
+
+    def closed(_question: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr(cli.getpass, "getpass", closed)
+    with pytest.raises(InstallError, match="no answer"):
+        cli._password(options())
+
+
+@pytest.mark.parametrize("made", [False, True])
+def test_the_questions_come_before_the_long_steps(
+    made: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+
+    def long_step(_path: Path) -> None:
+        asked.append("the restore image")
+        raise InstallError("far enough")
+
+    monkeypatch.setattr(image, "read_manifest", lambda _kit: {"files": []})
+    monkeypatch.setattr(image, "check_kit", lambda _kit, _manifest: None)
+    monkeypatch.setattr(image, "need_free", lambda *_: None)
+    monkeypatch.setattr(image.medias, "check_ipsw", long_step)
+    if made:  # by a run that something stopped: its account is there, nothing is asked
+        (tmp_path / "macos.img").write_bytes(b"")
+        (tmp_path / "state.json").write_text('{"macos": {"from": "", "account": "marie"}}')
+    request = image.Request(
+        kit=tmp_path,
+        work=tmp_path,
+        out=tmp_path / "out.img",
+        size=image.DEFAULT_SIZE,
+        profile="everyday",
+        local_network=False,
+        ipsw=tmp_path / "x.ipsw",
+        media=None,
+        radio={},
+        choices=lambda: asked.append("the account"),  # type: ignore[arg-type, return-value]
+    )
+    with pytest.raises(InstallError, match="far enough"):
+        image.make(request)
+    assert asked == (["the restore image"] if made else ["the account", "the restore image"])
+
+
+def test_image_step5_step6_launchd_list_state_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kit = tmp_path / "kit"
+    work = tmp_path / "work"
+    media_dir = tmp_path / "media"
+    media_dir.mkdir()
+    for name in ("sys.dmg", "os.dmg", "kc", "tc"):
+        (media_dir / name).write_bytes(name.encode())
+    given = media.Media(
+        media_dir / "sys.dmg",
+        media_dir / "os.dmg",
+        None,
+        media_dir / "kc",
+        (media_dir / "tc",),
+    )
+
+    macos_calls = 0
+    payload_blobs: list[dict[str, Path]] = []
+
+    def fake_make_isc(out: Path) -> None:
+        out.write_bytes(b"isc")
+
+    def fake_kernel(_kit: Path, _manifest: object, _media: object, k: Path, c: Path) -> None:
+        k.write_bytes(b"kernel")
+        c.write_bytes(b"cache")
+
+    def fake_make_macos(
+        _kit: Path,
+        _media: object,
+        out: Path,
+        *,
+        size: int,
+        choices: rootfs.Choices,
+        launchd_list: Path | None = None,
+    ) -> DiskIdentity:
+        nonlocal macos_calls
+        macos_calls += 1
+        out.write_bytes(b"macos")
+        if launchd_list is not None:
+            launchd_list.write_bytes(b"list-bytes")
+        return DISK
+
+    def fake_make_payload(
+        out: Path, *, blobs: dict[str, Path] | None = None, **_more: object
+    ) -> None:
+        payload_blobs.append(dict(blobs or {}))
+        out.write_bytes(b"payload")
+
+    def fake_compose(out: Path, **_more: object) -> None:
+        out.write_bytes(b"disk")
+
+    manifest = {
+        "version": "1.0",
+        "source": {"commit": "abc"},
+        "macos": {"version": "27.2.1", "build": "26B131"},
+        "files": [],
+    }
+    monkeypatch.setattr(image, "read_manifest", lambda _kit: manifest)
+    monkeypatch.setattr(image, "check_kit", lambda _kit, _m: None)
+    monkeypatch.setattr(image, "need_free", lambda *_: None)
+    monkeypatch.setattr(image.kernels, "check_collection", lambda _kit, _c: None)
+    monkeypatch.setattr(image, "_kernel", fake_kernel)
+    monkeypatch.setattr(image.rootfs, "make_isc", fake_make_isc)
+    monkeypatch.setattr(image.rootfs, "make_macos", fake_make_macos)
+    monkeypatch.setattr(image.kernels, "make_payload", fake_make_payload)
+    monkeypatch.setattr(image, "boot_files", lambda *_, **__: {})
+    monkeypatch.setattr(image, "compose", fake_compose)
+    monkeypatch.setattr(image.verify, "check_image", lambda *_: None)
+
+    def run_once(out_name: str, *, keep_parts: bool) -> None:
+        request = image.Request(
+            kit=kit,
+            work=work,
+            out=tmp_path / out_name,
+            size=image.DEFAULT_SIZE,
+            profile="everyday",
+            local_network=False,
+            ipsw=None,
+            media=given,
+            radio={},
+            choices=lambda: CHOICES,
+            keep_parts=keep_parts,
+            apple_checks=False,
+        )
+        image.make(request)
+
+    # First run with keep_parts=True: step 5 runs, both payloads get launchd-list, file kept.
+    run_once("disk1.img", keep_parts=True)
+    assert macos_calls == 1
+    assert payload_blobs == [{launchdlist.BLOB: work / image.LAUNCHD_LIST}] * 2
+    assert (work / image.LAUNCHD_LIST).is_file()
+
+    # Second run with volumes and launchd-list kept: step 5 is skipped.
+    payload_blobs.clear()
+    run_once("disk2.img", keep_parts=True)
+    assert macos_calls == 1
+    assert payload_blobs == [{launchdlist.BLOB: work / image.LAUNCHD_LIST}] * 2
+
+    # Remove launchd-list.plist while macos.img is kept: step 5 must run again,
+    # and keep_parts=False removes launchd-list.plist at the end.
+    (work / image.LAUNCHD_LIST).unlink()
+    payload_blobs.clear()
+    run_once("disk3.img", keep_parts=False)
+    assert macos_calls == 2
+    assert payload_blobs == [{launchdlist.BLOB: work / image.LAUNCHD_LIST}] * 2
+    assert not (work / image.LAUNCHD_LIST).exists()
+
+
 def test_a_dry_run_changes_nothing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -423,3 +705,4 @@ def test_the_python_of_a_mac_can_load_all_of_the_kit() -> None:
     )
     assert done.returncode == 0, done.stderr[-600:]
     assert "tools.installer.cli" in names and "tools.prelink.emit" in names
+    assert "tools.launchdlist" in names

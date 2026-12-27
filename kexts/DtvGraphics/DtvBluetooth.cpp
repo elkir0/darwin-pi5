@@ -29,7 +29,10 @@
  * and active flags, a receive ring and a transmit ring for the clients, and the waits they make
  * on their own threads, each interruptible (Malum 24dd0f7: one that is not makes a killed process
  * spin).  A write that finds the ring full waits for the chip at most kDtvTxWaitMs; a client that
- * waits for its open waits for the core's own bound.
+ * waits for its open waits for the core's own bound.  A flush or a close falls into the middle of
+ * a packet of which the chip, or the client, has had the start: what is dropped then ends between
+ * two packets, and a reader that gives room back wakes the thread (Pectin 9339450 and 122fbc9,
+ * MIT).
  *
  * Without the boot argument dtvbt=1 the class logs nothing and does not start.  Without the
  * firmware in the payload, or with a chip that does not answer, the core says it once and the
@@ -74,6 +77,10 @@ static const uint32_t kTxRing = 8192;
  * have room for: two events (dtv_bt_take_rx) and a chunk. */
 static const uint32_t kChunk = 1024;
 static const uint32_t kRxFloor = 2u * DTV_BT_PACKET_MAX + kChunk;
+/* The most a pass takes from the core in one go: more turns than its ring of 16 KiB needs. */
+static const uint32_t kRxTurns = 64;
+/* How long the thread gives the core's ring to take the end of a packet of a client that left. */
+static const uint32_t kDtvFinishMs = 20;
 /* The counters are published that often at the most, and only when a byte moved. */
 static const uint64_t kStatsUs = 2000000;
 
@@ -105,6 +112,9 @@ class DtvBluetooth : public IORS232SerialStreamSync
 	IOInterruptState fHwState = 0; /* the thread's interrupts before it took fHwLock */
 	/* ---- under fPortLock ---- */
 	uint32_t fRxHead = 0, fRxTail = 0, fTxHead = 0, fTxTail = 0;
+	struct dtv_bt_h4 fRxEdge = {}; /* what entered the receive ring: is it inside a packet? */
+	struct dtv_bt_h4 fTxEdge = {}; /* the same of what left the transmit ring for the core */
+	bool fRxSkip = false;	       /* a flush cut a packet: the rest of it is dropped too */
 	uint32_t fState = DTV_SERIAL_S_INITIAL;
 	uint32_t fBaud =
 	    DTV_BT_BAUD_HIGH;	 /* as the family reports it: the port does not change it */
@@ -134,6 +144,7 @@ class DtvBluetooth : public IORS232SerialStreamSync
 	void run();
 	void pass(bool timedOut);
 	uint32_t takeTx(uint32_t waiting);
+	void finishTx();
 	bool stopThread();
 	void wakeWorker();
 	void waitWorker(uint32_t us, bool *timedOut);
@@ -160,6 +171,9 @@ class DtvBluetooth : public IORS232SerialStreamSync
 
 	/* The port, under fPortLock. */
 	void clearRings();
+	bool rxTaken(uint32_t n);
+	void rxDiscard();
+	void txDiscard();
 	void txUpdateState();
 	void wakeState();
 
@@ -496,9 +510,41 @@ void DtvBluetooth::clearRings()
 {
 	fRxHead = fRxTail = 0;
 	fTxHead = fTxTail = 0;
+	fRxEdge = {};
+	fTxEdge = {};
+	fRxSkip = false;
 	fState |= DTV_SERIAL_S_TXQ_EMPTY | DTV_SERIAL_S_TXQ_LOW_WATER | DTV_SERIAL_S_RXQ_EMPTY;
 	fState &= ~(DTV_SERIAL_S_RXQ_FULL | DTV_SERIAL_S_RXQ_HIGH_WATER | DTV_SERIAL_S_TXQ_FULL |
 		    DTV_SERIAL_S_TXQ_HIGH_WATER | DTV_SERIAL_S_TX_BUSY);
+}
+
+/* The client read n bytes.  True when that gives the ring the room the thread stopped for: it left
+ * the rest in the core, the UART's interrupts may be off for it, and only its clock would bring it
+ * back (Pectin 122fbc9, MIT). */
+bool DtvBluetooth::rxTaken(uint32_t n)
+{
+	bool stopped = kRxRing - (fRxTail - fRxHead) < kRxFloor;
+
+	fRxHead += n;
+	return stopped && kRxRing - (fRxTail - fRxHead) >= kRxFloor;
+}
+
+/* What was received and not read, dropped; with it the rest of a packet that is still arriving,
+ * which the client would read as the start of one. */
+void DtvBluetooth::rxDiscard()
+{
+	fRxHead = fRxTail;
+	fRxSkip = fRxSkip || fRxEdge.type != 0u || fRxEdge.left != 0u;
+	fState |= DTV_SERIAL_S_RXQ_EMPTY;
+	fState &= ~(DTV_SERIAL_S_RXQ_FULL | DTV_SERIAL_S_RXQ_HIGH_WATER);
+}
+
+/* What is queued and not sent, dropped; but the end of a packet whose start the core has: the chip
+ * would take the next command for it. */
+void DtvBluetooth::txDiscard()
+{
+	fTxTail = fTxHead + dtv_bt_rest(&fTxEdge, fTx, kTxRing, fTxHead, fTxTail - fTxHead);
+	txUpdateState();
 }
 
 /* The state of the transmit queue, and who waits for room or for its end. */
@@ -559,14 +605,29 @@ uint32_t DtvBluetooth::takeTx(uint32_t waiting)
 		return 0;
 	}
 	IOLockLock(fPortLock);
+	if (n > fTxTail - fTxHead) {
+		n = fTxTail - fTxHead; /* flushed since it was counted */
+	}
 	for (uint32_t i = 0; i < n; i++) {
 		fChunk[i] = fTx[fTxHead & (kTxRing - 1u)];
+		(void)dtv_bt_follow(&fTxEdge, fChunk[i]);
 		fTxHead++;
 	}
 	IOLockUnlock(fPortLock);
 	/* Only this thread fills the core's ring and only its FIFO empties it: the room only grew
 	 * since it was read, and the core takes all n. */
 	return dtv_bt_put_tx(fCore, fChunk, n);
+}
+
+/* The end of a packet that a client left queued when it closed the port (txDiscard), to the core,
+ * whose close then sees it out. */
+void DtvBluetooth::finishTx()
+{
+	for (uint32_t ms = 0; fTxTail != fTxHead && ms < kDtvFinishMs; ms++) {
+		if (takeTx(fTxTail - fTxHead) == 0) {
+			IOSleep(1); /* the core's ring empties at 300 bytes a millisecond */
+		}
+	}
 }
 
 /*
@@ -586,6 +647,7 @@ void DtvBluetooth::pass(bool timedOut)
 	if (fCloseRequest) {
 		fCloseRequest = false;
 		IOLockUnlock(fPortLock);
+		finishTx();
 		dtv_bt_close(fCore);
 		IOLockLock(fPortLock);
 		IOLockWakeup(fPortLock, (void *)&fCloseRequest, true);
@@ -609,28 +671,40 @@ void DtvBluetooth::pass(bool timedOut)
 		moved = true;
 	}
 
-	/* Received: as much as the clients' ring has room for, and a whole event more. */
-	room = kRxRing - (fRxTail - fRxHead);
-	if (room >= kRxFloor) {
-		n = dtv_bt_take_rx(fCore, fChunk, room < kChunk ? room : kChunk);
-		if (n != 0) {
-			IOLockLock(fPortLock);
-			for (uint32_t i = 0; i < n; i++) {
+	/* Received: as much as the clients' ring has room for, and a whole event more.  Until the
+	 * core has no more: a chunk is about 500 bytes, and what is left would wait for the next
+	 * wake.  Without room, the client that reads wakes the thread. */
+	for (uint32_t turn = 0; turn < kRxTurns; turn++) {
+		room = kRxRing - (fRxTail - fRxHead);
+		n = room >= kRxFloor ? dtv_bt_take_rx(fCore, fChunk, kChunk) : 0;
+		if (n == 0) {
+			break;
+		}
+		IOLockLock(fPortLock);
+		for (uint32_t i = 0; i < n; i++) {
+			bool skip = fRxSkip;
+
+			if (dtv_bt_follow(&fRxEdge, fChunk[i])) {
+				fRxSkip = false; /* the packet that a flush cut ends here */
+			}
+			if (!skip) {
 				fRx[fRxTail & (kRxRing - 1u)] = fChunk[i];
 				fRxTail++;
 			}
+		}
+		if (fRxTail != fRxHead) {
 			fState &= ~DTV_SERIAL_S_RXQ_EMPTY;
 			fState |= DTV_SERIAL_S_RX_EVENT;
-			if (kRxRing - (fRxTail - fRxHead) < kRxFloor) {
-				fState |= DTV_SERIAL_S_RXQ_HIGH_WATER;
-			} else {
-				fState &= ~DTV_SERIAL_S_RXQ_HIGH_WATER;
-			}
-			IOLockWakeup(fPortLock, (void *)&fRxTail, false);
-			IOLockWakeup(fPortLock, (void *)&fState, false);
-			IOLockUnlock(fPortLock);
-			moved = true;
 		}
+		if (kRxRing - (fRxTail - fRxHead) < kRxFloor) {
+			fState |= DTV_SERIAL_S_RXQ_HIGH_WATER;
+		} else {
+			fState &= ~DTV_SERIAL_S_RXQ_HIGH_WATER;
+		}
+		IOLockWakeup(fPortLock, (void *)&fRxTail, false);
+		IOLockWakeup(fPortLock, (void *)&fState, false);
+		IOLockUnlock(fPortLock);
+		moved = true;
 	}
 
 	/* To send: the clients' bytes into the core's ring, which puts them in the FIFO at once
@@ -928,7 +1002,8 @@ uint64_t DtvBluetooth::__kexthdr_slot_272(uint64_t a1, uint64_t, uint64_t, uint6
 	return result(givenUp ? kIOReturnAborted : opened ? kIOReturnSuccess : kIOReturnNotReady);
 }
 
-/* releasePort (slot 273): the client is gone; the thread drops the rings for its own. */
+/* releasePort (slot 273): the client is gone; the thread ends the packet it left half sent, and
+ * drops the rings for its own. */
 uint64_t DtvBluetooth::__kexthdr_slot_273(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
 					  uint64_t, uint64_t)
 {
@@ -940,7 +1015,8 @@ uint64_t DtvBluetooth::__kexthdr_slot_273(uint64_t, uint64_t, uint64_t, uint64_t
 	} else {
 		fActive = false;
 		fAcquired = false;
-		clearRings();
+		rxDiscard();
+		txDiscard();
 		fState &= ~(DTV_SERIAL_S_ACQUIRED | DTV_SERIAL_S_ACTIVE | DTV_SERIAL_S_TX_BUSY);
 		fCloseRequest = true;
 		wakeState();
@@ -1067,13 +1143,11 @@ uint64_t DtvBluetooth::__kexthdr_slot_278(uint64_t a1, uint64_t a2, uint64_t, ui
 		}
 		break;
 	case DTV_SERIAL_E_TXQ_FLUSH:
-		fTxHead = fTxTail = 0;
-		txUpdateState();
+		txDiscard();
 		break;
 	case DTV_SERIAL_E_RXQ_FLUSH:
-		fRxHead = fRxTail = 0;
-		fState |= DTV_SERIAL_S_RXQ_EMPTY;
-		fState &= ~(DTV_SERIAL_S_RXQ_FULL | DTV_SERIAL_S_RXQ_HIGH_WATER);
+		rxDiscard();
+		wake = true; /* the ring has its room again */
 		break;
 	case DTV_SERIAL_E_DATA_RATE:
 	case DTV_SERIAL_E_RX_DATA_RATE:
@@ -1199,6 +1273,7 @@ uint64_t DtvBluetooth::__kexthdr_slot_281(uint64_t a1, uint64_t a2, uint64_t a3,
 	uint32_t *event = (uint32_t *)a1;
 	uint32_t *data = (uint32_t *)a2;
 	bool sleep = a3 != 0u;
+	bool wake = false;
 	IOReturn rc = kIOReturnSuccess;
 
 	if (event == nullptr || data == nullptr) {
@@ -1228,12 +1303,15 @@ uint64_t DtvBluetooth::__kexthdr_slot_281(uint64_t a1, uint64_t a2, uint64_t a3,
 	if (rc == kIOReturnSuccess && fRxTail != fRxHead) {
 		*event = DTV_SERIAL_E_VALID_DATA_BYTE;
 		*data = fRx[fRxHead & (kRxRing - 1u)];
-		fRxHead++;
+		wake = rxTaken(1);
 		if (fRxTail == fRxHead) {
 			fState |= DTV_SERIAL_S_RXQ_EMPTY;
 		}
 	}
 	IOLockUnlock(fPortLock);
+	if (wake) {
+		wakeWorker();
+	}
 	return result(rc);
 }
 
@@ -1308,6 +1386,7 @@ uint64_t DtvBluetooth::__kexthdr_slot_283(uint64_t a1, uint64_t a2, uint64_t a3,
 	uint32_t *count = (uint32_t *)a3;
 	uint32_t wanted = (uint32_t)a4;
 	uint32_t got = 0;
+	bool wake = false;
 	IOReturn rc = kIOReturnSuccess;
 
 	if (count == nullptr || (buffer == nullptr && size != 0u)) {
@@ -1333,10 +1412,11 @@ uint64_t DtvBluetooth::__kexthdr_slot_283(uint64_t a1, uint64_t a2, uint64_t a3,
 		}
 	}
 	if (rc == kIOReturnSuccess) {
-		while (got < size && fRxTail != fRxHead) {
-			buffer[got++] = fRx[fRxHead & (kRxRing - 1u)];
-			fRxHead++;
+		while (got < size && fRxTail - fRxHead != got) {
+			buffer[got] = fRx[(fRxHead + got) & (kRxRing - 1u)];
+			got++;
 		}
+		wake = rxTaken(got);
 		if (fRxTail == fRxHead) {
 			fState |= DTV_SERIAL_S_RXQ_EMPTY;
 			fState &= ~(DTV_SERIAL_S_RXQ_FULL | DTV_SERIAL_S_RXQ_HIGH_WATER);
@@ -1346,5 +1426,8 @@ uint64_t DtvBluetooth::__kexthdr_slot_283(uint64_t a1, uint64_t a2, uint64_t a3,
 		*count = got;
 	}
 	IOLockUnlock(fPortLock);
+	if (wake) {
+		wakeWorker();
+	}
 	return result(rc);
 }

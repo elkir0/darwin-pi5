@@ -38,6 +38,7 @@ from tools.installer.media import Media
 
 DEFAULT_SIZE = 56 * 10**9  # with BOOT and iSC, under what a drive sold as 64 GB really has
 ROOM = 75 * 10**9  # with a restore image that is there: opened images, volumes, the disk
+LAUNCHD_LIST = "launchd-list.plist"
 BLUETOOTH = "cyw43455-bt"
 FIRMWARE_FILES = {
     "cyw43455-fw": ("brcmfmac43455-sdio.bin", "fw.bin"),
@@ -58,7 +59,7 @@ class Request:
     ipsw: Path | None
     media: Media | None  # parts given one by one: a lab, or another way to open them
     radio: Mapping[str, Path]
-    choices: Callable[[], rootfs.Choices]  # asked for only when the volumes are to be made
+    choices: Callable[[], rootfs.Choices]  # asked for at the start, if the volumes are to be made
     again: bool = False
     keep_parts: bool = False
     apple_checks: bool = True
@@ -214,6 +215,11 @@ def make(request: Request) -> Path:
             if entry["path"].startswith(folders)
         ]
 
+    # The questions come before the long steps: a wrong answer must not cost their minutes (Pectin,
+    # issue 62). Volumes that are there already are kept or not at step 5, which may still ask.
+    macos = request.work / "macos.img"
+    choices = None if "macos" in state.steps and macos.exists() else request.choices()
+
     say("== 2. the restore image")
     if request.media is not None:
         media = request.media
@@ -239,24 +245,42 @@ def make(request: Request) -> Path:
         state.set("isc", rootfs.ISC_SIZE)
 
     say("== 5. the volumes of macOS")
-    macos = request.work / "macos.img"
+    launchd_list = request.work / LAUNCHD_LIST
     made_from = [part_of_kit("guest/", "configs/"), request.size]
     made_from += [
         _of(path) for path in (media.system, media.system_cryptex, media.app_cryptex) if path
     ]
-    if state.done("macos", made_from, macos):
+    need_list = state.steps.get("macos", {}).get("launchd_list", True)
+    required = (macos, launchd_list) if need_list else (macos,)
+    if state.done("macos", made_from, *required):
         known = state.steps["macos"]
         say(f"   made already, with the account {known['account']!r} (--again makes them anew)")
         disk = DiskIdentity(**known["disk"])
     else:
-        choices = request.choices()
-        disk = rootfs.make_macos(request.kit, media, macos, size=request.size, choices=choices)
-        state.set("macos", made_from, account=choices.name, disk=disk.__dict__)
+        choices = choices or request.choices()
+        disk = rootfs.make_macos(
+            request.kit,
+            media,
+            macos,
+            size=request.size,
+            choices=choices,
+            launchd_list=launchd_list,
+        )
+        state.set(
+            "macos",
+            made_from,
+            account=choices.name,
+            disk=disk.__dict__,
+            launchd_list=launchd_list.is_file(),
+        )
 
     say("== 6. the payloads")
+    from tools import launchdlist
+
     payloads = {}
     compress = kernels.can_compress(manifest)
     split = kernels.has_feature(manifest, "kernel", "kernel-args")
+    blobs = {launchdlist.BLOB: launchd_list} if launchd_list.is_file() else {}
     for profile in PROFILES.values():
         path = request.work / profile.payload
         line = kernels.boot_line(profile, local_network=request.local_network, split=split)
@@ -268,6 +292,7 @@ def make(request: Request) -> Path:
             sip_off=profile.sip_off,
             disk=disk,
             firmware=request.radio,
+            blobs=blobs,
             compress=compress,
         )
         payloads[profile.name] = path
@@ -290,7 +315,7 @@ def make(request: Request) -> Path:
     if request.apple_checks:
         verify.check_with_apple(request.out, lambda line: say(f"   {line}"))
     if not request.keep_parts:
-        for path in (macos, isc, kernel, *payloads.values()):
+        for path in (macos, isc, kernel, launchd_list, *payloads.values()):
             path.unlink(missing_ok=True)
     say(f"== {request.out}: {human(request.out.stat().st_size)}, right")
     return request.out

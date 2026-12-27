@@ -21,10 +21,10 @@
  *     (flushInputQueue) outside the transmit lock, never from the hard interrupt;
  *   - the link status follows the association (setLinkUp): up when the core's link state is
  *     DTV_CYW_LINK_UP (the keys installed, the controlled port open), down otherwise;
- *   - every frame, in and out, passes dtv_netguard_verdict before it moves; refused frames
- *     are freed and counted (total and per verdict), logged by decade.  The mode comes from
- *     dtvnet_open=0|1|2 (DtvEthArg.h: 0 local, 1 open, 2 web; absent or any other value is
- *     0), as DtvEthernet.cpp does.
+ *   - every frame, in and out, passes the network guard before it moves (DtvWiFiGuard.h, shared
+ *     with DtvAir); refused frames are freed and counted (total and per verdict), logged by
+ *     decade.  The mode comes from dtvnet_open=0|1|2 (DtvEthArg.h: 0 local, 1 open, 2 web;
+ *     absent or any other value is 0), as DtvEthernet.cpp does.
  *
  * The interface exists only once the firmware is up and its MAC is known: DtvWiFi creates
  * and starts it from its thread, after dtv_cyw43455_download has returned.  The MAC is the
@@ -55,10 +55,8 @@
  * __TEXT is empty (ADR 0020).
  */
 #include "DtvWiFiInterface.h"
-#include "DtvEthArg.h"
 #include "IOEthernetInterface.h"
 #include "dtv_mbuf.h"
-#include "dtv_netguard.h"
 
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
@@ -104,40 +102,6 @@ OSDefineMetaClassAndStructors(DtvWiFiInterface, IOEthernetController);
 /* ---- The helpers -------------------------------------------------------------------------- */
 
 void
-DtvWiFiInterface::countDecade(uint64_t *counter, const char *what)
-{
-	uint64_t n = ++*counter;
-	uint64_t m = n;
-
-	while (m >= 10u && m % 10u == 0u) {
-		m /= 10u;
-	}
-	if (m == 1u) {
-		IOLog("dtv wifi: %s: %llu in all\n", what, (unsigned long long)n);
-	}
-}
-
-void
-DtvWiFiInterface::countGuardDrop(uint64_t *total, uint64_t byVerdict[DTV_NETGUARD_VERDICT_COUNT],
-    int verdict, const char *dir)
-{
-	(*total)++;
-	if (verdict < 0 || verdict >= DTV_NETGUARD_VERDICT_COUNT) {
-		return;
-	}
-	uint64_t n = ++byVerdict[verdict];
-	uint64_t m = n;
-
-	while (m >= 10u && m % 10u == 0u) {
-		m /= 10u;
-	}
-	if (m == 1u) {
-		IOLog("dtv wifi: %s frame refused by guard (%s): %llu in all\n", dir,
-		    dtv_netguard_reason(verdict), (unsigned long long)n);
-	}
-}
-
-void
 DtvWiFiInterface::reportLink(bool up)
 {
 	uint32_t status = kDtvLinkValid;
@@ -177,21 +141,7 @@ DtvWiFiInterface::attachWifi(const uint8_t mac[6], void (*wake)(void *ctx), void
 		}
 	}
 
-	/* Read dtvnet_open once (0 local, 1 open, 2 web; any other value is 0). */
-	fGuardMode = dtvNetGuardMode();
-	if (fGuardMode == DTV_NETGUARD_MODE_OPEN) {
-		IOLog("dtv wifi: network guard mode=%s (dtvnet_open=1): OFF, every frame may "
-		      "pass\n",
-		    dtv_netguard_mode_name(fGuardMode));
-	} else if (fGuardMode == DTV_NETGUARD_MODE_WEB) {
-		IOLog("dtv wifi: network guard mode=%s (dtvnet_open=2): local + global unicast, "
-		      "Apple networks and DNS guarded\n",
-		    dtv_netguard_mode_name(fGuardMode));
-	} else {
-		IOLog("dtv wifi: network guard mode=%s (dtvnet_open=0): local frames only "
-		      "(dtvnet_open=2 for web, 1 for open)\n",
-		    dtv_netguard_mode_name(fGuardMode));
-	}
+	dtvWiFiGuardBegin(&fGuard);
 	return true;
 }
 
@@ -219,17 +169,15 @@ DtvWiFiInterface::deliverRx(const uint8_t *frame, uint32_t len)
 	mbuf_t m;
 
 	if (len < 14u || len > DTV_WIFI_MAX_FRAME) {
-		countDecade(&fRxNoMbuf, "a received frame of a bad length, dropped");
+		dtvWiFiCountDecade(&fRxNoMbuf, "a received frame of a bad length, dropped");
 		return;
 	}
-	int verdict = dtv_netguard_verdict(frame, len, 0, fGuardMode);
-	if (verdict != DTV_NETGUARD_PASS) {
-		countGuardDrop(&fGuardDropRx, fGuardDropRxByVerdict, verdict, "received");
+	if (!dtvWiFiGuardPasses(&fGuard, frame, len, false)) {
 		return;
 	}
 	m = dtv_mbuf_frame(frame, len, MBUF_WAITOK);
 	if (m == nullptr) {
-		countDecade(&fRxNoMbuf, "a received frame with no mbuf, dropped");
+		dtvWiFiCountDecade(&fRxNoMbuf, "a received frame with no mbuf, dropped");
 		return;
 	}
 	IOLockLock(fTxLock);
@@ -240,7 +188,7 @@ DtvWiFiInterface::deliverRx(const uint8_t *frame, uint32_t len)
 		fInputQueued = true;
 	} else {
 		mbuf_freem(m);
-		countDecade(&fRxNoMbuf, "a received frame before the interface was ready, dropped");
+		dtvWiFiCountDecade(&fRxNoMbuf, "a received frame before the interface was ready, dropped");
 	}
 	IOLockUnlock(fTxLock);
 	/* The flush, outside fTxLock (slot 278, IONetworkInterface::flushInputQueue()). */
@@ -411,25 +359,18 @@ DtvWiFiInterface::__kexthdr_slot_273(uint64_t a1, uint64_t, uint64_t, uint64_t, 
 		total += l;
 	}
 	if (overflow || total < 14u || total > DTV_WIFI_MAX_FRAME) {
-		countDecade(&fTxDropped, "a frame too long or too short to send, dropped");
-	} else {
-		int verdict = dtv_netguard_verdict(fTxStaging, (uint32_t)total, 1, fGuardMode);
+		dtvWiFiCountDecade(&fTxDropped, "a frame too long or too short to send, dropped");
+	} else if (dtvWiFiGuardPasses(&fGuard, fTxStaging, (uint32_t)total, true)) {
+		uint8_t next = (uint8_t)((fTxHead + 1u) % DTV_WIFI_TX_SLOTS);
 
-		if (verdict != DTV_NETGUARD_PASS) {
-			countGuardDrop(&fGuardDropTx, fGuardDropTxByVerdict, verdict, "sent");
+		if (next == fTxTail) {
+			dtvWiFiCountDecade(&fTxDropped, "a frame when the transmit queue is full, dropped");
 		} else {
-			uint8_t next = (uint8_t)((fTxHead + 1u) % DTV_WIFI_TX_SLOTS);
-
-			if (next == fTxTail) {
-				countDecade(&fTxDropped,
-				    "a frame when the transmit queue is full, dropped");
-			} else {
-				memcpy(fTxBuf[fTxHead], fTxStaging, total);
-				fTxLen[fTxHead] = (uint16_t)total;
-				fTxHead = next;
-				queued = true;
-				rc = kDtvOutputSuccess;
-			}
+			memcpy(fTxBuf[fTxHead], fTxStaging, total);
+			fTxLen[fTxHead] = (uint16_t)total;
+			fTxHead = next;
+			queued = true;
+			rc = kDtvOutputSuccess;
 		}
 	}
 	IOLockUnlock(fTxLock);

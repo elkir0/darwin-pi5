@@ -22,6 +22,10 @@ FIFO, a log line under the UART's lock, a GPIO or pin-controller word written wi
 lock, the interrupt line unmasked twice, a command that is not H4, two million register accesses
 without a delay.  Every check prints one line on failure; the last line is "N checks, F failed".
 
+The shell, ``DtvBluetooth.cpp``, is built whole over ``tests/bt_port_host.cpp``, which fakes the
+core and the few kernel calls it makes: what a flush, a close and a slow reader do to a packet that
+is half through the port.
+
 Nothing proprietary enters the tests: the firmware the fake serves is bytes of its own.
 """
 
@@ -31,6 +35,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -40,6 +45,21 @@ KEXT = ROOT / "kexts" / "DtvGraphics"
 CORE_C = KEXT / "dtv_bt.c"
 CORE_H = KEXT / "dtv_bt.h"
 HOST_SOURCE = ROOT / "tests" / "bt_host.c"
+PORT_SOURCE = ROOT / "tests" / "bt_port_host.cpp"
+
+# What DtvBluetooth.cpp includes of the kernel: empty files here, the names are in PORT_SOURCE.
+KERNEL_HEADERS = [
+    "IOKit/IOLib.h",
+    "IOKit/IOLocks.h",
+    "IOKit/IOService.h",
+    "IORS232SerialStreamSync.h",
+    "kern/clock.h",
+    "kern/thread.h",
+    "libkern/c++/OSDictionary.h",
+    "mach/thread_policy.h",
+    "pexpert/pexpert.h",
+    "sys/proc.h",
+]
 
 BUILD_FLAGS = [
     "-std=gnu11",
@@ -71,6 +91,9 @@ EXPECTED_CASES = [
     "== the lock the Wi-Fi driver shares: with it, and without",
     "== the client's commands to the chip: whole, in order",
     "== the guard: BlueTool never reaches the chip, and no client loads code",
+    "== a port closed in the middle of what the chip sends: read away, not read as new",
+    "== a port closed in the middle of a command: the chip gets its end",
+    "== the rest of a packet, at every byte of a stream",
     "== 20,000 mutated H4 streams",
 ]
 
@@ -212,3 +235,43 @@ def test_core_over_the_fake(tmp_path: Path) -> None:
     assert not any(ln.startswith("FAIL") for ln in lines), "\n".join(
         ln for ln in lines if ln.startswith("FAIL")
     )
+
+
+def test_port_over_a_fake_core(tmp_path: Path) -> None:
+    """The port and the thread's pass of the shell, with the core's own follower of a stream."""
+    cc = compiler()
+    for name in KERNEL_HEADERS:
+        header = tmp_path / "kernel" / name
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text("")
+    # the core, for dtv_bt_follow and dtv_bt_rest: the scenario has the other functions of its API
+    faked = re.findall(r"^\w[\w ]*\b(dtv_bt_\w+)\(", CORE_H.read_text(), re.MULTILINE)
+    assert {"dtv_bt_follow", "dtv_bt_rest", "dtv_bt_take_rx"} <= set(faked)
+    core = tmp_path / "core.c"
+    core.write_text(
+        "".join(
+            f"#define {name} core_{name}\n"
+            for name in faked
+            if name not in ("dtv_bt_follow", "dtv_bt_rest")
+        )
+        + '#include "dtv_bt.c"\n'
+    )
+    obj = tmp_path / "core.o"
+    binary = tmp_path / "bt_port_host"
+    flags = [flag for flag in BUILD_FLAGS if not flag.startswith("-std")]
+    warnings = ["-Wno-unused-function"]  # a kernel call that no scenario reaches
+    includes = [f"-I{tmp_path / 'kernel'}", f"-I{KEXT}"]
+    for command in (
+        [cc, "-std=gnu11", *flags, f"-I{KEXT}", "-c", str(core), "-o", str(obj)],
+        [cc, "-x", "c++", "-std=gnu++17", *flags, *warnings, *includes, str(PORT_SOURCE)]
+        + ["-x", "none", str(obj), "-lstdc++" if sys.platform != "darwin" else "-lc++"]
+        + ["-o", str(binary)],
+    ):
+        built = subprocess.run(command, capture_output=True, check=False)
+        assert built.returncode == 0, built.stderr.decode(errors="replace")
+        assert b"warning" not in built.stderr, built.stderr.decode(errors="replace")
+    ran = subprocess.run([str(binary)], capture_output=True, check=False, timeout=60)
+    stdout = ran.stdout.decode(errors="replace")
+    assert ran.returncode == 0, stdout + ran.stderr.decode(errors="replace")
+    match = re.fullmatch(r"(\d+) checks, 0 failed", stdout.splitlines()[-1])
+    assert match is not None and int(match.group(1)) >= 60, stdout

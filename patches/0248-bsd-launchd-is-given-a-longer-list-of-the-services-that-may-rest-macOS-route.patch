@@ -1,0 +1,187 @@
+From d7589ec198d6b4661ddacd04b1e12a83811c8234 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Sat, 26 Dec 2026 23:25:30 -0400
+Subject: [PATCH] bsd: launchd is given a longer list of the services that may
+ rest (macOS route)
+
+With System Integrity Protection on, launchd ignores `launchctl disable` for a service of Apple's that
+is not in the list RemovableServices of its rootless plist, which it reads at its start: it starts the
+service, and drops the wish from its file.  Some forty services can do nothing on this board and take
+minutes of its processor.  A payload may carry a longer list (/chosen/dtv,blob-launchd-list, made by
+tools/launchdlist.py from Apple's own): before the first program starts, its bytes take the place of the
+file's in the page cache.  The file on the System volume is not written.
+---
+ bsd/conf/files              |   1 +
+ bsd/kern/dtv_launchd_list.c | 123 ++++++++++++++++++++++++++++++++++++
+ bsd/kern/kern_exec.c        |   6 ++
+ 3 files changed, 130 insertions(+)
+ create mode 100644 bsd/kern/dtv_launchd_list.c
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 882a9b2..194dea5 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -452,6 +452,7 @@ bsd/kern/kern_time.c			standard
+ bsd/kern/kern_trustcache.c  standard
+ bsd/kern/kern_codesigning.c standard
+ bsd/kern/dtv_k27_compat.c	standard
++bsd/kern/dtv_launchd_list.c	standard
+ bsd/kern/code_signing/txm.c standard
+ bsd/kern/code_signing/ppl.c standard
+ bsd/kern/code_signing/xnu.c standard
+diff --git a/bsd/kern/dtv_launchd_list.c b/bsd/kern/dtv_launchd_list.c
+new file mode 100644
+index 0000000..5e92db4
+--- /dev/null
++++ b/bsd/kern/dtv_launchd_list.c
+@@ -0,0 +1,123 @@
++/*
++ * The services of macOS that may be put to rest, as launchd reads them at its start.
++ *
++ * With System Integrity Protection on, launchd ignores `launchctl disable` for a service of Apple's
++ * that is not in the list "RemovableServices" of
++ * /System/Library/Sandbox/com.apple.xpc.launchd.rootless.plist: it logs "Ignoring disabled state due to
++ * rootless restrictions", starts the service, and drops the wish from its file.  The list is Apple's
++ * choice for a Mac.  This board has services that can do nothing on it (no Apple account, no Neural
++ * Engine) and that take minutes of its processor.
++ *
++ * The payload may carry a longer list, /chosen/dtv,blob-launchd-list, made by tools/launchdlist from
++ * Apple's own file: every entry of it, and those of tools/guest-update/services.tsv.  Before the first
++ * program starts, its bytes take the place of the file's in the page cache.  The file on the System
++ * volume is not written, the pages are not marked dirty, and what launchd protects otherwise stays
++ * protected.  Whoever can change the payload can change the kernel, so nothing more is trusted.
++ *
++ * The two have the same length, which is what fstat() goes on saying: tools/launchdlist pads the new one
++ * to it.  A list made for another version of macOS has another length: it is left out, with one line,
++ * and launchd reads Apple's.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/types.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
++#include <sys/kernel.h>
++#include <sys/proc_internal.h>
++#include <sys/ubc.h>
++#include <sys/ubc_internal.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <kern/kalloc.h>
++#include <pexpert/device_tree.h>
++
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++
++void dtv_launchd_list(proc_t p);
++
++#define LIST_PATH "/System/Library/Sandbox/com.apple.xpc.launchd.rootless.plist"
++#define LIST_PROPERTY "dtv,blob-launchd-list"
++
++/* The file's first page, in the page cache, with other bytes.  Its pages were just read. */
++static int
++list_replace(vnode_t vp, const void *list, uint32_t size)
++{
++	upl_page_info_t *pages = NULL;
++	vm_offset_t data = 0;
++	upl_t upl = NULL;
++
++	if (ubc_create_upl_kernel(vp, 0, PAGE_SIZE, &upl, &pages, UPL_SET_LITE | UPL_WILL_MODIFY,
++	    VM_KERN_MEMORY_FILE) != KERN_SUCCESS) {
++		return ENOMEM;
++	}
++	if (!upl_valid_page(pages, 0) || ubc_upl_map(upl, &data) != KERN_SUCCESS || data == 0) {
++		(void)ubc_upl_abort_range(upl, 0, PAGE_SIZE, UPL_ABORT_FREE_ON_EMPTY);
++		return EIO;
++	}
++	memcpy((void *)data, list, size);
++	(void)ubc_upl_unmap(upl);
++	/* clean: the volume is read-only, and the file on it is not to change */
++	(void)ubc_upl_commit_range(upl, 0, PAGE_SIZE, UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_FREE_ON_EMPTY);
++	return 0;
++}
++
++/* Called once, by the first process, before it becomes launchd. */
++void
++dtv_launchd_list(proc_t p)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	const void *list = NULL;
++	uint32_t size = 0;
++	vnode_t vp = NULLVP;
++	void *buffer;
++	off_t length = 0;
++	int residue = 0, error;
++	DTEntry chosen;
++
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, LIST_PROPERTY, &list, &size) != kSuccess) {
++		return;
++	}
++	error = vnode_lookup(LIST_PATH, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
++	if (error != 0) {
++		printf("dtv launchd: no list of its own on this volume (%d)\n", error);
++		return;
++	}
++	if (!vnode_isreg(vp) || vnode_size(vp, &length, ctx) != 0 || length != (off_t)size ||
++	    size == 0 || size > PAGE_SIZE) {
++		printf("dtv launchd: the payload's list has %u bytes, Apple's %lld: left out\n", size, length);
++		(void)vnode_put(vp);
++		return;
++	}
++	buffer = kalloc_data(size, Z_WAITOK);
++	error = buffer == NULL ? ENOMEM : vn_rdwr(UIO_READ, vp, (caddr_t)buffer, (int)size, 0, UIO_SYSSPACE,
++	    IO_NOAUTH, vfs_context_ucred(ctx), &residue, p);
++	if (error == 0 && residue == 0) {
++		error = list_replace(vp, list, size);
++	} else if (error == 0) {
++		error = EIO;
++	}
++	if (error == 0) {
++		/* the pages are held by the vnode: it stays */
++		error = vnode_ref(vp);
++	}
++	/* read again as launchd will */
++	if (error == 0) {
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)buffer, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH,
++		    vfs_context_ucred(ctx), &residue, p);
++	}
++	if (error == 0 && residue == 0 && memcmp(buffer, list, size) == 0) {
++		printf("dtv launchd: the payload's list of the services that may rest is in place (%u bytes)\n",
++		    size);
++	} else {
++		printf("dtv launchd: the payload's list is not in place (%d)\n", error);
++	}
++	kfree_data(buffer, size);
++	(void)vnode_put(vp);
++}
++
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index e2b49f0..d017205 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -126,6 +126,8 @@
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ /* osfmk/kern/dtv_permissive.c (ADR 0019): dtvhidepath= answers ENOENT to the exec of a named path */
+ extern int dtv_permissive_hide_exec_path(user_addr_t path);
++/* bsd/kern/dtv_launchd_list.c: a longer list of the services that may be put to rest */
++extern void dtv_launchd_list(proc_t p);
+ #endif /* DARWIN_TV_KEXT_ABI_MACOSX */
+ 
+ #include <ipc/ipc_types.h>
+@@ -8167,6 +8169,10 @@ load_init_program(proc_t p)
+ 	}
+ #endif
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_launchd_list(p);
++#endif /* DARWIN_TV_KEXT_ABI_MACOSX */
++
+ 	error = ENOENT;
+ 	for (i = 0; i < sizeof(init_programs) / sizeof(init_programs[0]); i++) {
+ 		printf("load_init_program: attempting to load %s\n", init_programs[i]);
+-- 
+2.52.0
+

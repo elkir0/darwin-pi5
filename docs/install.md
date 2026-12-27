@@ -29,9 +29,9 @@ Ethernet, the graphics chip, video and sound by HDMI, restart and shut down ([th
 | macOS from an **SD card** | **no**: this kernel has no driver that gives macOS the card. A card can only hold the start partition |
 | Pi 5 of 8 or 16 GB | prepared by reading and by calculation, **never run on such a board** ([what to look at](hardware/pi5-8gb.md)) |
 | Pi 5 of 2 GB | not tried |
-| Bluetooth | works in macOS's settings and finds the devices around, with a firmware to be given apart; pairing was not tried yet |
+| Bluetooth | works in macOS's settings, with a firmware to be given apart: a speaker was paired and plays; no other device was tried yet |
 | The camera, the 40-pin header | not driven |
-| Wi-Fi | a firmware to be given apart; joining a network was not proved on a real one |
+| Wi-Fi | a firmware to be given apart; a WPA2 network is joined with `dtv-wifi`; macOS's own menu shows the networks with `dtvwifi=2`, and joining from it was not tried yet |
 | Safari | public sites open. Apple's own servers are refused by the kernel, so what needs them (the App Store, iCloud, maps) does not work ([the web on the Pi](web-access.md)) |
 
 ## What you need
@@ -114,6 +114,8 @@ Count some 5 minutes on a fast SSD, and hours on a memory stick.
 2. Power it on. The first start takes several minutes, for macOS makes its caches and the graphics driver compiles; a black
    screen for two or three minutes is normal.
 
+Pi Companion is in the Dock: it lets you wake or put back to rest the background macOS services that the installer disables to keep the Pi responsive.
+
 The Pi 5 finds the drive with its factory settings. Its bootloader reads disks partitioned as GPT, tries the SD card, then USB
 ([`BOOT_ORDER`](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#BOOT_ORDER); a Pi 5 as sold has `0xf461`: card,
 NVMe, USB, again). **The installer never writes to the board's own memory (EEPROM)**, and nor does the disk. If you changed that
@@ -140,6 +142,7 @@ If you go to *strict* after using *everyday*, some folders made in between are r
 | `missing` in `doctor` | install what it names, or free some room |
 | `the SHA-256 is …, not Apple's` | the restore image is damaged: delete it and take it again |
 | `cannot be written: inside the Mac` and others | the drive is refused on purpose, and the line says why |
+| `disk… is in use on this Mac` | the lines below it name the program: close its windows on the drive, then press Return |
 | `the drive does not give back what was written` | write it again; a second time means a bad drive, cable or hub |
 | The Pi's light blinks and nothing comes | the supply (5 A), the blue port, no SD card, another drive |
 | It starts, then stops on text or on black | take a picture. The debug connector (3 pins, 115200 baud) tells the whole story ([test rig](hardware/test-rig.md)) |

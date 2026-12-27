@@ -208,8 +208,11 @@ extern "C" {
 
 /* ---- The device, as the device tree and Malum describe it ------------------------------------ */
 
-/* The PHY: a BCM54213PE at MDIO address 1, in RGMII-ID (D/bcm2712-rpi-5-b.dts:199-210). */
+/* The PHY: a BCM54213PE in RGMII-ID, at MDIO address 1 on the Pi 5 and the Pi 500
+ * (D/bcm2712-rpi-5-b.dts:199-210, ethernet-phy@1) and at 0 on a Compute Module 5
+ * (bcm2712-rpi-cm5-cm5io.dts, ethernet-phy@0; Project Malum, pull request 51, MIT). */
 #define DTV_GEM_PHY_ADDR 1u
+#define DTV_GEM_PHY_ADDR_CM5 0u
 /* Its reset line is RP1 GPIO 32, active low, asserted for 5 ms (the same node).  The core
  * does not touch a GPIO: ops->phy_reset does it, or does nothing. */
 #define DTV_GEM_PHY_RESET_MS 5u
@@ -425,6 +428,7 @@ struct dtv_gem {
 	uint32_t dcfg1;
 	uint32_t dcfg6;
 	bool addr64;	/* the DMA addresses 64 bits */
+	uint32_t phy_addr; /* where the PHY answered on MDIO: every frame goes there */
 
 	/* The rings and their buffers. Each ring carries one extra parked descriptor at slot
 	 * DTV_GEM_{RX,TX}_DESCS so secondary queues share RBQPH / TBQPH with queue 0. */

@@ -1,0 +1,4 @@
+/* What Finder and the menu bar call the application. */
+"CFBundleDisplayName" = "Compagnon Pi";
+"CFBundleName" = "Compagnon Pi";
+"NSAppleEventsUsageDescription" = "Pour redémarrer cet ordinateur quand vous appuyez sur Redémarrer.";

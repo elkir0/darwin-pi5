@@ -28,6 +28,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from tools.installer import apfs, py39  # noqa: F401 -- py39 before the tools
 from tools.installer.apfs import BLOCK, SF_RESTRICTED, ImageFile
@@ -125,7 +126,15 @@ def check_apfs(image: Path) -> None:
 # ---- the container of macOS ----
 
 
-def make_macos(kit: Path, media: Media, out: Path, *, size: int, choices: Choices) -> DiskIdentity:
+def make_macos(
+    kit: Path,
+    media: Media,
+    out: Path,
+    *,
+    size: int,
+    choices: Choices,
+    launchd_list: Path | None = None,
+) -> DiskIdentity:
     """Clone, grow, add, fill, detach, write the owners, check. ``out`` appears when it is right."""
     size -= size % BLOCK
     if size < SMALLEST:
@@ -141,18 +150,24 @@ def make_macos(kit: Path, media: Media, out: Path, *, size: int, choices: Choice
     os.truncate(part, size)
     with tempfile.TemporaryDirectory(prefix="dpi5-", dir=out.parent) as temporary:
         folder = Path(temporary)
+        staged_list = folder / "launchd-list.plist" if launchd_list is not None else None
         with Attached(part) as disk:
             container = disk.container()
             run(["diskutil", "apfs", "resizeContainer", container, "0"], what="growing macOS")
             for name, role in ((DATA, "D"), (PREBOOT, "B"), (VM, "V")):
                 _add_volume(container, name, role)
             group = _uuid(disk, DATA)
-            data = _fill_data(kit, media, disk, folder, choices)
+            data = _fill_data(kit, media, disk, folder, choices, staged_list)
             preboot = _fill_preboot(media, disk, folder, group)
         say("   owners, flags and the volume group")
         identity = _write_what_root_writes(part, data, preboot, group)
-    say("   fsck_apfs")
-    check_apfs(part)
+        say("   fsck_apfs")
+        check_apfs(part)
+        if launchd_list is not None:
+            if staged_list is not None and staged_list.is_file():
+                staged_list.replace(launchd_list)
+            else:
+                launchd_list.unlink(missing_ok=True)
     part.replace(out)
     return identity
 
@@ -185,8 +200,39 @@ def _progress(what: str) -> Callable[[int, int], None]:
     return show
 
 
+def make_launchd_list(system: Path, kit: Path, out: Path) -> bool:
+    """Extend Apple's launchd RemovableServices list with the kit's ``services.tsv``.
+
+    Missing file, unexpected form or insufficient room: warns in one line and leaves no file.
+    """
+    from tools import launchdlist
+
+    out.unlink(missing_ok=True)
+    apples = system / launchdlist.PATH
+    if not apples.is_file():
+        say(f"   warning: no {launchdlist.PATH} in the restore image; launchd's list is left out")
+        return False
+    services = kit / "guest" / LIBEXEC.lstrip("/") / "services.tsv"
+    try:
+        made = launchdlist.extend(
+            apples.read_bytes(), launchdlist.labels(services.read_text(encoding="utf-8"))
+        )
+    except (OSError, ValueError, ExpatError) as error:
+        say(f"   warning: launchd's list left out ({error})")
+        return False
+    part = out.with_name(out.name + ".part")
+    part.write_bytes(made)
+    part.replace(out)
+    return True
+
+
 def _fill_data(
-    kit: Path, media: Media, disk: Attached, folder: Path, choices: Choices
+    kit: Path,
+    media: Media,
+    disk: Attached,
+    folder: Path,
+    choices: Choices,
+    launchd_list: Path | None = None,
 ) -> dict[int, apfs.InodeEdit]:
     say("   Data: Apple's template")
     tree = Tree(disk.mount(disk.volume(DATA), folder / "data"), progress=_progress("Data"))
@@ -203,6 +249,8 @@ def _fill_data(
         if picture.is_file():
             tree.add_file("/.VolumeIcon.icns", picture.read_bytes())
             tree.mark("/", "com.apple.FinderInfo", CUSTOM_ICON)
+        if launchd_list is not None:
+            make_launchd_list(system, kit, launchd_list)
     say("   Data: the files of the kit and the account")
     add_kit_files(tree, kit)
     add_account(tree, kit, choices, version, folder)
@@ -336,6 +384,7 @@ def dock() -> dict:
     places = (
         "/Applications/Safari.app",
         "/System/Applications/System Settings.app",
+        "/Applications/Pi Companion.app",
         "/System/Applications/Utilities/Terminal.app",
         "/System/Applications/TextEdit.app",
     )

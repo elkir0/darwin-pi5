@@ -23,9 +23,12 @@ The Pi 5 firmware loads an arm64 kernel at `0x80000` when neither an armstub nor
 make BOARD=pi5 LOAD_ADDR=0x00080000 BUILD_NAME=pi5-0x80000   # -> build/pi5-0x80000/loader8.img
 ```
 
-The loader deliberately does **not** touch `IBRD`/`FBRD`: the firmware has
-already configured 115200 8N1, and the BCM2712 UART reference clock is not yet
-modelled here.
+The loader keeps the `IBRD`/`FBRD` it finds: the firmware has already configured
+115200 8N1.
+When the firmware left the UART alone (`IBRD` 0, a disk without `uart_2ndstage=1`), the loader sets
+115200 itself, from the 9.216 MHz of the device tree, and says so on the line `uart:`.
+A UART that transmits nothing all the same costs the loader one bounded wait; the kernel's own console
+(`pexpert/arm/pe_serial.c`) still waits for it without a bound.
 
 ## Boot flow
 

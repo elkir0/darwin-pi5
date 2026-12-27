@@ -331,7 +331,8 @@ void dtv_hdmiaudio_feed_step(struct dtv_hdmiaudio_feed *f, struct dtv_hdmiaudio_
 /* ---- The probe --------------------------------------------------------------------------------
  */
 
-int dtv_hdmiaudio_probe(const struct dtv_hdmiaudio_ops *ops, void *ctx, uint32_t rate_hz)
+int dtv_hdmiaudio_probe(const struct dtv_hdmiaudio_ops *ops, void *ctx, uint32_t rate_hz,
+			int console)
 {
 	const struct dtv_hdmiaudio_rate *rate = dtv_hdmiaudio_rate(rate_hz);
 	int picked = -1;
@@ -384,7 +385,7 @@ int dtv_hdmiaudio_probe(const struct dtv_hdmiaudio_ops *ops, void *ctx, uint32_t
 			 "DtvHdmiAudio: HDMI%u MAI ctl=0x%08x thr=0x%08x fmt=0x%08x smp=0x%08x "
 			 "DMA10 cs=0x%08x cb=0x%08x debug=0x%08x\n",
 			 port, mai_ctl, mai_thr, mai_fmt, mai_smp, dma_cs, dma_cb, dma_dbg);
-		if (up && picked < 0) {
+		if (up && (picked < 0 || (int)port == console)) {
 			picked = (int)port;
 		}
 	}

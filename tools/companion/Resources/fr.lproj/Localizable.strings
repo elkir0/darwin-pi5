@@ -1,0 +1,114 @@
+/* Compagnon Pi : tous les mots de la fenêtre, en français. Les mêmes clés que en.lproj (tests/test_companion_ui.py). */
+
+"app.name" = "Compagnon Pi";
+
+/* The two cards at the top */
+"preset.fast.name" = "Rapide";
+"preset.fast.line" = "Tout ce qui ne peut pas servir ici est au repos. Le mieux sur un Pi.";
+"preset.full.name" = "macOS complet";
+"preset.full.line" = "Tout tourne, comme sur un Mac. Plus lent les premières minutes.";
+
+/* The list */
+"section.services" = "Services";
+"section.care" = "Avec précaution";
+"usage.running" = "%1$d en marche, %2$@";
+"usage.partly" = "En partie";
+"badge.restart" = "après le redémarrage";
+"info.button" = "Informations : %@";
+"info.stops" = "Ce qui s’arrête avec";
+"info.needs" = "Ce qu’il lui faut";
+"info.services" = "Ses services";
+
+/* The bar at the bottom */
+"bar.waiting.one" = "1 changement prendra effet au redémarrage.";
+"bar.waiting.many" = "%d changements prendront effet au redémarrage.";
+"bar.restart" = "Redémarrer…";
+"bar.undo" = "Annuler";
+"bar.undo.help" = "Remet tout comme au démarrage de l’ordinateur";
+"bar.undo.none" = "Un groupe en partie actif au démarrage de l’ordinateur ne peut pas être remis d’ici";
+
+/* Questions */
+"button.cancel" = "Annuler";
+"button.ok" = "OK";
+"care.on.title" = "Activer « %@ » ?";
+"care.on.button" = "Activer";
+"care.off.title" = "Mettre au repos « %@ » ?";
+"care.off.button" = "Mettre au repos";
+"restart.title" = "Redémarrer maintenant ?";
+"restart.message" = "Enregistrez d’abord votre travail.";
+"restart.button" = "Redémarrer";
+
+/* When something is wrong */
+"strip.readonly" = "La partie qui fait les changements n’est pas installée ou ne répond pas. Vous pouvez regarder, pas changer.";
+"strip.locked" = "Avec ce démarrage, la protection de macOS garde ces services comme ils sont. Un darwin-pi5 plus récent peut les changer. Vous pouvez regarder, pas changer.";
+"unreadable.catalogue" = "La liste des services ne peut pas être lue.";
+"unreadable.state" = "L’état des services ne peut pas être lu.";
+"error.restart" = "Choisissez Redémarrer dans le menu Pomme.";
+"error.helper" = "La partie qui fait les changements ne répond pas.";
+"error.allowed" = "Seul un administrateur de cet ordinateur peut faire ce changement.";
+"error.refused" = "macOS a refusé ce changement.";
+"error.other" = "Ce changement n’a pas pu être fait.";
+"error.details" = "Détails : %@";
+
+/* The menu */
+"menu.read" = "Actualiser";
+
+/* The groups of services.tsv: name, line, stops, needs; and for "With care", what a change brings */
+"group.siri.name" = "Siri et Apple Intelligence";
+"group.siri.line" = "Ne marche pas ici, même activé.";
+"group.siri.stops" = "Siri, sa voix, et les outils d’écriture et d’image d’Apple Intelligence.";
+"group.siri.needs" = "Les serveurs d’Apple, que ce système refuse, et un Neural Engine, que cette machine n’a pas.";
+
+"group.suggestions.name" = "Suggestions";
+"group.suggestions.line" = "Apprend de vos habitudes pour proposer apps, contacts et recherches.";
+"group.suggestions.stops" = "Les suggestions de Siri, et ce qui est proposé dans Spotlight et dans le menu de partage.";
+"group.suggestions.needs" = "Les serveurs d’Apple pour une partie : ce système les refuse. Le reste n’a pas été essayé ici.";
+
+"group.photos.name" = "Analyse des photos";
+"group.photos.line" = "Cherche visages, scènes et textes dans vos images. Long et lourd ici.";
+"group.photos.stops" = "La recherche des visages, des scènes et des textes. La photothèque, les albums et les retouches marchent sans elle.";
+"group.photos.needs" = "Un Neural Engine, que cette machine n’a pas : c’est le processeur qui fait tout le travail.";
+
+"group.messages.name" = "Messages et FaceTime";
+"group.messages.line" = "Aussi les appels d’un iPhone, et Handoff.";
+"group.messages.stops" = "Messages, FaceTime, les appels d’un iPhone, et Handoff entre vos appareils.";
+"group.messages.needs" = "Un compte Apple et les serveurs d’Apple, que ce système refuse.";
+
+"group.findmy.name" = "Localiser";
+"group.findmy.line" = "Où sont vos appareils et vos objets.";
+"group.findmy.stops" = "Retrouver vos appareils d’ici, et retrouver cet ordinateur depuis un autre appareil.";
+"group.findmy.needs" = "Un compte Apple et les serveurs d’Apple, que ce système refuse.";
+
+"group.wallet.name" = "Cartes et Apple Pay";
+"group.wallet.line" = "Cartes, paiements et finances.";
+"group.wallet.stops" = "Cartes, les paiements avec Apple Pay, et le service de finances d’Apple.";
+"group.wallet.needs" = "Un compte Apple et les serveurs d’Apple, que ce système refuse, et une Secure Enclave, que cette machine n’a pas.";
+
+"group.games.name" = "Game Center";
+"group.games.line" = "Amis, scores et succès. Les jeux tournent sans lui.";
+"group.games.stops" = "Les amis, les scores et les succès de Game Center. Les jeux eux-mêmes tournent sans lui.";
+"group.games.needs" = "Un compte Apple, et les serveurs d’Apple, que ce système refuse.";
+
+"group.advertising.name" = "Publicité et mesures";
+"group.advertising.line" = "Publicités, essais et mesures d’Apple. Rien n’est perdu sans eux.";
+"group.advertising.stops" = "La publicité d’Apple, ses essais de nouveautés, et les mesures envoyées à Apple. Vous ne perdez rien.";
+"group.advertising.needs" = "Les serveurs d’Apple, que ce système refuse.";
+
+"group.home.name" = "Énergie de la maison et En classe";
+"group.home.line" = "Pour les appareils HomeKit, et les ordinateurs gérés par une école.";
+"group.home.stops" = "Les mesures d’énergie des appareils HomeKit, et la gestion de cet ordinateur par une école.";
+"group.home.needs" = "Un compte Apple avec des appareils HomeKit, ou une école qui gère cet ordinateur.";
+
+"group.protected.name" = "Musique et films protégés";
+"group.protected.line" = "Ne peut pas marcher ici. Vos propres fichiers se lisent sans.";
+"group.protected.stops" = "La musique et les films protégés par Apple (FairPlay). Ils ne peuvent pas être lus ici de toute façon ; vos propres fichiers, si.";
+"group.protected.needs" = "Un vrai Mac. Ici, ce service ne peut qu’échouer, et il est relancé à chaque fois.";
+"group.protected.on" = "Musique risque de ne plus ouvrir sa fenêtre.";
+"group.protected.off" = "La musique et les films protégés restent muets, comme ils le sont ici de toute façon ; vos propres fichiers se lisent.";
+
+"group.spotlight.name" = "Siri AI et la fenêtre de Spotlight";
+"group.spotlight.line" = "Spotlight et sa loupe. Le service le plus coûteux de tous.";
+"group.spotlight.stops" = "Siri AI, et avec lui la fenêtre de Spotlight et la loupe de la barre des menus : macOS 27 les garde ensemble.";
+"group.spotlight.needs" = "Rien pour la fenêtre de Spotlight. Siri AI lui-même a besoin des serveurs d’Apple et d’un Neural Engine.";
+"group.spotlight.on" = "La fenêtre de Spotlight et sa loupe viennent avec le service le plus coûteux de tous.";
+"group.spotlight.off" = "La fenêtre de Spotlight et la loupe de la barre des menus disparaîtront toutes les deux.";

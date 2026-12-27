@@ -60,7 +60,7 @@
 
 static const char *const translation_env[] = {
    "AIR_DEMOTE",
-   "AIR_NARROW_SCRATCH",
+   "AIR_NARROW_SCRATCH", "AIR_KEEP_LOOPS",
    "AIR_LOOP_CAP",
 };
 

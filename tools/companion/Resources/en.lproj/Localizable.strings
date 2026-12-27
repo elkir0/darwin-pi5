@@ -1,0 +1,115 @@
+/* Pi Companion: every word of the window, in English. fr.lproj has the same keys (tests/test_companion_ui.py). */
+/* Plain, short, true: never a promise that something will work. */
+
+"app.name" = "Pi Companion";
+
+/* The two cards at the top */
+"preset.fast.name" = "Fast";
+"preset.fast.line" = "Everything that cannot serve here is at rest. Best on a Pi.";
+"preset.full.name" = "Full macOS";
+"preset.full.line" = "Everything runs, as on a Mac. Slower in the first minutes.";
+
+/* The list */
+"section.services" = "Services";
+"section.care" = "With care";
+"usage.running" = "%1$d running, %2$@";
+"usage.partly" = "Partly on";
+"badge.restart" = "after the restart";
+"info.button" = "About %@";
+"info.stops" = "What stops with it";
+"info.needs" = "What it needs";
+"info.services" = "Its services";
+
+/* The bar at the bottom */
+"bar.waiting.one" = "1 change will apply after a restart.";
+"bar.waiting.many" = "%d changes will apply after a restart.";
+"bar.restart" = "Restart…";
+"bar.undo" = "Undo";
+"bar.undo.help" = "Puts everything back as it was when the computer started";
+"bar.undo.none" = "A group that was partly on when the computer started cannot be put back from here";
+
+/* Questions */
+"button.cancel" = "Cancel";
+"button.ok" = "OK";
+"care.on.title" = "Turn on “%@”?";
+"care.on.button" = "Turn On";
+"care.off.title" = "Turn off “%@”?";
+"care.off.button" = "Turn Off";
+"restart.title" = "Restart now?";
+"restart.message" = "Save your work first.";
+"restart.button" = "Restart";
+
+/* When something is wrong */
+"strip.readonly" = "The part that makes the changes is not installed or does not answer. You can look, not change.";
+"strip.locked" = "With this start-up, macOS’s own protection keeps these services as they are. A newer darwin-pi5 can change them. You can look, not change.";
+"unreadable.catalogue" = "The list of services cannot be read.";
+"unreadable.state" = "The state of the services cannot be read.";
+"error.restart" = "Choose Restart in the Apple menu.";
+"error.helper" = "The part that makes the changes does not answer.";
+"error.allowed" = "Only an administrator of this computer can make this change.";
+"error.refused" = "macOS refused this change.";
+"error.other" = "This change could not be made.";
+"error.details" = "Details: %@";
+
+/* The menu */
+"menu.read" = "Read Again";
+
+/* The groups of services.tsv: name, line, stops, needs; and for "With care", what a change brings */
+"group.siri.name" = "Siri & Apple Intelligence";
+"group.siri.line" = "Does not work here, even when on.";
+"group.siri.stops" = "Siri, its voice, and the writing and picture tools of Apple Intelligence.";
+"group.siri.needs" = "Apple’s servers, which this system refuses, and a Neural Engine, which this machine does not have.";
+
+"group.suggestions.name" = "Suggestions";
+"group.suggestions.line" = "Learns from what you do, to propose apps, people and searches.";
+"group.suggestions.stops" = "Siri’s suggestions, and what is proposed in Spotlight and in the share sheet.";
+"group.suggestions.needs" = "Apple’s servers for a part of it: this system refuses them. The rest has not been tried here.";
+
+"group.photos.name" = "Photos analysis";
+"group.photos.line" = "Looks for faces, scenes and text in your pictures. Long and heavy here.";
+"group.photos.stops" = "The search for faces, scenes and text. The library, the albums and editing work without it.";
+"group.photos.needs" = "A Neural Engine, which this machine does not have: the processor does all the work instead.";
+
+"group.messages.name" = "Messages & FaceTime";
+"group.messages.line" = "Also calls from an iPhone, and Handoff.";
+"group.messages.stops" = "Messages, FaceTime, calls from an iPhone, and Handoff between your devices.";
+"group.messages.needs" = "An Apple account and Apple’s servers, which this system refuses.";
+
+"group.findmy.name" = "Find My";
+"group.findmy.line" = "Where your devices and your things are.";
+"group.findmy.stops" = "Finding your devices from here, and finding this computer from another device.";
+"group.findmy.needs" = "An Apple account and Apple’s servers, which this system refuses.";
+
+"group.wallet.name" = "Wallet & Apple Pay";
+"group.wallet.line" = "Cards, payments and finance.";
+"group.wallet.stops" = "Wallet, payments with Apple Pay, and Apple’s finance service.";
+"group.wallet.needs" = "An Apple account and Apple’s servers, which this system refuses, and a Secure Enclave, which this machine does not have.";
+
+"group.games.name" = "Game Center";
+"group.games.line" = "Friends, scores and achievements. Games run without it.";
+"group.games.stops" = "The friends, scores and achievements of Game Center. The games themselves run without it.";
+"group.games.needs" = "An Apple account, and Apple’s servers, which this system refuses.";
+
+"group.advertising.name" = "Advertising & telemetry";
+"group.advertising.line" = "Apple’s ads, trials and measurements. Nothing is lost without them.";
+"group.advertising.stops" = "Apple’s advertising, its trials of new features, and the measurements sent to Apple. You lose nothing.";
+"group.advertising.needs" = "Apple’s servers, which this system refuses.";
+
+"group.home.name" = "Home energy & Classroom";
+"group.home.line" = "For HomeKit devices, and for computers run by a school.";
+"group.home.stops" = "The energy figures of HomeKit devices, and the management of this computer by a school.";
+"group.home.needs" = "An Apple account with HomeKit devices, or a school that manages this computer.";
+
+"group.protected.name" = "Protected music and films";
+"group.protected.line" = "Cannot work here. Your own files play without it.";
+"group.protected.stops" = "Music and films protected by Apple (FairPlay). They cannot play here in any case; your own files do.";
+"group.protected.needs" = "A real Mac. Here this service can only fail, and it is started again each time.";
+"group.protected.on" = "Music may no longer open its window.";
+"group.protected.off" = "Protected music and films stay silent, as they are here in any case; your own files play.";
+
+"group.spotlight.name" = "Siri AI & Spotlight’s window";
+"group.spotlight.line" = "Spotlight and its magnifying glass. The most costly service of all.";
+"group.spotlight.stops" = "Siri AI, and with it Spotlight’s window and the magnifying glass of the menu bar: macOS 27 keeps them together.";
+"group.spotlight.needs" = "Nothing for Spotlight’s window. Siri AI itself needs Apple’s servers and a Neural Engine.";
+"group.spotlight.on" = "Spotlight’s window and its magnifying glass come with the most costly service of all.";
+"group.spotlight.off" = "Spotlight’s window and the magnifying glass of the menu bar will both go.";

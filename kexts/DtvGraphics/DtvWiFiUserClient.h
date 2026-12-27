@@ -21,6 +21,8 @@ enum dtv_wifi_uc_method {
 	DTV_WIFI_UC_JOIN = 2,	/* in: struct dtv_wifi_uc_join */
 	DTV_WIFI_UC_LEAVE = 3,
 	DTV_WIFI_UC_STATUS = 4, /* out: struct dtv_wifi_uc_status */
+	/* out: struct dtv_wifi_uc_counters; apart, so that an older tool still reads STATUS */
+	DTV_WIFI_UC_COUNTERS = 5,
 };
 
 /* One network of the scan's table.  Its name goes to the caller, who is root and asked; the
@@ -61,6 +63,16 @@ struct dtv_wifi_uc_status {
 	uint32_t joins, leaves, rejoins, mic_failures;
 };
 
+/* Since the link last came up: struct dtv_cyw43455_counters, which says what each one means. */
+struct dtv_wifi_uc_counters {
+	uint32_t irqs;
+	uint32_t wakes_irq, wakes_work, wakes_poll;
+	uint32_t late, irq_held;
+	uint32_t rx_data, tx_data;
+	uint32_t credit_waits, data_dropped;
+	int32_t power_save, power_save_found;
+};
+
 #if defined(KERNEL) && defined(__cplusplus)
 #include <IOKit/IOUserClient.h>
 
@@ -79,6 +91,7 @@ class DtvWiFiUserClient : public IOUserClient
 	IOReturn table(IOExternalMethodArguments *args);
 	IOReturn join(IOExternalMethodArguments *args);
 	IOReturn status(IOExternalMethodArguments *args);
+	IOReturn counters(IOExternalMethodArguments *args);
 
       public:
 	/* Before start(): whose client it is.  wake(owner) wakes the core's thread. */

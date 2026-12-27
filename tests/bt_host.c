@@ -160,6 +160,7 @@ static struct {
 	uint64_t chip_latency_us;    /* between a command and its event */
 	uint8_t chip_id;	     /* what 0xfc79 answers before the rewrite */
 	bool chip_fails_chip_query;  /* 0xfc79 answers an error */
+	uint32_t abort_at_tx; /* the port's client is gone when this many bytes more were sent */
 	atomic_uint progress; /* moved by every slice of the delays: the clock of another thread */
 	atomic_uint bt_on_writes; /* mirrored for another thread: the power cycle of a reload */
 } g;
@@ -660,6 +661,9 @@ static uint32_t iir_read(void)
 
 static void thr_write(uint8_t byte)
 {
+	if (g.abort_at_tx != 0u && --g.abort_at_tx == 0u) {
+		dtv_bt_abort(&core);
+	}
 	if (u.tx_count >= (uint32_t)g.uart_depth) {
 		/* the transmitter's last byte is overwritten: what a too deep guess of the probe
 		 * loses */
@@ -2107,6 +2111,207 @@ static void case_guard(void)
 	(void)dtv_bt_stop(&core);
 }
 
+/* The shell's passes for `us`, without the settling that worker_run adds at its end. */
+static void pass_for(uint32_t us)
+{
+	for (uint32_t at = 0; at < us; at += SLICE_US) {
+		worker_pass(false);
+		fake_sleep(NULL, SLICE_US);
+	}
+}
+
+/* The next client after a cut: one reset answered, no load of the firmware, and the chip query it
+ * begins with has its answer whole and alone.  Answers how long its open took. */
+static uint64_t open_after_cut(uint32_t resets, uint32_t launches)
+{
+	static const uint8_t k_query[4] = {DTV_BT_H4_COMMAND, 0x79u, 0xfcu, 0x00u};
+	uint64_t start = fake_clock_us(), took;
+
+	port_open();
+	took = fake_clock_us() - start;
+	CHECK(chip.resets == resets + 1u && chip.launches == launches);
+	CHECK(dtv_bt_put_tx(&core, k_query, 4u) == 4u);
+	worker_run(10000u);
+	CHECK(client.len == 14u && client.bytes[0] == 0x04u && client.bytes[1] == 0x0eu);
+	CHECK(client.bytes[4] == 0x79u && client.bytes[7] == DTV_BT_CHIP_FOR_BLUETOOL);
+	return took;
+}
+
+static void case_cut_received(void)
+{
+	/* The port closes while the chip sends: RTS holds it in the middle of a packet, and the
+	 * rest comes when the port opens again.  Its bytes all read as the start of an event of 4
+	 * bytes and more, which would swallow the answer to the reset (Pectin 9339450). */
+	static uint8_t packet[1005];
+	uint32_t resets, stale;
+
+	reset_all();
+	start_ok();
+	port_open();
+	memset(packet, 0x04, sizeof(packet));
+	packet[0] = DTV_BT_H4_ACL;
+	packet[3] = 0xe8u; /* 1000 bytes */
+	packet[4] = 0x03u;
+	for (uint32_t i = 0; i < 3u; i++) {
+		chip_event(packet, sizeof(packet), 100u);
+	}
+	pass_for(1000u);
+	CHECK(client.len != 0u && client.len < sizeof(packet)); /* inside the first one */
+	resets = chip.resets;
+	port_close();
+	fake_sleep(NULL, 5000u);
+	CHECK(u.rts_low && u.line_count != 0u);
+	CHECK(open_after_cut(resets, 1u) < 20000u);
+	CHECK(core.stats.rx_stale > 2000u && u.line_count == 0u);
+	CHECK(log_count("of the chip's for the last client read away") == 1u);
+
+	/* nothing to read away: the open costs its silence and the reset, no more */
+	stale = core.stats.rx_stale;
+	port_close();
+	CHECK(open_after_cut(chip.resets, 1u) < 5000u);
+	CHECK(core.stats.rx_stale == stale);
+	port_close();
+
+	/* a chip that does not stop talking: the reading ends by its bound, and the reset goes out
+	 */
+	memset(packet, 0, sizeof(packet));
+	for (uint32_t i = 0; i < 40u; i++) { /* 134 ms of the line */
+		chip_event(packet, sizeof(packet), 100u);
+	}
+	CHECK(open_after_cut(chip.resets, 1u) < 200000u);
+	port_close();
+	(void)dtv_bt_stop(&core);
+}
+
+static void case_cut_sent(void)
+{
+	/* The port closes with a command on the wire and another behind it in the ring: the chip
+	 * gets the end of the first and nothing of the second.  Cut there, it would take the
+	 * HCI_Reset of the next open for the missing parameters (Pectin 9339450). */
+	static uint8_t command[259 + 4] = {DTV_BT_H4_COMMAND, 0x14u, 0x0cu, 0xffu};
+	uint32_t resets, commands;
+	uint64_t start;
+
+	reset_all();
+	start_ok();
+	port_open();
+	command[259] = DTV_BT_H4_COMMAND;
+	command[260] = 0x14u;
+	command[261] = 0x0cu;
+	CHECK(dtv_bt_put_tx(&core, command, sizeof(command)) == sizeof(command));
+	fake_sleep(NULL, 100u);
+	CHECK(chip.at == 4u && chip.got < 100u);
+	resets = chip.resets;
+	commands = chip.commands;
+	port_close();
+	CHECK(core.stats.tx_finished == 259u - 64u); /* the FIFO had the first 64 */
+	CHECK(log_has("the port closed inside a packet: 195 of the 195 bytes left of it sent"));
+	fake_sleep(NULL, 1000u);
+	CHECK(chip.stream_len == 259u && chip.commands == commands + 1u && chip.at == 0u);
+	CHECK(open_after_cut(resets, 1u) < 20000u);
+
+	/* closed between two packets: nothing is added */
+	port_close();
+	CHECK(core.stats.tx_finished == 259u - 64u);
+
+	/* the chip keeps CTS low: the close gives up within its bound, and nothing spins */
+	port_open();
+	g.chip_cts_low = true;
+	CHECK(dtv_bt_put_tx(&core, command, 259u) == 259u);
+	start = fake_clock_us();
+	port_close();
+	CHECK(fake_clock_us() - start <= DTV_BT_FINISH_US + SLICE_US);
+	g.chip_cts_low = false;
+	fake_sleep(NULL, 1000u);
+
+	/* the client never gave the end of it: the open still ends well, by the firmware */
+	log_reset();
+	CHECK(chip.at != 0u);
+	port_open();
+	CHECK(chip.launches == 2u && log_has("the firmware is loaded again"));
+	port_close();
+	(void)dtv_bt_stop(&core);
+
+	/* The client goes away while the open's own HCI_Reset leaves, after each of its bytes: the
+	 * command is sent whole, and the next open finds a chip that listens. */
+	for (uint32_t byte = 1u; byte <= 4u; byte++) {
+		reset_all();
+		start_ok();
+		resets = chip.resets;
+		g.abort_at_tx = byte;
+		CHECK(dtv_bt_open(&core) == DTV_BT_EINTR);
+		CHECK(core.run == DTV_BT_IDLE && core.loaded);
+		fake_sleep(NULL, 5000u);
+		CHECK(chip.at == 0u && chip.resets == resets + 1u);
+		CHECK(open_after_cut(resets + 1u, 1u) < 5000u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+	}
+}
+
+static void case_rest_of_a_packet(void)
+{
+	/* The follower the shell cuts its rings with: over a stream of every kind of packet, in a
+	 * ring that wraps, the rest of the packet at each byte is the distance to the next one. */
+	static uint8_t stream[8192], ring[8192];
+	static uint32_t ends[8192];
+	struct dtv_bt_h4 at = {0u, 0u, 0u, 0u};
+	uint32_t state = 77u, n = stream_make(stream, 6000u, &state, true), wrong = 0u, end = 0u;
+	const uint32_t head = 8192u * 3u - 1000u;
+
+	for (uint32_t i = 0; i + 300u < 1200u; i += 300u) { /* commands among them, one empty */
+		static const uint8_t k_command[7] = {
+		    DTV_BT_H4_COMMAND, 0x03u, 0x0cu, 3u, 1u, 4u, 2u};
+
+		memcpy(stream + n, k_command, sizeof(k_command));
+		n += (uint32_t)sizeof(k_command);
+		memcpy(stream + n, k_command, 3u);
+		stream[n + 3u] = 0u;
+		n += 4u;
+	}
+	for (uint32_t i = 0; i < n; i++) { /* where the packet of each byte ends, by its header */
+		uint32_t length;
+
+		if (i < end) {
+			ends[i] = end;
+			continue;
+		}
+		switch (stream[i]) {
+		case DTV_BT_H4_EVENT:
+			length = 3u + stream[i + 2u];
+			break;
+		case DTV_BT_H4_COMMAND:
+		case DTV_BT_H4_SCO:
+			length = 4u + stream[i + 3u];
+			break;
+		default:
+			length = 5u + le16(stream + i + 3u);
+			break;
+		}
+		end = i + length;
+		ends[i] = end;
+	}
+	CHECK(end == n);
+	for (uint32_t i = 0; i < n; i++) {
+		ring[(head + i) & (sizeof(ring) - 1u)] = stream[i];
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		bool between = dtv_bt_follow(&at, stream[i]);
+		uint32_t left = ends[i] - (i + 1u), given = n - (i + 1u);
+
+		wrong += between != (left == 0u);
+		wrong += dtv_bt_rest(&at, ring, sizeof(ring), head + i + 1u, given) != left;
+		if (left !=
+		    0u) { /* the ring does not have the end: all of it belongs to the packet */
+			wrong += dtv_bt_rest(&at, ring, sizeof(ring), head + i + 1u, left - 1u) !=
+				 left - 1u;
+		}
+	}
+	CHECK(wrong == 0u);
+	/* a byte that starts nothing leaves the stream between two packets */
+	CHECK(dtv_bt_follow(&at, 0x77u) && dtv_bt_follow(&at, 0u));
+}
+
 /* The padding that ends whatever packet a mutated stream leaves open: at a boundary a zero
  * cannot start one, and inside one it is payload.  A flipped length may ask for 64 KiB. */
 static uint8_t k_pad[65536u + 300u];
@@ -2267,6 +2472,13 @@ int main(void)
 	case_stream_tx();
 	case_begin("the guard: BlueTool never reaches the chip, and no client loads code");
 	case_guard();
+	case_begin(
+	    "a port closed in the middle of what the chip sends: read away, not read as new");
+	case_cut_received();
+	case_begin("a port closed in the middle of a command: the chip gets its end");
+	case_cut_sent();
+	case_begin("the rest of a packet, at every byte of a stream");
+	case_rest_of_a_packet();
 	case_begin("20,000 mutated H4 streams");
 	case_stream_fuzz();
 	printf("%u checks, %u failed\n", checks, failed);

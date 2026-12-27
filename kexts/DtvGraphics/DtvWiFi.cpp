@@ -19,12 +19,20 @@
  *     arguments, allocates and starts the thread (the matching thread that brings the root disk
  *     must not wait).
  *
- * Once the firmware runs, the thread makes the network interface (DtvWiFiInterface.cpp, a BSD
- * interface beside the Ethernet's), moves its frames both ways, and tells it when the link is up.
- * Nothing is joined by itself: tools/wifi/dtv-wifi.c asks for a scan, a join or a leave through
- * the user client (DtvWiFiUserClient.cpp, root alone), and the core's thread carries it out.
+ * Once the firmware runs, the thread makes the network interface, one of two:
  *
- * Without the boot argument dtvwifi=1 the class logs nothing and does not start;
+ *   - dtvwifi=1: DtvWiFiInterface.cpp, an Ethernet card to macOS (a BSD interface beside the
+ *     Ethernet's); the thread moves its frames both ways and tells it when the link is up.
+ *     Nothing is joined by itself: tools/wifi/dtv-wifi.c asks for a scan, a join or a leave through
+ *     the user client (DtvWiFiUserClient.cpp, root alone), and the core's thread carries it out;
+ *   - dtvwifi=2: DtvAir.cpp, a Mac's own Wi-Fi card, which macOS's Wi-Fi menu drives.  The user
+ *     client still shows the state and scans; its joins and leaves are refused.
+ *
+ * A card that stops answering, or whose firmware halts, is started again on the same thread
+ * (dtv_cyw43455_restart, after Pectin's commit 0a64020, MIT): the link is lost meanwhile, and the
+ * interface stays.  One that cannot be, or that stops again and again, ends the driver.
+ *
+ * Without the boot argument dtvwifi=1 or 2 the class logs nothing and does not start;
  * dtvwifi_country=XX, two capital letters, sets the regulatory country (the NVRAM's otherwise).
  *
  * No memory of this driver is read or written by a bus master: every byte moves by programmed
@@ -35,6 +43,7 @@
  * The log lines keep at least one constant in __TEXT: ld -kext -segaddr asserts when __TEXT is
  * empty (ADR 0020).
  */
+#include "DtvAir.h"
 #include "DtvPlatform.h"
 #include "DtvRadioPins.h"
 #include "DtvWiFiInterface.h"
@@ -67,7 +76,9 @@ class DtvWiFi : public IOService
 	OSDeclareDefaultStructors(DtvWiFi);
 
 	struct dtv_cyw43455 *fCore = nullptr;
+	struct dtv_cyw43455_ops fOps = {};
 	DtvWiFiInterface *fInterface = nullptr; /* the network interface, once the firmware is up */
+	struct DtvAir *fAir = nullptr;		/* macOS's own Wi-Fi instead of it (dtvwifi=2) */
 	uint8_t *fRx = nullptr;
 	uint8_t *fTx = nullptr;
 	uint8_t *fGlom = nullptr;
@@ -77,16 +88,19 @@ class DtvWiFi : public IOService
 	IOLock *fCoreLock = nullptr;  /* the core's (ops->lock): the requests, the table, the state */
 	volatile bool fStopping = false;
 	volatile bool fThreadRunning = false;
-	volatile bool fWake = false; /* the thread's event: the interrupt or the stop */
+	bool fWake = false; /* the thread's event: the interrupt, work or the stop; atomic */
 	bool fLineMasked = true; /* the interrupt line, as the shell last left it */
 	char fCountry[3] = { 0, 0, 0 };
 
 	static void threadEntry(void *argument, wait_result_t waitResult);
 	static void interruptHandler(void *context, uint32_t spi);
 	static void interfaceWake(void *ctx);
+	void wake();
 	void run();
+	void runInterface();
+	void runAir();
+	bool restartCard(int why);
 	bool stopThread();
-
 
 	/* The ops of the core. */
 	static volatile void *opMap(void *ctx, uint64_t phys, uint32_t size);
@@ -104,12 +118,13 @@ class DtvWiFi : public IOService
 	static int opBoardRevision(void *ctx, uint32_t *revision);
 	static int opBoardMac(void *ctx, uint8_t mac[6]);
 	static void opLog(void *ctx, const char *format, va_list ap);
-	static void opWaitIrq(void *ctx, uint32_t us);
+	static bool opWaitIrq(void *ctx, uint32_t us);
 	static void opLock(void *ctx);
 	static void opUnlock(void *ctx);
 	static int opRandomBytes(void *ctx, uint8_t *out, uint32_t n);
 	static void opSharedLock(void *ctx);
 	static void opSharedUnlock(void *ctx);
+	static void opHeard(void *ctx, const struct dtv_cyw43455_heard *heard);
 
       public:
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -183,7 +198,8 @@ DtvWiFi::opIrqMask(void *ctx)
 {
 	/* The line is masked by the kernel before the handler, and the core unmasks it through
 	 * opIrqUnmask once the card is drained: nothing to ask the kernel here (DtvPlatform.h has
-	 * no mask of its own).  The flag says the core wants the line masked. */
+	 * no mask of its own), and the core has the host stop signalling first.  The flag says the
+	 * core wants the line masked. */
 	static_cast<DtvWiFi *>(ctx)->fLineMasked = true;
 }
 
@@ -290,27 +306,27 @@ DtvWiFi::opLog(void *ctx, const char *format, va_list ap)
 	IOLogv(line, ap);
 }
 
-/* The thread's wait: until the card interrupts or us pass, whichever comes first.  The core
- * shortens us to its pending deadline (such as the 150 ms key-install delay of Project Malum,
- * commit 0f63300, MIT) so the timer lives here in the shell and the core never sleeps. */
-void
+/* The thread's wait: until the card interrupts, work comes or us pass, whichever comes first;
+ * false when the time alone ended it.  The core shortens us to its pending deadline (such as the
+ * 150 ms key-install delay of Project Malum, commit 0f63300, MIT) so the timer lives here in the
+ * shell and the core never sleeps. */
+bool
 DtvWiFi::opWaitIrq(void *ctx, uint32_t us)
 {
 	DtvWiFi *self = static_cast<DtvWiFi *>(ctx);
 	uint64_t deadline = 0;
 
-	if (us == 0u) {
-		return;
-	}
 	clock_interval_to_deadline((uint64_t)us * 1000ull, kNanosecondScale, &deadline);
 	/* The wait is declared BEFORE the flag is read: the handler takes no lock, and one that ran
 	 * between a test and a sleep would be slept through until the deadline. */
 	assert_wait_deadline((event_t)&self->fWake, THREAD_UNINT, deadline);
-	if (self->fWake) {
+	if (__atomic_load_n(&self->fWake, __ATOMIC_ACQUIRE)) {
 		thread_wakeup((event_t)&self->fWake); /* our own wait is over */
 	}
 	(void)thread_block(THREAD_CONTINUE_NULL);
-	self->fWake = false;
+	/* Taken in one step: a wake that comes now is either this one, and the pass that follows
+	 * sees what it was for, or it stays for the next wait. */
+	return __atomic_exchange_n(&self->fWake, false, __ATOMIC_ACQ_REL);
 }
 
 void
@@ -351,6 +367,12 @@ void DtvWiFi::opSharedUnlock(void *ctx)
 	dtv_radio_pins_unlock();
 }
 
+/* A network that a scan heard, for macOS (dtvwifi=2 alone): copied, nothing else. */
+void DtvWiFi::opHeard(void *ctx, const struct dtv_cyw43455_heard *heard)
+{
+	dtv_air_heard(static_cast<DtvWiFi *>(ctx)->fAir, heard);
+}
+
 /* ---- The thread and the interrupt ----------------------------------------------------------- */
 
 void
@@ -363,9 +385,16 @@ DtvWiFi::interruptHandler(void *context, uint32_t spi)
 	 * untouched.  The line is masked by the kernel before this runs. */
 	self->fLineMasked = true;
 	dtv_cyw43455_interrupt(self->fCore);
-	/* before the wake: a thread on its way to sleep tests it, and would wait out the poll's 100 ms */
-	self->fWake = true;
-	IOLockWakeup(self->fLock, (void *)&self->fWake, true);
+	self->wake();
+}
+
+/* The flag before the wake: a thread on its way to sleep tests it, and would wait out the poll's
+ * 100 ms.  From any thread, and from the interrupt: no lock is taken. */
+void
+DtvWiFi::wake()
+{
+	__atomic_store_n(&fWake, true, __ATOMIC_RELEASE);
+	IOLockWakeup(fLock, (void *)&fWake, true);
 }
 
 /* The thread's event, for who gives it work: the interface (a frame to send), a user client (a
@@ -373,10 +402,7 @@ DtvWiFi::interruptHandler(void *context, uint32_t spi)
 void
 DtvWiFi::interfaceWake(void *ctx)
 {
-	DtvWiFi *self = static_cast<DtvWiFi *>(ctx);
-
-	self->fWake = true;
-	IOLockWakeup(self->fLock, (void *)&self->fWake, true);
+	static_cast<DtvWiFi *>(ctx)->wake();
 }
 
 void
@@ -413,6 +439,81 @@ DtvWiFi::run()
 		(void)dtv_cyw43455_stop(fCore);
 		return;
 	}
+	if (fAir != nullptr) {
+		runAir();
+	} else {
+		runInterface();
+	}
+}
+
+/* After an error of dtv_cyw43455_service(): whether the card runs again.  The core says each step;
+ * how often it is tried is its choice. */
+bool
+DtvWiFi::restartCard(int why)
+{
+	int rc;
+
+	IOLog("dtv cyw43455: the card stopped answering (%d)\n", why);
+	if (fStopping) {
+		return false;
+	}
+	rc = dtv_cyw43455_restart(fCore, fCountry[0] != 0 ? fCountry : nullptr);
+	if (rc != DTV_CYW43455_OK) {
+		IOLog("dtv cyw43455: the card is not started again (%d): the driver stops\n", rc);
+		return false;
+	}
+	return true;
+}
+
+/* dtvwifi=2: macOS drives the card. */
+void
+DtvWiFi::runAir()
+{
+	uint8_t *in = static_cast<uint8_t *>(IOMalloc(DTV_CYW_DATA_MAX));
+	uint32_t got = 0;
+
+	retain(); /* for good: macOS may hold objects that point to fAir and wake this one */
+	if (in == nullptr || !dtv_air_start(fAir, fCore)) {
+		IOLog("dtv cyw43455: macOS's Wi-Fi does not start: the driver stops\n");
+		if (in != nullptr) {
+			IOFree(in, DTV_CYW_DATA_MAX);
+		}
+		(void)dtv_cyw43455_stop(fCore);
+		return;
+	}
+	while (!fStopping) {
+		struct dtv_cyw43455_link link;
+		/* It sleeps first, as below. */
+		int rc = dtv_cyw43455_service(fCore);
+
+		if (rc != DTV_CYW43455_OK) {
+			/* macOS hears of the lost link before the second that a restart takes */
+			(void)dtv_cyw43455_link_state(fCore, &link);
+			dtv_air_lost(fAir, &link);
+			if (!restartCard(rc)) {
+				break;
+			}
+			dtv_air_back(fAir);
+			continue;
+		}
+		while (dtv_cyw43455_receive_data(fCore, in, DTV_CYW_DATA_MAX, &got) == DTV_CYW43455_OK) {
+			dtv_air_receive(fAir, in, got);
+		}
+		if (dtv_cyw43455_link_state(fCore, &link) == DTV_CYW43455_OK) {
+			dtv_air_service(fAir, &link);
+		}
+	}
+	/* The interface stays, as below: macOS holds it, and knows that its driver is gone. */
+	dtv_air_stop(fAir);
+	IOFree(in, DTV_CYW_DATA_MAX);
+	(void)dtv_cyw43455_stop(fCore);
+}
+
+/* dtvwifi=1: an Ethernet card, and dtv-wifi drives. */
+void
+DtvWiFi::runInterface()
+{
+	int rc;
 
 	/* The firmware is up and the MAC is known: the network interface, made on this thread (start()
 	 * must not wait). */
@@ -441,13 +542,20 @@ DtvWiFi::run()
 	while (!fStopping && frame != nullptr) {
 		struct dtv_cyw43455_link link;
 
+		/* It sleeps first, then drains the card: what it brought is passed on below, before
+		 * the next sleep. */
 		rc = dtv_cyw43455_service(fCore);
 		if (rc != DTV_CYW43455_OK) {
-			IOLog("dtv cyw43455: the card stopped answering (%d): the driver stops\n", rc);
-			break;
+			fInterface->setLinkUp(false);
+			held = false;
+			if (!restartCard(rc)) {
+				break;
+			}
+			continue;
 		}
-		/* The frames to send.  One that finds no credit is kept for the next pass, the frame
-		 * that brings the credit wakes this thread; one that finds the port closed is lost. */
+		/* The frames to send.  One that finds no credit is kept for the next pass: the
+		 * frame that brings the credit wakes this thread, and is drained before we are back
+		 * here; one that finds the port closed is lost. */
 		while (held || fInterface->dequeueTx(frame, &len)) {
 			held = dtv_cyw43455_send_data(fCore, frame, len) == DTV_CYW43455_EBUSY &&
 			    fCore->associated;
@@ -479,7 +587,8 @@ DtvWiFi::start(IOService *provider)
 	int enabled = 0;
 	int quiet = 0;
 
-	if (!PE_parse_boot_argn("dtvwifi", &enabled, sizeof(enabled)) || enabled != 1) {
+	if (!PE_parse_boot_argn("dtvwifi", &enabled, sizeof(enabled)) ||
+	    (enabled != 1 && enabled != 2)) {
 		return false; /* off by default: nothing is logged */
 	}
 	if (!IOService::start(provider)) {
@@ -522,17 +631,29 @@ DtvWiFi::start(IOService *provider)
 		return false;
 	}
 	bzero(fCore, sizeof(*fCore));
+	if (enabled == 2) {
+		fAir = dtv_air_create(interfaceWake, this);
+		if (fAir == nullptr) {
+			IOLog("dtv cyw43455: no memory for macOS's Wi-Fi\n");
+			return false;
+		}
+	}
 	static const struct dtv_cyw43455_ops ops = {
 		opMap,   opRd32, opWr32,      opRd16,     opWr16,     opIrqArm, opIrqMask,
 		opIrqUnmask, opIrqDisarm, opSleepUs, opNowUs, opBlob, opBoardRevision, opBoardMac,
 		opLog,   opWaitIrq,   opLock,     opUnlock,   opRandomBytes,
-		opSharedLock, opSharedUnlock,
+		opSharedLock, opSharedUnlock, nullptr,
 	};
-	if (dtv_cyw43455_init(fCore, &ops, this, fRx, fTx, fGlom, fChunk, fData) != DTV_CYW43455_OK) {
+	fOps = ops;
+	if (fAir != nullptr) {
+		fOps.heard = opHeard;
+	}
+	if (dtv_cyw43455_init(fCore, &fOps, this, fRx, fTx, fGlom, fChunk, fData) != DTV_CYW43455_OK) {
 		IOLog("dtv cyw43455: the core's buffers were refused\n");
 		return false;
 	}
 	fCore->quiet = quiet != 0; /* the config the shell read above, before the thread runs */
+	fCore->managed = fAir != nullptr;
 	/* In the power plane, so that systemWillShutdown comes at a power off. */
 	joinPMtree(this);
 	setName("DtvWiFi");
@@ -550,7 +671,7 @@ DtvWiFi::start(IOService *provider)
 	}
 	thread_set_thread_name(thread, "dtv_cyw43455");
 	thread_deallocate(thread);
-	IOLog("dtv cyw43455: started (dtvwifi=1), the bring-up runs on its own thread\n");
+	IOLog("dtv cyw43455: started (dtvwifi=%d), the bring-up runs on its own thread\n", enabled);
 	return true;
 }
 
@@ -565,8 +686,7 @@ DtvWiFi::stopThread()
 	uint64_t deadline = 0;
 
 	fStopping = true;
-	fWake = true;
-	IOLockWakeup(fLock, (void *)&fWake, true);
+	wake();
 	if (!fThreadRunning) {
 		return true;
 	}
@@ -646,6 +766,7 @@ void
 DtvWiFi::free()
 {
 	OSSafeReleaseNULL(fInterface);
+	dtv_air_free(fAir);
 	if (fLock != nullptr) {
 		IOLockFree(fLock);
 	}

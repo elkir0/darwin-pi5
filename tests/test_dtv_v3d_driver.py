@@ -287,7 +287,8 @@ def test_the_presents_are_declared_and_exported(tmp_path: Path) -> None:
         assert re.search(rf"^int {call}", header, re.MULTILINE) is not None, call
     macos = header[header.index("#if defined(DARWIN_TV_KEXT_ABI_MACOSX)") :]
     macos = macos[: macos.index("#endif /* DARWIN_TV_KEXT_ABI_MACOSX */")]
-    assert "#define DTV_V3D_PRESENT_TARGETS 3u" in macos
+    # three buffers for a display, and three more for the second (kexts/DtvGraphics/DtvScreen.h)
+    assert "#define DTV_V3D_PRESENT_TARGETS 6u " in macos
     assert "#define DTV_V3D_PRESENT_BESIDE  1u" in macos
     after = macos.index("int dtv_v3d_present(")
     assert macos.index("int dtv_v3d_present_target(") > after

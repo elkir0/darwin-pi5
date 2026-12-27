@@ -161,21 +161,29 @@ def ipsw(options: argparse.Namespace) -> int:
 
 
 def _password(options: argparse.Namespace) -> str:
-    if options.password_file is not None:
-        text = options.password_file.read_text(encoding="utf-8")
-        password = text.splitlines()[0] if text else ""
-    else:
-        if not sys.stdin.isatty():
-            raise InstallError("a password is needed", hint="--password-file FILE", code=EXIT_USAGE)
-        password = getpass.getpass("Password of the account (it is not shown): ")
-        if password != getpass.getpass("The same again: "):
-            raise InstallError("the two are not the same", code=EXIT_USAGE)
-    if len(password) < 4 or not all(" " <= char <= "~" for char in password):
-        raise InstallError(
-            "a password has 4 characters at least, letters without accents, digits, signs",
-            code=EXIT_USAGE,
-        )
-    return password
+    """From the file, or typed twice. A slip of the hand is asked again (Pectin, issue 62)."""
+    typed = options.password_file is None
+    if typed and not sys.stdin.isatty():
+        raise InstallError("a password is needed", hint="--password-file FILE", code=EXIT_USAGE)
+    while True:
+        if typed:
+            try:
+                password = getpass.getpass("Password of the account (it is not shown): ")
+                same = password == getpass.getpass("The same again: ")
+            except EOFError:
+                raise InstallError("no answer", code=EXIT_USAGE) from None
+        else:
+            text = options.password_file.read_text(encoding="utf-8")
+            password, same = text.splitlines()[0] if text else "", True
+        if not same:
+            problem = "the two are not the same"
+        elif len(password) < 4 or not all(" " <= char <= "~" for char in password):
+            problem = "a password has 4 characters at least, letters without accents, digits, signs"
+        else:
+            return password
+        if not typed:
+            raise InstallError(problem, code=EXIT_USAGE)
+        say(f"  {problem}")
 
 
 def _answer(value: str | None, question: str, default: str) -> str:

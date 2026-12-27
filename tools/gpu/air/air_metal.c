@@ -768,7 +768,9 @@ w16_read(nir_src *src)
                    : W16_NONE;
       if (src == &intr->src[0] && w16_computes(intr) != W16_NONE)
          return w16_computes(intr);
-      return nir_intrinsic_has_src_type(intr) && src == &intr->src[0]
+      /* (what an image_store stores is its fourth source: the image is the first) */
+      const unsigned value = intr->intrinsic == nir_intrinsic_image_store ? 3 : 0;
+      return nir_intrinsic_has_src_type(intr) && src == &intr->src[value]
                 ? w16_kind_of(nir_intrinsic_src_type(intr)) : W16_NONE;
    }
    default:
@@ -1946,6 +1948,22 @@ sw_lower_wide_vectors(nir_shader *nir)
    NIR_PASS(_, nir, nir_opt_dce);
 }
 
+/* V3D: what a shader reads in front of a constant buffer is 0, as it is on softpipe. Apple's converter of
+ * OpenGL's shaders has every texture2D() of a GLSL program add to its LOD bias a float at byte -1 of the
+ * uniforms (VLC's picture and title, glcoreir.m). Metal leaves the read undefined, and v3d's compiler has no
+ * place for it: it keeps a constant offset in the 24 bits under the buffer's number (v3d_unit_data_create),
+ * which a negative one writes over. */
+static bool
+zero_before_ubo_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(intr->src[1]) ||
+       nir_src_as_int(intr->src[1]) >= 0)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+   return true;
+}
+
 static void
 finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
 {
@@ -2003,6 +2021,8 @@ finalize_for_gallium(nir_shader *nir, struct pipe_screen *screen)
       NIR_PASS(_, nir, scratch_to_temp_array);
       NIR_PASS(_, nir, nir_opt_dce);
    } else if (!strncmp(screen->get_name(screen), "V3D", 3)) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, zero_before_ubo_instr,
+               nir_metadata_control_flow, NULL);
       /* The v3d compiler is GL's: it is never handed a half varying, a half output or a narrow
        * constant-buffer load, and its 16-bit float ALU stops at fadd/fmul/fneg/fabs/fmin/fmax. Under
        * it QuartzCore's half shaders drew nothing on the Pi 5 -- the logo's quad placed, the middle
@@ -11950,7 +11970,7 @@ raster_state_for(struct rwa_render *render, const struct rwa_draw *draw, char *w
    struct pipe_context *pipe = render->device->pipe;
    struct pipe_rasterizer_state key = {
       .half_pixel_center = 1, .bottom_edge_rule = 1,
-      .clip_halfz = render->rast_halfz, .multisample = render->rast_multisample,
+      .clip_halfz = render->rast_halfz && !draw->opengl_clip, .multisample = render->rast_multisample,
       .scissor = draw->scissor != NULL,
       .cull_face = draw->cull_mode == 1 ? PIPE_FACE_FRONT
                  : draw->cull_mode == 2 ? PIPE_FACE_BACK : PIPE_FACE_NONE,
@@ -13410,7 +13430,8 @@ rwa_render_draw(struct rwa_render *render, const struct rwa_draw *draw,
                      (uint8_t)(draw->stencil_reference[1] & 0xff) } });
    void *rast = draw->scissor && render->rast_scissor ? render->rast_scissor : render->rast;
    if (draw->cull_mode || draw->winding || draw->fill_mode || draw->depth_clamp ||
-       draw->depth_bias != 0.0f || draw->depth_slope_scale != 0.0f) {
+       (draw->opengl_clip && render->rast_halfz) || draw->depth_bias != 0.0f ||
+       draw->depth_slope_scale != 0.0f) {
       rast = raster_state_for(render, draw, why, why_size);
       if (!rast)
          return -1;

@@ -178,6 +178,20 @@ def lab(tmp_path: Path) -> Path:
         place = tmp_path / "in" / entry.name
         for item in (item for item in BINARIES if item.source == entry.name):
             path = place / item.part if item.part else place
+            if item.folder:
+                for rel, content in (
+                    ("Contents/Info.plist", info_plist("org.darwin-pi5.companion.app")),
+                    ("Contents/_CodeSignature/CodeResources", info_plist("org.darwin-pi5.test")),
+                    ("Contents/Resources/AppIcon.icns", b"icns\0\0\0\x08"),
+                    (
+                        "Contents/Resources/en.lproj/Localizable.strings",
+                        b'"app" = "Pi Companion";\n',
+                    ),
+                ):
+                    child = path / rel
+                    child.parent.mkdir(parents=True, exist_ok=True)
+                    child.write_bytes(content)
+                continue
             path.parent.mkdir(parents=True, exist_ok=True)
             if item.kind == MACHO:
                 path.write_bytes(mach_o(text=item.path.encode(), signed=OURS))
@@ -185,6 +199,10 @@ def lab(tmp_path: Path) -> Path:
                 path.write_bytes(info_plist("org.darwin-pi5.test"))
             else:
                 path.write_bytes(b"content of " + item.path.encode())
+        for ignored in entry.ignored:
+            extra = place / ignored
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_bytes(info_plist("org.darwin-pi5.ignored"))
         places[entry.name] = str(place)
     inputs = tmp_path / "inputs.json"
     inputs.write_text(json.dumps(places))
@@ -243,6 +261,57 @@ def test_a_file_that_the_list_does_not_have_is_refused(lab: Path, tmp_path: Path
     bundle = Path(json.loads(lab.read_text())["metal"])
     (bundle / "Contents" / "extra.bin").write_bytes(b"x")
     assert run_kit(lab, tmp_path / "out") == 5
+
+
+def test_companion_and_launchdlist_are_in_the_kit_and_checked(
+    lab: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    companion = Path(json.loads(lab.read_text())["companion"])
+    # A newly added file inside Pi Companion.app is picked up automatically.
+    added = companion / "Pi Companion.app" / "Contents" / "Resources" / "de.lproj" / "Info.strings"
+    added.parent.mkdir(parents=True, exist_ok=True)
+    added.write_bytes(b'"app" = "Pi Companion";\n')
+
+    assert run_kit(lab, tmp_path / "ok") == 0
+    kit = tmp_path / "ok" / "darwin-pi5-installer-1.2.zip"
+    with zipfile.ZipFile(kit) as archive:
+        top = "darwin-pi5-installer-1.2"
+        document = json.loads(archive.read(f"{top}/MANIFEST.json"))
+        entries = {entry["path"]: entry for entry in document["files"]}
+        job_path = "guest/Library/LaunchDaemons/org.darwin-pi5.companion.plist"
+        plist_bytes = archive.read(f"{top}/{job_path}")
+
+    assert entries["guest/usr/local/libexec/dtv/dtv-companion-helper"]["mode"] == "755"
+    assert entries["guest/usr/local/libexec/dtv/dtv-companion-helper"]["kind"] == MACHO
+    assert entries[job_path]["mode"] == "644"
+    assert (
+        entries[job_path]["origin"] == "repository:tools/companion/org.darwin-pi5.companion.plist"
+    )
+    repo_plist = factory.ROOT / "tools/companion/org.darwin-pi5.companion.plist"
+    assert plist_bytes == repo_plist.read_bytes()
+    app = "guest/Applications/Pi Companion.app"
+    assert entries[f"{app}/Contents/MacOS/PiCompanion"]["mode"] == "755"
+    assert entries[f"{app}/Contents/MacOS/PiCompanion"]["kind"] == MACHO
+    assert entries[f"{app}/Contents/_CodeSignature/CodeResources"]["mode"] == "644"
+    assert entries[f"{app}/Contents/Resources/AppIcon.icns"]["mode"] == "644"
+    assert entries[f"{app}/Contents/Resources/de.lproj/Info.strings"]["mode"] == "644"
+    assert entries[f"{app}/Contents/Resources/de.lproj/Info.strings"]["licence"] == "MIT"
+    assert "tools/launchdlist.py" in entries
+
+    # A stray Mach-O or personal data inside Pi Companion.app is refused.
+    added.write_bytes(mach_o(signed=OURS))
+    assert run_kit(lab, tmp_path / "bad-macho") == 5
+    assert "does not name as ours" in capsys.readouterr().err
+
+    added.write_bytes(b"built in /Users/alice/src\n")
+    assert run_kit(lab, tmp_path / "bad-personal") == 5
+    assert "/Users/alice" in capsys.readouterr().err
+
+    added.unlink()
+    # A stray file in build/companion outside Pi Companion.app is refused.
+    (companion / "extra.bin").write_bytes(b"x")
+    assert run_kit(lab, tmp_path / "bad-extra") == 5
+    assert "extra.bin" in capsys.readouterr().err
 
 
 def test_a_missing_input_stops_the_kit_unless_it_is_partial(

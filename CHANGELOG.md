@@ -7,10 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Services that rest, an application for them, and a second screen (2026-12-27)
+
+- **Added:** **Pi Companion** (`tools/companion`), a small application in English and French: it wakes the forty services of macOS that darwin-pi5 puts to rest, or puts them back, by groups, in two clicks and a restart.
+- **Fixed:** with System Integrity Protection on, launchd forgot at each start what `rest-services.sh` and `quiet-services.sh` had asked: Apple's list of the services that may be disabled has none of them. The payload now carries a longer list, which our kernel gives launchd in memory (kernel patch 0248, `tools/launchdlist.py`). On the board 45 processes and 137 MB less, and the processor quiet about two minutes sooner after a start (`m27-hw-297`, measured once).
+- **Changed:** the services are in one list, `tools/guest-update/services.tsv`, by group; `rest-services.sh` takes a group.
+- **Added:** a second screen on the other HDMI port (`dtvscreen2=1`, `DtvScreen`), lit on the board with no monitor on it; a real one is to be tried (kernel patches 0246 and 0247).
+- **Added:** hidden Wi-Fi networks, a Wi-Fi card started again when its firmware halts, the frames sent to a group; Bluetooth packets kept whole when the port closes; the Ethernet PHY of a Compute Module 5; all after Pectin and Project Malum (`docs/research/2026-12-27-pectin-and-malum.md`).
+- **Fixed:** the loader no longer waits for ever for a UART that the firmware left alone; the installer asks a mistyped password again, before its long steps, and names the program that keeps a drive busy.
+
 ### The protected start is the usual one (2026-12-26)
 
 - **Changed:** a lot of the bench boots the strict profile by default (`configs/macos-27/profiles/strict.conf`, `m27-hw-281`): Apple's own AMFI, Sandbox, Quarantine, EndpointSecurity and AppleSystemPolicy, with System Integrity Protection on. The everyday profile (`daily.conf`) stays, to install a new driver or program of ours, which System Integrity Protection refuses otherwise ([how](docs/boot-profiles.md)). The installer takes the same `strict.conf` and keeps *everyday* as its default until a disk made by it has started on a Pi.
 - **Added:** `without NAME` in a boot profile leaves out an argument of the included one (`tools/bootline.py`).
+- **Fixed:** VLC died each time it started a film: Apple's converter has every `texture2D()` of an OpenGL program read a float at byte -1 of its uniforms, and V3D's compiler, given a word off its place, split it without end and wrote over its own stack. Such a word ends in a half and a byte (`tools/gpu/mesa-patches/0032`), and what is read in front of a constant buffer is 0. Its picture was then black: a pass of macOS's OpenGL is clipped from z = -w, which our driver did not know (`openGLModeEnabled`). VLC now shows H.264 films, and HEVC ones without the chip's decoder; through that decoder it was green, for our translator took for 0 an argument's index that is an expression of function constants (VideoToolbox's transfer), then stayed on the film's first image, for a loop over a shader's private memory took the GPU nearly 2 s for every 2 s of film. Such loops are unrolled (`unroll_private_loops`, `tools/gpu/air`), and the film goes at about 30 images a second (`m27-hw-289`).
+- **Fixed:** the Wi-Fi took 186 ms to answer on the first real network that it joined (`m27-hw-287`): the card's interrupt was never let through by its host (the signal enable was missing), and the driver's thread slept between taking frames in and handing them over. It takes 10 ms on average now, and 50 MB came at 31 Mbit/s in 2.4 GHz (`m27-hw-289`).
+- **Added:** `dtvwifi=2`: the Wi-Fi card as a Mac's own, for macOS's Wi-Fi menu, `airportd` and System Settings (`DtvAir*`, `dtv_wcl.c`), after Pectin's work on the same build of macOS. On the board macOS says that the Wi-Fi is on and lists the networks around (`m27-hw-290`); joining one from the menu is not tried yet, and `dtvwifi=1` stays the usual one.
+- **Changed:** the network guard is one piece of code for both forms of the Wi-Fi card (`DtvWiFiGuard.h`).
+- **Added:** `dtv-wifi status` counts the card's interrupts, the wakes of the driver, the frames and those that came late.
+- **Fixed:** the tests of an 8 GB board skip where the kernel's sources are not fetched (`tests/test_ram8.py`), and the links of `STATUS.md` lead somewhere in the documentation too.
 
 ### The night of 2026-12-25: memory, programs that are not Apple's, the clock
 

@@ -35,5 +35,7 @@ their hooks into Apple's binary do not.
 
 | Project | Read up to | On | To do |
 |---|---|---|---|
-| Pectin | `3fdec4b4` | 2026-12-25 | raw pointers in argument buffers (`3a504ca`); the Wi-Fi menu's facts (`3c1f566`, `ad853f4`, `a536429`, `bef523e`, `3fdec4b4`) before our first access point; measure the ARM clock; hardware cursor |
-| Project Malum | `9e7ee669` | 2026-12-25 | its NVMe commands, several at once (`2f70a82d`, `783248d9`, `5e0acfd2`); see whether our `en0` carries `IOPrimaryInterface`; its `docs/WIFI_PERF.md` on the Bluetooth link's speed |
+| Pectin | `76cb1c7` | 2026-12-26 | raw pointers in argument buffers (`3a504ca`); hardware cursor; an NVMe disk behind a switch (issue 69) |
+| Project Malum | `9e7ee669` | 2026-12-26 | its NVMe commands, several at once (`2f70a82d`, `783248d9`, `5e0acfd2`); see whether our `en0` carries `IOPrimaryInterface`; its `docs/WIFI_PERF.md` on the Bluetooth link's speed |
+
+What was taken each time: `docs/research/`, the pages named after the two projects.

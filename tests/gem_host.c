@@ -146,6 +146,8 @@ struct f_gem {
 	bool mdio_busy;
 	bool mdio_stall; /* the management logic never goes idle again */
 	bool phy_gone;   /* every MDIO read returns all ones: no PHY on the bus */
+	uint32_t phy_at; /* the address the board has its PHY at: 1, or 0 on a Compute Module 5 */
+	uint32_t phy_strays; /* frames for an address where there is none */
 
 	/* What the firmware left: the device is running when the core first meets it. */
 	bool firmware_running;
@@ -705,10 +707,16 @@ static void f_wr32(void *ctx, uint32_t off, uint32_t val)
 			strict("a PHY maintenance frame without its TAR bit (0x%x)", val);
 			return;
 		}
-		if (phy != DTV_GEM_PHY_ADDR) {
-			strict("an MDIO frame for PHY %u, not the one on the board (address %u)", phy,
-			       DTV_GEM_PHY_ADDR);
-			return;
+		if (phy != G.phy_at) {
+			/* Only the search for the PHY may ask elsewhere, and only its identifier. */
+			if (phy > 1u || ((val >> 28) & 3u) != 2u ||
+			    (((val >> 18) & 0x1Fu) != DTV_GEM_PHY_ID1 &&
+			     ((val >> 18) & 0x1Fu) != DTV_GEM_PHY_ID2)) {
+				strict("an MDIO frame for PHY %u, not the one on the board (address %u)",
+				       phy, G.phy_at);
+				return;
+			}
+			G.phy_strays++;
 		}
 		/* NSR.IDLE is computed on read (above): the model's own state is what says whether
 		 * the management logic is busy.  A frame issued while it is would be lost. */
@@ -790,7 +798,7 @@ static void f_mdio_complete(void)
 		return;
 	}
 	G.mdio_busy = false;
-	if (G.phy_gone) {
+	if (G.phy_gone || ((man >> 23) & 0x1Fu) != G.phy_at) {
 		if (op == 2u) {
 			G.reg[DTV_GEM_MAN / 4u] = (man & ~0xFFFFu) | 0xFFFFu;
 		}
@@ -1482,6 +1490,7 @@ static void f_reset(void)
 	G.ops.delay_us = f_delay_us;
 	G.ops.now_us = f_now_us;
 	G.ops.phy_reset = f_phy_reset;
+	G.phy_at = DTV_GEM_PHY_ADDR;
 	G.ops.input = f_input;
 	G.ops.vlog = f_vlog;
 
@@ -2019,6 +2028,34 @@ static void scenario_phy_fault(void)
 }
 
 /*
+ * The board's PHY is at MDIO address 0, as on a Compute Module 5: it is found there, and every
+ * frame after the search goes there.  A Pi 5 is never asked at 0, and a board without one is said.
+ */
+static void scenario_phy_address(void)
+{
+	printf("== the PHY at address 0: a Compute Module 5\n");
+	f_reset();
+	G.phy_at = DTV_GEM_PHY_ADDR_CM5;
+	CHECK(f_bring_up() == DTV_GEM_OK);
+	CHECK(G.gem.phy_addr == DTV_GEM_PHY_ADDR_CM5);
+	CHECK(G.phy_strays == 2u); /* the two identifiers at address 1, and nothing since */
+	f_set_link(true, 1000, true);
+	f_pass_time(DTV_GEM_LINK_POLL_US);
+	CHECK(G.gem.link.up == true);
+	CHECK(G.gem.link.speed == DTV_GEM_SPEED_1000);
+	CHECK(G.phy_strays == 2u);
+
+	f_reset();
+	CHECK(f_bring_up() == DTV_GEM_OK);
+	CHECK(G.gem.phy_addr == DTV_GEM_PHY_ADDR);
+	CHECK(G.phy_strays == 0u);
+
+	f_reset();
+	G.phy_gone = true;
+	CHECK(f_bring_up() == DTV_GEM_ENODEV);
+}
+
+/*
  * The stop with packets in flight: frames are queued, one of them on the wire, when the
  * interface closes.  THALT lets the frame on the wire end, the queues go off, nothing is
  * fetched after, and what was queued is neither lost nor sent twice: a start reclaims it.
@@ -2359,6 +2396,7 @@ int main(void)
 	scenario_tx_error();
 	scenario_link_change();
 	scenario_phy_fault();
+	scenario_phy_address();
 	scenario_stop_in_flight();
 	scenario_cache_rules();
 	scenario_unmask_race();

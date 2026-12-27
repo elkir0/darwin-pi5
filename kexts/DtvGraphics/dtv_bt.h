@@ -33,6 +33,10 @@
  *        closed while it opens) and 5fd2dc0 (the voice route).  The device logic and the sequence
  *        come from there; the way into Apple's binary (the hand-made vtables of vma2_kpi.hpp, the
  *        EL2 relay of the interrupt, the per-process sysctl hook) does not.
+ *   P/   Pectin (github.com/Cosmo/pectin), commits 122fbc9 and 9339450, MIT:
+ *        drivers/bluetooth/bluetooth_cyw43455.cpp and h4.hpp: a packet is kept whole when the port
+ *        opens, closes and is flushed, on both sides of the wire, and a reader that gives room back
+ *        wakes the worker.
  *   DTS  bcm2712-rpi-5-b.dtb of the bench's firmware, read with dtc on 2026-12-23: serial@7d50c000
  *        and its bluetooth child, pinctrl@7d504100 (uarta_24_pins, bt_shutdown_pins),
  *        gpio@7d508500, the clocks clk-sw-baud and clk-uart.
@@ -174,6 +178,13 @@ extern "C" {
 #define DTV_BT_STEP_US 10u		/* between two polls of a register */
 #define DTV_BT_RX_FIRST_US 2000u	/* M/uarta_rx_byte_poll: this long a receive poll spins */
 #define DTV_BT_SCO_HOLD_US 300000u	/* M/: the held answer of a reset waits that long */
+/* The end of a packet that the client left on the wire: the core's ring is 3.4 ms at 3 Mbaud. */
+#define DTV_BT_FINISH_US 20000u
+/* What the chip still had to send when the port was closed: it does not pause inside a packet, so
+ * 2 ms without a byte (six hundred of them at 3 Mbaud) is the end of one; 100 ms in all, 30,000
+ * bytes. */
+#define DTV_BT_SILENT_US 2000u
+#define DTV_BT_DRAIN_US 100000u
 
 /* ---- Buffers and rings: the caller owns the struct that holds them --------------------------- */
 #define DTV_BT_RX_RING 16384u /* 54 ms at 3 Mbaud (M/bt_uart.hpp ByteRing) */
@@ -276,6 +287,9 @@ struct dtv_bt_stats {
 	uint32_t updater_answers; /* commands of BlueTool's answered here */
 	uint32_t guarded;	  /* commands that load or start code, refused here */
 	uint16_t last_guarded;	  /* the opcode of the last one refused */
+	/* the port opened and closed in the middle of a packet */
+	uint32_t rx_stale;    /* bytes the chip had left to send to a client that was gone */
+	uint32_t tx_finished; /* bytes sent after a close, to end the packet the chip had begun */
 };
 
 /* What the bring-up read of the firmware, for properties (M/upload_cyw43455_firmware). */
@@ -342,6 +356,7 @@ struct dtv_bt {
 	bool rx_paused;	   /* the receive ring is full: flow control holds the chip */
 	bool packet_ready; /* a packet ended since the thread last emptied the ring */
 	struct dtv_bt_h4 edge;	  /* the interrupt's follower of the stream, for packet_ready */
+	struct dtv_bt_h4 wire;	  /* what the chip was sent, as it left: is it inside a packet? */
 	uint32_t idle_interrupts; /* in a row, without work */
 	/* the caller's parser of the stream: data packets as they come, each event held whole */
 	struct dtv_bt_h4 h4;
@@ -411,11 +426,12 @@ int dtv_bt_init(struct dtv_bt *b, const struct dtv_bt_ops *ops, void *ctx);
 int dtv_bt_start(struct dtv_bt *b);
 
 /*
- * Before a client is given the port, on its thread: the rings and the two parsers are dropped and
- * the chip is answered an HCI_Reset at the speed of the link, so that a packet the last client
- * left half sent cannot be taken for the head of the next command; when the chip does not answer,
- * the firmware is loaded again.  Bounded: open() fails instead of hanging.  Returns 0, EINTR when
- * dtv_bt_abort() was called meanwhile (the port was closed), or the error of the step that failed.
+ * Before a client is given the port, on its thread: the rings and the two parsers are dropped, what
+ * the chip still had to send to the last client is read away, and the chip is answered an HCI_Reset
+ * at the speed of the link, so that a packet the last client left half sent cannot be taken for the
+ * head of the next command; when the chip does not answer, the firmware is loaded again.  Bounded:
+ * open() fails instead of hanging.  Returns 0, EINTR when dtv_bt_abort() was called meanwhile (the
+ * port was closed), or the error of the step that failed.
  */
 int dtv_bt_open(struct dtv_bt *b);
 
@@ -437,7 +453,11 @@ void dtv_bt_client(struct dtv_bt *b, bool updater);
  */
 void dtv_bt_abort(struct dtv_bt *b);
 
-/* After a client: the rings and the parsers are dropped; the UART waits.  Idempotent. */
+/*
+ * After a client: the packet the chip has seen the start of is finished, if the ring has its end
+ * (at most DTV_BT_FINISH_US), the rings and the parsers are dropped, and the UART waits.
+ * Idempotent.
+ */
 void dtv_bt_close(struct dtv_bt *b);
 
 /*
@@ -482,6 +502,19 @@ uint32_t dtv_bt_put_tx(struct dtv_bt *b, const uint8_t *bytes, uint32_t n);
  * (2 * DTV_BT_PACKET_MAX + DTV_BT_PORT_CHUNK) or the answer is 0 while an event waits.
  */
 uint32_t dtv_bt_take_rx(struct dtv_bt *b, uint8_t *out, uint32_t max);
+
+/*
+ * The rings between the caller and its client, which the client flushes and closes at any byte: the
+ * other end does not know of it and goes on with its packet (P/9339450).
+ *
+ * dtv_bt_follow() steps a follower over one byte of a stream, of either side, and answers whether
+ * the next byte starts a packet.  dtv_bt_rest() answers how many of the n bytes at `head` in a ring
+ * of `size` bytes (a power of two) end the packet that the follower is inside: 0 between two
+ * packets, n when they do not end it.
+ */
+bool dtv_bt_follow(struct dtv_bt_h4 *h, uint8_t byte);
+uint32_t dtv_bt_rest(const struct dtv_bt_h4 *h, const uint8_t *ring, uint32_t size, uint32_t head,
+		     uint32_t n);
 
 /* Whether the transmitter has held a byte for CTS longer than DTV_BT_SCO_HOLD_US: the shell says
  * it once, and a write that finds the ring full is cut short after its own bound. */

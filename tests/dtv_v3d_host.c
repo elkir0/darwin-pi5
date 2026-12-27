@@ -4519,13 +4519,15 @@ test_present_blit(const struct dtv_v3d_ops *ops, const char *mode)
 
 /* The table of the sources: hit, miss, eviction, a descriptor freed and its address
  * reused with another length, a page that changed, pages the GPU cannot map.  The
- * console's frame takes one entry, as in the kernel, and three surfaces the rest. */
+ * console's frame takes one entry, as in the kernel, three surfaces three more, and one-page
+ * surfaces, found once, what is left of it. */
 static void
 test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 {
 	struct fake_gpu fg;
 	struct dtv_v3d_hw hw;
-	struct fake_surface fb, s[4];
+	enum { FILLERS = DTV_V3D_PRESENT_SOURCES - 4u, SURFACES = DTV_V3D_PRESENT_SOURCES + 1u };
+	struct fake_surface fb, s[4], filler[FILLERS];
 	uint32_t fb_gpu = 0u, gpu = 0u, npages = 0u;
 	bool hit = false;
 	int rc;
@@ -4546,6 +4548,11 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 	for (uint32_t i = 0u; i < 4u; i++) {
 		s[i].base_pfn = FAKE_RAM_PFN + 16u + 64u * i;
 		s[i].npages = 64u;
+	}
+	memset(filler, 0, sizeof(filler));
+	for (uint32_t i = 0u; i < FILLERS; i++) {
+		filler[i].base_pfn = FAKE_RAM_PFN + 280u + 2u * i;
+		filler[i].npages = 1u;
 	}
 #define SURFACE_BYTES(n) ((uint64_t)(n) * DTV_V3D_PAGE_SIZE)
 
@@ -4569,22 +4576,29 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 	check(hw.present_hits == 6u && hw.present_maps == 4u && hw.present_evictions == 0u &&
 	    hw.present_changed == 0u && hw.present_refused == 0u,
 	    "table (%s): 4 maps, 6 hits, nothing thrown out, moved or refused", mode);
+	for (uint32_t i = 0u; i < FILLERS; i++) {
+		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &filler[i],
+		    SURFACE_BYTES(1u), &gpu, &npages, &hit);
+		check(rc == DTV_V3D_OK && !hit && filler[i].refs == 1u && hw.present_evictions == 0u,
+		    "table (%s): one page more, in entry %u", mode, i + 4u);
+	}
 	{
 		uint32_t *pt = (uint32_t *)hw.pt.virt;
 		uint32_t mapped = 0u;
 
-		/* The table is full: 16 + 3 x 64 pages of PTEs, the page behind each of the four, and
-		 * nothing else (the overflow BOs are elsewhere). */
+		/* The table is full: 16 + 3 x 64 pages of PTEs and one a filler, the page behind each,
+		 * and nothing else (the overflow BOs are elsewhere). */
 		for (uint32_t p = 0u; p < DTV_V3D_PT_ENTRIES; p++) {
 			mapped += (pt[p] & DTV_V3D_PTE_VALID) != 0u;
 		}
-		check(mapped == 16u + 3u * 64u + 4u + DTV_V3D_OVERFLOW_COUNT * (DTV_V3D_OVERFLOW_PAGES + 1u),
+		check(mapped == 16u + 3u * 64u + 4u + 2u * FILLERS +
+		    DTV_V3D_OVERFLOW_COUNT * (DTV_V3D_OVERFLOW_PAGES + 1u),
 		    "table (%s): the page table holds the table's pages and the overflow pool's",
 		    mode);
 	}
 
 	/* --- 12g: A fourth surface: the table is full, the least recently found goes: the
-	 * frame, found at clock 1 where the surfaces were found at 7, 8, 9. --- */
+	 * frame, found at clock 1 where the surfaces were found at 7, 8, 9 or later. --- */
 	rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[3],
 	    SURFACE_BYTES(64u), &gpu, &npages, &hit);
 	check(rc == DTV_V3D_OK && !hit && s[3].refs == 1u, "table (%s): a fourth surface mapped",
@@ -4600,7 +4614,7 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 			frame_in = frame_in || (hw.sources[i].in_use && hw.sources[i].source == &fb);
 			s3_in = s3_in || (hw.sources[i].in_use && hw.sources[i].source == &s[3]);
 		}
-		check(entries == 4u && !frame_in && s3_in,
+		check(entries == DTV_V3D_PRESENT_SOURCES && !frame_in && s3_in,
 		    "table (%s): ... the table is full again, with s[3] and without the frame", mode);
 	}
 	{
@@ -4610,7 +4624,8 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 		for (uint32_t p = 0u; p < DTV_V3D_PT_ENTRIES; p++) {
 			mapped += (pt[p] & DTV_V3D_PTE_VALID) != 0u;
 		}
-		check(mapped == 4u * 65u + DTV_V3D_OVERFLOW_COUNT * (DTV_V3D_OVERFLOW_PAGES + 1u),
+		check(mapped == 4u * 65u + 2u * FILLERS +
+		    DTV_V3D_OVERFLOW_COUNT * (DTV_V3D_OVERFLOW_PAGES + 1u),
 		    "table (%s): ... its 16 pages are out of the page table", mode);
 	}
 	/* The frame again: mapped anew, and now s[0] (found at clock 7, the surfaces 8 and 9
@@ -4687,7 +4702,8 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 				    "table (%s): ... its entry is the 32-page one", mode);
 			}
 		}
-		check(entries == 4u, "table (%s): ... the table is still full (4 entries)", mode);
+		check(entries == DTV_V3D_PRESENT_SOURCES, "table (%s): ... the table is still full",
+		    mode);
 	}
 
 	/* --- 12j: Pages the GPU cannot map: refused, nothing retained, the table keeps the
@@ -4716,7 +4732,7 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 	/* --- 12k: With the job queue an unmap leaves the flush to later; a source is released
 	 * after it all the same: thrown out, with another length, or its pages moved. --- */
 	{
-		struct fake_surface *all[] = {&fb, &s[0], &s[1], &s[2], &s[3]};
+		struct fake_surface *all[SURFACES] = {&fb, &s[0], &s[1], &s[2], &s[3]};
 		uint32_t held = 0u;
 
 		check(dtv_v3d_hw_flush_pending(&hw) == DTV_V3D_OK, "table (%s): nothing pending", mode);
@@ -4724,14 +4740,17 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 		g_fake_source_hw = &hw;
 		g_fake_released_early = 0u;
 		s[0].npages = 64u;
-		for (uint32_t i = 0u; i < 10u; i++) {
-			struct fake_surface *f = all[i % 5u];
+		for (uint32_t i = 0u; i < FILLERS; i++) {
+			all[5u + i] = &filler[i];
+		}
+		for (uint32_t i = 0u; i < 2u * SURFACES; i++) {
+			struct fake_surface *f = all[i % SURFACES];
 
 			rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, f,
 			    SURFACE_BYTES(f->npages), &gpu, &npages, &hit);
 			check(rc == DTV_V3D_OK, "table (%s): deferred: source %u mapped", mode, i);
 		}
-		check(hw.present_evictions >= 7u, "table (%s): deferred: one goes for each", mode);
+		check(hw.present_evictions >= 2u + SURFACES, "table (%s): deferred: one goes for each", mode);
 		s[3].npages = 32u;
 		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &s[3], SURFACE_BYTES(32u),
 		    &gpu, &npages, &hit);
@@ -4747,18 +4766,18 @@ test_present_table(const struct dtv_v3d_ops *ops, const char *mode)
 		/* The MMU does not answer: the source thrown out stays held, and goes once it
 		 * does. */
 		fg.mmuc_stuck = true;
-		for (uint32_t i = 0u; i < 5u; i++) {
+		for (uint32_t i = 0u; i < SURFACES; i++) {
 			held += all[i]->refs;
 		}
 		rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, &fb,
 		    SURFACE_BYTES(16u), &gpu, &npages, &hit);
-		for (uint32_t i = 0u; i < 5u; i++) {
+		for (uint32_t i = 0u; i < SURFACES; i++) {
 			held -= all[i]->refs;
 		}
 		check(rc == DTV_V3D_ERR_TIMEOUT && held == 0u,
 		    "table (%s): deferred: no flush, no release", mode);
 		fg.mmuc_stuck = false;
-		for (uint32_t i = 0u; i < 5u; i++) {
+		for (uint32_t i = 0u; i < SURFACES; i++) {
 			rc = dtv_v3d_hw_present_source(&hw, &g_fake_surface_ops, NULL, all[i],
 			    SURFACE_BYTES(all[i]->npages), &gpu, &npages, &hit);
 			check(rc == DTV_V3D_OK, "table (%s): ... source %u, once it answers", mode, i);

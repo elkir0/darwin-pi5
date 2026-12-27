@@ -1729,6 +1729,11 @@ struct rwa_draw {
 	 * their one-minus forms read. All zero is what an encoder starts with. At the END of the
 	 * struct, so that nothing before it moves. */
 	float blend_color[4];
+
+	/* 1 in a pass whose MTLRenderPassDescriptor has openGLModeEnabled (private; macOS's OpenGL sets
+	 * it on all of its own): clip z runs from -w to w, not from 0. `depth_range` maps z = 0 and z = w
+	 * all the same: OpenGL's renderer gives 0.5 and 1. At the END of the struct, as above. */
+	unsigned opengl_clip;
 };
 
 /* One argument of a pipeline's vertex or fragment function, as Metal's reflection lists them. */
