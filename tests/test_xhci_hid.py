@@ -67,6 +67,8 @@ EXPECTED_CASES = [
     "== units run out with interfaces still to bind",
     "== the device leaves while its second interface binds",
     "== recover: a halted shared unit is reset on its own slot and DCI",
+    "== a disk that the HID scan met first, beside a keyboard",
+    "== a disk that the enumeration probe met first",
 ]
 
 

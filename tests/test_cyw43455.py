@@ -24,6 +24,10 @@ it (7.45.265's), and an access point that judges the password.  Each join finds 
 kind, checked at the fake: a WPA2 one is compared command by command with what the core sent before
 it knew of SAE.  The password is looked for in the core's state, its buffers and the log.
 
+The fake also makes an association request of its own and lets it be read as the scenario says,
+with an access point that refuses a message 2 which is not that request's; and it holds the
+command and data lines after an error of the bus until they are reset, as the host does.
+
 Nothing proprietary enters the tests: the firmware, the NVRAM and the CLM the fake serves are
 bytes of its own.
 """
@@ -106,6 +110,8 @@ EXPECTED_CASES = [
     "== WPA3 by the firmware: the joins that fail",
     "== WPA3 by the firmware: a link lost, a card started again",
     "== WPA3 by the firmware: the password",
+    "== the station: M2 repeats the RSN element the firmware sent",
+    "== a transfer error: the command and data lines are reset",
 ]
 
 # A boot's worth of the core under ASan: well under this on the host.  A core with an unbounded

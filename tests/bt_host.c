@@ -354,6 +354,10 @@ static void chip_command(uint16_t opcode, const uint8_t *params, uint8_t plen)
 		p[1] = 0x09u; /* the 2 M PHY (bit 8) and the coded PHY (bit 11) */
 		chip_complete(opcode, 0u, p, 8u);
 		break;
+	case DTV_BT_HCI_LE_CREATE_CONNECTION_CANCEL:
+		/* the connection complete after it is the scenario's */
+		chip_complete(opcode, 0u, NULL, 0u);
+		break;
 	case DTV_BT_HCI_VSC_UPDATE_BAUD_RATE:
 		if (g.chip_refuses_baud && !chip.ram) {
 			chip_complete(opcode, 0x01u, NULL,
@@ -2111,6 +2115,304 @@ static void case_guard(void)
 	(void)dtv_bt_stop(&core);
 }
 
+/* ---- The chip's answer to a cancel nobody sent (Pectin a1ce291) ----------------------------- */
+
+/* LE Create Connection Cancel; the reply the Core has the chip send (Vol 4 Part E §7.8.13); an
+ * HCI_Reset of macOS's and its answer; and a Command Status for the cancel, pending or failing,
+ * which the Core never has the chip send for it. */
+static const uint8_t k_le_cancel[4] = {DTV_BT_H4_COMMAND, 0x0eu, 0x20u, 0u};
+static const uint8_t k_cancel_done[7] = {0x04u, 0x0eu, 4u, 1u, 0x0eu, 0x20u, 0u};
+static const uint8_t k_macos_reset[4] = {DTV_BT_H4_COMMAND, 0x03u, 0x0cu, 0u};
+static const uint8_t k_macos_reset_done[7] = {0x04u, 0x0eu, 4u, 1u, 0x03u, 0x0cu, 0u};
+static const uint8_t k_cancel_pending[7] = {0x04u, 0x0fu, 4u, 0x00u, 1u, 0x0eu, 0x20u};
+static const uint8_t k_cancel_failed[7] = {0x04u, 0x0fu, 4u, 0x0cu, 1u, 0x0eu, 0x20u};
+
+/* An LE Connection Complete (subevent 0x01) or an Enhanced one (0x0a) with `status`: 19 or 31
+ * parameter bytes, as the Core has them (Vol 4 Part E §7.7.65), the rest zeros.  Answers the
+ * length of the event. */
+static uint32_t le_complete_make(uint8_t subevent, uint8_t status, uint8_t *out)
+{
+	uint32_t n = 3u + (subevent == DTV_BT_HCI_LE_CONNECTION_COMPLETE ? 19u : 31u);
+
+	memset(out, 0, n);
+	out[0] = DTV_BT_H4_EVENT;
+	out[1] = DTV_BT_HCI_EVENT_LE_META;
+	out[2] = (uint8_t)(n - 3u);
+	out[3] = subevent;
+	out[4] = status;
+	return n;
+}
+
+/* The chip sends an event and the thread passes: how many bytes the client got. */
+static uint32_t chip_sends(const uint8_t *event, uint32_t n)
+{
+	client.len = 0u;
+	chip_event(event, n, 100u);
+	worker_run(5000u);
+	return client.len;
+}
+
+/* The client got the event as it came, or nothing of it. */
+static bool client_gets(const uint8_t *event, uint32_t n)
+{
+	return chip_sends(event, n) == n && memcmp(client.bytes, event, n) == 0;
+}
+
+static bool client_gets_nothing(const uint8_t *event, uint32_t n)
+{
+	return chip_sends(event, n) == 0u;
+}
+
+static void case_cancel_unasked(void)
+{
+	static const uint8_t k_report[15] = {0x04u, 0x3eu, 12u,	  0x02u, 1u,	0u, 0u,	  0xdcu,
+					     0xa6u, 0x32u, 0x12u, 0x34u, 0x58u, 0u, 0xc0u};
+	static const uint8_t k_phy[9] = {0x04u, 0x3eu, 6u, 0x0bu, 0x02u, 0x40u, 0u, 1u, 2u};
+	static const uint8_t k_acl[7] = {DTV_BT_H4_ACL, 0x40u, 0u, 2u, 0u, 0x11u, 0x22u};
+	static const uint8_t k_vendor[5] = {0x04u, 0xffu, 2u, 0x5au, 0x5au};
+	static const uint8_t k_short_done[6] = {0x04u, 0x0eu, 3u, 1u, 0x0eu, 0x20u};
+	static const uint8_t k_short_status[6] = {0x04u, 0x0fu, 3u, 0x0cu, 1u, 0x0eu};
+	static const uint8_t k_meta_bare[3] = {0x04u, 0x3eu, 0u};
+	static const uint8_t k_meta_no_status[4] = {0x04u, 0x3eu, 1u, 1u};
+	static const uint8_t kinds[2] = {DTV_BT_HCI_LE_CONNECTION_COMPLETE,
+					 DTV_BT_HCI_LE_ENHANCED_CONNECTION_COMPLETE};
+	uint8_t failed_ev[34], timed_out_ev[34], connected_ev[34];
+	uint32_t failed_bytes, timed_out_bytes, connected_bytes;
+
+	/* Each of the two connection complete events takes the same road. */
+	for (uint32_t kind = 0u; kind < 2u; kind++) {
+		failed_bytes =
+		    le_complete_make(kinds[kind], DTV_BT_HCI_STATUS_UNKNOWN_CONNECTION, failed_ev);
+		timed_out_bytes = le_complete_make(kinds[kind], 0x08u, timed_out_ev);
+		connected_bytes = le_complete_make(kinds[kind], 0u, connected_ev);
+
+		/* A cancel of macOS's: its reply passes, and the failed connection that ends the
+		 * attempt it cancelled; a connection made passes */
+		reset_all();
+		start_ok();
+		port_open();
+		put_whole(k_le_cancel, 4u);
+		CHECK(core.open_cancels == 1u && core.stats.le_cancels == 1u);
+		worker_run(10000u);
+		CHECK(client.len == sizeof(k_cancel_done) &&
+		      memcmp(client.bytes, k_cancel_done, sizeof(k_cancel_done)) == 0);
+		CHECK(core.open_cancels == 0u && !core.completion_due);
+		CHECK(client_gets(failed_ev, failed_bytes));
+		CHECK(client_gets(connected_ev, connected_bytes));
+		CHECK(core.stats.unasked_answers == 0u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		/* The reply to a cancel nobody sent, right after a connection: kept, and the
+		 * failed connection after it, once.  Meanwhile everything else passes and leaves
+		 * the wait on. */
+		reset_all();
+		start_ok();
+		port_open();
+		CHECK(client_gets(connected_ev, connected_bytes));
+		CHECK(client_gets_nothing(k_cancel_done, sizeof(k_cancel_done)));
+		CHECK(core.completion_due && core.open_cancels == 0u);
+		CHECK(core.stats.unasked_answers == 1u && core.stats.le_cancels == 0u);
+		/* an advertising report; another LE event, with 0x02 where no status is */
+		CHECK(client_gets(k_report, sizeof(k_report)));
+		CHECK(client_gets(k_phy, sizeof(k_phy)));
+		CHECK(client_gets(k_acl, sizeof(k_acl)));
+		CHECK(client_gets(k_vendor, sizeof(k_vendor)));
+		CHECK(core.completion_due);
+		CHECK(client_gets_nothing(failed_ev, failed_bytes));
+		CHECK(!core.completion_due && core.stats.unasked_answers == 2u);
+		/* the wait ended: a failure is news again */
+		CHECK(client_gets(failed_ev, failed_bytes));
+		/* Any other connection complete ends the wait: a connection made, or one that
+		 * failed for another reason. */
+		CHECK(client_gets_nothing(k_cancel_done, sizeof(k_cancel_done)));
+		CHECK(client_gets(connected_ev, connected_bytes));
+		CHECK(!core.completion_due);
+		CHECK(client_gets(failed_ev, failed_bytes));
+		CHECK(client_gets_nothing(k_cancel_done, sizeof(k_cancel_done)));
+		CHECK(client_gets(timed_out_ev, timed_out_bytes));
+		CHECK(!core.completion_due && core.stats.unasked_answers == 4u);
+		CHECK(client_gets(failed_ev, failed_bytes));
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		/* macOS sends a cancel between the two: the failed connection may be its own, and
+		 * passes whether the reply has come or not */
+		reset_all();
+		start_ok();
+		port_open();
+		g.chip_latency_us = 50000u; /* the chip is slow to answer the cancel */
+		CHECK(client_gets_nothing(k_cancel_done, sizeof(k_cancel_done)));
+		put_whole(k_le_cancel, 4u);
+		CHECK(core.open_cancels == 1u && core.completion_due);
+		CHECK(client_gets(failed_ev, failed_bytes));
+		CHECK(core.open_cancels == 1u && !core.completion_due); /* no reply yet */
+		client.len = 0u;
+		worker_run(80000u);
+		CHECK(core.open_cancels == 0u && !core.completion_due);
+		CHECK(client.len == sizeof(k_cancel_done) &&
+		      memcmp(client.bytes, k_cancel_done, sizeof(k_cancel_done)) == 0);
+		CHECK(core.stats.unasked_answers == 1u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		reset_all();
+		start_ok();
+		port_open();
+		CHECK(client_gets_nothing(k_cancel_done, sizeof(k_cancel_done)));
+		put_whole(k_le_cancel, 4u);
+		worker_run(10000u);
+		CHECK(client.len == sizeof(k_cancel_done) &&
+		      memcmp(client.bytes, k_cancel_done, sizeof(k_cancel_done)) == 0);
+		CHECK(core.open_cancels == 0u && !core.completion_due);
+		/* its reply came: the failure is its own */
+		CHECK(client_gets(failed_ev, failed_bytes));
+		CHECK(core.stats.unasked_answers == 1u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		/* Two cancels in flight: both replies pass, a connection complete closes neither
+		 * of them, and a reply one too many is kept, with its failed connection */
+		reset_all();
+		start_ok();
+		port_open();
+		put_whole(k_le_cancel, 4u);
+		put_whole(k_le_cancel, 4u);
+		CHECK(core.open_cancels == 2u && core.stats.le_cancels == 2u);
+		client.len = 0u;
+		chip_event(connected_ev, connected_bytes, 100u); /* before either reply */
+		worker_run(10000u);
+		CHECK(client.len == connected_bytes + 2u * sizeof(k_cancel_done));
+		CHECK(memcmp(client.bytes, connected_ev, connected_bytes) == 0);
+		CHECK(memcmp(client.bytes + connected_bytes, k_cancel_done,
+			     sizeof(k_cancel_done)) == 0);
+		CHECK(memcmp(client.bytes + connected_bytes + sizeof(k_cancel_done), k_cancel_done,
+			     sizeof(k_cancel_done)) == 0);
+		CHECK(core.open_cancels == 0u && !core.completion_due);
+		CHECK(client_gets_nothing(k_cancel_done, sizeof(k_cancel_done)));
+		CHECK(client_gets_nothing(failed_ev, failed_bytes));
+		CHECK(core.stats.unasked_answers == 2u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		/* A reset of macOS's ends the wait: the failed connection after it passes */
+		reset_all();
+		start_ok();
+		port_open();
+		CHECK(client_gets_nothing(k_cancel_done, sizeof(k_cancel_done)));
+		CHECK(core.completion_due);
+		put_whole(k_macos_reset, 4u);
+		CHECK(!core.completion_due && core.open_cancels == 0u);
+		worker_run(10000u);
+		CHECK(client.len == sizeof(k_macos_reset_done));
+		CHECK(memcmp(client.bytes, k_macos_reset_done, sizeof(k_macos_reset_done)) == 0);
+		CHECK(client_gets(failed_ev, failed_bytes));
+		CHECK(core.stats.unasked_answers == 1u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		/* A reset forgets a cancel still open: the reply that was on its way is nobody's
+		 * when it comes, and the reset's own passes */
+		reset_all();
+		start_ok();
+		port_open();
+		put_whole(k_le_cancel, 4u);
+		put_whole(k_macos_reset, 4u);
+		CHECK(core.open_cancels == 0u);
+		worker_run(10000u); /* the chip answers in order: the cancel's, then the reset's */
+		CHECK(client.len == sizeof(k_macos_reset_done));
+		CHECK(memcmp(client.bytes, k_macos_reset_done, sizeof(k_macos_reset_done)) == 0);
+		CHECK(core.stats.unasked_answers == 1u && core.completion_due);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		/* A reset while the failed connection is still coming: the event is looked at when
+		 * it is whole, and by then the wait is over */
+		reset_all();
+		start_ok();
+		port_open();
+		CHECK(client_gets_nothing(k_cancel_done, sizeof(k_cancel_done)));
+		client.len = 0u;
+		chip_event(failed_ev, 9u, 100u); /* its first nine bytes */
+		worker_run(3000u);
+		CHECK(client.len == 0u);
+		put_whole(k_macos_reset, 4u);
+		chip_event(failed_ev + 9u, failed_bytes - 9u, 100u);
+		worker_run(10000u);
+		CHECK(client.len == failed_bytes + sizeof(k_macos_reset_done));
+		CHECK(memcmp(client.bytes, failed_ev, failed_bytes) == 0);
+		CHECK(memcmp(client.bytes + failed_bytes, k_macos_reset_done,
+			     sizeof(k_macos_reset_done)) == 0);
+		CHECK(core.stats.unasked_answers == 1u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		/* Short and malformed: passed on as they came, looked into no further than their
+		 * length allows, and the wait stays as it was */
+		reset_all();
+		start_ok();
+		port_open();
+		/* a reply without its status */
+		CHECK(client_gets(k_short_done, sizeof(k_short_done)));
+		CHECK(client_gets(k_short_status, sizeof(k_short_status)));
+		CHECK(!core.completion_due && core.open_cancels == 0u); /* neither was an answer */
+		CHECK(client_gets(failed_ev, failed_bytes));
+		CHECK(client_gets_nothing(k_cancel_done, sizeof(k_cancel_done)));
+		CHECK(client_gets(k_meta_bare, sizeof(k_meta_bare)));
+		CHECK(client_gets(k_meta_no_status, sizeof(k_meta_no_status)));
+		CHECK(core.completion_due);
+		CHECK(client_gets_nothing(failed_ev, failed_bytes));
+		CHECK(core.stats.unasked_answers == 2u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		/* A Command Status for the cancel: it passes, and is counted as before.  With no
+		 * cancel open it arms nothing; pending, it leaves the cancel open for the reply;
+		 * failing, it says that no reply will follow, and closes the cancel. */
+		reset_all();
+		start_ok();
+		port_open();
+		CHECK(client_gets(k_cancel_failed, sizeof(k_cancel_failed)));
+		CHECK(!core.completion_due && core.open_cancels == 0u);
+		CHECK(core.stats.refused == 1u && core.last_status == 0x0cu);
+		CHECK(client_gets(failed_ev, failed_bytes));
+		CHECK(core.stats.unasked_answers == 0u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		reset_all();
+		start_ok();
+		port_open();
+		g.chip_latency_us = 50000u;
+		put_whole(k_le_cancel, 4u);
+		CHECK(client_gets(k_cancel_pending, sizeof(k_cancel_pending)));
+		CHECK(core.open_cancels == 1u && !core.completion_due);
+		client.len = 0u;
+		worker_run(80000u);
+		CHECK(client.len == sizeof(k_cancel_done) &&
+		      memcmp(client.bytes, k_cancel_done, sizeof(k_cancel_done)) == 0);
+		CHECK(core.open_cancels == 0u && core.stats.unasked_answers == 0u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+
+		reset_all();
+		start_ok();
+		port_open();
+		g.chip_latency_us = 50000u;
+		put_whole(k_le_cancel, 4u);
+		CHECK(client_gets(k_cancel_failed, sizeof(k_cancel_failed)));
+		CHECK(core.open_cancels == 0u && !core.completion_due);
+		client.len = 0u;
+		worker_run(80000u); /* the reply the chip sends all the same: nobody's now */
+		CHECK(client.len == 0u);
+		CHECK(core.completion_due);
+		CHECK(client_gets_nothing(failed_ev, failed_bytes));
+		CHECK(core.stats.unasked_answers == 2u);
+		port_close();
+		(void)dtv_bt_stop(&core);
+	}
+}
+
 /* The shell's passes for `us`, without the settling that worker_run adds at its end. */
 static void pass_for(uint32_t us)
 {
@@ -2472,6 +2774,8 @@ int main(void)
 	case_stream_tx();
 	case_begin("the guard: BlueTool never reaches the chip, and no client loads code");
 	case_guard();
+	case_begin("the chip's answer to a cancel nobody sent: kept, with its failed connection");
+	case_cancel_unasked();
 	case_begin(
 	    "a port closed in the middle of what the chip sends: read away, not read as new");
 	case_cut_received();

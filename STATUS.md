@@ -149,7 +149,7 @@ written in `HIL_JOURNAL.md`, unless it says otherwise.
 | Display (HVS, HDMI) | macOS draws 1920x1080 in the firmware's framebuffer (one display, 32 bits, pitch 7680); each frame copied by the TFU into one of three buffers of ours, which the HVS takes at its next frame (`dtvfbring=1`); smaller resolutions, from 1024x768 to 1600x900, scaled by the HVS on the same signal (`dtvfbmodes=1`); the monitor's EDID is read (`dtvedid=1`): the PiKVM's capture dongle on HDMI1, preferred 1920x1080 at 60 Hz | `m27-hw-75`, `-88`, `-91`, `-110`, `-112` |
 | USB on RP1 | the kernel's own stack: a keyboard and a mouse (HID) and the SuperSpeed SSD the system runs from; no other class. Apple's own USB stack ran the whole desktop too, behind `dtvusb=apple` (`m27-hw-251`, `-259`), without hubs or other devices yet | `m27-hw-12b` |
 | Ethernet (RP1's GEM) | DHCP, 220 pings of 220 (`dtveth=1`), kept on the local network by the guard | `m27-hw-12b` |
-| Wi-Fi (CYW43455) | a WPA2 or WPA3 network is joined from macOS's own menu (`dtvwifi=2`, in the profiles), a WPA2 one again by macOS alone after a restart, and held for 55 minutes until the shutdown; Safari on the web through a home router; with our own tool, 10 ms to the router and 31 Mbit/s in 2.4 GHz | `m27-hw-287`, `-289`, `m27-ssd-05`, `-06`, `-08` |
+| Wi-Fi (CYW43455) | a WPA2 or WPA3 network is joined from macOS's own menu (`dtvwifi=2`, in the profiles), and again by macOS alone after a restart, and held for 55 minutes until the shutdown; Safari on the web through a home router; with our own tool, 10 ms to the router and 31 Mbit/s in 2.4 GHz | `m27-hw-287`, `-289`, `m27-ssd-05`, `-06`, `-08`, `-09` |
 | NVMe (PCIe 1) | 68 MiB written and read back under QEMU; on the board the connector is empty, no disk tried | `m27-nvme-01` (QEMU), `m27-hw-12` |
 | Fan, power button, sensors | the fan driven, the button heard by macOS, temperature and fan speed where a Mac's tools read them (`dtvsmc=1`) | `m27-hw-12b`, `-58` |
 | Real-time clock (PMIC) | read (`dtvrtc=1`); its rate-limited write was never tried on the board; the clock is set by a time server once there is a network (`m27-ssd-05`) | `m27-hw-1` |
@@ -170,8 +170,8 @@ What does not work yet above the devices:
 - **Speed:** the kernel starts 37 s after the power by the bench's network and shows its first picture 13 s later; an
   application opens in 1 to 2.5 s when it is in memory, 3.5 to 4.5 s from the disk, Safari in 2 and 7 to 10
   (`m27-hw-233`, `-234`). The first start with a new Metal module spends tens of seconds compiling shaders.
-- **Installing it:** a kit can be made (`make installer`) and it makes a whole disk from a restore image, which Apple's `fsck` accepts
-  and whose macOS starts under QEMU (`docs/installer-factory.md`); no such disk has started a Pi, and no kit is published.
+- **Installing it:** a kit (`make installer`) makes a whole disk from Apple's restore image, and such a disk starts a Pi 5 by itself, up to the
+  login window (`m27-ssd-11`). An application with a window does the same (`tools/window`): it wrote a USB SSD, and the Pi 5 started from it (`m27-ssd-12`).
 - **Time:** three hours of applications and Safari with WebGL held (`m27-hw-97`, then 3 h 10 of the `daily` profile when
   it was read, still running, `m27-hw-122`), never a whole night.
 

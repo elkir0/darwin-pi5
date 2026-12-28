@@ -7,7 +7,10 @@ the running system is on. Each other one is listed with the reason. The user typ
 name; what the drive is (size, name, place on the bus) is read again just before it is opened, for
 a number like ``disk4`` goes to another drive when one is pulled out.
 
-macOS lets only root write to a whole drive: that part alone runs under ``sudo``, and says so first.
+macOS lets only root write to a whole drive. On the command line that part alone runs under
+``sudo``, and says so first. The engine of the window stays as the user: ``authopen`` asks macOS
+for the administrator's password itself (neither the window nor the engine sees it) and hands over
+the descriptor of the drive, opened by root. Each way is an *opener* of the same copy.
 
 The order of the copy: the first MiB is cleared, so that a copy that is interrupted leaves a drive
 without a partition table, not one that starts half a system; then everything but the table; then
@@ -19,13 +22,18 @@ SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import plistlib
 import re
+import socket
+import stat
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+import tempfile
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -39,12 +47,14 @@ from tools.installer.common import (
     InstallError,
     Progress,
     human,
+    run,
     say,
 )
 
 SMALLEST = 32 * 10**9
 HEAD = 1 << 20  # what comes before the first partition
 O_EXLOCK = 0x20  # macOS: nobody else has the device open
+AUTHOPEN = "/usr/libexec/authopen"
 
 
 class Diskutil(Protocol):
@@ -69,6 +79,7 @@ class Drive:
     place: str  # on the bus: changes when another drive takes the number
     volumes: tuple[str, ...]
     refused: str = ""  # why it may not be written; empty when it may
+    why: str = ""  # the word of the window for that reason (tools/window/README.md)
 
     @property
     def fingerprint(self) -> str:
@@ -104,6 +115,7 @@ def list_drives(ask: Diskutil = diskutil, *, needed: int = 0) -> list[Drive]:
             part.get("VolumeName") or part.get("Content", "?")
             for part in entry.get("Partitions", [])
         )
+        refused, why = _why_not(device, info, system, needed)
         drives.append(
             Drive(
                 device,
@@ -112,31 +124,34 @@ def list_drives(ask: Diskutil = diskutil, *, needed: int = 0) -> list[Drive]:
                 info.get("BusProtocol", "?"),
                 info.get("DeviceTreePath", ""),
                 volumes,
-                _why_not(device, info, system, needed),
+                refused,
+                why,
             )
         )
     return drives
 
 
-def _why_not(device: str, info: dict, system: set[str], needed: int) -> str:
+def _why_not(device: str, info: dict, system: set[str], needed: int) -> tuple[str, str]:
+    """(the sentence, the word of the window) that say why a drive may not be written."""
     size = int(info.get("TotalSize") or info.get("Size") or 0)
     card = info.get("BusProtocol") == "Secure Digital"
     if device in system:
-        return "macOS runs from it"
+        return "macOS runs from it", "system"
     if not re.fullmatch(r"disk\d+", device) or not info.get("WholeDisk", False):
-        return "not a whole disk"
+        return "not a whole disk", "not-whole"
     if info.get("VirtualOrPhysical") != "Physical":
-        return "not a physical disk"
+        return "not a physical disk", "not-physical"
     # a word that is missing counts as the worse answer
     if info.get("Internal", True) and not card:
-        return "inside the Mac"
+        return "inside the Mac", "inside"
     if not info.get("WritableMedia", False):
-        return "write-protected"
+        return "write-protected", "write-protected"
     if info.get("DeviceBlockSize") != gpt.SECTOR:
-        return f"its sectors have {info.get('DeviceBlockSize')} bytes, not {gpt.SECTOR}"
+        size_word = f"its sectors have {info.get('DeviceBlockSize')} bytes, not {gpt.SECTOR}"
+        return size_word, "sector-size"
     if size < max(SMALLEST, needed):
-        return f"too small: {human(max(SMALLEST, needed))} are needed"
-    return ""
+        return f"too small: {human(max(SMALLEST, needed))} are needed", "too-small"
+    return "", ""
 
 
 def choose(device: str, drives: Sequence[Drive]) -> Drive:
@@ -148,20 +163,29 @@ def choose(device: str, drives: Sequence[Drive]) -> Drive:
             f"no drive is called {device}",
             hint="`list-drives` shows them; a partition (disk4s1) is not a drive",
             code=EXIT_USAGE,
+            key="not-a-drive",
         )
     if found[0].refused:
         raise InstallError(
-            f"{wanted} ({found[0].name}) cannot be written: {found[0].refused}", code=EXIT_REFUSED
+            f"{wanted} ({found[0].name}) cannot be written: {found[0].refused}",
+            code=EXIT_REFUSED,
+            key=found[0].why,
         )
     return found[0]
+
+
+def named(drive: Drive, name: str) -> None:
+    """The name typed has to be the drive's own: that makes sure the right one was chosen."""
+    if name.strip() != drive.name:
+        raise InstallError(
+            "another name: nothing was written", code=EXIT_REFUSED, key="another-name"
+        )
 
 
 def confirm(drive: Drive, ask: Callable[[str], str], typed: str | None = None) -> None:
     """Everything on the drive goes: its name has to be typed, or given with ``--confirm-name``."""
     say(f"This drive will be erased, all of it:\n   {drive.line()}")
-    answer = typed if typed is not None else ask(f"Type its name to go on ({drive.name}): ")
-    if answer.strip() != drive.name:
-        raise InstallError("another name: nothing was written", code=EXIT_REFUSED)
+    named(drive, typed if typed is not None else ask(f"Type its name to go on ({drive.name}): "))
 
 
 # ---- the copy, as root on a drive, as the user on a file ----
@@ -248,9 +272,11 @@ def read_back(image: BinaryIO, target: BinaryIO, table: gpt.Table) -> None:
         raise InstallError("the partition table of the drive is not right", code=EXIT_CHECK)
 
 
-def unmount(device: str) -> None:
+def unmount(device: str, *, again: str = "run the same command again") -> None:
     """Take the drive from the Mac. Who still uses it is named, and the user may try again: the
-    image is checked and the name of the drive typed already (Pectin, issue 62)."""
+    image is checked and the name of the drive typed already (Pectin, issue 62). Without a terminal
+    there is nobody to ask (the engine of the window never asks): the error says what to do
+    (``again``)."""
     while True:
         done = subprocess.run(["diskutil", "unmountDisk", device], capture_output=True)
         if done.returncode == 0:
@@ -259,7 +285,7 @@ def unmount(device: str) -> None:
         problem = "\n  ".join([f"{device} is in use on this Mac, nothing was written:", *said])
         close = "close what uses it: a window of the Finder, a program, a copy"
         if not sys.stdin.isatty():
-            raise InstallError(problem, hint=f"{close}; then run the same command again")
+            raise InstallError(problem, hint=f"{close}; then {again}", key="in-use")
         say(problem)
         try:
             input(f"  -> {close}; then press Return (Ctrl-C stops): ")
@@ -267,27 +293,193 @@ def unmount(device: str) -> None:
             raise InstallError("no answer: nothing was written", code=EXIT_USAGE) from None
 
 
+def eject(device: str) -> None:
+    """Take the drive from the Mac once it is written: macOS would write on it otherwise."""
+    run(["diskutil", "eject", device], what="ejecting the drive")
+
+
+# ---- who opens the drive: root through sudo, or root through authopen ----
+
+
+class Opener(Protocol):
+    """Opens a whole drive for writing: ``with opener(path) as target``."""
+
+    def __call__(self, path: str) -> AbstractContextManager[BinaryIO]: ...
+
+
+def _nothing(_stage: str) -> None:
+    pass
+
+
+class Direct:
+    """The opening of ``sudo``'s side: the drive's device, with the lock of macOS."""
+
+    def __init__(self, folder: str = "/dev") -> None:
+        self.folder = folder
+
+    @contextlib.contextmanager
+    def __call__(self, path: str) -> Iterator[BinaryIO]:
+        flags = os.O_RDWR | (O_EXLOCK if sys.platform == "darwin" and self.folder == "/dev" else 0)
+        try:
+            descriptor = os.open(path, flags)
+        except OSError as error:
+            device = os.path.basename(path)[1:]
+            raise InstallError(f"{device} cannot be opened: {error.strerror}") from None
+        with os.fdopen(descriptor, "r+b", buffering=0) as target:
+            yield target
+
+
+class Authopen:
+    """The opening of the engine of the window, as the user: ``authopen`` has macOS ask for the
+    administrator's password itself, opens the drive as root with ``O_RDWR | O_EXLOCK``, and hands
+    the descriptor over a socket. It ends when the socket is closed: that is the life of the
+    opening. ``on_ask`` runs just before macOS asks."""
+
+    def __init__(
+        self,
+        on_ask: Callable[[], None] | None = None,
+        *,
+        program: Sequence[str] = (AUTHOPEN,),
+    ) -> None:
+        self.program, self.on_ask = tuple(program), on_ask
+
+    @contextlib.contextmanager
+    def __call__(self, path: str) -> Iterator[BinaryIO]:
+        here, there = socket.socketpair()
+        if self.on_ask is not None:
+            self.on_ask()
+        with tempfile.TemporaryFile() as complaints:
+            try:
+                process = subprocess.Popen(
+                    [*self.program, "-stdoutpipe", "-o", str(os.O_RDWR | O_EXLOCK), path],
+                    stdin=subprocess.DEVNULL,
+                    stdout=there.fileno(),
+                    stderr=complaints,
+                )
+            except OSError as error:
+                here.close()
+                there.close()
+                raise InstallError(
+                    f"{os.path.basename(path)[1:]} was not opened: {self.program[0]} could not "
+                    f"be started ({error.strerror})",
+                    hint="run `doctor` to see which tools are missing",
+                    code=EXIT_REFUSED,
+                    key="not-allowed",
+                ) from None
+            there.close()  # authopen's end alone: its end, or its exit, closes the socket
+            try:
+                descriptor = _received(here, complaints, path)
+                try:
+                    _same_file(descriptor, path)
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+                with os.fdopen(descriptor, "r+b", buffering=0) as target:
+                    yield target
+            finally:
+                here.close()
+                _let_end(process)
+
+
+def _received(sock: socket.socket, complaints: BinaryIO, path: str) -> int:
+    """The descriptor that ``authopen`` sent. A refusal (the user said no, or is not an
+    administrator) is an error that says what it printed."""
+    try:
+        _, descriptors, _, _ = socket.recv_fds(sock, 1, 1024)
+    except (OSError, RuntimeError, ValueError):
+        descriptors = []
+    if not descriptors:
+        complaints.seek(0)
+        said = complaints.read().decode("utf-8", "replace").strip().splitlines()
+        why = said[-1] if said else "macOS did not allow it"
+        raise InstallError(
+            f"{os.path.basename(path)[1:]} was not opened: {why}",
+            hint="writing a drive needs the password of an administrator of this Mac, which "
+            "macOS itself asks for; nothing was written",
+            code=EXIT_REFUSED,
+            key="not-allowed",
+        )
+    return descriptors[0]
+
+
+def _same_file(descriptor: int, path: str) -> None:
+    """The descriptor is what was asked for, and still is: a number like ``disk4`` goes to another
+    drive when one is pulled out, even while the password was being typed."""
+    got, want = os.fstat(descriptor), os.stat(path)
+    if stat.S_ISCHR(want.st_mode):
+        same = stat.S_ISCHR(got.st_mode) and got.st_rdev == want.st_rdev
+    else:  # the drives of the tests are files
+        same = (got.st_dev, got.st_ino) == (want.st_dev, want.st_ino)
+    if not same:
+        raise InstallError(
+            f"{os.path.basename(path)[1:]} is not the drive that was opened: nothing was written",
+            hint="start again",
+            code=EXIT_REFUSED,
+            key="another-drive",
+        )
+
+
+def _let_end(process: subprocess.Popen[bytes]) -> None:
+    """``authopen`` ends by itself once its socket is closed; it is not waited for long."""
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def write_on_drive(
+    image: Path,
+    device: str,
+    fingerprint: str,
+    ask: Diskutil,
+    opener: Opener,
+    *,
+    path: str = "",
+    unmount_first: Callable[[str], None] | None = unmount,
+    stage: Callable[[str], None] = _nothing,
+) -> None:
+    """Look at the drive again, have ``opener`` open ``path`` (``/dev/rdiskN`` when not said), write
+    it and read it back. ``stage`` is told ``write`` and ``read-back`` as they begin."""
+    size = image.stat().st_size
+    stage("write")
+    drive = choose(device, list_drives(ask, needed=size))
+    if drive.fingerprint != fingerprint:
+        raise InstallError(
+            f"{device} is now another drive ({drive.name}): nothing was written",
+            code=EXIT_REFUSED,
+            key="another-drive",
+        )
+    if unmount_first is not None:
+        unmount_first(device)
+    with opener(path or f"/dev/r{device}") as target, image.open("rb") as source:
+        # the number of the drive may have changed hands between the look and the opening
+        if choose(device, list_drives(ask, needed=size)).fingerprint != fingerprint:
+            raise InstallError(
+                f"{device} is now another drive: nothing was written",
+                code=EXIT_REFUSED,
+                key="another-drive",
+            )
+        table = copy(source, target, drive.size)
+        stage("read-back")
+        read_back(source, target, table)
+    say(f"   {device}: written and read back")
+
+
 def write_as_root(
     image: Path, device: str, fingerprint: str, ask: Diskutil = diskutil, *, folder: str = "/dev"
 ) -> None:
     """What runs under ``sudo``: look at the drive again, then write it and read it back."""
-    size = image.stat().st_size
-    drive = choose(device, list_drives(ask, needed=size))
-    if drive.fingerprint != fingerprint:
-        raise InstallError(
-            f"{device} is now another drive ({drive.name}): nothing was written", code=EXIT_REFUSED
-        )
-    if folder == "/dev":
-        unmount(device)
-    flags = os.O_RDWR | (O_EXLOCK if sys.platform == "darwin" and folder == "/dev" else 0)
-    try:
-        descriptor = os.open(os.path.join(folder, f"r{device}"), flags)
-    except OSError as error:
-        raise InstallError(f"{device} cannot be opened: {error.strerror}") from None
-    with os.fdopen(descriptor, "r+b", buffering=0) as target, image.open("rb") as source:
-        # the number of the drive may have changed hands between the look and the opening
-        if choose(device, list_drives(ask, needed=size)).fingerprint != fingerprint:
-            raise InstallError(f"{device} is now another drive: nothing was written")
-        table = copy(source, target, drive.size)
-        read_back(source, target, table)
-    say(f"   {device}: written and read back")
+    write_on_drive(
+        image,
+        device,
+        fingerprint,
+        ask,
+        Direct(folder),
+        path=os.path.join(folder, f"r{device}"),
+        unmount_first=unmount if folder == "/dev" else None,
+    )

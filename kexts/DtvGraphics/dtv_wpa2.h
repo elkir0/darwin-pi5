@@ -221,6 +221,7 @@ struct dtv_wpa2 {
 	uint8_t last_replay[DTV_WPA2_REPLAY_BYTES];
 	uint16_t rsn_ie_len;
 	uint8_t rsn_ie[DTV_WPA2_RSN_IE_MAX]; /* ours, of the association request: M2 carries it */
+	bool rsn_fixed; /* an M2 was built of rsn_ie: it is this association's, whatever comes */
 	uint16_t beacon_ie_len;
 	uint8_t beacon_ie[DTV_WPA2_RSN_IE_MAX]; /* the access point's: M3 must carry the same */
 	/* Delayed key installation after M4 leaves (Project Malum, commit 0f63300, MIT): the
@@ -274,6 +275,17 @@ int dtv_wpa2_arm(struct dtv_wpa2 *s, const uint8_t pmk[DTV_WPA2_PMK_BYTES], cons
  */
 int dtv_wpa2_process(struct dtv_wpa2 *s, const uint8_t *frame, uint32_t len,
 		     struct dtv_wpa2_result *result);
+
+/*
+ * Gives the supplicant the RSN element that the firmware really sent in the association
+ * request, in place of ours: M2 repeats it.  A router refuses an M2 whose element is not the
+ * request's, bit for bit (Pectin, commit dbb7979, MIT).  Only while armed and before the first
+ * M2: one may be built again for a handshake that starts anew, and repeats the same element.
+ * The beacon's element, which M3 is checked against, is another one and is not touched.
+ * Returns 0, EINVAL for an argument (s NULL, a length of 0 or over DTV_WPA2_RSN_IE_MAX) and
+ * when it is too late.
+ */
+int dtv_wpa2_set_rsn(struct dtv_wpa2 *s, const uint8_t *rsn_ie, uint32_t rsn_ie_len);
 
 /* Wipes PMK, PTK, GTK, the nonces, the replay counter and the RSN element, and disarms. */
 void dtv_wpa2_reset(struct dtv_wpa2 *s);

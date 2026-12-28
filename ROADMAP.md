@@ -91,7 +91,7 @@ integers are slow (3,357 ms with `dtvjscvt_fast=1`, `m27-hw-92`) and WebGL draws
 | Step | Why | Size |
 |---|---|---|
 | The image made end to end by the recipe | parts are still done by hand | M |
-| An installer | **written** (`tools/installer`): its disk started a Pi 5 by itself on 2026-12-27 (`m27-ssd-01` to `-08`); left: a whole run from the restore image, an `update` command, a second person, a second board | M |
+| An installer | **written** (`tools/installer`): its disk started a Pi 5 by itself on 2026-12-27 (`m27-ssd-01` to `-08`); a whole run from the restore image and an application with a window (`tools/window`) since; left: an `update` command, Windows and Linux (Apple's own restore RAM disk starts on our kernel under QEMU, with `newfs_apfs` and `asr` in it), a second person, a second board | M |
 
 ## The small faults
 

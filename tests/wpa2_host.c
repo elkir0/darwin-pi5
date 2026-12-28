@@ -850,6 +850,96 @@ static void test_downgrade(void)
 	dtv_wpa2_reset(&x.s);
 }
 
+/* ---- The element of the association request, read back ----------------------------------- */
+
+/* What the firmware of the CYW43455 sends in its first association request after a start: ours,
+ * with 16 replay counters in the capabilities (Pectin, commit dbb7979).  A router that checks
+ * refuses an M2 whose element is not the request's, bit for bit. */
+static const uint8_t k_sent_rsn[] = {48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac,
+				     4,	1,  0,  0x00, 0x0f, 0xac, 2, 0x0c, 0};
+static const uint8_t k_other_rsn[] = {48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac,
+				      4,  1,  0,  0x00, 0x0f, 0xac, 2, 0xc0, 0};
+
+/* The RSN element M2's key data holds, whole and alone, or NULL. */
+static const uint8_t *m2_rsn(const struct dtv_wpa2_result *res)
+{
+	uint32_t key_data = ((uint32_t)res->reply[111] << 8) | res->reply[112];
+
+	if (res->action != DTV_WPA2_SEND_M2 || key_data < 2u || res->reply_len != 113u + key_data ||
+	    res->reply[113] != 48u || res->reply[114] != key_data - 2u) {
+		return NULL;
+	}
+	return res->reply + 113u;
+}
+
+static void test_request_rsn(void)
+{
+	struct session x;
+	struct dtv_wpa2_result res;
+	uint8_t m1[512], m3[512], pmk[32];
+	uint8_t aa[6] = {0x00, 0x0f, 0x66, 0x11, 0x22, 0x33};
+	uint8_t spa[6] = {0x00, 0x10, 0x11, 0x22, 0x33, 0x44};
+	uint32_t len;
+
+	printf("== the element of the request as the firmware sent it: M2 repeats it, until the "
+	       "first M2 only\n");
+	for (unsigned i = 0; i < 32u; i++) pmk[i] = (uint8_t)(i * 5u + 1u);
+
+	/* refused while unarmed, and for what is not an element of a length it takes */
+	memset(&x, 0, sizeof(x));
+	CHECK(dtv_wpa2_set_rsn(&x.s, k_sent_rsn, sizeof(k_sent_rsn)) == -22);
+	sup_init(&x.s, &x.rnd);
+	CHECK(dtv_wpa2_set_rsn(&x.s, NULL, sizeof(k_sent_rsn)) == -22);
+	CHECK(dtv_wpa2_set_rsn(&x.s, k_sent_rsn, 0u) == -22);
+	CHECK(dtv_wpa2_set_rsn(&x.s, k_sent_rsn, DTV_WPA2_RSN_IE_MAX + 1u) == -22);
+	CHECK(dtv_wpa2_set_rsn(NULL, k_sent_rsn, sizeof(k_sent_rsn)) == -22);
+
+	/* given before any M1: M2 repeats it, its MIC right under the key of the two nonces */
+	CHECK(dtv_wpa2_set_rsn(&x.s, k_sent_rsn, sizeof(k_sent_rsn)) == 0);
+	ap_init(&x.ap, pmk, aa, spa, k_test_rsn, sizeof(k_test_rsn));
+	len = ap_build_m1(&x.ap, m1);
+	CHECK(dtv_wpa2_process(&x.s, m1, len, &res) == 0 && res.action == DTV_WPA2_SEND_M2);
+	ap_derive_ptk(&x.ap, res.reply + 31);
+	CHECK(ap_verify_mic(&x.ap, res.reply, res.reply_len));
+	CHECK(m2_rsn(&res) != NULL && memcmp(m2_rsn(&res), k_sent_rsn, sizeof(k_sent_rsn)) == 0);
+	dtv_wpa2_result_wipe(&res);
+
+	/* the beacon's element is still the one M3 is checked against */
+	x.ap.rsn_ie[7] = 2; /* under the MIC, TKIP where the beacon said CCMP */
+	len = ap_build_m3(&x.ap, m3);
+	CHECK(give(&x, m3, len, &res) == DTV_WPA2_RSN_MISMATCH);
+	CHECK(res.reply_len == 0u && res.key_index == 0u && !res.have_gtk);
+	x.ap.rsn_ie[7] = 4;
+
+	/* too late once an M2 was made: refused, and a handshake that starts anew repeats the
+	 * same element */
+	CHECK(dtv_wpa2_set_rsn(&x.s, k_other_rsn, sizeof(k_other_rsn)) == -22);
+	memset(x.ap.anonce, 0x77, 32); /* another M1: a handshake of its own */
+	x.ap.replay++;
+	len = ap_build_m1(&x.ap, m1);
+	CHECK(give(&x, m1, len, &res) == DTV_WPA2_SEND_M2);
+	ap_derive_ptk(&x.ap, res.reply + 31);
+	CHECK(ap_verify_mic(&x.ap, res.reply, res.reply_len));
+	CHECK(memcmp(m2_rsn(&res), k_sent_rsn, sizeof(k_sent_rsn)) == 0);
+	dtv_wpa2_result_wipe(&res);
+	len = ap_build_m3(&x.ap, m3);
+	CHECK(give(&x, m3, len, &res) == DTV_WPA2_INSTALL_PAIRWISE);
+	dtv_wpa2_result_wipe(&res);
+
+	/* a reset disarms: refused; armed again, the next association's element may come */
+	dtv_wpa2_reset(&x.s);
+	CHECK(dtv_wpa2_set_rsn(&x.s, k_other_rsn, sizeof(k_other_rsn)) == -22);
+	sup_init(&x.s, &x.rnd);
+	CHECK(dtv_wpa2_set_rsn(&x.s, k_other_rsn, sizeof(k_other_rsn)) == 0);
+	memset(&x.ap, 0, sizeof(x.ap));
+	ap_init(&x.ap, pmk, aa, spa, k_test_rsn, sizeof(k_test_rsn));
+	len = ap_build_m1(&x.ap, m1);
+	CHECK(give(&x, m1, len, &res) == DTV_WPA2_SEND_M2);
+	CHECK(memcmp(m2_rsn(&res), k_other_rsn, sizeof(k_other_rsn)) == 0);
+	dtv_wpa2_result_wipe(&res);
+	dtv_wpa2_reset(&x.s);
+}
+
 static void test_new_handshake_same_gtk(void)
 {
 	struct session x;
@@ -1293,6 +1383,7 @@ int main(void)
 	test_no_entropy();
 	test_replayed_handshake();
 	test_downgrade();
+	test_request_rsn();
 	test_new_handshake_same_gtk();
 	test_group_key_shapes();
 	test_many_rekeys();

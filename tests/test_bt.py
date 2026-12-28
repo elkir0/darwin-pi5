@@ -14,7 +14,8 @@ the loopback), no firmware, a blob that is not a .hcd, a chip that does not answ
 once), a clock that does not move, CTS held low, an interrupt that never comes (the slow poll
 rescues), an event in pieces, a lost byte, a storm of 200,000 bytes, the voice route behind a
 reset of macOS's, BlueTool's probe of the chip, a port closed while it opens, the lock the Wi-Fi
-driver shares (with it, and without), and 20,000 mutated H4 streams.
+driver shares (with it, and without), the chip's answer to a cancel nobody sent (kept, with its
+failed connection), and 20,000 mutated H4 streams.
 
 The fake is strict on purpose and stops the run on what the real device refuses or on a use that
 would be a bug: a register access out of its window, the receive register read with an empty
@@ -91,6 +92,7 @@ EXPECTED_CASES = [
     "== the lock the Wi-Fi driver shares: with it, and without",
     "== the client's commands to the chip: whole, in order",
     "== the guard: BlueTool never reaches the chip, and no client loads code",
+    "== the chip's answer to a cancel nobody sent: kept, with its failed connection",
     "== a port closed in the middle of what the chip sends: read away, not read as new",
     "== a port closed in the middle of a command: the chip gets its end",
     "== the rest of a packet, at every byte of a stream",

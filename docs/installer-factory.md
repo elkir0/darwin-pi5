@@ -47,6 +47,22 @@ Options worth knowing:
 
 The same inputs at the same commit give the same bytes: sorted, dated from the commit, no trace of when or where.
 
+## Making the application
+
+**darwin-pi5 Installer** is the same kit with a window in front ([its parts and their contract](https://github.com/elkir0/darwin-pi5/blob/main/tools/window/README.md)).
+Its engine is the kit's own program, started as `darwin-pi5-install serve`.
+
+```sh
+scripts/app-python.py cpython-3.13.18+20261215-aarch64-apple-darwin-install_only_stripped.tar.gz build/app-python
+scripts/build-installer-app.sh --kit dist/unpacked/darwin-pi5-installer-<version> --python build/app-python
+```
+
+- The archive is of [python-build-standalone](https://github.com/astral-sh/python-build-standalone) (Astral): the script names the version, and refuses any file but the one
+  whose SHA-256 it has. It keeps what the kit may import, 27 MB, with the licences (`tools/window/licences/PYTHON.txt`).
+- The signature is *ad hoc*. A certificate of Apple's (Developer ID) and its notarisation would spare the user the detour by *Open Anyway*, and would write
+  the name of its holder in the application: the author has not decided.
+- To see the window with invented drives and nothing written: start the application's program with `DTV_INSTALLER_ENGINE=$PWD/tools/window/fake_engine.py` in its environment.
+
 ## What may be in a kit
 
 `tools/installer/kitlist.py` is the list, file by file, with the licence of each. A file that it does not have stops the factory, even in
@@ -133,14 +149,23 @@ bundle, and it **publishes nothing**: a release is made by a person, from a comp
 
 ## Before a first publication
 
-- [ ] A disk made by the installer started on a Pi 5, from USB, without the bench; the same with *strict*. Then make *strict* the
-      installer's own default, as it is the bench's since 2026-12-26 (`--profile` in `cli.py`, `docs/install.md`).
+- [x] A disk made by the installer started on a Pi 5, from USB, without the bench, in *strict*, which is the installer's own default (2026-12-27,
+      `m27-ssd-01` to `-08`).
+- [x] The login window: a session closed and opened again with its password on the board (`m27-ssd-09`).
+- [x] A cold start that waits at the login window, on the board, from a disk made by the kit without `--autologin` (`m27-ssd-11`).
+- [x] A kernel and a prelink of the kit started on the board (`w114`, `g1-sb79`, `m27-ssd-12`).
+- [x] The SSD next to a keyboard on one USB controller of the Pi, with the kernel that mends it (`w114`, patch 0253; `m27-ssd-12`): `w113` does not start there (`m27-ssd-10`).
+- [x] The picture behind the login window, with the Metal module `u98` (`m27-ssd-12`): green with `u96` (`m27-ssd-11`).
+- [x] The application's whole way with the target *file*: Apple's restore image opened and checked, the volumes, the disk, Apple's `fsck`, in 124 s through its own
+      engine and its own Python (2026-12-27); the password in no line, no log and no file.
+- [x] The application writes a real drive: `authopen` has macOS ask for the administrator's password, and hands the drive over (`m27-ssd-12`).
+- [x] The application taken from a download, with macOS's quarantine: *Open Anyway*, once, and the Python inside it starts (`m27-ssd-12`). **Always try with the mark on**: the disk of that trial had it on our jobs too, and launchd refused them.
 - [x] A whole disk made from a full kit of the day (kernel `w105`, update `u91`, then `w107` and `w108` with `u95` and Pi Companion, 2026-12-26): right for our reading and for Apple's `fsck`, and a session
       opened from it under QEMU in the *strict* profile. The bench's own Pi has `BOOT_ORDER=0xf12` (network, card): it starts such a disk with `BOOT` on a card, or with another order.
 - [ ] The first start's script (`firstboot.sh`) seen at work to its end (under QEMU it was putting the services to rest, one in thirty seconds, when the trial of 15 minutes ended; launchd had our list, and the helper of Pi Companion ran): macOS starts the jobs of `/Library` with the first session, and QEMU has no
       screen for one. Same for the names, the keyboard and the language that were chosen.
-- [ ] The programs built without the builder's paths, or the scrubbed ones tried on the board.
-- [ ] `write` tried on a real drive: only files and a made-up `diskutil` were used so far.
-- [ ] The commit of the kit pushed on the public repository: the licence of XNU wants the source of what is given.
-- [ ] The notices of Mesa for `libdtv-air.dylib` compared with `THIRD_PARTY_LICENSES.md`, which has its summary only.
-- [ ] The download and the opening of a whole restore image done once with the kit (the parts were given one by one so far).
+- [x] The programs built without the builder's paths, or the scrubbed ones tried on the board (the kits of 2026-12-27).
+- [x] `write` tried on a real drive: a USB SSD of 128 GB, twice (2026-12-27).
+- [x] The commit of the kit pushed on the public repository (the kit is made in the public checkout): the licence of XNU wants the source of what is given.
+- [x] The notices of Mesa for `libdtv-air.dylib`: `licences/MESA.txt` of the kit, made by `scripts/mesa-notices.py` from the files that are compiled.
+- [x] The download and the opening of a whole restore image done once with the kit (2026-12-27: 25.6 GB from Apple, stopped at 339 MB and gone on with; the disk in 137 s).

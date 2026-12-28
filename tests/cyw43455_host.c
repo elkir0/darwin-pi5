@@ -11,7 +11,9 @@
  * an EROM, the CR4, SDIO and D11 cores with their wrappers, the CR4's TCM.  Function 2 is
  * the SDPCM peer: it speaks BCDC, answers the ioctls and iovars of the bring-up, keeps the
  * sequence numbers and the credit window, and sends what the scenarios ask: escan events, a
- * glommed superframe, data frames, a truncated frame, a frame whose header does not check.
+ * glommed superframe, data frames, a truncated frame, a frame whose header does not check.  It
+ * lets its association request be read as the scenario says, and holds the command and data
+ * lines after an error of the bus until they are reset, as the host does.
  *
  * It is strict on purpose, and fails the test on what the real device refuses or on a use
  * that would be a bug: a CMD53 whose block size is not the function's, a byte count of 0,
@@ -71,6 +73,16 @@ enum wire_kind {
 	WIRE_KEY_GTK = 5,
 	WIRE_JOIN = 6,
 	WIRE_DISASSOC = 7,
+	WIRE_CRC = 8,	     /* a CMD53's data ends in a CRC error */
+	WIRE_LINE_RESET = 9, /* the command and data lines reset */
+};
+
+/* How the firmware answers the read of its association request. */
+enum assoc_answer_kind {
+	ASSOC_ANSWERS = 0, /* what it sent */
+	ASSOC_REFUSES,	   /* a status that is not 0 */
+	ASSOC_SHORT,	   /* one byte less of the request than it announced */
+	ASSOC_SILENT,	   /* nothing at all */
 };
 
 struct wire_event {
@@ -209,7 +221,13 @@ struct fake {
 	bool scenario_halt;	   /* the firmware says it halted */
 	bool scenario_dead;	   /* the card stops answering */
 	bool scenario_irq_refused; /* the kernel gives no interrupt line */
-	bool scenario_crc;	   /* the SDIO data of the next CMD53 has a CRC error */
+	bool scenario_crc;	   /* the next read from F2 ends in a CRC error */
+	bool lines_held;	   /* since an error of the bus: the lines stay busy until they are reset */
+	bool reset_stuck;	   /* a reset of the lines never ends: its bit stays set */
+	uint32_t full_resets;	   /* resets of the whole host written (bit 0) */
+	uint32_t line_resets;	   /* resets of the command and data lines written (bits 1 and 2) */
+	uint32_t resets_unclean;  /* of those, written while an error bit still stood */
+	bool card_silent;	   /* the card answers no CMD5: none is there */
 	bool scenario_lose_credit; /* the peer never grants more credits */
 	uint32_t scenario_data_frames;
 	bool scenario_irq_storm; /* the card keeps DAT1 asserted after the drain */
@@ -256,6 +274,19 @@ struct fake {
 	bool ap_send_m3_twice;	   /* the scenario: M3 is retransmitted */
 	bool ap_expect_mic_refusal; /* the wrong-PMK scenario: the MIC refusal is expected */
 	bool ap_delay_m1;	   /* the scenario: M1 is sent only when the test asks */
+	/* The association request as the firmware sent it, and how it lets it be read (Pectin,
+	 * commit dbb7979).  The request holds the name, then our RSN element: the one the scenario
+	 * puts there, else the "wpaie" the core gave, untouched. */
+	uint8_t assoc_req[512];
+	uint32_t assoc_req_len;
+	uint8_t assoc_rsn[64]; /* the scenario's element; 0 bytes: the wpaie as it came */
+	uint32_t assoc_rsn_len;
+	enum assoc_answer_kind assoc_answer;
+	uint32_t assoc_late_us;	   /* the answer comes that long after; 0: at once */
+	uint32_t assoc_info_reads; /* the times the request's lengths were asked for */
+	bool ap_strict_rsn;	   /* the router refuses an M2 that is not the request's, bit for bit */
+	uint32_t ap_rsn_refused;   /* the M2 it refused for that */
+	bool m1_one_credit;	   /* the scenario: M1's header says one credit is left */
 	/* the EAPOL frames the AP exchanges, kept for the scenarios */
 	uint8_t ap_last_m2[512];
 	uint32_t ap_last_m2_len;
@@ -644,6 +675,8 @@ static struct dtv_cyw43455 g_w; /* the core's state, shared with the interrupt *
 static struct dtv_cyw43455_ops fake_ops;
 
 static void host_status_or(uint32_t bits);
+static void xfer_end(void);
+static bool ap_by_sae(void);
 static void peer_frame(const uint8_t *frame, uint32_t len);
 static void queue_push(const uint8_t *frame, uint32_t len);
 static uint32_t data_frame(uint8_t *out, uint32_t n);
@@ -724,6 +757,14 @@ static void host_wr(uint32_t off, uint32_t v)
 static void host_status_or(uint32_t bits)
 {
 	host_wr(DTV_CYW_SDHCI_INTSTAT, host_rd(DTV_CYW_SDHCI_INTSTAT) | bits);
+}
+
+/* An error of the bus, as the host raises one (a CRC error, a command that timed out).  Until the
+ * command and data lines are reset, they stay inhibited: a command sent meanwhile is refused. */
+static void host_error(uint32_t bits)
+{
+	g.lines_held = true;
+	host_status_or(bits);
 }
 
 /* The core must not spin: the clock of the fake moves only on a delay, so a poll loop without
@@ -1068,7 +1109,7 @@ static void f2_read(uint8_t *to, uint32_t n)
 	if (g.scenario_truncate) {
 		/* The frame's end never comes cleanly: a CRC error ends the transfer. */
 		g.scenario_truncate = false;
-		host_status_or(1u << 21); /* Data CRC Error */
+		host_error(1u << 21); /* Data CRC Error */
 	}
 }
 
@@ -1108,6 +1149,9 @@ static bool card_cmd(uint32_t index, uint32_t arg, uint32_t *response)
 	case 5u: {
 		uint32_t functions = 2u;
 
+		if (g.card_silent) {
+			return false; /* no card is there: the command times out */
+		}
 		/* R4: the ready bit (31) once powered, the functions counted from F1 (30:28), no
 		 * memory present (27 clear: a pure IO card), the voltages in 23:0. */
 		if (arg == 0u) {
@@ -1311,8 +1355,7 @@ static uint32_t data_port_read(void)
 		host_status_or(g_xfer_write ? DTV_CYW_SDHCI_INT_BUF_WRITE_READY
 					    : DTV_CYW_SDHCI_INT_BUF_READ_READY);
 	} else if (g_xfer_done >= g_xfer_size) {
-		host_status_or(DTV_CYW_SDHCI_INT_TRANSFER_DONE);
-		g_xfer_active = false;
+		xfer_end();
 	}
 	return word;
 }
@@ -1348,9 +1391,31 @@ static void data_port_write(uint32_t word)
 			peer_frame(g_tx, g_tx_len);
 			g_tx_len = 0u;
 		}
-		host_status_or(DTV_CYW_SDHCI_INT_TRANSFER_DONE);
-		g_xfer_active = false;
+		xfer_end();
 	}
+}
+
+/* Whether the CMD53 that ends now is the one the scenario spoils: a read from F2 whose data has a
+ * CRC error, as a frame's has when the link is poor. */
+static bool crc_due(void)
+{
+	if (!g.scenario_crc || g_xfer_function != 2u || g_xfer_write) {
+		return false;
+	}
+	g.scenario_crc = false;
+	wire_record(WIRE_CRC, 0u);
+	return true;
+}
+
+/* The last word of a CMD53: the transfer ends, or the scenario's read fails. */
+static void xfer_end(void)
+{
+	g_xfer_active = false;
+	if (crc_due()) {
+		host_error(1u << 21); /* Data CRC Error */
+		return;
+	}
+	host_status_or(DTV_CYW_SDHCI_INT_TRANSFER_DONE);
 }
 
 /* ---- The register entry points -------------------------------------------------------------- */
@@ -1427,11 +1492,25 @@ static void dat1_update(void)
 }
 
 /* The clock register: the reset bits read 0 as soon as they are written (the reset is done),
- * the stable bit follows the enable. */
+ * the stable bit follows the enable.  A reset frees the lines an error held, and one of the
+ * command and data lines is counted; a stuck one (the scenario) keeps its bit set all the same. */
 static void clock_written(uint32_t val)
 {
 	uint32_t v = val & ~0xff000000u;
 
+	if ((val & 0x01000000u) != 0u) {
+		g.full_resets++;
+		g.lines_held = false;
+	}
+	if ((val & 0x06000000u) != 0u) {
+		g.line_resets++;
+		g.lines_held = false;
+		wire_record(WIRE_LINE_RESET, 0u);
+		g.resets_unclean += (host_rd(DTV_CYW_SDHCI_INTSTAT) & DTV_CYW_SDHCI_INT_ERRORS) != 0u;
+		if (g.reset_stuck) {
+			v |= val & 0x06000000u;
+		}
+	}
 	if ((val & 0xff000000u) != 0u) {
 		/* a reset of the host: the card keeps its state, the host forgets its command */
 		g_xfer_active = false;
@@ -1472,6 +1551,11 @@ static void fake_wrN(void *ctx, volatile void *win, uint32_t off, uint32_t val, 
 			index = val >> 24;
 			arg = rd_le(g.host + DTV_CYW_SDHCI_ARGUMENT, 4u);
 			wr_le(p, 4u, val);
+			if (g.lines_held) {
+				/* what a real host does: the lines are inhibited until they are reset */
+				strict("CMD%u sent while the lines are still held by the error before it",
+				       index);
+			}
 			ok = true;
 			response = 0;
 			if (index == 52u) {
@@ -1490,7 +1574,7 @@ static void fake_wrN(void *ctx, volatile void *win, uint32_t off, uint32_t val, 
 			}
 			wr_le(g.host + DTV_CYW_SDHCI_RESP0, 4u, response);
 			if (!ok) {
-				host_status_or(1u << 16); /* Command Timeout Error */
+				host_error(1u << 16); /* Command Timeout Error */
 				return;
 			}
 			host_status_or(DTV_CYW_SDHCI_INT_CMD_DONE);
@@ -1729,11 +1813,11 @@ static uint32_t sdpcm_frame(uint8_t *out, uint8_t channel, const uint8_t *payloa
 	return size;
 }
 
-/* A BCDC response on the control channel. */
-static void send_response(uint32_t command, uint16_t id, const uint8_t *data, uint32_t len)
+/* A BCDC response on the control channel: the frame is built here, and goes out now or later. */
+static uint32_t response_frame(uint8_t *frame, uint32_t command, uint16_t id, const uint8_t *data,
+			       uint32_t len)
 {
 	uint8_t payload[DTV_CYW_BCDC_HEADER + DTV_CYW_CONTROL_PAYLOAD_MAX];
-	uint8_t frame[DTV_CYW_SDPCM_HEADER + DTV_CYW_BCDC_HEADER + DTV_CYW_CONTROL_PAYLOAD_MAX];
 	uint32_t size;
 
 	store_le32(payload, command);
@@ -1746,11 +1830,70 @@ static void send_response(uint32_t command, uint16_t id, const uint8_t *data, ui
 	}
 	size = sdpcm_frame(frame, DTV_CYW_SDPCM_CHANNEL_CONTROL, payload,
 			   len == 0u ? DTV_CYW_BCDC_HEADER : DTV_CYW_BCDC_HEADER + len);
-	queue_push(frame, size);
+	return size;
+}
+
+static void send_response(uint32_t command, uint16_t id, const uint8_t *data, uint32_t len)
+{
+	uint8_t frame[DTV_CYW_SDPCM_HEADER + DTV_CYW_BCDC_HEADER + DTV_CYW_CONTROL_PAYLOAD_MAX];
+
+	queue_push(frame, response_frame(frame, command, id, data, len));
 }
 
 /* The iovars the bring-up asks for; the values of the fake. */
 static const char k_version[] = "7.45.265 (fake) wl0: Feb 27 2027 00:00:00\n";
+
+/*
+ * The association request as the firmware sent it (Pectin, commit dbb7979): "assoc_info" gives
+ * the lengths of the request's elements and of the response's, "assoc_req_ies" the request's.
+ * The scenario chooses what the firmware answers: of all that comes, the core keeps its own
+ * element unless the request's is its own to the capabilities.
+ */
+static void assoc_answer(uint32_t command, uint16_t id, const char *name, uint32_t room)
+{
+	uint8_t data[DTV_CYW_CONTROL_PAYLOAD_MAX];
+	uint8_t frame[DTV_CYW_SDPCM_HEADER + DTV_CYW_BCDC_HEADER + DTV_CYW_CONTROL_PAYLOAD_MAX];
+	bool info = strcmp(name, "assoc_info") == 0;
+	uint32_t len = 0;
+
+	if (ap_by_sae()) {
+		strict("the request's element asked for in an association by SAE");
+	}
+	if (!g.ap_joined || g.assoc_req_len == 0u) {
+		strict("the request's element asked for outside an association");
+	}
+	if (info) {
+		g.assoc_info_reads++;
+		if (room < 8u) {
+			strict("assoc_info asked for in %u bytes", room);
+		}
+	} else if (room < g.assoc_req_len) {
+		strict("assoc_req_ies asked for in %u bytes, the request has %u", room,
+		       g.assoc_req_len);
+	}
+	if (g.assoc_answer == ASSOC_SILENT) {
+		g.control_pending = false;
+		return;
+	}
+	if (g.assoc_answer == ASSOC_REFUSES) {
+		g.status_refuse = 0xfffffff3u;
+		send_response(command, id, NULL, 0u);
+		return;
+	}
+	if (info) {
+		store_le32(data, g.assoc_req_len);
+		store_le32(data + 4u, 96u); /* the response's: nothing may depend on it */
+		len = 8u;
+	} else {
+		len = g.assoc_req_len - (g.assoc_answer == ASSOC_SHORT ? 1u : 0u);
+		memcpy(data, g.assoc_req, len);
+	}
+	if (g.assoc_late_us == 0u) {
+		send_response(command, id, data, len);
+	} else {
+		timed_push(g.now + g.assoc_late_us, frame, response_frame(frame, command, id, data, len));
+	}
+}
 /* What "cap" says: a firmware without SAE, and 7.45.234, whose words are those of its image. */
 static const char k_cap_plain[] = "ap sta wme 802.11d 802.11h rm cqa cac dualband ampdu ampdu_tx ampdu_rx "
 				  "amsdurx p2p proptxstatus mchan stbc-tx stbc-rx-1ss wnm bsstrans mfp ";
@@ -2339,6 +2482,9 @@ static void ap_send_m1(const uint8_t spa[6])
 	uint8_t frame[DTV_CYW_BUF_RX];
 	uint32_t len = ap_eapol_frame(frame, 0x008au, g.ap_anonce, NULL, 0u, false, spa);
 
+	if (g.m1_one_credit) {
+		frame[9] = (uint8_t)(g.tx_sequence_expected + 1u);
+	}
 	queue_push(frame, len);
 	g.ap_m1_sent++;
 }
@@ -2595,6 +2741,23 @@ static void ap_send_deauth(void)
 	g.ap_handshake_done = false;
 }
 
+/* Whether M2's key data holds the RSN element of the association request, bit for bit: what a
+ * router that checks asks of it, and refuses it for (Pectin, commit dbb7979). */
+static bool ap_m2_repeats_request(const uint8_t *eth, uint32_t eth_len)
+{
+	uint32_t key_data = ((uint32_t)eth[111] << 8) | eth[112];
+	uint32_t rsn_len = 0u, request_len = 0u;
+	const uint8_t *rsn, *request;
+
+	if (eth_len < 113u + key_data) {
+		return false;
+	}
+	rsn = ie_find(eth + 113, key_data, 48u, &rsn_len);
+	request = ie_find(g.assoc_req, g.assoc_req_len, 48u, &request_len);
+	return rsn != NULL && request != NULL && rsn_len == request_len &&
+	       memcmp(rsn, request, rsn_len) == 0;
+}
+
 /*
  * Takes a data frame from the supplicant (on the data channel): an EAPOL frame is M2, M4 or
  * G2; the AP verifies its MIC and answers.  Returns true when the frame was an EAPOL frame
@@ -2630,8 +2793,14 @@ static bool ap_take_data(const uint8_t *payload, uint32_t len)
 			return true; /* the attack scenarios: the AP does not answer */
 		}
 		memcpy(g.ap_last_m2, eth, eth_len < sizeof(g.ap_last_m2) ? eth_len
-							     : sizeof(g.ap_last_m2));
+								     : sizeof(g.ap_last_m2));
 		g.ap_last_m2_len = eth_len;
+		if (g.ap_strict_rsn && !ap_m2_repeats_request(eth, eth_len)) {
+			/* The router that checks is silent, as before a wrong passphrase: the
+			 * supplicant's M2 is not answered. */
+			g.ap_rsn_refused++;
+			return true;
+		}
 		/* The PTK is derived from the SNonce of M2 first, then the MIC is
 		 * verified with it: the SNonce is not authenticated until the MIC
 		 * checks (IEEE 802.11-2020 §12.7). */
@@ -2807,6 +2976,10 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 									      : 0u;
 			store_le32(value, 0u);
 			send_response(command, id, value, g.status_refuse == 0u ? 4u : 0u);
+			return;
+		}
+		if (!set && (strcmp(name, "assoc_info") == 0 || strcmp(name, "assoc_req_ies") == 0)) {
+			assoc_answer(command, id, name, value_len);
 			return;
 		}
 		if (strcmp(name, "clmload") == 0) {
@@ -3080,6 +3253,21 @@ static void bcdc_request(const uint8_t *bcdc, uint32_t len)
 					strict("a join while the firmware is in a network");
 				}
 				ap_check_settings();
+				/* the request the firmware sends: the name, then our element as it
+				 * came or as the scenario rewrote it */
+				g.assoc_req_len = 0u;
+				g.assoc_req[g.assoc_req_len++] = 0u;
+				g.assoc_req[g.assoc_req_len++] = g.ap_ssid_len;
+				memcpy(g.assoc_req + g.assoc_req_len, g.ap_ssid, g.ap_ssid_len);
+				g.assoc_req_len += g.ap_ssid_len;
+				{
+					const uint8_t *rsn = g.assoc_rsn_len != 0u ? g.assoc_rsn : g.ap_wpaie;
+					uint32_t rsn_len = g.assoc_rsn_len != 0u ? g.assoc_rsn_len
+									    : g.ap_wpaie_len;
+
+					memcpy(g.assoc_req + g.assoc_req_len, rsn, rsn_len);
+					g.assoc_req_len += rsn_len;
+				}
 				g.ap_join_cmds++;
 				memcpy(g.ap_last_join_req, value, DTV_CYW_JOIN_BYTES);
 				wire_record(WIRE_JOIN, (uint8_t)g.ap_join_cmds);
@@ -3739,6 +3927,16 @@ static bool scan_done(void)
 static bool scans_at_least_2(void)
 {
 	return g_w.stats.scans >= 2u;
+}
+
+static bool scans_at_least_3(void)
+{
+	return g_w.stats.scans >= 3u;
+}
+
+static bool scans_at_least_4(void)
+{
+	return g_w.stats.scans >= 4u;
 }
 
 /* The data path alone, without a network: the port is opened by hand. */
@@ -7249,15 +7447,18 @@ static void scenario_sae_capability(void)
 	}
 }
 
-/* The commands of a WPA2 join, as the core sent them before it knew of SAE (recorded then). */
+/* The commands of a WPA2 join, as the core sent them before it knew of SAE (recorded then), with,
+ * since Pectin's commit dbb7979, the request's element read before the first M2. */
 #define TRACE_JOIN                                                                                 \
 	"join=0d0000004e4e4e4e4e4e4e4e4e4e4e4e4e00000000000000000000000000000000000000ff000000"     \
 	"0300000096000000fa000000ffffffffd83add2233400000010000000610 "
+#define TRACE_RSN_READ "?assoc_info ?assoc_req_ies "
 static const char k_wpa2_trace[] =
 	"!2=00000000 ?event_msgs allmulti=01000000 event_msgs=e9100100000000002000000000000000 "
 	"!20=01000000 mpc=00000000 roam_off=01000000 "
 	"wpaie=30140100000fac040100000fac040100000fac020000 auth=00000000 wsec=04000000 "
-	"mfp=00000000 wpa_auth=80000000 " TRACE_JOIN "wsec_key=00 wsec_key=01 ?!85 ";
+	"mfp=00000000 wpa_auth=80000000 " TRACE_JOIN TRACE_RSN_READ
+	"wsec_key=00 wsec_key=01 ?!85 ";
 static const char k_leave_trace[] = "!52 wsec_key=00 wsec_key=01 ";
 /* Those of an SAE one: the event 46 is asked for, the values are others, the password is last. */
 #define TRACE_SAE_BY(ie, mfp, password)                                                            \
@@ -7887,6 +8088,220 @@ static void scenario_sae_password(void)
 	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
 }
 
+/* The place of the last record of a kind in the timeline, or UINT32_MAX. */
+static uint32_t wire_last(enum wire_kind kind)
+{
+	for (uint32_t i = g.wire_count; i != 0u; i--) {
+		if (g.wire[i - 1u].kind == kind) {
+			return i - 1u;
+		}
+	}
+	return UINT32_MAX;
+}
+
+/*
+ * Message 2 repeats the RSN element of the association request as the firmware sent it (Pectin,
+ * commit dbb7979): in its first request after a start the firmware announces 16 replay counters
+ * (000c), and a router that checks refuses an M2 that repeats what we asked for -- the user
+ * reads "wrong password".  The fake's firmware puts the element the scenario gives in its
+ * request, answers the read as it says, and its access point, when strict, refuses an M2 that
+ * is not its request's.
+ */
+static void scenario_rsn_sent(void)
+{
+	static const uint8_t k_sent[] = {48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4,
+					 1,	0,  0, 0x0f, 0xac, 2, 0x0c, 0};
+	static const uint8_t k_tkip[] = {48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2,
+					 1,	0,  0, 0x0f, 0xac, 2, 0, 0};
+	uint64_t t0;
+
+	/* what the firmware sent is repeated, its MIC is right, and the router takes it */
+	station_bring_up();
+	memcpy(g.assoc_rsn, k_sent, sizeof(k_sent));
+	g.assoc_rsn_len = sizeof(k_sent);
+	g.ap_strict_rsn = true;
+	CHECK(station_up());
+	CHECK(g.ap_handshake_done && g.ap_m2_received == 1u && g.ap_m4_received == 1u);
+	CHECK(g.ap_rsn_refused == 0u && g.ap_mic_refused == 0u && g.ap_keys_installed == 2u);
+	CHECK(g.ap_last_m2_len == 113u + sizeof(k_sent));
+	CHECK(memcmp(g.ap_last_m2 + 113, k_sent, sizeof(k_sent)) == 0);
+	CHECK(g.assoc_info_reads == 1u);
+	CHECK(log_count("the RSN element that was sent has capabilities 000c, message 2 repeats it") ==
+	      1u);
+
+	/* the next association is asked again: there the firmware passed ours unchanged */
+	CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 5u));
+	g.assoc_rsn_len = 0u;
+	CHECK(station_up());
+	CHECK(g.ap_handshake_done && g.assoc_info_reads == 2u && g.ap_rsn_refused == 0u);
+	CHECK(log_count("the RSN element that was sent has capabilities 0000, message 2 repeats it") ==
+	      1u);
+	CHECK(log_count("the RSN element that was sent has capabilities 000c, message 2 repeats it") ==
+	      1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	check_out();
+
+	/* the firmware refuses the read: ours, as before, and the router takes it */
+	station_bring_up();
+	g.ap_strict_rsn = true;
+	g.assoc_answer = ASSOC_REFUSES;
+	CHECK(station_up() && g.ap_handshake_done && g.ap_rsn_refused == 0u);
+	CHECK(memcmp(g.ap_last_m2 + 113, k_rsn_ie, sizeof(k_rsn_ie)) == 0);
+	CHECK(log_count("the firmware refused assoc_info") == 1u);
+	CHECK(log_count("the RSN element that was sent") == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* a short answer, then another cipher in the element: ours stays, and the router that
+	 * checks refuses M2 as it did before the read was made */
+	for (unsigned k = 0u; k < 2u; k++) {
+		station_bring_up();
+		g.ap_strict_rsn = true;
+		memcpy(g.assoc_rsn, k == 0u ? k_sent : k_tkip, sizeof(k_sent));
+		g.assoc_rsn_len = sizeof(k_sent);
+		g.assoc_answer = k == 0u ? ASSOC_SHORT : ASSOC_ANSWERS;
+		CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+		CHECK(station_until(DTV_CYW_LINK_REFUSED, 2000u));
+		CHECK(link_now().refusal == DTV_CYW_REFUSED_MIC); /* what the user reads: the password */
+		CHECK(g.ap_rsn_refused == 1u && g.ap_mic_refused == 0u);
+		CHECK(memcmp(g.ap_last_m2 + 113, k_rsn_ie, sizeof(k_rsn_ie)) == 0);
+		CHECK(log_count("the RSN element that was sent") == 0u);
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+		check_out();
+	}
+
+	/* never by SAE, whose handshakes are the firmware's; by the WPA2 association after it */
+	sae_bring_up(true, false, "28", 0x80u, false);
+	CHECK(sae_up(false) && g.assoc_info_reads == 0u);
+	CHECK(dtv_cyw43455_leave(&g_w) == 0 && station_until(DTV_CYW_LINK_IDLE, 5u));
+	CHECK(station_up() && !link_now().sae && g.ap_handshake_done);
+	CHECK(g.assoc_info_reads == 1u);
+	CHECK(log_count("the RSN element that was sent has capabilities 0000, message 2 repeats it") ==
+	      1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	password_gone();
+
+	/* the read has 200 ms in all.  A firmware that is silent holds M2 up by that and no
+	 * more; one that is slow spends it on the first answer, and the second comes too late */
+	station_bring_up();
+	g.ap_strict_rsn = true;
+	g.assoc_answer = ASSOC_SILENT;
+	g.ap_delay_m1 = true;
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_KEYS, 50u));
+	ap_send_m1(g_w.mac);
+	t0 = g.now;
+	station_passes(1u);
+	CHECK(g.ap_m2_received == 1u && g.assoc_info_reads == 1u);
+	CHECK(g.now - t0 >= DTV_CYW_RSN_READ_US && g.now - t0 < DTV_CYW_RSN_READ_US + 20000u);
+	CHECK(log_count("no answer to assoc_info") == 1u);
+	CHECK(log_count("the RSN element that was sent") == 0u);
+	CHECK(station_until(DTV_CYW_LINK_UP, 100u) && g.ap_handshake_done && g.ap_rsn_refused == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	station_bring_up();
+	memcpy(g.assoc_rsn, k_sent, sizeof(k_sent));
+	g.assoc_rsn_len = sizeof(k_sent);
+	g.assoc_late_us = 150000u;
+	g.ap_delay_m1 = true;
+	CHECK(dtv_cyw43455_join(&g_w, k_ap_ssid, sizeof(k_ap_ssid), k_pmk) == 0);
+	CHECK(station_until(DTV_CYW_LINK_KEYS, 50u));
+	ap_send_m1(g_w.mac);
+	t0 = g.now;
+	station_passes(1u);
+	CHECK(g.ap_m2_received == 1u && g.assoc_info_reads == 1u);
+	CHECK(g.now - t0 >= DTV_CYW_RSN_READ_US && g.now - t0 < DTV_CYW_RSN_READ_US + 20000u);
+	CHECK(log_count("no answer to assoc_req_ies") == 1u);
+	CHECK(memcmp(g.ap_last_m2 + 113, k_rsn_ie, sizeof(k_rsn_ie)) == 0);
+	CHECK(log_count("the RSN element that was sent") == 0u);
+	/* the answer that came too late is nobody's: no command is refused for it */
+	CHECK(station_until(DTV_CYW_LINK_UP, 100u) && g.ap_handshake_done && g.ap_rsn_refused == 0u);
+	CHECK(log_count("the firmware refused") == log_count("the firmware refused sup_wpa"));
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* one credit left, as M1 says: it is M2's, and the firmware is not asked */
+	station_bring_up();
+	memcpy(g.assoc_rsn, k_sent, sizeof(k_sent));
+	g.assoc_rsn_len = sizeof(k_sent);
+	g.m1_one_credit = true;
+	CHECK(station_up() && g.ap_handshake_done);
+	CHECK(g.assoc_info_reads == 0u);
+	CHECK(memcmp(g.ap_last_m2 + 113, k_rsn_ie, sizeof(k_rsn_ie)) == 0);
+	CHECK(log_count("the RSN element that was sent") == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * An error of the bus ends a command or a transfer with the lines held: the host's command and
+ * data circuits stay inhibited until they are reset, and the next command finds them busy
+ * (M/wifi_sdio_bcm2712.cpp reset_lines).  The fake holds them after an error and refuses a
+ * command sent meanwhile; what is done above a failed command is as before.
+ */
+static void scenario_line_reset(void)
+{
+	uint8_t f[DTV_CYW_BUF_RX];
+	uint64_t t0;
+	int rc;
+
+	/* a good path: the whole host was reset once, at the start, and the lines never */
+	fake_reset();
+	core_init();
+	bring_up(NULL);
+	CHECK(run_until(scans_at_least_2, 4000u));
+	CHECK(g.full_resets == 1u && g.line_resets == 0u);
+
+	/* the data of a frame fails: the lines are reset before anything else is sent, and the
+	 * command that follows, the end of that frame, goes through */
+	g.scenario_crc = true;
+	queue_push(f, data_frame(f, 1));
+	t0 = g.now;
+	rc = dtv_cyw43455_service(&g_w);
+	CHECK(rc == DTV_CYW43455_EIO && g_w.stats.truncated == 1u);
+	CHECK(g.line_resets == 1u && g.resets_unclean == 0u && g.now - t0 < 10000u);
+	CHECK(wire_last(WIRE_CRC) + 1u == wire_last(WIRE_LINE_RESET)); /* the error, the reset */
+	CHECK((host_rd(DTV_CYW_SDHCI_INTSTAT) & DTV_CYW_SDHCI_INT_ERRORS) == 0u);
+	CHECK(g.f1[DTV_CYW_SB_FRAME_CTRL] == DTV_CYW_SB_FRAMECTRL_RF_TERM);
+	CHECK(log_count("did not end") == 0u);
+	/* the recovery above it is the same: the pass said so, and the card is started again */
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_OK);
+	CHECK(run_until(scans_at_least_3, 4000u));
+	CHECK(g.line_resets == 1u && g.full_resets == 3u);
+
+	/* a reset that never ends: said once, waited for as long as it may, and the rest is as
+	 * before */
+	g.reset_stuck = true;
+	g.scenario_crc = true;
+	queue_push(f, data_frame(f, 2));
+	t0 = g.now;
+	rc = dtv_cyw43455_service(&g_w);
+	CHECK(rc == DTV_CYW43455_EIO && g_w.stats.truncated == 2u);
+	CHECK(g.line_resets == 2u);
+	CHECK(g.now - t0 >= DTV_CYW_RESET_US && g.now - t0 < DTV_CYW_RESET_US + 20000u);
+	CHECK(g.f1[DTV_CYW_SB_FRAME_CTRL] == DTV_CYW_SB_FRAMECTRL_RF_TERM);
+	CHECK(log_count("SDIO2: the reset of the command and data lines did not end") == 1u);
+	/* a second is not said again: the first, then one a decade */
+	g.reset_stuck = false;
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_OK);
+	CHECK(run_until(scans_at_least_4, 4000u));
+	g.reset_stuck = true;
+	g.scenario_crc = true;
+	queue_push(f, data_frame(f, 3));
+	CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_EIO);
+	CHECK(g.line_resets == 3u);
+	CHECK(log_count("SDIO2: the reset of the command and data lines did not end") == 1u);
+	g.reset_stuck = false;
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* the enumeration is not reset: with no card there, CMD5's timeout is the answer, and it
+	 * ends the start */
+	fake_reset();
+	core_init();
+	g.card_silent = true;
+	CHECK(dtv_cyw43455_identify(&g_w) == DTV_CYW43455_ENXIO);
+	CHECK(g.line_resets == 0u && g.full_resets == 2u);
+	CHECK(log_count("no SDIO card answered CMD5") == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
 int main(void)
 {
 	printf("== identify: the host, the pins, the card and the chip\n");
@@ -7989,6 +8404,10 @@ int main(void)
 	scenario_sae_again();
 	printf("== WPA3 by the firmware: the password\n");
 	scenario_sae_password();
+	printf("== the station: M2 repeats the RSN element the firmware sent\n");
+	scenario_rsn_sent();
+	printf("== a transfer error: the command and data lines are reset\n");
+	scenario_line_reset();
 	free(g.bp);
 	free(g.tcm);
 	printf("%u checks, %u failed\n", checks, failures);

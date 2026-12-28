@@ -32,7 +32,8 @@ from tools.installer.common import InstallError
 XATTR_NOFOLLOW, XATTR_SHOWCOMPRESSION = 0x1, 0x20
 COPYFILE_ACL, COPYFILE_NOFOLLOW = 1 << 0, (1 << 18) | (1 << 19)
 DECMPFS, RESOURCE_FORK = "com.apple.decmpfs", "com.apple.ResourceFork"
-SKIPPED_XATTRS = {"com.apple.provenance", "com.apple.quarantine", DECMPFS}
+QUARANTINE = "com.apple.quarantine"
+SKIPPED_XATTRS = {"com.apple.provenance", QUARANTINE, DECMPFS}
 XATTR_CHUNK = 8 << 20
 
 
@@ -52,6 +53,7 @@ class _System:
         self.lib.getxattr.argtypes = [text, text, raw, size, word, number]
         self.lib.getxattr.restype = ssize
         self.lib.setxattr.argtypes = [text, text, raw, size, word, number]
+        self.lib.removexattr.argtypes = [text, text, number]
         self.lib.listxattr.argtypes = [text, raw, size, number]
         self.lib.listxattr.restype = ssize
         self.lib.copyfile.argtypes = [text, text, raw, word]
@@ -97,6 +99,12 @@ class _System:
         )
         self._check(result, path, f"setxattr {name}")
 
+    def drop_xattr(self, target: str, name: str) -> None:
+        """Take an attribute off, if it is there."""
+        if name in self.names(target, XATTR_NOFOLLOW):
+            result = self.lib.removexattr(os.fsencode(target), name.encode(), XATTR_NOFOLLOW)
+            self._check(result, target, f"removexattr {name}")
+
     def copy_acl(self, source: str, target: str) -> None:
         result = self.lib.copyfile(
             os.fsencode(source), os.fsencode(target), None, COPYFILE_ACL | COPYFILE_NOFOLLOW
@@ -123,6 +131,16 @@ class Tree:
         if ".." in parts or "." in parts:
             raise InstallError(f"{guest!r} is not a plain path of the volume")
         return os.path.join(self.root, *parts)
+
+    def _copy_data(self, source: str | Path, target: str) -> None:
+        """The content, without the mark of a download.
+
+        copyfile(3) carries that mark over whatever it is asked, and every file of an application or
+        a kit that a browser took has it. launchd refuses a job whose file is marked: the disk
+        starts, and nothing of ours runs in it.
+        """
+        shutil.copyfile(source, target)
+        self._system.drop_xattr(target, QUARANTINE)
 
     # ---- one file at a time ----
 
@@ -157,7 +175,7 @@ class Tree:
         if os.path.lexists(target):
             os.unlink(target)
         if isinstance(content, Path):
-            shutil.copyfile(content, target)
+            self._copy_data(content, target)
         else:
             Path(target).write_bytes(content)
         for name, value in (xattrs or {}).items():
@@ -258,13 +276,16 @@ class Tree:
         owner: Inode,
         add_flags: int,
     ) -> None:
-        for name in self._system.names(source, XATTR_NOFOLLOW):
+        names = self._system.names(source, XATTR_NOFOLLOW)
+        for name in names:
             if name not in SKIPPED_XATTRS and not (
                 name == RESOURCE_FORK and status.st_flags & UF_COMPRESSED
             ):
                 self._system.copy_xattr(source, target, name, XATTR_NOFOLLOW)
         if not stat.S_ISLNK(status.st_mode):
             self._system.copy_acl(source, target)
+        if QUARANTINE in names:  # copyfile(3) carries it over, whatever it is asked to copy
+            self._system.drop_xattr(target, QUARANTINE)
         if not stat.S_ISDIR(status.st_mode):
             os.utime(target, ns=(status.st_atime_ns, status.st_mtime_ns), follow_symlinks=False)
         self.edits[guest] = InodeEdit(

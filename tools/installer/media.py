@@ -28,6 +28,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -42,10 +43,12 @@ from tools.installer.common import (
     EXIT_MISSING,
     InstallError,
     Progress,
+    hearing,
     human,
     need_free,
     run,
     say,
+    warn,
 )
 from tools.installer.kernel import open_collection
 
@@ -179,8 +182,63 @@ def find_ipsw(folders: list[Path]) -> Path | None:
     return None
 
 
-def download_ipsw(folder: Path, *, url: str = IPSW_URL, size: int = IPSW_SIZE) -> Path:
-    """Download with macOS's ``curl``; a download that stopped goes on where it was."""
+def usual_folders(work: Path) -> list[Path]:
+    """Where a restore image of the user's may be: this folder, the work folder, Downloads, the
+    Desktop."""
+    home = Path.home()
+    return [Path.cwd(), work, home / "Downloads", home / "Desktop"]
+
+
+def _curl_command(part: Path, url: str, *, quiet: bool) -> list[str]:
+    """``curl``'s line: its own bar on a terminal; silent, with its errors, for a listener."""
+    silent = ["--silent", "--show-error"] if quiet else []
+    command = [CURL, "-q", *silent, "--fail", "--location", "--proto", "=https,file"]
+    return [*command, "--retry", "5", "--continue-at", "-", "--output", str(part), url]
+
+
+def _pull(command: list[str], part: Path, size: int) -> int:
+    """``curl``'s exit code. On a terminal it shows its own bar; to a listener the size of what is
+    there is told twice a second, and what ``curl`` complained about is a warning."""
+    if hearing() is None:
+        code = subprocess.run(command).returncode
+        if code:
+            say("")  # curl leaves its last line open
+        return code
+    progress = Progress("downloading", size)
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors
+        )
+        try:
+            while process.poll() is None:
+                progress.add(max(0, part.stat().st_size - progress.done) if part.exists() else 0)
+                time.sleep(0.5)
+        finally:
+            if process.poll() is None:  # stopped: no curl stays behind
+                process.kill()
+            process.wait()
+            progress.add(max(0, part.stat().st_size - progress.done) if part.exists() else 0)
+            progress.end()
+        errors.seek(0)
+        for line in errors.read().decode("utf-8", "replace").splitlines():
+            if line.strip():
+                warn(line)
+    return int(process.returncode)
+
+
+def _check_part(path: Path) -> None:
+    check_ipsw(path, stamp=False)
+
+
+def download_ipsw(
+    folder: Path,
+    *,
+    url: str = IPSW_URL,
+    size: int = IPSW_SIZE,
+    checking: Callable[[Path], None] = _check_part,
+) -> Path:
+    """Download with macOS's ``curl``; a download that stopped goes on where it was. ``checking``
+    checks what came (the engine of the window gives one that says its stage first)."""
     final = folder / IPSW_NAME
     if final.exists():
         check_ipsw(final)
@@ -194,13 +252,13 @@ def download_ipsw(folder: Path, *, url: str = IPSW_URL, size: int = IPSW_SIZE) -
     if have < size:
         say(f"== downloading {human(size - have)} from {url.split('/')[2]} into {folder}")
         say("   it can be stopped (Ctrl-C) and goes on from there the next time")
-        command = [CURL, "-q", "--fail", "--location", "--proto", "=https,file", "--retry", "5"]
-        command += ["--continue-at", "-", "--output", str(part), url]
-        if subprocess.run(command).returncode:
+        command = _curl_command(part, url, quiet=hearing() is not None)
+        if _pull(command, part, size):
             raise InstallError("the download stopped", hint="run the same command to go on")
     if size == IPSW_SIZE:
-        check_ipsw(part, stamp=False)
+        checking(part)
     part.replace(final)
+    _stamp(part).unlink(missing_ok=True)  # of who checked it under its first name
     if size == IPSW_SIZE:
         _stamp(final).write_text(json.dumps(_identity(final, IPSW_SHA256)))
     return final

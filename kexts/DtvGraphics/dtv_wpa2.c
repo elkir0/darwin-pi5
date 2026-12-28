@@ -752,6 +752,7 @@ static void take_m1(struct dtv_wpa2 *s, const struct eapol_key *k, struct dtv_wp
 	result->reply_len = eapol_build_reply(result->reply, s->aa, s->spa, k->version,
 					      DTV_WPA2_KI_M2, k->replay, s->snonce, s->rsn_ie,
 					      s->rsn_ie_len, s->next_ptk);
+	s->rsn_fixed = true; /* an M2 carries it now: it stays this one */
 	result->action = DTV_WPA2_SEND_M2;
 }
 
@@ -944,6 +945,17 @@ int dtv_wpa2_arm(struct dtv_wpa2 *s, const uint8_t pmk[DTV_WPA2_PMK_BYTES], cons
 	return 0;
 }
 
+int dtv_wpa2_set_rsn(struct dtv_wpa2 *s, const uint8_t *rsn_ie, uint32_t rsn_ie_len)
+{
+	if (s == NULL || rsn_ie == NULL || rsn_ie_len == 0u || rsn_ie_len > DTV_WPA2_RSN_IE_MAX ||
+	    !s->armed || s->rsn_fixed) {
+		return -22; /* EINVAL: an argument, or too late */
+	}
+	copy_b(s->rsn_ie, rsn_ie, rsn_ie_len);
+	s->rsn_ie_len = (uint16_t)rsn_ie_len;
+	return 0;
+}
+
 void dtv_wpa2_reset(struct dtv_wpa2 *s)
 {
 	if (s == NULL) {
@@ -972,6 +984,7 @@ void dtv_wpa2_reset(struct dtv_wpa2 *s)
 	s->gtk_handed_out = false;
 	s->have_replay = false;
 	s->rsn_ie_len = 0;
+	s->rsn_fixed = false;
 	s->beacon_ie_len = 0;
 	s->gtk_key_id = 0;
 	s->keys_pending = false;

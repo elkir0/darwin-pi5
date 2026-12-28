@@ -1,0 +1,122 @@
+From 904520bcacc484804884d2b017ba798af9698791 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 28 Dec 2026 07:17:07 -0400
+Subject: [PATCH] iokit/arm: a USB3 port is reset before its device is
+ addressed again (macOS route)
+
+A device that Address Device has reached keeps its address when its slot is given back; only a reset of its port
+brings it back to its default state. A USB2 port was reset at each scan, a USB3 port never. With a keyboard on the
+same controller, the scan for disks ends before the link of the disk is up, and the scan for keyboards, which comes
+next, addresses the disk and lets it go: no later scan reached it (completion code 4 at every try), and macOS had no
+root device. Twice out of twice on the board on 2026-12-27, with the SSD beside the keyboard's receiver; it had always
+been alone on its controller before. The ports addressed since their last reset are remembered, and reset first.
+---
+ iokit/Kernel/arm/dtv_xhci.c | 44 +++++++++++++++++++++++++++++++++++++
+ iokit/Kernel/arm/dtv_xhci.h |  1 +
+ 2 files changed, 45 insertions(+)
+
+diff --git a/iokit/Kernel/arm/dtv_xhci.c b/iokit/Kernel/arm/dtv_xhci.c
+index 50a409f..9029330 100644
+--- a/iokit/Kernel/arm/dtv_xhci.c
++++ b/iokit/Kernel/arm/dtv_xhci.c
+@@ -651,6 +651,31 @@ static void msd_gone(struct dtv_xhci *x)
+ }
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 
++/*
++ * A device that Address Device has reached holds its address until its port is reset, even
++ * once its slot is given back (X/§4.3.3, X/§4.6.4): the next scan resets such a port.
++ */
++static bool port_addressed(const struct dtv_xhci *x, uint32_t port)
++{
++	return port >= 1u && port <= 256u &&
++	       (x->port_addressed[(port - 1u) / 32u] & (1u << ((port - 1u) % 32u))) != 0u;
++}
++
++static void port_mark_addressed(struct dtv_xhci *x, uint32_t port, bool addressed)
++{
++	uint32_t bit;
++
++	if (port < 1u || port > 256u) {
++		return;
++	}
++	bit = 1u << ((port - 1u) % 32u);
++	if (addressed) {
++		x->port_addressed[(port - 1u) / 32u] |= bit;
++	} else {
++		x->port_addressed[(port - 1u) / 32u] &= ~bit;
++	}
++}
++
+ /* ---- HID devices (the macOS route) ------------------------------------------------------ */
+ 
+ static bool hid_port_bound(const struct dtv_xhci *x, uint32_t port)
+@@ -827,6 +852,7 @@ static void on_port(struct dtv_xhci *x, uint32_t port)
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	if ((change & DTV_XHCI_PORTSC_CSC) != 0u) {
+ 		hid_port_reject(x, port, false); /* another device: worth a HID scan again */
++		port_mark_addressed(x, port, false); /* and in its default state */
+ 	}
+ 	for (uint32_t i = 0; i < DTV_XHCI_HID_MAX; i++) {
+ 		if (x->hid[i].present && port == x->hid[i].port &&
+@@ -1720,6 +1746,9 @@ static int take_port_from(struct dtv_xhci *x, uint32_t start_port, uint32_t skip
+ 		return DTV_XHCI_ENODEVICE;
+ 	}
+ 	if ((sc & DTV_XHCI_PORTSC_PED) == 0u ||
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	    port_addressed(x, port) ||
++#endif
+ 	    DTV_XHCI_PORTSC_SPEED(sc) < DTV_XHCI_SPEED_SUPER) {
+ 		/*
+ 		 * A USB2 port is reset at every call, enabled or not: a device stays addressed once
+@@ -1730,6 +1759,15 @@ static int take_port_from(struct dtv_xhci *x, uint32_t start_port, uint32_t skip
+ 		 * board, 2026-12-14: completion code 4, USB Transaction Error).
+ 		 * A USB3 port enables itself (X/§4.3.1).
+ 		 */
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		/*
++		 * So a USB3 port is reset only when a scan has addressed its device before.  The
++		 * HID scan does that to a disk whose link comes up between the disk scan and it,
++		 * which a keyboard on the same controller leaves the time for: without the reset,
++		 * no disk scan reached that disk again (board, 2026-12-27: completion code 4 at
++		 * every retry, no root device).
++		 */
++#endif
+ 		op_wr(x, DTV_XHCI_PORTSC(port),
+ 		      (sc & DTV_XHCI_PORTSC_PRESERVE) | DTV_XHCI_PORTSC_PR);
+ 		rc = wait_reg(x, x->op + DTV_XHCI_PORTSC(port), DTV_XHCI_PORTSC_PRC,
+@@ -1738,6 +1776,9 @@ static int take_port_from(struct dtv_xhci *x, uint32_t start_port, uint32_t skip
+ 			x->ops->log(x->ctx, "dtv xhci: port %u: reset did not complete\n", port);
+ 			return rc;
+ 		}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		port_mark_addressed(x, port, false);
++#endif
+ 		sc = op_rd(x, DTV_XHCI_PORTSC(port));
+ 		x->ops->delay_us(x->ctx, DTV_XHCI_RECOVERY_US);
+ 	}
+@@ -1780,6 +1821,9 @@ static int address_device_on(struct dtv_xhci *x, uint32_t slot, uint32_t port, u
+ 	fill_slot_for(in_slot(x), speed, port, 1u);
+ 	fill_ep0_for(in_ep(x, 1u), ep0->mem.bus, mps);
+ 	to_device(x, x->in_ctx.va, x->in_ctx.size);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	port_mark_addressed(x, port, true); /* even if it fails: the request may have arrived */
++#endif
+ 	return command(x, x->in_ctx.bus,
+ 		       DTV_XHCI_TRB_TYPE(DTV_XHCI_TRB_ADDRESS_DEVICE) | DTV_XHCI_TRB_SLOT(slot),
+ 		       NULL, "address device");
+diff --git a/iokit/Kernel/arm/dtv_xhci.h b/iokit/Kernel/arm/dtv_xhci.h
+index b2acff4..469bd2a 100644
+--- a/iokit/Kernel/arm/dtv_xhci.h
++++ b/iokit/Kernel/arm/dtv_xhci.h
+@@ -518,6 +518,7 @@ struct dtv_xhci {
+ 
+ 	/* The HID units (the macOS route): set hid_report after dtv_xhci_start. */
+ 	struct dtv_xhci_hid hid[DTV_XHCI_HID_MAX];
++	uint32_t port_addressed[8]; /* ports addressed since their last reset, bit n-1 */
+ 	uint32_t hid_rejected[8]; /* ports found to hold no HID interface, until they change */
+ 	uint32_t hid_generation;
+ 	bool hid_scanning; /* a HID scan is running: take_port_from skips rejected ports */
+-- 
+2.52.0
+

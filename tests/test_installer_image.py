@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import plistlib
 import shutil
 import struct
@@ -283,6 +284,12 @@ class FakeTree:
         path.write_bytes(content if isinstance(content, bytes) else content.read_bytes())
         self.files[guest] = dict(more)
 
+    def add_link(self, guest: str, destination: str) -> None:
+        path = Path(self.path(guest))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(destination)
+        self.files[guest] = {}
+
     def plist(self, guest: str) -> dict:
         return plistlib.loads(Path(self.path(guest)).read_bytes())
 
@@ -327,6 +334,8 @@ def test_the_settings_say_what_was_chosen(data: FakeTree) -> None:
     assert keyboard["AppleSelectedInputSources"][0]["KeyboardLayout Name"] == "French"
     conf = Path(data.path(f"{rootfs.LIBEXEC}/firstboot.conf")).read_text()
     assert conf == "hostname=pi\ntimezone=Etc/UTC\n"
+    # the hour of the login window, before the first session
+    assert os.readlink(data.path("/private/etc/localtime")) == "/var/db/timezone/zoneinfo/Etc/UTC"
     store = data.plist(
         "/Users/marie/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
     )
@@ -544,6 +553,7 @@ def test_the_questions_come_before_the_long_steps(
         size=image.DEFAULT_SIZE,
         profile="everyday",
         local_network=False,
+        second_screen=False,
         ipsw=tmp_path / "x.ipsw",
         media=None,
         radio={},
@@ -632,6 +642,7 @@ def test_image_step5_step6_launchd_list_state_and_cleanup(
             size=image.DEFAULT_SIZE,
             profile="everyday",
             local_network=False,
+            second_screen=False,
             ipsw=None,
             media=given,
             radio={},
@@ -714,3 +725,23 @@ def test_the_python_of_a_mac_can_load_all_of_the_kit() -> None:
     assert done.returncode == 0, done.stderr[-600:]
     assert "tools.installer.cli" in names and "tools.prelink.emit" in names
     assert "tools.launchdlist" in names
+
+
+@pytest.mark.parametrize(
+    ("language", "keyboard"),
+    [
+        ("fr-FR", "french"),
+        ("fr-CA", "canadian"),
+        ("en-CA", "us"),
+        ("en-US", "us"),
+        ("en-GB", "british"),
+        ("de-DE", "german"),
+        ("de-CH", "swiss-german"),
+        ("fr-CH", "swiss-french"),
+        ("it-CH", "swiss-french"),
+        ("zh-Hant-TW", "us"),
+    ],
+)
+def test_the_keyboard_that_is_offered_goes_with_the_language(language: str, keyboard: str) -> None:
+    assert cli._usual_keyboard(language) == keyboard
+    assert keyboard in rootfs.KEYBOARDS

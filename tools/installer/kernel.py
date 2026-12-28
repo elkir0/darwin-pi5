@@ -202,7 +202,13 @@ class DiskIdentity:
     group: str
 
 
-def boot_line(profile: Profile, *, local_network: bool = False, split: bool = False) -> BootLine:
+def boot_line(
+    profile: Profile,
+    *,
+    local_network: bool = False,
+    second_screen: bool = False,
+    split: bool = False,
+) -> BootLine:
     """The profile's arguments with the user's choices.
 
     A kernel that reads ``/chosen/dtv-kernel-args`` gets those that only it looks at there
@@ -219,6 +225,7 @@ def boot_line(profile: Profile, *, local_network: bool = False, split: bool = Fa
     )
 
     settings = ["dtvnet_open=0"] if local_network else []
+    settings += ["dtvscreen2=1"] if second_screen else []
     kernel: list = []
     try:
         arguments = apply_edits(load_profile(profile.line), settings, [], [])

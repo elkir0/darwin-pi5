@@ -1,0 +1,749 @@
+/* style.css: the window of "darwin-pi5 Installer". One accent colour, neutral greys with a slight warm
+   tint, light and dark by the system. Everything is in rem: the text can grow twice without loss.
+   SPDX-License-Identifier: MIT */
+
+:root {
+	color-scheme: light dark;
+	--bg: #f5f3f1;
+	--bg-side: #ebe8e5;
+	--card: #ffffff;
+	--line: #d8d3cf;
+	--edge: #8a8582;
+	--text: #1f1d1c;
+	--muted: #5f5a57;
+	--accent: #c51a4a;
+	--on-accent: #ffffff;
+	--danger: #b3261e;
+	--on-danger: #ffffff;
+	--focus: #1f1d1c;
+	--off: #6d6865;
+	--radius-group: 10px;
+	--radius-field: 8px;
+	--font: -apple-system, "Segoe UI", system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--bg: #171514;
+		--bg-side: #121110;
+		--card: #211e1d;
+		--line: #3b3735;
+		--edge: #7a736f;
+		--text: #f3f0ee;
+		--muted: #b8b1ad;
+		--accent: #ff6b93;
+		--on-accent: #1c1013;
+		--danger: #ff6961;
+		--on-danger: #1c1013;
+		--focus: #f3f0ee;
+		--off: #a39c98;
+	}
+}
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+[hidden] {
+	display: none !important;
+}
+
+html {
+	font-family: var(--font);
+	/* 14 px from a default of 16: the size of the reader's choice stays the base. */
+	font-size: 87.5%;
+	line-height: 1.5;
+	color: var(--text);
+	background: var(--bg);
+	-webkit-text-size-adjust: 100%;
+}
+
+html,
+body {
+	height: 100%;
+	margin: 0;
+}
+
+body {
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+}
+
+h1,
+h2,
+p,
+ul,
+ol {
+	margin-top: 0;
+}
+
+h2 {
+	font-size: 1rem;
+	font-weight: 600;
+	margin-bottom: 0.5rem;
+}
+
+a {
+	color: inherit;
+}
+
+:focus-visible {
+	outline: 2px solid var(--focus);
+	outline-offset: 2px;
+}
+
+.step-title-main:focus,
+#done:focus {
+	outline: none;
+}
+
+/* The frame: the column of the steps and the step itself. When the text is twice as big, the step
+   passes under the column and the page scrolls. */
+.frame {
+	flex: 1;
+	min-height: 0;
+	display: flex;
+	flex-wrap: wrap;
+	overflow: auto;
+}
+
+.side {
+	flex: 1 1 13.75rem;
+	max-height: 100%;
+	overflow: auto;
+	padding: 1.5rem 1rem;
+	background: var(--bg-side);
+	display: flex;
+	flex-direction: column;
+	gap: 1.25rem;
+}
+
+.brand {
+	margin: 0;
+	font-size: 1.1429rem;
+	font-weight: 600;
+}
+
+.steps {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 0.15rem;
+}
+
+.step {
+	position: relative;
+	display: grid;
+	grid-template-columns: 1.5rem 1fr;
+	column-gap: 0.6rem;
+	align-items: center;
+	padding: 0.4rem 0.5rem;
+	border-radius: var(--radius-field);
+}
+
+.step .num {
+	width: 1.5rem;
+	height: 1.5rem;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	border: 1.5px solid var(--edge);
+	border-radius: 50%;
+	font-size: 0.8571rem;
+	font-weight: 600;
+	color: var(--muted);
+}
+
+.step .num .mark-done {
+	display: none;
+}
+
+.step[data-state="done"] .num .figure {
+	display: none;
+}
+
+.step[data-state="done"] .num .mark-done {
+	display: inline;
+}
+
+.step[data-state="done"] {
+	color: var(--muted);
+}
+
+.step[data-state="here"] .num {
+	background: var(--accent);
+	border-color: transparent;
+	color: var(--on-accent);
+}
+
+.step[data-state="here"] .step-title {
+	color: var(--accent);
+	font-weight: 600;
+}
+
+/* The mark says it to the eyes; the words are for who hears the page. */
+.step .state,
+.stage .state {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+
+.lang {
+	margin-top: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	font-size: 0.9286rem;
+}
+
+.lang select {
+	width: 100%;
+}
+
+.main {
+	flex: 1000 1 30rem;
+	height: 100%;
+	min-width: 0;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+}
+
+.scroll {
+	flex: 1;
+	min-height: 0;
+	overflow: auto;
+	padding: 1.75rem 2rem 1.25rem;
+}
+
+.step-title-main {
+	font-size: 1.8571rem;
+	line-height: 1.25;
+	font-weight: 600;
+	margin-bottom: 0.35rem;
+}
+
+.lede {
+	color: var(--muted);
+	margin-bottom: 1.5rem;
+}
+
+.what {
+	font-size: 1.0714rem;
+}
+
+.honest {
+	margin-top: 1.5rem;
+	padding: 0.75rem 1rem;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-group);
+}
+
+.help {
+	color: var(--muted);
+	font-size: 0.9286rem;
+	margin: 0.25rem 0 0;
+}
+
+.help.problem {
+	color: var(--danger);
+}
+
+.password-note {
+	margin-top: 1rem;
+	padding: 0.75rem 1rem;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-group);
+}
+
+.needs,
+.facts {
+	list-style: none;
+	padding: 0;
+	margin: 0 0 0.5rem;
+}
+
+.needs li,
+.fact {
+	display: flex;
+	align-items: baseline;
+	gap: 0.6rem;
+	margin-bottom: 0.3rem;
+}
+
+.needs .icon {
+	flex: none;
+	color: var(--muted);
+	align-self: center;
+}
+
+.facts .fact {
+	align-items: flex-start;
+	flex-wrap: wrap;
+}
+
+.fact .state-icon {
+	flex: none;
+	align-self: center;
+}
+
+.fact-name {
+	font-weight: 600;
+}
+
+.fact-state {
+	color: var(--muted);
+}
+
+.fact-fix {
+	flex-basis: 100%;
+	padding-left: 1.6rem;
+	color: var(--muted);
+}
+
+.fact[data-state="bad"] .fact-state,
+.fact[data-state="bad"] .fact-fix {
+	color: var(--danger);
+}
+
+/* State icons: one mark for each state, the style sheet shows the one of the state. */
+.state-icon {
+	color: var(--muted);
+}
+
+.state-icon .mark-todo,
+.state-icon .mark-here,
+.state-icon .mark-done,
+.state-icon .mark-warn {
+	display: none;
+}
+
+[data-state="todo"] .state-icon .mark-todo,
+[data-state="here"] .state-icon .mark-here,
+[data-state="done"] .state-icon .mark-done,
+[data-state="bad"] .state-icon .mark-warn {
+	display: inline;
+}
+
+[data-state="done"] .state-icon {
+	color: var(--muted);
+}
+
+[data-state="bad"] .state-icon {
+	color: var(--danger);
+}
+
+[data-state="here"] .state-icon {
+	color: var(--accent);
+}
+
+.actions {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	margin-top: 0.75rem;
+}
+
+/* Buttons and fields */
+.btn {
+	font: inherit;
+	color: var(--text);
+	background: var(--card);
+	border: 1px solid var(--edge);
+	border-radius: var(--radius-field);
+	padding: 0.4rem 1rem;
+	min-width: 6.5rem;
+	cursor: default;
+}
+
+.btn.primary {
+	background: var(--accent);
+	border-color: transparent;
+	color: var(--on-accent);
+	font-weight: 600;
+}
+
+.btn.danger {
+	background: var(--danger);
+	border-color: transparent;
+	color: var(--on-danger);
+	font-weight: 600;
+}
+
+.btn.small {
+	min-width: 0;
+	padding: 0.2rem 0.75rem;
+	font-size: 0.9286rem;
+}
+
+.btn:disabled {
+	background: var(--bg-side);
+	border-color: var(--line);
+	color: var(--off);
+}
+
+.btn.primary:disabled,
+.btn.danger:disabled {
+	background: var(--bg-side);
+	color: var(--off);
+}
+
+input[type="text"],
+input[type="password"],
+select {
+	font: inherit;
+	color: var(--text);
+	background: var(--bg);
+	border: 1px solid var(--edge);
+	border-radius: var(--radius-field);
+	padding: 0.3rem 0.6rem;
+	min-height: 2rem;
+}
+
+input[type="text"],
+input[type="password"],
+select {
+	width: 100%;
+	max-width: 26rem;
+}
+
+input[type="checkbox"],
+input[type="radio"] {
+	margin: 0.25rem 0 0;
+	flex: none;
+	width: 1rem;
+	height: 1rem;
+	accent-color: var(--text);
+}
+
+/* The switch of Wi-Fi and Bluetooth. */
+input[role="switch"] {
+	appearance: none;
+	-webkit-appearance: none;
+	width: 2.4rem;
+	height: 1.45rem;
+	margin: 0.15rem 0 0;
+	border-radius: 1rem;
+	border: 1px solid var(--edge);
+	background: var(--bg);
+	position: relative;
+	cursor: default;
+}
+
+input[role="switch"]::after {
+	content: "";
+	position: absolute;
+	top: 0.1rem;
+	left: 0.1rem;
+	width: 1.15rem;
+	height: 1.15rem;
+	border-radius: 50%;
+	background: var(--card);
+	border: 1px solid var(--edge);
+}
+
+input[role="switch"]:checked {
+	background: var(--text);
+	border-color: var(--text);
+}
+
+input[role="switch"]:checked::after {
+	left: calc(100% - 1.35rem);
+	background: var(--bg);
+	border-color: transparent;
+}
+
+/* Cards of a choice: Apple's system, a drive, a file. */
+fieldset.plain {
+	border: 0;
+	padding: 0;
+	margin: 0;
+	min-width: 0;
+}
+
+fieldset.plain legend {
+	padding: 0;
+	margin-bottom: 0.5rem;
+	font-size: 1rem;
+	font-weight: 600;
+}
+
+.cards {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	margin-bottom: 0.75rem;
+}
+
+.card {
+	display: flex;
+	align-items: flex-start;
+	gap: 0.75rem;
+	padding: 0.85rem 1rem;
+	border: 1px solid var(--line);
+	border-radius: var(--radius-group);
+	background: var(--card);
+}
+
+.card.choice:has(input[type="radio"]:checked) {
+	border-color: var(--text);
+}
+
+.card-body {
+	display: flex;
+	flex-direction: column;
+	gap: 0.15rem;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.card-title {
+	font-weight: 600;
+}
+
+.card-text {
+	color: var(--muted);
+	font-size: 0.9286rem;
+}
+
+.card-text.path {
+	font-size: 0.8571rem;
+}
+
+.card .btn {
+	align-self: flex-start;
+	margin-top: 0.35rem;
+}
+
+.card.refused {
+	background: transparent;
+	color: var(--muted);
+}
+
+.card.refused .card-title {
+	color: var(--muted);
+}
+
+.card.refused .why {
+	color: var(--text);
+}
+
+.sub {
+	margin-top: 1.25rem;
+	color: var(--muted);
+	font-weight: 600;
+}
+
+.card.switch {
+	justify-content: space-between;
+	margin-top: 1.25rem;
+}
+
+/* Groups of fields, as the system's settings: a rounded block, the label at the left, the control at
+   the right, a line between the rows. */
+.group-title {
+	margin: 1.5rem 0 0.5rem;
+}
+
+.block {
+	background: var(--card);
+	border-radius: var(--radius-group);
+	padding: 0 1rem;
+}
+
+.row {
+	display: grid;
+	grid-template-columns: minmax(9rem, 13rem) minmax(0, 1fr);
+	column-gap: 1.25rem;
+	padding: 0.75rem 0;
+	border-bottom: 1px solid var(--line);
+}
+
+.row:last-child {
+	border-bottom: 0;
+}
+
+.row > label {
+	padding-top: 0.35rem;
+}
+
+.row .field {
+	display: flex;
+	flex-direction: column;
+}
+
+details.more,
+details.details {
+	margin-top: 1.25rem;
+}
+
+details > summary {
+	font-weight: 600;
+	cursor: default;
+}
+
+details.details > summary {
+	color: var(--muted);
+	font-weight: 400;
+}
+
+/* The installation */
+.stages {
+	list-style: none;
+	padding: 0;
+	margin: 0 0 1rem;
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+	gap: 0.2rem 1.5rem;
+}
+
+.stage {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: 0.6rem;
+	color: var(--muted);
+}
+
+.stage[data-state="here"] {
+	color: var(--text);
+	font-weight: 600;
+}
+
+.stage[data-state="bad"] {
+	color: var(--danger);
+	font-weight: 600;
+}
+
+.progress {
+	height: 0.5rem;
+	border-radius: 0.25rem;
+	background: var(--line);
+	overflow: hidden;
+}
+
+.progress .fill {
+	height: 100%;
+	width: 0;
+	background: var(--accent);
+}
+
+.now {
+	font-weight: 600;
+	margin: 0.75rem 0 0;
+	min-height: 1.5em;
+}
+
+.log {
+	list-style: none;
+	margin: 0.5rem 0 0;
+	padding: 0.5rem 0.75rem;
+	max-height: 16rem;
+	overflow: auto;
+	background: var(--card);
+	border: 1px solid var(--line);
+	border-radius: var(--radius-group);
+	font-family: ui-monospace, Menlo, monospace;
+	font-size: 0.7857rem;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	user-select: text;
+	-webkit-user-select: text;
+}
+
+.next {
+	padding-left: 1.5rem;
+}
+
+.next li {
+	margin-bottom: 0.4rem;
+}
+
+/* The bar at the bottom: Back at the left, the main button at the right. */
+.bar {
+	display: flex;
+	align-items: center;
+	gap: 1rem;
+	padding: 0.75rem 2rem;
+	border-top: 1px solid var(--line);
+}
+
+.notice {
+	flex: 1;
+	margin: 0;
+	color: var(--danger);
+}
+
+/* Dialogs: the erasure, the stop. */
+dialog {
+	border: 1px solid var(--line);
+	border-radius: var(--radius-group);
+	padding: 1.5rem;
+	width: min(32rem, calc(100% - 2rem));
+	background: var(--bg);
+	color: var(--text);
+}
+
+dialog::backdrop {
+	background: rgba(0, 0, 0, 0.4);
+}
+
+dialog h2 {
+	font-size: 1.2857rem;
+	margin-bottom: 0.75rem;
+}
+
+.tick {
+	display: flex;
+	align-items: flex-start;
+	gap: 0.6rem;
+	margin: 1rem 0;
+}
+
+.dialog-bar {
+	display: flex;
+	justify-content: flex-end;
+	gap: 0.75rem;
+	margin-top: 1.25rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.progress .fill {
+		transition: width 0.25s ease-out;
+	}
+
+	input[role="switch"]::after {
+		transition: left 0.15s ease-out;
+	}
+}
+
+/* The page of the shell when there is no engine behind the window. */
+.missing {
+	max-width: 36rem;
+	margin: 5rem auto 0;
+	padding: 0 2rem;
+}
+
+.missing h1 {
+	font-size: 1.8571rem;
+	line-height: 1.25;
+	font-weight: 600;
+	margin-bottom: 1rem;
+}
+
+.missing p {
+	font-size: 1.0714rem;
+}
+
+.missing .help {
+	font-size: 1rem;
+}

@@ -104,6 +104,8 @@ struct fake_port {
 	bool enabled;
 	uint32_t speed;
 	uint32_t change; /* the change bits, RW1CS */
+	bool addressed;	 /* its device has an address: only a port reset takes it back */
+	uint32_t resets;
 	struct fake_dev *dev;
 };
 
@@ -653,6 +655,11 @@ static uint32_t fake_cmd_address(struct fake *f, uint32_t slot, uint64_t param)
 		fake_strict(f, "Address Device on a port with no device");
 		return DTV_XHCI_CC_PARAMETER;
 	}
+	if (f->ports[port - 1u].addressed) {
+		/* SET_ADDRESS goes to address 0, where this device is no longer (U/§9.4.6). */
+		return DTV_XHCI_CC_TRANSACTION;
+	}
+	f->ports[port - 1u].addressed = true;
 	s->addressed = true;
 	s->port = port;
 	s->speed = speed;
@@ -986,6 +993,8 @@ static void fake_wr32(void *ctx, uint32_t off, uint32_t val)
 		if ((val & DTV_XHCI_PORTSC_PR) != 0u) {
 			/* A port reset completes at once: enabled, PRC changed. */
 			p->enabled = true;
+			p->addressed = false;
+			p->resets++;
 			p->change |= DTV_XHCI_PORTSC_PRC;
 			fake_trace(f, "PORT %u reset", port);
 		}
@@ -1149,6 +1158,7 @@ static void fake_connect(struct fake *f, uint32_t port, struct fake_dev *d)
 	p->connected = true;
 	p->enabled = d->speed >= DTV_XHCI_SPEED_SUPER; /* a USB3 port enables itself */
 	p->speed = d->speed;
+	p->addressed = false;
 	p->dev = d;
 	p->change |= DTV_XHCI_PORTSC_CSC;
 	d->configured = false;
@@ -2210,6 +2220,89 @@ static void scenario_recover(struct host *h)
 	CHECK(h->f.allocs_outstanding == 0u);
 	CHECK(h->f.strict_count == 0u);
 }
+
+/* A SuperSpeed disk, as the adapter of the board shows itself: BOT, bulk IN and OUT. */
+static void dev_disk(struct fake_dev *d, struct cfg_builder *b)
+{
+	static const uint8_t iface[] = {9u, DTV_USB_DT_INTERFACE, 0u, 0u, 2u, 0x08u, 0x06u, 0x50u, 0u,
+					/* bulk IN, 1024 bytes, then its companion: a burst of 16 */
+					7u, 0x05u, 0x81u, 0x02u, 0x00u, 0x04u, 0u, 6u, 0x30u, 15u, 0u,
+					0u, 0u,
+					/* bulk OUT */
+					7u, 0x05u, 0x02u, 0x02u, 0x00u, 0x04u, 0u, 6u, 0x30u, 15u, 0u,
+					0u, 0u};
+
+	cfg_begin(b, 1u);
+	cfg_put(b, iface, sizeof(iface));
+	b->ifaces++;
+	cfg_end(b);
+	fake_dev_init(d, DTV_XHCI_SPEED_SUPER, 0x152du, 0x0562u, b->buf, b->len);
+	d->ep0_mps = 9u; /* 2^9: a SuperSpeed device gives the exponent */
+}
+
+/*
+ * The disk and a keyboard on one controller (board, 2026-12-27).  The keyboard makes the disk
+ * scan last; the disk's link comes up after it, so the HID scan is the first to address the
+ * disk, and lets it go.  The next disk scan must still reach it.
+ */
+static void scenario_disk_met_by_hid_scan(struct host *h)
+{
+	struct fake_dev kbd;
+	struct fake_dev disk;
+	struct cfg_builder kb;
+	struct cfg_builder db;
+
+	dev_keyboard(&kbd, &kb);
+	dev_disk(&disk, &db);
+	CHECK(host_start(h) == DTV_XHCI_OK);
+	fake_connect(&h->f, 1u, &kbd);
+	CHECK(dtv_xhci_attach_msd(&h->x) == DTV_XHCI_ENOTSUP);
+	fake_connect(&h->f, 2u, &disk);
+	CHECK(host_attach_all(h) == 1u);
+	CHECK(h->f.ports[1].addressed); /* the HID scan has been there */
+	CHECK(dtv_xhci_attach_msd(&h->x) == DTV_XHCI_OK);
+	CHECK(h->x.msd_present && h->x.msd_port == 2u);
+	CHECK(h->f.ports[1].resets == 1u);
+	CHECK(h->x.hid[0].present); /* the keyboard keeps its slot */
+	/* and it still types */
+	fake_feed(&h->f, &kbd, 0x81u, kb_report, sizeof(kb_report), 1u);
+	CHECK(dtv_xhci_poll(&h->x) >= 1);
+	CHECK(g_nreports == 1u);
+	/* a disk in use: no scan resets its port */
+	CHECK(host_attach_all(h) == 0u);
+	(void)dtv_xhci_attach_device(&h->x);
+	CHECK(dtv_xhci_attach_msd(&h->x) == DTV_XHCI_OK);
+	CHECK(h->f.ports[1].resets == 1u);
+	dtv_xhci_stop(&h->x);
+	CHECK(h->f.allocs_outstanding == 0u);
+	CHECK(h->f.strict_count == 0u);
+}
+
+/* The disk alone, met first by the enumeration probe; then a disk nothing has addressed. */
+static void scenario_disk_met_by_probe(struct host *h)
+{
+	struct fake_dev disk;
+	struct cfg_builder db;
+
+	dev_disk(&disk, &db);
+	CHECK(host_start(h) == DTV_XHCI_OK);
+	CHECK(dtv_xhci_attach_msd(&h->x) == DTV_XHCI_ENODEVICE);
+	fake_connect(&h->f, 2u, &disk);
+	CHECK(dtv_xhci_attach_device(&h->x) == DTV_XHCI_OK);
+	CHECK(dtv_xhci_attach_msd(&h->x) == DTV_XHCI_OK);
+	CHECK(h->f.ports[1].resets == 1u);
+	/* it leaves and comes back: a fresh device, which needs no reset */
+	fake_disconnect(&h->f, 2u);
+	CHECK(dtv_xhci_poll(&h->x) >= 1);
+	CHECK(!h->x.msd_present);
+	fake_connect(&h->f, 2u, &disk);
+	CHECK(dtv_xhci_poll(&h->x) >= 1);
+	CHECK(dtv_xhci_attach_msd(&h->x) == DTV_XHCI_OK);
+	CHECK(h->f.ports[1].resets == 1u);
+	dtv_xhci_stop(&h->x);
+	CHECK(h->f.allocs_outstanding == 0u);
+	CHECK(h->f.strict_count == 0u);
+}
 #endif /* !DTV_XHCI_HOST_LEGACY */
 
 int main(int argc, char **argv)
@@ -2277,6 +2370,12 @@ int main(int argc, char **argv)
 	printf("== recover: a halted shared unit is reset on its own slot and DCI\n");
 	host_init(&h);
 	scenario_recover(&h);
+	printf("== a disk that the HID scan met first, beside a keyboard\n");
+	host_init(&h);
+	scenario_disk_met_by_hid_scan(&h);
+	printf("== a disk that the enumeration probe met first\n");
+	host_init(&h);
+	scenario_disk_met_by_probe(&h);
 #endif
 	printf("\n%u checks, %u failed\n", checks, failures);
 	return failures != 0u;

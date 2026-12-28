@@ -1,4 +1,4 @@
-"""What every step of the installer shares: errors, messages, commands, sizes.
+"""What every step of the installer shares: errors, messages, commands, sizes, places.
 
 SPDX-License-Identifier: MIT
 """
@@ -13,8 +13,22 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Protocol
 
 CHUNK = 4 << 20
+
+KIT = Path(__file__).resolve().parents[2]  # the folder of the kit, with the manifest
+WORK = Path.home() / "darwin-pi5-work"
+TOOLS = (
+    ("hdiutil", "/usr/bin/hdiutil"),
+    ("diskutil", "/usr/sbin/diskutil"),
+    ("aea", "/usr/bin/aea"),
+    ("openssl", "/usr/bin/openssl"),
+    ("curl", "/usr/bin/curl"),
+    ("newfs_apfs", "/sbin/newfs_apfs"),
+    ("fsck_apfs", "/sbin/fsck_apfs"),
+    ("fsck_msdos", "/sbin/fsck_msdos"),
+)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -25,20 +39,55 @@ EXIT_REFUSED = 5  # refused for safety: a drive, a file of Apple's, personal dat
 
 
 class InstallError(Exception):
-    """A step cannot go on. The message says what happened, ``hint`` what to do next."""
+    """A step cannot go on. The message says what happened, ``hint`` what to do next, and ``key``
+    is the word of the installer's window for it when it has one (tools/window/README.md)."""
 
-    def __init__(self, message: str, *, hint: str = "", code: int = EXIT_ERROR) -> None:
+    def __init__(
+        self, message: str, *, hint: str = "", code: int = EXIT_ERROR, key: str = ""
+    ) -> None:
         super().__init__(message)
         self.hint = hint
         self.code = code
+        self.key = key
+
+
+class Listener(Protocol):
+    """Who gets the messages instead of the terminal: the engine of the window."""
+
+    def say(self, message: str) -> None: ...
+
+    def warn(self, message: str) -> None: ...
+
+    def progress(self, what: str, done: int, total: int) -> None: ...
+
+
+_listener: Listener | None = None
+
+
+def listen(who: Listener | None) -> None:
+    """From now on ``say``, ``warn`` and ``Progress`` go to ``who``; with ``None`` they print as
+    before."""
+    global _listener
+    _listener = who
+
+
+def hearing() -> Listener | None:
+    """The listener that is set, if any."""
+    return _listener
 
 
 def say(message: str) -> None:
-    print(message, flush=True)
+    if _listener is None:
+        print(message, flush=True)
+    else:
+        _listener.say(message)
 
 
 def warn(message: str) -> None:
-    print(f"warning: {message}", file=sys.stderr, flush=True)
+    if _listener is None:
+        print(f"warning: {message}", file=sys.stderr, flush=True)
+    else:
+        _listener.warn(message)
 
 
 def human(size: int) -> str:
@@ -112,16 +161,23 @@ def need_free(folder: Path, size: int, what: str) -> None:
 
 
 class Progress:
-    """One line that says how far a long copy is, a few times a minute when nobody watches."""
+    """One line that says how far a long copy is, a few times a minute when nobody watches; to a
+    listener, at most four times a second, and once more at the end."""
 
     def __init__(self, what: str, total: int) -> None:
         self.what, self.total, self.done = what, total, 0
         self.live = sys.stdout.isatty()
         self.shown = time.monotonic()
+        self.who = _listener
 
     def add(self, count: int) -> None:
         self.done += count
         now = time.monotonic()
+        if self.who is not None:
+            if now - self.shown >= 0.25:
+                self.shown = now
+                self.who.progress(self.what, self.done, self.total)
+            return
         if now - self.shown < (0.5 if self.live else 20):
             return
         self.shown = now
@@ -132,5 +188,7 @@ class Progress:
         )
 
     def end(self) -> None:
-        if self.live:
+        if self.who is not None:
+            self.who.progress(self.what, self.done, self.total)
+        elif self.live:
             print("\r" + " " * 78 + "\r", end="", flush=True)

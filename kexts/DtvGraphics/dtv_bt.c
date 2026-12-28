@@ -934,6 +934,8 @@ rings_clear_locked(struct dtv_bt *b)
 	b->sent_first = 0u;
 	b->sent_fresh = false;
 	b->sent_opcode = 0u;
+	b->open_cancels = 0u;
+	b->completion_due = false;
 	b->sent_h4 = (struct dtv_bt_h4){0u, 0u, 0u, 0u};
 	b->sent_drop = false;
 	b->sent_head_used = 0u;
@@ -1116,6 +1118,69 @@ sco_complete_locked(struct dtv_bt *b)
 	return DTV_BT_SCO_HOLD;
 }
 
+/*
+ * The chip's answer to an LE Create Connection Cancel that macOS never sent, and the failed
+ * connection after it: kept from macOS.  After Pectin's a1ce291 (MIT).
+ *
+ * macOS restarts its LE scan while it waits for a paired mouse; if the mouse connects just then,
+ * the chip sends that reply, then a connection complete with the status of a cancelled attempt
+ * (Core Vol 4 Part E §7.8.13: 0x02), neither asked for.  bluetoothd restarts on the reply, a
+ * command it did not send, and with only that kept it took the second for the end of its next
+ * attempt, began another while that one ran, and restarted again: a restart can lose the pairing
+ * it is saving at the time.
+ *
+ * So the cancels of macOS's are counted (host_command_locked).  A reply with none open is kept,
+ * and marks that the failed connection may follow; that one is kept too, once, and only while
+ * no cancel is open: if macOS sent one in between, the event may be its own.  Any other
+ * connection complete ends the wait.  Answers whether the event is kept.  The caller holds the
+ * lock.
+ */
+static bool
+cancel_answer_locked(struct dtv_bt *b)
+{
+	uint32_t n = 3u + b->event[2];
+
+	if (b->event[1] == DTV_BT_HCI_EVENT_LE_META) {
+		bool kept;
+
+		if (n < 5u || (b->event[3] != DTV_BT_HCI_LE_CONNECTION_COMPLETE &&
+			       b->event[3] != DTV_BT_HCI_LE_ENHANCED_CONNECTION_COMPLETE)) {
+			return false; /* another LE event, or too short for a status */
+		}
+		kept = b->completion_due && b->open_cancels == 0u &&
+		    b->event[4] == DTV_BT_HCI_STATUS_UNKNOWN_CONNECTION;
+		b->completion_due = false; /* not kept: the end of an attempt of macOS's */
+		if (kept) {
+			b->stats.unasked_answers++;
+		}
+		return kept;
+	}
+	if (n < 7u) {
+		return false; /* too short for an opcode and a status: nothing to recognise */
+	}
+	if (b->event[1] == DTV_BT_HCI_EVENT_COMPLETE &&
+	    le16(b->event + 4) == DTV_BT_HCI_LE_CREATE_CONNECTION_CANCEL) {
+		if (b->open_cancels != 0u) {
+			b->open_cancels--;
+			b->completion_due = false;
+			return false;
+		}
+		b->stats.unasked_answers++;
+		b->completion_due = true; /* the failed connection may follow */
+		return true;
+	}
+	if (b->event[1] == DTV_BT_HCI_EVENT_STATUS && b->event[3] != 0u && b->open_cancels != 0u &&
+	    le16(b->event + 5) == DTV_BT_HCI_LE_CREATE_CONNECTION_CANCEL) {
+		/* The Core has this command answered by a Command Complete alone, even to refuse
+		 * it (Core Vol 4 Part E §7.8.13): a Command Status is not its answer.  A failing
+		 * one still says that none will follow (§7.7.15): the cancel is closed as if it
+		 * had come, and the event goes on to macOS. */
+		b->open_cancels--;
+		b->completion_due = false;
+	}
+	return false;
+}
+
 /* The counts of an event whole: what the controller refused and the trouble it reported. */
 static void
 event_note(struct dtv_bt *b)
@@ -1156,6 +1221,9 @@ event_deliver_locked(struct dtv_bt *b, uint8_t *out, uint32_t cap)
 	uint32_t n = 3u + b->event[2];
 
 	b->stats.packets++;
+	if (cancel_answer_locked(b)) {
+		return 0u; /* kept from macOS: nothing below looks at it */
+	}
 	/*
 	 * BlueTool's probe of the chip (0xfc79, its updateFirmwareInSerialFlash): it ends with
 	 * "Firmware update not needed" for the chip number 0x5c and fails with rc=10 for ours.  The
@@ -1276,9 +1344,16 @@ host_command_locked(struct dtv_bt *b)
 {
 	if (b->sent_opcode == DTV_BT_HCI_RESET) {
 		b->sco_reset_sent = true;
+		/* the chip forgets the cancels it was asked: no answer to them is to come */
+		b->open_cancels = 0u;
+		b->completion_due = false;
 	}
 	if (b->sent_opcode == DTV_BT_HCI_VSC_WRITE_SCO_ROUTE) {
 		b->sco_host_wrote = true;
+	}
+	if (b->sent_opcode == DTV_BT_HCI_LE_CREATE_CONNECTION_CANCEL) {
+		b->open_cancels++;
+		b->stats.le_cancels++;
 	}
 }
 

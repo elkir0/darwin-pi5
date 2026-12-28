@@ -8,7 +8,9 @@
     list-drives   the drives that may be written, and why the others may not
     write FILE    write an image on a drive, after its name has been typed
 
-``--dry-run`` says what a command would do and changes nothing.
+``--dry-run`` says what a command would do and changes nothing. Two commands are not listed, for
+other programs start them: ``write-as-root`` (by ``write``, under sudo) and ``serve``, the engine of
+the installer's window with its own child ``job`` (tools/window/README.md).
 
 SPDX-License-Identifier: MIT
 """
@@ -19,7 +21,6 @@ import argparse
 import getpass
 import os
 import platform
-import re
 import shutil
 import sys
 from collections.abc import Callable
@@ -32,37 +33,24 @@ from tools.installer import (
     py39,  # noqa: F401 -- before the tools
     radio,
     rootfs,
+    service,
+    settings,
     verify,
 )
 from tools.installer.common import (
     EXIT_ERROR,
     EXIT_MISSING,
     EXIT_USAGE,
+    KIT,
+    TOOLS,
+    WORK,
     InstallError,
     human,
     parse_size,
-    run,
     say,
 )
 from tools.installer.kernel import PROFILES
 
-KIT = Path(__file__).resolve().parents[2]
-WORK = Path.home() / "darwin-pi5-work"
-TOOLS = (
-    ("hdiutil", "/usr/bin/hdiutil"),
-    ("diskutil", "/usr/sbin/diskutil"),
-    ("aea", "/usr/bin/aea"),
-    ("openssl", "/usr/bin/openssl"),
-    ("curl", "/usr/bin/curl"),
-    ("newfs_apfs", "/sbin/newfs_apfs"),
-    ("fsck_apfs", "/sbin/fsck_apfs"),
-    ("fsck_msdos", "/sbin/fsck_msdos"),
-)
-NAME = re.compile(r"[a-z_][a-z0-9_-]{0,30}")
-HOSTNAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
-LANGUAGE = re.compile(r"[a-z]{2,3}(?:-[A-Z][a-z]{3})?-[A-Z]{2}")
-ZONE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*")
-RESERVED_NAMES = {"root", "daemon", "nobody", "admin", "guest", "wheel", "staff", "shared"}
 RADIO_QUESTION = (
     "Take the firmware of the Wi-Fi and Bluetooth chip from its distributors "
     "(4 files, 0.7 MB)? [Y/n]: "
@@ -80,12 +68,6 @@ def ask(question: str) -> str:
         return input(question)
     except EOFError:
         raise InstallError("no answer", code=EXIT_USAGE) from None
-
-
-def _valid(value: str, pattern: re.Pattern[str], what: str, example: str) -> str:
-    if not pattern.fullmatch(value):
-        raise InstallError(f"{value!r} is not {what} (example: {example})", code=EXIT_USAGE)
-    return value
 
 
 # ---- doctor ----
@@ -115,7 +97,7 @@ def doctor(options: argparse.Namespace) -> int:
     except InstallError as error:
         tell(False, str(error))
     say("The restore image")
-    found = options.ipsw or media.find_ipsw(_ipsw_folders(options.work))
+    found = options.ipsw or media.find_ipsw(media.usual_folders(options.work))
     if found and Path(found).is_file():
         known = media.is_checked(Path(found), media.IPSW_SHA256)
         tell(True, f"{found}" + (", checked" if known else ", not checked yet (`ipsw` does)"))
@@ -140,15 +122,10 @@ def doctor(options: argparse.Namespace) -> int:
 # ---- the restore image ----
 
 
-def _ipsw_folders(work: Path) -> list[Path]:
-    home = Path.home()
-    return [Path.cwd(), work, home / "Downloads", home / "Desktop"]
-
-
 def ipsw(options: argparse.Namespace) -> int:
-    path = options.ipsw or media.find_ipsw(_ipsw_folders(options.work))
+    path = options.ipsw or media.find_ipsw(media.usual_folders(options.work))
     if path is None and not options.download:
-        folders = ", ".join(str(folder) for folder in _ipsw_folders(options.work))
+        folders = ", ".join(str(folder) for folder in media.usual_folders(options.work))
         raise InstallError(
             f"{media.IPSW_NAME} is in none of {folders}",
             hint=f"--ipsw FILE says where it is; --download takes it from Apple "
@@ -259,10 +236,10 @@ def _password(options: argparse.Namespace) -> str:
             password, same = text.splitlines()[0] if text else "", True
         if not same:
             problem = "the two are not the same"
-        elif len(password) < 4 or not all(" " <= char <= "~" for char in password):
-            problem = "a password has 4 characters at least, letters without accents, digits, signs"
         else:
-            return password
+            problem = settings.password_problem(password)
+            if not problem:
+                return password
         if not typed:
             raise InstallError(problem, code=EXIT_USAGE)
         say(f"  {problem}")
@@ -278,43 +255,40 @@ def _answer(value: str | None, question: str, default: str) -> str:
 
 
 def choices(options: argparse.Namespace) -> rootfs.Choices:
-    """The account and the settings: options first, questions for what they do not say."""
+    """The account and the settings: options first, questions for what they do not say. The rules
+    are ``settings.check_settings``; the first problem stops, as a wrong answer always did."""
     if options.name is None:
         say("The account of the Pi's macOS (an administrator):")
     name = options.name or ask("  Short name, in small letters: ").strip()
-    _valid(name, NAME, "a short name", "marie")
-    if name in RESERVED_NAMES or name.startswith("_"):
-        raise InstallError(f"{name!r} is a name of the system's", code=EXIT_USAGE)
+    problem = settings.name_problem(name)
+    if problem is not None:
+        raise InstallError(problem.text, code=EXIT_USAGE)
     full = _answer(options.full_name, "  Full name", name.capitalize())
     password = _password(options)
-    host = _answer(options.hostname, "  Name of the computer", "darwin-pi5")
-    language = _answer(options.language, "  Language", _mac_language())
-    keyboard = _answer(options.keyboard, f"  Keyboard ({', '.join(rootfs.KEYBOARDS)})", "us")
-    zone = _answer(options.timezone, "  Time zone", _mac_zone())
-    _valid(host, HOSTNAME, "a name of a computer", "darwin-pi5")
-    _valid(language, LANGUAGE, "a language", "fr-FR")
-    _valid(zone, ZONE, "a time zone", "Europe/Paris")
-    if keyboard not in rootfs.KEYBOARDS:
-        raise InstallError(f"no keyboard is called {keyboard!r}", code=EXIT_USAGE)
-    if not (Path("/usr/share/zoneinfo") / zone).is_file():
-        raise InstallError(f"no time zone is called {zone!r}", code=EXIT_USAGE)
+    host = _answer(options.hostname, "  Name of the computer", settings.DEFAULT_HOSTNAME)
+    language = _answer(options.language, "  Language", settings.mac_language())
+    keyboards = f"  Keyboard ({', '.join(rootfs.KEYBOARDS)})"
+    keyboard = _answer(options.keyboard, keyboards, settings.usual_keyboard(language))
+    zone = _answer(options.timezone, "  Time zone", settings.mac_zone())
     if options.autologin:
         say("  Automatic login: the password can be read back by whoever holds the disk.")
-    return rootfs.Choices(name, full, password, options.autologin, host, language, keyboard, zone)
+    given = {
+        "name": name,
+        "full_name": full,
+        "password": password,
+        "hostname": host,
+        "language": language,
+        "keyboard": keyboard,
+        "timezone": zone,
+        "autologin": options.autologin,
+    }
+    problems, filled = settings.check_settings(given)
+    if problems:
+        raise InstallError(problems[0].text, code=EXIT_USAGE)
+    return settings.choices_of(filled)
 
 
-def _mac_zone() -> str:
-    link = os.path.realpath("/etc/localtime")
-    return link.split("zoneinfo/", 1)[1] if "zoneinfo/" in link else "Etc/UTC"
-
-
-def _mac_language() -> str:
-    try:
-        text = run(["defaults", "read", "-g", "AppleLanguages"], what="defaults").decode()
-    except InstallError:
-        return "en-US"
-    match = LANGUAGE.search(text)
-    return match.group(0) if match else "en-US"
+_usual_keyboard = settings.usual_keyboard
 
 
 def _given_media(options: argparse.Namespace) -> media.Media | None:
@@ -337,7 +311,7 @@ def _given_media(options: argparse.Namespace) -> media.Media | None:
 
 def make_image(options: argparse.Namespace) -> int:
     given = _given_media(options)
-    source = options.ipsw or (None if given else media.find_ipsw(_ipsw_folders(options.work)))
+    source = options.ipsw or (None if given else media.find_ipsw(media.usual_folders(options.work)))
     if given is None and source is None:
         raise InstallError(
             "there is no restore image", hint="`ipsw` finds it or downloads it", code=EXIT_MISSING
@@ -350,6 +324,7 @@ def make_image(options: argparse.Namespace) -> int:
         size=options.size,
         profile=options.profile,
         local_network=options.local_network,
+        second_screen=options.second_screen,
         ipsw=source,
         media=given,
         radio=radio_map,
@@ -426,7 +401,7 @@ def write(options: argparse.Namespace) -> int:
             "the drive was not written whole: it does not start as it is",
             hint="run the same command again",
         )
-    run(["diskutil", "eject", drive.device], what="ejecting the drive")
+    drives.eject(drive.device)
     say(f"{drive.name} is ready and ejected: put it on a blue USB port of the Pi, and power it on.")
     return 0
 
@@ -434,6 +409,20 @@ def write(options: argparse.Namespace) -> int:
 def write_as_root(options: argparse.Namespace) -> int:
     drives.write_as_root(options.image, options.device, options.fingerprint)
     return 0
+
+
+def serve_command(_options: argparse.Namespace) -> int:
+    """The engine of the window (tools/window/README.md): requests in, answers and events out."""
+    code = service.serve(sys.stdin.buffer, service.kept_stdout(), tools=service.Tools.given())
+    # the thread that reads the requests still waits in standard input, whose lock Python wants at
+    # its own end: it would abort there ("could not acquire lock for … stdin")
+    sys.stderr.flush()
+    os._exit(code)
+
+
+def job_command(_options: argparse.Namespace) -> int:
+    """What ``serve`` starts for one ``start``: the request on stdin, the events on stdout."""
+    return service.job(*service.job_streams(), tools=service.Tools.given())
 
 
 # ---- the command line ----
@@ -470,6 +459,11 @@ def parser() -> argparse.ArgumentParser:
     make.add_argument("--profile", choices=tuple(PROFILES), default="strict", help="(strict)")
     make.add_argument(
         "--local-network", action="store_true", help="keep the Pi off the Internet (no web)"
+    )
+    make.add_argument(
+        "--second-screen",
+        action="store_true",
+        help="drive the other HDMI port too (not tried with a monitor yet; takes 99 MB)",
     )
     make.add_argument(
         *("--radio-firmware", "--wifi-firmware"),
@@ -511,6 +505,10 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("image", type=Path)
     root.add_argument("device")
     root.add_argument("--fingerprint", required=True)
+    engine = commands.add_parser("serve")  # not in the help: the window's shell starts it
+    engine.set_defaults(action=serve_command)
+    job = commands.add_parser("job")  # not in the help: `serve` starts it, one for each `start`
+    job.set_defaults(action=job_command)
     return top
 
 
@@ -529,3 +527,7 @@ def main(argv: list[str] | None = None) -> int:
     except OSError as error:
         print(f"error: {error}", file=sys.stderr)
         return EXIT_ERROR
+
+
+if __name__ == "__main__":  # python -m tools.installer.cli, from the repository
+    raise SystemExit(main())

@@ -526,7 +526,8 @@ struct rwa_compute {
    struct air_shader_info info;
    struct rwa_compute_info caps;
 
-   bool dynamic_threadgroup;      /* a threadgroup buffer sized by the dispatch */
+   bool dynamic_threadgroup;      /* a threadgroup buffer sized by the dispatch, and used */
+   bool shared_access;            /* what is left of the kernel touches threadgroup memory */
    /* ... and their lengths for the next dispatch, by Metal index (rwa_threadgroup_memory_at) */
    unsigned threadgroup_len[32];
 
@@ -1608,6 +1609,28 @@ has_workgroup_barrier(nir_shader *nir)
             if (intr->intrinsic == nir_intrinsic_barrier &&
                 nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP)
                return true;
+         }
+   return false;
+}
+
+/* Whether the kernel, as its function constants leave it, touches threadgroup memory at all. */
+static bool
+has_shared_access(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir)
+      nir_foreach_block(block, impl)
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_shared:
+            case nir_intrinsic_store_shared:
+            case nir_intrinsic_shared_atomic:
+            case nir_intrinsic_shared_atomic_swap:
+               return true;
+            default:
+               break;
+            }
          }
    return false;
 }
@@ -5665,6 +5688,7 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
    /* Whether its workgroups meet at a barrier, looked for once in the translation as it stands:
     * it decides how a grid that its groups do not divide is run (rwa_dispatch_buffers) */
    compute->barrier = has_workgroup_barrier(compute->nir);
+   compute->shared_access = has_shared_access(compute->nir);
 
    /* What the shader expects to be bound, counted the way Metal counts it: by the
     * highest index plus one, because the indices are the binding numbers and a kernel
@@ -5682,9 +5706,9 @@ rwa_compute_create(struct rwa_device *device, const void *bitcode, size_t size,
           * -setThreadgroupMemoryLength:atIndex:, and rwa_dispatch has no argument for
           * it. Recorded rather than refused here, so that a pipeline which is
           * perfectly compilable is not refused for the sake of a dispatch nobody has
-          * asked for yet.
+          * asked for yet. (One that the kernel no longer touches takes no memory.)
           */
-         compute->dynamic_threadgroup = true;
+         compute->dynamic_threadgroup = compute->shared_access;
          break;
       case AIR_RESOURCE_TEXTURE:
          compute->caps.textures = MAX2(compute->caps.textures, r->index + 1);
@@ -8341,8 +8365,12 @@ rwa_dispatch_buffers(struct rwa_compute *compute, const struct rwa_bindings *bin
       return -1;
    }
 
+   /* A length is owed only for memory the kernel touches: Metal's encoder takes a dispatch with
+    * none, and VideoToolbox makes such ones. Its transfer (VTMTSComputeFunction1x1) has a
+    * threadgroup buffer for the scaling in one pass alone, and gives no length where its function
+    * constants leave that out: refused, it left the picture behind the login window green. */
    unsigned variable_shared = 0;
-   for (unsigned k = 0; k < 32; k++) {
+   for (unsigned k = 0; k < 32 && compute->shared_access; k++) {
       if (!(compute->info.threadgroup_buffers & (1u << k)))
          continue;
       if (compute->threadgroup_len[k] == 0) {

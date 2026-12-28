@@ -167,6 +167,9 @@ def test_the_boot_lines_fit_and_differ_as_the_lab_s_do(split: bool) -> None:
         assert "dtvnet_open=0" in words(profile, split=split, local_network=True)
         assert "dtvnet_open=2" in words(profile, split=split)
         assert "dtvnet_open=1" not in words(profile, split=split)
+        assert "dtvscreen2=1" in words(profile, split=split, second_screen=True)
+        assert "dtvscreen2=1" not in words(profile, split=split)
+        assert "dtvnvme=1" in words(profile, split=split)  # on by itself: nothing to ask for
 
 
 # ---- the composer ----

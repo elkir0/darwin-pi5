@@ -1,0 +1,70 @@
+"""The mark of a download stays on the Mac: launchd refuses a job whose file has it.
+
+And a disk that somebody ejects meanwhile does not stop an installation.
+"""
+
+from __future__ import annotations
+
+import plistlib
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tools.installer import diskimage
+from tools.installer.apfs import Inode
+from tools.installer.filetree import QUARANTINE, Tree
+
+macos = pytest.mark.skipif(sys.platform != "darwin", reason="extended attributes of macOS")
+MARK = "0083;00000000;Safari;"
+
+
+def marks(path: Path) -> list[str]:
+    return subprocess.run(
+        ["xattr", path], capture_output=True, text=True, check=True
+    ).stdout.split()
+
+
+@pytest.fixture
+def downloaded(tmp_path: Path) -> Path:
+    folder = tmp_path / "kit"
+    folder.mkdir()
+    (folder / "job.plist").write_bytes(b"<plist/>")
+    subprocess.run(["xattr", "-w", QUARANTINE, MARK, folder / "job.plist"], check=True)
+    subprocess.run(["xattr", "-w", "org.example.kept", "yes", folder / "job.plist"], check=True)
+    assert QUARANTINE in marks(folder / "job.plist")
+    return folder
+
+
+@macos
+def test_a_file_of_a_downloaded_kit_loses_its_mark(downloaded: Path, tmp_path: Path) -> None:
+    tree = Tree(tmp_path / "data")
+    tree.add_file("/Library/LaunchDaemons/job.plist", downloaded / "job.plist")
+    written = tmp_path / "data/Library/LaunchDaemons/job.plist"
+    assert written.read_bytes() == b"<plist/>"
+    assert QUARANTINE not in marks(written)
+    assert QUARANTINE in marks(downloaded / "job.plist")  # the source is left as it is
+
+
+@macos
+def test_so_does_a_file_of_a_whole_tree(downloaded: Path, tmp_path: Path) -> None:
+    tree = Tree(tmp_path / "data")
+    tree.copy_from(downloaded, lambda number: Inode(0, 0, 0o100644, 0))
+    found = marks(tmp_path / "data/job.plist")
+    assert QUARANTINE not in found
+    assert "org.example.kept" in found
+
+
+def test_a_disk_on_its_way_out_is_passed_over(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ours = {
+        "ContainerReference": "disk13",
+        "PhysicalStores": [{"DeviceIdentifier": "disk11s3"}],
+    }
+    listed = plistlib.dumps({"Containers": [{"ContainerReference": "disk9"}, ours]})
+    monkeypatch.setattr(diskimage, "run", lambda command, what: listed)
+    image = diskimage.Attached(tmp_path / "disk.img")
+    image.whole = "disk11"
+    assert image.container() == "disk13"

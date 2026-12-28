@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: MIT
+     The picture of the board in "About This Mac". macOS looks for the type whose tag is the machine's model,
+     which our kernel takes from the device tree (hw.model). After Pectin's PectinTypes.bundle (1397328). -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.darwin-pi5.board-types</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>DtvTypes</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.darwin-pi5.raspberry-pi-5</string>
+			<key>UTTypeDescription</key>
+			<string>Raspberry Pi 5</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>com.apple.mac</string>
+			</array>
+			<key>UTTypeIcons</key>
+			<dict>
+				<key>UTTypeIconFile</key>
+				<string>Board.icns</string>
+			</dict>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>com.apple.device-model-code</key>
+				<array>
+					<string>Raspberry Pi 5 Model B</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

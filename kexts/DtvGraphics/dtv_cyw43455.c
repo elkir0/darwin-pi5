@@ -285,6 +285,29 @@ static int host_reset(const struct dtv_cyw43455 *w, uint32_t mask)
 }
 
 /*
+ * The lines after a command or a transfer that failed (M/wifi_sdio_bcm2712.cpp reset_lines): the
+ * error bits go, then the command and the data circuits are reset, so that the next command does
+ * not find them inhibited -- after a CRC error they stay busy until they are.  The reset has the
+ * bound of host_reset; one that does not end is said and changes nothing else: the command fails
+ * as it would have, and what is done of it above is the same.
+ *
+ * Not during the enumeration (host_init): there a failure ends the start -- an absent card's
+ * CMD5 above all -- and a start begins with a reset of the whole host.  Nor after an R5 that
+ * refuses a command: the card answered, and the lines are clean.
+ */
+static void host_lines_reset(struct dtv_cyw43455 *w)
+{
+	if (!w->enumerated) {
+		return;
+	}
+	wr32(w, w->host, DTV_CYW_SDHCI_INTSTAT, DTV_CYW_SDHCI_INT_ERRORS);
+	if (host_reset(w, DTV_CYW_SDHCI_RESET_CMD | DTV_CYW_SDHCI_RESET_DAT) != DTV_CYW43455_OK &&
+	    log_nth(++w->resets_stuck)) {
+		logv(w, "SDIO2: the reset of the command and data lines did not end");
+	}
+}
+
+/*
  * The card clock (M/wifi_sdio_bcm2712.cpp clock): the divisor is base / (2 * hz), the
  * internal clock is started, and the stable bit turns the card clock on.  The 16-bit clock
  * register: 0 = enable, 1 = stable, 2 = card clock on, 8..15 = the divisor's low 8 bits, and
@@ -348,8 +371,8 @@ static int host_wait_irq(const struct dtv_cyw43455 *w, uint32_t completion, uint
  * the Command Complete bit ends it.  CMD7's busy end waits for Transfer Complete as well.  A
  * CMD52 or CMD53 whose R5 carries an error bit is refused: the card did not take it.
  */
-static int host_command(const struct dtv_cyw43455 *w, unsigned index, uint32_t argument,
-			unsigned flags, uint32_t *response, uint16_t transfer_flags)
+static int host_command(struct dtv_cyw43455 *w, unsigned index, uint32_t argument, unsigned flags,
+			uint32_t *response, uint16_t transfer_flags)
 {
 	uint32_t inhibit =
 	    (flags == DTV_CYW_XFER_R48_BUSY || (flags & DTV_CYW_XFER_DATA_PRESENT) != 0u) ? 3u : 1u;
@@ -365,6 +388,7 @@ static int host_command(const struct dtv_cyw43455 *w, unsigned index, uint32_t a
 		if (i >= polls || now_us(w) - start >= DTV_CYW_CMD_US) {
 			logv(w, "CMD%u inhibited (PSTATE=%08x)", index,
 			     rd32(w, w->host, DTV_CYW_SDHCI_PSTATE));
+			host_lines_reset(w); /* they stayed busy: only their reset frees them */
 			return DTV_CYW43455_ETIMEDOUT;
 		}
 		delay_us(w, DTV_CYW_STEP_US);
@@ -381,6 +405,7 @@ static int host_command(const struct dtv_cyw43455 *w, unsigned index, uint32_t a
 							     DTV_CYW_CMD_US) != DTV_CYW43455_OK)) {
 		logv(w, "CMD%u failed (ARG=%08x INT=%08x)", index, argument,
 		     rd32(w, w->host, DTV_CYW_SDHCI_INTSTAT));
+		host_lines_reset(w);
 		return DTV_CYW43455_EIO;
 	}
 	*response = flags != 0u ? rd32(w, w->host, DTV_CYW_SDHCI_RESP0) : 0u;
@@ -422,8 +447,7 @@ static bool cmd53_arg(bool write, unsigned function, uint32_t address, bool incr
 	return true;
 }
 
-static int sdio_read8(const struct dtv_cyw43455 *w, unsigned function, uint32_t address,
-		      uint8_t *value)
+static int sdio_read8(struct dtv_cyw43455 *w, unsigned function, uint32_t address, uint8_t *value)
 {
 	uint32_t arg, r5;
 
@@ -435,8 +459,7 @@ static int sdio_read8(const struct dtv_cyw43455 *w, unsigned function, uint32_t 
 	return DTV_CYW43455_OK;
 }
 
-static int sdio_write8(const struct dtv_cyw43455 *w, unsigned function, uint32_t address,
-		       uint8_t value)
+static int sdio_write8(struct dtv_cyw43455 *w, unsigned function, uint32_t address, uint8_t value)
 {
 	uint32_t arg, r5;
 
@@ -448,7 +471,7 @@ static int sdio_write8(const struct dtv_cyw43455 *w, unsigned function, uint32_t
 }
 
 /* A block-size register of the FBR: two bytes, low then high (SD/). */
-static int sdio_set_block_size(const struct dtv_cyw43455 *w, unsigned function, unsigned size)
+static int sdio_set_block_size(struct dtv_cyw43455 *w, unsigned function, unsigned size)
 {
 	uint32_t reg = DTV_CYW_CCCR_BLOCK_SIZE(function);
 
@@ -464,9 +487,9 @@ static int sdio_set_block_size(const struct dtv_cyw43455 *w, unsigned function, 
  * write), then each block waits for its Buffer Ready bit and is moved word by word through
  * the buffer data port.  Byte mode takes count for a byte count and reads at most 512 bytes.
  */
-static int sdio_transfer(const struct dtv_cyw43455 *w, bool write, unsigned function,
-			 uint32_t address, bool increment, bool blocks, unsigned block_size,
-			 uint8_t *data, uint32_t size)
+static int sdio_transfer(struct dtv_cyw43455 *w, bool write, unsigned function, uint32_t address,
+			 bool increment, bool blocks, unsigned block_size, uint8_t *data,
+			 uint32_t size)
 {
 	uint32_t arg, r5, blocks_n;
 	uint16_t mode;
@@ -502,6 +525,7 @@ static int sdio_transfer(const struct dtv_cyw43455 *w, bool write, unsigned func
 		if (rc != DTV_CYW43455_OK) {
 			logv(w, "CMD53 buffer timeout or error (block=%u INT=%08x)", block,
 			     rd32(w, w->host, DTV_CYW_SDHCI_INTSTAT));
+			host_lines_reset(w);
 			return rc;
 		}
 		for (uint32_t offset = 0; offset < block_size; offset += 4u) {
@@ -526,6 +550,7 @@ static int sdio_transfer(const struct dtv_cyw43455 *w, bool write, unsigned func
 	if (rc != DTV_CYW43455_OK) {
 		logv(w, "CMD53 completion timeout or error (INT=%08x)",
 		     rd32(w, w->host, DTV_CYW_SDHCI_INTSTAT));
+		host_lines_reset(w);
 	}
 	return rc;
 }
@@ -546,7 +571,7 @@ struct cis_info {
  * the block size the function accepts.  The walk is bounded by 1 KiB, as M/ does.  A CIS
  * that is not well formed is refused.
  */
-static int read_cis(const struct dtv_cyw43455 *w, uint32_t address, unsigned function,
+static int read_cis(struct dtv_cyw43455 *w, uint32_t address, unsigned function,
 		    struct cis_info *out)
 {
 	uint32_t remaining, end;
@@ -640,7 +665,7 @@ static bool cis_is_cyw43455(const struct cis_info *common, const struct cis_info
 }
 
 /* Enables a function and waits for its ready bit (SD/: IOEx then IORx, up to 3 s). */
-static int sdio_enable_function(const struct dtv_cyw43455 *w, unsigned function)
+static int sdio_enable_function(struct dtv_cyw43455 *w, unsigned function)
 {
 	uint8_t enable = 0, ready = 0;
 	uint64_t start;
@@ -734,6 +759,8 @@ static int host_init(struct dtv_cyw43455 *w)
 	w->saved_cfg_pin_select = rd32(w, w->cfg, DTV_CYW_SDHCI_CFG_PIN_SELECT);
 	w->saved_cfg_cq = rd32(w, w->cfg, DTV_CYW_SDHCI_CFG_CQ_CAPABILITY);
 	w->host_configured = true;
+	w->enumerated =
+	    false; /* until the card is: a failure here ends the start (host_lines_reset) */
 
 	/* WL_REG_ON: an output driven high before the first command; the saved state first. */
 	w->saved_gpio_oden = replace_bits(w, w->gpio, GPIO_ODEN, WL_ON_BIT, 0u);
@@ -901,6 +928,7 @@ static int host_init(struct dtv_cyw43455 *w)
 	}
 	logv(w, "card ready: F1 enabled (block %u), F2 block %u set", DTV_CYW_F1_BLOCK,
 	     DTV_CYW_F2_BLOCK);
+	w->enumerated = true;
 	return DTV_CYW43455_OK;
 }
 
@@ -1819,12 +1847,18 @@ static void link_credits(struct dtv_cyw43455 *w, const struct sdpcm_header *head
 	w->priority_flow = header->flow;
 }
 
-/* Whether a frame may go out: a credit left, and the chip not asking us to stop. */
-static bool link_may_send(const struct dtv_cyw43455 *w)
+/* Whether n frames may still go out: as many credits left, and the chip not asking us to stop. */
+static bool link_credit_for(const struct dtv_cyw43455 *w, uint8_t n)
 {
 	uint8_t credit = (uint8_t)(w->tx_credit - w->tx_sequence);
 
-	return credit != 0u && credit < 0x80u && !w->global_flow;
+	return credit >= n && credit < 0x80u && !w->global_flow;
+}
+
+/* Whether a frame may go out: a credit left, and the chip not asking us to stop. */
+static bool link_may_send(const struct dtv_cyw43455 *w)
+{
+	return link_credit_for(w, 1u);
 }
 
 /* The station's, defined below: what the receive path keeps for it, and its lock. */
@@ -2374,12 +2408,13 @@ static bool exchange_logs(struct dtv_cyw43455 *w)
  * control channel when a credit allows, then the frames that come are read until the response
  * with our request id is there.  An iovar is "name\0" then the value: for a set the value
  * follows the name in the request, for a get the request carries the name and the buffer
- * size, and the response's data is copied back.  Returns 0, or EIO when the firmware refused
- * (its status is kept in w->firmware_status), or ETIMEDOUT.
+ * size, and the response's data is copied back.  limit_us is the most the answer may take.
+ * Returns 0, or EIO when the firmware refused (its status is kept in w->firmware_status), or
+ * ETIMEDOUT.
  */
-static int exchange(struct dtv_cyw43455 *w, uint32_t command, bool set, const char *name,
-		    uint8_t *data, uint32_t bytes, bool allow_short, const uint8_t *selector,
-		    uint32_t selector_bytes, uint32_t *read_bytes)
+static int exchange_within(struct dtv_cyw43455 *w, uint32_t command, bool set, const char *name,
+			   uint8_t *data, uint32_t bytes, bool allow_short, const uint8_t *selector,
+			   uint32_t selector_bytes, uint32_t *read_bytes, uint32_t limit_us)
 {
 	uint32_t payload_offset = DTV_CYW_SDPCM_HEADER + DTV_CYW_BCDC_HEADER;
 	uint32_t name_bytes = 0, size, padded, copied;
@@ -2404,7 +2439,7 @@ static int exchange(struct dtv_cyw43455 *w, uint32_t command, bool set, const ch
 	}
 	w->firmware_status = 0;
 	start = now_us(w);
-	polls = DTV_CYW_EXCHANGE_US / 1000u + 1u;
+	polls = limit_us / 1000u + 1u;
 	for (uint32_t i = 0;; i++) {
 		uint32_t signals = 0, mailbox = 0;
 
@@ -2487,7 +2522,7 @@ static int exchange(struct dtv_cyw43455 *w, uint32_t command, bool set, const ch
 		if (!w->drain) {
 			delay_us(w, 1000u);
 		}
-		if (i >= polls || now_us(w) - start >= DTV_CYW_EXCHANGE_US) {
+		if (i >= polls || now_us(w) - start >= limit_us) {
 			if (exchange_logs(w)) {
 				logv(w, "no answer to %s (cmd=%u id=%u sent=%u)", label, command,
 				     request, sent ? 1u : 0u);
@@ -2495,6 +2530,15 @@ static int exchange(struct dtv_cyw43455 *w, uint32_t command, bool set, const ch
 			return DTV_CYW43455_ETIMEDOUT;
 		}
 	}
+}
+
+/* The same, under the bound of every exchange. */
+static int exchange(struct dtv_cyw43455 *w, uint32_t command, bool set, const char *name,
+		    uint8_t *data, uint32_t bytes, bool allow_short, const uint8_t *selector,
+		    uint32_t selector_bytes, uint32_t *read_bytes)
+{
+	return exchange_within(w, command, set, name, data, bytes, allow_short, selector,
+			       selector_bytes, read_bytes, DTV_CYW_EXCHANGE_US);
 }
 
 static int iovar(struct dtv_cyw43455 *w, uint32_t command, const char *name, uint8_t *data,
@@ -4067,6 +4111,7 @@ static bool station_send_join(struct dtv_cyw43455 *w)
 	copy(request, w->join_request, sizeof(request));
 	w->sae_keyed = false;
 	w->join_retry_pending = false;
+	w->assoc_rsn_read = false; /* a request goes out: its element is the one to repeat */
 	w->join_attempts++;
 	w->phase_us = now_us(w);
 	return iovar(w, DTV_CYW_WLC_SET_VAR, "join", request, sizeof(request), false) ==
@@ -4088,7 +4133,8 @@ static bool station_join_can_retry(const struct dtv_cyw43455 *w, uint32_t status
 
 /* Arms our supplicant for a WPA2 join.  Two RSN elements: ours, which M2 repeats, and the beacon's,
  * which M3 must repeat byte for byte: that is how a beacon rewritten to have a weaker cipher chosen
- * is found. */
+ * is found.  What the firmware made of ours is read back before the first M2 (station_confirm_rsn).
+ */
 static bool station_arm(struct dtv_cyw43455 *w, const struct dtv_cyw43455_bss *bss)
 {
 	static const struct dtv_wpa2_ops wpa2_ops = {station_random};
@@ -4099,6 +4145,67 @@ static bool station_arm(struct dtv_cyw43455 *w, const struct dtv_cyw43455_bss *b
 	return w->wpa2_ready &&
 	       dtv_wpa2_arm(&w->wpa2, w->join_pmk, w->join_bssid, w->mac, k_rsn_ie,
 			    sizeof(k_rsn_ie), bss->rsn_ie, bss->rsn_ie_len) == 0;
+}
+
+/*
+ * Whether the request's element is to be read now: once an association, before any M2 (the
+ * handshake has not begun), never by SAE, whose handshakes are the firmware's, and with a
+ * credit to stay for M2.
+ */
+static bool station_rsn_due(const struct dtv_cyw43455 *w)
+{
+	return !w->sae && !w->assoc_rsn_read && !w->handshake_began && link_credit_for(w, 2u);
+}
+
+/*
+ * The RSN element that the firmware really sent in the association request (Pectin, commit
+ * dbb7979, MIT).  A router refuses an M2 whose element is not that one, bit for bit, and in its
+ * first request after a start the firmware writes its own capabilities (16 replay counters,
+ * 000c): the user then reads "wrong password".  The firmware is asked the length of the request
+ * (assoc_info: two little-endian words, the request's and the response's), then its elements
+ * (assoc_req_ies); element 48 replaces ours if it is ours but for the two bytes of the
+ * capabilities.  In every other case ours stays: that is what M2 repeated so far, so nothing
+ * is worse, and an element with another cipher is not one to want.
+ *
+ * The two reads have DTV_CYW_RSN_READ_US in all, so that M2 is not late for a firmware that is
+ * slow or silent, and a credit always stays for it: one that answers nothing leaves the
+ * handshake as it was.  Called by station_rsn_due, with M2's frame still waiting: an exchange
+ * brings frames behind it.
+ */
+static void station_confirm_rsn(struct dtv_cyw43455 *w)
+{
+	const uint32_t body = sizeof(k_rsn_ie) - 2u; /* the element without its id and its length */
+	const uint32_t same = body - 2u; /* all of it but the two bytes of the capabilities */
+	uint64_t start = now_us(w), spent;
+	uint8_t *ies = w->chunk;
+	const uint8_t *sent;
+	uint32_t request, length = 0, got = 0, left;
+	int rc;
+
+	if (exchange_within(w, DTV_CYW_WLC_GET_VAR, false, "assoc_info", ies, 8u, false, NULL, 0u,
+			    &got, DTV_CYW_RSN_READ_US) != DTV_CYW43455_OK) {
+		return;
+	}
+	request = load_le32(ies);
+	spent = now_us(w) - start;
+	left = spent < DTV_CYW_RSN_READ_US ? (uint32_t)(DTV_CYW_RSN_READ_US - spent) : 0u;
+	if (request == 0u || request > DTV_CYW_ASSOC_IES_BYTES || left == 0u ||
+	    !link_credit_for(w, 2u)) {
+		return;
+	}
+	rc = exchange_within(w, DTV_CYW_WLC_GET_VAR, false, "assoc_req_ies", ies,
+			     DTV_CYW_ASSOC_IES_BYTES, true, NULL, 0u, &got, left);
+	if (rc != DTV_CYW43455_OK || got < request) {
+		return; /* short as well: less came than the request holds */
+	}
+	sent = ie_find(ies, request, DTV_CYW_IE_RSN, &length);
+	if (sent == NULL || length != body || !same_bytes(sent, k_rsn_ie + 2u, same)) {
+		return;
+	}
+	if (dtv_wpa2_set_rsn(&w->wpa2, sent - 2, length + 2u) == 0) {
+		logv(w, "the RSN element that was sent has capabilities %04x, message 2 repeats it",
+		     load_le16(sent + same));
+	}
 }
 
 /* Joins the network of join_ssid with join_pmk or join_password: the first time, or again. */
@@ -4886,6 +4993,12 @@ static void station_service(struct dtv_cyw43455 *w)
 			w->inbox_head++;
 			station_event(w, in);
 			continue;
+		}
+		if (station_rsn_due(w)) {
+			/* Before the frame is taken: the exchange brings frames behind it, and
+			 * moves the credits and the flow its answer needs. */
+			w->assoc_rsn_read = true;
+			station_confirm_rsn(w);
 		}
 		if (!link_may_send(w) || (w->priority_flow & (1u << 2)) != 0u) {
 			/* Its answer could not go out: the next pass, when a credit came.  But none

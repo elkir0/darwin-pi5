@@ -51,6 +51,7 @@ WALLPAPER = "/System/Library/Desktop Pictures/Mac Blue.heic"
 VOLUME_PICTURE = "System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Internal.icns"
 CUSTOM_ICON = bytes(8) + b"\x04\0" + bytes(22)  # the Finder flag "has a picture of its own"
 GPU_BUNDLES = "/Library/GPUBundles"
+BOARD_TYPES = "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/DtvTypes.bundle"
 LIBEXEC = "/usr/local/libexec/dtv"
 
 # the identifiers that macOS gives its keyboard layouts (com.apple.HIToolbox)
@@ -264,14 +265,15 @@ def add_kit_files(tree: Tree, kit: Path) -> None:
     for path in sorted(root.rglob("*")):
         guest = "/" + path.relative_to(root).as_posix()
         if path.is_dir():
-            if guest.startswith(f"{GPU_BUNDLES}/"):
+            if guest.startswith((f"{GPU_BUNDLES}/", BOARD_TYPES)):
                 tree.add_folder(guest, flags=SF_RESTRICTED)
             continue
         mode = 0o755 if os.access(path, os.X_OK) else 0o644
         protected = guest.startswith(f"{GPU_BUNDLES}/")
         # the same marks as Apple's own bundles there: the flag, and who may change them
         marks = {"com.apple.rootless": b"KernelExtensionManagement"} if protected else {}
-        tree.add_file(guest, path, mode=mode, flags=SF_RESTRICTED * protected, xattrs=marks)
+        flags = SF_RESTRICTED * (protected or guest.startswith(f"{BOARD_TYPES}/"))
+        tree.add_file(guest, path, mode=mode, flags=flags, xattrs=marks)
 
 
 def add_account(
@@ -375,6 +377,9 @@ def add_settings(tree: Tree, kit: Path, choices: Choices) -> None:
     tree.add_file(f"{support}/Store/Index.plist", _binary(wallpaper(datetime(2026, 1, 1))), **mine)
     for name in ("com.apple.iconservices", "com.apple.iconservices.store"):
         tree.add_folder(f"{home}/Caches/{name}", **mine)
+    # the login window of the first start comes before firstboot.sh: without this link, which macOS
+    # keeps in its own form, it shows the hour of the template, California's
+    tree.add_link("/private/etc/localtime", f"/var/db/timezone/zoneinfo/{choices.timezone}")
     settings = f"hostname={choices.hostname}\ntimezone={choices.timezone}\n"
     tree.add_file(f"{LIBEXEC}/firstboot.conf", settings.encode())
 

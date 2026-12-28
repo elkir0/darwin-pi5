@@ -92,7 +92,8 @@ class Attached:
         found = [
             entry["ContainerReference"]
             for entry in listed["Containers"]
-            for store in entry["PhysicalStores"]
+            # a container of another disk, on its way out, is listed without its stores
+            for store in entry.get("PhysicalStores", [])
             if store["DeviceIdentifier"] == self.whole
             or store["DeviceIdentifier"].startswith(f"{self.whole}s")
         ]

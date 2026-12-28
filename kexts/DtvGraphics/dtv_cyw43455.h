@@ -114,6 +114,12 @@ extern "C" {
 #define DTV_CYW_SDHCI_INTSIGEN 0x38u
 #define DTV_CYW_SDHCI_HOSTCTL2 0x3eu	   /* 16-bit */
 #define DTV_CYW_SDHCI_CAPS 0x40u	   /* 64-bit: the low word carries the clock and the widths */
+/* The Software Reset Register (SD/§2.2.21) is the high byte of the 32-bit word at 0x2c; a bit
+ * clears as its reset ends.  The command and the data circuits are reset after a failed command
+ * or transfer (M/wifi_sdio_bcm2712.cpp reset_lines). */
+#define DTV_CYW_SDHCI_RESET_ALL (1u << 0)
+#define DTV_CYW_SDHCI_RESET_CMD (1u << 1)
+#define DTV_CYW_SDHCI_RESET_DAT (1u << 2)
 /* The configuration block is the host's second register region (DTS: 0x01100400, "cfg"), mapped
  * apart: its offsets are from that region (M/wifi_sdio_bcm2712.cpp kCfgCtrl and the like are from
  * the host's base: 0x400, 0x444, 0x44c). */
@@ -502,6 +508,8 @@ enum dtv_cyw43455_refusal {
 #define DTV_CYW_JOIN_RETRY_MAX 3u	      /* M/85ae010: three tries in all per join */
 #define DTV_CYW_JOIN_RETRY_WINDOW_US 6000000u /* M/85ae010: retries only in the first 6 s */
 #define DTV_CYW_HANDSHAKE_TIMEOUT_US 5000000u /* the four-way handshake to complete */
+#define DTV_CYW_RSN_READ_US 200000u	 /* the request's RSN element read back: two iovars, in all */
+#define DTV_CYW_ASSOC_IES_BYTES 512u	 /* room for an association request's elements (P/ dbb7979) */
 #define DTV_CYW_REJOIN_TRIES 3u	  /* a bounded rejoin: three tries, then it waits */
 #define DTV_CYW_REJOIN_PAUSE_US 1000000u  /* the first pause; it doubles at each try */
 #define DTV_CYW_STEADY_US 30000000u	  /* a link up for that long gives the three tries back */
@@ -774,6 +782,10 @@ struct dtv_cyw43455 {
 	uint32_t saved_gpio_oden, saved_gpio_dir, saved_gpio_data;
 	bool pins_configured, host_configured;
 	bool stepping_d0; /* the D0 pin controller has fewer registers (M/board_info.hpp) */
+	/* the host's lines */
+	bool enumerated;       /* the card is on the bus with its settings (host_init): from there a
+				* failed command has its lines reset before anything else is sent */
+	uint32_t resets_stuck; /* line resets that did not end: said once, then one a decade */
 	/* the card */
 	uint32_t base_clock_hz;
 	uint32_t rca;
@@ -886,6 +898,7 @@ struct dtv_cyw43455 {
 	/* the handshakes and the keys the firmware holds */
 	struct dtv_wpa2 wpa2;
 	bool wpa2_ready;    /* init done */
+	bool assoc_rsn_read; /* the element of the request was read for the association last asked */
 	bool m2_sent;	    /* M2 went out and no M3 came: the passphrase is not proved right */
 	bool pairwise_key;  /* slot 0 is set */
 	uint8_t group_keys; /* bit n: slot n is set, 1 to 3 */

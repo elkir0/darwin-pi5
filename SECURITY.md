@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-darwin-pi5 is pre-alpha research software. There are no supported releases and no security
+darwin-pi5 is beta research software. There are no supported releases and no security
 guarantees. Do not run it on hardware you cannot afford to lose.
 
 ## Reporting a vulnerability

@@ -484,6 +484,24 @@ def test_a_control_character_in_a_text_stays_on_one_log_line(link: Link, logs: P
     assert "] >> sent +    1.000  3 bytes  a\\tb\n" in text
 
 
+def test_what_a_keyboard_types_is_kept_nowhere(
+    link: Link, logs: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The kernels before 27/12/2026 say the bytes of some reports: maybe a password."""
+    link.reply = (
+        b"READY\n1.500\tdtv xhci: hid0: report 10, 8 bytes: 02 00 1a 00 00 00 00 00\n"
+        b"1.600\tdtv xhci: hid0: report 100, 8 bytes\n"
+    )
+
+    text, data = capture(link, logs, ["--stop-on", "report 100"])
+
+    out = capsys.readouterr().out
+    for kept in (text, json.dumps(data), out):
+        assert "1a" not in kept.replace(str(logs), "")
+    assert "hid0: report 10, 8 bytes: (not kept)\n" in text
+    assert "hid0: report 100, 8 bytes\n" in text
+
+
 def test_a_capture_without_a_schedule_reads_as_before(
     link: Link, logs: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

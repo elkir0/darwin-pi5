@@ -35,7 +35,7 @@ their hooks into Apple's binary do not.
 
 | Project | Read up to | On | To do |
 |---|---|---|---|
-| Pectin | `76cb1c7` | 2026-12-26 | raw pointers in argument buffers (`3a504ca`); hardware cursor; an NVMe disk behind a switch (issue 69) |
-| Project Malum | `9e7ee669` | 2026-12-26 | its NVMe commands, several at once (`2f70a82d`, `783248d9`, `5e0acfd2`); see whether our `en0` carries `IOPrimaryInterface`; its `docs/WIFI_PERF.md` on the Bluetooth link's speed |
+| Pectin | `5d751dd` | 2026-12-28 | the element of WPA2's message 2 (`dbb7979`) and the Bluetooth cancels (`a1ce291`); DDR50 for the Wi-Fi link, Malum's way; the board's picture in About This Mac (`1397328`); an NVMe disk behind a switch (issue 69, branch `project/nvme-behind-pcie-switch`); raw pointers in argument buffers (`3a504ca`); hardware cursor; request 73 |
+| Project Malum | `9e7ee669` | 2026-12-28 | nothing new since; its NVMe commands, several at once (`2f70a82d`, `783248d9`, `5e0acfd2`); see whether our `en0` carries `IOPrimaryInterface`; its `docs/WIFI_PERF.md`: DDR50 gave some 15 %, copies by words and no rest between frames more |
 
 What was taken each time: `docs/research/`, the pages named after the two projects.

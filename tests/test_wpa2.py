@@ -56,6 +56,7 @@ EXPECTED_CASES = [
     "== the random source fails: the supplicant stays unarmed",
     "== a forged M1, then the old handshake again: no key is set twice",
     "== an M3 whose RSN element is not the beacon's: refused",
+    "== the element of the request as the firmware sent it: M2 repeats it, until the first M2 only",
     "== a new handshake with the same GTK: a new pairwise key, the GTK left alone",
     "== a GTK of another length, or with the pairwise key's id: not taken",
     '== 600 group keys: the index never says "set nothing"',

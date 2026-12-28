@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<!-- The window of "darwin-pi5 Installer": one page, five steps. The words are in words.js, made by
+     the build from words/en.json and words/fr.json: a file cannot be fetched from file://.
+     The policy forbids every request to the network. SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' file:; img-src 'self' file: data:; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>darwin-pi5 Installer</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- The column of the steps. The page sets the state of each one (data-state: todo, here, done). -->
+<div class="frame">
+	<aside class="side">
+		<p class="brand" data-i18n="app.name"></p>
+		<ol class="steps" id="steps" data-i18n-aria-label="nav.steps">
+			<li class="step" data-step="1" data-state="todo">
+				<span class="num" aria-hidden="true"><span class="figure">1</span><svg class="icon mark-done" viewBox="0 0 16 16" width="12" height="12" focusable="false"><path d="M3.2 8.4l3.1 3.2 6.5-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+				<span class="step-title" data-i18n="step.1"></span><span class="state"></span>
+			</li>
+			<li class="step" data-step="2" data-state="todo">
+				<span class="num" aria-hidden="true"><span class="figure">2</span><svg class="icon mark-done" viewBox="0 0 16 16" width="12" height="12" focusable="false"><path d="M3.2 8.4l3.1 3.2 6.5-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+				<span class="step-title" data-i18n="step.2"></span><span class="state"></span>
+			</li>
+			<li class="step" data-step="3" data-state="todo">
+				<span class="num" aria-hidden="true"><span class="figure">3</span><svg class="icon mark-done" viewBox="0 0 16 16" width="12" height="12" focusable="false"><path d="M3.2 8.4l3.1 3.2 6.5-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+				<span class="step-title" data-i18n="step.3"></span><span class="state"></span>
+			</li>
+			<li class="step" data-step="4" data-state="todo">
+				<span class="num" aria-hidden="true"><span class="figure">4</span><svg class="icon mark-done" viewBox="0 0 16 16" width="12" height="12" focusable="false"><path d="M3.2 8.4l3.1 3.2 6.5-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+				<span class="step-title" data-i18n="step.4"></span><span class="state"></span>
+			</li>
+			<li class="step" data-step="5" data-state="todo">
+				<span class="num" aria-hidden="true"><span class="figure">5</span><svg class="icon mark-done" viewBox="0 0 16 16" width="12" height="12" focusable="false"><path d="M3.2 8.4l3.1 3.2 6.5-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+				<span class="step-title" data-i18n="step.5"></span><span class="state"></span>
+			</li>
+		</ol>
+		<div class="lang">
+			<label for="lang" data-i18n="nav.language"></label>
+			<select id="lang"></select>
+		</div>
+	</aside>
+
+	<main class="main" id="main">
+		<div class="scroll" id="scroll">
+			<h1 class="step-title-main" id="title" tabindex="-1"></h1>
+			<p class="lede" id="lede"></p>
+
+			<!-- 1. Welcome -->
+			<section class="pane" id="pane-1" hidden>
+				<p class="what" data-i18n="w1.what"></p>
+				<h2 data-i18n="w1.needs"></h2>
+				<ul class="needs" id="needs"></ul>
+				<h2 data-i18n="w1.mac"></h2>
+				<ul class="facts" id="facts"></ul>
+				<p class="help" id="kit-line"></p>
+				<div class="actions" id="w1-actions" hidden><button type="button" class="btn small" id="guide" data-i18n="w1.guide"></button></div>
+				<p class="honest" data-i18n="w1.honest"></p>
+			</section>
+
+			<!-- 2. Apple's system -->
+			<section class="pane" id="pane-2" hidden>
+				<fieldset class="plain">
+					<legend data-i18n="w2.question"></legend>
+					<div class="cards">
+						<label class="card choice">
+							<input type="radio" name="image" value="apple" id="image-apple">
+							<span class="card-body">
+								<span class="card-title" data-i18n="w2.apple.title"></span>
+								<span class="card-text" id="apple-text"></span>
+							</span>
+						</label>
+						<label class="card choice">
+							<input type="radio" name="image" value="file" id="image-file">
+							<span class="card-body">
+								<span class="card-title" data-i18n="w2.file.title"></span>
+								<span class="card-text" id="file-text"></span>
+								<button type="button" class="btn small" id="pick-image" data-i18n="w2.file.pick" hidden></button>
+							</span>
+						</label>
+					</div>
+				</fieldset>
+				<label class="card switch">
+					<span class="card-body">
+						<span class="card-title" data-i18n="w2.radio.title"></span>
+						<span class="card-text" id="radio-text"></span>
+					</span>
+					<input type="checkbox" role="switch" id="radio" checked aria-describedby="radio-text">
+				</label>
+			</section>
+
+			<!-- 3. Settings -->
+			<section class="pane" id="pane-3" hidden>
+				<div class="group" role="group" aria-labelledby="g-account">
+					<h2 class="group-title" id="g-account" data-i18n="w3.account"></h2>
+					<div class="block">
+						<div class="row">
+							<label for="full_name" data-i18n="w3.full_name"></label>
+							<div class="field"><input id="full_name" type="text" autocomplete="off" spellcheck="false" aria-describedby="m-full_name"><p class="help" id="m-full_name" data-i18n="w3.full_name.help"></p></div>
+						</div>
+						<div class="row">
+							<label for="name" data-i18n="w3.name"></label>
+							<div class="field"><input id="name" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="m-name"><p class="help" id="m-name" data-i18n="w3.name.help"></p></div>
+						</div>
+						<div class="row">
+							<label for="password" data-i18n="w3.password"></label>
+							<div class="field"><input id="password" type="password" autocomplete="new-password" aria-describedby="m-password"><p class="help" id="m-password" data-i18n="w3.password.help"></p></div>
+						</div>
+						<div class="row">
+							<label for="password2" data-i18n="w3.password2"></label>
+							<div class="field"><input id="password2" type="password" autocomplete="new-password" aria-describedby="m-password2"><p class="help" id="m-password2"></p></div>
+						</div>
+					</div>
+				</div>
+
+				<div class="group" role="group" aria-labelledby="g-pi">
+					<h2 class="group-title" id="g-pi" data-i18n="w3.pi"></h2>
+					<div class="block">
+						<div class="row">
+							<label for="hostname" data-i18n="w3.hostname"></label>
+							<div class="field"><input id="hostname" type="text" autocomplete="off" spellcheck="false" autocapitalize="off" aria-describedby="m-hostname"><p class="help" id="m-hostname" data-i18n="w3.hostname.help"></p></div>
+						</div>
+						<div class="row">
+							<label for="language" data-i18n="w3.language"></label>
+							<div class="field"><select id="language" aria-describedby="m-language"></select><p class="help" id="m-language" data-i18n="w3.language.help"></p></div>
+						</div>
+						<div class="row">
+							<label for="keyboard" data-i18n="w3.keyboard"></label>
+							<div class="field"><select id="keyboard" aria-describedby="m-keyboard"></select><p class="help" id="m-keyboard" data-i18n="w3.keyboard.help"></p></div>
+						</div>
+						<div class="row">
+							<label for="timezone" data-i18n="w3.timezone"></label>
+							<div class="field"><input id="timezone" type="text" list="timezones" autocomplete="off" spellcheck="false" aria-describedby="m-timezone"><datalist id="timezones"></datalist><p class="help" id="m-timezone" data-i18n="w3.timezone.help"></p></div>
+						</div>
+					</div>
+				</div>
+
+				<details class="more">
+					<summary data-i18n="w3.more"></summary>
+					<div class="block">
+						<div class="row">
+							<label for="second_screen" data-i18n="w3.second_screen"></label>
+							<div class="field"><input type="checkbox" id="second_screen" aria-describedby="m-second_screen"><p class="help" id="m-second_screen" data-i18n="w3.second_screen.help"></p></div>
+						</div>
+						<div class="row">
+							<label for="autologin" data-i18n="w3.autologin"></label>
+							<div class="field"><input type="checkbox" id="autologin" aria-describedby="m-autologin"><p class="help" id="m-autologin" data-i18n="w3.autologin.help"></p></div>
+						</div>
+						<div class="row">
+							<label for="local_network" data-i18n="w3.local_network"></label>
+							<div class="field"><input type="checkbox" id="local_network" aria-describedby="m-local_network"><p class="help" id="m-local_network" data-i18n="w3.local_network.help"></p></div>
+						</div>
+					</div>
+				</details>
+			</section>
+
+			<!-- 4. Destination -->
+			<section class="pane" id="pane-4" hidden>
+				<fieldset class="plain">
+					<legend data-i18n="w4.question"></legend>
+					<div class="cards" id="drives"></div>
+					<div class="cards" id="file-card"></div>
+					<details id="refused-block" hidden>
+						<summary data-i18n="w4.refused"></summary>
+						<div class="cards" id="refused"></div>
+					</details>
+				</fieldset>
+				<p class="help" id="drives-note"></p>
+				<div class="actions"><button type="button" class="btn" id="drives-again" data-i18n="w4.again"></button></div>
+			</section>
+
+			<!-- 5. Installation -->
+			<section class="pane" id="pane-5" hidden>
+				<div id="run">
+					<ol class="stages" id="stages"></ol>
+					<div class="progress" id="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-labelledby="now">
+						<div class="fill" id="bar-fill"></div>
+					</div>
+					<p class="now" id="now" aria-live="polite"></p>
+					<p class="help" id="amounts"></p>
+					<p class="help" id="times"></p>
+					<p class="password-note" id="asks-password" hidden data-i18n="w5.asks-password"></p>
+					<details class="details">
+						<summary data-i18n="w5.details"></summary>
+						<div class="actions">
+							<button type="button" class="btn small" id="copy-log" data-i18n="w5.copy"></button>
+							<span class="help" id="copied" role="status"></span>
+						</div>
+						<ul class="log" id="log"></ul>
+					</details>
+				</div>
+				<div id="done" hidden tabindex="-1">
+					<div id="done-ok" hidden>
+						<p class="what" id="ok-text"></p>
+						<p class="what" id="ok-file" hidden data-i18n="w5.ok.file.how"></p>
+						<h2 data-i18n="w5.next"></h2>
+						<ol class="next">
+							<li data-i18n="w5.next.1"></li>
+							<li data-i18n="w5.next.2"></li>
+							<li data-i18n="w5.next.3"></li>
+						</ol>
+					</div>
+					<div id="done-fail" hidden>
+						<p class="what" id="fail-text"></p>
+						<p class="help" id="fail-hint"></p>
+					</div>
+				</div>
+			</section>
+		</div>
+
+		<footer class="bar">
+			<button type="button" class="btn" id="back" data-i18n="nav.back"></button>
+			<p class="notice" id="notice" role="status" aria-live="polite"></p>
+			<button type="button" class="btn primary" id="next"></button>
+		</footer>
+	</main>
+</div>
+
+<!-- The confirmation before a drive is erased. Cancel is the default button. -->
+<dialog id="erase" aria-labelledby="erase-title" aria-describedby="erase-body">
+	<h2 id="erase-title" data-i18n="w4.erase.title"></h2>
+	<p id="erase-body"></p>
+	<label class="tick" for="erase-tick"><input type="checkbox" id="erase-tick"><span id="erase-tick-label"></span></label>
+	<div class="dialog-bar">
+		<button type="button" class="btn" id="erase-cancel" data-i18n="w4.erase.cancel" autofocus></button>
+		<button type="button" class="btn danger" id="erase-go" disabled></button>
+	</div>
+</dialog>
+
+<!-- The confirmation before the work is stopped. -->
+<dialog id="stop" aria-labelledby="stop-title" aria-describedby="stop-body">
+	<h2 id="stop-title" data-i18n="w5.stop.title"></h2>
+	<p id="stop-body" data-i18n="w5.stop.body"></p>
+	<div class="dialog-bar">
+		<button type="button" class="btn" id="stop-cancel" data-i18n="w5.stop.no" autofocus></button>
+		<button type="button" class="btn primary" id="stop-go" data-i18n="w5.stop.yes"></button>
+	</div>
+</dialog>
+
+<!-- Shown when words.js is missing: the window was opened from the sources, not from the build. -->
+<p id="no-words" class="honest" hidden>The words of this window are not here. Run scripts/build-installer-app.sh --ui-only DIR and open DIR/index.html.</p>
+
+<!-- What is made more than once. The page copies a model and fills it; it never writes HTML.
+     A state icon has a mark for each state; the style sheet shows one. -->
+<template id="tpl-need">
+	<li><svg class="icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><circle cx="8" cy="8" r="2.5" fill="currentColor"/></svg><span class="text"></span></li>
+</template>
+<template id="tpl-fact">
+	<li class="fact">
+		<svg class="icon state-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><circle class="mark-todo" cx="8" cy="8" r="3.4" fill="none" stroke="currentColor" stroke-width="1.5"/><circle class="mark-here" cx="8" cy="8" r="4" fill="currentColor"/><path class="mark-done" d="M3.2 8.4l3.1 3.2 6.5-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path class="mark-warn" d="M8 2.6L14.6 13.4H1.4z M8 6.6v3.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/><circle class="mark-warn" cx="8" cy="11.8" r=".9" fill="currentColor"/></svg>
+		<span class="fact-name"></span><span class="fact-state"></span><span class="fact-fix"></span>
+	</li>
+</template>
+<template id="tpl-drive">
+	<label class="card choice drive">
+		<input type="radio" name="target">
+		<span class="card-body">
+			<span class="card-title"></span>
+			<span class="card-text meta"></span>
+			<span class="card-text holds"></span>
+		</span>
+	</label>
+</template>
+<template id="tpl-refused">
+	<label class="card choice drive refused">
+		<input type="radio" name="target" disabled>
+		<span class="card-body">
+			<span class="card-title"></span>
+			<span class="card-text meta"></span>
+			<span class="card-text holds"></span>
+			<span class="card-text why"></span>
+		</span>
+	</label>
+</template>
+<template id="tpl-file">
+	<label class="card choice file">
+		<input type="radio" name="target" id="target-file">
+		<span class="card-body">
+			<span class="card-title" data-i18n="w4.file.title"></span>
+			<span class="card-text" id="file-target-text" data-i18n="w4.file.text"></span>
+			<button type="button" class="btn small" id="pick-save" data-i18n="w4.file.pick" hidden></button>
+		</span>
+	</label>
+</template>
+<template id="tpl-stage">
+	<li class="stage">
+		<svg class="icon state-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><circle class="mark-todo" cx="8" cy="8" r="3.4" fill="none" stroke="currentColor" stroke-width="1.5"/><circle class="mark-here" cx="8" cy="8" r="4" fill="currentColor"/><path class="mark-done" d="M3.2 8.4l3.1 3.2 6.5-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path class="mark-warn" d="M8 2.6L14.6 13.4H1.4z M8 6.6v3.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/><circle class="mark-warn" cx="8" cy="11.8" r=".9" fill="currentColor"/></svg>
+		<span class="stage-name"></span><span class="state"></span>
+	</li>
+</template>
+<template id="tpl-log">
+	<li></li>
+</template>
+
+<script src="words.js"></script>
+<script src="logic.js"></script>
+<script src="bridge.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

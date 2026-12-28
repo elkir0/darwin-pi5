@@ -72,6 +72,12 @@ INPUTS = (
         ("org.darwin-pi5.companion.plist",),
     ),
     Input("apsl", "third_party/xnu/APPLE_LICENSE", "make xnu-fetch"),
+    Input(
+        "board-types",
+        "build/board-types/DtvTypes.bundle",
+        "scripts/build-board-types.sh",
+        True,
+    ),
 )
 INPUT_NAMES = tuple(entry.name for entry in INPUTS)
 
@@ -79,6 +85,7 @@ GUEST = "guest"  # its files go to the Data volume, at the same paths (tools/ins
 _APPS = f"{GUEST}/Applications"
 _METAL = f"{GUEST}/Library/GPUBundles/DtvMetal.bundle"
 _HAL = f"{GUEST}/Library/Audio/Plug-Ins/HAL"
+_TYPES = f"{GUEST}/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/DtvTypes.bundle"
 _LIBEXEC = f"{GUEST}/usr/local/libexec/dtv"
 _DAEMONS = f"{GUEST}/Library/LaunchDaemons"
 _UPDATE = "tools/guest-update"
@@ -122,6 +129,14 @@ BINARIES = (
         MIT,
         True,
     ),
+    Item(f"{_TYPES}/Contents/Info.plist", "board-types", "Contents/Info.plist", TEXT, MIT),
+    Item(
+        f"{_TYPES}/Contents/Resources/Board.icns",
+        "board-types",
+        "Contents/Resources/Board.icns",
+        DATA,
+        MIT,
+    ),
     *_bundle(f"{_HAL}/DtvHdmiAudio.driver", "hdmi-audio", "DtvHdmiAudio", MIT),
     Item(
         f"{_HAL}/DtvHdmiAudio.driver/Contents/Resources/LICENSE",
@@ -159,6 +174,7 @@ FILES = (
     Item("LICENSE.APSL", REPOSITORY, "LICENSE.APSL", TEXT, MIT),
     Item("NOTICE", REPOSITORY, "NOTICE", TEXT, MIT),
     Item("THIRD_PARTY_LICENSES.md", REPOSITORY, "THIRD_PARTY_LICENSES.md", TEXT, MIT),
+    Item("licences/MESA.txt", REPOSITORY, "configs/installer/licences/MESA.txt", TEXT, MIT),
     Item("docs/install.md", REPOSITORY, "docs/install.md", TEXT, MIT),
     Item("darwin-pi5-install", REPOSITORY, "configs/installer/darwin-pi5-install", TEXT, MIT, True),
     Item("boot/config.txt", REPOSITORY, "configs/installer/config.txt", TEXT, MIT),

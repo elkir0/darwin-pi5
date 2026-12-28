@@ -56,6 +56,7 @@ class Request:
     size: int
     profile: str
     local_network: bool
+    second_screen: bool
     ipsw: Path | None
     media: Media | None  # parts given one by one: a lab, or another way to open them
     radio: Mapping[str, Path]
@@ -63,6 +64,8 @@ class Request:
     again: bool = False
     keep_parts: bool = False
     apple_checks: bool = True
+    opened: Path | None = None  # where the restore image is opened: WORK/opened of the command line
+    on_step: Callable[[str], None] | None = None  # told at the start of each step, by its name
 
 
 # ---- the kit ----
@@ -166,6 +169,17 @@ class State:
 
     def set(self, step: str, made_from: object, **more: object) -> None:
         self.steps[step] = {"from": digest(made_from), **more}
+        self._write()
+
+    def forget(self, *steps: str) -> None:
+        """Forget steps: what they made is not trusted to have been made for now's answers."""
+        if not any(step in self.steps for step in steps):
+            return
+        for step in steps:
+            self.steps.pop(step, None)
+        self._write()
+
+    def _write(self) -> None:
         part = self.path.with_name(self.path.name + ".part")
         part.write_text(json.dumps(self.steps, indent=2) + "\n", encoding="utf-8")
         part.replace(self.path)
@@ -208,6 +222,13 @@ def make(request: Request) -> Path:
             f"{request.out} exists already",
             hint="`verify` checks it, `write` writes it; give another --out to make one more",
         )
+
+    def enter(step: str) -> None:
+        """A step begins: who shows where the work is is told, then comes the line as before."""
+        if request.on_step is not None:
+            request.on_step(step)
+
+    enter("kit")
     say("== 1. the kit")
     check_kit(request.kit, manifest)
     need_free(request.out.parent, 26 * 10**9, "the disk image")
@@ -227,6 +248,7 @@ def make(request: Request) -> Path:
     macos = request.work / "macos.img"
     choices = None if "macos" in state.steps and macos.exists() else request.choices()
 
+    enter("restore")
     say("== 2. the restore image")
     if request.media is not None:
         media = request.media
@@ -235,8 +257,10 @@ def make(request: Request) -> Path:
     else:
         assert request.ipsw is not None
         medias.check_ipsw(request.ipsw)
-        media = medias.open_ipsw(request.kit, request.ipsw, request.work / "opened")
+        opened = request.opened if request.opened is not None else request.work / "opened"
+        media = medias.open_ipsw(request.kit, request.ipsw, opened)
 
+    enter("kernel")
     say("== 3. the kernel and the trust cache")
     kernel, cache = request.work / "kernel.prelinked", request.work / "trust.cache"
     made_from: list = [part_of_kit("kernel/", "guest/"), _of(media.collection)]
@@ -245,12 +269,14 @@ def make(request: Request) -> Path:
         _kernel(request.kit, manifest, media, kernel, cache)
         state.set("kernel", made_from)
 
+    enter("isc")
     say("== 4. the container iSC")
     isc = request.work / "isc.img"
     if not state.done("isc", rootfs.ISC_SIZE, isc):
         rootfs.make_isc(isc)
         state.set("isc", rootfs.ISC_SIZE)
 
+    enter("volumes")
     say("== 5. the volumes of macOS")
     launchd_list = request.work / LAUNCHD_LIST
     made_from = [part_of_kit("guest/", "configs/"), request.size]
@@ -281,6 +307,7 @@ def make(request: Request) -> Path:
             launchd_list=launchd_list.is_file(),
         )
 
+    enter("payloads")
     say("== 6. the payloads")
     from tools import launchdlist
 
@@ -290,7 +317,12 @@ def make(request: Request) -> Path:
     blobs = {launchdlist.BLOB: launchd_list} if launchd_list.is_file() else {}
     for profile in PROFILES.values():
         path = request.work / profile.payload
-        line = kernels.boot_line(profile, local_network=request.local_network, split=split)
+        line = kernels.boot_line(
+            profile,
+            local_network=request.local_network,
+            second_screen=request.second_screen,
+            split=split,
+        )
         kernels.make_payload(
             path,
             kernel=kernel,
@@ -309,11 +341,13 @@ def make(request: Request) -> Path:
             f"   {profile.payload}: {kind}{human(path.stat().st_size)}, "
             f"a boot line of {len(line.line)} bytes{beside}"
         )
+    enter("disk")
     say("== 7. the disk")
     record = {
         "kit": {"version": manifest["version"], "commit": manifest["source"]["commit"]},
         "macos": manifest["macos"],
         "network": "local" if request.local_network else "web",
+        "second_screen": request.second_screen,
         "radio_firmware": sorted(request.radio),
     }
     files = boot_files(request.kit, payloads, profile=request.profile, disk=disk, record=record)

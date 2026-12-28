@@ -154,6 +154,17 @@ extern "C" {
 #define DTV_BT_HCI_EVENT_COMPLETE 0x0eu
 #define DTV_BT_HCI_EVENT_STATUS 0x0fu
 #define DTV_BT_HCI_EVENT_HARDWARE_ERROR 0x10u
+#define DTV_BT_HCI_EVENT_LE_META 0x3eu
+
+/* ---- LE Create Connection Cancel and the two events around it (Core Vol 4 Part E §7.7.65 and
+ * §7.8.13): the chip's answer to a cancel macOS never sent is kept from it (dtv_bt.c
+ * cancel_answer_locked). */
+#define DTV_BT_HCI_LE_CREATE_CONNECTION_CANCEL 0x200eu
+#define DTV_BT_HCI_LE_CONNECTION_COMPLETE 0x01u /* subevents of the LE meta event */
+#define DTV_BT_HCI_LE_ENHANCED_CONNECTION_COMPLETE 0x0au
+/* How a cancelled attempt ends (Core Vol 1 Part F §2.2: Unknown Connection Identifier). */
+#define DTV_BT_HCI_STATUS_UNKNOWN_CONNECTION 0x02u
+
 #define DTV_BT_CHIP_FOR_BLUETOOL                                                                   \
 	0x5cu /* M/bluetooth_cyw43455.cpp: what BlueTool takes as "nothing to update" */
 
@@ -290,6 +301,10 @@ struct dtv_bt_stats {
 	/* the port opened and closed in the middle of a packet */
 	uint32_t rx_stale;    /* bytes the chip had left to send to a client that was gone */
 	uint32_t tx_finished; /* bytes sent after a close, to end the packet the chip had begun */
+	/* LE Create Connection Cancel: the chip's reply to a cancel the client did not send, and
+	 * the failed connection after it, are kept from the client (cancel_answer_locked) */
+	uint32_t le_cancels;	  /* the cancels the client sent to the chip */
+	uint32_t unasked_answers; /* of those replies and connections, the ones kept */
 };
 
 /* What the bring-up read of the firmware, for properties (M/upload_cyw43455_firmware). */
@@ -367,6 +382,10 @@ struct dtv_bt {
 	bool sent_fresh;
 	uint16_t sent_opcode;
 	struct dtv_bt_h4 sent_h4;
+	/* LE Create Connection Cancel: the cancels of the client's not yet answered, and the
+	 * failed connection that may follow a reply kept from it (cancel_answer_locked) */
+	uint32_t open_cancels;
+	bool completion_due;
 	/*
 	 * The guard (command_whole_locked): the head of a command waits here until its opcode is
 	 * known, and goes on to the ring or is dropped with its parameters; what the driver answers

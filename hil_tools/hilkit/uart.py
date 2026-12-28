@@ -165,6 +165,16 @@ _SHOWN = {"\r": r"\r", "\n": r"\n", "\t": r"\t"}
 _TYPED = re.compile(r"^\[[0-9:.]+\] >> sent \+[\d. ]+ +\d+ bytes")
 
 
+# The kernels before 27/12/2026 say what the 1st, 10th, 100th... report of a USB keyboard
+# holds: it is what is being typed, a password maybe. The bench never keeps it.
+_KEYS = re.compile(r"(\breport \d+, \d+ bytes:).*")
+
+
+def without_keys(text: str) -> str:
+    """The line without the bytes of a keyboard's report."""
+    return _KEYS.sub(r"\1 (not kept)", text)
+
+
 def is_uart_line(line: str) -> bool:
     """False for the line of a text the bench typed: a wait reads what the DUT said."""
     return _TYPED.match(line) is None
@@ -259,7 +269,7 @@ class Tap:
                 rel = float(head)
             except ValueError:
                 rel, text = -1.0, raw  # ssh diagnostics
-            yield recv_t, rel, text
+            yield recv_t, rel, without_keys(text)
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:

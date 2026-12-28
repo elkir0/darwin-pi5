@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Beta 01, the first version to download
+
+- **Added:** the installer's kit is given, made in the public checkout (`docs/install.md`). The whole way was gone once as a stranger goes it: Apple's restore image taken from Apple (25.6 GB, stopped on purpose and gone on with), opened and checked, and a disk of 58.7 GB made in 137 s, right for our reading and for Apple's `fsck`.
+- **Added:** **darwin-pi5 Installer, an application for the Mac** (`tools/window`): the drive, the account, the language and the options chosen in a window, in English or French. Its engine is the command line's own code (`tools/installer/service.py`), its Python is inside. macOS asks for the administrator's password itself (`authopen`): the application never sees it. A whole installation into a file was made through its engine in 124 s; then it wrote a USB SSD, and a Pi 5 started from it (`m27-ssd-12`).
+- **Added:** the kit has Mesa's notices, from the files that are compiled (`scripts/mesa-notices.py`).
+- **Added:** `image --second-screen`, for who has two monitors: the driver of the other HDMI port was in no disk of the installer.
+- **Fixed:** a USB disk next to a keyboard on one of the Pi's two USB controllers was found, lost and never found again: no start (`dtv_xhci.c`, patch 0253). On the board: `m27-ssd-12`.
+- **Fixed:** the picture behind the login window was green: a threadgroup buffer that a kernel no longer touches needs no length (`tools/gpu/air/air_metal.c`, `tests/test_air_threadgroup_unused.py`). On the board: `m27-ssd-12`.
+- **Fixed:** the login window of a new disk's first start showed California's hour: the installer writes the time zone's link itself, `firstboot.sh` came too late for it (`tools/installer/rootfs.py`).
+- **Fixed:** a disk made from a downloaded kit or application never ran its first start's script: no time server, no name, no time zone, no service at rest. macOS marks each file of a download, `copyfile(3)` carries the mark over, and launchd refuses a job whose file has it (`tools/installer/filetree.py`, `tests/test_installer_filetree.py`; found by `m27-ssd-12`).
+- **Fixed:** another disk that was ejected during an installation stopped it (`KeyError: 'PhysicalStores'`, `tools/installer/diskimage.py`).
+- **Added:** "About This Mac" shows the board: a type of ours whose tag is the machine's model, with a drawing of our own (`tools/board-types`), as Pectin does. On the board: `m27-ssd-12`.
+- **Fixed:** the chip's answer to a Bluetooth cancel that macOS never sent, and the failed connection after it, are kept from macOS: `bluetoothd` restarted on them, and could lose the pairing it was saving (`dtv_bt.c`, after Pectin's `a1ce291`). Tried without the board so far.
+- **Fixed:** WPA2's message 2 repeats the RSN element that the chip's firmware really sent, read back from it, when it is ours but for the capabilities: some routers refuse another one, and the user reads "wrong password" (`station_confirm_rsn()`, after Pectin's `dbb7979`). Tried without the board so far.
+- **Fixed:** the SDIO host's command and data lines are reset after a command or a transfer that failed, as Project Malum does; the next command could find them busy. Tried without the board so far.
+- **Changed:** the keyboard that the installer offers goes with the language.
+- **Changed:** the bench's console recorder never keeps what a keyboard types (`hil_tools/hilkit/uart.py`): the kernels before patch 0252 say some of it.
+
 ### Scrolling, WPA3, and the icons of System Settings (2026-12-27)
 
 - **Added:** WPA3 networks, by the Wi-Fi chip's own firmware (`dtvwifi_sae`, `kexts/README.md`): macOS is told that the card has SAE, and gives it the password. When it fails twice under a name that WPA2 has too, WPA2 has its place back. **On the board a network of WPA3 alone was joined from macOS's own list at the first try, in 0.6 s** (`m27-ssd-08`).
