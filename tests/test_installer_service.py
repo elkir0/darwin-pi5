@@ -489,7 +489,8 @@ def test_drives_says_why_each_one_may_not_be_written(
         drives_now = window.ask(id=1, do="drives")["result"]["drives"]
         small = window.ask(id=2, do="drives", needed=10**13)["result"]["drives"]
     by_device = {drive["device"]: drive for drive in drives_now}
-    assert by_device["disk0"]["refused"] == {"key": "system", "text": "macOS runs from it"}
+    refused = by_device["disk0"]["refused"]
+    assert refused["key"] == "system" and refused["text"].startswith("macOS runs from it")
     drive = by_device["disk4"]
     assert (drive["name"], drive["bus"], drive["volumes"], drive["size"]) == (
         "Good Drive",
@@ -1360,7 +1361,7 @@ def test_every_refusal_of_a_drive_has_its_word(monkeypatch: pytest.MonkeyPatch) 
     listed = drives.list_drives(fake.FakeDiskutil(64 * 10**9))
     (good, system) = sorted(listed, key=lambda drive: drive.device)[1], listed[0]
     assert good.refused == "" and good.why == ""
-    assert (system.refused, system.why) == ("macOS runs from it", "system")
+    assert system.refused.startswith("macOS runs from it") and system.why == "system"
     with pytest.raises(InstallError) as refused:
         drives.choose("disk99", listed)
     assert (refused.value.key, str(refused.value)) == ("not-a-drive", "no drive is called disk99")

@@ -2338,6 +2338,17 @@ history; it is how the next agent knows what was already tried.
   `tests/test_air_returned_pointers.py`, `tests/test_metal_coreimage.py`), and a refused compute pipeline is printed. At least 24 of CoreImage's kernels were refused so; none is now.
   Not explained: on the board the symbols of several layers (`gear.badge`) were right before. **Open beside it:** RenderBox samples texels of new textures that nothing wrote,
   which may leave a dark band in an icon; 11 of CoreImage's filters differ from a Mac's (softpipe); `CIDepthBlurEffect` crashes on our device.
+- **Q191 — why are some of Spotlight's icons coloured noise, or missing?** Open (`m27-ssd-14`, modules `u98` and `u100`).
+  The Calculator's is noise in the icon's own shape, black, white and saturated, another one at each start; those of
+  System Settings' panes are nearly empty, their small badge right. The Calendar's, which its application draws, is right, and
+  so are all of them in the Finder and the Dock. It looks like memory that nothing wrote, read as `RGBA16Float`. Not the
+  heaps: `-makeAliasable` was mended on the way, no texture is refused any more, and the icon stayed. To look at next: when the
+  copy of a no-copy buffer or of a surface is taken, against when the program draws the picture into it (`rw_pages_hash`,
+  `-dtvCallerBytesModified`), and whether its deallocator is called too soon.
+- **Q192 — why does the everyday profile keep the Wi-Fi off?** Open (`m27-ssd-14`). Twice out of twice
+  `networksetup` says `Off (forced)` and « all AirPort network services are disabled », and macOS disables the interface at the
+  start; the same disk in the strict profile joins by itself. The two command lines differ by `dtvapplesec=255`,
+  `dtvsbcheck=1` and `ipc_control_port_options=0`.
 
 ## Bluetooth on the macOS 27 route (2026-12-24)
 

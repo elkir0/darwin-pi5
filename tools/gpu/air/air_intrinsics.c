@@ -267,6 +267,75 @@ mad_saturated(nir_builder *b, nir_def *x, nir_def *y, nir_def *z, bool is_signed
    return nir_bcsel(b, fits, sum_lo, end);
 }
 
+/* Metal's pow(x, y), which exp2(log2(x) * y) is not: on the V3D that is nir_fpow, and it is NaN for
+ * every x < 0 and for x = 0 with y = 0, where Apple's GPUs answer pow(-2, 2) = 4, pow(-2, 3) = -8,
+ * pow(x, 0) = 1 and pow(1, NaN) = 1, in safe math as in fast (an M1 for Project Malum 430923f9, an
+ * M4 for tests/test_air_values.py). powr is pow with x >= 0 promised and stays what nir_fpow
+ * computes.
+ *
+ * So: the power of |x| with the sign of x put back for an odd whole y -- for x = -0 that is what
+ * tells -inf from +inf and -0 from +0 -- and NaN for an x < 0 and a y that is not whole, where a
+ * -0 still answers like a 0, as exp2(log2(0) * y) does. y = 0 answers 1 whatever x is, and x = 1
+ * answers 1 whatever y is.
+ *
+ * A constant exponent that is not whole, a gamma curve, is left as nir_fpow and costs what it did.
+ * After Project Malum 430923f9 (MIT).
+ */
+static nir_def *
+air_pow(nir_builder *b, nir_def *x, nir_def *y)
+{
+   /* a constant exponent that is not whole, in any lane: the plain power, NaN for x < 0 */
+   const nir_src ys = nir_src_for_ssa(y);
+   bool fraction = nir_src_is_const(ys);
+   for (unsigned i = 0; fraction && i < y->num_components; i++) {
+      const double v = nir_src_comp_as_float(ys, i);
+      fraction = v != trunc(v);
+   }
+   if (fraction)
+      return nir_fpow(b, x, y);
+
+   const unsigned bits = x->bit_size;
+   nir_def *size = nir_fpow(b, nir_fabs(b, x), y);
+   nir_def *is_whole = nir_feq(b, nir_ftrunc(b, y), y);
+   nir_def *odd = nir_feq_imm(b, nir_ffract(b, nir_fmul_imm(b, y, 0.5)), 0.5);
+   /* x's sign bit is x < 0 for every x but -0, whose sign is the point of a whole odd y; a y
+    * that is not whole takes a -0 for the 0 it answers like, so there x < 0 itself */
+   nir_def *sign = nir_ilt(b, nir_i2iN(b, x, 32), nir_imm_int(b, 0));
+   nir_def *negative = nir_flt_imm(b, x, 0.0);
+   nir_def *signed_size = nir_bcsel(b, sign, nir_bcsel(b, odd, nir_fneg(b, size), size), size);
+   /* The NaN of an x < 0 and a y that is not whole is log2(x), and is not written as a constant:
+    * the config specialiser refuses a walk whose instructions read a known NaN
+    * (air_specialize.c), and with one here QuartzCore's generic shader took the slow way for
+    * every configuration that reaches a pow. For an x >= 0 log2(x) is a number, so where x is
+    * known and not negative the walk goes on as it did. */
+   nir_def *d = nir_bcsel(b, is_whole, signed_size, nir_bcsel(b, negative, nir_flog2(b, x), size));
+   nir_def *one = nir_imm_floatN_t(b, 1.0, bits);
+   d = nir_bcsel(b, nir_feq_imm(b, x, 1.0), one, d);
+   return nir_bcsel(b, nir_feq_imm(b, y, 0.0), one, d);
+}
+
+/* A float or a half made a char, uchar, short or ushort: towards zero, a value outside the
+ * type held to its end, and 0 for a NaN, as Metal defines the conversion (an M1 for Project
+ * Malum 69c31eeb, an M4 for tests/test_air_values.py). NIR's conversions are 32 bits wide,
+ * and whatever reads their low 8 or 16 keeps the low bits: char(128.0) came out -128. So the
+ * value is held to the type's range in floating point first, at 32 bits, as a half cannot
+ * hold 32767 or 65535. (air_to_nir.c has the same helper for the plain fptosi and fptoui
+ * casts.) After Project Malum 69c31eeb (MIT).
+ */
+static nir_def *
+air_narrow_float(nir_builder *b, nir_def *x, unsigned bits, bool is_signed)
+{
+   uint32_t was = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *v = nir_f2f32(b, x);
+   v = nir_bcsel(b, nir_feq(b, v, v), v, nir_imm_float(b, 0.0));
+   const float lo = is_signed ? -(float)(1u << (bits - 1)) : 0.0f;
+   const float hi = (float)((1u << (is_signed ? bits - 1 : bits)) - 1);
+   v = nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, lo)), nir_imm_float(b, hi));
+   b->fp_math_ctrl = was;
+   return is_signed ? nir_i2iN(b, nir_f2i32(b, v), bits) : nir_u2uN(b, nir_f2u32(b, v), bits);
+}
+
 /* -- the families ------------------------------------------------------- */
 
 static bool
@@ -357,9 +426,18 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    nir_def *r = NULL;
    *handled = true;
 
-   /* fast math is what every one of these means: Metal's "fast" library */
+   /* Fast math is what every one of these means when the module says so. Metal's compiler puts
+    * its fast-math flags on a call in its fast and relaxed modes and none in safe mode
+    * (-fno-fast-math), where a call has to keep NaNs, infinities and signed zeros as the plain
+    * arithmetic beside it does (air_to_nir.c). Lowered with all of NIR's simplifications, x * 0
+    * was 0 and x - x was 0 whatever x was, min and clamp lost their NaNs, and mix(x, y, 0) was
+    * x even for an infinite x. Conversions and the pack family carry no flags in any mode and
+    * are lowered as they were. (0xff: the call record's AIR_FMF_* are its low eight bits.) After
+    * Project Malum 54ae145d (MIT).
+    */
+   bool exact = !(in->flags & 0xffu) && strcmp(op, "convert") && strcmp(op, "pack");
    uint32_t was_exact = c->b.fp_math_ctrl;
-   c->b.fp_math_ctrl = 0;
+   c->b.fp_math_ctrl = exact ? nir_fp_no_fast_math : nir_fp_fast_math;
 
    if (!strcmp(op, "fast_fabs") || !strcmp(op, "fabs")) {
       r = nir_fabs(&c->b, a[0]);
@@ -603,9 +681,13 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_flog2(&c->b, a[0]);
    } else if (!strcmp(op, "fast_log10") || !strcmp(op, "log10")) {
       r = nir_fmul_imm(&c->b, nir_flog2(&c->b, a[0]), 0.30102999566398120); /* 1/log2(10) */
-   } else if (!strcmp(op, "fast_pow") || !strcmp(op, "pow") ||
-              !strcmp(op, "fast_powr") || !strcmp(op, "powr")) {
-      /* powr is pow with x >= 0 promised, which is what nir_fpow computes */
+   } else if (!strcmp(op, "fast_pow") || !strcmp(op, "pow")) {
+      /* Metal's pow, which is not exp2(log2(x) * y) for a negative x or a zero exponent (air_pow).
+       * Apple's fast math mode does not define fast pow for a negative base -- an M4 answered
+       * pow(-1.5, 2) with 2.25 in one run and NaN in another -- and this gives pow's answer. */
+      r = air_pow(&c->b, a[0], a[1]);
+   } else if (!strcmp(op, "fast_powr") || !strcmp(op, "powr")) {
+      /* powr is pow with x >= 0 promised, which is what nir_fpow computes: NaN there too */
       r = nir_fpow(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "fast_fmod") || !strcmp(op, "fmod") ||
               !strcmp(op, "fast_mod") || !strcmp(op, "mod")) {
@@ -646,9 +728,19 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
    } else if (!strcmp(op, "sign")) {
       r = nir_isign(&c->b, a[0]);   /* the float case is above */
    } else if (!strcmp(op, "mix")) {
-      /* mix(x, y, a) = x + a * (y - x), and that is what Metal defines */
-      r = nir_fadd(&c->b, a[0],
-                   nir_fmul(&c->b, a[2], nir_fsub(&c->b, a[1], a[0])));
+      /* mix(x, y, a) = x + (y - x) * a, and that is what Metal defines. Without fast-math
+       * flags (safe math) it is built as the one fused multiply-add that formula is on Apple's
+       * GPU, which keeps the NaN an infinite x gives at a = 0, where NIR's flrp would answer x.
+       * Neither softpipe nor the V3D has a fused one here and every ffma is split into its
+       * multiply and add (lp_split_ffma), so what runs is the formula with its three roundings:
+       * mix(inf, 1, 0) is NaN as on Apple, and mix(1e8, 0.1, 1) is 0 where Apple's one rounding
+       * gives 0.1. With the flags it stays the three operations NIR may then contract or turn
+       * into flrp, as before. After Project Malum 54ae145d (MIT). */
+      if (exact)
+         r = nir_ffma(&c->b, nir_fsub(&c->b, a[1], a[0]), a[2], a[0]);
+      else
+         r = nir_fadd(&c->b, a[0],
+                      nir_fmul(&c->b, a[2], nir_fsub(&c->b, a[1], a[0])));
    } else if (!strcmp(op, "dot")) {
       r = nir_fdot(&c->b, a[0], a[1]);
    } else if (!strcmp(op, "fast_fmin") || !strcmp(op, "fmin") || !strcmp(op, "min")) {
@@ -866,7 +958,7 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
        */
       r = nir_b2iN(&c->b, nir_ine_imm(&c->b, a[0], 0),
                    air_nir_bit_size(c, in->base.type));
-   } else if (!strcmp(op, "unpack") && n->num >= 2 &&
+   } else if (!strcmp(op, "unpack") && n->num == 3 &&
               !strcmp(n->part[1], "unorm4x8")) {
       /* four unsigned bytes of a word, each divided by 255. Component 0 is the
        * LOW byte, which is both GLSL's unpackUnorm4x8 and Metal's
@@ -878,7 +970,19 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
       r = nir_unpack_unorm_4x8(&c->b, a[0]);
       if (air_nir_bit_size(c, in->base.type) == 16)
          r = nir_f2f16(&c->b, r);
-   } else if (!strcmp(op, "unpack") && n->num >= 2 &&
+   } else if (!strcmp(op, "unpack") && n->num == 4 &&
+              !strcmp(n->part[1], "unorm4x8") && !strcmp(n->part[2], "srgb")) {
+      /* unpack_unorm4x8_srgb_to_float and _to_half (metal_pack): red, green and blue through
+       * the sRGB curve, alpha linear. The name matched the linear one above before, silently:
+       * byte 6 came out 0.0235 where the curve says 0.0017. Computed at 32 bits and rounded
+       * once: the M4's half form is the float one rounded to a half (tests/test_air_values.py).
+       * After Project Malum 8011f6c (MIT). */
+      nir_def *linear = nir_unpack_unorm_4x8(&c->b, a[0]);
+      nir_def *curved = nir_format_srgb_to_linear(&c->b, linear);
+      r = nir_vector_insert_imm(&c->b, curved, nir_channel(&c->b, linear, 3), 3);
+      if (air_nir_bit_size(c, in->base.type) == 16)
+         r = nir_f2f16(&c->b, r);
+   } else if (!strcmp(op, "unpack") && n->num == 3 &&
               (!strcmp(n->part[1], "unorm2x16") || !strcmp(n->part[1], "snorm2x16") ||
                !strcmp(n->part[1], "snorm4x8"))) {
       /* the other unpacks Metal has, component 0 the low field as above (VideoToolbox's
@@ -923,7 +1027,20 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
             nir_fmul_imm(&c->b, nir_channel(&c->b, f, i), (1u << width[i]) - 1)));
          r = nir_ior(&c->b, r, nir_ishl_imm(&c->b, q, shift[i]));
       }
-   } else if (!strcmp(op, "pack") && n->num >= 2 &&
+   } else if (!strcmp(op, "pack") && n->num == 4 &&
+              !strcmp(n->part[1], "unorm4x8") && !strcmp(n->part[2], "srgb")) {
+      /* pack_float_to_srgb_unorm4x8 and pack_half_to_srgb_unorm4x8 (metal_pack): red, green and
+       * blue through the sRGB curve, each clamped to [0, 1] first, and alpha linear. These are the
+       * only two sRGB names in that header, with the two unpacks above, and each is lowered here;
+       * a pack or unpack name with another third part is refused by the caller. Apple's hardware
+       * rounds the linear value to 12 bits before the curve, which puts it one byte below or above
+       * the curve's own nearest byte in 11 of 1553 inputs (tests/test_air_values.py). After Project
+       * Malum 8011f6c (MIT). */
+      nir_def *f = nir_fsat(&c->b, nir_f2f32(&c->b, a[0]));
+      nir_def *curved = nir_format_linear_to_srgb(&c->b, f);
+      nir_def *rgba = nir_vector_insert_imm(&c->b, curved, nir_channel(&c->b, f, 3), 3);
+      r = nir_pack_unorm_4x8(&c->b, rgba);
+   } else if (!strcmp(op, "pack") && n->num == 3 &&
               (!strcmp(n->part[1], "unorm2x16") || !strcmp(n->part[1], "unorm4x8") ||
                !strcmp(n->part[1], "snorm2x16") || !strcmp(n->part[1], "snorm4x8"))) {
       /* Metal's pack_float_to_*: GLSL's packUnorm2x16 and friends, component 0 low */
@@ -981,6 +1098,10 @@ math_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n, 
          r = nir_f2fN(&c->b, x, bits);
       else if (dst_float)
          r = src_signed ? nir_i2fN(&c->b, x, bits) : nir_u2fN(&c->b, x, bits);
+      else if (src_float && (bits == 8 || bits == 16))
+         /* a char, uchar, short or ushort saturates, and a NaN is 0 (air_narrow_float); to 32
+          * bits the conversion is the plain one */
+         r = air_narrow_float(&c->b, x, bits, n->part[1][0] == 's');
       else if (src_float)
          r = n->part[1][0] == 's' ? nir_f2iN(&c->b, x, bits) : nir_f2uN(&c->b, x, bits);
       else

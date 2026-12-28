@@ -1,5 +1,7 @@
 # darwin-pi5 status
 
+**2026-12-28, evening: the bench is worked without hands, a core is free again, and disk images open** (`m27-ssd-14`; kernel `w117`, prelink `g1-sb84`, module `u100`; the kernel and the drivers of Beta 02). A keyboard and a pointer come over the serial line (patch 0255, for the bench only), and with them the cause of the core that was busy for half an hour after each Wi-Fi join was found in our own kernel: two file systems had a huge number (patch 0256). FAT and exFAT volumes mount, and `.dmg` files open. Not solved: some of Spotlight's icons are noise or missing (Q191), and the everyday profile keeps the Wi-Fi off (Q192).
+
 **2026-12-27, afternoon: WPA3, scrolling and the icons, on the same disk** (`m27-ssd-07`, `-08`; kernel `w112`, prelink `g1-sb76`, updates `u96` and `u97`). A network of WPA3 alone is joined from macOS's own list at the first try, the chip's firmware doing SAE. System Settings and the Finder died at the first live scroll, for the published kernel refuses AppKit a work interval that Apple's kernel gives: mended (patch 0251), as are the icons of System Settings that had no symbol. Seven system calls of macOS 27 are there (patch 0250): with the work intervals, 77 answers of 79 are a Mac's, the two others on purpose. The disk was updated by its start files alone, the board installing the rest by itself. One board. Not done: a restart on WPA3, `dtvwifi_sae=2`, an update without carrying the disk to a Mac.
 
 **2026-12-27, day: a Raspberry Pi 5 started macOS by itself from a disk of the installer**, a USB SSD, with no network cable: a French desktop 1 min 45 s after the power, the services that rest at rest from the second start, **the Wi-Fi joined from macOS's own menu** (WPA2, 5 GHz) and joined again by itself after a restart, Safari on the web (`m27-ssd-01` to `m27-ssd-06`; kernel `w109`, prelink `g1-sb72`, strict profile, `dtvwifi=2`). On the way: a comment of 98 characters in `config.txt` kept the first disk from starting; a USB disk that was unplugged and came back was written on, which damaged its file system (patch 0249: it now stays away until the next start); a network that is sent as WPA2 and as WPA3 is joined as WPA2. One board, one morning. Not done: a network of WPA3 alone, a whole run of the installer from a restore image, a board with more than 4 GB.
@@ -171,7 +173,7 @@ What does not work yet above the devices:
   application opens in 1 to 2.5 s when it is in memory, 3.5 to 4.5 s from the disk, Safari in 2 and 7 to 10
   (`m27-hw-233`, `-234`). The first start with a new Metal module spends tens of seconds compiling shaders.
 - **Installing it:** a kit (`make installer`) makes a whole disk from Apple's restore image, and such a disk starts a Pi 5 by itself, up to the
-  login window (`m27-ssd-11`). An application with a window does the same (`tools/window`): it wrote a USB SSD, and the Pi 5 started from it (`m27-ssd-12`).
+  login window (`m27-ssd-11`). An application with a window does the same (`tools/window`): it wrote a USB SSD, and the Pi 5 started from it (`m27-ssd-12`); the one of the release page too, with its first start's settings (`m27-ssd-13`).
 - **Time:** three hours of applications and Safari with WebGL held (`m27-hw-97`, then 3 h 10 of the `daily` profile when
   it was read, still running, `m27-hw-122`), never a whole night.
 

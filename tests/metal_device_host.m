@@ -11,6 +11,9 @@
  *   metal_device_host FILE.metallib memory     the device's memory answers
  *   metal_device_host FILE.metallib pipeline   what a pipeline's creation hands the library
  *   metal_device_host FILE.metallib surfaces   when a surface's use count moves
+ *   metal_device_host FILE.metallib compute    a compute pipeline is made and no draw waits
+ *   metal_device_host FILE.metallib sampler    a sampler's border colour reaches the library
+ *   metal_device_host FILE.metallib heap       a heap gives again what was made aliasable
  *
  * TEST_BOOT_ARGS stands for kern.bootargs and TEST_MEMSIZE for hw.memsize (bytes), both read
  * through the interposed sysctlbyname; TEST_AIR_LIBRARY names the compiler library.
@@ -77,8 +80,52 @@ watched_render_create(struct rwa_device *device, const void *vertex_bitcode, siz
 				  why_size);
 }
 
+/*
+ * A compute pipeline that is being made, stopped in the library until the test has used the
+ * context from another thread -- or for two seconds, if it could not.
+ */
+static dispatch_semaphore_t compute_inside, compute_go;
+static bool compute_gate, compute_gave_up;
+static struct rwa_compute *(*real_compute_create)(struct rwa_device *, const void *, size_t,
+						  const char *, struct rwa_compute_info *, char *,
+						  size_t);
+
+static struct rwa_compute *watched_compute_create(struct rwa_device *mesa_device,
+						  const void *bitcode, size_t size,
+						  const char *entry, struct rwa_compute_info *info,
+						  char *why, size_t why_size)
+{
+	if (compute_gate) {
+		dispatch_semaphore_signal(compute_inside);
+		compute_gave_up = dispatch_semaphore_wait(
+				      compute_go, dispatch_time(DISPATCH_TIME_NOW,
+								2 * NSEC_PER_SEC)) != 0;
+	}
+	return real_compute_create(mesa_device, bitcode, size, entry, info, why, why_size);
+}
+
+static struct rwa_sampler_state captured_sampler;
+static struct rwa_sampler *(*real_sampler_create)(struct rwa_device *,
+						  const struct rwa_sampler_state *, char *, size_t);
+
+static struct rwa_sampler *watched_sampler_create(struct rwa_device *mesa_device,
+						  const struct rwa_sampler_state *state, char *why,
+						  size_t why_size)
+{
+	captured_sampler = *state;
+	return real_sampler_create(mesa_device, state, why, why_size);
+}
+
 static void *test_dlsym(void *handle, const char *name)
 {
+	if (strcmp(name, "rwa_sampler_create") == 0) {
+		*(void **)&real_sampler_create = dlsym(handle, name);
+		return real_sampler_create != NULL ? (void *)watched_sampler_create : NULL;
+	}
+	if (strcmp(name, "rwa_compute_create") == 0) {
+		*(void **)&real_compute_create = dlsym(handle, name);
+		return real_compute_create != NULL ? (void *)watched_compute_create : NULL;
+	}
 	if (strcmp(name, "rwa_render_create") == 0) {
 		*(void **)&real_render_create = dlsym(handle, name);
 		return real_render_create != NULL ? (void *)watched_render_create : NULL;
@@ -462,6 +509,137 @@ static void check_surfaces(void)
 	CFRelease(u);
 }
 
+/* ---- a compute pipeline is made while another thread uses the context ------------- */
+
+static void check_compute(id<MTLLibrary> library)
+{
+	MTLTextureDescriptor *shape =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+							       width:8
+							      height:8
+							   mipmapped:NO];
+	id<MTLTexture> texture = [[device newTextureWithDescriptor:shape] autorelease];
+	uint8_t wrote[8 * 8 * 4], read[8 * 8 * 4] = {0};
+	dispatch_group_t group = dispatch_group_create();
+	__block id<MTLComputePipelineState> made = nil;
+
+	memset(wrote, 0x5a, sizeof(wrote));
+	compute_inside = dispatch_semaphore_create(0);
+	compute_go = dispatch_semaphore_create(0);
+	compute_gate = true;
+	dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+	  made = kernel(library, @"look");
+	});
+	check(dispatch_semaphore_wait(compute_inside,
+				      dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) == 0,
+	      "the pipeline is being made on another thread");
+	/* what a draw of this thread would do: both go through the library's one context */
+	[texture replaceRegion:MTLRegionMake2D(0, 0, 8, 8)
+		   mipmapLevel:0
+		     withBytes:wrote
+		   bytesPerRow:8 * 4];
+	[texture getBytes:read
+	      bytesPerRow:8 * 4
+	       fromRegion:MTLRegionMake2D(0, 0, 8, 8)
+	      mipmapLevel:0];
+	dispatch_semaphore_signal(compute_go);
+	dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+	compute_gate = false;
+	check(!compute_gave_up, "the context was free while the pipeline was being made");
+	check(memcmp(wrote, read, sizeof(wrote)) == 0, "and what was done with it is right");
+	check(made != nil && made.maxTotalThreadsPerThreadgroup > 0, "the pipeline is made");
+	dispatch_release(group);
+	dispatch_release(compute_inside);
+	dispatch_release(compute_go);
+}
+
+static void check_sampler(void)
+{
+	static const MTLSamplerBorderColor colours[] = {MTLSamplerBorderColorTransparentBlack,
+							MTLSamplerBorderColorOpaqueBlack,
+							MTLSamplerBorderColorOpaqueWhite};
+
+	for (unsigned i = 0; i < 3; i++) {
+		MTLSamplerDescriptor *shape = [[[MTLSamplerDescriptor alloc] init] autorelease];
+
+		shape.sAddressMode = shape.tAddressMode = MTLSamplerAddressModeClampToBorderColor;
+		shape.borderColor = colours[i];
+		id<MTLSamplerState> made =
+		    [[device newSamplerStateWithDescriptor:shape] autorelease];
+		check(made != nil && captured_sampler.border_color == i &&
+			  captured_sampler.address[0] == 5,
+		      "a sampler's border colour is told to the library");
+	}
+}
+
+/*
+ * What a heap has left, asked step by step as of a Mac (an M-series Mac, macOS 27.0.1, answers
+ * every one of these the same way): -makeAliasable gives a resource's space back at once and
+ * once only, and the next resource there is another one, with its own memory.
+ */
+static void check_heap(void)
+{
+	MTLTextureDescriptor *shape =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+							       width:64
+							      height:64
+							   mipmapped:NO];
+	MTLSizeAndAlign one = [device heapTextureSizeAndAlignWithDescriptor:shape];
+	MTLHeapDescriptor *plan = [[[MTLHeapDescriptor alloc] init] autorelease];
+	static uint32_t red[64 * 64], blue[64 * 64], read[64 * 64];
+	MTLRegion all = MTLRegionMake2D(0, 0, 64, 64);
+
+	plan.size = one.size;
+	id<MTLHeap> heap = [device newHeapWithDescriptor:plan];
+	NSUInteger size = heap.size;
+	id<MTLTexture> first = [heap newTextureWithDescriptor:shape];
+
+	check(first != nil && heap.usedSize == one.size && !first.isAliasable,
+	      "a texture takes its space of the heap");
+	check([heap newTextureWithDescriptor:shape] == nil, "a second one does not fit beside it");
+	for (unsigned i = 0; i < 64 * 64; i++) {
+		red[i] = 0xffff0000u;
+		blue[i] = 0xff0000ffu;
+	}
+	[first replaceRegion:all mipmapLevel:0 withBytes:red bytesPerRow:256];
+	[first makeAliasable];
+	check(first.isAliasable && heap.usedSize == 0 &&
+		  [heap maxAvailableSizeWithAlignment:256] == size,
+	      "made aliasable, it gives the space back at once");
+	id<MTLTexture> second = [heap newTextureWithDescriptor:shape];
+	check(second != nil && second != first && heap.usedSize == one.size,
+	      "and the next texture has it");
+	[second replaceRegion:all mipmapLevel:0 withBytes:blue bytesPerRow:256];
+	[first getBytes:read bytesPerRow:256 fromRegion:all mipmapLevel:0];
+	check(memcmp(read, red, sizeof(red)) == 0, "the first one's memory is still its own");
+	[first makeAliasable];
+	check(heap.usedSize == one.size, "asked twice, it is given back once");
+	[first release];
+	check(heap.usedSize == one.size, "and not again when the texture is gone");
+	[second release];
+	check(heap.usedSize == 0 && [heap maxAvailableSizeWithAlignment:256] == size,
+	      "a texture that was not made aliasable gives it back when it is gone");
+
+	id<MTLBuffer> buffer = [heap newBufferWithLength:4096 options:0];
+	check(buffer != nil && heap.usedSize == 4096 && !buffer.isAliasable,
+	      "a buffer takes its space of the heap");
+	[buffer makeAliasable];
+	check(buffer.isAliasable && heap.usedSize == 0, "a buffer gives it back at once too");
+	[buffer release];
+	check(heap.usedSize == 0 && [heap maxAvailableSizeWithAlignment:256] == size,
+	      "and once only");
+	[heap release];
+
+	id<MTLTexture> ordinary = [device newTextureWithDescriptor:shape];
+	id<MTLBuffer> plain = [device newBufferWithLength:4096 options:0];
+	[ordinary makeAliasable];
+	[plain makeAliasable];
+	check(!ordinary.isAliasable && !plain.isAliasable,
+	      "what no heap made is never aliasable");
+	[ordinary release];
+	[plain release];
+}
+
 int main(int argc, char **argv)
 {
 	static const char *const services[] = {
@@ -517,6 +695,12 @@ int main(int argc, char **argv)
 			check_pipeline(library);
 		} else if (strcmp(argv[2], "surfaces") == 0) {
 			check_surfaces();
+		} else if (strcmp(argv[2], "compute") == 0) {
+			check_compute(library);
+		} else if (strcmp(argv[2], "sampler") == 0) {
+			check_sampler();
+		} else if (strcmp(argv[2], "heap") == 0) {
+			check_heap();
 		} else {
 			return 2;
 		}

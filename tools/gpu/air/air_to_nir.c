@@ -4406,12 +4406,18 @@ translate_binop(struct air_ctx *c, const struct air_inst *in)
    }
 
    /* Metal compiles with fast math on, and the modules say so per
-    * instruction. Without the flags the arithmetic must not be reassociated,
-    * so the builder is told to keep it exact.
+    * instruction. Without the flags -- safe math, -fno-fast-math -- the
+    * arithmetic must not be reassociated, and it must keep NaNs, infinities
+    * and signed zeros as Apple's GPU does: built merely exact, x * 0 and
+    * x - x were still folded to 0 (NIR's rules for those need only nsz and
+    * nnan), where Apple answers NaN for a NaN or an infinite x. So every
+    * restriction NIR has is put on it. After Project Malum 54ae145d (MIT).
     */
    uint32_t was_exact = c->b.fp_math_ctrl;
    if (is_float)
-      c->b.fp_math_ctrl = (in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_REASSOC)) ? 0 : nir_fp_exact;
+      c->b.fp_math_ctrl = (in->flags & (AIR_FMF_UNSAFE_ALGEBRA | AIR_FMF_REASSOC))
+                             ? nir_fp_fast_math
+                             : nir_fp_no_fast_math;
 
    switch (in->sub) {
    case AIR_BINOP_ADD: res = is_float ? nir_fadd(&c->b, x, y) : nir_iadd(&c->b, x, y); break;
@@ -4489,6 +4495,26 @@ bitcast_odd_lanes(struct air_ctx *c, nir_def *x, unsigned dbits, unsigned dcomps
    if (need > x->num_components)
       x = nir_pad_vector(&c->b, x, nir_round_up_components(need));
    return nir_extract_bits(&c->b, &x, 1, 0, dcomps, dbits);
+}
+
+/* A float or a half made a char, uchar, short or ushort by a plain cast: towards zero, a value
+ * outside the type held to its end, and 0 for a NaN, as Metal defines the conversion and as
+ * air.convert does it (air_narrow_float in air_intrinsics.c, which says why: the two files share
+ * nothing but air_private.h, and this change leaves that alone). After Project Malum 69c31eeb
+ * (MIT). */
+static nir_def *
+narrow_float(struct air_ctx *c, nir_def *x, unsigned bits, bool is_signed)
+{
+   nir_builder *b = &c->b;
+   uint32_t was = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *v = nir_f2f32(b, x);
+   v = nir_bcsel(b, nir_feq(b, v, v), v, nir_imm_float(b, 0.0));
+   const float lo = is_signed ? -(float)(1u << (bits - 1)) : 0.0f;
+   const float hi = (float)((1u << (is_signed ? bits - 1 : bits)) - 1);
+   v = nir_fmin(b, nir_fmax(b, v, nir_imm_float(b, lo)), nir_imm_float(b, hi));
+   b->fp_math_ctrl = was;
+   return is_signed ? nir_i2iN(b, nir_f2i32(b, v), bits) : nir_u2uN(b, nir_f2u32(b, v), bits);
 }
 
 static bool
@@ -4591,8 +4617,16 @@ translate_cast(struct air_ctx *c, const struct air_inst *in)
       res = x->bit_size == 1 ? nir_ineg(&c->b, nir_b2iN(&c->b, x, bits))
                              : nir_i2iN(&c->b, x, bits);
       break;
-   case AIR_CAST_FPTOUI: res = nir_f2uN(&c->b, x, bits); break;
-   case AIR_CAST_FPTOSI: res = nir_f2iN(&c->b, x, bits); break;
+   case AIR_CAST_FPTOUI:
+   case AIR_CAST_FPTOSI:
+      /* to 8 or 16 bits the value is held to the type's range first, and a NaN is 0: Metal's
+       * conversion saturates, where this cast kept the low bits of a 32-bit one, so that
+       * fptosi 128.0 to i8 gave -128 (narrow_float). To 32 bits and above it is the plain one. */
+      if (bits == 8 || bits == 16)
+         res = narrow_float(c, x, bits, in->sub == AIR_CAST_FPTOSI);
+      else
+         res = in->sub == AIR_CAST_FPTOUI ? nir_f2uN(&c->b, x, bits) : nir_f2iN(&c->b, x, bits);
+      break;
    case AIR_CAST_UITOFP:
       res = x->bit_size == 1 ? nir_b2fN(&c->b, x, bits) : nir_u2fN(&c->b, x, bits);
       break;

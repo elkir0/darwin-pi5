@@ -57,6 +57,16 @@
     "--probe-score", "com.apple.filesystems.apfs:com_apple_filesystems_apfs=1000",
     "--stand-in", "com.apple.driver.AppleSMC",
     "--outer-shareable", "com.apple.driver.usb.AppleUSBXHCI",
-    "--root", "com.apple.iokit.IO80211Family"
+    "--root", "com.apple.iokit.IO80211Family",
+    "--root", "com.apple.driver.AppleDiskImages2",
+    "--root", "com.apple.driver.DiskImages",
+    "--root", "com.apple.driver.DiskImages.KernelBacked",
+    "--root", "com.apple.driver.DiskImages.FileBackingStore",
+    "--root", "com.apple.driver.DiskImages.RAMBackingStore",
+    "--root", "com.apple.driver.DiskImages.UDIFDiskImage",
+    "--root", "com.apple.driver.DiskImages.ReadWriteDiskImage",
+    "--root", "com.apple.filesystems.tmpfs",
+    "--root", "com.apple.filesystems.cd9660",
+    "--root", "com.apple.filesystems.udf"
   ]
 }

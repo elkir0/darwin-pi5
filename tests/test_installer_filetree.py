@@ -1,6 +1,7 @@
 """The mark of a download stays on the Mac: launchd refuses a job whose file has it.
 
-And a disk that somebody ejects meanwhile does not stop an installation.
+And a disk that somebody ejects meanwhile does not stop an installation, nor does another disk of
+ours on the Mac give its UUIDs to the new one.
 """
 
 from __future__ import annotations
@@ -68,3 +69,26 @@ def test_a_disk_on_its_way_out_is_passed_over(
     image = diskimage.Attached(tmp_path / "disk.img")
     image.whole = "disk11"
     assert image.container() == "disk13"
+
+
+def test_the_uuid_of_a_volume_is_the_volumes_own(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A twin on the Mac: both containers have the UUID of Apple's image; the list mixes them."""
+    volume = {"DeviceIdentifier": "disk13s2", "Name": "Data", "APFSVolumeUUID": "THE-TWIN-S"}
+    ours = {
+        "ContainerReference": "disk13",
+        "PhysicalStores": [{"DeviceIdentifier": "disk11s3"}],
+        "Volumes": [volume],
+    }
+
+    def said(command: list[str], what: str) -> bytes:
+        if command[1] == "info":
+            assert command[-1] == "disk13s2"
+            return plistlib.dumps({"VolumeUUID": "its-own"})
+        return plistlib.dumps({"Containers": [ours]})
+
+    monkeypatch.setattr(diskimage, "run", said)
+    image = diskimage.Attached(tmp_path / "disk.img")
+    image.whole = "disk11"
+    assert image.volume_uuid("Data") == "ITS-OWN"

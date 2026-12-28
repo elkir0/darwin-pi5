@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Beta 02
+
+- **Fixed:** wrong colours and black areas where a shader takes the power of a negative number, makes a small integer of a float that is too large for it, packs or unpacks sRGB colours itself, samples outside a texture with an opaque border, or is compiled for safe math (`tools/gpu/air`, `tests/test_air_values.py`, `tests/test_air_border.py`; after Project Malum `430923f9`, `69c31eeb`, `8011f6c`, `851e1f4`, `54ae145d`; the values are an M4's). The module runs on the board (`m27-ssd-14`); these cases were not looked at there one by one.
+- **Fixed:** with a drive of darwin-pi5 on the Mac, the installer could give a new disk the identifiers of the other one: `diskutil apfs list` mixes two containers that both come from Apple's image. Each volume is asked for its own, and the image is compared before it is given out (`tools/installer/diskimage.py`, `rootfs.py`). Seen in what `diskutil` said, never in a disk.
+- **Fixed:** the installer refused the disk that macOS starts from, and not another one that the running macOS uses: a drive with its Preboot, its data or its keys, or with the home folder, was offered (`tools/installer/drives.py`; after Project Malum `fcf755bf`).
+- **Fixed:** nothing was drawn while a compute kernel was being translated, a second and more for a large one: the translation held the lock of the one graphics context (`tools/gpu/metal/DtvMetalDevice.m`, `tests/metal_device_host.m`; after Pectin `5f9ffca`).
+- **Fixed:** AppKit could abort an application of before 2025 at its first live scroll: its monitor asks for the start of each frame of a work interval, which the published kernel refuses (`work_interval_ctl` 6, 7 and 8, patch 0254). Found by willmcginnis (issue 10); never met here. An application built for macOS 14 scrolls on the board (`m27-ssd-14`).
+- **Fixed:** the close-on-fork mark of a guarded descriptor could not be taken off, whatever the guard; macOS keeps it for `GUARD_CLOSE` only (patch 0254, issue 10).
+- **Added:** `F_RDADVISEV`, macOS 27's `F_RDADVISE` for several ranges (patch 0254, issue 10).
+- **Fixed:** a core was busy for half an hour after each Wi-Fi join, and a FAT volume was never mounted: two file systems of our kernel had a huge number, and a program that asks for one by its name asks for every number below (patch 0256, `tests/guest/vfs_names_guest.c`). On the board: `m27-ssd-14`.
+- **Fixed:** disk images (`.dmg`) did not open: Apple's DiskImages kexts were not in the prelink. They are, with those of ISO and UDF discs and of `tmpfs` (`configs/installer/prelink.json`). FAT32, exFAT, APFS, HFS+ and compressed images on the board: `m27-ssd-14`.
+- **Fixed:** a Metal heap did not give back the space of a resource that was made aliasable, and refused the next ones: SwiftUI's drawing does it for every picture (`tools/gpu/metal/DtvMetalDevice.m`, `tests/metal_device_host.m`, compared with a Mac).
+- **Added:** a keyboard and a pointer for the bench over the serial line, off by default (`dtvhidserial=1`, patch 0255, `hil hid`). On the board: `m27-ssd-14`.
+
 ### Beta 01, the first version to download
 
 - **Added:** the installer's kit is given, made in the public checkout (`docs/install.md`). The whole way was gone once as a stranger goes it: Apple's restore image taken from Apple (25.6 GB, stopped on purpose and gone on with), opened and checked, and a disk of 58.7 GB made in 137 s, right for our reading and for Apple's `fsck`.
@@ -16,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed:** a USB disk next to a keyboard on one of the Pi's two USB controllers was found, lost and never found again: no start (`dtv_xhci.c`, patch 0253). On the board: `m27-ssd-12`.
 - **Fixed:** the picture behind the login window was green: a threadgroup buffer that a kernel no longer touches needs no length (`tools/gpu/air/air_metal.c`, `tests/test_air_threadgroup_unused.py`). On the board: `m27-ssd-12`.
 - **Fixed:** the login window of a new disk's first start showed California's hour: the installer writes the time zone's link itself, `firstboot.sh` came too late for it (`tools/installer/rootfs.py`).
-- **Fixed:** a disk made from a downloaded kit or application never ran its first start's script: no time server, no name, no time zone, no service at rest. macOS marks each file of a download, `copyfile(3)` carries the mark over, and launchd refuses a job whose file has it (`tools/installer/filetree.py`, `tests/test_installer_filetree.py`; found by `m27-ssd-12`).
+- **Fixed:** a disk made from a downloaded kit or application never ran its first start's script: no time server, no name, no time zone, no service at rest. macOS marks each file of a download, `copyfile(3)` carries the mark over, and launchd refuses a job whose file has it (`tools/installer/filetree.py`, `tests/test_installer_filetree.py`; found by `m27-ssd-12`). On the board: `m27-ssd-13`.
 - **Fixed:** another disk that was ejected during an installation stopped it (`KeyError: 'PhysicalStores'`, `tools/installer/diskimage.py`).
 - **Added:** "About This Mac" shows the board: a type of ours whose tag is the machine's model, with a drawing of our own (`tools/board-types`), as Pectin does. On the board: `m27-ssd-12`.
 - **Fixed:** the chip's answer to a Bluetooth cancel that macOS never sent, and the failed connection after it, are kept from macOS: `bluetoothd` restarted on them, and could lose the pairing it was saving (`dtv_bt.c`, after Pectin's `a1ce291`). Tried without the board so far.

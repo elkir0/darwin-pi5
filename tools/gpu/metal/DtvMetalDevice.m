@@ -99,8 +99,9 @@
  * size against the heap's. An allocation that does not fit what is left is refused (nil, as
  * Metal does) and the space comes back when the resource is released; the offsets are
  * bookkeeping in that accounting space (heap_account.h, pure C and checked on the
- * host), not addresses in a shared mapping, which is why -makeAliasable stays a no-op and
- * nothing ever aliases. Placement heaps are refused by name, as other refusals are.
+ * host), not addresses in a shared mapping: -makeAliasable gives a resource's space back to
+ * the accounting, as Metal does, and the next resource there has memory of its own, so nothing
+ * ever aliases. Placement heaps are refused by name, as other refusals are.
  *
  * What is NOT here, and is not pretended: blit encoders, events, multisample
  * resolve, and the rectangle half of a viewport -- the rest of docs/metal.md 10.8.
@@ -277,7 +278,7 @@ static int rw_generic_mode(void);
 static bool rw_is_generic(id base, id values);
 static bool rw_reads_framebuffer(id base, id values);
 
-/* every call into the compiler library, under rw_pipe_lock */
+/* every call into the compiler library, under rw_pipe_lock (the making of a pipeline takes it itself, or needs none) */
 #define MESA(fn, ...) ({ rw_pipe_enter(); __typeof__(mesa.fn(__VA_ARGS__)) rw_r_ = mesa.fn(__VA_ARGS__); rw_pipe_leave(); rw_r_; })
 #define MESA_VOID(fn, ...) do { rw_pipe_enter(); mesa.fn(__VA_ARGS__); rw_pipe_leave(); } while (0)
 #include <os/lock.h>
@@ -1922,7 +1923,7 @@ rw_surface_plane(IOSurfaceRef surface, size_t plane, struct rw_plane *out)
  * the descriptor's size: an allocation that does not fit what is left is refused (nil, as
  * Metal does), and the space comes back when the resource is released. The offsets are
  * bookkeeping in that accounting space (heap_account.h), not addresses in a shared
- * mapping, which is why -makeAliasable stays a no-op and nothing here ever aliases.
+ * mapping: a resource that is made aliasable gives its space back at once, and keeps its memory.
  *
  * The base is _MTLObjectWithLabel and not _MTLResource: a heap is not a resource, and this
  * base is what gives -label/-setLabel: (Apple's own _MTLHeap descends from it too, through
@@ -2015,6 +2016,7 @@ static uint64_t rw_back_key(IOSurfaceRef surface, NSUInteger plane);
 	 * its bytes sit in the heap's accounting, and what they account. nil for an ordinary one */
 	DtvMetalHeap *_heap;
 	NSUInteger _heapOffset, _heapSize;
+	atomic_bool _aliasable;   /* -makeAliasable: the heap has that space back already */
 	/* a view (-newTextureViewWithPixelFormat:...): the texture it views, retained; nil otherwise. Of a view of a
 	 * view, the first texture, whose memory it all is: what that one is a copy of is taken in and written back
 	 * through it */
@@ -2164,6 +2166,7 @@ static uint64_t rw_back_key(IOSurfaceRef surface, NSUInteger plane);
 	 * ordinary buffer, which is every buffer not made from a heap */
 	DtvMetalHeap *_heap;
 	NSUInteger _heapOffset, _heapSize;
+	atomic_bool _aliasable;   /* -makeAliasable: the heap has that space back already */
 	BOOL _askedPrivate;       /* made with MTLResourceStorageModePrivate (-storageMode) */
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
@@ -3874,6 +3877,7 @@ rw_compute_reflection(id function, MTLStageInputOutputDescriptor *stage_in, NSUI
 		.normalized_coordinates = [descriptor normalizedCoordinates] ? 1 : 0,
 		.lod_min = [descriptor lodMinClamp],
 		.lod_max = [descriptor lodMaxClamp],
+		.border_color = (unsigned)[descriptor borderColor],
 	};
 	struct rwa_sampler *sampler = MESA(sampler_create, _mesa, &state, why, sizeof(why));
 
@@ -4374,9 +4378,17 @@ rw_compute_reflection(id function, MTLStageInputOutputDescriptor *stage_in, NSUI
 	char why[512] = { 0 };
 	struct rwa_compute_info info = { 0 };
 	uint64_t t0 = mach_absolute_time();
-	struct rwa_compute *compute = MESA(compute_create, _mesa, [air bytes], [air length],
-							  [[function name] UTF8String], &info,
-							  why, sizeof(why));
+	struct rwa_compute *compute;
+	if (mesa.set_pipe_lock != NULL) {
+		/* A translation and nothing else: the library makes the context's part at the first dispatch.
+		 * Under the lock, every draw of the process waited for it, a second and more for a large
+		 * kernel (after Pectin 5f9ffca, MIT). A render pipeline's lock is the library's to take. */
+		compute = mesa.compute_create(_mesa, [air bytes], [air length], [[function name] UTF8String],
+					      &info, why, sizeof(why));
+	} else {
+		compute = MESA(compute_create, _mesa, [air bytes], [air length], [[function name] UTF8String],
+			       &info, why, sizeof(why));
+	}
 	rw_say_slow("compute pipeline", [[function name] UTF8String], t0);
 	/* dtvmetal_stats: as the render pipeline above */
 	if (rw_stats_period() != 0 && compute != NULL) {
@@ -5662,8 +5674,9 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
 - (void)dealloc
 {
 	if (_heap != nil) {
-		/* the space comes back when the resource is released, as MTLHeap's contract says */
-		[_heap dtvGiveBack:_heapOffset size:_heapSize];
+		/* the space comes back when the resource is released, as MTLHeap's contract says,
+		 * if -makeAliasable has not given it back before */
+		[self makeAliasable];
 		[_heap release];
 	}
 	if (_mesa != NULL) {
@@ -5720,8 +5733,17 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
 - (id)heap                      { return _heap; }
 - (NSUInteger)heapOffset        { return _heapOffset; }
-- (BOOL)isAliasable             { return NO; }
-- (void)makeAliasable           { }
+- (BOOL)isAliasable             { return atomic_load(&_aliasable); }
+/* The heap may give this space again, at once, while this resource is still there: RenderBox
+ * (SwiftUI's drawing) does it with every picture it has read for the last time, and sizes its
+ * heaps for it. Measured on macOS 27.0.1: the used size goes down here and not a second time
+ * when the resource is released, and a resource that no heap made stays not aliasable. */
+- (void)makeAliasable
+{
+	if (_heap != nil && !atomic_exchange(&_aliasable, true)) {
+		[_heap dtvGiveBack:_heapOffset size:_heapSize];
+	}
+}
 
 /*
  * What <MTLResourceSPI> and <MTLBuffer> require and nothing in this chain answered: ten
@@ -5730,8 +5752,8 @@ rw_bytes_hash_slow(const uint8_t *bytes, size_t length)
  * protocol demands instead of what our own tests happen to send.
  *
  * Aliasing: nothing here aliases anything. Every buffer is its own GEM allocation (or its
- * own Mesa allocation) -- a heap accounts sizes but shares no memory -- and -makeAliasable
- * does nothing, so "does this overlap that" is NO for every pair, for certain.
+ * own Mesa allocation) -- a heap accounts sizes but shares no memory, also after
+ * -makeAliasable -- so "does this overlap that" is NO for every pair, for certain.
  *
  * Completion: by default this driver's -commit runs the recorded work, and nothing hands a
  * resource back to a caller before the submission it was part of has been made: YES and a
@@ -6085,8 +6107,9 @@ rw_type_faces(unsigned type)
 - (void)dealloc
 {
 	if (_heap != nil) {
-		/* the space comes back when the resource is released, as MTLHeap's contract says */
-		[_heap dtvGiveBack:_heapOffset size:_heapSize];
+		/* the space comes back when the resource is released, as MTLHeap's contract says,
+		 * if -makeAliasable has not given it back before */
+		[self makeAliasable];
 		[_heap release];
 	}
 	if (_texture != NULL) {
@@ -6962,8 +6985,14 @@ static __thread NSMutableArray *rw_run_written;
 - (NSUInteger)setPurgeableState:(NSUInteger)state { (void)state; return 2; }
 - (id)heap                         { return _heap; }
 - (NSUInteger)heapOffset           { return _heapOffset; }
-- (BOOL)isAliasable                { return NO; }
-- (void)makeAliasable              { }
+- (BOOL)isAliasable                { return atomic_load(&_aliasable); }
+/* as the buffer's, and for its reason */
+- (void)makeAliasable
+{
+	if (_heap != nil && !atomic_exchange(&_aliasable, true)) {
+		[_heap dtvGiveBack:_heapOffset size:_heapSize];
+	}
+}
 
 - (void)replaceRegion:(MTLRegion)region
 	  mipmapLevel:(NSUInteger)level
@@ -7227,8 +7256,8 @@ rw_say_no_view(const char *why)
 /*
  * True by construction, and each is a sentence about this driver rather than a shrug:
  *
- *   - nothing aliases: the question is about a heap's memory given twice (-makeAliasable, which does
- *     nothing here: a heap accounts sizes but shares no memory). A view and what it views do share
+ *   - nothing aliases: the question is about a heap's memory given twice (after -makeAliasable;
+ *     here a heap accounts sizes but shares no memory). A view and what it views do share
  *     theirs, and Metal's own answer for those two is NO as well (measured on an M4, macOS 27.0.1);
  *   - nothing is compressed: the library allocates surfaces with no lossless-compression
  *     metadata, so there is no compression and nothing to feed back;

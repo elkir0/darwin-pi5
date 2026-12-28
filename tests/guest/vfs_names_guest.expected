@@ -1,0 +1,10 @@
+vfs.generic.maxtypenum: ret 0, 100 or less
+vfs.generic.maxtypenum: 31 (may differ)
+devfs: devfs, errno 0, at once
+apfs: apfs, errno 0, at once
+hfs: hfs, errno 0, at once
+no such one: not there, errno 2, at once
+: not there, errno 2, at once
+numbers held: some, 0 wrong
+numbers held: 10 (may differ)
+vfs_names_guest: end

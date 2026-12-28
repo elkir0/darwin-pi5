@@ -115,6 +115,15 @@ class Attached:
             raise InstallError(f"{self.path.name}: {len(found)} volumes {name!r}, 1 expected")
         return found[0]
 
+    def volume_uuid(self, name: str) -> str:
+        """The UUID of a volume, asked of the volume itself.
+
+        ``diskutil apfs list`` knows a container by its UUID, which every disk of ours has from
+        Apple's image: with one of them on the Mac, it may give the UUIDs of the other's volumes.
+        """
+        answer = run(["diskutil", "info", "-plist", self.volume(name)], what="diskutil")
+        return plistlib.loads(answer)["VolumeUUID"].upper()
+
     def mount(self, volume: str, folder: Path) -> Path:
         """Mount a volume in ``folder``, out of the Finder's sight, its owners ignored."""
         folder.mkdir(parents=True, exist_ok=True)

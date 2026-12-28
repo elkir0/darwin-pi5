@@ -363,6 +363,21 @@
 				</dict>
 			</array>
 		</dict>
+		<key>DtvUSBHIDPointerSerial</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.darwintv.driver.DtvGraphics</string>
+			<key>IOClass</key>
+			<string>DtvUSBHIDPointer</string>
+			<key>IOProviderClass</key>
+			<string>IOHIDInterface</string>
+			<key>IOProbeScore</key>
+			<integer>20000</integer>
+			<key>VendorID</key>
+			<integer>4617</integer>
+			<key>ProductID</key>
+			<integer>2</integer>
+		</dict>
 		<key>DtvUSBHIDPointer</key>
 		<dict>
 			<key>CFBundleIdentifier</key>

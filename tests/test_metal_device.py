@@ -3,7 +3,7 @@
 ``tests/metal_device_host.m`` includes ``tools/gpu/metal/DtvMetalDevice.m`` and drives its own
 objects over libdtv-air.dylib (Mesa's v3d driver and the fake kernel), the way
 ``tests/test_metal_queue.py`` does. It asks the device three things that cannot be seen from
-outside, one for each fault fixed here:
+outside, one for each fault fixed here (and that nothing waits for a compute pipeline's making):
 
 - the memory sizes it answers (they were a fixed 512 MiB; they must follow ``dtvgpu_mem=`` or
   an eighth of ``hw.memsize``, clamped to 512 MiB..4 GiB), with ``kern.bootargs`` and
@@ -242,6 +242,22 @@ def test_the_memory_answers_follow_the_real_machine(program: list[str]) -> None:
 def test_a_pipeline_with_no_fragment_function_writes_no_colour(program: list[str]) -> None:
     """Accepted with the colour write masks off; depth-alone and normal pipelines unchanged."""
     passed(run(program, "pipeline"), 11)
+
+
+def test_a_samplers_border_colour_reaches_the_library(program: list[str]) -> None:
+    """The descriptor's was not read: opaque black and white were transparent black."""
+    passed(run(program, "sampler"), 4)
+
+
+def test_a_heap_gives_again_what_was_made_aliasable(program: list[str]) -> None:
+    """``-makeAliasable`` did nothing: the next pictures of a heap were refused, and SwiftUI's
+    drawing left them out (Spotlight's icons on the board)."""
+    passed(run(program, "heap"), 13)
+
+
+def test_nothing_waits_for_a_compute_pipeline_that_is_being_made(program: list[str]) -> None:
+    """Its translation held the lock of the one context, and with it every draw of the process."""
+    passed(run(program, "compute"), 5)
 
 
 @pytest.mark.parametrize(

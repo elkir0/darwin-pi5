@@ -160,6 +160,7 @@ bundle, and it **publishes nothing**: a release is made by a person, from a comp
       engine and its own Python (2026-12-27); the password in no line, no log and no file.
 - [x] The application writes a real drive: `authopen` has macOS ask for the administrator's password, and hands the drive over (`m27-ssd-12`).
 - [x] The application taken from a download, with macOS's quarantine: *Open Anyway*, once, and the Python inside it starts (`m27-ssd-12`). **Always try with the mark on**: the disk of that trial had it on our jobs too, and launchd refused them.
+- [x] The application of the release page itself, taken with a browser: its disk starts, `first boot: done` is said, and the clock is right seconds after the Wi-Fi (`m27-ssd-13`).
 - [x] A whole disk made from a full kit of the day (kernel `w105`, update `u91`, then `w107` and `w108` with `u95` and Pi Companion, 2026-12-26): right for our reading and for Apple's `fsck`, and a session
       opened from it under QEMU in the *strict* profile. The bench's own Pi has `BOOT_ORDER=0xf12` (network, card): it starts such a disk with `BOOT` on a card, or with another order.
 - [ ] The first start's script (`firstboot.sh`) seen at work to its end (under QEMU it was putting the services to rest, one in thirty seconds, when the trial of 15 minutes ended; launchd had our list, and the helper of Pi Companion ran): macOS starts the jobs of `/Library` with the first session, and QEMU has no

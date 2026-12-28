@@ -33,6 +33,7 @@ Ethernet, the graphics chip, video and sound by HDMI, restart and shut down ([th
 | Bluetooth | works in macOS's settings: a speaker was paired and plays, and Apple's Magic Mouse works; keyboards, headphones and microphones were not tried yet |
 | The camera, the 40-pin header | not driven |
 | Wi-Fi | a WPA2 or WPA3 network is joined from macOS's own Wi-Fi menu; it is joined again by itself after a restart; a network that takes both is joined as WPA2. Take it from the list: by "Other…" macOS may answer "incorrect security type" |
+| USB sticks and `.dmg` files | FAT32, exFAT, APFS and HFS+ volumes open, are written and read back the same, and a `.dmg` opens by a double click (Beta 02; tried with disk images and with the start partition, not with a stick yet). Shared folders of Windows do not |
 | Safari | public sites open. Apple's own servers are refused by the kernel, so what needs them (the App Store, iCloud, maps) does not work ([the web on the Pi](web-access.md)) |
 
 ## What you need
@@ -118,7 +119,7 @@ in your home folder. If something stops it, run the same command again: it goes 
 
 | Option | What it does |
 |---|---|
-| `--profile everyday` | starts with stand-ins in place of Apple's Sandbox and AMFI, and without System Integrity Protection. When nothing is said the disk starts *strict*: Apple's own protections, as on a Mac |
+| `--profile everyday` | starts with stand-ins in place of Apple's Sandbox and AMFI, and without System Integrity Protection. When nothing is said the disk starts *strict*: Apple's own protections, as on a Mac. **In *everyday* macOS keeps the Wi-Fi off at the moment**: use the cable there |
 | `--size 120g` | the size of macOS's part, 56 GB when nothing is said |
 | `--autologin` | opens the session without a password. Whoever holds the disk can then read the password back |
 | `--local-network` | keeps the Pi on your local network: no web at all. Without it, public sites open and Apple's servers stay refused ([how](web-access.md)) |
@@ -163,8 +164,9 @@ order yourself, put USB (`4`) back in it.
 
 ### Strict or everyday
 
-The disk has both. To change, open its partition `BOOT` on another computer (on a Mac: `diskutil list`, then
-`sudo diskutil mount disk4s1` with your drive's number), edit `config.txt`, and move the `#` from one of the two first lines to the
+The disk has both, and *strict* is the one to use: in *everyday* macOS keeps the Wi-Fi off at the moment. To change, open its
+partition `BOOT`, on the Pi itself or on another computer (on both: `diskutil list`, then `sudo diskutil mount disk4s1` with your
+drive's number), edit `config.txt`, and move the `#` from one of the two first lines to the
 other:
 
 ```text

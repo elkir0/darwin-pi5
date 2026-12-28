@@ -44,6 +44,7 @@ for the PiKVM. Everything that identifies the bench lives in the gitignored `hil
 | `hil run` | The whole loop in one command: deploy → `hil-uart` (background) → `hil-power cycle` → `hil-screen` → timings relative to power-on. |
 | `hil eeprom <check\|apply --yes>` | The one EEPROM change: `BOOT_ORDER=0xf12`, on the running Pi 5 OS over SSH. `check` is read-only and shows whether the write would be allowed. `apply` refuses unless `rpi-eeprom-update` reports the bootloader **up to date**, with the build timestamp measured on the UART, and the only difference in the configuration is the `BOOT_ORDER` line. |
 | `hil relay <start [--open \| --allow FILE] [--max-seconds N] \| status \| log [N] \| stop>` | Runs the temporary HTTP relay (`hil_tools/relay/webrelay.py`) on the PiKVM's cable address as `nobody` from `/tmp` while the Pi's kernel guard stays closed (`dtvnet_open=0`). Without a flag, `start` allows only `hil_tools/relay/allow-night.txt` (160 connections, 256 MiB/conn, 8 GiB total); `--open` allows any non-Apple public name (512 connections, 4 GiB/conn, 64 GiB total) while still refusing Apple's names/networks, private addresses and ports outside 80/443. `--open` and `--allow` exclude each other. |
+| `hil hid ACTION... [--shot FILE.jpg] [--wait SEC]` | A keyboard and a mouse for the DUT, typed over its debug UART while `hil uart` keeps capturing: `move`, `click`, `drag`, `scroll`, `key cmd+space`, `type TEXT`, `sleep`, in order in one SSH session. Needs the bench-only boot argument `dtvhidserial=1`. **Passwords are typed by the person, never with this tool.** |
 
 Typical use:
 
@@ -89,6 +90,34 @@ Useful flags:
 * `hil setup --uninstall` leaves the bench neutral, and `hil run` does not install the service
   back: a session that starts from the neutral state runs `hil setup` first. Without it nothing
   answers the DHCP, the firmware waits 45 s and boots the SD card (2026-12-06, 10:35).
+
+## `hil hid`: a keyboard and a mouse over the UART
+
+With the bench-only boot argument `dtvhidserial=1` the Pi's kernel turns small frames that
+arrive on its debug UART into the reports of a virtual USB keyboard and of a virtual absolute
+pointer. `hil hid` sends the frames through the PiKVM, in one SSH session, while `hil uart`
+keeps capturing: the sender there opens the port as root beside pyserial's `exclusive=True`.
+
+```sh
+hil_tools/hil hid click 960 540 key cmd+space type Terminal key return --shot after.jpg
+hil_tools/hil hid --layout us drag 100 100 400 300 scroll-at 500 500 2
+```
+
+* The actions run in the order given: `move X Y`, `click`, `right-click`, `double-click`,
+  `drag X1 Y1 X2 Y2`, `scroll N` (positive goes down the page, with macOS's natural scrolling,
+  its default), `scroll-at X Y N`, `key COMBO`
+  (`cmd+shift+4`, `ctrl+cmd+q`, `f5`, `up`...), `type TEXT`, `sleep SEC`. `hil hid --help` lists them.
+* X and Y are pixels of the 1920x1080 picture `hil screen` gives (`--size WxH` for another one).
+* `--layout fr` (the default) is macOS's own French layout, not "French - PC"; `--layout us` is
+  the US one. They say what `type` and the key names mean on the DUT.
+* Everything is checked before anything is sent: a wrong action, a character or a key the
+  layout has not, is refused, by its place and never by what it is.
+* Nothing typed is kept: neither the text of `type` nor the keys of `key` are printed, written to
+  `logs/events.jsonl` or raised, only how many characters were typed. `type -` reads the text
+  from stdin, out of the shell's history too.
+* `--shot FILE.jpg` takes a picture `--wait` seconds (default 1) after the last action.
+* `dtvhidserial=1` is off by default and stays on the bench: whoever holds the serial wires can type.
+* **Passwords are typed by the person, never with this tool.**
 
 ## What `hil setup` changes on the PiKVM
 

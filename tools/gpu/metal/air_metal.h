@@ -414,6 +414,15 @@ int rwa_module_textures(struct rwa_device *device, const void *bitcode, size_t s
  * word has a `none` MTLCompareFunction has no name for, with `never` at 8 and in a
  * different order throughout. The translation is a table in air_metal.c's
  * sampler_state_from_air, with the three sources it was read from.
+ *
+ * border_color is MTLSamplerBorderColor's own value (0 transparent black, 1 opaque black, 2
+ * opaque white) and is read where an address mode is clampToBorder (5): outside the texture
+ * the sampler answers that colour. The API's descriptor carries it (MTLSamplerDescriptor's
+ * borderColor), and so does a shader's own `constexpr sampler`, in bits 56-57 of its word --
+ * which Apple's compiler writes with the address mode of clampToZero, so opaque black and white
+ * arrive here with the address already turned into clampToBorder (sampler_state_from_air). Any
+ * other value is refused. A structure with the field zeroed, as every one was before it
+ * existed, is transparent black, which is Metal's default and what clampToZero reads.
  */
 struct rwa_sampler_state {
 	unsigned address[3];       /* s, t, r */
@@ -422,6 +431,7 @@ struct rwa_sampler_state {
 	unsigned max_anisotropy;
 	unsigned normalized_coordinates;   /* 0: in pixels, as Metal's unnormalized sampler */
 	float lod_min, lod_max;
+	unsigned border_color;             /* MTLSamplerBorderColor: 0 transparent black, 1 and 2 opaque */
 };
 
 struct rwa_sampler *rwa_sampler_create(struct rwa_device *device,

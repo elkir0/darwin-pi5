@@ -1,6 +1,7 @@
 /*
  * The system calls that macOS 27 has and the published kernel has not: pipe2, dup3, getumask,
- * fsctlat, guarded_ftruncate_np, aio_readv and aio_writev; and the close-on-fork mark of fcntl(2).
+ * fsctlat, guarded_ftruncate_np, aio_readv and aio_writev; and of fcntl(2) the close-on-fork mark,
+ * with a guard and without, and F_RDADVISEV.
  *
  *   xcrun clang -arch arm64 -Wl,-undefined,dynamic_lookup -o new_syscalls_guest new_syscalls_guest.c
  *
@@ -24,6 +25,10 @@
 #ifndef F_DUPFD_CLOFORK
 #define F_DUPFD_CLOFORK 115
 #endif
+#ifndef F_RDADVISEV
+#define F_RDADVISEV 116
+struct radvisoryv { unsigned int rav_flags, rav_count; struct radvisory *rav_ranges; };
+#endif
 #ifndef O_CLOFORK
 #define O_CLOFORK 0x08000000
 #endif
@@ -43,6 +48,23 @@ extern int guarded_close_np(int, const guardid_t *);
 extern int guarded_ftruncate_np(int, const guardid_t *, off_t);
 static const char *err(int r) { return r < 0 ? strerror(errno) : "yes"; }
 static void flags(const char *n, int fd) { printf("sys7: %s: fd flags %d, %s\n", n, fcntl(fd, F_GETFD), fcntl(fd, F_GETFL) & O_NONBLOCK ? "nonblock" : "block"); }
+static struct radvisory far_away[65];
+static void advise(const char *what, int fd, unsigned int flags, unsigned int count, struct radvisory *ranges)
+{
+	struct radvisoryv a = { flags, count, ranges };
+	int r = fcntl(fd, F_RDADVISEV, &a);
+	printf("sys7: F_RDADVISEV, %s: %s\n", what, err(r));
+}
+/* the mark of close on fork: only the guard GUARD_CLOSE (1) keeps it; GUARD_DUP is 2 */
+static void guarded_mark(const char *path, unsigned int guard)
+{
+	const guardid_t g = 0x1234;
+	int fd = guarded_open_np(path, &g, guard, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+	printf("sys7: guard %u: opened with %d", guard, fcntl(fd, F_GETFD));
+	const int marks[] = { FD_CLOEXEC, FD_CLOEXEC | FD_CLOFORK, FD_CLOEXEC };
+	for (int i = 0; i < 3; i++) { int r = fcntl(fd, F_SETFD, marks[i]); printf(", F_SETFD %d: %s, %d", marks[i], err(r), fcntl(fd, F_GETFD)); }
+	printf("\n"); guarded_close_np(fd, &g);
+}
 int main(void)
 {
 	int p[2], r; char c = 0;
@@ -80,7 +102,16 @@ int main(void)
 	r = fsctlat(dir, "none", FSCTL_SYNC_VOLUME, &w, 0); printf("sys7: fsctlat, no such file: %s\n", err(r));
 	r = fsctlat(99, "f", FSCTL_SYNC_VOLUME, &w, 0); printf("sys7: fsctlat, closed folder: %s\n", err(r));
 	r = fsctlat(AT_FDCWD, path, FSCTL_SYNC_VOLUME, &w, 0); printf("sys7: fsctlat, whole path: %s\n", err(r));
-	guarded_close_np(fd, &g); unlink(path); rmdir(d);
+	guarded_close_np(fd, &g); guarded_mark(path, 1 | 2); guarded_mark(path, 2);
+	fd = open(path, O_RDWR); r = ftruncate(fd, 65 * 16384);
+	for (int i = 0; i < 65; i++) far_away[i] = (struct radvisory){ i * 16384, 16384 };
+	advise("one range", fd, 0, 1, far_away); advise("64", fd, 0, 64, far_away); advise("65", fd, 0, 65, far_away); advise("none", fd, 0, 0, far_away);
+	advise("no array", fd, 0, 2, NULL); advise("a flag it does not know", fd, 2, 2, far_away); advise("no age, without the entitlement", fd, 1, 2, far_away);
+	far_away[1].ra_offset = -1; advise("a range before the start", fd, 0, 3, far_away); far_away[1] = (struct radvisory){ 0, -5 }; advise("a negative length", fd, 0, 3, far_away);
+	far_away[1] = (struct radvisory){ 1 << 30, 5 }; advise("a range beyond the end", fd, 0, 3, far_away); r = fcntl(fd, F_RDADVISE, &far_away[1]); printf("sys7: F_RDADVISE, the same range: %s\n", err(r));
+	if (pipe(p) == 0) advise("a pipe", p[0], 0, 1, far_away); advise("a folder", dir, 0, 1, far_away); advise("a closed one", 99, 0, 1, far_away);
+	r = fcntl(fd, F_RDADVISEV, NULL); printf("sys7: F_RDADVISEV without an argument: %s\n", err(r));
+	close(fd); unlink(path); rmdir(d);
 	struct aiocb a; memset(&a, 0, sizeof a); a.aio_fildes = -1;
 	r = syscall(246, &a); printf("sys7: aio_readv on a closed one (may differ): %s\n", err(r));
 	r = syscall(247, &a); printf("sys7: aio_writev on a closed one (may differ): %s\n", err(r));

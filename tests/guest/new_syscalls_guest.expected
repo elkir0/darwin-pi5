@@ -45,6 +45,23 @@ sys7: fsctlat sync: yes
 sys7: fsctlat, no such file: No such file or directory
 sys7: fsctlat, closed folder: Bad file descriptor
 sys7: fsctlat, whole path: yes
+sys7: guard 3: opened with 3, F_SETFD 1: yes, 3, F_SETFD 3: yes, 3, F_SETFD 1: yes, 3
+sys7: guard 2: opened with 3, F_SETFD 1: yes, 1, F_SETFD 3: yes, 3, F_SETFD 1: yes, 1
+sys7: F_RDADVISEV, one range: yes
+sys7: F_RDADVISEV, 64: yes
+sys7: F_RDADVISEV, 65: Invalid argument
+sys7: F_RDADVISEV, none: Invalid argument
+sys7: F_RDADVISEV, no array: Bad address
+sys7: F_RDADVISEV, a flag it does not know: yes
+sys7: F_RDADVISEV, no age, without the entitlement: Operation not permitted
+sys7: F_RDADVISEV, a range before the start: Invalid argument
+sys7: F_RDADVISEV, a negative length: Invalid argument
+sys7: F_RDADVISEV, a range beyond the end: File too large
+sys7: F_RDADVISE, the same range: File too large
+sys7: F_RDADVISEV, a pipe: Bad file descriptor
+sys7: F_RDADVISEV, a folder: Invalid argument
+sys7: F_RDADVISEV, a closed one: Bad file descriptor
+sys7: F_RDADVISEV without an argument: Bad address
 sys7: aio_readv on a closed one (may differ): Invalid argument
 sys7: aio_writev on a closed one (may differ): Invalid argument
 sys7: end

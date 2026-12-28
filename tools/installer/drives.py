@@ -91,13 +91,39 @@ class Drive:
         return f"{self.device}  {self.name!r}  {human(self.size)}  {self.bus}{volumes}"
 
 
+def _home_volume() -> str:
+    """Where the volume of the home folder is mounted: people move it to an external drive."""
+    folder = os.path.realpath(Path.home())
+    while not os.path.ismount(folder):
+        folder = os.path.dirname(folder)
+    return folder
+
+
+def _disks_in_use(ask: Diskutil, home: str) -> set[str]:
+    """The disks of every volume that macOS runs with, not the one of ``/`` alone.
+
+    With two disks that hold a macOS, it may start from one and take its Preboot, its data or its
+    keys from the other (after Project Malum fcf755bf, MIT).
+    """
+    found = set()
+    for entry in ask("list", "-plist").get("AllDisksAndPartitions", []):
+        volumes = [*entry.get("APFSVolumes", []), *entry.get("Partitions", []), entry]
+        places = [volume.get("MountPoint") or "" for volume in volumes]
+        if any(at in ("/", home) or at.startswith("/System/Volumes/") for at in places):
+            stores = [
+                store.get("DeviceIdentifier", "") for store in entry.get("APFSPhysicalStores", [])
+            ]
+            found.update([entry.get("DeviceIdentifier", ""), *stores])
+    return found
+
+
 def _system_disks(ask: Diskutil) -> set[str]:
-    """The physical disks that the running macOS is on, through its APFS container."""
+    """The physical disks that the running macOS is on, through its APFS containers."""
     root = ask("info", "-plist", "/")
     stores = [entry.get("APFSPhysicalStore", "") for entry in root.get("APFSPhysicalStores", [])]
     if root.get("FilesystemType", "apfs") == "apfs" and not any(stores):
         return set()  # half an answer: the caller offers nothing
-    found = {root.get("ParentWholeDisk", ""), *stores}
+    found = {root.get("ParentWholeDisk", ""), *stores, *_disks_in_use(ask, _home_volume())}
     return {match.group(0) for name in found if (match := re.match(r"disk\d+", name))}
 
 
@@ -136,7 +162,7 @@ def _why_not(device: str, info: dict, system: set[str], needed: int) -> tuple[st
     size = int(info.get("TotalSize") or info.get("Size") or 0)
     card = info.get("BusProtocol") == "Secure Digital"
     if device in system:
-        return "macOS runs from it", "system"
+        return "macOS runs from it, or has files in use on it", "system"
     if not re.fullmatch(r"disk\d+", device) or not info.get("WholeDisk", False):
         return "not a whole disk", "not-whole"
     if info.get("VirtualOrPhysical") != "Physical":

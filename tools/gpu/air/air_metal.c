@@ -625,7 +625,10 @@ type_size_vec4(const struct glsl_type *type, bool bindless)
 
 /* llvmpipe (the host reference build only) has no ffma of its own: it expects the GL
  * frontends' algebraic pass to have split it. The fused and the unfused results differ by
- * a rounding, which the comparison it serves tolerates. */
+ * a rounding, which the comparison it serves tolerates. The multiply and the add take the
+ * fused one's floating-point restrictions: built with a fresh builder's fast math, the split of
+ * a safe-mode fma(x, 0, y) or of mix(x, y, 0) (air_intrinsics.c) was folded to y and x, where
+ * IEEE and Apple answer NaN for an infinite x (tests/test_air_values.py). */
 static bool
 lp_split_ffma(nir_builder *b, nir_alu_instr *alu, void *data)
 {
@@ -633,6 +636,7 @@ lp_split_ffma(nir_builder *b, nir_alu_instr *alu, void *data)
    if (alu->op != nir_op_ffma)
       return false;
    b->cursor = nir_before_instr(&alu->instr);
+   b->fp_math_ctrl = alu->fp_math_ctrl;
    unsigned n = alu->def.num_components;
    nir_def *r = nir_fadd(b, nir_fmul(b, nir_mov_alu(b, alu->src[0], n), nir_mov_alu(b, alu->src[1], n)),
                          nir_mov_alu(b, alu->src[2], n));
@@ -4664,11 +4668,12 @@ static bool compare_function_from_metal(unsigned f, unsigned *out, const char *w
  * obvious reading of that enum value is clamp_to_border with a default border, and one
  * of Apple's own binaries prints it that way (nir_air.h, docs/air.md 3.3).
  *
- * rwa_sampler_state carries no border colour, so clamp_to_border gets Metal's own
- * default, MTLSamplerBorderColorTransparentBlack -- the same thing clamp_to_zero reads.
- * A driver that wants opaque black or white has nothing in this contract to say it
- * with, and sampler_state_from_air refuses a shader's word that asks for one rather
- * than quietly sampling the wrong colour.
+ * clamp_to_border reads rwa_sampler_state's border_color, MTLSamplerBorderColor's value,
+ * which the API's descriptor gives and a shader's own word carries in bits 56-57: until
+ * the field existed, opaque black and white had nothing here to say them with, and
+ * sampler_state_from_air refused a shader that asked for one. A shader's word that
+ * clamps to zero with a colour is Apple's writing of clamp_to_border and comes here as
+ * that (sampler_state_from_air).
  */
 static bool
 sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler_state *out,
@@ -4718,6 +4723,11 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
           (double)st->lod_max);
       return false;
    }
+   if (st->border_color > 2) {
+      say(why, why_size, "border colour %u, which is not one of MTLSamplerBorderColor's three "
+                         "(transparent black, opaque black, opaque white)", st->border_color);
+      return false;
+   }
 
    /* MTLSamplerMipFilter and PIPE_TEX_MIPFILTER are not in the same order -- Gallium's
     * NONE is last and Metal's NotMipmapped is first -- so this is a table and not a
@@ -4757,12 +4767,22 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
       .min_lod = st->lod_min,
       .max_lod = st->lod_max,
    };
-   /* transparent black, which is both Metal's default border colour and what
-    * clamp_to_zero reads by definition. Written out rather than left to the zeroing
-    * above, because it is a decision and not an omission.
+   /* Transparent black, which is both Metal's default border colour and what clamp_to_zero
+    * reads by definition. Written out rather than left to the zeroing above, because it is
+    * a decision and not an omission. A border colour is for the axes that clamp to a border:
+    * opaque black and white keep alpha at 1, which tells them from clamp_to_zero's transparent
+    * black under a blend.
     */
    out->border_color.f[0] = out->border_color.f[1] = 0.0f;
    out->border_color.f[2] = out->border_color.f[3] = 0.0f;
+   bool to_border = st->address[0] == RWA_ADDRESS_CLAMP_TO_BORDER ||
+                    st->address[1] == RWA_ADDRESS_CLAMP_TO_BORDER ||
+                    st->address[2] == RWA_ADDRESS_CLAMP_TO_BORDER;
+   if (to_border && st->border_color != 0) {
+      const float v = st->border_color == 2 ? 1.0f : 0.0f;
+      out->border_color.f[0] = out->border_color.f[1] = out->border_color.f[2] = v;
+      out->border_color.f[3] = 1.0f;
+   }
 
    /* Apple's own header says non-normalized coordinates "should only be used with 1D
     * and 2D textures with the ClampToEdge wrap mode, otherwise the results of sampling
@@ -4784,6 +4804,15 @@ sampler_state_from_metal(const struct rwa_sampler_state *st, struct pipe_sampler
  * by "the address mode" would be right for one of them and silently wrong for the other
  * -- the commonest field in the corpus, and the same trap docs/air.md 3.3 records about
  * Apple's own printer.
+ *
+ * And the word's clamp_to_border is not where Apple's compiler puts a border colour. It writes
+ * `constexpr sampler(address::clamp_to_border, border_color::opaque_black)` -- or opaque_white --
+ * with the ADDRESS MODE OF CLAMP_TO_ZERO and the colour in bits 56-57 (1 black, 2 white), and
+ * clamp_to_border's own code, 4, only for transparent black, which is clamp_to_zero's word as
+ * well. Both compilers read, an M1's by Project Malum 851e1f4 (MIT) and Metal toolchain 27.2's
+ * here, write the same six words. So a clamp_to_zero with a colour is turned into clamp_to_border
+ * below; before, the colour was looked for at address 4 only, and such a shader read transparent
+ * black outside its texture where Apple's reads the colour (tests/test_air_border.py).
  */
 static bool
 sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
@@ -4797,6 +4826,13 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
       [AIR_SAMPLER_CLAMP_TO_BORDER] = RWA_ADDRESS_CLAMP_TO_BORDER,
    };
 
+   if (a->border_color > 2) {
+      say(why, why_size, "the shader's own sampler at index %u carries border colour %u, and "
+                         "Metal's border_color has three: transparent black, opaque black and "
+                         "opaque white", index, a->border_color);
+      return false;
+   }
+   unsigned addr[3];
    for (unsigned i = 0; i < 3; i++) {
       if (a->address[i] >= ARRAY_SIZE(address)) {
          say(why, why_size, "the shader's own sampler at index %u carries address mode %u, "
@@ -4804,19 +4840,11 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
              a->address[i]);
          return false;
       }
-      /* The word has a border colour and this contract has not, so a border that is
-       * not Metal's default has nowhere to go. Refused rather than sampled as
-       * transparent black: no module of the corpus attests clamp_to_border at all
-       * (docs/air.md 3.3 lists it among the decoded and unexercised fields), so this
-       * is a shader nobody has seen asking for a colour nobody can bind.
-       */
-      if (a->address[i] == AIR_SAMPLER_CLAMP_TO_BORDER && a->border_color != 0) {
-         say(why, why_size, "the shader's own sampler at index %u clamps to a border colour "
-                            "%u (opaque black or white), and nothing in this contract can "
-                            "bind one: Metal's default, transparent black, is the only "
-                            "border a sampler here has", index, a->border_color);
-         return false;
-      }
+      /* clamp_to_zero with a border colour is how Apple's compiler writes clamp_to_border with
+       * that colour (above); with none it is clamp_to_zero itself */
+      addr[i] = address[a->address[i]];
+      if (addr[i] == RWA_ADDRESS_CLAMP_TO_ZERO && a->border_color != 0)
+         addr[i] = RWA_ADDRESS_CLAMP_TO_BORDER;
    }
 
    /* Bicubic is a Metal filter with no MTLSamplerMinMagFilter and no Gallium
@@ -4927,7 +4955,7 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
    };
 
    *out = (struct rwa_sampler_state){
-      .address = { address[a->address[0]], address[a->address[1]], address[a->address[2]] },
+      .address = { addr[0], addr[1], addr[2] },
       .min_filter = filter[a->min_filter],
       .mag_filter = filter[a->mag_filter],
       .mip_filter = mip[a->mip_filter],
@@ -4941,6 +4969,8 @@ sampler_state_from_air(const struct air_sampler_state *a, unsigned index,
        */
       .lod_min = _mesa_half_to_float(a->lod_min),
       .lod_max = _mesa_half_to_float(a->lod_max),
+      /* the word's bits 56-57 are MTLSamplerBorderColor's own values */
+      .border_color = a->border_color,
    };
    return true;
 }

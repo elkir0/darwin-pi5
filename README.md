@@ -14,7 +14,7 @@
   <img src="docs/assets/demo.webp" width="860" alt="The macOS 27.2.1 desktop of a Raspberry Pi 5: a Terminal that says Raspberry Pi 5 Model B, Broadcom BCM2712 and System Integrity Protection enabled, then Visual Studio Code, WebGL in Chrome, a film in Safari and in VLC, Pi Companion with its switches, and Chess">
   <p><sub>Filmed on the HDMI output of a Pi 5 with 4 GB. The waits are cut; the 3D scene and the film run at their own speed.</sub></p>
   <p>
-    <a href="https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.1"><img alt="status: Beta 01" src="https://img.shields.io/badge/status-Beta%2001-2ea44f"></a>
+    <a href="https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.2"><img alt="status: Beta 02" src="https://img.shields.io/badge/status-Beta%2002-2ea44f"></a>
     <img alt="license" src="https://img.shields.io/badge/license-MIT%20%2B%20APSL--2.0-blue">
     <img alt="platform" src="https://img.shields.io/badge/platform-Raspberry%20Pi%205-c51a4a">
     <img alt="XNU" src="https://img.shields.io/badge/XNU-xnu--12377.121.6-lightgrey">
@@ -23,18 +23,18 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/overview-dark.webp">
-  <img src="docs/assets/readme/overview-light.webp" alt="A kernel built from source: Apple's XNU and 238 patches. 56 of 59 security checks answer as on a Mac. 60 images a second of WebGL on the Pi's own GPU. 4 GB are enough. WPA3 Wi-Fi, a Bluetooth speaker, a Magic Mouse, and films by the Pi's HEVC decoder.">
+  <img src="docs/assets/readme/overview-light.webp" alt="A kernel built from source: Apple's XNU and 241 patches. 56 of 59 security checks answer as on a Mac. 60 images a second of WebGL on the Pi's own GPU. 4 GB are enough. WPA3 Wi-Fi, a Bluetooth speaker, a Magic Mouse, and films by the Pi's HEVC decoder.">
 </picture>
 
 darwin-pi5 starts macOS 27.2.1 on a Raspberry Pi 5, without a virtual machine. Its kernel is not Apple's binary: it is Apple's published
-XNU source with 238 patches, compiled on a Mac in a couple of minutes. System Integrity Protection, the Sandbox and the code signing
+XNU source with 241 patches, compiled on a Mac in a couple of minutes. System Integrity Protection, the Sandbox and the code signing
 checks stay on ([the test](tools/bench/secparity/README.md)). It gets no security updates, and has run on one board only.
 
 To our knowledge, it is the first macOS desktop on a Raspberry Pi 5 over a kernel built from source.
 If you know of an earlier one, open an issue and this sentence will change.
 
 > [!WARNING]
-> A beta, run on one board. **[Beta 01](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.1) has the installer.** Some of macOS's
+> A beta, run on one board. **[Beta 02](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.2) has the installer.** Some of macOS's
 > protections are still lifted ([the list](docs/security-debt.md)) and it gets no security updates: use a board that holds
 > nothing you care about, and no Apple account or password of yours.
 
@@ -66,6 +66,7 @@ patches apply to Apple's tag with `git am`.
 - **Films and sound**: HEVC by the Pi's own decoder, other formats by the processor; sound on HDMI or on a Bluetooth speaker.
 - **Networks**: Ethernet; Wi-Fi from macOS's own menu, WPA2 and WPA3, joined again by itself after a restart.
 - **Bluetooth** from System Settings: a speaker plays, and Apple's Magic Mouse works.
+- **Files from elsewhere**: `.dmg` files open by a double click, and FAT32 and exFAT volumes are read and written.
 - **The rest of a computer**: USB disks, keyboards and mice, fan, clock, power button, restart and shut down, an encrypted swap.
 
 **Since 27 December a Pi 5 starts by itself from a disk that our installer made**: a USB SSD, no network cable, the desktop in 1 min 45 s at the first start and in
@@ -92,6 +93,7 @@ without a crash on 22 December.
 | Speed | an application already in memory opens in 1.1 to 2.5 s, from the disk in 3.5 to 5 s, Safari in 2 and 6 to 10; the GPU fills the screen in 20 to 28 % less time than two days ago; the root disk is read at 299 MB/s; the cores run at 1,500 to 2,400 MHz following the load |
 | Memory | swaps to the disk as a Mac does, encrypted: on a 4 GB board 3 GiB are filled in 10.5 s and applications still open beside it; when the swap is full too, the program that asks for too much is ended and the desktop goes on |
 | Ethernet | works; a guard of ours refuses Apple's servers, and with `dtvnet_open=0` all but the local network |
+| Disk images and foreign volumes | **`.dmg` files open** (since 28 December), compressed ones too; FAT32, exFAT, APFS and HFS+ volumes are written and read back the same. Tried with images and with the start partition; a real USB stick, and the shared folders of Windows, are still to come |
 | Restart and Shut Down | restart the board, and turn it off |
 | Fan, power button, real-time clock | works; macOS sets the clock from a public time server, not Apple's |
 | Wi-Fi | **works from macOS's own menu**: WPA2 in both bands and, since 27 December, **WPA3**, which the chip's own firmware does: joined in 0.6 s. A WPA2 network is joined again by macOS alone after a restart, and was held for 55 minutes, until the shutdown; 10 ms to the router and 3.85 MB/s in 2.4 GHz with our own tool. A network that takes both is joined as WPA2; hidden networks are written, not tried |
@@ -141,16 +143,16 @@ Three projects run macOS 27 on a Raspberry Pi 5, without a virtual machine. They
   boards and more devices.
 - **You want to read, change or build the kernel, or keep Apple's protections on:** you are in the right place.
 
-| On 27 December 2026 | darwin-pi5 | [Pectin](https://github.com/Cosmo/pectin) | [Project Malum](https://github.com/Cam396/ProjectMalum) |
+| On 28 December 2026 | darwin-pi5 | [Pectin](https://github.com/Cosmo/pectin) | [Project Malum](https://github.com/Cam396/ProjectMalum) |
 |---|---|---|---|
-| Kernel | **built from Apple's source**, 238 patches | Apple's binary, adapted | Apple's binary, adapted |
+| Kernel | **built from Apple's source**, 241 patches | Apple's binary, adapted | Apple's binary, adapted |
 | System Integrity Protection | **on** | off ([its setting](https://github.com/Cosmo/pectin/blob/76cb1c7/tools/prepare/26B131.json)) | off ([its page](https://github.com/Cam396/ProjectMalum/blob/9e7ee669/README.md#security)) |
-| Installer | [**beta**](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.1), **an application** or the Terminal; started one Pi 5 | **yes** | **yes**, one command |
+| Installer | [**beta**](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.2), **an application** or the Terminal; started one Pi 5 | **yes**, one command | **yes**, one command, from a Mac or Linux |
 | Boards it ran on | one Pi 5, 4 GB | **Pi 5, CM5, Pi 500+** | Pi 5, 8 GB; a CM5 once |
-| Starts from | a USB disk | **USB, SD card, NVMe** | SD card; NVMe built in |
+| Starts from | a USB disk | **USB, SD card, NVMe** | SD card, macOS then on it or on an NVMe disk |
 | Wi-Fi | **works, WPA2 and WPA3**, from macOS's menu | **works, WPA2 and WPA3, hidden networks** ¹ | **works, WPA2** |
 | Bluetooth | **works**: a speaker and a Magic Mouse tried | **works** | starts; mice and headsets to be tested |
-| NVMe | driver written, tried in an emulator only | **works, over 500 MB/s** | built in, not measured |
+| NVMe | driver written, tried in an emulator only | **works, over 500 MB/s** | **works, up to 880 MB/s** |
 | Displays | one, 1080p at 60 Hz; a second lights, no monitor tried | **two, up to 4K** and 144 Hz | two, partly; up to 120 Hz |
 | Films in HEVC | **decoded by the Pi's chip** | **decoded by the Pi's chip** | by the processor |
 | Shown running | VS Code, Chrome, LibreOffice, VLC, Safari | Safari, Metal apps, camera, GPIO | **Xcode, the iPhone Simulator**, Firefox, Spotify, Minecraft |
@@ -190,7 +192,7 @@ Raspberry Pi 5 firmware
 
 ## Try it
 
-**[Beta 01](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.1) is the first version to download.** On an Apple silicon Mac, **darwin-pi5 Installer** takes Apple's restore image from Apple, joins it with our kernel and drivers, and
+**[Beta 02](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.2) is the version to download.** On an Apple silicon Mac, **darwin-pi5 Installer** takes Apple's restore image from Apple, joins it with our kernel and drivers, and
 writes a USB SSD; the Pi 5 then starts from it by itself. Choose the drive, the account, the language and the options in its window
 ([the guide, step by step](docs/install.md)); there is a command line for who prefers it.
 

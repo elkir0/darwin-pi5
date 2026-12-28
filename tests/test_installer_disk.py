@@ -283,7 +283,7 @@ class FakeDiskutil:
 )
 def test_which_drives_may_be_written(more: dict, reason: str) -> None:
     found = {drive.device: drive for drive in drives.list_drives(FakeDiskutil(disk4=info(**more)))}
-    assert found["disk0"].refused == "macOS runs from it"
+    assert found["disk0"].refused.startswith("macOS runs from it")
     assert reason in found["disk4"].refused and bool(found["disk4"].refused) == bool(reason)
 
 
@@ -299,6 +299,65 @@ def test_the_disk_of_the_system_is_refused_even_outside_the_mac() -> None:
     ask.disks["disk0"] = info()  # a Mac that runs from a USB drive
     with pytest.raises(InstallError, match="macOS runs from it"):
         drives.choose("disk0", drives.list_drives(ask))
+
+
+@pytest.mark.parametrize(
+    ("place", "offered"),
+    [
+        ("/System/Volumes/Preboot", False),
+        ("/System/Volumes/Data", False),
+        ("/System/Volumes/VM", False),
+        ("/Volumes/Work", False),  # the home folder is there
+        ("/Volumes/Backup", True),
+        ("", True),
+    ],
+)
+def test_a_drive_that_the_running_macos_uses_is_refused(
+    place: str, offered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two disks that hold a macOS: the start is from one, a volume of the other is in use."""
+    monkeypatch.setattr(drives, "_home_volume", lambda: "/Volumes/Work")
+    ask = FakeDiskutil(disk4=info(), disk6=info(MediaName="Other Drive"))
+    container = {
+        "DeviceIdentifier": "disk5",
+        "APFSPhysicalStores": [{"DeviceIdentifier": "disk4s3"}],
+        "APFSVolumes": [{"DeviceIdentifier": "disk5s1"}, {"MountPoint": place}],
+    }
+
+    def two_systems(*arguments: str) -> dict:
+        said = ask(*arguments)
+        if arguments == ("list", "-plist"):
+            said["AllDisksAndPartitions"].append(container)
+        return said
+
+    found = {drive.device: drive for drive in drives.list_drives(two_systems)}
+    assert bool(found["disk4"].refused) != offered
+    assert found["disk4"].why == ("" if offered else "system")
+    assert not found["disk6"].refused
+
+
+def test_a_plain_volume_with_the_home_folder_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(drives, "_home_volume", lambda: "/Volumes/Work")
+    ask = FakeDiskutil(disk4=info())
+
+    def plain(*arguments: str) -> dict:
+        said = ask(*arguments)
+        if arguments[0] == "list":
+            said["AllDisksAndPartitions"][1]["Partitions"] = [{"MountPoint": "/Volumes/Work"}]
+        return said
+
+    assert drives.list_drives(plain)[1].why == "system"
+
+
+def test_the_volume_of_the_home_folder_is_found(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    folder = tmp_path / "drive" / "people" / "me"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: folder)
+    real = os.path.realpath(tmp_path / "drive")
+    monkeypatch.setattr(os.path, "ismount", lambda path: str(path) in (real, "/"))
+    assert drives._home_volume() == real
 
 
 def test_nothing_is_offered_when_the_disk_of_the_system_is_not_known() -> None:

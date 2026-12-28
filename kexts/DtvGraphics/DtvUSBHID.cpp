@@ -95,7 +95,7 @@ struct IOGBounds {
 };
 
 enum {
-	kDtvHIDMaxUnits = 8,   /* the kernel's DTV_XHCI_MAX_HC * DTV_XHCI_HID_MAX */
+	kDtvHIDMaxUnits = 10,  /* the kernel's DTV_USB_HID_ALL_UNITS */
 	kDtvHIDDescMax = 512,  /* the kernel's DTV_XHCI_HID_DESC_MAX */
 	kDtvHIDReportMax = 64, /* the kernel's DTV_XHCI_HID_REPORT_MAX */
 	kDtvHIDScanMs = 250,   /* the hub's poll of the kernel's units */

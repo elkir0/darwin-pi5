@@ -1,0 +1,260 @@
+From 0140f1832435f401353f45ed424b7422c566db13 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 28 Dec 2026 18:53:50 -0400
+Subject: [PATCH] bsd, osfmk: the frames of a work interval, a guard's mark,
+ and F_RDADVISEV (macOS route)
+
+work_interval_ctl(2) gets the operations 6, 7 and 8 (start, update and finish of one instance), which the published source
+answers with ENOTSUP. AppKit's monitor of a scrolling aborts its application when start fails. They steer Apple's performance
+controller, and this kernel has none: the thread's own interval is checked, and the instance gets its number.
+F_SETFD on a guarded descriptor keeps the close-on-fork mark for GUARD_CLOSE only. F_RDADVISEV (116) is F_RDADVISE for up to
+64 ranges. All three were found by willmcginnis in Apple's 27.0.1 kernels; the answers are those of a Mac (tests/guest).
+---
+ bsd/kern/kern_descrip.c      | 66 ++++++++++++++++++++++++++++++++++--
+ bsd/kern/sys_work_interval.c | 41 ++++++++++++++++++++++
+ bsd/sys/fcntl_private.h      |  1 +
+ bsd/sys/work_interval.h      | 19 +++++++++++
+ osfmk/kern/work_interval.c   | 18 ++++++++++
+ osfmk/kern/work_interval.h   |  3 ++
+ 6 files changed, 146 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+index 4c47e9b..0ec9f21 100644
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -2679,6 +2679,23 @@ sys_fcntl(proc_t p, struct fcntl_args *uap, int32_t *retval)
+ #define ACCOUNT_OPENFROM_ENTITLEMENT \
+ 	"com.apple.private.vfs.role-account-openfrom"
+ 
++#define VFS_RDADVISEV_NOAGE_ENTITLEMENT "com.apple.private.vfs.rdadvisev-noage"
++
++#define F_RDADVISEV_NOAGE       0x1      /* keep read pages in the active queue */
++#define F_RDADVISEV_MAX         64       /* what macOS 27.0.1 takes at once */
++
++/* As a 64-bit program lays them out: the kernel's struct radvisory is packed, and shorter. */
++struct user_radvisory {
++	int64_t         ra_offset;
++	int32_t         ra_count;
++	int32_t         ra_pad;
++};
++struct user_radvisoryv {
++	uint32_t        rav_flags;
++	uint32_t        rav_count;
++	uint64_t        rav_ranges;     /* struct user_radvisory * */
++};
++
+ #define VFS_PRIV_DIRLSEEK_ENTITLEMENT \
+ 	"com.apple.private.vfs.dirlseek"
+ 
+@@ -2964,10 +2981,10 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 
+ 	case F_SETFD:
+ 		AUDIT_ARG(value32, (uint32_t)uap->arg);
+-		/* a guard keeps the mark that it put: seen on macOS 27.0.1 */
++		/* GUARD_CLOSE put the mark, and keeps it; no other guard does: seen on macOS 27.0.1 */
+ 		if (uap->arg & FD_CLOFORK) {
+ 			fp->fp_flags |= FP_CLOFORK;
+-		} else if (!fp->fp_guard_attrs) {
++		} else if (!(fp->fp_guard_attrs & GUARD_CLOSE)) {
+ 			fp->fp_flags &= ~FP_CLOFORK;
+ 		}
+ 		if (uap->arg & FD_CLOEXEC) {
+@@ -3852,6 +3869,51 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 		goto outdrop;
+ 	}
+ 
++	case F_RDADVISEV: {
++		/* F_RDADVISE for up to 64 ranges, one after the other: the answers are those of macOS 27.0.1 */
++		struct user_radvisoryv advice;
++
++		if (fp->f_type != DTYPE_VNODE) {
++			error = EBADF;
++			goto out;
++		}
++		vp = (struct vnode *)fp_get_data(fp);
++		proc_fdunlock(p);
++
++		if ((error = copyin(argp, &advice, sizeof(advice)))) {
++			goto outdrop;
++		}
++		if (advice.rav_count == 0 || advice.rav_count > F_RDADVISEV_MAX) {
++			error = EINVAL;
++			goto outdrop;
++		}
++		/* where the pages wait is only advice too: whoever may ask for it is not refused */
++		if ((advice.rav_flags & F_RDADVISEV_NOAGE) &&
++		    !IOCurrentTaskHasEntitlement(VFS_RDADVISEV_NOAGE_ENTITLEMENT)) {
++			error = EPERM;
++			goto outdrop;
++		}
++		if ((error = vnode_getwithref(vp)) != 0) {
++			goto outdrop;
++		}
++		for (uint32_t nth = 0; nth < advice.rav_count && error == 0; nth++) {
++			struct user_radvisory range;
++			struct radvisory ra_struct;
++
++			error = copyin(advice.rav_ranges + nth * sizeof(range), &range, sizeof(range));
++			if (error == 0 && (range.ra_offset < 0 || range.ra_count < 0)) {
++				error = EINVAL;
++			}
++			if (error == 0) {
++				ra_struct.ra_offset = range.ra_offset;
++				ra_struct.ra_count = range.ra_count;
++				error = VNOP_IOCTL(vp, F_RDADVISE, (caddr_t)&ra_struct, 0, &context);
++			}
++		}
++		(void)vnode_put(vp);
++		goto outdrop;
++	}
++
+ 	case F_FLUSH_DATA:
+ 
+ 		if (fp->f_type != DTYPE_VNODE) {
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index b7602fa..8e474be 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -233,6 +233,47 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 		}
+ 
+ 		break;
++	case WORK_INTERVAL_OPERATION_START:
++	case WORK_INTERVAL_OPERATION_UPDATE:
++	case WORK_INTERVAL_OPERATION_FINISH: {
++		/*
++		 * Darwin on the Pi: the published source answers ENOTSUP to these three.  AppKit aborts an
++		 * application whose scrolling its monitor's thread follows when START fails.  The answers
++		 * are those of macOS 27.0.1 (tests/guest/work_interval_guest.c).  They steer Apple's
++		 * performance controller, and this kernel has none: only the thread's own interval is
++		 * looked at, and an instance gets its number.
++		 */
++		static _Atomic uint64_t last_instance_id;
++		struct work_interval_instance_data instance;
++		uint32_t flags = 0;
++
++		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0 ||
++		    uap->len < sizeof(instance)) {
++			return EINVAL;
++		}
++		if ((error = copyin(uap->arg, &instance, sizeof(instance)))) {
++			return error;
++		}
++		if (operation != WORK_INTERVAL_OPERATION_START && instance.wiid_instance_id == 0) {
++			break;
++		}
++		if (kern_work_interval_get_own_flags(current_thread(), uap->work_interval_id,
++		    &flags) != KERN_SUCCESS) {
++			return EINVAL;
++		}
++		/* an interval of the type DEFAULT gives its instances no number */
++		if (operation == WORK_INTERVAL_OPERATION_START &&
++		    (flags & WORK_INTERVAL_TYPE_MASK) != WORK_INTERVAL_TYPE_DEFAULT) {
++			instance.wiid_instance_id = os_atomic_inc(&last_instance_id, relaxed);
++			error = copyout(&instance.wiid_instance_id,
++			    uap->arg + offsetof(struct work_interval_instance_data, wiid_instance_id),
++			    sizeof(instance.wiid_instance_id));
++			if (error) {
++				return error;
++			}
++		}
++		break;
++	}
+ 	case WORK_INTERVAL_OPERATION_NOTIFY:
+ 		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0) {
+ 			return EINVAL;
+diff --git a/bsd/sys/fcntl_private.h b/bsd/sys/fcntl_private.h
+index f845eaa..b775327 100644
+--- a/bsd/sys/fcntl_private.h
++++ b/bsd/sys/fcntl_private.h
+@@ -123,6 +123,7 @@
+ #define F_RELEASE_BG_ACCESS     109      /* Release background access to a file */
+ 
+ #define F_DUPFD_CLOFORK         115      /* mark the dup with FD_CLOFORK (macOS 27) */
++#define F_RDADVISEV             116      /* F_RDADVISE for several ranges (macOS 27) */
+ 
+ #endif /* (_POSIX_C_SOURCE && !_DARWIN_C_SOURCE) */
+ 
+diff --git a/bsd/sys/work_interval.h b/bsd/sys/work_interval.h
+index 3d5e78c..22ab32f 100644
+--- a/bsd/sys/work_interval.h
++++ b/bsd/sys/work_interval.h
+@@ -296,6 +296,9 @@ int     work_interval_leave(void);
+ #define WORK_INTERVAL_OPERATION_NOTIFY  0x00000003      /* arg is a work_interval_notification_t */
+ #define WORK_INTERVAL_OPERATION_CREATE2 0x00000004      /* arg is a work_interval_create_params */
+ #define WORK_INTERVAL_OPERATION_JOIN    0x00000005      /* arg is a port_name */
++#define WORK_INTERVAL_OPERATION_START   0x00000006      /* arg is a work_interval_instance_data (macOS 27) */
++#define WORK_INTERVAL_OPERATION_UPDATE  0x00000007      /* arg is a work_interval_instance_data (macOS 27) */
++#define WORK_INTERVAL_OPERATION_FINISH  0x00000008      /* arg is a work_interval_instance_data (macOS 27) */
+ #define WORK_INTERVAL_OPERATION_GET_FLAGS 0x00000009    /* arg is a port name */
+ #define WORK_INTERVAL_OPERATION_SET_NAME  0x0000000a    /* arg is name string (char[WORK_INTERVAL_NAME_MAX])*/
+ #define WORK_INTERVAL_OPERATION_SET_WORKLOAD_ID  0x0000000b    /* arg is a work_interval_workload_id_params */
+@@ -328,6 +331,22 @@ struct work_interval_notification {
+ };
+ typedef struct work_interval_notification *work_interval_notification_t;
+ 
++/*
++ * What libsystem_kernel of macOS 27 hands over for one instance of an interval (one frame), as
++ * its accessors write it: 96 bytes, and the system call takes no less.
++ */
++struct work_interval_instance_data {
++	uint64_t        wiid_work_interval_id;
++	uint64_t        wiid_instance_id;       /* out param of START; 0: UPDATE and FINISH do nothing */
++	uint64_t        wiid_start;
++	uint64_t        wiid_finish;
++	uint64_t        wiid_deadline;
++	uint64_t        wiid_complexity;
++	uint32_t        wiid_create_flags;
++	uint32_t        wiid_reserved;
++	uint64_t        wiid_telemetry[5];
++};
++
+ struct work_interval_create_params {
+ 	uint64_t        wicp_id;          /* in/out param */
+ 	mach_port_name_t wicp_port;       /* in/out param */
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index caef317..d8ee30f 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -1088,6 +1088,24 @@ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_a
+ 	return KERN_SUCCESS;
+ }
+ 
++kern_return_t
++kern_work_interval_get_own_flags(thread_t thread, uint64_t work_interval_id, uint32_t *flags)
++{
++	assert(thread == current_thread());
++
++	struct work_interval *work_interval = thread->th_work_interval;
++	task_t task = current_task();
++
++	/* the conditions of kern_work_interval_notify() */
++	if (work_interval == NULL || work_interval->wi_id != work_interval_id ||
++	    work_interval->wi_creator_uniqueid != get_task_uniqueid(task) ||
++	    work_interval->wi_creator_pidversion != get_task_version(task)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	*flags = work_interval->wi_create_flags;
++	return KERN_SUCCESS;
++}
++
+ /* Start at 1, 0 is not a valid work interval ID */
+ static _Atomic uint64_t unique_work_interval_id = 1;
+ 
+diff --git a/osfmk/kern/work_interval.h b/osfmk/kern/work_interval.h
+index 21adaca..d66f90c 100644
+--- a/osfmk/kern/work_interval.h
++++ b/osfmk/kern/work_interval.h
+@@ -130,6 +130,9 @@ kern_work_interval_join(thread_t thread, mach_port_name_t port_name);
+ 
+ extern kern_return_t
+ kern_work_interval_notify(thread_t thread, struct kern_work_interval_args* kwi_args);
++/* the flags of the interval that the thread has adopted, if it is that one and the task made it */
++extern kern_return_t
++kern_work_interval_get_own_flags(thread_t thread, uint64_t work_interval_id, uint32_t *flags);
+ extern kern_return_t
+ kern_work_interval_set_name(mach_port_name_t port_name, char *name, size_t len);
+ extern kern_return_t
+-- 
+2.52.0
+

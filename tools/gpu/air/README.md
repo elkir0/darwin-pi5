@@ -155,6 +155,33 @@ Not taken: a threadgroup pointer made into an integer and back, refused with a s
 `tests/test_air_int64.py`, `test_air_narrow.py`, `test_air_v3d_code.py`, `test_air_address_space.py`,
 `test_air_malum.py`.
 
+### What Apple's GPU answers, where exp2, log2 and the low bits did (2026-12-28)
+
+Project Malum measured five of Apple's GPU's answers and mended its own translator (`430923f9`, `69c31eeb`, `8011f6c6`,
+`851e1f4f`, `54ae145d`; Copyright (c) 2026 cam396, MIT); ours had the same faults. The values were read off an Apple M4
+(macOS 27.2) with a program outside this tree: `tests/test_air_values.py` and `tests/test_air_border.py` hold them.
+
+- **pow** (`air_pow`): `pow` and `fast_pow` were `nir_fpow`, exp2(log2(x) * y), which is NaN for every x < 0 and for
+  pow(0, 0); Apple answers pow(-2, 2) = 4, pow(-2, 3) = -8, pow(x, 0) = 1 and pow(1, NaN) = 1, in safe math as in fast.
+  Now the power of |x| with the sign of x put back for an odd whole exponent, which for a -0 is what tells -inf from
+  +inf. A constant exponent that is not whole, a gamma curve, is left as it was and costs what it did; `powr` stays
+  `nir_fpow`. (Softpipe computes pow with C's powf, so the fault was the V3D's; the tests hold the new lowering to
+  Apple's values all the same.)
+- **A float made a char, uchar, short or ushort** (`air_narrow_float`, `narrow_float`): NIR's conversions are 32 bits wide
+  and the low bits were kept, so char(128.0) was -128. Held to the type's range in floating point first now, 0 for a NaN.
+- **The sRGB pack and unpack** (`air.pack.unorm4x8.srgb.*`, `air.unpack.unorm4x8.srgb.*`): taken for the linear ones,
+  silently. Red, green and blue go through the curve, alpha stays linear. They are the four sRGB names of Apple's
+  `metal_pack`; a pack or unpack name with any other third part is refused.
+- **A shader's own border colour** (`rwa_sampler_state.border_color`): Apple's compiler writes `clamp_to_border` with
+  opaque black or white as the address mode of clamp_to_zero and the colour in bits 56-57, and the colour was looked for
+  at clamp_to_border's own code, so such a sampler read transparent black. A clamp_to_zero with a colour is
+  clamp_to_border now, and the API's descriptor carries its colour too.
+- **Safe math**: in `-fno-fast-math` Metal's compiler puts no fast-math flag on anything, and every `air.*` call was
+  lowered as if it had them: mix(x, y, 0) was x, min and clamp lost their NaNs. A call without flags keeps NaNs,
+  infinities and signed zeros now. The plain arithmetic needed it too: built "exact" it still folded x * 0 and x - x to 0,
+  which NIR's rules for them need only nsz and nnan for. And `lp_split_ffma` gives the split multiply and add the fused
+  one's restrictions, or fma(x, 0, y) was y. `mix` without flags is x + (y - x) * a, as Metal defines it.
+
 ### OpenGL's `texture2D()` on the V3D (DarwinTV, 2026-12-26)
 
 Apple's converter of GLSL programs (`tools/gpu/metal/glcoreir.m`) has each `texture2D()` add to its LOD bias a float of

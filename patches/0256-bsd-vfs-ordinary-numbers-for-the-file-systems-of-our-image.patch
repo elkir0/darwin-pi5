@@ -1,0 +1,39 @@
+From 89a54f6e41e89ba7cdacce6600a930add27c391f Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 28 Dec 2026 18:53:50 -0400
+Subject: [PATCH] bsd/vfs: ordinary numbers for the file systems of our image
+ (macOS route)
+
+msdosfs and mockfs had four letters for a number, 'msdo' and 'mock'. vfs_init() makes vfs.generic.maxtypenum from the highest
+one, and getvfsbyname(3) asks for every number below it, one sysctl each: 1.8 billion of them for a name that is not there.
+netbiosd did it after each Wi-Fi join, half an hour of a core, and mount_msdos and diskutil mount did not come back for a FAT
+volume. They are 4 and 5 now, below what a kext is given.
+---
+ bsd/vfs/vfs_conf.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/vfs/vfs_conf.c b/bsd/vfs/vfs_conf.c
+index 46129c0..25ed382 100644
+--- a/bsd/vfs/vfs_conf.c
++++ b/bsd/vfs/vfs_conf.c
+@@ -114,8 +114,15 @@ enum fs_type_num {
+ 	FT_ROUTEFS = 21,
+ 	FT_NULLFS = 22,
+ 	FT_BINDFS = 23,
+-	FT_MOCKFS  = 0x6D6F636B,
+-	FT_MSDOSFS = 0x6D73646F
++	/*
++	 * darwin-pi5: these two were four letters read as a number ('mock' is Apple's own, for
++	 * kernels that hold nothing else). vfs_init() makes maxvfstypenum from the highest number
++	 * of this table, and getvfsbyname(3) asks for every number below it, one sysctl each: with
++	 * 'msdo' that is 1.8 billion of them for a name that is not there. netbiosd did it at each
++	 * Wi-Fi join, and mount_msdos never came back. Below fstypenumstart, no kext is given them.
++	 */
++	FT_MSDOSFS = 4,		/* what 4.4BSD gave it (VT_MSDOSFS) */
++	FT_MOCKFS = 5
+ };
+ 
+ int fstypenumstart = FT_BINDFS + 1;
+-- 
+2.52.0
+

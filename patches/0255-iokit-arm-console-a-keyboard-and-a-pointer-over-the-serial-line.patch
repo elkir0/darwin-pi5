@@ -1,0 +1,598 @@
+From d0157ba2a8d11ff1ac37e4b6278fcbaa2a693dcb Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 28 Dec 2026 18:53:50 -0400
+Subject: [PATCH] iokit/arm, console: a keyboard and a pointer over the serial
+ line, for a test bench (macOS route)
+
+With the boot argument dtvhidserial=1, off by default, a frame that arrives on the debug UART is not given to the console: it
+is the report of a virtual boot keyboard or absolute pointer, two units more in the interface that gives the USB HID devices to
+the kext. A damaged frame does nothing, and what is pressed is let go after a second without a frame. The bench works the board
+with it (hil hid); no kit has the argument.
+---
+ iokit/Kernel/arm/DtvXHCI.cpp      | 229 +++++++++++++++++++++++++++---
+ iokit/Kernel/arm/dtv_serial_hid.h | 186 ++++++++++++++++++++++++
+ osfmk/console/serial_general.c    |  10 ++
+ 3 files changed, 408 insertions(+), 17 deletions(-)
+ create mode 100644 iokit/Kernel/arm/dtv_serial_hid.h
+
+diff --git a/iokit/Kernel/arm/DtvXHCI.cpp b/iokit/Kernel/arm/DtvXHCI.cpp
+index 4323120..b7a5959 100644
+--- a/iokit/Kernel/arm/DtvXHCI.cpp
++++ b/iokit/Kernel/arm/DtvXHCI.cpp
+@@ -40,6 +40,7 @@
+ #include <kern/sched_prim.h>
+ #include <kern/thread.h>
+ #include <libkern/OSAtomic.h>
++#include <os/atomic_private.h>
+ #include <pexpert/arm/protos.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+@@ -54,6 +55,7 @@
+ #include "dtv_pcie_ecam.h"
+ #include "dtv_pcie_rp1.h"
+ #include "dtv_rp1_irq.h"
++#include "dtv_serial_hid.h"
+ #include "dtv_usb_disk_use.h"
+ #include "dtv_usb_msd.h"
+ #include "dtv_usbhost.h"
+@@ -842,8 +844,12 @@ int dtv_usb_disk_flush(uint32_t unit)
+  * controller's mutex) and handed to fn by the dtv_xhci thread with no lock held, one at a
+  * time; unregister waits until a delivery to that unit is over (never call it from fn).
+  * All return 0 or an errno (ENODEV, EINVAL, EBUSY).
++ *
++ * With dtvhidserial=1 (a test bench only, dtv_serial_hid.h) two more units follow those of the
++ * controllers: a keyboard and an absolute pointer whose reports come over the serial line.
+  * -------------------------------------------------------------------------- */
+ #define DTV_USB_HID_UNITS (DTV_XHCI_MAX_HC * DTV_XHCI_HID_MAX)
++#define DTV_USB_HID_ALL_UNITS (DTV_USB_HID_UNITS + DTV_SERIAL_HID_KINDS)
+ #define DTV_USB_HID_FIFO 64u
+ #define DTV_XHCI_HID_RETRY_MS 500u
+ 
+@@ -868,21 +874,17 @@ static struct dtv_usb_hid_msg dtv_usb_hid_fifo[DTV_USB_HID_FIFO];
+ static uint32_t dtv_usb_hid_head; /* next to deliver */
+ static uint32_t dtv_usb_hid_tail; /* next to fill */
+ static uint32_t dtv_usb_hid_dropped;
+-static struct dtv_usb_hid_client dtv_usb_hid_clients[DTV_USB_HID_UNITS];
++static struct dtv_usb_hid_client dtv_usb_hid_clients[DTV_USB_HID_ALL_UNITS];
+ static uint32_t dtv_usb_hid_delivering = UINT32_MAX; /* the unit fn runs for, or none */
+ static thread_t dtv_usb_hid_delivering_thread;
+ static bool dtv_usb_hid_published;
+ static uint32_t dtv_usb_hid_delivered;
+ 
+-/* The core's report callback: copy into the FIFO (the controller's mutex is held). */
+-static void dtv_usb_hid_sink(void *ctx, uint32_t unit, const uint8_t *report, uint32_t len)
++static void dtv_usb_hid_queue(uint32_t unit, uint32_t generation, const uint8_t *report,
++			      uint32_t len)
+ {
+-	const struct dtv_xhci_hc_ctx *hc = (const struct dtv_xhci_hc_ctx *)ctx;
+ 	uint32_t next;
+ 
+-	if (hc == NULL || hc->index >= DTV_XHCI_MAX_HC || unit >= DTV_XHCI_HID_MAX) {
+-		return;
+-	}
+ 	if (len > DTV_XHCI_HID_REPORT_MAX) {
+ 		len = DTV_XHCI_HID_REPORT_MAX;
+ 	}
+@@ -896,8 +898,8 @@ static void dtv_usb_hid_sink(void *ctx, uint32_t unit, const uint8_t *report, ui
+ 	} else {
+ 		struct dtv_usb_hid_msg *m = &dtv_usb_hid_fifo[dtv_usb_hid_tail];
+ 
+-		m->unit = hc->index * DTV_XHCI_HID_MAX + unit;
+-		m->generation = dtv_xhci_states[hc->index].hid[unit].generation;
++		m->unit = unit;
++		m->generation = generation;
+ 		m->len = len;
+ 		memcpy(m->data, report, len);
+ 		dtv_usb_hid_tail = next;
+@@ -905,6 +907,109 @@ static void dtv_usb_hid_sink(void *ctx, uint32_t unit, const uint8_t *report, ui
+ 	lck_mtx_unlock(&dtv_usb_hid_lock);
+ }
+ 
++/* The core's report callback: copy into the FIFO (the controller's mutex is held). */
++static void dtv_usb_hid_sink(void *ctx, uint32_t unit, const uint8_t *report, uint32_t len)
++{
++	const struct dtv_xhci_hc_ctx *hc = (const struct dtv_xhci_hc_ctx *)ctx;
++
++	if (hc == NULL || hc->index >= DTV_XHCI_MAX_HC || unit >= DTV_XHCI_HID_MAX) {
++		return;
++	}
++	dtv_usb_hid_queue(hc->index * DTV_XHCI_HID_MAX + unit,
++			  dtv_xhci_states[hc->index].hid[unit].generation, report, len);
++}
++
++/* --- The keyboard and the pointer of the serial line (dtv_serial_hid.h) ----------------------
++ *
++ * The console's reader (serial_keyboard_poll()) has the characters, one thread, its interrupts
++ * masked: it may take no lock there.  It parses them, leaves the whole reports in a ring that it
++ * alone fills, and wakes the dtv_xhci thread as an interrupt does; that thread, which alone
++ * empties the ring, gives them to the kext in the order of the others. */
++#define DTV_SERIAL_HID_RING 64u
++
++static bool dtv_serial_hid_on;
++static struct dtv_serial_hid_parser dtv_serial_hid_parser;
++static struct dtv_serial_hid_report dtv_serial_hid_ring[DTV_SERIAL_HID_RING];
++static _Atomic uint32_t dtv_serial_hid_head; /* the reader's: next to fill */
++static _Atomic uint32_t dtv_serial_hid_tail; /* the dtv_xhci thread's: next to take */
++static _Atomic uint32_t dtv_serial_hid_lost;
++static struct dtv_serial_hid_held dtv_serial_hid_held[DTV_SERIAL_HID_KINDS];
++static uint32_t dtv_serial_hid_said;
++
++extern "C" bool dtv_serial_hid_char(char c);
++
++/* A character of the serial line: true, it was ours and the console does not get it. */
++bool dtv_serial_hid_char(char c)
++{
++	uint32_t head, next;
++
++	if (!dtv_serial_hid_on) {
++		return false;
++	}
++	switch (dtv_serial_hid_take(&dtv_serial_hid_parser, (uint8_t)c)) {
++	case DTV_SERIAL_HID_NOT_OURS:
++		return false;
++	case DTV_SERIAL_HID_TAKEN:
++		return true;
++	case DTV_SERIAL_HID_REPORT:
++		break;
++	}
++	head = os_atomic_load(&dtv_serial_hid_head, relaxed);
++	next = (head + 1u) % DTV_SERIAL_HID_RING;
++	if (next == os_atomic_load(&dtv_serial_hid_tail, acquire)) {
++		os_atomic_inc(&dtv_serial_hid_lost, relaxed);
++		return true;
++	}
++	dtv_serial_hid_ring[head] = dtv_serial_hid_parser.report;
++	os_atomic_store(&dtv_serial_hid_head, next, release);
++	OSIncrementAtomic64(&dtv_xhci_irq_total);
++	thread_wakeup((event_t)&dtv_xhci_irq_event);
++	return true;
++}
++
++static bool dtv_serial_hid_holding(void)
++{
++	return dtv_serial_hid_held[DTV_SERIAL_HID_KEYBOARD].down ||
++	       dtv_serial_hid_held[DTV_SERIAL_HID_POINTER].down;
++}
++
++/* The reports that came, and what nobody holds any more (dtv_xhci thread, no lock held). */
++static void dtv_serial_hid_pump(void)
++{
++	uint64_t now = dtv_xhci_kern_now_us(NULL);
++	uint32_t tail, good;
++
++	if (!dtv_serial_hid_on) {
++		return;
++	}
++	tail = os_atomic_load(&dtv_serial_hid_tail, relaxed);
++	while (tail != os_atomic_load(&dtv_serial_hid_head, acquire)) {
++		struct dtv_serial_hid_report r = dtv_serial_hid_ring[tail];
++
++		tail = (tail + 1u) % DTV_SERIAL_HID_RING;
++		os_atomic_store(&dtv_serial_hid_tail, tail, release);
++		dtv_serial_hid_note(&dtv_serial_hid_held[r.kind], &r, now);
++		dtv_usb_hid_queue(DTV_USB_HID_UNITS + r.kind, 1u, r.data, r.len);
++	}
++	for (uint32_t kind = 0; kind < DTV_SERIAL_HID_KINDS; kind++) {
++		struct dtv_serial_hid_report r;
++
++		if (dtv_serial_hid_let_go(&dtv_serial_hid_held[kind], now, &r)) {
++			dtv_usb_hid_queue(DTV_USB_HID_UNITS + kind, 1u, r.data, r.len);
++			IOLog("dtv serial-hid: the %s was let go: no frame for a second\n",
++			      kind == DTV_SERIAL_HID_KEYBOARD ? "keyboard" : "pointer");
++		}
++	}
++	/* How many came, at 1, 2, 4, 8...: never what they say. */
++	good = dtv_serial_hid_parser.good;
++	if (good != 0u && good >= 2u * dtv_serial_hid_said) {
++		dtv_serial_hid_said = good;
++		IOLog("dtv serial-hid: %u frames, %u wrong, %u without room\n", good,
++		      dtv_serial_hid_parser.bad,
++		      os_atomic_load(&dtv_serial_hid_lost, relaxed));
++	}
++}
++
+ /* Hand the queued reports to their clients, no lock held during a call (dtv_xhci thread). */
+ static void dtv_usb_hid_deliver(void)
+ {
+@@ -921,7 +1026,7 @@ static void dtv_usb_hid_deliver(void)
+ 		}
+ 		m = dtv_usb_hid_fifo[dtv_usb_hid_head];
+ 		dtv_usb_hid_head = (dtv_usb_hid_head + 1u) % DTV_USB_HID_FIFO;
+-		if (m.unit < DTV_USB_HID_UNITS && dtv_usb_hid_clients[m.unit].fn != NULL &&
++		if (m.unit < DTV_USB_HID_ALL_UNITS && dtv_usb_hid_clients[m.unit].fn != NULL &&
+ 		    dtv_usb_hid_clients[m.unit].generation == m.generation) {
+ 			fn = dtv_usb_hid_clients[m.unit].fn;
+ 			refcon = dtv_usb_hid_clients[m.unit].refcon;
+@@ -982,7 +1087,55 @@ int dtv_usb_hid_unregister(uint32_t unit);
+ 
+ int dtv_usb_hid_units(void)
+ {
+-	return (int)DTV_USB_HID_UNITS;
++	return (int)(dtv_serial_hid_on ? DTV_USB_HID_ALL_UNITS : DTV_USB_HID_UNITS);
++}
++
++/* The two units of the serial line: there from the start, their generation is 1 for good. */
++static bool dtv_serial_hid_unit(uint32_t unit)
++{
++	return dtv_serial_hid_on && unit >= DTV_USB_HID_UNITS && unit < DTV_USB_HID_ALL_UNITS;
++}
++
++static const uint8_t *dtv_serial_hid_desc(uint32_t unit, uint32_t *len)
++{
++	if (unit == DTV_USB_HID_UNITS + DTV_SERIAL_HID_KEYBOARD) {
++		*len = sizeof(dtv_serial_hid_keyboard_desc);
++		return dtv_serial_hid_keyboard_desc;
++	}
++	*len = sizeof(dtv_serial_hid_pointer_desc);
++	return dtv_serial_hid_pointer_desc;
++}
++
++static int dtv_serial_hid_info(uint32_t unit, uint32_t *generation, uint16_t *vid, uint16_t *pid,
++			       uint8_t *subclass, uint8_t *protocol, uint32_t *location,
++			       uint32_t *desc_len)
++{
++	bool keyboard = unit == DTV_USB_HID_UNITS + DTV_SERIAL_HID_KEYBOARD;
++	uint32_t len;
++
++	(void)dtv_serial_hid_desc(unit, &len);
++	if (generation != NULL) {
++		*generation = 1u;
++	}
++	if (vid != NULL) {
++		*vid = 0x1209u; /* pid.codes: numbers for tests, no product has them */
++	}
++	if (pid != NULL) {
++		*pid = keyboard ? 0x0001u : 0x0002u;
++	}
++	if (subclass != NULL) {
++		*subclass = keyboard ? 1u : 0u;
++	}
++	if (protocol != NULL) {
++		*protocol = keyboard ? 1u : 0u;
++	}
++	if (location != NULL) {
++		*location = 0x7f000000u | (unit << 8);
++	}
++	if (desc_len != NULL) {
++		*desc_len = len;
++	}
++	return 0;
+ }
+ 
+ int dtv_usb_hid_info(uint32_t unit, uint32_t *generation, uint16_t *vid, uint16_t *pid,
+@@ -993,6 +1146,10 @@ int dtv_usb_hid_info(uint32_t unit, uint32_t *generation, uint16_t *vid, uint16_
+ 	const struct dtv_xhci_hid *h;
+ 	lck_mtx_t *mtx;
+ 
++	if (dtv_serial_hid_unit(unit)) {
++		return dtv_serial_hid_info(unit, generation, vid, pid, subclass, protocol, location,
++					   desc_len);
++	}
+ 	if (unit >= DTV_USB_HID_UNITS || idx >= dtv_xhci_num_hc) {
+ 		return ENODEV;
+ 	}
+@@ -1038,12 +1195,24 @@ int dtv_usb_hid_descriptor(uint32_t unit, uint32_t generation, void *buf, uint32
+ 	lck_mtx_t *mtx;
+ 	uint32_t n;
+ 
+-	if (unit >= DTV_USB_HID_UNITS || idx >= dtv_xhci_num_hc) {
+-		return ENODEV;
+-	}
+ 	if (buf == NULL && len != 0u) {
+ 		return EINVAL;
+ 	}
++	if (dtv_serial_hid_unit(unit)) {
++		const uint8_t *desc = dtv_serial_hid_desc(unit, &n);
++
++		if (generation != 1u) {
++			return ENODEV;
++		}
++		if (actual != NULL) {
++			*actual = n;
++		}
++		memcpy(buf, desc, n < len ? n : len);
++		return 0;
++	}
++	if (unit >= DTV_USB_HID_UNITS || idx >= dtv_xhci_num_hc) {
++		return ENODEV;
++	}
+ 	mtx = dtv_xhci_lock_for(idx);
+ 	lck_mtx_lock(mtx);
+ 	h = &dtv_xhci_states[idx].hid[u];
+@@ -1067,7 +1236,7 @@ int dtv_usb_hid_register(uint32_t unit, uint32_t generation, dtv_usb_hid_report_
+ 	uint32_t now_generation = 0;
+ 	int rc;
+ 
+-	if (unit >= DTV_USB_HID_UNITS || fn == NULL) {
++	if (unit >= DTV_USB_HID_ALL_UNITS || fn == NULL) {
+ 		return EINVAL;
+ 	}
+ 	rc = dtv_usb_hid_info(unit, &now_generation, NULL, NULL, NULL, NULL, NULL, NULL);
+@@ -1094,7 +1263,7 @@ int dtv_usb_hid_register(uint32_t unit, uint32_t generation, dtv_usb_hid_report_
+ 
+ int dtv_usb_hid_unregister(uint32_t unit)
+ {
+-	if (unit >= DTV_USB_HID_UNITS) {
++	if (unit >= DTV_USB_HID_ALL_UNITS) {
+ 		return EINVAL;
+ 	}
+ 	lck_mtx_lock(&dtv_usb_hid_lock);
+@@ -1196,6 +1365,17 @@ static bool dtv_xhci_probe_rp1_one(uint32_t idx, uintptr_t mmio, uint64_t cpu_ph
+  * The polling thread (handles 1 controller on QEMU, 2 controllers on RP1)
+  * -------------------------------------------------------------------------- */
+ 
++/* How long the thread sleeps without an interrupt. */
++static uint32_t dtv_xhci_nap_ms(void)
++{
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	if (dtv_serial_hid_holding()) {
++		return 100u; /* to let go in time of what the serial line holds */
++	}
++#endif
++	return 1000u;
++}
++
+ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ {
+ 	static const uint32_t rp1_offsets[DTV_XHCI_MAX_HC] = {
+@@ -1453,6 +1633,11 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 			lck_mtx_unlock(mtx);
+ 		}
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (dtv_serial_hid_on && !dtv_usb_hid_published) {
++			dtv_usb_hid_published = true;
++			IOService::publishResource("DtvUSBHID");
++		}
++		dtv_serial_hid_pump();
+ 		dtv_usb_hid_deliver(); /* no controller mutex held */
+ #endif
+ 
+@@ -1460,7 +1645,7 @@ static void dtv_xhci_thread(void *arg __unused, wait_result_t result __unused)
+ 			/* Sleep until MSI-X IRQ arrives (1 s periodic fallback for
+ 			 * hotplug/watchdog). */
+ 			uint64_t deadline = 0u;
+-			clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
++			clock_interval_to_deadline(dtv_xhci_nap_ms(), kMillisecondScale, &deadline);
+ 			assert_wait_deadline((event_t)&dtv_xhci_irq_event, THREAD_UNINT, deadline);
+ 			if (OSAddAtomic64(0, &dtv_xhci_irq_total) != seen_irq) {
+ 				clear_wait(current_thread(), THREAD_AWAKENED);
+@@ -1629,6 +1814,16 @@ bool DtvXHCI::start(IOService *provider)
+ 		return false;
+ 	}
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	int serial_hid = 0;
++
++	if (PE_parse_boot_argn("dtvhidserial", &serial_hid, sizeof(serial_hid)) && serial_hid == 1) {
++		IOLog("dtv serial-hid: ON (dtvhidserial=1): whoever holds the serial line types and "
++		      "clicks here, for a test bench only\n");
++		dtv_serial_hid_on = true;
++	}
++#endif
++
+ 	kr = kernel_thread_start(dtv_xhci_thread, NULL, &thread);
+ 	if (kr != KERN_SUCCESS) {
+ 		IOLog("dtv xhci: cannot start the thread (%d)\n", (int)kr);
+diff --git a/iokit/Kernel/arm/dtv_serial_hid.h b/iokit/Kernel/arm/dtv_serial_hid.h
+new file mode 100644
+index 0000000..968c17f
+--- /dev/null
++++ b/iokit/Kernel/arm/dtv_serial_hid.h
+@@ -0,0 +1,186 @@
++/*
++ * A keyboard and a pointer that come over the serial line, for a test bench (DtvXHCI.cpp, the
++ * macOS route only; boot argument dtvhidserial=1, off by default).
++ *
++ * The bench sees the screen of the board and holds the other end of its debug UART.  With the
++ * argument, a frame that arrives there is not given to the console: it is the report of a virtual
++ * USB device, which the kext hands to Apple's IOHIDFamily as it does a real one's.  Whoever holds
++ * the wires of the UART can then type and click, without a password: that is why it is off.
++ *
++ * A frame: 0x02, a letter, the payload in hexadecimal, the sum of the characters from the letter to
++ * the last digit (modulo 256, two digits), 0x03.
++ *   K   8 bytes: a boot keyboard's report (USB HID 1.11, appendix B.1)
++ *   M   6 bytes: buttons, X and Y (little-endian, 0..32767 over the screen), wheel
++ * What is wrong is dropped whole, and never reaches the console: a byte lost on the line would
++ * otherwise type hexadecimal digits there.
++ *
++ * The parser and what is held down, alone: no kernel header, no lock and no log, so that
++ * tests/test_serial_hid.py runs them on the Mac.
++ */
++
++#ifndef DTV_SERIAL_HID_H
++#define DTV_SERIAL_HID_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define DTV_SERIAL_HID_KEYBOARD 0u
++#define DTV_SERIAL_HID_POINTER 1u
++#define DTV_SERIAL_HID_KINDS 2u
++#define DTV_SERIAL_HID_REPORT_MAX 8u
++#define DTV_SERIAL_HID_LET_GO_US 1000000ull /* a key is let go when its frames stop */
++
++struct dtv_serial_hid_report {
++	uint8_t kind; /* DTV_SERIAL_HID_KEYBOARD or _POINTER */
++	uint8_t len;
++	uint8_t data[DTV_SERIAL_HID_REPORT_MAX];
++};
++
++struct dtv_serial_hid_parser {
++	bool inside;	/* after 0x02 */
++	uint8_t digits; /* hexadecimal digits taken, the sum's two included */
++	uint8_t sum;	/* of the characters so far, the sum's two not included */
++	uint8_t check;
++	struct dtv_serial_hid_report report;
++	uint32_t good, bad;
++};
++
++enum dtv_serial_hid_took {
++	DTV_SERIAL_HID_NOT_OURS = 0, /* a character for the console */
++	DTV_SERIAL_HID_TAKEN,
++	DTV_SERIAL_HID_REPORT, /* the frame is whole and right: parser->report */
++};
++
++static inline int dtv_serial_hid_digit(uint8_t c)
++{
++	if (c >= '0' && c <= '9') {
++		return c - '0';
++	}
++	if (c >= 'a' && c <= 'f') {
++		return c - 'a' + 10;
++	}
++	return -1;
++}
++
++/* One character of the line. */
++static inline enum dtv_serial_hid_took dtv_serial_hid_take(struct dtv_serial_hid_parser *p,
++							   uint8_t c)
++{
++	int digit;
++
++	if (c == 0x02u) {
++		if (p->inside) {
++			p->bad++; /* the end of the one before was lost */
++		}
++		p->inside = true;
++		p->digits = 0;
++		p->sum = 0;
++		p->check = 0;
++		p->report.len = 0;
++		return DTV_SERIAL_HID_TAKEN;
++	}
++	if (!p->inside) {
++		return DTV_SERIAL_HID_NOT_OURS;
++	}
++	if (p->report.len == 0u) { /* the letter gives the length */
++		if (c != 'K' && c != 'M') {
++			goto wrong;
++		}
++		p->report.kind = c == 'K' ? DTV_SERIAL_HID_KEYBOARD : DTV_SERIAL_HID_POINTER;
++		p->report.len = c == 'K' ? 8u : 6u;
++		p->sum = c;
++		return DTV_SERIAL_HID_TAKEN;
++	}
++	if (p->digits == 2u * p->report.len + 2u) {
++		p->inside = false;
++		if (c != 0x03u || p->check != p->sum) {
++			goto wrong;
++		}
++		p->good++;
++		return DTV_SERIAL_HID_REPORT;
++	}
++	digit = dtv_serial_hid_digit(c);
++	if (digit < 0) {
++		goto wrong;
++	}
++	if (p->digits < 2u * p->report.len) {
++		uint8_t *byte = &p->report.data[p->digits / 2u];
++
++		*byte = (uint8_t)((p->digits & 1u) ? *byte << 4 | digit : digit);
++		p->sum = (uint8_t)(p->sum + c);
++	} else {
++		p->check = (uint8_t)(p->check << 4 | digit);
++	}
++	p->digits++;
++	return DTV_SERIAL_HID_TAKEN;
++wrong:
++	p->inside = false;
++	p->bad++;
++	return DTV_SERIAL_HID_TAKEN;
++}
++
++/* What is held down, and since when no frame says so any more. */
++struct dtv_serial_hid_held {
++	bool down;
++	uint64_t last_us;
++	struct dtv_serial_hid_report report;
++};
++
++/* A report goes to the kext: a key or a button that it holds is remembered. */
++static inline void dtv_serial_hid_note(struct dtv_serial_hid_held *h,
++				       const struct dtv_serial_hid_report *r, uint64_t now_us)
++{
++	h->down = false;
++	h->last_us = now_us;
++	h->report = *r;
++	if (r->kind == DTV_SERIAL_HID_KEYBOARD) {
++		for (uint32_t i = 0; i < r->len; i++) {
++			h->down |= r->data[i] != 0u;
++		}
++	} else {
++		h->down = r->data[0] != 0u;
++	}
++}
++
++/* Is it time to let go?  Then *out is the report that does it, to be given to the kext. */
++static inline bool dtv_serial_hid_let_go(struct dtv_serial_hid_held *h, uint64_t now_us,
++					 struct dtv_serial_hid_report *out)
++{
++	if (!h->down || now_us - h->last_us < DTV_SERIAL_HID_LET_GO_US) {
++		return false;
++	}
++	*out = h->report;
++	if (out->kind == DTV_SERIAL_HID_KEYBOARD) {
++		for (uint32_t i = 0; i < out->len; i++) {
++			out->data[i] = 0;
++		}
++	} else {
++		out->data[0] = 0; /* the pointer stays where it is */
++		out->data[5] = 0;
++	}
++	h->down = false;
++	return true;
++}
++
++/* HID 1.11, appendix E.6: a boot keyboard, without its lamps. */
++static const uint8_t dtv_serial_hid_keyboard_desc[] = {
++    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01,		     /* Generic Desktop, Keyboard, Application */
++    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0x00,  /* the modifiers, a bit each */
++    0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,  /* */
++    0x75, 0x08, 0x95, 0x01, 0x81, 0x01,		     /* a byte of nothing */
++    0x05, 0x07, 0x19, 0x00, 0x29, 0xe7, 0x15, 0x00,  /* six keys, a usage each */
++    0x26, 0xe7, 0x00, 0x75, 0x08, 0x95, 0x06, 0x81, 0x00, 0xc0,
++};
++
++/* An absolute pointer: three buttons, X and Y on 0..32767, a wheel. */
++static const uint8_t dtv_serial_hid_pointer_desc[] = {
++    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, /* Mouse, Pointer */
++    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, /* the buttons */
++    0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
++    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x7f, /* X and Y, absolute */
++    0x35, 0x00, 0x46, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
++    0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x35, 0x00, 0x45, 0x00, /* the wheel, relative */
++    0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xc0, 0xc0,
++};
++
++#endif /* DTV_SERIAL_HID_H */
+diff --git a/osfmk/console/serial_general.c b/osfmk/console/serial_general.c
+index b1ca47a..ffb5543 100644
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -39,6 +39,11 @@
+ #include <console/serial_protos.h>
+ #include <libkern/section_keywords.h>
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/* true: the character belongs to a frame of a test bench's keyboard, DtvXHCI.cpp */
++extern bool dtv_serial_hid_char(char c);
++#endif
++
+ extern void cons_cinput(char ch);               /* The BSD routine that gets characters */
+ 
+ SECURITY_READ_ONLY_LATE(unsigned int) serialmode;                               /* Serial mode keyboard and console control */
+@@ -86,6 +91,11 @@ serial_keyboard_poll(void)
+ 		if (chr < 0) { /* The serial buffer is empty */
+ 			break;
+ 		}
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++		if (dtv_serial_hid_char((char)chr)) {
++			continue;
++		}
++#endif
+ 		cons_cinput((char)chr); /* Buffer up the character */
+ 	}
+ 
+-- 
+2.52.0
+

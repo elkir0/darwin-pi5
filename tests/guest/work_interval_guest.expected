@@ -26,4 +26,34 @@ wi: an application: CA_CLIENT (as AppKit): told of a frame: yes
 wi: an application: CA_CLIENT (as AppKit): given back: yes
 wi: an application: CA_CLIENT again: Operation already in progress
 wi: the application: ran, 0
+wi: instance: CA_CLIENT (as AppKit): start: yes, a number yes
+wi: instance: CA_CLIENT (as AppKit): start again: another number yes
+wi: instance: CA_CLIENT (as AppKit): update: yes
+wi: instance: CA_CLIENT (as AppKit): finish: yes
+wi: instance: CA_CLIENT (as AppKit): start: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: Invalid argument, and a number: Invalid argument, no number: yes
+wi: instance: CA_CLIENT (as AppKit): update: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: yes, and a number: Invalid argument, no number: yes
+wi: instance: CA_CLIENT (as AppKit): finish: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: yes, and a number: Invalid argument, no number: yes
+wi: instance: CA_CLIENT (as AppKit): given back, then start: Invalid argument, finish: Invalid argument
+wi: instance: DEFAULT, adopted: start: yes, a number no
+wi: instance: DEFAULT, adopted: update: yes
+wi: instance: DEFAULT, adopted: finish: yes
+wi: instance: DEFAULT, adopted: start: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: Invalid argument, and a number: Invalid argument, no number: yes
+wi: instance: DEFAULT, adopted: update: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: yes, and a number: Invalid argument, no number: yes
+wi: instance: DEFAULT, adopted: finish: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: yes, and a number: Invalid argument, no number: yes
+wi: instance: DEFAULT, adopted: given back, then start: Invalid argument, finish: Invalid argument
+wi: instance: DEFAULT, not adopted: start: Invalid argument, a number no
+wi: instance: DEFAULT, not adopted: update: yes
+wi: instance: DEFAULT, not adopted: finish: yes
+wi: instance: DEFAULT, not adopted: start: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: Invalid argument, and a number: Invalid argument, no number: Invalid argument
+wi: instance: DEFAULT, not adopted: update: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: yes, and a number: Invalid argument, no number: yes
+wi: instance: DEFAULT, not adopted: finish: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: yes, and a number: Invalid argument, no number: yes
+wi: instance: DEFAULT, not adopted: given back, then start: Invalid argument, finish: Invalid argument
+wi: instance: DEFAULT, left again: start: Invalid argument, a number no
+wi: instance: DEFAULT, left again: update: yes
+wi: instance: DEFAULT, left again: finish: yes
+wi: instance: DEFAULT, left again: start: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: Invalid argument, and a number: Invalid argument, no number: Invalid argument
+wi: instance: DEFAULT, left again: update: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: yes, and a number: Invalid argument, no number: yes
+wi: instance: DEFAULT, left again: finish: too short: Invalid argument, nothing given: Invalid argument, no interval: Invalid argument, another interval: yes, and a number: Invalid argument, no number: yes
+wi: instance: DEFAULT, left again: given back, then start: Invalid argument, finish: Invalid argument
+wi: the application, its frames: ran, 0
 wi: end

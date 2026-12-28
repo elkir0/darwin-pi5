@@ -157,7 +157,7 @@ def make_macos(
             run(["diskutil", "apfs", "resizeContainer", container, "0"], what="growing macOS")
             for name, role in ((DATA, "D"), (PREBOOT, "B"), (VM, "V")):
                 _add_volume(container, name, role)
-            group = _uuid(disk, DATA)
+            group = disk.volume_uuid(DATA)
             data = _fill_data(kit, media, disk, folder, choices, staged_list)
             preboot = _fill_preboot(media, disk, folder, group)
         say("   owners, flags and the volume group")
@@ -173,10 +173,6 @@ def make_macos(
     return identity
 
 
-def _uuid(disk: Attached, name: str) -> str:
-    return next(v["APFSVolumeUUID"].upper() for v in disk.volumes() if v["Name"] == name)
-
-
 def _write_what_root_writes(
     image: Path,
     data: Mapping[int, apfs.InodeEdit],
@@ -184,6 +180,9 @@ def _write_what_root_writes(
     group: str,
 ) -> DiskIdentity:
     with ImageFile(image, writable=True) as container:
+        found = container.volume(name=DATA).uuid
+        if found != group:  # Preboot has a folder of that name, and macOS looks for it
+            raise InstallError(f"the Data volume is {found} in the image, and macOS said {group}")
         for name, edits in ((DATA, data), (PREBOOT, preboot)):
             container.volume(name=name).edit_inodes(edits)
         for name in (SYSTEM, DATA):
