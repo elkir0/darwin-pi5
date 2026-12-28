@@ -371,7 +371,7 @@ def test_choices_says_what_may_be_chosen(monkeypatch: pytest.MonkeyPatch) -> Non
     }
     assert result["keyboards"] == list(rootfs.KEYBOARDS)
     assert result["timezones"] == sorted(result["timezones"])
-    assert {"Europe/Paris", "Etc/UTC", "US/Pacific"} <= set(result["timezones"])
+    assert {"Europe/Paris", "Etc/UTC", "America/Los_Angeles"} <= set(result["timezones"])
     languages = result["languages"]
     assert languages[0] == {"id": "eu-ES", "name": "eu-ES"}
     assert {"id": "fr-FR", "name": "Français (France)"} in languages
