@@ -43,13 +43,16 @@ class Profile:
     about: str
 
 
+# The two have the same line. Until 2026-12-28 the first was the lab's ``daily``, "everyday", where
+# stand-ins answer for Apple's Sandbox and AMFI: macOS kept the Wi-Fi off in it, and the folders
+# that it made there were refused to their own programs in the other one (m27-ssd-14, m27-ssd-16).
 PROFILES = {
-    "everyday": Profile(
-        "everyday",
-        "daily",
+    "open": Profile(
+        "open",
+        "strict",
         2,
         "payload.bin",
-        "stand-ins answer for Apple's Sandbox and AMFI; what is added to the system goes in here",
+        "Apple's own Sandbox and AMFI; the system's files may be written, to add something there",
     ),
     "strict": Profile(
         "strict",

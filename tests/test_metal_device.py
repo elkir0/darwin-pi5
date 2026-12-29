@@ -255,6 +255,17 @@ def test_a_heap_gives_again_what_was_made_aliasable(program: list[str]) -> None:
     passed(run(program, "heap"), 13)
 
 
+def test_a_picture_over_a_programs_memory_has_its_mipmaps(program: list[str]) -> None:
+    """Said to stay where it was, a picture had its first level alone, and QuartzCore drew the
+    others: noise, or nothing, for every picture at less than half its size (Q191)."""
+    passed(run(program, "levels"), 6)
+
+
+def test_an_encoder_keeps_what_it_is_given(program: list[str]) -> None:
+    """A sampler that a program released between its setting and the draw ended the program."""
+    passed(run(program, "keeps"), 7)
+
+
 def test_nothing_waits_for_a_compute_pipeline_that_is_being_made(program: list[str]) -> None:
     """Its translation held the lock of the one context, and with it every draw of the process."""
     passed(run(program, "compute"), 5)

@@ -7,8 +7,8 @@ It takes an Apple silicon Mac, a drive with nothing on it that you need, and an 
 
     - **It is a beta**, tried on one Pi 5 with 4 GB. Parts of macOS do not work, some fail, and nobody promises that it starts on your board.
       There is **no warranty** of any kind (`LICENSE`).
-    - **It is less safe than a Mac.** Some of Apple's protections are lifted or answered for by stand-ins, more of them in the
-      *everyday* profile than in the *strict* one, and this macOS receives no security updates. Do not sign in to an Apple
+    - **It is less safe than a Mac.** Some of Apple's protections are lifted or answered for by stand-ins, one more in the
+      *open* profile than in the *strict* one, and this macOS receives no security updates. Do not sign in to an Apple
       account, keep no private data on it, type no password that you use elsewhere
       ([the web on the Pi](web-access.md), [the list of what is lifted](security-debt.md)).
     - **The drive is erased**, all of it.
@@ -119,7 +119,7 @@ in your home folder. If something stops it, run the same command again: it goes 
 
 | Option | What it does |
 |---|---|
-| `--profile everyday` | starts with stand-ins in place of Apple's Sandbox and AMFI, and without System Integrity Protection. When nothing is said the disk starts *strict*: Apple's own protections, as on a Mac. **In *everyday* macOS keeps the Wi-Fi off at the moment**: use the cable there |
+| `--profile open` | starts with System Integrity Protection lifted: an administrator, or a program that he lets, may write among the system's own files. Apple's other protections stay on. When nothing is said the disk starts *strict*, with all of them, as on a Mac |
 | `--size 120g` | the size of macOS's part, 56 GB when nothing is said |
 | `--autologin` | opens the session without a password. Whoever holds the disk can then read the password back |
 | `--local-network` | keeps the Pi on your local network: no web at all. Without it, public sites open and Apple's servers stay refused ([how](web-access.md)) |
@@ -162,20 +162,22 @@ The Pi 5 finds the drive with its factory settings. Its bootloader reads disks p
 NVMe, USB, again). **The installer never writes to the board's own memory (EEPROM)**, and nor does the disk. If you changed that
 order yourself, put USB (`4`) back in it.
 
-### Strict or everyday
+### Strict or open
 
-The disk has both, and *strict* is the one to use: in *everyday* macOS keeps the Wi-Fi off at the moment. To change, open its
-partition `BOOT`, on the Pi itself or on another computer (on both: `diskutil list`, then `sudo diskutil mount disk4s1` with your
-drive's number), edit `config.txt`, and move the `#` from one of the two first lines to the
-other:
+The disk has both ways to start, and *strict* is the one to use. *Open* is for who adds something among the system's own files, a
+driver for example: System Integrity Protection is lifted, the rest is the same. Go back to *strict* when it is done.
+
+To change, open the disk's partition `BOOT`, on the Pi itself or on another computer (on both: `diskutil list`, then
+`sudo diskutil mount disk4s1` with your drive's number), edit `config.txt`, move the `#` from one of the two first lines to the
+other, and restart:
 
 ```text
 #ramfsfile=payload.bin
 ramfsfile=payload-strict.bin
 ```
 
-If you go to *strict* after using *everyday*, some folders made in between are refused by Apple's Sandbox. In *everyday* first run
-`sudo /usr/local/libexec/dtv/containers.sh`; then, in *strict*, see what `/usr/local/libexec/dtv/vaults.sh` says at its top.
+Beta 01 and Beta 02 had *everyday* in the place of *open*: stand-ins answered there for Apple's Sandbox, macOS kept the Wi-Fi off, and some
+folders made then are refused to their own programs in *strict*, which end again and again. If you used it, make the disk again.
 
 ## When something goes wrong
 

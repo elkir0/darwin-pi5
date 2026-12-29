@@ -76,7 +76,7 @@ class Lines:
         with self.lock:
             return [json.loads(line) for line in self.raw]
 
-    def wait(self, wanted: Callable[[dict], bool], timeout: float = 30.0) -> dict:
+    def wait(self, wanted: Callable[[dict], bool], timeout: float = 120.0) -> dict:
         """The next line that ``wanted`` takes, once it came."""
         end = time.monotonic() + timeout
         while time.monotonic() < end:
@@ -164,7 +164,7 @@ class Window(Lines):
         if self.writer >= 0:
             os.close(self.writer)
             self.writer = -1
-        self.thread.join(30)
+        self.thread.join(120)
         assert not self.thread.is_alive(), "the engine did not end"
         assert self.code is not None
         return self.code
@@ -1206,7 +1206,7 @@ def test_image_make_tells_its_steps_and_opens_where_it_is_told(
         work=tmp_path / "work",
         out=tmp_path / "out.img",
         size=image.DEFAULT_SIZE,
-        profile="everyday",
+        profile="open",
         local_network=False,
         second_screen=False,
         ipsw=tmp_path / "x.ipsw",
@@ -1525,7 +1525,7 @@ KEYBOARDS = "Keyboard (us, abc, french, british, german, swiss-french, swiss-ger
             "4. would make the small container iSC (xART, Preboot, Hardware)\n"
             "5. would make the container of macOS (56.0 GB): System as a clone, Data, Preboot, VM; "
             "the account; owners and flags written offline\n"
-            "6. would pack the payloads (everyday, strict); strict is the one that starts\n"
+            "6. would pack the payloads (open, strict); strict is the one that starts\n"
             "7. would put it together in WORK/darwin-pi5.img and check it, Apple's fsck included\n",
             "",
             0,

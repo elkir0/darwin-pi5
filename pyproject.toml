@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "darwin-pi5"
-version = "0.1.0b2"
+version = "0.1.0b3"
 description = "macOS userland on a Raspberry Pi 5, via a from-source XNU port"
 readme = "README.md"
 requires-python = ">=3.11"

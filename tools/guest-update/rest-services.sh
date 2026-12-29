@@ -22,7 +22,8 @@ LIST=${REST_LIST:-$SCRIPT_DIR/services.tsv}
 STATE=${REST_STATE:-/usr/local/libexec/dtv/rest-services.taken}
 USER_ID=${REST_UID:-501}
 
-say() { echo "rest-services: $*"; }
+# macOS takes /dev/console away when the login window comes: words that nobody hears are no failure
+say() { { echo "rest-services: $*"; } 2> /dev/null || :; }
 usage() { echo "usage: $0 on|off|show [GROUP]" >&2; }
 
 ACTION=${1:-}

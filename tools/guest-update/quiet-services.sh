@@ -16,7 +16,8 @@ set -u
 SERVICES="com.apple.fairplayd com.apple.lskdd"
 verb=disable
 [ "${1:-}" = --undo ] && verb=enable
-say() { echo "quiet-services: $*"; }
+# macOS takes /dev/console away when the login window comes: words that nobody hears are no failure
+say() { { echo "quiet-services: $*"; } 2> /dev/null || :; }
 [ "$(id -u)" = 0 ] || { say "to be run as root"; exit 1; }
 bad=0
 for s in $SERVICES; do

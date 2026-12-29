@@ -1,0 +1,19 @@
+a guess: 0
+then its line is there: 2
+a guess that comes too late: 0
+then its line is there: 2
+a guess without looking for the owner: 22
+a guess that ends an ownership: 22
+a guess with a priority: 22
+a request for a thread with a guess: 22
+an owner that is known: 0
+a thousand guesses of another: 0
+then the owner's line is there: 0
+a wake before the wait: 0
+a guess after it: 0
+then its line is there: 0
+a guess: 0
+the guessed thread's next wait: until it is woken, wake 0
+then its line is there: 0
+waits: many, 0 early, 0 together, 0 lost
+wait_owner_guest: end

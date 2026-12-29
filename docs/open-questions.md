@@ -2338,17 +2338,41 @@ history; it is how the next agent knows what was already tried.
   `tests/test_air_returned_pointers.py`, `tests/test_metal_coreimage.py`), and a refused compute pipeline is printed. At least 24 of CoreImage's kernels were refused so; none is now.
   Not explained: on the board the symbols of several layers (`gear.badge`) were right before. **Open beside it:** RenderBox samples texels of new textures that nothing wrote,
   which may leave a dark band in an icon; 11 of CoreImage's filters differ from a Mac's (softpipe); `CIDepthBlurEffect` crashes on our device.
-- **Q191 — why are some of Spotlight's icons coloured noise, or missing?** Open (`m27-ssd-14`, modules `u98` and `u100`).
-  The Calculator's is noise in the icon's own shape, black, white and saturated, another one at each start; those of
-  System Settings' panes are nearly empty, their small badge right. The Calendar's, which its application draws, is right, and
-  so are all of them in the Finder and the Dock. It looks like memory that nothing wrote, read as `RGBA16Float`. Not the
-  heaps: `-makeAliasable` was mended on the way, no texture is refused any more, and the icon stayed. To look at next: when the
-  copy of a no-copy buffer or of a surface is taken, against when the program draws the picture into it (`rw_pages_hash`,
-  `-dtvCallerBytesModified`), and whether its deallocator is called too soon.
+- **Q191 — why were some of Spotlight's icons coloured noise, or missing?** Answered (2026-12-28), seen right on the board
+  (`m27-ssd-15`). It was every picture that a program leaves in its own memory and that is drawn at less than half its size;
+  Spotlight has icons of 128 pixels at 30. QuartzCore asks the device `-supportsBufferlessClientStorageTexture`. Apple's
+  devices say no (an M4's); `_MTLDevice` says yes for a class that does not answer, and ours did not. Told yes, QuartzCore asks
+  for a texture of eight mipmap levels over the pixels of the first, and for nothing that makes the others: they were what the
+  memory had held before, an older icon at times. Told no, it copies the picture in and has the levels made. The Finder's and
+  the Dock's icons are drawn at their size, and Calendar's is a surface. Of the 365 answers without an argument that
+  `_MTLDevice` has a default for, this is the only yes of ours that an M4 says no to, but for two about emulations that nothing
+  here reaches. (Found with `CARenderer` in a program of our own, whose calls to the device were listed on a Mac and on the Pi.)
 - **Q192 — why does the everyday profile keep the Wi-Fi off?** Open (`m27-ssd-14`). Twice out of twice
   `networksetup` says `Off (forced)` and « all AirPort network services are disabled », and macOS disables the interface at the
   start; the same disk in the strict profile joins by itself. The two command lines differ by `dtvapplesec=255`,
-  `dtvsbcheck=1` and `ipc_control_port_options=0`.
+  `dtvsbcheck=1` and `ipc_control_port_options=0`. **Answered in part (`m27-ssd-16`):** with the strict
+  profile's line and System Integrity Protection off, the Wi-Fi is joined. It is the stand-in for Apple's Sandbox and AMFI, not
+  the missing protection. The installer has no such profile any more (`open` took its place, `m27-ssd-17`); the lab's `daily` has it still.
+- **Q193 — why has a mounted disk image no icon on the desktop?** Open (`m27-ssd-15`). `NSWorkspace` gives an empty picture for
+  the volume, before anything is drawn. Its `IOMediaIcon` is `Removable.icns` of `IOStorageFamily.kext`, which is there. The
+  start disk has an icon file of its own (`tools/guest-update/volume-icon.sh`).
+- **Q194 — why did `locationd` crash at more than half of the starts?** Answered (2026-12-28), mended and seen on the board
+  (`m27-ssd-18`, patch 0257). A thread that waits in `dispatch_sync()` has its place in the queue on its own stack; the kernel
+  let it go before its turn, the stack was used again, and the queue then ran what it found there. The libdispatch of macOS 27
+  sends the kernel a guess of who runs a queue: a kevent of `EVFILT_WORKLOOP` whose `fflags` are 0x388, 0x200 of them unknown to
+  the published kernel, whose `ident` is the guessed thread. Ours made it a wake given in advance. It is a race, so nothing but
+  `locationd` had shown it; a program with two threads of different priorities and one serial queue fails within seconds.
+  Macs were right in all these runs. (Found with a log of each `kevent_id()` of such a program, interposed.)
+- **Q196 — does macOS lose a thread that was asked for?** Answered (2026-12-29): yes, macOS 27.0.1 on a Mac, each time
+  `tests/guest/lost_request_guest.c` asks for a thread and gives the guess of Q194 in one call. The kernel takes the guess although
+  a thread was asked for; the thread comes, is given nothing, for an owner is known, and leaves; the same request made again calls
+  nobody. In programs it is a race of microseconds. Our kernel with macOS 27's own rule stopped a test program for ever in one run of
+  a dozen; with "no guess beside a request" it did not in 14 (patch 0257). The words of macOS 27.2.1's kernel are the same at
+  that place. The same test program was not stopped once in 484
+  runs on a Mac (an M4, macOS 27.0.1).
+- **Q195 — why does a restart take 16 seconds before the kernel's end?** Open (2026-12-28). `com.apple.fskit.msdos`, which macOS
+  starts for the FAT volume of the start files, takes 5 seconds to end; launchd calls that a stall after 2, and has a report made
+  of every process that is left, 14 seconds of work here. Nothing is lost.
 
 ## Bluetooth on the macOS 27 route (2026-12-24)
 

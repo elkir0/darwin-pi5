@@ -96,7 +96,7 @@ has (`py39.py` gives the repository's tools what they use of 3.11).
 | the kernel | `kernel.py` | Apple's kexts joined (`tools.prelink`), the trust cache of Apple's three lists and our programs |
 | iSC | `rootfs.py` | 2 GiB, with the volumes xART, Preboot and Hardware |
 | macOS | `rootfs.py`, `filetree.py`, `apfs.py` | a clone of Apple's System image grown, with Data, Preboot and VM; the administrator account, Pi Companion in `/Applications` and the Dock; `launchd-list.plist` (`tools.launchdlist`) |
-| the payloads | `kernel.py` | `payload.bin` (*everyday*) and `payload-strict.bin`, from `daily.conf` and `strict.conf` of `configs/macos-27/profiles`, with `launchd-list` as a blob |
+| the payloads | `kernel.py` | `payload.bin` (*open*) and `payload-strict.bin`, both from `strict.conf` of `configs/macos-27/profiles`, the first with System Integrity Protection lifted (`--lp-sip0 2`), with `launchd-list` as a blob |
 | the disk | `boot.py`, `fat32.py`, `gpt.py`, `compose.py` | one file: BOOT, iSC, macOS |
 | the check | `verify.py` | our reading, then `fsck_msdos -n` and `fsck_apfs -n` |
 

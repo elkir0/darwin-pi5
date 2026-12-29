@@ -70,7 +70,7 @@ window.DemoEngine = (function () {
 			var free = scenario === 'no-room' ? 42000000000 : 183000000000;
 			var needed = scenario === 'no-room' ? 86000000000 : image ? 60000000000 : 86000000000;
 			return {
-				kit: { version: '0.1.0-beta.2', macos: '27.2.1', build: '26B131' },
+				kit: { version: '0.1.0-beta.3', macos: '27.2.1', build: '26B131' },
 				mac: { version: '15.3', arm64: true },
 				missing: scenario === 'missing-tools' ? ['python3'] : [],
 				image: image ? { path: image, checked: true } : null,

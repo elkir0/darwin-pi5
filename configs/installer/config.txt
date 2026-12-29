@@ -4,7 +4,7 @@
 
 # ---- how macOS starts: keep ONE of these two lines without the "#" ----
 # payload-strict.bin  strict: Apple's own protections are on, the usual one
-# payload.bin         everyday: stand-ins in their place
+# payload.bin         open: the same, but the system may be changed
 @RAMFSFILE@
 
 # ---- nothing to change below ----

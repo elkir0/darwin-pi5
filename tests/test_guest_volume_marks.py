@@ -664,3 +664,63 @@ def test_vaults_keeps_the_folder_when_chflags_refuses(tmp_path: Path) -> None:
     assert sorted(p.name for p in caches.iterdir()) == ["A"]
     assert "vaults: refused: /Library/Caches/A" in done.stdout
     assert done.stdout.splitlines()[-1] == "vaults: 0 set aside, 0 good, 1 refused"
+
+
+def account(box: Path, letters: str, name: str, labelled: bool) -> Path:
+    """An account's folder of temporary files, with one vault in it that has its own label."""
+    folder = box / "root/System/Volumes/Data/private/var/folders" / letters / name
+    vault = folder / "0/dmd"
+    vault.mkdir(parents=True)
+    marked = [vault, folder, folder.parent] if labelled else [vault]
+    with (box / "xattr-db").open("a") as labels, (box / "find-datavault").open("a") as vaults:
+        labels.writelines(f"{path}\t00bb\n" for path in marked)
+        vaults.write(f"{vault}\n")
+    return folder
+
+
+def test_vaults_sets_aside_an_accounts_folder_without_its_label(tmp_path: Path) -> None:
+    """macOS asked for the label while our stand-in answered; every vault below is refused then,
+    its own label or not: dmd and ScreenTimeAgent ended at each start (m27-ssd-16)."""
+    box = vaults_box(tmp_path)
+    good, made_then = account(box, "px", "one", True), account(box, "vd", "two", False)
+    (box / "find-datavault").write_text(f"{good}/0/dmd\n")  # as find sees them after the move
+    done = run(box, "vaults.sh")
+    assert done.returncode == 0, done.stderr
+    assert (good / "0/dmd").is_dir()
+    assert not made_then.parent.exists()  # the folder of two letters was made with it
+    aside = box / "root/System/Volumes/Data/private/var/folders-vd.before-sandbox"
+    assert (aside / "two/0/dmd").is_dir()
+    assert calls(box, "chflags") == [["chflags", "-R", "nodatavault", str(made_then.parent)]]
+    assert done.stdout.splitlines() == [
+        "vaults: set aside: /private/var/folders/vd",
+        "vaults: restart now: the temporary files of an account were set aside",
+        "vaults: 1 set aside, 1 good, 0 refused",
+    ]
+    again = run(box, "vaults.sh")
+    assert again.stdout == "vaults: 0 set aside, 1 good, 0 refused\n"
+
+
+def test_vaults_leaves_the_neighbours_of_an_accounts_folder(tmp_path: Path) -> None:
+    box = vaults_box(tmp_path)
+    service = account(box, "zz", "service", True)
+    made_then = service.parent / "two"
+    (made_then / "0").mkdir(parents=True)
+    (box / "find-datavault").write_text("")
+    done = run(box, "vaults.sh")
+    assert done.returncode == 0, done.stderr
+    assert service.is_dir() and not made_then.exists()
+    var = box / "root/System/Volumes/Data/private/var"
+    assert (var / "folders-two.before-sandbox/0").is_dir()
+
+
+def test_vaults_keeps_an_accounts_folder_that_is_refused(tmp_path: Path) -> None:
+    box = vaults_box(tmp_path)
+    made_then = account(box, "vd", "two", False)
+    (box / "find-datavault").write_text("")
+    (box / "chflags-fail").write_text("")
+    done = run(box, "vaults.sh")
+    assert done.returncode == 1 and (made_then / "0/dmd").is_dir()
+    assert done.stdout.splitlines() == [
+        "vaults: refused: /private/var/folders/vd",
+        "vaults: 0 set aside, 0 good, 1 refused",
+    ]

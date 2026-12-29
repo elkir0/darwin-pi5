@@ -130,7 +130,7 @@ def test_config_txt_starts_the_chosen_profile(profile: str) -> None:
 
 
 def test_config_txt_with_two_payloads_or_none_is_refused() -> None:
-    text = boot.config_text(TEMPLATE, "everyday")
+    text = boot.config_text(TEMPLATE, "open")
     for wrong in (text.replace("#ramfsfile", "ramfsfile"), text.replace("\nramfsfile", "\n#x")):
         with pytest.raises(InstallError, match="payloads"):
             boot.chosen_payload(wrong)
@@ -155,14 +155,19 @@ def words(profile: str, **more: bool) -> set[str]:
 
 
 @pytest.mark.parametrize("split", [False, True])
-def test_the_boot_lines_fit_and_differ_as_the_lab_s_do(split: bool) -> None:
-    everyday, strict = words("everyday", split=split), words("strict", split=split)
-    assert "dtvapplesec=255" in strict - everyday
-    assert (PROFILES["everyday"].sip_off, PROFILES["strict"].sip_off) == (2, 0)
-    lost = {word.split("=")[0] for word in everyday - strict}
-    assert {"ipc_control_port_options", "dtvsbcheck"} <= lost
-    # on one line, what only measures may have made room; nothing else goes
-    assert lost - {"ipc_control_port_options", "dtvsbcheck"} <= (set() if split else set(MEASURES))
+def test_the_two_starts_have_apples_protections_and_differ_by_one(split: bool) -> None:
+    """Where stand-ins answered for Apple's Sandbox, macOS kept the Wi-Fi off, and the folders that
+    it made were refused to their own programs under the real one (m27-ssd-14, m27-ssd-16)."""
+    assert set(PROFILES) == {"open", "strict"}
+    assert (PROFILES["open"].sip_off, PROFILES["strict"].sip_off) == (2, 0)
+    assert words("open", split=split) == words("strict", split=split)
+    for name in PROFILES:
+        line = words(name, split=split)
+        assert "dtvapplesec=255" in line
+        assert not {"ipc_control_port_options", "dtvsbcheck"} & {w.split("=")[0] for w in line}
+        # on one line, what only measures may have made room; nothing else goes
+        gone = {word.split("=")[0] for word in words(name, split=True) - line}
+        assert gone <= (set() if split else set(MEASURES))
     for profile in PROFILES:
         assert "dtvnet_open=0" in words(profile, split=split, local_network=True)
         assert "dtvnet_open=2" in words(profile, split=split)

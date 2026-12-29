@@ -1,0 +1,213 @@
+From 5b018512ee6d7e39fb609e25f02fd5388c9c1abd Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Mon, 28 Dec 2026 23:55:24 -0400
+Subject: [PATCH] bsd/kern: the guess of a queue's owner, as macOS 27's
+ libdispatch gives it (macOS route)
+
+A thread that waits in dispatch_sync() tells the kernel who runs the queue. The libdispatch of macOS 27 marks a mere guess with
+a bit of its own, 0x200 of a workloop's fflags, and the published kernel, of macOS 26.5, does not know it: it took the guess for
+a wake given in advance and kept it. The next wait of the guessed thread came back at once, before its turn. From two threads of
+different priorities on, two blocks of a serial queue could run together, a queue could stop for ever, or libdispatch ended the
+program; locationd ended so at 8 starts of 13.
+
+A guess is now taken only for a workloop that has no owner, no servicer and no thread request, it leaves no knote, and a thread
+request takes it off again. Not beside a request, which macOS 27 allows: the thread that comes is sent back while an owner is
+known, and the waiters stay for ever (seen on the board in one run of a dozen).
+
+tests/guest/wait_owner_guest.c asks the same of a Mac.
+---
+ bsd/kern/kern_event.c   | 57 ++++++++++++++++++++++++++++++++++++++---
+ bsd/sys/event_private.h | 11 +++++++-
+ bsd/sys/eventvar.h      |  1 +
+ 3 files changed, 64 insertions(+), 5 deletions(-)
+
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
+index a7b2742..23ac446 100644
+--- a/bsd/kern/kern_event.c
++++ b/bsd/kern/kern_event.c
+@@ -2072,6 +2072,11 @@ filt_wlupdate(struct kqworkloop *kqwl, struct knote *kn,
+ 	uint64_t udata = 0;
+ 	struct turnstile *ts = TURNSTILE_NULL;
+ 
++	if (op == FILT_WLTOUCH && (kev->fflags & NOTE_WL_OWNER_HINT)) {
++		/* the thread has a knote of its own here: the kernel knows more than the guess */
++		return EJUSTRETURN;
++	}
++
+ 	filt_wllock(kqwl);
+ 
+ again:
+@@ -2189,6 +2194,21 @@ again:
+ 	 * Commit ownership and QoS changes if any, possibly wake up waiters
+ 	 */
+ 
++	/*
++	 * A guess of the owner and a request for a thread never live together. While
++	 * an owner is known no thread is asked for, and a thread that comes is sent
++	 * back: a wrong guess beside a request would leave its waiters for ever.
++	 */
++	if ((kev->fflags & NOTE_WL_OWNER_HINT) && (cur_owner || !new_owner ||
++	    kqr->tr_kq_qos_index || kqr_thread_requested(kqr))) {
++		new_owner = cur_owner;
++		goto out;
++	}
++	if (error == 0 && (kev->fflags & NOTE_WL_THREAD_REQUEST) &&
++	    kqwl->kqwl_owner_hint && !extra_thread_ref) {
++		new_owner = THREAD_NULL;
++	}
++
+ 	if (cur_owner == new_owner && action == KQWL_UTQ_NONE && !needs_wake) {
+ 		goto out;
+ 	}
+@@ -2200,8 +2220,18 @@ again:
+ 		new_owner = THREAD_NULL;
+ 	}
+ 
+-	if (cur_owner != new_owner) {
++	/* A thread was asked for since: the workloop's lock is the one that says so */
++	if ((kev->fflags & NOTE_WL_OWNER_HINT) && kqr_thread_requested(kqr)) {
++		new_owner = THREAD_NULL;
++	}
++
++	if (cur_owner == new_owner) {
++		if (cur_owner && cur_owner == extra_thread_ref) {
++			kqwl->kqwl_owner_hint = false;  /* the guess was right */
++		}
++	} else {
+ 		kqwl->kqwl_owner = new_owner;
++		kqwl->kqwl_owner_hint = new_owner && (kev->fflags & NOTE_WL_OWNER_HINT);
+ 		if (new_owner == extra_thread_ref) {
+ 			/* we just transfered this ref to kqwl_owner */
+ 			extra_thread_ref = THREAD_NULL;
+@@ -2317,6 +2347,9 @@ out:
+ 	if (extra_thread_ref) {
+ 		thread_deallocate_safe(extra_thread_ref);
+ 	}
++	if (error == 0 && (kev->fflags & NOTE_WL_OWNER_HINT)) {
++		return EJUSTRETURN;     /* done, and no knote is to stay */
++	}
+ 	return error;
+ }
+ 
+@@ -2429,7 +2462,8 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 	uint32_t command = (kn->kn_sfflags & NOTE_WL_COMMANDS_MASK);
+ 	switch (command) {
+ 	case NOTE_WL_THREAD_REQUEST:
+-		if (kn->kn_id != kqwl->kqwl_dynamicid) {
++		if (kn->kn_id != kqwl->kqwl_dynamicid ||
++		    (kn->kn_sfflags & NOTE_WL_OWNER_HINT)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2461,6 +2495,11 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
++		if ((kn->kn_sfflags & NOTE_WL_OWNER_HINT) &&
++		    (!(kn->kn_sfflags & NOTE_WL_DISCOVER_OWNER) || kn->kn_qos)) {
++			error = EINVAL;
++			goto out;
++		}
+ 		break;
+ 
+ 	case NOTE_WL_SYNC_IPC:
+@@ -2468,7 +2507,7 @@ filt_wlattach(struct knote *kn, struct kevent_qos_s *kev)
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+-		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER)) {
++		if (kn->kn_sfflags & (NOTE_WL_UPDATE_QOS | NOTE_WL_DISCOVER_OWNER | NOTE_WL_OWNER_HINT)) {
+ 			error = EINVAL;
+ 			goto out;
+ 		}
+@@ -2494,6 +2533,10 @@ out:
+ 		if (error == ESTALE && (kn->kn_sfflags & NOTE_WL_IGNORE_ESTALE)) {
+ 			error = 0;
+ 		}
++		/* A guess of the owner is taken without a knote */
++		if (error == EJUSTRETURN) {
++			error = 0;
++		}
+ 		knote_set_error(kn, error);
+ 		return result;
+ 	}
+@@ -2653,7 +2696,7 @@ filt_wlvalidate_kev_flags(struct knote *kn, struct kevent_qos_s *kev,
+ 	uint32_t new_commands = kev->fflags & NOTE_WL_COMMANDS_MASK;
+ 	uint32_t sav_commands = kn->kn_sfflags & NOTE_WL_COMMANDS_MASK;
+ 
+-	if ((kev->fflags & NOTE_WL_DISCOVER_OWNER) && (kev->flags & EV_DELETE)) {
++	if ((kev->fflags & (NOTE_WL_DISCOVER_OWNER | NOTE_WL_OWNER_HINT)) && (kev->flags & EV_DELETE)) {
+ 		return EINVAL;
+ 	}
+ 	if (kev->fflags & NOTE_WL_UPDATE_QOS) {
+@@ -2737,6 +2780,10 @@ out:
+ 			/* If userland wants ESTALE to be hidden, do not activate */
+ 			return result;
+ 		}
++		if (error == EJUSTRETURN) {
++			/* A guess of the owner, for a thread that has a knote here */
++			return result;
++		}
+ 		kev->flags |= EV_ERROR;
+ 		kev->data = error;
+ 		return result;
+@@ -3401,6 +3448,7 @@ kqworkloop_dealloc(struct kqworkloop *kqwl, bool hash_remove)
+ 		}
+ 		thread_deallocate(cur_owner);
+ 		kqwl->kqwl_owner = THREAD_NULL;
++		kqwl->kqwl_owner_hint = false;
+ 	}
+ 
+ 	if (kqwl->kqwl_state & KQ_HAS_TURNSTILE) {
+@@ -5645,6 +5693,7 @@ kqueue_threadreq_bind(struct proc *p, workq_threadreq_t kqr, thread_t thread,
+ 			 * owners and everything would basically go downhill from here.
+ 			 */
+ 			kqu.kqwl->kqwl_owner = THREAD_NULL;
++			kqu.kqwl->kqwl_owner_hint = false;
+ 			if (kqworkloop_override(kqu.kqwl)) {
+ 				thread_drop_kevent_override(thread);
+ 			}
+diff --git a/bsd/sys/event_private.h b/bsd/sys/event_private.h
+index 31dc0a4..52db237 100644
+--- a/bsd/sys/event_private.h
++++ b/bsd/sys/event_private.h
+@@ -258,6 +258,14 @@ typedef uint64_t kqueue_id_t;
+  * - NOTE_WL_UPDATE_QOS or NOTE_WL_DISCOVER_OWNER will have no effect
+  *
+  * This modifier doesn't affect NOTE_WL_END_OWNERSHIP.
++ *
++ * @const NOTE_WL_OWNER_HINT [in] (only with NOTE_WL_DISCOVER_OWNER, never with EV_DELETE)
++ * darwin-pi5: the libdispatch of macOS 27 sends this bit, that the published headers
++ * have not; the name is ours, the meaning is read from what macOS 27 does. The thread
++ * that is found is a guess of the owner: it is taken only for a workloop that has no
++ * owner, no servicer and no thread request, a thread request takes it off again, and no
++ * knote is left behind. Taken for an ordinary wake, its knote stayed in the kernel, and
++ * the next wait of that thread came back at once.
+  */
+ #define NOTE_WL_THREAD_REQUEST   0x00000001
+ #define NOTE_WL_SYNC_WAIT        0x00000004
+@@ -269,7 +277,8 @@ typedef uint64_t kqueue_id_t;
+ #define NOTE_WL_END_OWNERSHIP    0x00000020
+ #define NOTE_WL_DISCOVER_OWNER   0x00000080
+ #define NOTE_WL_IGNORE_ESTALE    0x00000100
+-#define NOTE_WL_UPDATES_MASK     0x000001f0 /* Mask of all the [in] updates above */
++#define NOTE_WL_OWNER_HINT       0x00000200
++#define NOTE_WL_UPDATES_MASK     0x000003f0 /* Mask of all the [in] updates above */
+ 
+ #define NOTE_WL_UPDATE_OWNER     0 /* ... compatibility define ... */
+ 
+diff --git a/bsd/sys/eventvar.h b/bsd/sys/eventvar.h
+index d5d2527..4e84bd8 100644
+--- a/bsd/sys/eventvar.h
++++ b/bsd/sys/eventvar.h
+@@ -356,6 +356,7 @@ struct kqworkloop {
+ 	os_ref_atomic_t     kqwl_retains;                 /* retain references */
+ 	thread_qos_t        kqwl_wakeup_qos;              /* QoS/override woke */
+ 	_Atomic uint8_t     kqwl_iotier_override;         /* iotier override */
++	bool                kqwl_owner_hint;              /* kqwl_owner is a guess (NOTE_WL_OWNER_HINT) */
+ 
+ #if CONFIG_PREADOPT_TG
+ 	/* The point of the kqwl_preadopt_tg_needs_redrive bit is to be able to
+-- 
+2.52.0
+

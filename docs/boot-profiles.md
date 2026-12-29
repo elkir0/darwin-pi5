@@ -53,6 +53,11 @@ Apple's and no password that is used elsewhere.
 
 Programs that a person puts in `/Applications` are not concerned.
 
+A disk of the installer has no `daily`. Its second way to start, *open*, is the line of `strict` with System Integrity Protection
+lifted (`--lp-sip0 2`), and what `strict` refuses to write is written there. Until 2026-12-28 it was `daily`, called *everyday*: macOS
+kept the Wi-Fi off in it, and an account whose first session was there had folders that `strict` refused to their own
+programs (`m27-ssd-14`, `-16`).
+
 ## Long compute jobs
 
 - `dtvgpu_slice=N` (0 without it, 8 in `daily`; 1 to 100 ms, needs `dtvgpu_queue=1`): a compute job of more than

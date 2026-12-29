@@ -14,6 +14,8 @@
  *   metal_device_host FILE.metallib compute    a compute pipeline is made and no draw waits
  *   metal_device_host FILE.metallib sampler    a sampler's border colour reaches the library
  *   metal_device_host FILE.metallib heap       a heap gives again what was made aliasable
+ *   metal_device_host FILE.metallib levels     a picture over a program's memory has its mipmaps
+ *   metal_device_host FILE.metallib keeps      an encoder keeps what it is given until it ends
  *
  * TEST_BOOT_ARGS stands for kern.bootargs and TEST_MEMSIZE for hw.memsize (bytes), both read
  * through the interposed sysctlbyname; TEST_AIR_LIBRARY names the compiler library.
@@ -116,8 +118,21 @@ static struct rwa_sampler *watched_sampler_create(struct rwa_device *mesa_device
 	return real_sampler_create(mesa_device, state, why, why_size);
 }
 
+static unsigned mipmaps_made;
+static int (*real_generate_mipmaps)(struct rwa_texture *, char *, size_t);
+
+static int watched_generate_mipmaps(struct rwa_texture *texture, char *why, size_t why_size)
+{
+	mipmaps_made++;
+	return real_generate_mipmaps(texture, why, why_size);
+}
+
 static void *test_dlsym(void *handle, const char *name)
 {
+	if (strcmp(name, "rwa_texture_generate_mipmaps") == 0) {
+		*(void **)&real_generate_mipmaps = dlsym(handle, name);
+		return real_generate_mipmaps != NULL ? (void *)watched_generate_mipmaps : NULL;
+	}
 	if (strcmp(name, "rwa_sampler_create") == 0) {
 		*(void **)&real_sampler_create = dlsym(handle, name);
 		return real_sampler_create != NULL ? (void *)watched_sampler_create : NULL;
@@ -640,6 +655,102 @@ static void check_heap(void)
 	[plain release];
 }
 
+/*
+ * QuartzCore asks whether a picture may stay in the memory of the program that drew it. Told yes, it
+ * wants a texture of all the levels over the pixels of the first, and never has the others made: what
+ * was drawn at less than half its size was noise. Apple's devices say no; and a texture over a buffer
+ * that has levels all the same must have them right, also after the program has changed its pixels.
+ */
+static void check_levels(void)
+{
+	MTLTextureDescriptor *shape =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+							       width:64
+							      height:64
+							   mipmapped:YES];
+
+	check(![(DtvMetalDevice *)device supportsBufferlessClientStorageTexture],
+	      "a picture does not stay in the program's memory, as an M4 says");
+	id<MTLBuffer> buffer = [device newBufferWithLength:64 * 256 options:0];
+	mipmaps_made = 0;
+	id<MTLTexture> levels = [buffer newTextureWithDescriptor:shape offset:0 bytesPerRow:256];
+	check(levels.mipmapLevelCount == 7 && mipmaps_made == 1,
+	      "a texture over a buffer has its other levels made from the first");
+	memset(buffer.contents, 0x40, 64 * 256);
+	(void)[(DtvMetalTexture *)levels didModifyData];
+	(void)[(DtvMetalTexture *)levels mesaTexture];
+	check(mipmaps_made == 2, "and made again when the bytes have changed");
+	(void)[(DtvMetalTexture *)levels mesaTexture];
+	check(mipmaps_made == 2, "and not when they have not");
+	shape.mipmapLevelCount = 1;
+	id<MTLTexture> plain = [buffer newTextureWithDescriptor:shape offset:0 bytesPerRow:256];
+	check(plain != nil && mipmaps_made == 2, "one level alone needs nothing more");
+	[plain release];
+	[levels release];
+	[buffer release];
+}
+
+/* Metal: what an encoder is given is held for the program, which may let go of it before the draw. */
+static void check_keeps(void)
+{
+	MTLTextureDescriptor *shape =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+							       width:64
+							      height:64
+							   mipmapped:NO];
+	shape.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+	id<MTLTexture> target = [device newTextureWithDescriptor:shape];
+	id<MTLTexture> picture = [device newTextureWithDescriptor:shape];
+	id<MTLSamplerState> sampler = [device
+	    newSamplerStateWithDescriptor:[[[MTLSamplerDescriptor alloc] init] autorelease]];
+	id<MTLBuffer> colour = [device newBufferWithLength:256 options:0];
+	id<MTLCommandBuffer> work = [queue commandBuffer];
+	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+	CFIndex before[] = {CFGetRetainCount(picture), CFGetRetainCount(sampler),
+			       CFGetRetainCount(colour), CFGetRetainCount(shade)};
+
+	pass.colorAttachments[0].texture = target;
+	pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderCommandEncoder> encoder = [work renderCommandEncoderWithDescriptor:pass];
+	[encoder setRenderPipelineState:shade];
+	[encoder setFragmentTexture:picture atIndex:0];
+	[encoder setFragmentSamplerState:sampler atIndex:0];
+	[encoder setFragmentBuffer:colour offset:0 atIndex:0];
+	check(CFGetRetainCount(picture) == before[0] + 1 &&
+		  CFGetRetainCount(sampler) == before[1] + 1 &&
+		  CFGetRetainCount(colour) == before[2] + 1 &&
+		  CFGetRetainCount(shade) == before[3] + 1,
+	      "a render encoder keeps its texture, sampler, buffer and pipeline");
+	[encoder setFragmentTexture:picture atIndex:0];
+	[encoder setFragmentSamplerState:nil atIndex:0];
+	check(CFGetRetainCount(picture) == before[0] + 1 && CFGetRetainCount(sampler) == before[1],
+	      "once each, and lets go of what is replaced");
+	/* the program lets go of its picture here: the draw that follows still has it */
+	[picture release];
+	[encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	[encoder endEncoding];
+	check(CFGetRetainCount(sampler) == before[1], "the end of the pass gives them back");
+
+	id<MTLTexture> read = [device newTextureWithDescriptor:shape];
+	CFIndex once = CFGetRetainCount(read), look_once = CFGetRetainCount(look);
+	id<MTLComputeCommandEncoder> compute = [work computeCommandEncoder];
+	[compute setComputePipelineState:look];
+	[compute setTexture:read atIndex:0];
+	[compute setBuffer:colour offset:0 atIndex:0];
+	check(CFGetRetainCount(read) == once + 1 && CFGetRetainCount(look) == look_once + 1,
+	      "a compute encoder keeps its texture and pipeline");
+	[compute endEncoding];
+	check(CFGetRetainCount(read) == once && CFGetRetainCount(look) == look_once,
+	      "and gives them back at its end");
+	[work commit];
+	[work waitUntilCompleted];
+	check(work.status == MTLCommandBufferStatusCompleted, "the work is done");
+	[read release];
+	[colour release];
+	[sampler release];
+	[target release];
+}
+
 int main(int argc, char **argv)
 {
 	static const char *const services[] = {
@@ -701,6 +812,10 @@ int main(int argc, char **argv)
 			check_sampler();
 		} else if (strcmp(argv[2], "heap") == 0) {
 			check_heap();
+		} else if (strcmp(argv[2], "levels") == 0) {
+			check_levels();
+		} else if (strcmp(argv[2], "keeps") == 0) {
+			check_keeps();
 		} else {
 			return 2;
 		}

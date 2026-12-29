@@ -137,7 +137,8 @@ log() { # log LINE...: to stdout, to $CONSOLE_DEV when CONSOLE=1, and appended t
 
 nap() { "$SOAK_SLEEP" "$1"; } # every sleep of the script goes through here
 
-as() { launchctl asuser 501 sudo -u "$user" "$@"; } # in the console user's session
+uid=$(id -u "$user" 2>/dev/null)
+as() { launchctl asuser "${uid:-501}" sudo -u "$user" "$@"; } # in the console user's session
 
 lim() { # lim SECONDS cmd...: cmd in a process group of its own under limit.pl; a bad bound is 30 s, never unbounded
 	local t=$1

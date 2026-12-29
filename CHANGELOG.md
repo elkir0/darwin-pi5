@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Beta 03
+
+- **Fixed:** a thread that waited in `dispatch_sync()` could go on before its turn, wait for ever, or end its program, from two threads of different priorities on: the libdispatch of macOS 27 gives the kernel a guess of who runs a queue, and the published kernel took it for a wake (patch 0257, `tests/guest/wait_owner_guest.c`, compared with a Mac). `locationd` ended so at more than half of the starts. On the board: `m27-ssd-18`.
+- **Fixed:** a new disk could do its first start's work again at each start: macOS takes the console from the job when the login window comes, and words that could not be written counted as a refusal (`firstboot.sh`, `rest-services.sh`, `quiet-services.sh`). Seen in the emulator, where the login window comes first; a slow drive could show it.
+- **Changed:** the installer's second way to start is `open` and no longer `everyday`: Apple's protections as in `strict`, with System Integrity Protection lifted, for who adds something among the system's files. In `everyday` stand-ins answered for Apple's Sandbox and AMFI: macOS kept the Wi-Fi off, and made folders that `strict` refused to their own programs. On the board: `m27-ssd-17`.
+- **Fixed:** every picture drawn at less than half its size could be noise or nothing, some of Spotlight's icons first: the device said yes to a question of QuartzCore's that Apple's devices answer with no (`supportsBufferlessClientStorageTexture`, Q191). On the board: `m27-ssd-15`.
+- **Fixed:** a texture over a buffer that is asked for with mipmap levels has them made from its first.
+- **Fixed:** an encoder keeps the pipeline, the textures, the samplers and the buffers that it is given, as Metal says; a program that let go of one before the draw could end there (`tests/metal_device_host.m`).
+- **Fixed:** `vaults.sh` left an account's folder of temporary files that macOS had made in the everyday profile: in the strict one, `dmd`, `ScreenTimeAgent` and `UsageTrackingAgent` then ended at each start, for ever. An account made in the strict profile, which is what the installer does when nothing is said, never had this. On the board: `m27-ssd-16`.
+
 ### Beta 02
 
 - **Fixed:** wrong colours and black areas where a shader takes the power of a negative number, makes a small integer of a float that is too large for it, packs or unpacks sRGB colours itself, samples outside a texture with an opaque border, or is compiled for safe math (`tools/gpu/air`, `tests/test_air_values.py`, `tests/test_air_border.py`; after Project Malum `430923f9`, `69c31eeb`, `8011f6c`, `851e1f4`, `54ae145d`; the values are an M4's). The module runs on the board (`m27-ssd-14`); these cases were not looked at there one by one.

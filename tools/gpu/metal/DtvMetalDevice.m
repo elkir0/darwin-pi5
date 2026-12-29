@@ -2638,6 +2638,15 @@ rw_screen_probe(void)
  * shading (every tile binding is refused, -dtvNoTileShading), so the truthful answer is no
  * (logs/qemu_20261208-g2b-h-backboardd.log).
  */
+/*
+ * Whether an image may be sampled where the program left it, without a texture that owns its memory. _MTLDevice says yes
+ * for a class that does not answer, and Apple's says no (an M4's, macOS 27.0.1). QuartzCore, told yes, asks for a texture
+ * of all its mipmap levels over the pixels of the first (-newTiledTextureWithBytesNoCopy:...), and for nothing that would
+ * make the others: every picture drawn at less than its size was what the memory had held before, noise or nothing (some
+ * of Spotlight's icons, Q191). Told no, it copies the picture in and has the levels made (-generateMipmapsForTexture:).
+ */
+- (BOOL)supportsBufferlessClientStorageTexture { return NO; }
+
 - (BOOL)supportsTileShaders
 {
 	RW_ONCE("supportsTileShaders: no (no tile shading here)\n");
@@ -6834,6 +6843,14 @@ rw_say_surface_colour(IOSurfaceRef surface, const uint8_t *base, size_t row, siz
 	}
 	[self dtvWriteRegion:MTLRegionMake2D(0, 0, _shape.width, _shape.height ? _shape.height : 1) mipmapLevel:0 slice:0
 		   withBytes:base + offset bytesPerRow:row];
+	if (_shape.mip_levels > 1 && mesa.generate_mipmaps != NULL) {
+		/* the bytes are the first level's; Metal gives a texture over a buffer no other, but one was asked for */
+		char why[256] = { 0 };
+
+		if (MESA(generate_mipmaps, _texture, why, sizeof(why)) != 0) {
+			rw_print("%s\n", why);
+		}
+	}
 	_copiedHash = h;
 	_copiedAt = mach_absolute_time();
 }
@@ -12772,6 +12789,30 @@ rw_say_sync_inputs(DtvMetalWork *work)
 
 @end
 
+/*
+ * What an encoder is given is the encoder's from then on, as Metal says: a program may let go of a sampler, a texture or
+ * a pipeline between the call that sets it and the draw. (A recorded work retains what it names, but only from the draw.)
+ */
+static inline void
+rw_keep(id *slot, id object)
+{
+	id old = *slot;
+
+	if (old != object) {
+		*slot = [object retain];
+		[old release];
+	}
+}
+
+static void
+rw_let_go(id *slots, unsigned count)
+{
+	for (unsigned i = 0; i < count; i++) {
+		[slots[i] release];
+		slots[i] = nil;
+	}
+}
+
 @implementation DtvMetalRenderEncoder {
 	DtvMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
 	DtvMetalRenderPipeline *_pipeline;
@@ -12826,6 +12867,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	MTLScissorRect _reach;
 	NSUInteger _firstWork;
 	/* occlusion queries (setVisibilityResultMode:offset:), after Project Malum 1e73950d (MIT) */
+	id _held[9];   /* the attachments as the pass names them, retained: eight colours and a depth */
 	id _visibilityBuffer;
 	BOOL _visibilityAccumulate;
 	unsigned _visibilityMode;
@@ -12859,6 +12901,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 			continue;
 		}
 		_color[i] = texture;
+		rw_keep(&_held[i], texture);
 		_colorCount = i + 1;
 		_colorLevel[i] = (unsigned)[attachment level];
 		_colorSlice[i] = (unsigned)[attachment slice];
@@ -12932,6 +12975,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		                                                    : (MTLRenderPassAttachmentDescriptor *)sa;
 
 		_depth = ztex != nil ? ztex : stex;
+		rw_keep(&_held[8], _depth);
 		if ([at level] != 0 || [at slice] != 0) {
 			/* the library draws into the first level and slice of a depth attachment: a view that
 			 * starts at the ones named (a cascade of shadow maps is the slices of one array) */
@@ -12972,7 +13016,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 
 - (id)device { return [_commandBuffer device]; }
 
-- (void)setRenderPipelineState:(id)state { _pipeline = state; }
+- (void)setRenderPipelineState:(id)state { rw_keep((id *)&_pipeline, state); }
 
 /*
  * One table, two meanings, and the offset is no longer thrown away.
@@ -12993,7 +13037,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		_complained = YES;
 		return;
 	}
-	_vertexBuffers[index] = buffer;
+	rw_keep(&_vertexBuffers[index], buffer);
 	_vertexBufferOffsets[index] = offset;
 	if (index + 1 > _vertexBufferCount) {
 		_vertexBufferCount = (unsigned)index + 1;
@@ -13020,7 +13064,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		_complained = YES;
 		return;
 	}
-	_fragmentBuffers[index] = buffer;
+	rw_keep(&_fragmentBuffers[index], buffer);
 	_fragmentBufferOffsets[index] = offset;
 	if (index + 1 > _fragmentBufferCount) {
 		_fragmentBufferCount = (unsigned)index + 1;
@@ -13053,9 +13097,10 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		return;
 	}
 	if (_anyPlanes && texture != nil && texture == _planes[0]) {
-		_fragmentTextures[index] = _picture[0];   /* its own target: as it is, for the pixel that is drawn */
+		/* its own target: as it is, for the pixel that is drawn */
+		rw_keep(&_fragmentTextures[index], _picture[0]);
 	} else {
-		_fragmentTextures[index] = rw_ycbcr_sampled(texture, _commandBuffer);
+		rw_keep(&_fragmentTextures[index], rw_ycbcr_sampled(texture, _commandBuffer));
 	}
 	if (index + 1 > _fragmentTextureCount) {
 		_fragmentTextureCount = (unsigned)index + 1;
@@ -13067,7 +13112,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 	if (index >= RW_MAX_BUFFERS) {
 		return;
 	}
-	_fragmentSamplers[index] = sampler;
+	rw_keep(&_fragmentSamplers[index], sampler);
 	_fragmentSamplerClamped[index] = NO;
 	if (index + 1 > _fragmentSamplerCount) {
 		_fragmentSamplerCount = (unsigned)index + 1;
@@ -13131,7 +13176,7 @@ rw_say_sync_inputs(DtvMetalWork *work)
 		         class_getName(object_getClass(state)));
 		state = nil;
 	}
-	_depthStencilState = state;
+	rw_keep(&_depthStencilState, state);
 }
 - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a
 {
@@ -14471,13 +14516,26 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 	}
 	[_visibilityBuffer release];
 	_visibilityBuffer = nil;
+	[self dtvLetGo];
 	[super endEncoding];
+}
+
+- (void)dtvLetGo
+{
+	rw_let_go((id *)&_pipeline, 1);
+	rw_let_go(&_depthStencilState, 1);
+	rw_let_go(_vertexBuffers, RW_MAX_BUFFERS);
+	rw_let_go(_fragmentBuffers, RW_MAX_BUFFERS);
+	rw_let_go(_fragmentTextures, RW_MAX_BUFFERS);
+	rw_let_go(_fragmentSamplers, RW_MAX_BUFFERS);
+	rw_let_go(_held, 9);
 }
 
 - (void)dealloc
 {
 	[_visibilityBuffer release];
 	_visibilityBuffer = nil;
+	[self dtvLetGo];
 	[super dealloc];
 }
 
@@ -14746,9 +14804,23 @@ rw_blit_unknown(id self, SEL sel, ...)
 
 - (id)device { return [_commandBuffer device]; }
 
+- (void)dtvLetGo
+{
+	rw_let_go((id *)&_pipeline, 1);
+	rw_let_go(_buffers, RW_MAX_BUFFERS);
+	rw_let_go(_textures, RW_MAX_BUFFERS);
+	rw_let_go(_samplers, RW_MAX_BUFFERS);
+}
+
+- (void)dealloc
+{
+	[self dtvLetGo];
+	[super dealloc];
+}
+
 - (void)setComputePipelineState:(id)state
 {
-	_pipeline = state;
+	rw_keep((id *)&_pipeline, state);
 }
 
 - (void)setBuffer:(id)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -14765,7 +14837,7 @@ rw_blit_unknown(id self, SEL sel, ...)
 	 * library takes a `constant` binding at any offset (uploading the block when the
 	 * GPU cannot fetch from that offset) and refuses a `device` one the GPU cannot
 	 * fetch from, by name, where the shader's own address space is in hand. */
-	_buffers[index] = buffer;
+	rw_keep(&_buffers[index], buffer);
 	_offsets[index] = offset;
 	if (index + 1 > _highest) {
 		_highest = (unsigned)index + 1;
@@ -14779,7 +14851,7 @@ rw_blit_unknown(id self, SEL sel, ...)
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		return;
 	}
-	_textures[index] = rw_ycbcr_sampled(texture, _commandBuffer);
+	rw_keep(&_textures[index], rw_ycbcr_sampled(texture, _commandBuffer));
 	if (index + 1 > _highestTexture) {
 		_highestTexture = (unsigned)index + 1;
 	}
@@ -14799,7 +14871,7 @@ rw_blit_unknown(id self, SEL sel, ...)
 		         (unsigned long)index, RW_MAX_BUFFERS);
 		return;
 	}
-	_samplers[index] = sampler;
+	rw_keep(&_samplers[index], sampler);
 	if (index + 1 > _highestSampler) {
 		_highestSampler = (unsigned)index + 1;
 	}
@@ -15106,6 +15178,7 @@ rw_blit_unknown(id self, SEL sel, ...)
  * this half is the same fix made before it is measured, not after. */
 - (void)endEncoding
 {
+	[self dtvLetGo];
 	[super endEncoding];
 }
 

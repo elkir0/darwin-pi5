@@ -229,7 +229,7 @@ class Fake:
 
     def look(self) -> dict[str, Any]:
         return {
-            "kit": {"version": "0.1.0-beta.2", "macos": "27.2.1", "build": "26B131"},
+            "kit": {"version": "0.1.0-beta.3", "macos": "27.2.1", "build": "26B131"},
             "mac": {"version": "15.3", "arm64": True},
             "missing": self.missing,
             "image": {"path": self.image, "checked": True} if self.image else None,

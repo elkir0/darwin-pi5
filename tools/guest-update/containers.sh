@@ -12,7 +12,8 @@
 #
 # SPDX-License-Identifier: MIT
 set -u
-say() { echo "containers: $*"; }
+# macOS takes /dev/console away when the login window comes: words that nobody hears are no failure
+say() { { echo "containers: $*"; } 2> /dev/null || :; }
 if [ -z "${CONTAINERS_TEST:-}" ]; then
 	[ -d /usr/local/libexec/dtv ] || { say "not one of our guests: nothing done"; exit 1; } # never on a real Mac
 	mask=$(sysctl -n kern.bootargs | tr ' ' '\n' | sed -n 's/^dtvapplesec=//p' | tail -1)

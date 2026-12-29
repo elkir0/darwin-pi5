@@ -15,7 +15,8 @@ HERE=/usr/local/libexec/dtv
 JOB=/Library/LaunchDaemons/org.darwin-pi5.firstboot.plist
 [ -f "$HERE/firstboot.conf" ] || exit 0 # done, or not one of our disks
 
-say() { echo "first boot: $*"; }
+# macOS takes /dev/console away when the login window comes: words that nobody hears are no failure
+say() { { echo "first boot: $*"; } 2> /dev/null || :; }
 value() { sed -n "s/^$1=//p" "$HERE/firstboot.conf" | head -1; }
 
 bad=0

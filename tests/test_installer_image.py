@@ -174,7 +174,7 @@ def payload(tmp_path: Path) -> bytes:
         out,
         kernel=tmp_path / "kernel",
         cache=tmp_path / "cache",
-        line=kernel.boot_line(kernel.PROFILES["everyday"], split=True),
+        line=kernel.boot_line(kernel.PROFILES["open"], split=True),
         sip_off=2,
         disk=DISK,
         when=1,
@@ -551,7 +551,7 @@ def test_the_questions_come_before_the_long_steps(
         work=tmp_path,
         out=tmp_path / "out.img",
         size=image.DEFAULT_SIZE,
-        profile="everyday",
+        profile="open",
         local_network=False,
         second_screen=False,
         ipsw=tmp_path / "x.ipsw",
@@ -640,7 +640,7 @@ def test_image_step5_step6_launchd_list_state_and_cleanup(
             work=work,
             out=tmp_path / out_name,
             size=image.DEFAULT_SIZE,
-            profile="everyday",
+            profile="open",
             local_network=False,
             second_screen=False,
             ipsw=None,
@@ -703,6 +703,43 @@ def test_the_first_start_script_is_the_guest_s_and_does_nothing_elsewhere() -> N
     script = ROOT / "configs/installer/firstboot.sh"
     done = subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True)
     assert done.returncode == 0 and done.stdout == ""
+
+
+@pytest.mark.parametrize("console", ["heard", "taken away"])
+def test_the_first_start_is_done_though_nobody_hears_it(tmp_path: Path, console: str) -> None:
+    """macOS takes /dev/console from the job when the login window comes: its words then fail, and
+    the work once counted as refused, to be done again at each start."""
+    here, commands = tmp_path / "dtv", tmp_path / "bin"
+    here.mkdir()
+    commands.mkdir()
+    for name in ("quiet-services.sh", "rest-services.sh", "network-time.sh", "services.tsv"):
+        shutil.copy(ROOT / "tools/guest-update" / name, here / name)
+    for name in ("networksetup", "scutil", "systemsetup", "launchctl", "killall", "id"):
+        (commands / name).write_text("#!/bin/sh\n" + ("echo 0\n" if name == "id" else ""))
+        (commands / name).chmod(0o755)
+    (here / "firstboot.conf").write_text("hostname=pi\ntimezone=Europe/Paris\n")
+    path = f"PATH={commands}:/usr/bin:/bin"
+    script = (ROOT / "configs/installer/firstboot.sh").read_text()
+    script = script.replace("HERE=/usr/local/libexec/dtv", f"HERE={here}")
+    script = script.replace("PATH=/usr/bin:/bin:/usr/sbin:/sbin", path)
+    for part in here.glob("*.sh"):
+        text = part.read_text().replace("PATH=/usr/bin:/bin:/usr/sbin:/sbin", path)
+        part.write_text(text)
+    job = tmp_path / "firstboot.sh"
+    job.write_text(script.replace("JOB=/Library", f"JOB={tmp_path}/Library"))
+    environment = {
+        "PATH": f"{commands}:/usr/bin:/bin",
+        "NTP_CONF": str(tmp_path / "ntp.conf"),
+        "REST_STATE": str(tmp_path / "taken"),
+    }
+    how = "" if console == "heard" else " >&- 2>&-"
+    done = subprocess.run(
+        ["/bin/sh", "-c", f"/bin/sh {job}{how}"], env=environment, capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not (here / "firstboot.conf").exists()  # done: it does not come back
+    assert (here / "rest-services.asked").exists()
+    assert ("first boot: done" in done.stdout) == (console == "heard")
 
 
 @pytest.mark.skipif(not Path("/usr/bin/python3").exists(), reason="no /usr/bin/python3")
