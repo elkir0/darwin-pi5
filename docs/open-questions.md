@@ -2374,6 +2374,14 @@ history; it is how the next agent knows what was already tried.
   starts for the FAT volume of the start files, takes 5 seconds to end; launchd calls that a stall after 2, and has a report made
   of every process that is left, 14 seconds of work here. Nothing is lost.
 
+- **Q197 — why did the Spotlight extension of Notes end at once on a new account?** Answered (2026-12-29), mended and seen on the board
+  (`m27-ssd-20`, patch 0258). The daemon that asks it for the notes, `corespotlightd`, has no persona; `usermanagerd` gives it the user's by
+  `mach_voucher_persona_for_originator()`, and our kernel answered `KERN_INVALID_ARGUMENT`. The extension runs under the system's persona (99),
+  on a Mac too, and takes the user's from who asks: it had none, its group container was refused (`FAILED_TO_FETCH_CLIENT_LAUNCH_PERSONA`),
+  and Notes ends a program that has no folder. `bank_task_is_persona_adoption_allowed()` lets an Apple program without a persona take one on a
+  Mac only, under `XNU_TARGET_OS_OSX`, which our build does not define. (To see it again without a new account: put `CoreSpotlight` of
+  `~/Library/Metadata` and the group container of Notes in the trash with the Finder, restart at once, open Notes.)
+
 ## Bluetooth on the macOS 27 route (2026-12-24)
 
 | ID | Question | Why it matters | How to answer |

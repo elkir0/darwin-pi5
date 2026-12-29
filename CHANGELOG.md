@@ -7,8 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### After Beta 03
+### Beta 04
 
+- **Fixed:** the helper of Notes for Spotlight ended at each try on a new account, and Apple's daemons could not act for the user where macOS wants it: a rule that XNU keeps for a Mac was not in our kernel (patch 0258, `tests/test_mac_rules.py`, Q197). On the board: `m27-ssd-20`.
 - **Fixed:** the installer's window could lose its engine when an installation that did not answer was stopped: the engine kills it at each turn of its loop, macOS refuses the second signal to a process that is ending, and that refusal ended the engine before it had detached what was left (`tools/installer/service.py`). Seen on a slow machine of GitHub's; never by a user that we know of.
 
 ### Beta 03

@@ -1,0 +1,30 @@
+From 238629c30d9546dbccf14a5552f8b3599a9c6ef8 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 29 Dec 2026 08:04:23 -0400
+Subject: [PATCH] osfmk/bank: Apple's programs may take a user's persona, as on
+ a Mac (macOS route)
+
+On a Mac an Apple program that was started without a persona may adopt one. The rule is under XNU_TARGET_OS_OSX, which an
+embedded build does not define, so usermanagerd was refused each time it gave a daemon the user's persona. An extension that such
+a daemon starts under the system's persona then had none to act for, and found no folder of its application: the one of Notes for
+Spotlight ended at each try on a new account. The condition names our variant now, as the others of the macOS route do.
+---
+ osfmk/bank/bank.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/osfmk/bank/bank.c b/osfmk/bank/bank.c
+index b00d966..4477b3b 100644
+--- a/osfmk/bank/bank.c
++++ b/osfmk/bank/bank.c
+@@ -930,7 +930,7 @@ bank_task_is_persona_adoption_allowed(task_t task, struct persona *persona)
+ 	if (IOTaskHasEntitlement(task, ENTITLEMENT_PERSONA_NO_INHERIT)) {
+ 		return FALSE;
+ 	}
+-#if defined(XNU_TARGET_OS_OSX)
++#if defined(XNU_TARGET_OS_OSX) || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	/*
+ 	 * On macOS platform binaries spawned in no persona are allowed to adopt
+ 	 * personas.
+-- 
+2.52.0
+
