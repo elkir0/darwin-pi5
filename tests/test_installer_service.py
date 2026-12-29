@@ -1034,7 +1034,12 @@ def test_a_second_signal_to_a_child_that_is_ending_is_no_error() -> None:
     process = subprocess.Popen(
         [sys.executable, "-c", ""], stdin=subprocess.PIPE, start_new_session=True
     )
-    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # dead, and still there
+    state, end = "", time.monotonic() + 60
+    while not state.startswith("Z") and time.monotonic() < end:  # dead, and not waited for
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True
+        ).stdout.strip()
+    assert state.startswith("Z")
     child = service.Child(process)
     child.terminate()
     child.kill()
