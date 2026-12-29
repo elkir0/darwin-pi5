@@ -99,7 +99,9 @@ def test_a_key_is_unwrapped_and_a_wrong_one_is_seen(tmp_path: Path) -> None:
     wrapped = content + tag.to_bytes(16, "big")
     assert media.unwrap_key(server.read_bytes(), public(sender), wrapped) == secret
     with pytest.raises(InstallError, match="authenticate"):
-        media.unwrap_key(server.read_bytes(), public(sender), wrapped[:-1] + b"\0")
+        media.unwrap_key(
+            server.read_bytes(), public(sender), wrapped[:-1] + bytes([wrapped[-1] ^ 1])
+        )
 
 
 def test_ghash_of_the_standard() -> None:

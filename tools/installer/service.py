@@ -699,7 +699,8 @@ class Child(Handle):
         return self.process.poll() is None
 
     def _signal(self, number: int) -> None:
-        with contextlib.suppress(ProcessLookupError):  # the group is gone already
+        # the group is gone already, or (EPERM, macOS) its last process is dead and not waited for
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(self.process.pid, number)
 
     def terminate(self) -> None:

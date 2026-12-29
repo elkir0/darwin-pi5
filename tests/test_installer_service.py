@@ -1028,6 +1028,21 @@ def test_a_child_that_ignores_the_term_is_killed_and_what_it_left_is_detached(
     ]
 
 
+def test_a_second_signal_to_a_child_that_is_ending_is_no_error() -> None:
+    """macOS answers EPERM, and not ESRCH, for a group whose last process is dead and not yet
+    waited for: the engine kills a child that ignores its stop at each turn of its loop."""
+    process = subprocess.Popen(
+        [sys.executable, "-c", ""], stdin=subprocess.PIPE, start_new_session=True
+    )
+    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)  # dead, and still there
+    child = service.Child(process)
+    child.terminate()
+    child.kill()
+    assert not child.alive()
+    child.kill()  # and once it is gone
+    child.close()
+
+
 def test_the_engine_as_the_shell_starts_it_speaks_only_json_on_its_output(
     mac: fake.Fakes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
