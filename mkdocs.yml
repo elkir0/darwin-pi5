@@ -40,6 +40,8 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - What works: what-works.md
+  - Compared with Pectin and Malum: compare.md
   - Status: status.md
   - The story of the kernel: articles/a-kernel-for-macos-27.md
   - Start here:
