@@ -60,7 +60,7 @@ _KERNEL_ONLY_NAMES = """
     dtvsha3 dtvisa dtvtrap dtvpacpager dtvpacjit dtvjscvt_fast ipc_control_port_options
     dtvhidepath dtvgpu dtvgpu_quick dtvgpu_slice dtvsbcheck dtvfbpid dtvfbcursor
     ml-timeout-lock-scale ml-timeout-ticket-lock-scale ml-timeout-lock-panic-scale
-    dtvrtc dtvfan dtvbutton dtvpower dtvpcie_high sbc
+    dtvrtc dtvfan dtvbutton dtvpower dtvwatchdog dtvwdogtest dtvpcie_high sbc
     dtvfbgpu dtveth dtvnvme dtvfbcost dtvfbpace dtvsmc dtvclock dtvsysinfo dtvfbident
     dtvfbmode dtvhdmirange dtvquiet dtvfbmodes dtvhevc dtvbt dtvnet_open dtvcons dtvusb
 """

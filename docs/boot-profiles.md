@@ -95,7 +95,13 @@ programs (`m27-ssd-14`, `-16`).
 
 - `dtvpower=0|1|2|3` (0 without it, 3 in `daily`): with 1 "Restart" restarts the board, with 2 "Shut Down" turns it off, 3 is both
   (kernel patch 0232). The firmware boots again 1.7 s after a restart; after a shutdown the board's button wakes it. Without it the
-  volumes are unmounted, the picture stays, and the kernel panics 30 s later. A panic never restarts the board.
+  volumes are unmounted, the picture stays, and the kernel panics 30 s later. After a panic the board starts again by itself (below).
+
+- `dtvwatchdog=0|5..15` (0 without it, 15 in `daily` and `strict`): the board starts again by itself that many seconds after a
+  panic or after a core stopped taking interrupts, and two minutes later still when no thread of the kernel runs any more
+  (kernel patch 0261, `kexts/README.md`, `DtvHardwareReset`). To read a panic on the screen, start with `dtvwatchdog=0`.
+- `dtvwdogtest=1|2|3`, for the bench only, never in a profile: the kernel stops on purpose 120 s after the start, by a panic, a core
+  held in its interrupt, or no thread call of ours any more.
 
 ## Rendering a line
 

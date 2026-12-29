@@ -1,0 +1,128 @@
+From 09f4602a928e51182a114091ccae103b653af2df Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 29 Dec 2026 13:04:20 -0400
+Subject: [PATCH] osfmk/kern: a heartbeat from the timer interrupt, for the
+ hardware watchdog
+
+The driver of the BCM2712's watchdog fed it from a thread only, so that a machine under load could be taken for a dead one, and
+a kernel that had stopped was not always restarted. dtv_platform_heartbeat() calls a function from the timer interrupt every few
+milliseconds that it is asked for, with no thread and no allocation, and no more once a panic is on its way.
+---
+ config/Private.arm64.darwintv.exports |  2 +
+ osfmk/conf/files                      |  1 +
+ osfmk/kern/dtv_heartbeat.c            | 78 +++++++++++++++++++++++++++
+ 3 files changed, 81 insertions(+)
+ create mode 100644 osfmk/kern/dtv_heartbeat.c
+
+diff --git a/config/Private.arm64.darwintv.exports b/config/Private.arm64.darwintv.exports
+index b95ea64..af5ac7c 100644
+--- a/config/Private.arm64.darwintv.exports
++++ b/config/Private.arm64.darwintv.exports
+@@ -526,6 +526,8 @@ _dtv_platform_spi_irq
+ _dtv_platform_spi_unmask
+ _dtv_platform_fw_property
+ _dtv_platform_fw_property_req
++_dtv_platform_heartbeat
++_dtv_platform_heartbeat_stop
+ _dtv_platform_blob
+ 
+ # The kernel C API that lets our kext have the GPU copy a frame into the console's frame
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index bda9235..90986e1 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -194,6 +194,7 @@ osfmk/kern/sysdiagnose.c	optional config_sysdiagnose
+ osfmk/kern/task.c			standard
+ osfmk/kern/dtv_permissive.c	standard
+ osfmk/kern/dtv_quiet.c	standard
++osfmk/kern/dtv_heartbeat.c	standard
+ osfmk/kern/dtv_kpi_stand_ins.c	standard
+ osfmk/kern/task_policy.c	standard
+ osfmk/kern/task_ref.c		standard
+diff --git a/osfmk/kern/dtv_heartbeat.c b/osfmk/kern/dtv_heartbeat.c
+new file mode 100644
+index 0000000..74c1a51
+--- /dev/null
++++ b/osfmk/kern/dtv_heartbeat.c
+@@ -0,0 +1,78 @@
++/*
++ * A heartbeat for the hardware watchdog of the board: one function called again and again from the
++ * timer's interrupt, on whatever core has the timer.
++ *
++ * A kext has thread calls and nothing below them, and a busy kernel can keep a thread waiting for
++ * longer than a watchdog waits: a board that works hard must not be reset for it.  An interrupt is
++ * missed only by cores that take none any more.  In a panic the heartbeat ends, for good.
++ *
++ * The contract is in kexts/DtvGraphics/DtvPlatform.h.  Patch 0261.
++ */
++
++#include <kern/clock.h>
++#include <kern/debug.h>
++#include <kern/timer_call.h>
++#include <kern/misc_protos.h>
++#include <libkern/OSAtomic.h>
++#include <machine/machine_cpu.h>
++#include <machine/machine_routines.h>
++#include <sys/errno.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++int dtv_platform_heartbeat(uint32_t ms, void (*fn)(void *ctx), void *ctx);
++void dtv_platform_heartbeat_stop(void);
++
++static struct timer_call dtv_beat_call;
++static void (*dtv_beat_fn)(void *ctx);
++static void *dtv_beat_ctx;
++static uint64_t dtv_beat_interval;
++static _Atomic bool dtv_beat_on;       /* wanted */
++static _Atomic bool dtv_beat_inside;   /* the function is running */
++static _Atomic bool dtv_beat_taken;    /* somebody has it: one user, once a boot */
++
++static void
++dtv_beat(__unused timer_call_param_t p0, __unused timer_call_param_t p1)
++{
++	os_atomic_store(&dtv_beat_inside, true, seq_cst);
++	if (os_atomic_load(&dtv_beat_on, seq_cst) && !panic_active()) {
++		dtv_beat_fn(dtv_beat_ctx);
++		timer_call_enter(&dtv_beat_call, mach_absolute_time() + dtv_beat_interval,
++		    TIMER_CALL_SYS_CRITICAL);
++	}
++	os_atomic_store(&dtv_beat_inside, false, seq_cst);
++}
++
++/* EBUSY when it is taken, EINVAL for nothing to call or no time between two calls. */
++int
++dtv_platform_heartbeat(uint32_t ms, void (*fn)(void *ctx), void *ctx)
++{
++	if (fn == NULL || ms == 0) {
++		return EINVAL;
++	}
++	if (os_atomic_xchg(&dtv_beat_taken, true, seq_cst)) {
++		return EBUSY;
++	}
++	dtv_beat_fn = fn;
++	dtv_beat_ctx = ctx;
++	clock_interval_to_absolutetime_interval(ms, NSEC_PER_MSEC, &dtv_beat_interval);
++	timer_call_setup(&dtv_beat_call, dtv_beat, NULL);
++	os_atomic_store(&dtv_beat_on, true, seq_cst);
++	timer_call_enter(&dtv_beat_call, mach_absolute_time() + dtv_beat_interval,
++	    TIMER_CALL_SYS_CRITICAL);
++	return 0;
++}
++
++/* When it returns, the function is not running and will not run again.  Not from the function. */
++void
++dtv_platform_heartbeat_stop(void)
++{
++	os_atomic_store(&dtv_beat_on, false, seq_cst);
++	while (os_atomic_load(&dtv_beat_inside, seq_cst)) {
++		cpu_pause();
++	}
++	/* one that entered the call again before it saw the flag: it finds the flag, or is cancelled */
++	if (os_atomic_load(&dtv_beat_taken, seq_cst)) {
++		(void)timer_call_cancel(&dtv_beat_call);
++	}
++}
+-- 
+2.52.0
+

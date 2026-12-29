@@ -78,6 +78,7 @@ While it works:
 `progress` comes at most four times a second, and not at all in a stage whose length is not known.
 The key of an error of the work is the one of the stage that failed (`write`), or a more exact
 one: `in-use` (another program holds the drive), `not-allowed` (macOS, or the user, said no),
+`clock` (the certificate of Apple's server is refused, most often by a clock that is wrong),
 `room`, `another-drive`, or `internal` for a fault of the installer.
 
 `asks-password` comes just before macOS itself asks for the password of the Mac. That password goes

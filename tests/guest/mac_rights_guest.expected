@@ -1,0 +1,13 @@
+rights: set the clock: Operation not permitted
+rights: a reserved port of every address: yes
+rights: a reserved port of one address: Permission denied
+rights: a reserved port of every IPv6 address: yes
+rights: a reserved port of one IPv6 address: Permission denied
+rights: its own CPU limit: yes
+rights: the CPU limit of another process: Operation not permitted
+rights: the memory pressure: yes
+rights: a command line of 1048576 bytes at most
+rights: a word of 200,000 bytes: yes
+rights: a word of 900,000 bytes: yes
+rights: a word of 1,100,000 bytes: Argument list too long
+rights: end

@@ -163,6 +163,7 @@ static struct {
 	uint32_t abort_at_tx; /* the port's client is gone when this many bytes more were sent */
 	atomic_uint progress; /* moved by every slice of the delays: the clock of another thread */
 	atomic_uint bt_on_writes; /* mirrored for another thread: the power cycle of a reload */
+	atomic_bool power_cycle_waits; /* the power cycle stands still until this is false */
 } g;
 
 /* ---- The fake UART ----------------------------------------------------------------------------
@@ -691,6 +692,9 @@ static void gpio_write(uint32_t idx, uint32_t val)
 	if (idx == 1u) { /* the data register */
 		u.bt_on_writes++;
 		(void)atomic_fetch_add(&g.bt_on_writes, 1u);
+		while (atomic_load(&g.power_cycle_waits)) {
+			(void)0;
+		}
 		if ((val & BT_ON_BIT) == 0u && !u.bt_on_driven) {
 			u.bt_on_low_ns = u.now_ns; /* driven for the first time, low */
 		}
@@ -1910,12 +1914,15 @@ static void case_port_closed_while_opening(void)
 	g.chip_ram_silent = true;			 /* the firmware in RAM no longer answers */
 	chip.silent_until_ns = u.now_ns + 1000000000ull; /* and its reload is silent for a second */
 	writes = atomic_load(&g.bt_on_writes);
+	/* the clock is the fake's: a slow machine must not let the open end before the abort */
+	atomic_store(&g.power_cycle_waits, true);
 	CHECK(pthread_create(&thread, NULL, open_thread, &result) == 0);
 	/* the open runs on its thread until the reload's power cycle begins */
 	while (atomic_load(&g.bt_on_writes) == writes) {
 		(void)0;
 	}
 	dtv_bt_abort(&core); /* the shell's client thread, seeing its client gone */
+	atomic_store(&g.power_cycle_waits, false);
 	CHECK(pthread_join(thread, NULL) == 0);
 	CHECK(result.rc == DTV_BT_EINTR);
 	CHECK(core.run == DTV_BT_IDLE && !core.loaded && core.started);

@@ -26,3 +26,12 @@ def test_the_kext_and_the_kernel_share_no_class() -> None:
     assert len(kext) > 20 and "DtvWatchdog" in kernel
     assert len(kext) == len(set(kext))
     assert not kernel & set(kext)
+
+
+def test_the_kext_is_compiled_for_the_processor_of_the_board() -> None:
+    """clang's default for an Apple target is an M1: its eor3 in a loop of ours was a panic."""
+    text = (ROOT / "scripts" / "build-kext.sh").read_text(encoding="utf-8")
+    flags = re.search(r"^COMMON_FLAGS=\((.*?)\)$", text, re.MULTILINE | re.DOTALL)
+    assert flags is not None
+    assert "-mcpu=cortex-a76" in flags[1].split()
+    assert text.count('"${COMMON_FLAGS[@]}"') == 3  # kmod_info, the C++ sources, the C sources

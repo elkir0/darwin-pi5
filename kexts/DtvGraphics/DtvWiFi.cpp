@@ -33,12 +33,14 @@
  * interface stays.  One that cannot be, or that stops again and again, ends the driver.
  *
  * Without the boot argument dtvwifi=1 or 2 the class logs nothing and does not start;
- * dtvwifi_country=XX, two capital letters, sets the regulatory country (the NVRAM's otherwise).
+ * dtvwifi_country=XX, two capital letters, sets the regulatory country (the NVRAM's otherwise);
+ * dtvwifi_ddr=0 keeps the SDIO link at 50 MHz high speed, where absent it is asked for DDR50.
  *
  * No memory of this driver is read or written by a bus master: every byte moves by programmed
- * I/O through the SDHCI host's buffer data port (the core's sdio_transfer), so the buffers are
- * plain kernel memory and need neither IOBufferMemoryDescriptor nor a cache operation: the CPU
- * is the only one to touch them, and the host's register accesses order the bytes.
+ * I/O through the SDHCI host's buffer data port (the core's sdio_transfer, by the shell's
+ * opRdFifo and opWrFifo a whole block at a time), so the buffers are plain kernel memory and
+ * need neither IOBufferMemoryDescriptor nor a cache operation: the CPU is the only one to touch
+ * them, and the host's register accesses order the bytes.
  *
  * The log lines keep at least one constant in __TEXT: ld -kext -segaddr asserts when __TEXT is
  * empty (ADR 0020).
@@ -108,6 +110,10 @@ class DtvWiFi : public IOService
 	static void opWr32(void *ctx, volatile void *window, uint32_t off, uint32_t val);
 	static uint16_t opRd16(void *ctx, volatile void *window, uint32_t off);
 	static void opWr16(void *ctx, volatile void *window, uint32_t off, uint16_t val);
+	static void opRdFifo(void *ctx, volatile void *window, uint32_t off, uint32_t *words,
+	    uint32_t count);
+	static void opWrFifo(void *ctx, volatile void *window, uint32_t off, const uint32_t *words,
+	    uint32_t count);
 	static int opIrqArm(void *ctx);
 	static void opIrqMask(void *ctx);
 	static void opIrqUnmask(void *ctx);
@@ -171,6 +177,43 @@ DtvWiFi::opWr16(void *ctx, volatile void *window, uint32_t off, uint16_t val)
 {
 	(void)ctx;
 	*(volatile uint16_t *)((uintptr_t)window + off) = val;
+}
+
+/*
+ * The buffer data port, many words in one call, where the core went through opRd32 and opWr32
+ * for each: one word at a time was the limit of the link, not the wire (docs/research/
+ * 2026-12-28-pectin-and-malum.md, "The Wi-Fi link in detail"; Project Malum's FIFO copies
+ * without a barrier per word, MIT).  Every access stays volatile, as opRd32's and opWr32's
+ * are: the port is Device-nGnRE memory, and the processor keeps its accesses in program
+ * order, so the words of a block need nothing between them.  ONE barrier ends the group, as
+ * DtvEthernet.cpp's register ops have theirs: a read group by a load barrier, a written one
+ * by a store barrier, so that the host register the core touches next (the status it waits
+ * for) is not asked before the last word of the block is behind it.  The byte order is the
+ * port's own, a word at a time, little-endian as before: nothing is swapped.
+ */
+void
+DtvWiFi::opRdFifo(void *ctx, volatile void *window, uint32_t off, uint32_t *words, uint32_t count)
+{
+	volatile uint32_t *port = reinterpret_cast<volatile uint32_t *>((uintptr_t)window + off);
+
+	(void)ctx;
+	for (uint32_t i = 0; i < count; i++) {
+		words[i] = port[0]; /* the same register, every time */
+	}
+	__asm__ volatile("dmb oshld" ::: "memory");
+}
+
+void
+DtvWiFi::opWrFifo(void *ctx, volatile void *window, uint32_t off, const uint32_t *words,
+    uint32_t count)
+{
+	volatile uint32_t *port = reinterpret_cast<volatile uint32_t *>((uintptr_t)window + off);
+
+	(void)ctx;
+	for (uint32_t i = 0; i < count; i++) {
+		port[0] = words[i];
+	}
+	__asm__ volatile("dmb oshst" ::: "memory");
 }
 
 /*
@@ -614,6 +657,19 @@ DtvWiFi::start(IOService *provider)
 	if (PE_parse_boot_argn("dtvquiet", &quiet, sizeof(quiet)) && quiet != 0) {
 		IOLog("dtv cyw43455: dtvquiet=1: one line per scan with the count, no bss line\n");
 	}
+	/*
+	 * dtvwifi_ddr=0 keeps the link at 50 MHz high speed (SDR25).  Absent, or any other
+	 * value, asks for DDR50: 400 Mbit/s before overhead, the one faster mode the board
+	 * allows (DTS bcm2712-rpi-5-b.dts: sd-uhs-ddr50).  The core uses it only when the card
+	 * and the host offer it, and after it has moved 64 KiB of patterns each way through the
+	 * chip's RAM and compared every byte; at the first fault the link is back to high speed,
+	 * and a chip that failed once is not asked again until the machine restarts.  One line of
+	 * the core's says the mode in use.  On the board: m27-ssd-24.
+	 */
+	int ddr = 1;
+	if (PE_parse_boot_argn("dtvwifi_ddr", &ddr, sizeof(ddr)) && ddr == 0) {
+		IOLog("dtv cyw43455: dtvwifi_ddr=0: the link is not asked for DDR50\n");
+	}
 
 	/* The core's state and buffers: plain kernel memory, no bus master reaches them (the
 	 * header).  The state is zeroed: the core's contract. */
@@ -639,9 +695,9 @@ DtvWiFi::start(IOService *provider)
 		}
 	}
 	static const struct dtv_cyw43455_ops ops = {
-		opMap,   opRd32, opWr32,      opRd16,     opWr16,     opIrqArm, opIrqMask,
-		opIrqUnmask, opIrqDisarm, opSleepUs, opNowUs, opBlob, opBoardRevision, opBoardMac,
-		opLog,   opWaitIrq,   opLock,     opUnlock,   opRandomBytes,
+		opMap,   opRd32, opWr32,      opRd16,     opWr16,     opRdFifo, opWrFifo, opIrqArm,
+		opIrqMask, opIrqUnmask, opIrqDisarm, opSleepUs, opNowUs, opBlob, opBoardRevision,
+		opBoardMac, opLog,   opWaitIrq,   opLock,     opUnlock,   opRandomBytes,
 		opSharedLock, opSharedUnlock, nullptr,
 	};
 	fOps = ops;
@@ -654,6 +710,7 @@ DtvWiFi::start(IOService *provider)
 	}
 	fCore->quiet = quiet != 0; /* the config the shell read above, before the thread runs */
 	fCore->managed = fAir != nullptr;
+	fCore->ddr50_asked = ddr != 0; /* dtvwifi_ddr=0 alone keeps high speed; absent asks */
 	/* In the power plane, so that systemWillShutdown comes at a power off. */
 	joinPMtree(this);
 	setName("DtvWiFi");

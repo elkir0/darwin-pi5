@@ -47,6 +47,7 @@ HINTED = {
     "busy",
     "engine-gone",
     "in-use",
+    "clock",
     "not-allowed",
     "internal",
 }
@@ -74,7 +75,15 @@ def contract() -> dict[str, tuple[str, ...]]:
     refused = names(re.search(r"`key` one of " + listed, text)[1])
     paragraph = re.search(r"It is refused, before anything is done.*?\(`busy`\)", text)[0]
     refused_at_start = tuple(key for key in names(paragraph) if key not in refused)
-    others = ("bad-request", "not-a-drive", "stopped", "in-use", "not-allowed", "internal")
+    others = (
+        "bad-request",
+        "not-a-drive",
+        "stopped",
+        "in-use",
+        "clock",
+        "not-allowed",
+        "internal",
+    )
     for key in others:
         assert f"`{key}`" in text or f'"{key}"' in text, key
     wanted = [

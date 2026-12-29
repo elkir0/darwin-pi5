@@ -286,4 +286,4 @@ def test_a_surface_is_held_from_its_recording_to_its_completion(
     """Sampled, drawn into and blitted surfaces are in use from the recording, each once,
     and given back before the completed handlers run -- also when the buffer is dropped or
     its job fails."""
-    passed(run(program, "surfaces", boot=boot, fake_queue="2"), 15)
+    passed(run(program, "surfaces", boot=boot, fake_queue="2"), 19)

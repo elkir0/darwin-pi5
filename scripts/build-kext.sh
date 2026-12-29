@@ -166,7 +166,9 @@ CXX="$(xcrun --find clang++)"
 CC="$(xcrun --find clang)"
 # -DPRIVATE as XNU's own build passes it: xnu-12377's exported kern/task.h names task_suspend_stats_t,
 # which mach/task_info.h declares only under PRIVATE.
-COMMON_FLAGS=(-target arm64-apple-macos13.0 -mkernel -fno-rtti -fno-exceptions -fno-builtin
+# -mcpu: without it clang builds for an Apple M1, whose SHA3, FCMA and FP16FML the Cortex-A76 has not.  It
+# puts eor3 in a plain loop of XORs, and there is nobody to emulate it in the kernel: a panic (m27-ssd-24).
+COMMON_FLAGS=(-target arm64-apple-macos13.0 -mcpu=cortex-a76 -mkernel -fno-rtti -fno-exceptions -fno-builtin
     -fno-common -nostdinc -O2 -DKERNEL -DKERNEL_PRIVATE -DPRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT
     -DDARWIN_TV_KEXT_ABI_MACOSX -Wall -Werror -Wno-c99-designator
     -I"$GEN" -I"$SDK" -I"$ROOT/third_party/xnu/EXTERNAL_HEADERS")

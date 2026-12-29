@@ -704,7 +704,7 @@ static void lse(void)
 	const struct stub *s;
 	uint64_t r[4] = {0};
 	size_t i = 0;
-	int across = 0, sig;
+	int across = 0, unscaled = 0, sig;
 	static _Alignas(16) uint8_t memory[32];
 
 	for (s = lse_code; s < unscaled_code_end; s++, i++) {
@@ -712,10 +712,14 @@ static void lse(void)
 		      i < sizeof(golden_lse) / 4 ? golden_lse[i] : 0, 0);
 		if (s < unscaled_code && bytes_of(s->word) > 1) {
 			across += lse_signal(s, &memory[17 - bytes_of(s->word)], r) != SIGBUS;
+		} else if (bytes_of(s->word) > 1) {
+			/* ldapur, ldapurs, stlur: 5 bytes further on */
+			unscaled += lse_signal(s, &memory[12 - bytes_of(s->word)], r) != SIGBUS;
 		}
 	}
 	report_names();
 	say(across == 0, "across 16 bytes: SIGBUS");
+	say(unscaled == 0, "ldapur and stlur across 16 bytes: SIGBUS");
 	pages();
 	crowd();
 

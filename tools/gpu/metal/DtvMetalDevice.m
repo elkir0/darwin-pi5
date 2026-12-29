@@ -1975,6 +1975,12 @@ static void rw_back_enter(uint64_t key, const void *by);
 /* what a texture over a plane of a surface is over (0 for a surface without planes), for both */
 static uint64_t rw_back_key(IOSurfaceRef surface, NSUInteger plane);
 
+/* What QuartzCore marks the descriptor of a layer's texture with, not in the public headers. */
+@interface MTLTextureDescriptor (DtvOfALayer)
+- (BOOL)isDrawable;
+- (void)setIsDrawable:(BOOL)drawable;
+@end
+
 @interface DtvMetalTexture : _MTLResource {
 	DtvMetalDevice *_owner;
 	struct rwa_texture *_texture;
@@ -2027,6 +2033,7 @@ static uint64_t rw_back_key(IOSurfaceRef surface, NSUInteger plane);
 	/* the run in which another texture over the same surface was used too (rw_this_run): the processor writes
 	 * the surface in that one, as for any two (-dtvOrderCopiesOut:) */
 	unsigned _sharedRun;
+	BOOL _drawable;   /* made for a CAMetalLayer, which said so in its descriptor (-isDrawable) */
 }
 - (instancetype)initWithDtvDevice:(DtvMetalDevice *)device
 			  texture:(struct rwa_texture *)texture
@@ -2058,6 +2065,7 @@ static uint64_t rw_back_key(IOSurfaceRef surface, NSUInteger plane);
 - (IOSurfaceRef)dtvWrittenSurface;
 /* the imported IOSurface this texture draws into, or NULL; set once at creation */
 - (void)dtvSetImportedSurface:(IOSurfaceRef)surface;
+- (void)dtvSetDrawable:(BOOL)drawable;
 - (IOSurfaceRef)dtvImportedSurface;
 /* the swizzle a view was made with; set once at creation, the identity everywhere else */
 - (void)dtvSetSwizzle:(MTLTextureSwizzleChannels)swizzle;
@@ -4768,6 +4776,7 @@ rw_msaa_said_here(void)
 					   * same layout under the other file's name, and the cast
 					   * below is the one place the two meet */
 	struct rwa_texture *texture;
+	BOOL drawable = [d respondsToSelector:@selector(isDrawable)] && [d isDrawable];
 
 	if (_mesa == NULL) {
 		rw_print("a drawable's texture needs the compiler library\n");
@@ -4811,6 +4820,7 @@ rw_msaa_said_here(void)
 			/* copied now, and again while its owner is still drawing into it (-mesaTexture) */
 			rw_back_wait_for_others(rw_back_key((IOSurfaceRef)s, p), copy);
 			[(DtvMetalTexture *)copy copyFromSurface:(IOSurfaceRef)s plane:p];
+			[(DtvMetalTexture *)copy dtvSetDrawable:drawable];
 			RW_AGAIN("a surface the GPU cannot take as it is, copied instead (%s)\n", why);
 			return copy;
 		}
@@ -4826,6 +4836,7 @@ rw_msaa_said_here(void)
 		 * draws into the surface itself from now on, and no copy is made. Remember
 		 * it so the run's end can move the seed once the pixels are complete. */
 		[made dtvSetImportedSurface:(IOSurfaceRef)s];
+		[made dtvSetDrawable:drawable];
 		if (rw_stats_period() != 0) {
 			rw_stats_import(&rw_counters);
 		}
@@ -6613,6 +6624,11 @@ static BOOL rw_display_shows(uint32_t surface);
 }
 
 /* The imported IOSurface this texture draws into (dtvgpu_import=1), retained. */
+- (void)dtvSetDrawable:(BOOL)drawable
+{
+	_drawable = drawable;
+}
+
 - (void)dtvSetImportedSurface:(IOSurfaceRef)surface
 {
 	if (_importedSurface != NULL) {
@@ -6964,7 +6980,10 @@ static __thread NSMutableArray *rw_run_written;
 - (NSUInteger)sampleCount          { return _shape.sample_count; }
 - (NSUInteger)pixelFormat          { return _shape.pixel_format; }
 - (NSUInteger)textureType          { return _shape.type; }
-- (NSUInteger)usage                { return _shape.usage; }
+/* A texture asked for with no usage (a layer that is not framebufferOnly asks so) may do anything, and a Mac says it
+ * in full, for every format: read, write, render target, other formats.  Core Image reads the answer: into a texture
+ * that says 0 it draws nothing. */
+- (NSUInteger)usage                { return _shape.usage != 0 ? _shape.usage : 0x17; }
 - (BOOL)isFramebufferOnly          { return NO; }
 - (BOOL)allowGPUOptimizedContents  { return NO; }
 /* What a view was asked of, a view itself where it was, and where in it this one starts: Metal's answers, like
@@ -7300,7 +7319,8 @@ rw_say_no_view(const char *why)
 - (NSUInteger)firstMipmapInTail  { return 0; }
 - (NSUInteger)tailSizeInBytes    { return 0; }
 - (BOOL)isShareable              { return NO; }
-- (BOOL)isDrawable               { return NO; }
+/* Core Image asks: it draws upside down into a texture that is of no layer (after Pectin 623e4d1, MIT) */
+- (BOOL)isDrawable               { return _drawable; }
 - (BOOL)isComplete               { return rw_runs_done(); }
 - (void)waitUntilComplete        { rw_runs_wait(); }
 - (BOOL)isPurgeable              { return NO; }

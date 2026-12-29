@@ -77,6 +77,18 @@ int dtv_platform_fw_property(uint32_t tag, void *value, uint32_t bytes);
  */
 int dtv_platform_fw_property_req(uint32_t tag, void *value, uint32_t bytes, uint32_t req_bytes);
 
+/* --- A heartbeat from the timer's interrupt ------------------------------------------------------- */
+
+/*
+ * Calls fn(ctx) every `ms` milliseconds from a hard interrupt, on any core, until
+ * dtv_platform_heartbeat_stop() or a panic (kernel patch 0261).  fn may touch registers and memory
+ * that is always there; it takes no lock that a thread holds with interrupts on, waits for nothing
+ * and logs nothing.  One user, once a boot: EBUSY for the next.  After the stop returns, fn is not
+ * running and is not called again; the stop is for a thread, never for fn.
+ */
+int dtv_platform_heartbeat(uint32_t ms, void (*fn)(void *ctx), void *ctx);
+void dtv_platform_heartbeat_stop(void);
+
 /* --- What the payload carries -------------------------------------------------------------------- */
 
 /*

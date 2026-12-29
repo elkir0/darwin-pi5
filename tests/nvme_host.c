@@ -206,6 +206,7 @@ struct fake {
 
 	/* What happened. */
 	uint64_t clock_us;
+	bool clock_stands; /* no time passes, however long this machine takes */
 	uint64_t commands, commands_before;
 	uint64_t reads, writes, flushes, aborts, identifies, features;
 	uint64_t create_cq, create_sq, bad;
@@ -958,7 +959,9 @@ static void fake_tick(void)
 
 static void advance(uint32_t us)
 {
-	g.clock_us += us;
+	if (!g.clock_stands) {
+		g.clock_us += us;
+	}
 	fake_tick();
 }
 
@@ -2537,7 +2540,8 @@ static void test_fatal(void)
 
 	/* Twelve reads in flight; then the controller fails. */
 	pthread_mutex_lock(&g.mutex);
-	g.latency_us = 40000u; /* long enough for all twelve to be in flight */
+	g.latency_us = 40000u;
+	g.clock_stands = true; /* until all twelve are in flight */
 	pthread_mutex_unlock(&g.mutex);
 	for (i = 0u; i < 12u; i++) {
 		host_req_fill(&reqs[i], &bufs[i], DTV_NVME_OP_READ, 1000u + 4u * i, 4u);
@@ -2547,6 +2551,7 @@ static void test_fatal(void)
 	pthread_mutex_lock(&g.mutex);
 	CHECK(g.reads == 12u);
 	g.csts |= DTV_NVME_CSTS_CFS;
+	g.clock_stands = false;
 	pthread_mutex_unlock(&g.mutex);
 	/* Every request completes once, well: the controller is reset and they are tried again. */
 	for (i = 0u; i < 12u; i++) {
@@ -2582,6 +2587,7 @@ static void test_fatal(void)
 	pthread_mutex_lock(&g.mutex);
 	g.fail_reset = true;
 	g.latency_us = 40000u;
+	g.clock_stands = true;
 	pthread_mutex_unlock(&g.mutex);
 	for (i = 0u; i < 4u; i++) {
 		host_req_fill(&reqs[13], &bufs[13], DTV_NVME_OP_READ, 3000u + 4u * i, 4u);
@@ -2592,6 +2598,7 @@ static void test_fatal(void)
 	}
 	pthread_mutex_lock(&g.mutex);
 	g.csts |= DTV_NVME_CSTS_CFS;
+	g.clock_stands = false;
 	pthread_mutex_unlock(&g.mutex);
 	rc = req_wait(&reqs[13]);
 	if (rc == DTV_NVME_OK || !g_n.dead) {
@@ -2705,6 +2712,7 @@ static void test_block_sizes(void)
 	 * waits for an entry and is not lost. */
 	pthread_mutex_lock(&g.mutex);
 	g.latency_us = 3000000u;
+	g.clock_stands = true;
 	cq_tail0 = g.cq_tail[1];
 	sq_tail0 = g.sq_tail[1];
 	commands0 = g.commands;
@@ -2727,6 +2735,7 @@ static void test_block_sizes(void)
 	/* Let them complete: all 76 end well, once each. */
 	pthread_mutex_lock(&g.mutex);
 	g.latency_us = 20u;
+	g.clock_stands = false;
 	pthread_mutex_unlock(&g.mutex);
 	for (i = 0u; i < 76u; i++) {
 		CHECK(req_wait(&reqs[i]) == DTV_NVME_OK);

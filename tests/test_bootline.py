@@ -100,6 +100,7 @@ DAILY_ADDED = (
     "dtvisa=3",
     "dtvquiet=1",
     "dtvpower=3",
+    "dtvwatchdog=15",  # the board starts again by itself: m27-ssd-23
 )
 # The same argument with another value: the list of resolutions with the Underscan slider.
 DAILY_CHANGED = {"dtvfbmodes=1": "dtvfbmodes=2"}

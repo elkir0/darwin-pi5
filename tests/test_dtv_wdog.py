@@ -55,6 +55,9 @@ EXPECTED_SCENARIOS = [
     "test_disarm_on_shutdown",
     "test_refuse_already_armed",
     "test_clock_wrap",
+    "test_beat_with_busy_threads",
+    "test_beat_without_threads",
+    "test_beat_ends",
 ]
 
 MIN_CHECKS = 185
@@ -178,6 +181,10 @@ def test_wdog_wired_in_kext() -> None:
     assert "dtv_wdog_disarm" in shell
     assert "panic_hooks" not in shell
     assert "register_panic" not in shell
+    # fed from the interrupt, which ends before the counter is disarmed: the firmware uses it too
+    assert "dtv_wdog_feed(" not in shell
+    disarm = shell[shell.index("void DtvHardwareReset::disarmLocked()") :]
+    assert disarm.index("dtv_platform_heartbeat_stop();") < disarm.index("dtv_wdog_disarm(")
 
     readme = (ROOT / "kexts" / "README.md").read_text()
     assert "DtvHardwareReset" in readme

@@ -108,6 +108,7 @@ int dtv_wdog_arm(struct dtv_wdog_state *s, const struct dtv_wdog_ops *ops, void 
 	s->feed_ms = dtv_wdog_feed_interval_ms(timeout_sec);
 	s->arm_ms = now_ms;
 	s->last_feed_ms = now_ms;
+	s->alive_ms = now_ms;
 
 	/*
 	 * Load WDOG BEFORE arming RSTC (Pectin commit b831063, MIT): if WDOG held 0 from a
@@ -119,7 +120,7 @@ int dtv_wdog_arm(struct dtv_wdog_state *s, const struct dtv_wdog_ops *ops, void 
 	s->armed = true;
 
 	ops->log(ctx,
-		 "dtv wdog: BCM2712 PM watchdog armed (timeout=%us, feed=%ums; no panic hook)\n",
+		 "dtv wdog: BCM2712 PM watchdog armed (timeout=%us, feed=%ums)\n",
 		 s->timeout_sec, s->feed_ms);
 	return DTV_WDOG_OK;
 }
@@ -130,9 +131,42 @@ int dtv_wdog_feed(struct dtv_wdog_state *s, uint32_t now_ms)
 		return DTV_WDOG_EINVAL;
 	}
 	s->ops->wr32(s->ctx, DTV_WDOG_REG_WDOG, wdog_word(s->timeout_sec));
+	if (now_ms - s->last_feed_ms > s->max_feed_gap) {
+		s->max_feed_gap = now_ms - s->last_feed_ms;
+	}
 	s->last_feed_ms = now_ms;
 	s->feeds++;
 	return DTV_WDOG_OK;
+}
+
+void dtv_wdog_alive(struct dtv_wdog_state *s, uint32_t now_ms)
+{
+	if (s == NULL || !s->armed) {
+		return;
+	}
+	if (now_ms - s->alive_ms > s->max_alive_gap) {
+		s->max_alive_gap = now_ms - s->alive_ms;
+	}
+	s->alive_ms = now_ms;
+}
+
+bool dtv_wdog_beat(struct dtv_wdog_state *s, uint32_t now_ms)
+{
+	uint32_t silent;
+
+	if (s == NULL || !s->armed || s->stuck) {
+		return false;
+	}
+	/* the thread may have written alive_ms after now_ms was read: that is no silence */
+	silent = now_ms - s->alive_ms;
+	if (silent > DTV_WDOG_STUCK_MS && silent < 0x80000000u) {
+		s->stuck = true;
+		return false;
+	}
+	if (now_ms - s->last_feed_ms < s->feed_ms) {
+		return false;
+	}
+	return dtv_wdog_feed(s, now_ms) == DTV_WDOG_OK;
 }
 
 void dtv_wdog_disarm(struct dtv_wdog_state *s)

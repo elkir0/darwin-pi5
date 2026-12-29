@@ -15,11 +15,21 @@
  * lets its association request be read as the scenario says, and holds the command and data
  * lines after an error of the bus until they are reset, as the host does.
  *
+ * It knows the speed of the link, as a board has it.  The card says in CCCR 0x14 whether it
+ * offers DDR50 and takes its mode in bits 3:1 of CCCR 0x13; the host says it in CAPS1 and takes
+ * its own in bits 2:0 of HOSTCTL2.  A CMD53 sent with the two in different modes ends in a data
+ * CRC error; in DDR50 the card refuses an odd size.  The scenarios give a card that does not
+ * offer the mode, one that takes the write and does not keep it, a host without it, patterns
+ * that come back changed in DDR50, an upload that fails there, a CRC error later.  The buffer
+ * data port has ops of its own in the core (rd_fifo, wr_fifo), and the fake's move a block the
+ * same way, word by word: what crosses the port is hashed, so that the two ways are compared.
+ *
  * It is strict on purpose, and fails the test on what the real device refuses or on a use
  * that would be a bug: a CMD53 whose block size is not the function's, a byte count of 0,
  * more than 511 blocks, a write to a function that is not enabled, an access to the TCM
  * before the CR4 is halted, a frame sent with no credit or a stale sequence number, a
- * download that is not read back, a wait that is not bounded (the clock of the fake does not
+ * download that is not read back, a CMD53 of an odd size in DDR50, a write of a register of the
+ * card's make (CCCR 0x14), a wait that is not bounded (the clock of the fake does not
  * move on its own: a spin without a delay ends), a busy loop longer than 1 ms outside
  * start-up, and a log line that carries the text of a network's name.  Every check prints
  * one line on failure; the last line is "N checks, F failed".
@@ -232,6 +242,42 @@ struct fake {
 	uint32_t scenario_data_frames;
 	bool scenario_irq_storm; /* the card keeps DAT1 asserted after the drain */
 	bool scenario_scan_timeout;
+	/* ---- The speed of the link: DDR50
+	 * -------------------------------------------------------- */
+	/* What the card and the host offer (CCCR 0x14 bit 2, CAPS1 bit 2).  Both offer it unless
+	 * a scenario says else. */
+	bool no_ddr50_card, no_ddr50_host;
+	/* The mode each side is in, as its own register says: 1 high speed, 4 DDR50.  A CMD53 sent
+	 * while they differ ends in a data CRC error, as on a board. */
+	uint8_t card_mode, host_mode;
+	uint8_t host_1v8; /* HOSTCTL2 bit 3, as last written */
+	/* The scenario's faults.  The patterns come back wrong in DDR50: with the 1.8 V bit at 0
+	 * alone, or at 0 and at 1.  The upload's read-back fails in DDR50.  A data CRC error
+	 * comes at the n-th CMD53 from now. */
+	bool ddr_corrupt_0, ddr_corrupt_1, ddr_upload_fails;
+	uint32_t ddr_upload_crcs; /* the upload's transfers that ended so */
+	/* The scenario's error of the bus: the n-th CMD53 from now ends in a data CRC error,
+	 * after its bytes moved.  0: none is scripted. */
+	uint32_t crc_at, cmd53_seen;	/* armed together, by crc_arm() alone */
+	uint32_t ddr_writes, ddr_reads; /* the CMD53 done in DDR50, each way */
+	uint32_t mode_mismatch; /* the CMD53 sent while the card and the host were not alike */
+	uint32_t odd_ddr;	/* an odd-sized CMD53 sent in DDR50: refused, and said */
+	uint32_t ddr_refused_by_card; /* the core asked a card for DDR50 it does not offer */
+	bool ddr_card_drops_mode;     /* the card takes the write and keeps its mode: only the
+				       * read-back tells */
+	uint32_t ddr_dropped_by_card; /* the writes of DDR50 that card undid */
+	uint32_t padding_sent;	      /* the bits the host sent past an odd count, gathered */
+	bool odd_asked; /* the scenario asks for odd sizes in DDR50 on purpose: the fake counts
+			 * them and does not fail the test for them */
+	uint32_t stream_rd, stream_wr; /* the running hashes of the port's two streams */
+	uint32_t stream_rd_words, stream_wr_words;
+	uint32_t crcs_late;	      /* the CRC errors of crc_at that came */
+	uint32_t ddr_before_upload;   /* the CMD53 in DDR50 before the upload's first */
+	uint32_t ddr_upload_power_up; /* the power-up whose upload began; the first is 1 */
+	/* Each write of HOSTCTL2: whether the card clock was off.  Each write of CCCR 0x13:
+	 * whether the card clock ran. */
+	uint32_t hostctl2_writes, hostctl2_clock_off;
+	uint32_t cccr_written_clock_on, cccr_written_clock_off;
 	/* ---- The access point (stage 2) --------------------------------------------------------- */
 	bool ap_present;	   /* the AP answers the join */
 	uint8_t ap_bssid[6];
@@ -683,6 +729,11 @@ static uint32_t data_frame(uint8_t *out, uint32_t n);
 static void firmware_start(void);
 static uint32_t g_xfer_function, g_xfer_address, g_xfer_size, g_xfer_done, g_xfer_block;
 static bool g_xfer_write, g_xfer_increment, g_xfer_active;
+static bool g_xfer_mismatch; /* the transfer goes with the card and the host in two modes */
+static bool g_xfer_crc;	     /* the scenario's: this one ends in a data CRC error */
+/* the words that went through the data port by the FIFO ops (a whole block at a time), and
+ * by rd32 and wr32 alone (the tail of one to three bytes); and the calls of each FIFO op */
+static uint32_t g_fifo_rd_words, g_fifo_wr_words, g_fifo_rd_calls, g_fifo_wr_calls;
 static uint8_t g_xfer[65536];
 static uint32_t g_accesses; /* register accesses since the last delay: the spin detector */
 
@@ -1000,6 +1051,15 @@ static void fake_bp_write32(uint32_t address, uint32_t value)
 	}
 }
 
+/* Whether a backplane address is in the chip's RAM, above the 16 KiB the proof of DDR50 walks:
+ * where the upload's NVRAM goes, and nowhere the proof writes.  The bound is on both sides, so
+ * that a register of the enumeration space (0x18000000 and above) is not taken for the RAM. */
+static bool tcm_write_above_proof(uint32_t backplane)
+{
+	return backplane >= F_TCM_BASE + 8u * DTV_CYW_DDR50_TEST &&
+	       backplane < F_TCM_BASE + F_TCM_BYTES;
+}
+
 /* ---- F1: the function's own registers ------------------------------------------------------ */
 
 static uint8_t f1_read8(uint32_t address)
@@ -1201,6 +1261,39 @@ static uint8_t card_rw8(bool write, uint32_t function, uint32_t address, uint8_t
 			*ok = false;
 			return 0u;
 		}
+		if (address == DTV_CYW_CCCR_BUS_SPEED && write) {
+			/* The mode of the card changes through an ordinary CMD52, at the clock in
+			 * use. A card takes a mode it offers (SD/§4.6.2: the bits of 0x14 name
+			 * them) and keeps its own when asked for one it does not: the write is
+			 * refused in R5. */
+			g.cccr_written_clock_on += (host_rd(DTV_CYW_SDHCI_CLOCK) & 4u) != 0u;
+			g.cccr_written_clock_off += (host_rd(DTV_CYW_SDHCI_CLOCK) & 4u) == 0u;
+			if (((value >> 1) & 7u) == DTV_CYW_MODE_DDR50 && g.no_ddr50_card) {
+				g.ddr_refused_by_card++;
+				*ok = false;
+				return *p;
+			}
+		}
+		if (address == DTV_CYW_CCCR_BUS_SPEED && write &&
+		    ((value >> 1) & 7u) == DTV_CYW_MODE_DDR50 && g.ddr_card_drops_mode) {
+			/* The other kind of card that does not do DDR50: one that takes the write
+			 * and answers it well, then keeps the mode it was in.  Nothing is refused,
+			 * and only a read of the register tells: the host's read-back of CCCR 0x13.
+			 */
+			g.ddr_dropped_by_card++;
+			return *p;
+		}
+		if (address == DTV_CYW_CCCR_UHS) {
+			/* What the card offers of UHS-I (SD/§4.6.2): DDR50, bit 2, unless the
+			 * scenario takes it away.  A register of the card's make: the host reads it
+			 * and writes nothing there. */
+			if (write) {
+				strict("CCCR 0x14 written: the card's UHS-I support is read-only");
+				*ok = false;
+				return 0u;
+			}
+			return g.no_ddr50_card ? 0u : (uint8_t)DTV_CYW_CCCR_UHS_DDR50;
+		}
 		if (address == DTV_CYW_CCCR_IO_ENABLE && write) {
 			uint8_t mask = (uint8_t)(value & 6u);
 
@@ -1248,6 +1341,14 @@ static uint8_t card_rw8(bool write, uint32_t function, uint32_t address, uint8_t
  * in one buffer and move through the data port word by word.  Block mode must use the block
  * size the function was given; byte mode is one block of the byte count, at most 512.
  */
+/* Whether the card takes a CMD53 of size bytes in the mode the link is in: DDR50 takes no odd
+ * size (M/docs/WIFI_PERF.md; docs/research/2026-12-28-pectin-and-malum.md).  The rule of the
+ * card, apart from the count of it, so that a scenario can ask what the card would say. */
+static bool odd_in_ddr50(uint32_t size)
+{
+	return g.host_mode == DTV_CYW_MODE_DDR50 && (size & 3u) != 0u;
+}
+
 static bool card_cmd53(uint32_t arg, uint32_t blksize, uint32_t blkcount)
 {
 	bool write = (arg & DTV_CYW_CMD53_ARG_WRITE) != 0u;
@@ -1307,6 +1408,59 @@ static bool card_cmd53(uint32_t arg, uint32_t blksize, uint32_t blkcount)
 		strict("a CMD53 to function %u", function);
 		return false;
 	}
+	/* The speed of the link, as a board has it.  The card sends its data at the timing its
+	 * CCCR says and the host samples it at the timing HOSTCTL2 says: when the two modes
+	 * differ, the CRC of the data does not check once the block has moved (xfer_end), and the
+	 * host holds the lines.  DDR50 takes no odd size: the card refuses the command in its
+	 * R5, as it refuses a block size that is not the function's. */
+	{
+		uint8_t card =
+		    (uint8_t)((g.f0[DTV_CYW_CCCR_BUS_SPEED] & DTV_CYW_CCCR_BUS_SPEED_SELECT) >> 1);
+		uint16_t hostctl2 = rd_le(g.host + DTV_CYW_SDHCI_HOSTCTL2, 2u);
+
+		g.card_mode = card;
+		g.host_mode = (uint8_t)(hostctl2 & DTV_CYW_HOSTCTL2_TIMING);
+		g.host_1v8 = (uint8_t)((hostctl2 & DTV_CYW_HOSTCTL2_1V8) != 0u);
+		if (odd_in_ddr50(size)) {
+			/* The one place the card refuses what the core sends: every scenario but
+			 * one must keep g.odd_ddr at 0, and that one (scenario_ddr50_odd_tail)
+			 * asks for odd sizes on purpose, with the fake told so. */
+			g.odd_ddr++;
+			if (!g.odd_asked) {
+				strict("a CMD53 of %u bytes in DDR50: an odd size, which it does "
+				       "not take",
+				       size);
+			}
+			return false;
+		}
+		g_xfer_mismatch = card != g.host_mode;
+		if (card != g.host_mode) {
+			g.mode_mismatch++;
+		} else if (g.host_mode == DTV_CYW_MODE_DDR50) {
+			g.ddr_writes += write ? 1u : 0u;
+			g.ddr_reads += write ? 0u : 1u;
+		}
+	}
+	if (function == 1u && write && tcm_write_above_proof(f1_to_backplane(address)) &&
+	    g.ddr_upload_power_up != g.power_ups) {
+		/* The upload begins with its NVRAM, at the end of the TCM: above the 16 KiB that
+		 * the proof of DDR50 walks (M/ try_ddr50: eight blocks of the test, at the base of
+		 * the chip's RAM).  So its first write is told from the proof's, which goes to the
+		 * same addresses as the firmware's first chunks.  All the CMD53 in DDR50 that came
+		 * before it are the proof's.  The scenario's fault is here too: the upload's first
+		 * transfer in DDR50 ends in a CRC error, once -- a link that carried 64 KiB and
+		 * fails on the first of 1.3 MB. */
+		g.ddr_upload_power_up = g.power_ups;
+		/* The count above already holds this transfer when it is in DDR50: those
+		 * before it are what is asked for. */
+		g.ddr_before_upload =
+		    g.ddr_writes + g.ddr_reads - (g.host_mode == DTV_CYW_MODE_DDR50 ? 1u : 0u);
+		if (g.ddr_upload_fails && g.host_mode == DTV_CYW_MODE_DDR50) {
+			g.ddr_upload_fails = false;
+			g.ddr_upload_crcs++;
+			g_xfer_crc = true;
+		}
+	}
 	g_xfer_function = function;
 	g_xfer_address = address;
 	g_xfer_write = write;
@@ -1334,9 +1488,52 @@ static bool card_cmd53(uint32_t arg, uint32_t blksize, uint32_t blkcount)
 	return true;
 }
 
+/*
+ * What a word is once it has crossed the wire from the card to the host.  Two faults are
+ * modelled, each known from the backplane address the transfer reaches, so that only the
+ * test's patterns are touched and never a core register:
+ *   - the card and the host in two modes (and word_written, the other way): every word is
+ *     not what it was, and the transfer ends in a CRC error (xfer_end);
+ *   - the board's own fault, at the 1.8 V bit 0 alone (ddr_corrupt_0) or at 0 and at 1
+ *     (ddr_corrupt_1): in DDR50 a word read from the chip's RAM comes back with some bits
+ *     changed, while the bus says all is well -- no CRC error.  Only on the way back: the
+ *     chip keeps what was written to it, as a real chip does.  One word in 16 (the first of
+ *     each 64 bytes), a few bits, at a place that moves with the address.
+ */
+static uint32_t word_read_back(uint32_t word, uint32_t backplane)
+{
+	if (g_xfer_mismatch) {
+		return word ^ 0x00010000u;
+	}
+	if (backplane >= F_TCM_BASE && backplane < F_TCM_BASE + F_TCM_BYTES &&
+	    (g_xfer_done & 63u) == 0u && g.host_mode == DTV_CYW_MODE_DDR50 &&
+	    (g.ddr_corrupt_1 || (g.ddr_corrupt_0 && g.host_1v8 == 0u))) {
+		return word ^ (0x00000003u << (backplane & 30u));
+	}
+	return word;
+}
+
+/* What a word the host wrote becomes on its way to the card: only when the card and the host
+ * are in two modes, which then do not take what the host sends. */
+static uint32_t word_written(uint32_t word)
+{
+	return g_xfer_mismatch ? word ^ 0x00010000u : word;
+}
+
 /* The data port, one word at a time.  A read answers the next word (F2: from the queue); a
  * write takes it.  The last word of each block sets the next Buffer Ready; the last of all
  * sets Transfer Complete and ends the frame. */
+/* Every word the host reads from the buffer data port, and every word it writes there, in
+ * order: a running hash of each stream, so that two runs of one scenario -- one a word at a
+ * time, one by the FIFO ops -- can be told apart or proved the same.  FNV-1a. */
+static uint32_t stream_hash(uint32_t hash, uint32_t word)
+{
+	for (uint32_t i = 0; i < 4u; i++) {
+		hash = (hash ^ ((word >> (8u * i)) & 0xffu)) * 0x01000193u;
+	}
+	return hash;
+}
+
 static uint32_t data_port_read(void)
 {
 	uint32_t word, block_size = host_rd(DTV_CYW_SDHCI_BLKSIZE) & 0xfffu;
@@ -1349,8 +1546,11 @@ static uint32_t data_port_read(void)
 		f2_read((uint8_t *)&word, 4u);
 	} else {
 		word = rd_le(g_xfer + g_xfer_done, 4u);
+		word = word_read_back(word, f1_to_backplane(g_xfer_address) + g_xfer_done);
 	}
 	g_xfer_done += 4u;
+	g.stream_rd = stream_hash(g.stream_rd, word);
+	g.stream_rd_words++;
 	if ((g_xfer_done % block_size) == 0u && g_xfer_done < g_xfer_size) {
 		host_status_or(g_xfer_write ? DTV_CYW_SDHCI_INT_BUF_WRITE_READY
 					    : DTV_CYW_SDHCI_INT_BUF_READ_READY);
@@ -1367,6 +1567,11 @@ static void data_port_write(uint32_t word)
 	if (!g_xfer_active || g_xfer_done >= g_xfer_size) {
 		strict("a write of the data port with no transfer, or past its end");
 		return;
+	}
+	g.stream_wr = stream_hash(g.stream_wr, word);
+	g.stream_wr_words++;
+	if (g_xfer_function == 1u) {
+		word = word_written(word);
 	}
 	wr_le(g_xfer + g_xfer_done, 4u, word);
 	g_xfer_done += 4u;
@@ -1385,7 +1590,30 @@ static void data_port_write(uint32_t word)
 				       g_xfer_address, a, g_xfer_size, rd_le(g_xfer, 4u));
 			}
 			for (uint32_t i = 0; i < g_xfer_size; i += 4u) {
-				fake_bp_write32(a + i, rd_le(g_xfer + i, 4u));
+				uint32_t left = g_xfer_size - i;
+
+				if (left >= 4u) {
+					fake_bp_write32(a + i, rd_le(g_xfer + i, 4u));
+					continue;
+				}
+				/* A CMD53 of a count that is not a whole word changes the bytes it
+				 * names and no more: the rest of the last word is padding, and the
+				 * chip keeps there what it had. */
+				/* What the host put past the count is kept for the scenarios: the
+				 * core has always sent zeros there. */
+				if ((g_xfer_size & 3u) != 0u && i + 4u >= g_xfer_size) {
+					uint32_t last = rd_le(g_xfer + i, 4u);
+
+					g.padding_sent |=
+					    last & ~(0xffffffffu >> (8u * (4u - left)));
+				}
+				for (uint32_t b = 0; b < left; b++) {
+					uint32_t word = fake_bp_read32(a + i);
+
+					word = (word & ~(0xffu << (8u * b))) |
+					       ((uint32_t)g_xfer[i + b] << (8u * b));
+					fake_bp_write32(a + i, word);
+				}
 			}
 		} else {
 			peer_frame(g_tx, g_tx_len);
@@ -1395,10 +1623,31 @@ static void data_port_write(uint32_t word)
 	}
 }
 
-/* Whether the CMD53 that ends now is the one the scenario spoils: a read from F2 whose data has a
- * CRC error, as a frame's has when the link is poor. */
+/* Arms the scenario's error of the bus: the n-th CMD53 from now ends in a data CRC error,
+ * once its bytes have moved.  A start uploads with more CMD53 than one, and traffic is made
+ * of them: n is counted from here. */
+static void crc_arm(uint32_t n)
+{
+	g.crc_at = n;
+	g.cmd53_seen = 0u;
+}
+
+/* Whether the CMD53 that ends now is one the scenario spoils: the upload's first transfer in
+ * DDR50 (ddr_upload_fails), the n-th from when crc_at was armed, or a read from F2 whose data
+ * has a CRC error, as a frame's has when the link is poor. */
 static bool crc_due(void)
 {
+	if (g_xfer_crc) {
+		g_xfer_crc = false;
+		wire_record(WIRE_CRC, 2u);
+		return true;
+	}
+	if (g.crc_at != 0u && ++g.cmd53_seen >= g.crc_at) {
+		g.crc_at = 0u;
+		g.crcs_late++;
+		wire_record(WIRE_CRC, 1u);
+		return true;
+	}
 	if (!g.scenario_crc || g_xfer_function != 2u || g_xfer_write) {
 		return false;
 	}
@@ -1407,10 +1656,17 @@ static bool crc_due(void)
 	return true;
 }
 
-/* The last word of a CMD53: the transfer ends, or the scenario's read fails. */
+/* The last word of a CMD53: the transfer ends, or the scenario's read fails.  A transfer sent
+ * with the card and the host in two modes ends in a CRC error too: the data moved, at the
+ * wrong timing, and what it carried is not what it was (word_read_back, word_written). */
 static void xfer_end(void)
 {
 	g_xfer_active = false;
+	if (g_xfer_mismatch) {
+		g_xfer_mismatch = false;
+		host_error(1u << 21); /* Data CRC Error */
+		return;
+	}
 	if (crc_due()) {
 		host_error(1u << 21); /* Data CRC Error */
 		return;
@@ -1425,6 +1681,12 @@ static _Thread_local unsigned fake_held; /* how many times this thread holds the
  * how many times this thread holds it, and the writes of those words made under it */
 static _Thread_local unsigned fake_shared_held;
 static unsigned fake_shared_writes;
+
+/* What the host offers of DDR50 (CAPS1 bit 2): the scenario's switch, read live. */
+static uint32_t host_caps1(void)
+{
+	return g.no_ddr50_host ? 0u : (uint32_t)DTV_CYW_CCCR_UHS_DDR50;
+}
 
 static uint32_t fake_rdN(void *ctx, volatile void *win, uint32_t off, uint32_t size)
 {
@@ -1441,6 +1703,9 @@ static uint32_t fake_rdN(void *ctx, volatile void *win, uint32_t off, uint32_t s
 	}
 	if (win == (volatile void *)g.host && off == DTV_CYW_SDHCI_DATA) {
 		return data_port_read();
+	}
+	if (win == (volatile void *)g.host && off == DTV_CYW_SDHCI_CAPS1) {
+		return host_caps1();
 	}
 	if (win == (volatile void *)g.host && off == DTV_CYW_SDHCI_INTSTAT) {
 		uint32_t v = rd_le(p, size);
@@ -1547,6 +1812,18 @@ static void fake_wrN(void *ctx, volatile void *win, uint32_t off, uint32_t val, 
 			clock_written(val);
 			return;
 		}
+		if (off == DTV_CYW_SDHCI_HOSTCTL2) {
+			/* The timing of the host changes with the card clock off (SD/§2.2.22; M/
+			 * wifi_sdio_bcm2712.cpp as the research note of 2026-12-28 read it): the
+			 * order the brief of the DDR50 gives, CCCR 0x13, the clock off, HOSTCTL2,
+			 * the clock again.  Counted here, and judged in scenario_ddr50().  The
+			 * enumeration is as it was: it writes high speed with the clock of the
+			 * identification running. */
+			g.hostctl2_writes++;
+			g.hostctl2_clock_off += (host_rd(DTV_CYW_SDHCI_CLOCK) & 4u) == 0u;
+			wr_le(p, size, val);
+			return;
+		}
 		if (off == DTV_CYW_SDHCI_XFER) {
 			index = val >> 24;
 			arg = rd_le(g.host + DTV_CYW_SDHCI_ARGUMENT, 4u);
@@ -1639,6 +1916,39 @@ static void fake_wr32(void *ctx, volatile void *win, uint32_t off, uint32_t val)
 static void fake_wr16(void *ctx, volatile void *win, uint32_t off, uint16_t val)
 {
 	fake_wrN(ctx, win, off, val, 2u);
+}
+
+/*
+ * The ops of the buffer data port, as the shell's are: a plain access to the one register, in
+ * order, for each word.  They go through the same fake_rdN and fake_wrN as a word at a time,
+ * so every check of the port holds for them too -- a word read past the end of a transfer, a
+ * register access under the lock.  What they add is the count: a scenario checks that the
+ * whole words of a block went this way and the tail of one to three bytes the other.
+ */
+static void fake_rd_fifo(void *ctx, volatile void *win, uint32_t off, uint32_t *words,
+			 uint32_t count)
+{
+	if (off != DTV_CYW_SDHCI_DATA) {
+		strict("rd_fifo at %x: the buffer data port alone is read by words", off);
+	}
+	g_fifo_rd_calls++;
+	g_fifo_rd_words += count;
+	for (uint32_t i = 0; i < count; i++) {
+		words[i] = fake_rdN(ctx, win, off, 4u);
+	}
+}
+
+static void fake_wr_fifo(void *ctx, volatile void *win, uint32_t off, const uint32_t *words,
+			 uint32_t count)
+{
+	if (off != DTV_CYW_SDHCI_DATA) {
+		strict("wr_fifo at %x: the buffer data port alone is written by words", off);
+	}
+	g_fifo_wr_calls++;
+	g_fifo_wr_words += count;
+	for (uint32_t i = 0; i < count; i++) {
+		fake_wrN(ctx, win, off, words[i], 4u);
+	}
 }
 
 /* ---- The SDPCM peer ------------------------------------------------------------------------- */
@@ -3712,6 +4022,9 @@ static void fake_reset(void)
 	g.gic_masked = true;
 	fake_ops.heard = NULL;
 	memset(&g_shell, 0, sizeof(g_shell));
+	g_fifo_rd_words = g_fifo_wr_words = g_fifo_rd_calls = g_fifo_wr_calls = 0u;
+	g.stream_rd = g.stream_wr = 0x811c9dc5u; /* the basis of FNV-1a */
+	g.ddr_upload_power_up = UINT32_MAX;	 /* no upload began: no power-up is this many */
 	/* the cores, at the addresses the 43455 has them (M/wifi_bcm43455.cpp logs them) */
 	g.cr4.base = 0x18408000u;
 	g.cr4.wrapper = 0x18409000u;
@@ -3745,6 +4058,8 @@ static void fake_reset(void)
 	/* the card's function 0: the CIS pointers and the CIS themselves */
 	g.f0[DTV_CYW_CCCR_CCCR] = 0x32u; /* CCCR 3.00, SDIO 2.00 */
 	g.f0[DTV_CYW_CCCR_BUS_SPEED] = 0x01u; /* high speed supported */
+	/* CCCR 0x14 (UHS-I: bit 2 is DDR50) is answered by card_rw8(), from the scenario's switch
+	 */
 	g.f0[DTV_CYW_CCCR_CIS_POINTER] = 0x1000u & 0xffu;
 	g.f0[DTV_CYW_CCCR_CIS_POINTER + 1u] = 0x10u;
 	g.f0[DTV_CYW_CCCR_CIS_POINTER + 2u] = 0x00u;
@@ -3764,6 +4079,8 @@ static void fake_reset(void)
 
 		wr_le(g.host + DTV_CYW_SDHCI_CAPS, 4u, caps);
 	}
+	/* The high word of the same (CAPS1, bit 2: DDR50) is answered by host_caps1(), read live:
+	 * the scenarios take it away after fake_reset(). */
 	/* the pin controller and the GPIO as the firmware leaves them */
 	wr_le(g.gpio + GPIO_DIR, 4u, 0xffffffffu);
 	g.host[DTV_CYW_SDHCI_PSTATE] = 0;
@@ -3838,42 +4155,52 @@ static void fake_shared_unlock(void *ctx)
 }
 
 static struct dtv_cyw43455_ops fake_ops = {
-	.map = fake_map, /* .heard is the managed scenarios' */
-	.rd32 = fake_rd32,
-	.wr32 = fake_wr32,
-	.rd16 = fake_rd16,
-	.wr16 = fake_wr16,
-	.irq_arm = fake_irq_arm,
-	.irq_mask = fake_irq_mask,
-	.irq_unmask = fake_irq_unmask,
-	.irq_disarm = fake_irq_disarm,
-	.sleep_us = fake_sleep,
-	.now_us = fake_now,
-	.blob = fake_blob,
-	.board_revision = fake_board_revision,
-	.board_mac = fake_board_mac,
-	.log = fake_log,
-	.wait_irq = fake_wait_irq,
-	.lock = fake_lock,
-	.unlock = fake_unlock,
-	.random_bytes = fake_random_bytes,
-	.shared_lock = fake_shared_lock,
-	.shared_unlock = fake_shared_unlock,
+    .map = fake_map, /* .heard is the managed scenarios' */
+    .rd32 = fake_rd32,
+    .wr32 = fake_wr32,
+    .rd16 = fake_rd16,
+    .wr16 = fake_wr16,
+    .rd_fifo = fake_rd_fifo, /* core_init() takes them away unless a scenario gives them */
+    .wr_fifo = fake_wr_fifo,
+    .irq_arm = fake_irq_arm,
+    .irq_mask = fake_irq_mask,
+    .irq_unmask = fake_irq_unmask,
+    .irq_disarm = fake_irq_disarm,
+    .sleep_us = fake_sleep,
+    .now_us = fake_now,
+    .blob = fake_blob,
+    .board_revision = fake_board_revision,
+    .board_mac = fake_board_mac,
+    .log = fake_log,
+    .wait_irq = fake_wait_irq,
+    .lock = fake_lock,
+    .unlock = fake_unlock,
+    .random_bytes = fake_random_bytes,
+    .shared_lock = fake_shared_lock,
+    .shared_unlock = fake_shared_unlock,
 };
 
 static uint8_t buf_rx[DTV_CYW_BUF_RX], buf_tx[DTV_CYW_BUF_TX], buf_glom[DTV_CYW_BUF_GLOM];
 static uint8_t buf_chunk[DTV_CYW_BUF_CHUNK], buf_data[DTV_CYW_BUF_DATA];
+
+/* Whether the core is given the ops of the buffer data port (the shell's way of moving a
+ * block) or goes a word at a time through rd32 and wr32 (the core's before).  Set before
+ * core_init(): every scenario runs the old way unless it says else. */
+static bool g_fifo_on;
 
 static void core_init(void)
 {
 	int rc;
 
 	memset(&g_w, 0, sizeof(g_w)); /* the caller zeroes the state before init */
+	/* A scenario restores the ops it changed; a default that depended on the one before
+	 * would hide a path.  Off by default; g_fifo_on gives the port's ops (the shell's). */
+	fake_ops.rd_fifo = g_fifo_on ? fake_rd_fifo : NULL;
+	fake_ops.wr_fifo = g_fifo_on ? fake_wr_fifo : NULL;
 	rc = dtv_cyw43455_init(&g_w, &fake_ops, NULL, buf_rx, buf_tx, buf_glom, buf_chunk, buf_data);
 
 	CHECK(rc == DTV_CYW43455_OK);
 }
-
 
 /* ---- The thread of the tests ---------------------------------------------------------------- */
 
@@ -8302,6 +8629,730 @@ static void scenario_line_reset(void)
 	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
 }
 
+/* ---- The speed of the link: DDR50 -------------------------------------------------------------
+ */
+
+/*
+ * The mode the link is in, read from the board: the card's CCCR and the host's register, not
+ * from what the core believes.  1 is high speed, 4 DDR50; 0 while the two disagree, which no
+ * CMD53 can use.
+ */
+static uint8_t link_mode(void)
+{
+	uint8_t card =
+	    (uint8_t)((g.f0[DTV_CYW_CCCR_BUS_SPEED] & DTV_CYW_CCCR_BUS_SPEED_SELECT) >> 1);
+	uint8_t host =
+	    (uint8_t)(rd_le(g.host + DTV_CYW_SDHCI_HOSTCTL2, 2u) & DTV_CYW_HOSTCTL2_TIMING);
+
+	return card == host ? card : 0u;
+}
+
+static bool link_clock_is_50mhz(void)
+{
+	return ((host_rd(DTV_CYW_SDHCI_CLOCK) >> 8) & 0xffu) == 2u &&
+	       (host_rd(DTV_CYW_SDHCI_CLOCK) & 4u) != 0u;
+}
+
+/* High speed as the enumeration leaves it: the mode, the clock, and no 1.8 V bit. */
+static bool link_is_high_speed(void)
+{
+	return link_mode() == DTV_CYW_MODE_HIGH && link_clock_is_50mhz() &&
+	       (rd_le(g.host + DTV_CYW_SDHCI_HOSTCTL2, 2u) & DTV_CYW_HOSTCTL2_1V8) == 0u;
+}
+
+/* DDR50 at 50 MHz, with the 1.8 V bit as given. */
+static bool link_is_ddr50(unsigned one_8_v)
+{
+	return link_mode() == DTV_CYW_MODE_DDR50 && link_clock_is_50mhz() &&
+	       ((rd_le(g.host + DTV_CYW_SDHCI_HOSTCTL2, 2u) & DTV_CYW_HOSTCTL2_1V8) != 0u) ==
+		   (one_8_v != 0u);
+}
+
+/*
+ * The card brought up as the shell does it: the chip identified, the firmware downloaded, the
+ * config the shell gives the core after its init (dtvwifi_ddr).  These scenarios are of the
+ * start: the scan is left alone.  Answers the download's code.
+ */
+static int ddr_start(bool asked)
+{
+	int rc;
+
+	core_init();
+	g_w.ddr50_asked = asked; /* the shell's: set after init, before the thread runs */
+	rc = dtv_cyw43455_identify(&g_w);
+	if (rc != DTV_CYW43455_OK) {
+		return rc;
+	}
+	g.in_startup = false;
+	return dtv_cyw43455_download(&g_w, NULL);
+}
+
+/* How many lines of the log say the mode of the link: one a start. */
+static uint32_t link_lines(void)
+{
+	return log_count("dtv cyw43455: link: ");
+}
+
+/* The core's log since fake_reset(), when FAKE_LOG is set: what the board would say. */
+static void log_dump(void)
+{
+	if (getenv("FAKE_LOG")) {
+		fputs(g.log_text, stdout);
+	}
+}
+
+/*
+ * The buffer data port by the FIFO ops, as the shell moves a block (opRdFifo, opWrFifo),
+ * against the core as it was, a word at a time through rd32 and wr32.  The same traffic is
+ * run twice on the same fake -- the download, a scan, twenty frames out and frames in -- and
+ * what crosses the port is hashed word by word, in order, each way.  The two runs must be the
+ * same to the card: the same words, in the same order, and as many.
+ *
+ * What must be true: the whole words of a block go through the ops, in order, and the ops are
+ * asked for nothing but the port.  Should the core miscount a block (a word too many, one
+ * too few), read a block twice, or write one it read again, the hashes differ here or the
+ * fake refuses at the port.
+ */
+static void scenario_ddr50_fifo(void)
+{
+	uint32_t rd[2], wr[2], rd_n[2], wr_n[2], sent[2];
+	uint8_t frame[DTV_CYW_DATA_MAX], f[DTV_CYW_BUF_RX], got[DTV_CYW_DATA_MAX];
+	uint32_t len = 0u;
+
+	for (uint32_t run = 0; run < 2u; run++) {
+		uint32_t sent_n = 0u;
+
+		g_fifo_on = run != 0u; /* core_init() gives the ops or not */
+		fake_reset();
+		CHECK(ddr_start(true) == DTV_CYW43455_OK); /* in DDR50: where the block is widest */
+		CHECK(run == 0u || g_fifo_rd_calls + g_fifo_wr_calls > 0u);
+		g.in_startup = false;
+		port_open();
+		CHECK(run_until(scan_done, 2000u));
+		for (uint32_t i = 0; i < sizeof(frame); i++) {
+			frame[i] = (uint8_t)i;
+		}
+		store_be16(frame + 12, 0x0800);
+		for (uint32_t i = 0; i < 200u && sent_n < 20u; i++) {
+			if (dtv_cyw43455_send_data(&g_w, frame, 60u) == DTV_CYW43455_EBUSY) {
+				queue_push(f, data_frame(f, 0x80u));
+				CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+				CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_OK);
+				continue;
+			}
+			sent_n++;
+		}
+		for (uint32_t i = 0; i < 3u; i++) {
+			queue_push(f, data_frame(f, (uint8_t)i));
+		}
+		CHECK(run_until(never, 1u) || true);
+		/* the frames in: all that wait, in order */
+		while (dtv_cyw43455_receive_data(&g_w, got, sizeof(got), &len) == DTV_CYW43455_OK) {
+			/* taken: the ring is drained */
+		}
+		rd[run] = g.stream_rd;
+		wr[run] = g.stream_wr;
+		rd_n[run] = g.stream_rd_words;
+		wr_n[run] = g.stream_wr_words;
+		sent[run] = sent_n;
+		CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	}
+	g_fifo_on = false;
+
+	/* the same traffic went out both times */
+	CHECK(sent[0] == 20u && sent[1] == 20u);
+	/* the same words crossed the port, each way, as many and in the same order */
+	CHECK(rd_n[0] == rd_n[1] && wr_n[0] == wr_n[1]);
+	CHECK(rd[0] == rd[1] && wr[0] == wr[1]);
+	/* and it is the traffic that is meant: the firmware (F_FW_BYTES) written once and read
+	 * back once is most of it, each way, and the frames are the rest */
+	CHECK(rd_n[0] > F_FW_BYTES / 4u && wr_n[0] > F_FW_BYTES / 4u);
+	/* by the ops: whole words, in calls of a block's worth -- 128 words of a 512-byte block,
+	 * 16 of a 64-byte one -- and hardly any left to rd32 and wr32 alone */
+	CHECK(g_fifo_rd_calls > 0u && g_fifo_wr_calls > 0u);
+	CHECK(g_fifo_rd_words + g_fifo_wr_words > rd_n[1] + wr_n[1] - 2000u);
+	/* and by the ops the second time: whole words, the tail of a frame by rd32 alone */
+	CHECK(g_fifo_rd_words + g_fifo_wr_words > 0u);
+	CHECK(g.strict_count == 0u);
+}
+
+/*
+ * The tail of one to three bytes of a transfer (sdio_transfer).  No caller of the core makes
+ * one today -- every frame and every block of the download is padded to a word -- and DDR50
+ * refuses it.  It is kept as it was, and it is proved here: the core's own transfer is asked,
+ * for every byte count from 1 to 513, from a buffer that starts on each of the four bytes of a
+ * word, to the chip's RAM at the one time the core goes there -- the chip identified, its CR4
+ * halted, no firmware in it -- at high speed, where an odd size is legal.
+ *
+ * What must be true on a board: a CMD53 moves the bytes its count names, in their order and
+ * no other.  A write changes those bytes of the chip and no more -- the card does not take
+ * the rest of the last word the host clocks in -- and a read leaves in the caller's buffer
+ * every byte the count does not name.  And, as the core always did, the host sends zeros in
+ * the padding of a written word.  Should the tail be dropped or misplaced, the last bytes of
+ * the block are wrong here.
+ */
+#define DDR_ODD_AT 0x1000u /* where the DDR50 half writes, in the window: the place it looks at */
+
+static void scenario_ddr50_odd_tail(void)
+{
+	/* Four buffers, each starting on another byte of a word, each with four bytes of margin
+	 * before it (they are watched: nothing the transfer does may touch them). */
+	static uint8_t room[4u + 4u * 600u];
+	uint32_t good = 0u, strict_before, refused = 0u;
+	int rc;
+
+	fake_reset();
+	core_init();
+	g_w.ddr50_asked = false;
+	CHECK(dtv_cyw43455_identify(&g_w) ==
+	      DTV_CYW43455_OK); /* identified, CR4 halted, no firmware */
+	CHECK(g.cr4_halted && !g.firmware_up);
+	CHECK(link_is_high_speed());
+	strict_before = g.strict_count;
+	/* the chip's RAM, where the proof walks: a mark in every byte */
+	memset(g.tcm, 0x5a, 64u * 1024u);
+	g.tcm_reads = 0u;
+	g.tcm_writes = 0u;
+	/* The window of function 1 on the RAM, as the core's own bp_transfer puts it before
+	 * each of its transfers: the address a transfer takes is within that window. */
+	CHECK(bp_select(&g_w, DTV_CYW_BP_TCM_BASE) == DTV_CYW43455_OK);
+
+	/* Byte mode carries at most 511 bytes: a count of 512 has no code of its own (the 9 bits
+	 * of the count are then all clear, which is the block mode's flag).  The core never asks
+	 * that -- f2_fifo sends its tail once the whole blocks are taken, bp_transfer goes to the
+	 * block mode at 64 bytes -- and neither does this. */
+	for (uint32_t n = 1u; n <= 511u; n++) {
+		for (uint32_t shift = 0u; shift < 4u; shift++) {
+			uint8_t *buf = room + 4u + 600u * shift + shift; /* 4, 605, 1206, 1807 */
+			/* a place that moves, on words, with room for the block and the mark past
+			 * it, inside the window the core selected (a raw transfer's address is
+			 * within it: bp_transfer splits at the window's edge) */
+			uint32_t at = 64u * ((n * 7u + shift) % 470u);
+			uint32_t bad = 0u;
+
+			/* ---- the write: the bytes named go to the chip, in their order, and no
+			 * other byte of the chip changes */
+			memset(buf - 4u, 0xee, 4u);
+			memset(buf, 0xee, 520u);
+			for (uint32_t i = 0; i < n; i++) {
+				buf[i] = (uint8_t)(i * 13u + n + shift);
+			}
+			memset(g.tcm + at, 0x5a, 528u); /* the place as it was before this write */
+			g.padding_sent = 0u;
+			rc = sdio_transfer(&g_w, true, 1u, DTV_CYW_SB_ACCESS_32BIT | (at & 0x7fffu),
+					   true, false, 0u, buf, n);
+			if (rc != DTV_CYW43455_OK) {
+				printf("  tail: the write of %u bytes answered %d\n", n, rc);
+				CHECK(rc == DTV_CYW43455_OK);
+				return;
+			}
+			for (uint32_t i = 0u; i < n; i++) {
+				bad += g.tcm[at + i] != (uint8_t)(i * 13u + n + shift);
+			}
+			for (uint32_t i = n; i < 8u; i++) {
+				bad += g.tcm[at + i] !=
+				       0x5au; /* past the count: the chip keeps its own */
+			}
+			if (bad != 0u) {
+				printf("  tail: the write of %u bytes from shift %u: %u bytes of "
+				       "the chip "
+				       "wrong\n",
+				       n, shift, bad);
+				CHECK(bad == 0u);
+				return;
+			}
+			if (g.padding_sent != 0u) {
+				printf(
+				    "  tail: the write of %u bytes from shift %u sent %x past the "
+				    "count\n",
+				    n, shift, g.padding_sent);
+				CHECK(g.padding_sent == 0u); /* zeros in the padding, as it was */
+				return;
+			}
+			good++;
+
+			/* ---- the read: the bytes named come back in their order, and no other
+			 * byte of the buffer is touched */
+			memset(buf - 4u, 0xee, 524u);
+			rc =
+			    sdio_transfer(&g_w, false, 1u, DTV_CYW_SB_ACCESS_32BIT | (at & 0x7fffu),
+					  true, false, 0u, buf, n);
+			if (rc != DTV_CYW43455_OK) {
+				printf("  tail: the read of %u bytes answered %d\n", n, rc);
+				CHECK(rc == DTV_CYW43455_OK);
+				return;
+			}
+			for (uint32_t i = 0; i < n; i++) {
+				bad += buf[i] != (uint8_t)(i * 13u + n + shift);
+			}
+			for (uint32_t i = n; i < 8u; i++) {
+				bad += buf[i] != 0xeeu; /* not named: not touched */
+			}
+			for (uint32_t i = 4u; i != 0u; i--) {
+				bad +=
+				    buf[(int)i - 5] != 0xeeu; /* the margin before: not touched */
+			}
+			if (bad != 0u) {
+				printf(
+				    "  tail: the read of %u bytes from shift %u: %u bytes of the "
+				    "buffer wrong\n",
+				    n, shift, bad);
+				CHECK(bad == 0u);
+				return;
+			}
+			good++;
+		}
+	}
+	CHECK(good == 2u * 511u * 4u);
+	CHECK(g.strict_count == strict_before); /* the fake refused none of them */
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* In DDR50 the same sizes are refused by the card.  The link is put there as the core
+	 * puts it, by host_timing, at the same point of the start (the chip identified, its CR4
+	 * halted); then the odd sizes are asked of the transfer.  DDR50 takes no odd size, and
+	 * the fake says so each time: nothing may reach the chip. */
+	fake_reset();
+	core_init();
+	CHECK(dtv_cyw43455_identify(&g_w) == DTV_CYW43455_OK);
+	CHECK(g.cr4_halted && g_w.card_ddr50 && g_w.host_ddr50);
+	CHECK(host_timing(&g_w, DTV_CYW_MODE_DDR50, DTV_CYW_MODE_DDR50, false) == DTV_CYW43455_OK);
+	CHECK(link_is_ddr50(0u));
+	strict_before = g.strict_count;
+	memset(g.tcm, 0x5a, 64u * 1024u); /* the whole of the window the address is in */
+	CHECK(bp_select(&g_w, DTV_CYW_BP_TCM_BASE) == DTV_CYW43455_OK);
+	g.odd_asked = true; /* they are asked for here on purpose: counted, not a fault */
+	{
+		uint8_t buf[16]; /* room for the largest count asked: 15 bytes and its padding */
+
+		for (uint32_t i = 0u; i < sizeof(buf); i++) {
+			buf[i] = (uint8_t)(i + 1u);
+		}
+		for (uint32_t n = 1u; n < 16u; n++) {
+			uint32_t odd_before = g.odd_ddr;
+
+			rc = sdio_transfer(&g_w, true, 1u, DTV_CYW_SB_ACCESS_32BIT | DDR_ODD_AT,
+					   true, false, 0u, buf, n);
+			if ((n & 3u) != 0u) {
+				/* odd: the card refuses it, the command fails, and nothing moved */
+				/* nothing moved: the place is the mark still, all of it */
+				bool right = rc != DTV_CYW43455_OK && g.odd_ddr == odd_before + 1u;
+
+				for (uint32_t i = 0; i < 16u; i++) {
+					right &= g.tcm[DDR_ODD_AT + i] == 0x5au;
+				}
+				if (!right) {
+					printf(
+					    "  tail: %u bytes in DDR50: rc %d, odd %u (were %u)\n",
+					    n, rc, g.odd_ddr, odd_before);
+				}
+				refused += right;
+			} else {
+				/* whole words: taken, as any transfer is; the first byte is the
+				 * buffer's, and the bytes past the count are the mark still */
+				bool right = rc == DTV_CYW43455_OK && g.odd_ddr == odd_before;
+
+				for (uint32_t i = 0; i < n; i++) {
+					right &= g.tcm[DDR_ODD_AT + i] == (uint8_t)(i + 1u);
+				}
+				for (uint32_t i = n; i < 16u; i++) {
+					right &= g.tcm[DDR_ODD_AT + i] == 0x5au;
+				}
+				if (!right) {
+					printf(
+					    "  tail: %u bytes in DDR50: rc %d, odd %u (were %u)\n",
+					    n, rc, g.odd_ddr, odd_before);
+				}
+				refused += right;
+				memset(g.tcm + DDR_ODD_AT, 0x5a, 16u); /* the place as it was */
+			}
+		}
+	}
+	CHECK(refused == 15u);
+	CHECK(g.odd_ddr == 12u);		/* 1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15 */
+	CHECK(g.strict_count == strict_before); /* nothing else the fake refuses */
+	g.odd_asked = false;
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * DDR50 is asked for, offered and proved: the link runs in it, and the whole start went that
+ * way.  Each check is of one part of the core, and fails when it is taken out:
+ *   - both offers were read, CCCR 0x14 and CAPS1 (w->card_ddr50, w->host_ddr50);
+ *   - the order of the registers: the card's, the clock stopped, the host's, the clock again
+ *     (host_timing);
+ *   - the proof moved 64 KiB each way through the RAM before the firmware went there, and no
+ *     odd size was ever sent (ddr50_link_clean; the fake refuses one);
+ *   - the upload and the rest of the start ran in DDR50: they follow in the mode that is left;
+ *   - one line says so.
+ */
+static void scenario_ddr50(void)
+{
+	const uint8_t *fw;
+	uint32_t fw_bytes, n = 0;
+	int rc;
+
+	fake_reset();
+	rc = ddr_start(true);
+	log_dump();
+	CHECK(rc == DTV_CYW43455_OK); /* the start succeeds */
+	CHECK(g.firmware_up && g_w.firmware_up);
+	/* the offers, read at the enumeration */
+	CHECK(g_w.card_ddr50 && g_w.host_ddr50 && !g_w.ddr50_failed);
+	/* the mode that is left: DDR50 at 50 MHz, the 1.8 V bit at 0 (the first tried) */
+	CHECK(link_is_ddr50(0u));
+	CHECK(g_w.bus_mode == DTV_CYW_MODE_DDR50 && g_w.ddr50_1v8 == 0u);
+	/* the log line, once, and no other */
+	CHECK(log_count("link: DDR50, 400 Mbit/s before overhead (I/O signalling 0)") == 1u);
+	CHECK(link_lines() == 1u);
+	CHECK(log_count("DDR50 failed") == 0u && log_count("DDR50 not offered") == 0u);
+	CHECK(log_count("DDR50 link check") == 0u); /* no fault was met */
+	CHECK(g.strict_count == 0u);		    /* and nothing the fake refuses */
+
+	/* the order of the registers.  The enumeration writes HOSTCTL2 twice -- 0, before the
+	 * identification clock starts, then 1 under it -- and CCCR 0x13 once; DDR50 is the next
+	 * of each.  The one that enters DDR50 found the clock off. */
+	CHECK(g.hostctl2_writes == 3u);
+	CHECK(g.hostctl2_clock_off == 2u);
+	CHECK(g.cccr_written_clock_on == 2u); /* high speed, then DDR50: at the clock in use */
+	CHECK(g.cccr_written_clock_off == 0u);
+	CHECK(g.mode_mismatch == 0u); /* never a transfer with the card and the host apart */
+	CHECK(g.ddr_refused_by_card == 0u);
+	/* the proof: 32 blocks written and as many read back, in DDR50, all before the firmware */
+	CHECK(g.ddr_upload_power_up == g.power_ups); /* the upload was seen to begin */
+	CHECK(g.ddr_before_upload == 2u * DTV_CYW_DDR50_ROUNDS);
+	CHECK(g.ddr_writes > DTV_CYW_DDR50_ROUNDS && g.ddr_reads > DTV_CYW_DDR50_ROUNDS);
+	/* DDR50 takes no odd size: none was sent */
+	CHECK(g.odd_ddr == 0u);
+
+	/* the firmware is there, byte for byte: the upload was right in DDR50 */
+	CHECK(fake_blob(NULL, "cyw43455-fw", &fw, &fw_bytes) == 0);
+	for (uint32_t i = 0; i < fw_bytes; i++) {
+		n += g.tcm[i] != fw[i];
+	}
+	CHECK(n == 0u);
+	CHECK(g.vector_written == load_le32(fw));
+	/* the 1.8 V bit at 1 was never needed */
+	CHECK(log_count("I/O signalling 1") == 0u);
+
+	/* A start begins in high speed whatever came before: HOSTCTL2 is cleared before the
+	 * identification clock, so DDR50 never reaches a CMD5; and the card, switched off and
+	 * on, is back in the default mode.  The state is the driver's, made anew as a driver
+	 * is at each start of the machine: nothing of the link before is kept. */
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+	rc = ddr_start(true);
+	CHECK(rc == DTV_CYW43455_OK);
+	CHECK(link_is_ddr50(0u)); /* and the download goes to DDR50 again */
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * dtvwifi_ddr=0: DDR50 is not asked for (w->ddr50_asked).  The link stays in high speed, the
+ * card is never asked for DDR50, and one line says the mode.  Should the core ask whatever the
+ * argument, the card would be asked here and the mode would be DDR50.
+ */
+static void scenario_ddr50_off(void)
+{
+	fake_reset();
+	CHECK(ddr_start(false) == DTV_CYW43455_OK);
+	CHECK(g.firmware_up && g_w.firmware_up);
+	CHECK(link_is_high_speed());
+	CHECK(g_w.bus_mode == DTV_CYW_MODE_HIGH);
+	/* the mode was never changed: the enumeration's two writes of HOSTCTL2 and one of CCCR
+	 * 0x13, and no more */
+	CHECK(g.hostctl2_writes == 2u && g.hostctl2_clock_off == 1u);
+	CHECK(g.cccr_written_clock_on == 1u && g.cccr_written_clock_off == 0u);
+	CHECK(g.ddr_writes == 0u && g.ddr_reads == 0u);
+	CHECK(g.ddr_refused_by_card == 0u);
+	CHECK(log_count("link: high speed (DDR50 off)") == 1u);
+	CHECK(link_lines() == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * The card does not offer DDR50 (CCCR 0x14 bit 2 clear): it is not asked, the link stays in
+ * high speed, and the line names the card.  Should the offer not be read (w->card_ddr50), the
+ * core would ask: the fake's card refuses DDR50, and the count says so.
+ */
+static void scenario_ddr50_not_card(void)
+{
+	fake_reset();
+	g.no_ddr50_card = true;
+	CHECK(ddr_start(true) == DTV_CYW43455_OK);
+	CHECK(g.firmware_up && g_w.firmware_up);
+	CHECK(!g_w.card_ddr50 && g_w.host_ddr50 && !g_w.ddr50_failed);
+	CHECK(link_is_high_speed());
+	CHECK(g_w.bus_mode == DTV_CYW_MODE_HIGH);
+	/* the card was never asked */
+	CHECK(g.ddr_refused_by_card == 0u);
+	CHECK(g.hostctl2_writes == 2u && g.hostctl2_clock_off == 1u); /* the enumeration's alone */
+	CHECK(g.cccr_written_clock_on == 1u && g.cccr_written_clock_off == 0u);
+	CHECK(g.ddr_writes == 0u && g.ddr_reads == 0u && g.mode_mismatch == 0u);
+	CHECK(log_count("link: high speed (DDR50 not offered: the card)") == 1u);
+	CHECK(link_lines() == 1u);
+	CHECK(g.strict_count == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * The host does not offer DDR50 (CAPS1 bit 2 clear): the same, and the line names the host.
+ * Should the offer not be read (w->host_ddr50), the core would put its host in DDR50 while the
+ * card, which offers it, had not been told: every CMD53 would end in a CRC error.
+ */
+static void scenario_ddr50_not_host(void)
+{
+	fake_reset();
+	g.no_ddr50_host = true;
+	CHECK(ddr_start(true) == DTV_CYW43455_OK);
+	CHECK(g.firmware_up && g_w.firmware_up);
+	CHECK(g_w.card_ddr50 && !g_w.host_ddr50 && !g_w.ddr50_failed);
+	CHECK(link_is_high_speed());
+	CHECK(g_w.bus_mode == DTV_CYW_MODE_HIGH);
+	CHECK(g.hostctl2_writes == 2u && g.hostctl2_clock_off == 1u); /* the enumeration's alone */
+	CHECK(g.cccr_written_clock_on == 1u && g.cccr_written_clock_off == 0u);
+	CHECK(g.ddr_writes == 0u && g.ddr_reads == 0u && g.mode_mismatch == 0u);
+	CHECK(log_count("link: high speed (DDR50 not offered: the host)") == 1u);
+	CHECK(link_lines() == 1u);
+	CHECK(g.strict_count == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * The card offers DDR50, takes the write of it, and keeps high speed: nothing is refused, and
+ * only the read-back of CCCR 0x13 tells (host_timing reads the register again).  The link
+ * goes back to high speed, the other signalling is tried and comes to the same, and the start
+ * succeeds at high speed.  Should the read-back be taken out, the host would run in DDR50
+ * with its card in high speed: every CMD53 of the proof would end in a CRC error.
+ */
+static void scenario_ddr50_card_drops(void)
+{
+	fake_reset();
+	g.ddr_card_drops_mode = true;
+	CHECK(ddr_start(true) == DTV_CYW43455_OK); /* the start succeeds */
+	log_dump();
+	CHECK(g.firmware_up && g_w.firmware_up);
+	CHECK(g_w.card_ddr50 && g_w.host_ddr50 && g_w.ddr50_failed);
+	CHECK(link_is_high_speed());
+	CHECK(g_w.bus_mode == DTV_CYW_MODE_HIGH && g_w.ddr50_1v8 == 0u);
+	/* asked twice, at both signallings, and both writes undone by the card */
+	CHECK(g.ddr_dropped_by_card == 2u && g.ddr_refused_by_card == 0u);
+	/* the card's register said it each time */
+	CHECK(log_count("the card did not keep bus speed 4") == 2u);
+	CHECK(log_count("DDR50 link check") == 0u); /* the patterns were never moved */
+	CHECK(g.ddr_writes == 0u && g.ddr_reads == 0u);
+	/* HOSTCTL2: the enumeration's two, DDR50 at 0, high speed, DDR50 at 1, high speed */
+	CHECK(g.hostctl2_writes == 6u && g.hostctl2_clock_off == 5u);
+	CHECK(g.cccr_written_clock_on == 5u && g.cccr_written_clock_off == 0u);
+	CHECK(log_count("link: high speed (DDR50 failed: the card took no DDR50)") == 1u);
+	CHECK(link_lines() == 1u);
+	CHECK(g.strict_count == 0u && g.mode_mismatch == 0u && g.odd_ddr == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * The patterns come back changed in DDR50 with the 1.8 V bit at 0, and right with it at 1 (M/
+ * try_ddr50: the bit is tried at 0, then at 1; the board's I/O rail is fixed).  The first
+ * fault resets the command and data lines, puts the link back to high speed, and the second
+ * signalling is tried: the start runs in DDR50 after all, and the line says 1.
+ *
+ * The proof is what finds the fault: without it (ddr50_link_clean taken out, or its
+ * comparison) the link would stay at 0, the upload would read its firmware back changed, and
+ * the start would end at high speed with the chip marked -- not at 1, and the 64 blocks that
+ * the proof moves before the upload would be missing.
+ */
+static void scenario_ddr50_1v8(void)
+{
+	fake_reset();
+	g.ddr_corrupt_0 = true;
+	CHECK(ddr_start(true) == DTV_CYW43455_OK);
+	log_dump();
+	CHECK(g.firmware_up && g_w.firmware_up);
+	CHECK(!g_w.ddr50_failed); /* it passed at 1: the chip is not marked */
+	CHECK(link_is_ddr50(1u));
+	CHECK(g_w.bus_mode == DTV_CYW_MODE_DDR50 && g_w.ddr50_1v8 == 1u);
+	/* the fault was met at 0, once, and said */
+	CHECK(log_count("DDR50 link check: the data came back changed (round=0 ") == 1u);
+	/* the lines were reset on the way back: once, since that is the only fault there was */
+	CHECK(g.line_resets == 1u);
+	CHECK(g.resets_unclean == 0u); /* the error bits were cleared first */
+	/* and the way back was made in high speed.  HOSTCTL2: the enumeration's two, then DDR50
+	 * at 0, high speed, DDR50 at 1 -- the last three with the clock just stopped.  CCCR 0x13:
+	 * high speed, and those three again, each at the clock in use. */
+	CHECK(g.hostctl2_writes == 5u && g.hostctl2_clock_off == 4u);
+	CHECK(g.cccr_written_clock_on == 4u && g.cccr_written_clock_off == 0u);
+	/* The proof stopped at its first fault at 0 -- one block written, one read back, the
+	 * one that came changed -- and ran whole at 1: 2 + 64 transfers in DDR50 before the
+	 * firmware.  A proof that went to its end at 0 would count 64 more. */
+	CHECK(g.ddr_before_upload == 2u + 2u * DTV_CYW_DDR50_ROUNDS);
+	CHECK(log_count("link: DDR50, 400 Mbit/s before overhead (I/O signalling 1)") == 1u);
+	CHECK(link_lines() == 1u);
+	CHECK(g.strict_count == 0u && g.mode_mismatch == 0u && g.odd_ddr == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * The patterns come back changed at both signallings: DDR50 is given up.  The link is back in
+ * high speed, and a CCCR read has said that the card answers there; the start succeeds all the
+ * same, and the line says what failed.  Should the way back be taken out
+ * (host_high_speed_again), the host and the card would be left in DDR50 with the patterns
+ * wrong: the upload would fail, and the start with it.
+ */
+static void scenario_ddr50_failed(void)
+{
+	uint32_t hostctl2, cccr13, writes, reads;
+
+	fake_reset();
+	g.ddr_corrupt_1 = true;
+	CHECK(ddr_start(true) == DTV_CYW43455_OK); /* the start succeeds */
+	log_dump();
+	CHECK(g.firmware_up && g_w.firmware_up);
+	CHECK(g_w.card_ddr50 && g_w.host_ddr50 && g_w.ddr50_failed); /* the chip is marked */
+	CHECK(link_is_high_speed());				     /* the mode that is left */
+	CHECK(g_w.bus_mode == DTV_CYW_MODE_HIGH && g_w.ddr50_1v8 == 0u);
+	/* both signallings were tried, and both failed at the first block */
+	CHECK(log_count("DDR50 link check: the data came back changed (round=0 ") == 2u);
+	CHECK(g.line_resets == 2u && g.resets_unclean == 0u);
+	/* HOSTCTL2: the enumeration's two, then DDR50 at 0, high speed, DDR50 at 1, high speed:
+	 * all but the enumeration's second with the clock off */
+	CHECK(g.hostctl2_writes == 6u && g.hostctl2_clock_off == 5u);
+	CHECK(g.cccr_written_clock_on == 5u && g.cccr_written_clock_off == 0u);
+	/* Each proof stopped at its first fault: one block written and read back at 0, the
+	 * same at 1, and no transfer in DDR50 after them. */
+	CHECK(g.ddr_before_upload == 4u);
+	CHECK(
+	    log_count("link: high speed (DDR50 failed: the patterns came back wrong at 0 and 1)") ==
+	    1u);
+	CHECK(link_lines() == 1u);
+	CHECK(g.strict_count == 0u && g.mode_mismatch == 0u && g.odd_ddr == 0u);
+	hostctl2 = g.hostctl2_writes;
+	cccr13 = g.cccr_written_clock_on + g.cccr_written_clock_off;
+	writes = g.ddr_writes;
+	reads = g.ddr_reads;
+
+	/* A chip that failed once is not asked again until the machine restarts: the card stops,
+	 * it is started again, and the mark is still there (dtv_cyw43455_restart).  Should the
+	 * mark be cleared with the rest of the link (link_forget), the second start would ask,
+	 * fail the same way, and count a change of mode and a proof more. */
+	firmware_halts();
+	CHECK(card_stops(3u) <= 3u);
+	CHECK(g_w.gone);
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_OK);
+	CHECK(g.firmware_up && g_w.firmware_up && !g_w.gone);
+	CHECK(g_w.ddr50_failed);
+	CHECK(link_is_high_speed());
+	CHECK(g.hostctl2_writes == hostctl2 + 2u); /* the enumeration's alone */
+	CHECK(g.cccr_written_clock_on + g.cccr_written_clock_off == cccr13 + 1u);
+	CHECK(g.ddr_writes == writes && g.ddr_reads == reads); /* no proof, no upload in DDR50 */
+	CHECK(log_count("link: high speed (DDR50 failed earlier in this boot)") == 1u);
+	CHECK(link_lines() == 2u); /* one a start */
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+
+	/* and after the machine restarts (the state is made anew), it is asked again */
+	fake_reset();
+	CHECK(ddr_start(true) == DTV_CYW43455_OK);
+	CHECK(!g_w.ddr50_failed);
+	CHECK(link_is_ddr50(0u));
+	CHECK(log_count("link: DDR50, 400 Mbit/s before overhead (I/O signalling 0)") == 1u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * The proof passes and the upload fails in DDR50: its first transfer ends in a CRC error (M/
+ * cyw43455_firmware.cpp start_radio: "firmware upload failed in DDR50; retrying at high
+ * speed").  The chip is marked, the link goes back to high speed, and the upload is done once
+ * more: the start succeeds, with the firmware byte for byte.  Should the second try be taken
+ * out of dtv_cyw43455_download, the start would fail here with EIO: a start that fails
+ * because of DDR50, which there must never be.
+ */
+static void scenario_ddr50_upload(void)
+{
+	const uint8_t *fw;
+	uint32_t fw_bytes, n = 0;
+
+	fake_reset();
+	g.ddr_upload_fails = true;
+	CHECK(ddr_start(true) == DTV_CYW43455_OK); /* the start succeeds */
+	log_dump();
+	CHECK(g.firmware_up && g_w.firmware_up);
+	CHECK(g_w.ddr50_failed);			       /* the chip is marked */
+	CHECK(!g.ddr_upload_fails && g.ddr_upload_crcs == 1u); /* the fault came, once */
+	CHECK(link_is_high_speed());
+	CHECK(g_w.bus_mode == DTV_CYW_MODE_HIGH);
+	/* The lines are reset twice, as the brief of the DDR50 asks: by the transfer that
+	 * failed, before anything else is sent, and again on the way back to high speed -- that
+	 * one whatever went before, for the fault may have been data that came changed with the
+	 * lines left busy.  Each after the error bits were cleared, and the error came first. */
+	CHECK(g.line_resets == 2u && g.resets_unclean == 0u);
+	CHECK(wire_last(WIRE_CRC) < wire_last(WIRE_LINE_RESET));
+	CHECK(g.hostctl2_writes == 4u && g.hostctl2_clock_off == 3u);
+	CHECK(g.cccr_written_clock_on == 3u && g.cccr_written_clock_off == 0u);
+	/* the proof was whole before the upload: 32 blocks each way, then the one that failed */
+	CHECK(g.ddr_before_upload == 2u * DTV_CYW_DDR50_ROUNDS);
+	CHECK(log_count("link: DDR50, 400 Mbit/s before overhead (I/O signalling 0)") == 1u);
+	CHECK(log_count("link: high speed (DDR50 failed: the upload's read-back)") == 1u);
+	CHECK(log_count("TCM write or readback failed") == 1u); /* the upload said it too */
+	CHECK(log_count("DDR50 link check") == 0u);		/* the proof itself was clean */
+	/* the firmware is there, byte for byte: it went in at high speed */
+	CHECK(fake_blob(NULL, "cyw43455-fw", &fw, &fw_bytes) == 0);
+	for (uint32_t i = 0; i < fw_bytes; i++) {
+		n += g.tcm[i] != fw[i];
+	}
+	CHECK(n == 0u);
+	CHECK(g.vector_written == load_le32(fw));
+	CHECK(g.strict_count == 0u && g.mode_mismatch == 0u && g.odd_ddr == 0u);
+	/* the mode is high speed to the end: nothing of the start ran in DDR50 again */
+	CHECK(log_count("I/O signalling 1") == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
+/*
+ * A data CRC error while the link runs in DDR50, though it had passed its test: the card is
+ * started again, at high speed, and stays there (dtv_cyw43455_restart).  Were DDR50 asked for
+ * again, a board whose link is just good enough for the test would fail three times in a row
+ * and be left without Wi-Fi, which high speed gives it.
+ */
+static void scenario_ddr50_crc_late(void)
+{
+	uint8_t f[DTV_CYW_BUF_RX];
+	uint32_t crc_at_line, uploads;
+
+	fake_reset();
+	core_init();
+	g_w.ddr50_asked = true;
+	CHECK(dtv_cyw43455_identify(&g_w) == DTV_CYW43455_OK);
+	CHECK(dtv_cyw43455_download(&g_w, NULL) == DTV_CYW43455_OK);
+	g.in_startup = false;
+	CHECK(link_is_ddr50(0u));
+	CHECK(run_until(scan_done, 2000u));
+	CHECK(g_w.stats.scans >= 1u);
+	uploads = g.power_ups;
+
+	/* traffic, then the error: the n-th CMD53 from now ends in a CRC error.  The scan's
+	 * frames are read through F2; a data frame is a CMD53 of its own. */
+	crc_arm(1u);
+	queue_push(f, data_frame(f, 1));
+	crc_at_line = g.line_resets;
+	CHECK(dtv_cyw43455_service(&g_w) == DTV_CYW43455_EIO);
+	CHECK(g.crcs_late == 1u && g.crc_at == 0u);
+	CHECK(g.line_resets == crc_at_line + 1u && g.resets_unclean == 0u);
+	CHECK(log_count("did not end") == 0u);
+	CHECK(link_is_ddr50(0u)); /* until the card is started again */
+	CHECK(g_w.ddr50_lost && !g_w.ddr50_failed);
+	CHECK(wire_last(WIRE_CRC) < wire_last(WIRE_LINE_RESET)); /* the error, then the reset */
+
+	/* the card is started again as the shell does it: at high speed, and it says why */
+	CHECK(dtv_cyw43455_restart(&g_w, NULL) == DTV_CYW43455_OK);
+	CHECK(g.power_ups == uploads + 1u && g.firmware_up && !g_w.gone);
+	CHECK(g_w.ddr50_failed && !g_w.ddr50_lost);
+	CHECK(link_is_high_speed());
+	CHECK(log_count("link: DDR50, 400 Mbit/s before overhead (I/O signalling 0)") == 1u);
+	CHECK(log_count("link: high speed (DDR50 failed earlier in this boot)") == 1u);
+	CHECK(link_lines() == 2u);
+	CHECK(run_until(scans_at_least_2, 4000u));
+	CHECK(link_is_high_speed());
+	CHECK(g.strict_count == 0u && g.mode_mismatch == 0u && g.odd_ddr == 0u);
+	CHECK(dtv_cyw43455_stop(&g_w) == DTV_CYW43455_OK);
+}
+
 int main(void)
 {
 	printf("== identify: the host, the pins, the card and the chip\n");
@@ -8408,6 +9459,28 @@ int main(void)
 	scenario_rsn_sent();
 	printf("== a transfer error: the command and data lines are reset\n");
 	scenario_line_reset();
+	printf("== DDR50: the link proved, and used\n");
+	scenario_ddr50();
+	printf("== DDR50 off: dtvwifi_ddr=0\n");
+	scenario_ddr50_off();
+	printf("== DDR50: not offered by the card\n");
+	scenario_ddr50_not_card();
+	printf("== DDR50: not offered by the host\n");
+	scenario_ddr50_not_host();
+	printf("== DDR50: the card takes it and does not keep it\n");
+	scenario_ddr50_card_drops();
+	printf("== the tail of one to three bytes of a transfer\n");
+	scenario_ddr50_odd_tail();
+	printf("== the buffer data port by the FIFO ops, and a word at a time\n");
+	scenario_ddr50_fifo();
+	printf("== DDR50: wrong at 1.8 V signalling 0, right at 1\n");
+	scenario_ddr50_1v8();
+	printf("== DDR50: wrong at both, and not asked again\n");
+	scenario_ddr50_failed();
+	printf("== DDR50: the upload fails there, and is done again at high speed\n");
+	scenario_ddr50_upload();
+	printf("== DDR50: a CRC error later, the card started again\n");
+	scenario_ddr50_crc_late();
 	free(g.bp);
 	free(g.tcm);
 	printf("%u checks, %u failed\n", checks, failures);

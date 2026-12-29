@@ -28,6 +28,14 @@ The fake also makes an association request of its own and lets it be read as the
 with an access point that refuses a message 2 which is not that request's; and it holds the
 command and data lines after an error of the bus until they are reset, as the host does.
 
+The speed of the link is the fake's too: the card and the host each have their mode (CCCR 0x13
+and ``HOSTCTL2``), a transfer sent with the two apart ends in a CRC error, and DDR50 takes no odd
+size.  The scenarios of DDR50 give every fault the driver guards against -- not offered by the
+card or by the host, a card that takes the mode and does not keep it, patterns that come back
+changed, an upload that fails, a CRC error later -- and each states the mode that is left, that
+the start succeeds, and the one log line.  The buffer data port is exercised both ways, by the
+core's ``rd_fifo``/``wr_fifo`` and a word at a time, and what crosses it is compared.
+
 Nothing proprietary enters the tests: the firmware, the NVRAM and the CLM the fake serves are
 bytes of its own.
 """
@@ -112,6 +120,17 @@ EXPECTED_CASES = [
     "== WPA3 by the firmware: the password",
     "== the station: M2 repeats the RSN element the firmware sent",
     "== a transfer error: the command and data lines are reset",
+    "== DDR50: the link proved, and used",
+    "== DDR50 off: dtvwifi_ddr=0",
+    "== DDR50: not offered by the card",
+    "== DDR50: not offered by the host",
+    "== DDR50: the card takes it and does not keep it",
+    "== the tail of one to three bytes of a transfer",
+    "== the buffer data port by the FIFO ops, and a word at a time",
+    "== DDR50: wrong at 1.8 V signalling 0, right at 1",
+    "== DDR50: wrong at both, and not asked again",
+    "== DDR50: the upload fails there, and is done again at high speed",
+    "== DDR50: a CRC error later, the card started again",
 ]
 
 # A boot's worth of the core under ASan: well under this on the host.  A core with an unbounded

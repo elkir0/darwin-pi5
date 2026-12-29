@@ -125,6 +125,13 @@ One kext, twelve classes (ADR 0018 point 2):
   the firmware, NVRAM and CLM blobs of the payload (`tools.payload pack --blob cyw43455-fw=…`), the
   board's revision and MAC. The bring-up runs on a thread of its own, since `start()` runs in the
   matching thread that also brings the root disk; every byte moves by programmed I/O.
+  The link starts at 50 MHz high speed and goes to DDR50, twice as fast on the wire and the one faster
+  mode that the board's device tree allows, when the card and the host both offer it. 64 KiB of patterns
+  are moved each way through the chip's RAM first and compared, then the firmware, which is read back; at
+  the first fault the link is at high speed again, and so it stays until the machine restarts, as after an
+  error in traffic (after Project Malum's `try_ddr50`, MIT). One line of the log says which:
+  `link: DDR50, …` or `link: high speed (…)`. `dtvwifi_ddr=0` keeps high speed. On the board
+  (`m27-ssd-24`): what the Pi receives went from 7.2 to 10.4 MB/s; what it sends stayed at 9.9.
   Once the firmware runs, that thread makes the network interface (`DtvWiFiInterface`, an
   `IOEthernetController` that is not built-in: the Ethernet stays `en0`) and moves its frames.
   **Nothing is joined by itself.** `tools/wifi/dtv-wifi.c` (`scripts/build-wifi-tool.sh`) asks for a
@@ -332,15 +339,19 @@ and the linked `build/kexts/DtvGraphics`.
   doubt is full speed: a temperature that cannot be read, a driver that stops, a system that powers off. It publishes
   `temperature-millicelsius`, `fan-duty`, `fan-rpm` and `throttled`. After Project Malum's (MIT).
 - `DtvHardwareReset` (`DtvHardwareReset.cpp` over the core `dtv_wdog.c`; `dtvwatchdog=N` with `N` in 5..15 s, absent or 0 = off and
-  touches nothing; NOT in the daily profile): the BCM2712 power manager's hardware watchdog at physical `0x107d200000`
-  (`pm@7d200000`, mapped solely through `dtv_platform_map`; on a non-Pi machine it gives up quietly). It checks `RSTC`
-  first and refuses to arm if somebody else already armed a watchdog; otherwise it loads `WDOG` (20 bits, 65536 ticks/s)
-  and arms `RSTC` (full reset on expiry), every write carrying password `0x5a000000`, and feeds the counter at `N/3` from a
-  thread call. It disarms on `systemWillShutdown` (so a slow shutdown is not cut) and `stop`. No panic hook is registered:
-  by default `dtvwatchdog` is absent so the board stays on its panic for the author to read; when `dtvwatchdog=N` is
-  enabled, a kernel panic, a frozen kernel or a dead scheduler stops feeding and the hardware counter resets the board by
-  itself after `N` seconds. After Pectin (`platform/bcm2712/vc_mailbox.cpp`, commit `b831063`, MIT); tested on the host
-  over a fake time-running counter (`tests/dtv_wdog_host.c`).
+  touches nothing; 15 in the daily and strict profiles): **the board starts again by itself when the kernel stops**, by the
+  hardware watchdog of BCM2712's power manager at physical `0x107d200000` (`pm@7d200000`, mapped solely through
+  `dtv_platform_map`; on a non-Pi machine it gives up quietly). It checks `RSTC` first and refuses to arm if somebody else
+  already armed a watchdog; otherwise it loads `WDOG` (20 bits, 65536 ticks/s) and arms `RSTC` (full reset on expiry), every
+  write carrying password `0x5a000000`. A heartbeat from the timer's interrupt feeds it at `N/3`
+  (`dtv_platform_heartbeat`, kernel patch 0261): a thread could be kept waiting by a kernel that works hard, an interrupt is
+  not. The board starts again `N` seconds after a panic, which ends the heartbeat, or after the core of the timer took its
+  last interrupt, and 2 minutes and `N` seconds after a thread call of ours last ran. A desktop, a program or a drive that
+  hangs is none of these. The heartbeat ends and the counter is disarmed on `systemWillShutdown`, for the firmware restarts
+  the board by the same counter; a kernel that stops while it shuts down stays so. `ioreg -r -c DtvHardwareReset -l` has the
+  longest gaps seen. To read a panic on the screen: `dtvwatchdog=0`. For the bench only, `dtvwdogtest=1|2|3` stops the kernel
+  on purpose after 120 s. After Pectin (`b831063`, `f1f70b5`) and Project Malum (`e01c4d8`), MIT; tested on the host over a
+  fake time-running counter (`tests/dtv_wdog_host.c`) and on the board (`m27-ssd-23`).
 - `DtvClock` (`DtvClock.cpp` over the cores `dtv_clock.c` and `dtv_clockgov.c`; `dtvclock=1|2|3`, off without it): the ARM cores' clock through the
   VideoCore firmware's property tags. `dtvclock=1` logs one line of the ARM, V3D and CORE clocks (rate and measured), the
   temperature, the core voltage and the throttle word at the start and then every 10 s for 120 s. `dtvclock=2` also raises

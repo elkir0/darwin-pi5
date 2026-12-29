@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Beta 05
+
+- **Added:** the board starts again by itself when the kernel stops: 15 seconds after a panic or a core that is stuck, 2 minutes and 15 seconds when no thread of the kernel runs any more. It stood still until somebody cut the power (`dtvwatchdog=15`, kernel patch 0261, `kexts/README.md`; after Pectin and Project Malum). On the board: `m27-ssd-23`.
+- **Security:** any program could set the clock, take a reserved port of one address, and change the CPU limit of another process of the same user: XNU asks for a right there on a Mac only, and our kernel is compiled as an embedded one (patch 0259, `tests/guest/mac_rights_guest.c`, compared with a Mac).
+- **Fixed:** an ordinary program was refused the memory pressure that a Mac tells everybody (patch 0259); a command line of more than 256 KiB was refused, where a Mac takes 1 MiB; programs of two signing teams could not share a named semaphore (patch 0260).
+- **Changed:** the Wi-Fi receives 45 % faster: 10.4 MB/s where it was 7.2, on the bench's 5 GHz network; what it sends stays at 9.9. The link to the radio runs in DDR50, tested with patterns at each start, and goes back to its earlier speed at the first fault (`dtvwifi_ddr=0` keeps it there; `kexts/README.md`; after Project Malum). On the board: `m27-ssd-24`.
+- **Fixed:** our drivers were compiled for an Apple M1, clang's default, whose SHA-3 instructions the Raspberry's processor has not: nothing published used one, and the first loop that did was a panic (`-mcpu=cortex-a76`, `scripts/build-kext.sh`).
+- **Fixed:** Photo Booth's live picture was upside down, and Core Image drew nothing at all into some windows' textures: a texture now says that it belongs to a layer, and one that was asked for with no usage says that it may do anything, as a Mac's do (`tests/guest/drawable_guest.m`, compared with a Mac; the first after Pectin's 623e4d1). Not seen with a camera on the board yet.
+- **Fixed:** `ldapur` and `stlur` across 16 aligned bytes, which end a program on a Mac (SIGBUS), were done byte by byte, and the program's mistake was hidden (patch 0262, `tests/guest/isa_guest.c`; after Project Malum's 4797c0e).
+- **Fixed:** the installer said "this step needs the network" when the certificate of Apple's server was refused. It names the likely cause, a clock of the Mac that is wrong, and where to set it (after Project Malum's a4e971b).
+
 ### Beta 04
 
 - **Fixed:** the helper of Notes for Spotlight ended at each try on a new account, and Apple's daemons could not act for the user where macOS wants it: a rule that XNU keeps for a Mac was not in our kernel (patch 0258, `tests/test_mac_rules.py`, Q197). On the board: `m27-ssd-20`.

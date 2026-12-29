@@ -1,0 +1,51 @@
+From 54c83b05ab50fa07a6dbf320406f3c05e0fe182e Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 29 Dec 2026 13:04:20 -0400
+Subject: [PATCH] arm64: LDAPUR and STLUR across 16 aligned bytes end in
+ SIGBUS, as on a Mac (macOS route)
+
+The Cortex-A76 has neither instruction: they are emulated (0091, then 0229 as one access). Across 16 aligned bytes a Mac's
+processor has no such access and raises an alignment fault; here it was done byte by byte, so that the program went on with a
+value that two writers could have made. It is the alignment fault now, before the page is looked at, for a program as for a Mac.
+---
+ osfmk/arm64/sleh.c | 17 ++++++++++++++++-
+ 1 file changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index f90ecfb..f0d4a49 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1784,6 +1784,21 @@ dtv_emulate_lse2_at_el0(arm_saved_state_t *state, uint32_t instr, bool undefined
+ 	x = &saved_state64(state)->x[0];
+ 	address = dtv_lse2_address(&op, x);
+ 	va = VM_USER_STRIP_TBI(address);
++	if (undefined && !dtv_lse2_inside(va, op.bytes)) {
++		/*
++		 * LDAPUR and STLUR across 16 aligned bytes: a Mac's processor has no such access and
++		 * ends it with an alignment fault, before it looks at the page.  Done in pieces it
++		 * would not be one access, and the program's mistake would be hidden.
++		 */
++		abort->code = FSC_ALIGNMENT_FAULT;
++		abort->esr = ((uint64_t)ESR_EC_DABORT_EL0 << ESR_EC_SHIFT) | ESR_IL |
++		    (op.kind != DTV_LSE2_LOAD ? ISS_DA_WNR : 0) | (uint64_t)abort->code;
++		abort->far = (vm_offset_t)address;
++		abort->type = op.kind != DTV_LSE2_LOAD ? (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
++		set_saved_state_esr(state, abort->esr);
++		set_saved_state_far(state, (register_t)address);
++		return DTV_LSE2_ABORT;
++	}
+ 	if ((address & TTBR_SELECTOR) != 0 || !dtv_lse2_inside(va, op.bytes)) {
+ 		return DTV_LSE2_NOT_OURS;
+ 	}
+@@ -2189,7 +2204,7 @@ handle_uncategorized(arm_saved_state_t *state)
+ 			handle_user_abort(state, abort.esr, abort.far, abort.code, abort.type, NULL);
+ 			return;
+ 		case DTV_LSE2_NOT_OURS:
+-			break;                  /* across 16 bytes: byte by byte, below */
++			break;                  /* not write-back memory: below */
+ 		}
+ 	}
+ #endif
+-- 
+2.52.0
+

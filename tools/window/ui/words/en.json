@@ -154,6 +154,8 @@
 	"error.in-use.hint": "Close what uses it (a window of the Finder, a copy), then try again.",
 	"error.not-allowed": "macOS did not allow the writing. Nothing was written.",
 	"error.not-allowed.hint": "Try again, and type the password of an administrator of this Mac when macOS asks for it.",
+	"error.clock": "The secure connection to Apple’s server was refused.",
+	"error.clock.hint": "Most often this Mac’s clock is wrong. Set it (System Settings, General, Date & Time), then try again. When it is right, a filter on this network answers in Apple’s place.",
 	"error.internal": "A fault of the installer stopped it.",
 	"error.internal.hint": "Open the details, copy the log and report the problem.",
 	"error.stopped": "The installation was stopped. What is downloaded is kept.",

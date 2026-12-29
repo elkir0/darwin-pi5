@@ -277,7 +277,7 @@ static void test_arm_order_and_password(void)
 	CHECK(f.wdog_ticks == (12u << 16));
 	CHECK(pm_is_armed(&f));
 	CHECK(f.log_lines == 1u);
-	CHECK(strstr(f.log, "no panic hook") != NULL);
+	CHECK(strstr(f.log, "watchdog armed") != NULL);
 
 	/* Every single write carries the password in the top byte. */
 	for (i = 0u; i < f.nwrites; i++) {
@@ -426,6 +426,85 @@ static void test_clock_wrap(void)
 	CHECK(f.resets == 0u);
 }
 
+/* The heartbeat of an interrupt, one a second, with threads that run and threads that do not. */
+static void test_beat_with_busy_threads(void)
+{
+	struct fake_pm f;
+	struct dtv_wdog_state s;
+	uint32_t i;
+
+	pm_reset(&f);
+	f.now_ms = 0xffff0000u; /* and the clock wraps on the way */
+	CHECK(dtv_wdog_arm(&s, &kOps, &f, 15u, f.now_ms) == DTV_WDOG_OK);
+	/* An hour in which a thread runs only once in 100 seconds: the board is never reset. */
+	for (i = 1u; i <= 3600u; i++) {
+		pm_advance(&f, 1000u);
+		(void)dtv_wdog_beat(&s, f.now_ms);
+		if (i % 100u == 0u) {
+			dtv_wdog_alive(&s, f.now_ms);
+		}
+	}
+	CHECK(f.resets == 0u && !s.stuck);
+	CHECK(s.feeds == 3600u / 5u);
+	CHECK(s.max_feed_gap == 5000u && s.max_alive_gap == 100000u);
+	/* A thread that says it is alive a little after the interrupt read its clock: no silence. */
+	dtv_wdog_alive(&s, f.now_ms + 3u);
+	(void)dtv_wdog_beat(&s, f.now_ms);
+	CHECK(!s.stuck);
+}
+
+static void test_beat_without_threads(void)
+{
+	struct fake_pm f;
+	struct dtv_wdog_state s;
+	uint32_t i;
+
+	pm_reset(&f);
+	CHECK(dtv_wdog_arm(&s, &kOps, &f, 15u, f.now_ms) == DTV_WDOG_OK);
+	for (i = 0u; i < 120u; i++) {
+		pm_advance(&f, 1000u);
+		(void)dtv_wdog_beat(&s, f.now_ms);
+	}
+	CHECK(!s.stuck && f.resets == 0u);
+	for (i = 0u; i < 20u && f.resets == 0u; i++) {
+		pm_advance(&f, 1000u);
+		(void)dtv_wdog_beat(&s, f.now_ms);
+	}
+	CHECK(s.stuck);
+	CHECK(f.resets == 1u);
+	CHECK(i <= 16u); /* 15 seconds after the last feed */
+	/* A thread that comes back too late does not change it. */
+	dtv_wdog_alive(&s, f.now_ms);
+	CHECK(!dtv_wdog_beat(&s, f.now_ms));
+}
+
+/* A panic ends the heartbeat, and a disarmed counter is not fed any more. */
+static void test_beat_ends(void)
+{
+	struct fake_pm f;
+	struct dtv_wdog_state s;
+	uint32_t written;
+
+	pm_reset(&f);
+	CHECK(dtv_wdog_arm(&s, &kOps, &f, 15u, f.now_ms) == DTV_WDOG_OK);
+	pm_advance(&f, 4999u);
+	CHECK(!dtv_wdog_beat(&s, f.now_ms)); /* not due yet */
+	pm_advance(&f, 1u);
+	CHECK(dtv_wdog_beat(&s, f.now_ms));
+	pm_advance(&f, 15001u); /* no beat for 15 seconds */
+	CHECK(f.resets == 1u);
+
+	pm_reset(&f);
+	CHECK(dtv_wdog_arm(&s, &kOps, &f, 15u, f.now_ms) == DTV_WDOG_OK);
+	dtv_wdog_disarm(&s);
+	written = f.nwrites;
+	pm_advance(&f, 60000u);
+	CHECK(!dtv_wdog_beat(&s, f.now_ms));
+	CHECK(f.nwrites == written && f.resets == 0u);
+	CHECK(!dtv_wdog_beat(NULL, 0u));
+	dtv_wdog_alive(NULL, 0u);
+}
+
 int main(void)
 {
 	test_parse_arg();
@@ -437,6 +516,9 @@ int main(void)
 	test_disarm_on_shutdown();
 	test_refuse_already_armed();
 	test_clock_wrap();
+	test_beat_with_busy_threads();
+	test_beat_without_threads();
+	test_beat_ends();
 	printf("%u checks, %u failed\n", checks, failures);
 	return failures != 0u ? 1 : 0;
 }

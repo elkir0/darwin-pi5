@@ -1,0 +1,42 @@
+From 0df7673c34d2fb8a759c2e2513acef6eb36559bd Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 29 Dec 2026 11:56:03 -0400
+Subject: [PATCH 260/260] bsd: a command line of 1 MiB and one name for a
+ semaphore, as on a Mac (macOS route)
+
+ARG_MAX is 1 MiB on a Mac and 256 KiB on an embedded system: a long command that a Mac takes was refused with E2BIG. A named
+semaphore was kept under the signing team of its maker, so that programs of two teams did not find the same one.
+---
+ bsd/kern/posix_sem.c | 2 +-
+ bsd/sys/syslimits.h  | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/kern/posix_sem.c b/bsd/kern/posix_sem.c
+index d7188c9..de584a6 100644
+--- a/bsd/kern/posix_sem.c
++++ b/bsd/kern/posix_sem.c
+@@ -859,7 +859,7 @@ psem_unlink_internal(struct pseminfo *pinfo, struct psemcache *pcache)
+ static const char *
+ psem_get_teamid(proc_t p)
+ {
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #pragma unused(p)
+ 	return NULL;
+ #else
+diff --git a/bsd/sys/syslimits.h b/bsd/sys/syslimits.h
+index 2953c2f..a637b27 100644
+--- a/bsd/sys/syslimits.h
++++ b/bsd/sys/syslimits.h
+@@ -71,7 +71,7 @@
+ 
+ /* max bytes for an exec function */
+ #ifdef XNU_KERNEL_PRIVATE
+-#if defined(XNU_TARGET_OS_OSX)
++#if defined(XNU_TARGET_OS_OSX) || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #define ARG_MAX           (1024 * 1024)
+ #else
+ #define ARG_MAX            (256 * 1024)
+-- 
+2.52.0
+

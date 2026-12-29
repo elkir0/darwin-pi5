@@ -154,6 +154,8 @@
 	"error.in-use.hint": "Fermez ce qui l’utilise (une fenêtre du Finder, une copie), puis réessayez.",
 	"error.not-allowed": "macOS n’a pas autorisé l’écriture. Rien n’a été écrit.",
 	"error.not-allowed.hint": "Réessayez, et tapez le mot de passe d’un administrateur de ce Mac quand macOS le demande.",
+	"error.clock": "La connexion sécurisée au serveur d’Apple a été refusée.",
+	"error.clock.hint": "Le plus souvent, l’horloge de ce Mac est fausse. Réglez-la (Réglages Système, Général, Date et heure), puis réessayez. Si elle est juste, un filtre de ce réseau répond à la place d’Apple.",
 	"error.internal": "Un défaut de l’installateur l’a arrêté.",
 	"error.internal.hint": "Ouvrez les détails, copiez le journal et signalez le problème.",
 	"error.stopped": "L’installation a été arrêtée. Ce qui est téléchargé est gardé.",

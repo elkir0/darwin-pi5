@@ -1,0 +1,160 @@
+From 6440a33c77124c4158d50e5b531671d6f460a0d9 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Tue, 29 Dec 2026 11:56:03 -0400
+Subject: [PATCH 259/260] bsd: what an ordinary program may do and may not, by
+ a Mac's rules (macOS route)
+
+XNU asks for a right on a Mac, under XNU_TARGET_OS_OSX, where an embedded system leaves it to its sandbox. Our kernel is compiled as
+an embedded one, so any program could set the clock, take a reserved port of one address in IPv4 and IPv6, and read or set the CPU
+limit of another process of the same user. The other way round, kern.memorystatus_vm_pressure_level, which a Mac tells everybody,
+wanted a right. The conditions name our variant now. PROC_POLICY_APP_LIFECYCLE, which a Mac refuses, goes with them.
+
+tests/guest/mac_rights_guest.c asks the same of a Mac.
+---
+ bsd/kern/kern_memorystatus_notify.c |  2 +-
+ bsd/kern/kern_time.c                |  2 +-
+ bsd/kern/process_policy.c           | 16 ++++++++--------
+ bsd/netinet/in_pcb.c                |  2 +-
+ bsd/netinet6/in6_pcb.c              |  4 ++--
+ 5 files changed, 13 insertions(+), 13 deletions(-)
+
+diff --git a/bsd/kern/kern_memorystatus_notify.c b/bsd/kern/kern_memorystatus_notify.c
+index 296aa22..4531730 100644
+--- a/bsd/kern/kern_memorystatus_notify.c
++++ b/bsd/kern/kern_memorystatus_notify.c
+@@ -1885,7 +1885,7 @@ static int
+ sysctl_memorystatus_vm_pressure_level SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2, oidp)
+-#if !XNU_TARGET_OS_OSX
++#if !XNU_TARGET_OS_OSX && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	int error = 0;
+ 
+ 	error = priv_check_cred(kauth_cred_get(), PRIV_VM_PRESSURE, 0);
+diff --git a/bsd/kern/kern_time.c b/bsd/kern/kern_time.c
+index 1dc7e15..8835ed3 100644
+--- a/bsd/kern/kern_time.c
++++ b/bsd/kern/kern_time.c
+@@ -184,7 +184,7 @@ settimeofday(__unused struct proc *p, struct settimeofday_args  *uap, __unused i
+ 			return error;
+ 		}
+ #endif
+-#if defined(XNU_TARGET_OS_OSX)
++#if defined(XNU_TARGET_OS_OSX) || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 		if ((error = suser(kauth_cred_get(), &p->p_acflag))) {
+ 			return error;
+ 		}
+diff --git a/bsd/kern/process_policy.c b/bsd/kern/process_policy.c
+index 5d99c81..383492e 100644
+--- a/bsd/kern/process_policy.c
++++ b/bsd/kern/process_policy.c
+@@ -70,7 +70,7 @@
+ #include <kern/ipc_misc.h>
+ #include <vm/vm_protos.h>
+ 
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ #include <sys/kern_memorystatus.h>
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+@@ -89,7 +89,7 @@ static int handle_tecs(int scope, int action, proc_t target_proc, uint64_t targe
+ extern kern_return_t task_suspend(task_t);
+ extern kern_return_t task_resume(task_t);
+ 
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ static int handle_applifecycle(int scope, int action, int policy, int policy_subtype, user_addr_t attrp, proc_t proc, uint64_t target_threadid);
+ #endif /* !defined(XNU_TARGET_OS_OSX) */
+ 
+@@ -120,7 +120,7 @@ process_policy(__unused struct proc *p, struct process_policy_args * uap, __unus
+ 	proc_t curp = current_proc();
+ #endif
+ 	kauth_cred_t my_cred;
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	kauth_cred_t target_cred;
+ #endif
+ 
+@@ -140,7 +140,7 @@ process_policy(__unused struct proc *p, struct process_policy_args * uap, __unus
+ 
+ 	my_cred = kauth_cred_get();
+ 
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	target_cred = kauth_cred_proc_ref(target_proc);
+ 
+ 	if (!kauth_cred_issuser(my_cred) && kauth_cred_getruid(my_cred) &&
+@@ -164,7 +164,7 @@ process_policy(__unused struct proc *p, struct process_policy_args * uap, __unus
+ 	switch (policy) {
+ 	case PROC_POLICY_BOOST:
+ 	case PROC_POLICY_RESOURCE_USAGE:
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	case PROC_POLICY_APPTYPE:
+ 	case PROC_POLICY_APP_LIFECYCLE:
+ #endif
+@@ -208,7 +208,7 @@ process_policy(__unused struct proc *p, struct process_policy_args * uap, __unus
+ 
+ 		error = handle_cpuuse(action, attrp, target_proc, target_threadid);
+ 		break;
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	case PROC_POLICY_APP_LIFECYCLE:
+ 		error = handle_applifecycle(scope, action, policy, policy_subtype, attrp, target_proc, target_threadid);
+ 		break;
+@@ -232,7 +232,7 @@ process_policy(__unused struct proc *p, struct process_policy_args * uap, __unus
+ 
+ out:
+ 	proc_rele(target_proc);
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	kauth_cred_unref(&target_cred);
+ #endif
+ 	return error;
+@@ -361,7 +361,7 @@ handle_cpuuse(int action, user_addr_t attrp, proc_t proc, __unused uint64_t targ
+ 	return error;
+ }
+ 
+-#if !defined(XNU_TARGET_OS_OSX)
++#if !defined(XNU_TARGET_OS_OSX) && !defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ static int
+ handle_applifecycle(__unused int scope,
+     int action,
+diff --git a/bsd/netinet/in_pcb.c b/bsd/netinet/in_pcb.c
+index 51564b3..6f6c72b 100644
+--- a/bsd/netinet/in_pcb.c
++++ b/bsd/netinet/in_pcb.c
+@@ -986,7 +986,7 @@ in_pcbbind(struct inpcb *inp, struct sockaddr *nam, struct sockaddr *remote, str
+ 			struct inpcb *t;
+ 			uid_t u;
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 			if (ntohs(lport) < IPPORT_RESERVED &&
+ 			    SIN(nam)->sin_addr.s_addr != 0 &&
+ 			    !(inp->inp_flags2 & INP2_EXTERNAL_PORT)) {
+diff --git a/bsd/netinet6/in6_pcb.c b/bsd/netinet6/in6_pcb.c
+index 86c9282..cfff948 100644
+--- a/bsd/netinet6/in6_pcb.c
++++ b/bsd/netinet6/in6_pcb.c
+@@ -196,7 +196,7 @@ in6_pcbbind(struct inpcb *inp, struct sockaddr *nam, struct sockaddr *remote, st
+ 	struct sockaddr_in6 sin6;
+ 	uint32_t lifscope = IFSCOPE_NONE;
+ 	int error = 0;
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	kauth_cred_t __single cred;
+ #endif /* XNU_TARGET_OS_OSX */
+ 
+@@ -369,7 +369,7 @@ in6_pcbbind(struct inpcb *inp, struct sockaddr *nam, struct sockaddr *remote, st
+ 			struct inpcb *__single t;
+ 			uid_t u;
+ 
+-#if XNU_TARGET_OS_OSX
++#if XNU_TARGET_OS_OSX || defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 			if (ntohs(lport) < IPV6PORT_RESERVED &&
+ 			    !IN6_IS_ADDR_UNSPECIFIED(&sin6.sin6_addr) &&
+ 			    !(inp->inp_flags2 & INP2_EXTERNAL_PORT)) {
+-- 
+2.52.0
+

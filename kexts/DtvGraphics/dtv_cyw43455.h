@@ -112,8 +112,9 @@ extern "C" {
 #define DTV_CYW_SDHCI_INTSTAT 0x30u	   /* RW1C */
 #define DTV_CYW_SDHCI_INTSTATEN 0x34u
 #define DTV_CYW_SDHCI_INTSIGEN 0x38u
-#define DTV_CYW_SDHCI_HOSTCTL2 0x3eu	   /* 16-bit */
+#define DTV_CYW_SDHCI_HOSTCTL2 0x3eu	   /* 16-bit: bits 2:0 the timing, bit 3 the 1.8 V signalling */
 #define DTV_CYW_SDHCI_CAPS 0x40u	   /* 64-bit: the low word carries the clock and the widths */
+#define DTV_CYW_SDHCI_CAPS1 0x44u	   /* the high word of the capabilities: bit 2 is DDR50 (SD/§2.2.1) */
 /* The Software Reset Register (SD/§2.2.21) is the high byte of the 32-bit word at 0x2c; a bit
  * clears as its reset ends.  The command and the data circuits are reset after a failed command
  * or transfer (M/wifi_sdio_bcm2712.cpp reset_lines). */
@@ -163,8 +164,24 @@ extern "C" {
 #define DTV_CYW_CCCR_CIS_POINTER 0x09u	 /* three bytes: the common CIS pointer */
 #define DTV_CYW_CCCR_BLOCK_SIZE(f) (0x10u + 0x100u * (uint32_t)(f))
 #define DTV_CYW_CCCR_BUS_SPEED 0x13u
+#define DTV_CYW_CCCR_BUS_SPEED_SELECT 0x0eu /* bits 3:1: the bus speed mode (SD/§4.6.2) */
+#define DTV_CYW_CCCR_UHS 0x14u		   /* the UHS-I support: bit 2 is DDR50 (SD/§4.6.2) */
+#define DTV_CYW_CCCR_UHS_DDR50 (1u << 2)
 #define DTV_CYW_BUS_WIDTH_4BIT 0x02u
 #define DTV_CYW_BUS_SPEED_HIGH 0x02u /* L/sdio.h: SDIO_SPEED_EHS, SDR25 in bits 3:1 */
+/*
+ * A speed mode of the link, as the card and the host both take it: 1 is high speed (SDR25),
+ * 4 is DDR50.  The card has it in bits 3:1 of CCCR 0x13 (L/sdio.h: SDIO_SPEED_EHS and
+ * SDIO_SPEED_DDR50), the host in bits 2:0 of HOSTCTL2 (SD/§2.2.22), with the same numbers.
+ */
+#define DTV_CYW_MODE_HIGH 1u
+#define DTV_CYW_MODE_DDR50 4u
+#define DTV_CYW_HOSTCTL2_TIMING 0x07u	 /* bits 2:0: the host's speed mode */
+#define DTV_CYW_HOSTCTL2_1V8 (1u << 3)	 /* 1.8 V signalling enable */
+#define DTV_CYW_HOSTCTL2_PRESET (1u << 15) /* the presets of the host: not used */
+/* The bits host_timing() owns in HOSTCTL2: the speed mode, the 1.8 V signalling, and the
+ * preset bit, cleared: the clock is set by hand. */
+#define DTV_CYW_HOSTCTL2_OURS 0x800fu
 #define DTV_CYW_CCCR_IEN_FUNC0 0x01u /* L/brcmfmac_sdio.h: SDIO_CCCR_IEN_FUNC0 */
 #define DTV_CYW_CCCR_IEN_FUNC1 0x02u
 #define DTV_CYW_CCCR_IEN_FUNC2 0x04u
@@ -529,6 +546,8 @@ enum dtv_cyw43455_refusal {
 #define DTV_CYW_DATA_SLOTS 16u	 /* data frames kept for the caller, one ring */
 #define DTV_CYW_BUF_DATA (DTV_CYW_DATA_MAX * DTV_CYW_DATA_SLOTS)
 #define DTV_CYW_DL_CHUNK 4096u /* M/cyw43455_firmware.cpp: kChunk */
+#define DTV_CYW_DDR50_TEST 2048u   /* M/cyw43455_firmware.cpp try_ddr50: one block of the test */
+#define DTV_CYW_DDR50_ROUNDS 32u   /* M/: the patterns moved each way, 64 KiB in all */
 #define DTV_CYW_F2_BLOCK 512u  /* the block size of function 2 */
 #define DTV_CYW_F1_BLOCK 64u   /* the block size of function 1 */
 
@@ -578,6 +597,18 @@ struct dtv_cyw43455_ops {
 	void (*wr32)(void *ctx, volatile void *window, uint32_t off, uint32_t val);
 	uint16_t (*rd16)(void *ctx, volatile void *window, uint32_t off);
 	void (*wr16)(void *ctx, volatile void *window, uint32_t off, uint16_t val);
+	/*
+	 * count 32-bit words from or to the one register at off (the buffer data port): in order,
+	 * as that many rd32 or wr32 of the same register, only faster.  rd_fifo answers the words
+	 * in order into words[0..count-1]; wr_fifo takes them from there.  What is read must be
+	 * what the register holds when it is read, and what is written must reach the register
+	 * before anything that follows is ordered after the op: the caller puts no barrier of its
+	 * own around them.  A NULL leaves the core on rd32 and wr32, a word at a time.
+	 */
+	void (*rd_fifo)(void *ctx, volatile void *window, uint32_t off, uint32_t *words,
+			uint32_t count);
+	void (*wr_fifo)(void *ctx, volatile void *window, uint32_t off, const uint32_t *words,
+			uint32_t count);
 	int (*irq_arm)(void *ctx);
 	void (*irq_mask)(void *ctx);
 	void (*irq_unmask)(void *ctx);
@@ -766,6 +797,10 @@ struct dtv_cyw43455 {
 	/* Set by the caller after init too: macOS drives the station (dtvwifi=2).  The core then
 	 * never scans nor joins again of its own; it reads the level and the rate of the link. */
 	bool managed;
+	/* Set by the caller after init too: the link is asked for DDR50 (dtvwifi_ddr=1), the one
+	 * faster mode the board allows (DTS bcm2712-rpi-5-b.dts: sd-uhs-ddr50).  It is used only
+	 * if the card and the host offer it and the test of the link passes; else high speed. */
+	bool ddr50_asked;
 	volatile void *host;
 	volatile void *cfg;
 	volatile void *pinctrl;
@@ -792,6 +827,14 @@ struct dtv_cyw43455 {
 	uint16_t cis_vendor, cis_device;
 	uint16_t cis_block[3]; /* the block size the CIS declares, per function */
 	bool f2_enabled;
+	/* the speed of the link: what the card (CCCR 0x14) and the host (CAPS1) offer, read at
+	 * each enumeration, and the mode the two are in (DTV_CYW_MODE_*: 0 while unknown).
+	 * ddr50_failed is a chip that failed the test or lost its data in DDR50: it is not asked
+	 * again until the machine restarts.  ddr50_lost: a transfer failed in DDR50 while the
+	 * firmware ran.  ddr50_1v8 is the 1.8 V signalling bit DDR50 runs with. */
+	bool card_ddr50, host_ddr50, ddr50_failed, ddr50_lost;
+	uint8_t bus_mode;
+	uint8_t ddr50_1v8;
 	bool dat1_armed; /* the interrupt line is unmasked and waiting */
 	bool dat1_available;
 	volatile uint32_t irq_pending; /* set by the interrupt, taken by the thread */

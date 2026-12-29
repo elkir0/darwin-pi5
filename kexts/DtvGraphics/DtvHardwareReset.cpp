@@ -1,21 +1,23 @@
 /*
- * DtvHardwareReset: the hardware watchdog of BCM2712 (pm@7d200000 at physical 0x107d200000), the
- * shell of the core dtv_wdog.c (modelled on DtvFan.cpp; hardware details after Pectin,
- * platform/bcm2712/vc_mailbox.cpp, commit b831063, MIT).
+ * DtvHardwareReset: the board starts again by itself when the kernel stops.  The IOService shell of
+ * the core dtv_wdog.c (modelled on DtvFan.cpp; hardware details after Pectin,
+ * platform/bcm2712/vc_mailbox.cpp, commit b831063, MIT; the feeding from an interrupt and the limit
+ * on the threads after Pectin's f1f70b5 and Project Malum's e01c4d8, MIT, in our own code).
  *
- * Off by default: without dtvwatchdog=N (or with dtvwatchdog=0) start() logs nothing, touches
- * nothing and returns false.  With dtvwatchdog=N (5 to 15 seconds) it maps the PM register
- * window solely through dtv_platform_map (DtvPlatform.h; on a machine that is not the Pi 5
- * dtv_platform_map returns NULL and this driver gives up quietly), refuses to arm if RSTC
- * already shows an armed watchdog of somebody else, arms the 20-bit counter, and feeds it
- * every N/3 seconds from a thread call.
+ * Without dtvwatchdog=N (or with dtvwatchdog=0) start() logs nothing, touches nothing and returns
+ * false.  With dtvwatchdog=N (5 to 15 seconds) it maps the PM register block by dtv_platform_map
+ * (on a machine that is not a Pi 5 it gives up quietly) and arms the counter, which a heartbeat
+ * from the timer's interrupt feeds (dtv_platform_heartbeat, kernel patch 0261).  It ends, and the
+ * board starts again:
+ *   - N seconds after a panic, which ends the heartbeat: the picture stands still meanwhile;
+ *   - N seconds after the core that has the timer took its last interrupt;
+ *   - DTV_WDOG_STUCK_MS (2 minutes) and N seconds after a thread call of ours last ran.
+ * A desktop, a program or a drive that hangs is none of these.  A shutdown or a restart disarms it
+ * first: the firmware uses the same counter to restart the board.
  *
- * Disarmed cleanly on systemWillShutdown() (so a slow shutdown is not cut) and stop().
- *
- * Kernel panics: NO panic hook is registered.  By default dtvwatchdog is absent so the board
- * stays on its panic screen for the author to read.  When dtvwatchdog=N is enabled, a panic,
- * a frozen kernel or a dead scheduler stops the feeding thread call, so the hardware counter
- * counts down and resets the board by itself after N seconds.
+ * For the bench only: dtvwdogtest=1, 2 or 3 stops the kernel by itself 120 seconds after the start,
+ * to see the board come back: 1 panics, 2 holds the core of the timer in its interrupt, 3 lets the
+ * thread call of ours run no more.
  *
  * Apple's IOService is the only parent: this class has no Apple parent to declare.  The log
  * strings keep at least one constant in __TEXT: ld -kext -segaddr asserts when __TEXT is empty
@@ -30,6 +32,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <kern/debug.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
@@ -45,16 +48,23 @@ class DtvHardwareReset : public IOService
 	volatile void *fRegs = nullptr; /* BCM2712 PM at 0x107d200000, mapped once */
 	struct dtv_wdog_state fWdog = {};
 	uint32_t fTimeoutSec = 0u;
+	uint32_t fTest = 0u; /* dtvwdogtest: the bench stops the kernel on purpose */
+	uint32_t fStartMs = 0u;
 	bool fClamped = false;
 	bool fBroughtUp = false;
+	bool fBeating = false;
 
 	static void tickTrampoline(thread_call_param_t param0, thread_call_param_t param1);
+	static void beatTrampoline(void *ctx);
 	static uint32_t rd32(void *ctx, uint32_t off);
 	static void wr32(void *ctx, uint32_t off, uint32_t val);
 	static uint32_t nowMs(void *ctx);
 	static void logCore(void *ctx, const char *fmt, ...);
 	void bringUpLocked();
+	void publishLocked();
 	void tick();
+	void beat();
+	bool testIsDue() const;
 	void disarmLocked();
 
       public:
@@ -113,6 +123,28 @@ void DtvHardwareReset::logCore(void *ctx, const char *fmt, ...)
 	IOLog("%s", line);
 }
 
+/* --- The heartbeat, in a hard interrupt ----------------------------------------------------- */
+
+void DtvHardwareReset::beatTrampoline(void *ctx)
+{
+	static_cast<DtvHardwareReset *>(ctx)->beat();
+}
+
+bool DtvHardwareReset::testIsDue() const
+{
+	return fTest != 0u && nowMs(nullptr) - fStartMs > 120000u;
+}
+
+void DtvHardwareReset::beat()
+{
+	if (fTest == 2u && testIsDue()) {
+		for (;;) {
+			__asm__ volatile("nop"); /* this core takes no interrupt any more */
+		}
+	}
+	(void)dtv_wdog_beat(&fWdog, nowMs(this));
+}
+
 /* --- The thread call ------------------------------------------------------------------------ */
 
 void DtvHardwareReset::tickTrampoline(thread_call_param_t param0, thread_call_param_t param1)
@@ -144,10 +176,31 @@ void DtvHardwareReset::bringUpLocked()
 		/* ENODEV gives up quietly; EBUSY was already logged by dtv_wdog_arm. */
 		return;
 	}
+	rc = dtv_platform_heartbeat(1000u, beatTrampoline, this);
+	if (rc != 0) {
+		IOLog("dtv wdog: no heartbeat (%d): off\n", rc);
+		dtv_wdog_disarm(&fWdog);
+		return;
+	}
+	fBeating = true;
+}
+
+/* What ioreg shows (ioreg -r -c DtvHardwareReset -l): how far the board ever was from a reset. */
+void DtvHardwareReset::publishLocked()
+{
+	setProperty("feeds", fWdog.feeds, 32);
+	setProperty("longest-feed-gap-ms", fWdog.max_feed_gap, 32);
+	setProperty("longest-thread-gap-ms", fWdog.max_alive_gap, 32);
 }
 
 void DtvHardwareReset::disarmLocked()
 {
+	/* first the heartbeat: a feed after the firmware set the counter would put its restart off
+	 */
+	if (fBeating) {
+		dtv_platform_heartbeat_stop();
+		fBeating = false;
+	}
 	dtv_wdog_disarm(&fWdog);
 }
 
@@ -159,8 +212,16 @@ void DtvHardwareReset::tick()
 	if (!fStopping) {
 		if (!fBroughtUp) {
 			bringUpLocked();
+		} else if (fWdog.armed && testIsDue() && fTest != 2u) {
+			if (fTest == 1u) {
+				panic("dtv wdog: dtvwdogtest=1, a panic on purpose");
+			}
+			IOLog("dtv wdog: dtvwdogtest=3, no thread call from here on\n");
+			IOLockUnlock(fLock);
+			return;
 		} else if (fWdog.armed) {
-			(void)dtv_wdog_feed(&fWdog, nowMs(this));
+			dtv_wdog_alive(&fWdog, nowMs(this));
+			publishLocked();
 		}
 		if (!fStopping && fWdog.armed) {
 			nextMs = fWdog.feed_ms;
@@ -201,6 +262,11 @@ bool DtvHardwareReset::start(IOService *provider)
 	if (fLock == nullptr) {
 		IOLog("dtv wdog: no lock: off\n");
 		return false;
+	}
+	(void)PE_parse_boot_argn("dtvwdogtest", &fTest, sizeof(fTest));
+	fStartMs = nowMs(this);
+	if (fTest != 0u) {
+		IOLog("dtv wdog: dtvwdogtest=%u: the kernel stops by itself in 120 s\n", fTest);
 	}
 	fTick = thread_call_allocate(tickTrampoline, this);
 	if (fTick == nullptr) {

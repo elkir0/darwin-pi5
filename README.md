@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.4"><strong>Download the beta</strong></a> ·
+  <a href="https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.5"><strong>Download the beta</strong></a> ·
   <a href="#change-macos-in-an-afternoon">Change the kernel</a> ·
   <a href="#come-and-build-it-with-us"><strong>Join in</strong></a> ·
   <a href="docs/what-works.md">What works</a> ·
@@ -41,7 +41,7 @@ That is what an open hood is for.
 
 | 1. Edit | 2. Build | 3. Start |
 |---|---|---|
-| Apple's published XNU, and [243 small patches](patches/), one idea in each | **92 seconds** on an M4 Mac | the desktop is back **about 50 seconds** after a restart |
+| Apple's published XNU, and [247 small patches](patches/), one idea in each | **92 seconds** on an M4 Mac | the desktop is back **about 50 seconds** after a restart |
 
 ```sh
 ./scripts/bootstrap.sh && source .venv/bin/activate
@@ -86,7 +86,7 @@ sound · USB drives · `.dmg` files.
 
 You need an Apple silicon Mac with 100 GB free, a Pi 5 and a USB SSD of 64 GB or more. **The SSD is erased.**
 
-1. [Download **darwin-pi5 Installer**](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.4) and open it.
+1. [Download **darwin-pi5 Installer**](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.5) and open it.
 2. Choose the drive, your account and your language. It takes macOS from Apple (25.6 GB).
 3. Move the SSD to the Pi and plug in the power.
 

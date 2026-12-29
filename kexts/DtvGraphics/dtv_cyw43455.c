@@ -99,6 +99,34 @@ static inline void wr16(const struct dtv_cyw43455 *w, volatile void *win, uint32
 	w->ops->wr16(w->ctx, win, off, val);
 }
 
+static inline uint16_t rd16(const struct dtv_cyw43455 *w, volatile void *win, uint32_t off)
+{
+	return w->ops->rd16(w->ctx, win, off);
+}
+
+/* The ops of the buffer data port, when the caller has them; else a word at a time. */
+static inline void rd_fifo(const struct dtv_cyw43455 *w, uint32_t *words, uint32_t count)
+{
+	if (w->ops->rd_fifo != NULL) {
+		w->ops->rd_fifo(w->ctx, w->host, DTV_CYW_SDHCI_DATA, words, count);
+		return;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		words[i] = rd32(w, w->host, DTV_CYW_SDHCI_DATA);
+	}
+}
+
+static inline void wr_fifo(const struct dtv_cyw43455 *w, const uint32_t *words, uint32_t count)
+{
+	if (w->ops->wr_fifo != NULL) {
+		w->ops->wr_fifo(w->ctx, w->host, DTV_CYW_SDHCI_DATA, words, count);
+		return;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		wr32(w, w->host, DTV_CYW_SDHCI_DATA, words[i]);
+	}
+}
+
 static inline uint64_t now_us(const struct dtv_cyw43455 *w)
 {
 	return w->ops->now_us(w->ctx);
@@ -300,6 +328,9 @@ static void host_lines_reset(struct dtv_cyw43455 *w)
 	if (!w->enumerated) {
 		return;
 	}
+	if (w->firmware_up && w->bus_mode == DTV_CYW_MODE_DDR50) {
+		w->ddr50_lost = true; /* what failed was at the faster speed: dtv_cyw43455_restart() */
+	}
 	wr32(w, w->host, DTV_CYW_SDHCI_INTSTAT, DTV_CYW_SDHCI_INT_ERRORS);
 	if (host_reset(w, DTV_CYW_SDHCI_RESET_CMD | DTV_CYW_SDHCI_RESET_DAT) != DTV_CYW43455_OK &&
 	    log_nth(++w->resets_stuck)) {
@@ -470,6 +501,60 @@ static int sdio_write8(struct dtv_cyw43455 *w, unsigned function, uint32_t addre
 	return DTV_CYW43455_OK;
 }
 
+/*
+ * The speed of the link (SD/§4.6.2 and §2.2.22; P/sdio_bcm2712.cpp bring_up and M/
+ * wifi_sdio_bcm2712.cpp enter_ddr50 as docs/research/2026-12-28-pectin-and-malum.md read
+ * them): the card takes card_mode in bits 3:1 of CCCR 0x13, the host host_mode in bits 2:0
+ * of HOSTCTL2 (the same numbers, DTV_CYW_MODE_*), and the clock starts again at 50 MHz: the
+ * same in both modes, DDR50 carrying on both edges.  one_8_v sets HOSTCTL2 bit 3, the 1.8 V
+ * signalling: the board has no switch and its I/O rail is fixed (DTS, no vqmmc-supply), so
+ * the bit is tried at 0 and at 1 (M/cyw43455_firmware.cpp try_ddr50).  No CMD11: the card is
+ * told nothing of a voltage.
+ *
+ * The order: the card's register, with the clock still on and the host still in the mode the
+ * card is in; then the clock off, the host's register, and the clock again; the card's
+ * register is read back at the end, since a card that did not take its mode would answer at
+ * another timing than the host's.  Once the card was written to and its mode is not known,
+ * w->bus_mode says so (0): the caller does not trust it.
+ */
+static int host_timing(struct dtv_cyw43455 *w, uint8_t card_mode, uint8_t host_mode, bool one_8_v)
+{
+	uint8_t speed = 0, found = 0;
+	uint16_t control;
+	int rc;
+
+	if (sdio_read8(w, 0u, DTV_CYW_CCCR_BUS_SPEED, &speed) != DTV_CYW43455_OK) {
+		return DTV_CYW43455_EIO;
+	}
+	w->bus_mode = 0u;
+	if (sdio_write8(w, 0u, DTV_CYW_CCCR_BUS_SPEED,
+			(uint8_t)((speed & ~DTV_CYW_CCCR_BUS_SPEED_SELECT) |
+				  ((uint32_t)card_mode << 1))) != DTV_CYW43455_OK) {
+		return DTV_CYW43455_EIO;
+	}
+	wr32(w, w->host, DTV_CYW_SDHCI_CLOCK, 0);
+	control = (uint16_t)((rd16(w, w->host, DTV_CYW_SDHCI_HOSTCTL2) & ~DTV_CYW_HOSTCTL2_OURS) |
+			     (uint32_t)host_mode | (one_8_v ? DTV_CYW_HOSTCTL2_1V8 : 0u));
+	wr16(w, w->host, DTV_CYW_SDHCI_HOSTCTL2, control);
+	rc = host_clock(w, 50000000u);
+	if (rc == DTV_CYW43455_OK) {
+		rc = sdio_read8(w, 0u, DTV_CYW_CCCR_BUS_SPEED, &found) != DTV_CYW43455_OK
+			 ? DTV_CYW43455_EIO
+			 : DTV_CYW43455_OK;
+	}
+	if (rc != DTV_CYW43455_OK) {
+		logv(w, "bus speed %u not taken (CCCR 0x13=%02x, %d)", card_mode, found, rc);
+		return rc;
+	}
+	if ((found & DTV_CYW_CCCR_BUS_SPEED_SELECT) != (uint8_t)((uint32_t)card_mode << 1)) {
+		logv(w, "the card did not keep bus speed %u (CCCR 0x13=%02x)", card_mode, found);
+		return DTV_CYW43455_EIO;
+	}
+	w->bus_mode = card_mode;
+	w->ddr50_1v8 = one_8_v ? 1u : 0u;
+	return DTV_CYW43455_OK;
+}
+
 /* A block-size register of the FBR: two bytes, low then high (SD/). */
 static int sdio_set_block_size(struct dtv_cyw43455 *w, unsigned function, unsigned size)
 {
@@ -484,14 +569,16 @@ static int sdio_set_block_size(struct dtv_cyw43455 *w, unsigned function, unsign
 /*
  * One CMD53 (M/wifi_sdio_bcm2712.cpp transfer): the block size and count go to their register,
  * the command carries the transfer flags (bit 0 of the low byte = multi block, bit 4 = a
- * write), then each block waits for its Buffer Ready bit and is moved word by word through
- * the buffer data port.  Byte mode takes count for a byte count and reads at most 512 bytes.
+ * write), then each block waits for its Buffer Ready bit and is moved through the buffer
+ * data port: its whole words by the caller's ops, in order, the tail of one to three bytes a
+ * word at a time.  A block that does not start on a word of its buffer goes through an aligned
+ * one on the stack.  Byte mode takes count for a byte count and reads at most 512 bytes.
  */
 static int sdio_transfer(struct dtv_cyw43455 *w, bool write, unsigned function, uint32_t address,
 			 bool increment, bool blocks, unsigned block_size, uint8_t *data,
 			 uint32_t size)
 {
-	uint32_t arg, r5, blocks_n;
+	uint32_t arg, r5, blocks_n, words_n;
 	uint16_t mode;
 	int rc;
 
@@ -504,7 +591,9 @@ static int sdio_transfer(struct dtv_cyw43455 *w, bool write, unsigned function, 
 		}
 		block_size = size;
 	}
-	if (block_size == 0u || size % block_size != 0u || size / block_size > 511u) {
+	if (block_size == 0u || size % block_size != 0u || size / block_size > 511u ||
+	    block_size > DTV_CYW_F2_BLOCK) {
+		/* the bounce of an unaligned block is one of DTV_CYW_F2_BLOCK bytes */
 		return DTV_CYW43455_EINVAL;
 	}
 	blocks_n = size / block_size;
@@ -528,20 +617,44 @@ static int sdio_transfer(struct dtv_cyw43455 *w, bool write, unsigned function, 
 			host_lines_reset(w);
 			return rc;
 		}
-		for (uint32_t offset = 0; offset < block_size; offset += 4u) {
-			uint32_t tail = block_size - offset;
-			uint32_t bytes = tail < 4u ? tail : 4u;
-			uint32_t word = write ? 0u : rd32(w, w->host, DTV_CYW_SDHCI_DATA);
-
-			for (uint32_t i = 0; i < bytes; i++) {
-				if (write) {
-					word |= (uint32_t)data[offset + i] << (8u * i);
-				} else {
-					data[offset + i] = (uint8_t)(word >> (8u * i));
-				}
-			}
+		words_n = block_size >> 2;
+		if (((uintptr_t)data & 3u) == 0u) {
+			/* the block's words: straight from or to the caller's buffer */
 			if (write) {
-				wr32(w, w->host, DTV_CYW_SDHCI_DATA, word);
+				wr_fifo(w, (const uint32_t *)(const void *)data, words_n);
+			} else {
+				rd_fifo(w, (uint32_t *)(void *)data, words_n);
+			}
+		} else {
+			/* the block starts between two words: an aligned one goes in its place */
+			uint32_t bounce[DTV_CYW_F2_BLOCK / 4u];
+
+			if (write) {
+				copy((uint8_t *)bounce, data, words_n << 2);
+				wr_fifo(w, bounce, words_n);
+			} else {
+				rd_fifo(w, bounce, words_n);
+				copy(data, (const uint8_t *)bounce, words_n << 2);
+			}
+		}
+		{
+			uint32_t tail = block_size & 3u;
+
+			if (tail != 0u) {
+				uint32_t word = write ? 0u : rd32(w, w->host, DTV_CYW_SDHCI_DATA);
+
+				for (uint32_t i = 0; i < tail; i++) {
+					if (write) {
+						word |= (uint32_t)data[(words_n << 2) + i]
+							<< (8u * i);
+					} else {
+						data[(words_n << 2) + i] =
+						    (uint8_t)(word >> (8u * i));
+					}
+				}
+				if (write) {
+					wr32(w, w->host, DTV_CYW_SDHCI_DATA, word);
+				}
 			}
 		}
 		data += block_size;
@@ -751,7 +864,7 @@ static void wl_reg_on(const struct dtv_cyw43455 *w, bool on)
 static int host_init(struct dtv_cyw43455 *w)
 {
 	uint32_t cap, response, voltage, ocr = 0;
-	uint8_t speed = 0, width = 0;
+	uint8_t speed = 0, width = 0, uhs = 0;
 	struct cis_info info[3];
 
 	/* The configuration block and the pins, as Linux leaves them. */
@@ -790,6 +903,9 @@ static int host_init(struct dtv_cyw43455 *w)
 
 		w->base_clock_hz = base_mhz * 1000000u;
 	}
+	/* What the host offers of the faster modes (SD/§2.2.1): DDR50 alone is tried. */
+	w->host_ddr50 = (rd32(w, w->host, DTV_CYW_SDHCI_CAPS1) & DTV_CYW_CCCR_UHS_DDR50) != 0u;
+	w->bus_mode = 0u; /* the card comes up in the default mode: unknown until it is set */
 	/* The card is soldered: force it present, and the SD (not MMC) pin select. */
 	wr32(w, w->cfg, DTV_CYW_SDHCI_CFG_CTRL,
 	     (w->saved_cfg_ctrl & ~DTV_CYW_SDHCI_CFG_SDCD_TEST_LEV) |
@@ -862,13 +978,16 @@ static int host_init(struct dtv_cyw43455 *w)
 	}
 	logv(w, "card enumerated: CMD5 OCR=%08x, CMD3 RCA=%04x, CMD7 selected", ocr, w->rca >> 16);
 
-	/* High speed and four bits: the CCCR says what the card takes, the host follows. */
+	/* High speed and four bits: the CCCR says what the card takes, the host follows.  What the
+	 * card says of the faster modes (CCCR 0x14) is kept for the DDR50 of the download. */
 	if (sdio_read8(w, 0u, DTV_CYW_CCCR_BUS_SPEED, &speed) != DTV_CYW43455_OK ||
+	    sdio_read8(w, 0u, DTV_CYW_CCCR_UHS, &uhs) != DTV_CYW43455_OK ||
 	    sdio_read8(w, 0u, DTV_CYW_CCCR_BUS_INTERFACE, &width) != DTV_CYW43455_OK ||
 	    (speed & 1u) == 0u || (cap & (1u << 21)) == 0u) {
 		logv(w, "high-speed capability unavailable (CCCR SPEED=%02x CAP=%08x)", speed, cap);
 		return DTV_CYW43455_ENODEV;
 	}
+	w->card_ddr50 = (uhs & DTV_CYW_CCCR_UHS_DDR50) != 0u;
 	if (sdio_write8(w, 0u, DTV_CYW_CCCR_BUS_INTERFACE, (uint8_t)((width & ~3u) | 2u)) !=
 		DTV_CYW43455_OK ||
 	    sdio_write8(w, 0u, DTV_CYW_CCCR_BUS_SPEED, (uint8_t)((speed & ~0x0eu) | 2u)) !=
@@ -881,6 +1000,7 @@ static int host_init(struct dtv_cyw43455 *w)
 		logv(w, "SDIO2 high-speed clock unstable");
 		return DTV_CYW43455_ETIMEDOUT;
 	}
+	w->bus_mode = DTV_CYW_MODE_HIGH;
 	logv(w, "four bits, high speed 50 MHz");
 
 	/* The CIS of the three functions: the identity of the chip. */
@@ -1563,6 +1683,190 @@ static bool tcm_write_verify(struct dtv_cyw43455 *w, uint32_t address, const uin
 		return false;
 	}
 	return true;
+}
+
+/*
+ * Back to high speed after DDR50 failed (M/cyw43455_firmware.cpp try_ddr50 leaves it with
+ * leave_ddr50; docs/research/2026-12-28-pectin-and-malum.md): the command and data lines are
+ * reset, the card and the host go to high speed at 50 MHz with the 1.8 V bit off -- what the
+ * enumeration does (host_init) -- and a CCCR read proves that the card answers in that mode
+ * again.  The reset is not only for a transfer that failed, which reset them already: the
+ * fault may have been data that came back changed, with the lines left busy.
+ *
+ * A way back that fails is tried once more, after another reset: a card left in DDR50 with
+ * its host in high speed would answer nothing.  Answers 0, or the error of the last try, and
+ * then the mode is not known (w->bus_mode is 0).
+ */
+static int host_high_speed_again(struct dtv_cyw43455 *w)
+{
+	uint8_t speed = 0;
+	int rc = DTV_CYW43455_OK;
+
+	for (unsigned attempt = 0; attempt < 2u; attempt++) {
+		host_lines_reset(w);
+		rc = host_timing(w, DTV_CYW_MODE_HIGH, DTV_CYW_MODE_HIGH, false);
+		if (rc == DTV_CYW43455_OK) {
+			/* The CCCR answers once more, after the mode is in use: the first command
+			 * of the upload is sent on the strength of this. */
+			rc = sdio_read8(w, 0u, DTV_CYW_CCCR_BUS_SPEED, &speed) != DTV_CYW43455_OK
+				 ? DTV_CYW43455_EIO
+				 : DTV_CYW43455_OK;
+		}
+		if (rc == DTV_CYW43455_OK) {
+			return rc;
+		}
+		w->bus_mode = 0u;
+		if (attempt == 0u) {
+			logv(w, "high speed could not be restored (%d): tried again", rc);
+		}
+	}
+	return rc;
+}
+
+/*
+ * One word of the test pattern, from its round and its place in the block (M/
+ * cyw43455_firmware.cpp link_is_clean asks link_pattern for each; the arithmetic here is
+ * ours).  Two kinds, by turns of four words: a hash of the place, so that neighbours differ,
+ * and one bit set of the 32, then its complement, so that every line of the bus carries a 0
+ * and a 1 whatever its place: a line stuck at a level, or shorted to its neighbour, cannot
+ * pass both.  The round is in the hash: the same address is written differently each time it
+ * comes again, so a word left from the round before is told from one just read.
+ */
+static uint32_t ddr50_pattern(uint32_t round, uint32_t word)
+{
+	uint32_t x, bit = (word >> 2) % 32u;
+
+	if ((word & 3u) == 1u) {
+		return 1u << bit;
+	}
+	if ((word & 3u) == 3u) {
+		return ~(1u << bit);
+	}
+	x = (round + 1u) * 0x9e3779b9u ^ (word + 1u) * 0x85ebca6bu;
+	x ^= x >> 15;
+	x *= 0x2545f491u;
+	x ^= x >> 13;
+	return x;
+}
+
+/*
+ * Moves the test patterns through the chip's RAM each way, in the mode the link is in: 32
+ * blocks of DTV_CYW_DDR50_TEST bytes, written to the TCM and read back, every byte compared
+ * (M/cyw43455_firmware.cpp link_is_clean).  The CR4 is halted and its firmware not loaded
+ * yet, so the RAM is free.  The block is the first of the chunk buffer, the readback the
+ * second: the upload's scratch is the same place, and is written after; its packed NVRAM,
+ * the second 4 KiB, is not touched.  The size is a whole number of words, as every transfer
+ * of ours is (M/: DDR50 refuses odd sizes).  Answers false at the first fault, said in a line.
+ */
+static bool ddr50_link_clean(struct dtv_cyw43455 *w)
+{
+	uint8_t *out = w->chunk;
+	uint8_t *in = w->chunk + DTV_CYW_DDR50_TEST;
+	uint32_t address = 0;
+
+	for (uint32_t round = 0; round < DTV_CYW_DDR50_ROUNDS; round++) {
+		for (uint32_t i = 0; i < DTV_CYW_DDR50_TEST / 4u; i++) {
+			store_le32(out + 4u * i, ddr50_pattern(round, i));
+		}
+		address = DTV_CYW_BP_TCM_BASE + (round % 8u) * DTV_CYW_DDR50_TEST;
+		if (bp_transfer(w, true, address, out, DTV_CYW_DDR50_TEST) != DTV_CYW43455_OK) {
+			logv(w, "DDR50 link check: the write failed (round=%u address=%08x)", round,
+			     address);
+			return false;
+		}
+		/* The readback is marked first: a read that moved nothing must not compare equal
+		 * to what the buffer held from the round before. */
+		for (uint32_t i = 0; i < DTV_CYW_DDR50_TEST; i++) {
+			in[i] = 0xa5u;
+		}
+		if (bp_transfer(w, false, address, in, DTV_CYW_DDR50_TEST) != DTV_CYW43455_OK) {
+			logv(w, "DDR50 link check: the read failed (round=%u address=%08x)", round,
+			     address);
+			return false;
+		}
+		if (!same_bytes(out, in, DTV_CYW_DDR50_TEST)) {
+			logv(w,
+			     "DDR50 link check: the data came back changed (round=%u address=%08x)",
+			     round, address);
+			return false;
+		}
+	}
+	return true;
+}
+
+/*
+ * DDR50, the one faster mode the board allows (DTS bcm2712-rpi-5-b.dts: sd-uhs-ddr50), proved
+ * before it is used (M/cyw43455_firmware.cpp try_ddr50, the order of Project Malum, MIT).
+ * Called from the download with the CR4 halted and its RAM free, before the firmware goes
+ * there: the link is put in DDR50, and 64 KiB of patterns are moved each way through the RAM.
+ * The 1.8 V bit of HOSTCTL2 is tried at 0, then at 1: the board's I/O rail is fixed and no
+ * CMD11 is sent.  At the first fault the command and data lines are reset, the link goes back
+ * to high speed, and the other signalling is tried.
+ *
+ * It answers whether the upload that follows runs in DDR50, and leaves the link there when it
+ * does.  Else the link is in high speed again, a CCCR read has said that it answers there,
+ * and the chip is marked (w->ddr50_failed: not asked again until the machine restarts).
+ * Should the way back itself fail twice, the link is in no known mode: the chip is marked,
+ * and the upload goes on from where the link is, its read-back the judge of it.
+ *
+ * One line says the mode that is left, whatever happened:
+ *   link: DDR50, 400 Mbit/s before overhead (I/O signalling 0|1)
+ *   link: high speed (DDR50 not offered: WHO)        the card, the host, or both
+ *   link: high speed (DDR50 failed: WHAT)            it was tried and refused
+ * and, for a start that did not try:
+ *   link: high speed (DDR50 off)                     dtvwifi_ddr=0
+ *   link: high speed (DDR50 failed earlier in this boot)
+ */
+static bool ddr50_try(struct dtv_cyw43455 *w)
+{
+	const char *what;
+	int rc;
+
+	if (w->ddr50_failed) {
+		logv(w, "link: high speed (DDR50 failed earlier in this boot)");
+		return false;
+	}
+	if (!w->ddr50_asked) {
+		logv(w, "link: high speed (DDR50 off)");
+		return false;
+	}
+	if (!w->card_ddr50 || !w->host_ddr50) {
+		logv(w, "link: high speed (DDR50 not offered: %s)",
+		     !w->card_ddr50 && !w->host_ddr50 ? "the card and the host"
+		     : !w->card_ddr50			     ? "the card"
+						     : "the host");
+		return false;
+	}
+	what = NULL;
+	for (unsigned one_8_v = 0; one_8_v < 2u; one_8_v++) {
+		rc = host_timing(w, DTV_CYW_MODE_DDR50, DTV_CYW_MODE_DDR50, one_8_v != 0u);
+		if (rc != DTV_CYW43455_OK) {
+			/* The card was written to: which mode it is in is not known.  The window
+			 * of the backplane is dropped too: a command that did not go through
+			 * may have been the one that moved it. */
+			what = "the card took no DDR50";
+			bp_invalidate(w);
+		} else if (ddr50_link_clean(w)) {
+			logv(w, "link: DDR50, 400 Mbit/s before overhead (I/O signalling %u)",
+			     one_8_v);
+			return true;
+		} else {
+			what = one_8_v == 0u ? "the patterns came back wrong"
+					    : "the patterns came back wrong at 0 and 1";
+		}
+		rc = host_high_speed_again(w);
+		if (rc != DTV_CYW43455_OK) {
+			w->ddr50_failed = true;
+			logv(w,
+			     "link: high speed (DDR50 failed: %s; and the way back did not "
+				"answer, %d)",
+			     what, rc);
+			return false;
+		}
+	}
+	w->ddr50_failed = true;
+	logv(w, "link: high speed (DDR50 failed: %s)", what);
+	return false;
 }
 
 /*
@@ -2954,6 +3258,7 @@ int dtv_cyw43455_download(struct dtv_cyw43455 *w, const char *country)
 	uint8_t board[6];
 	uint8_t version[128];
 	bool have_mac = false;
+	bool ddr50; /* the upload runs in DDR50 */
 	int rc;
 
 	if (!w->host_configured || w->chip_id == 0u) {
@@ -3010,7 +3315,26 @@ int dtv_cyw43455_download(struct dtv_cyw43455 *w, const char *country)
 	}
 	copy(w->mac, mac, 6);
 
+	/* The link's speed, now that the chip's CPU is halted and its RAM is free (M/
+	 * cyw43455_firmware.cpp start_radio).  The upload follows in the mode that is left. */
+	ddr50 = ddr50_try(w);
 	rc = firmware_upload(w, binary, binary_bytes, nvram_text, nvram_text_bytes, mac);
+	if (ddr50 && (rc == DTV_CYW43455_EIO || rc == DTV_CYW43455_ETIMEDOUT)) {
+		/* The upload failed in DDR50: its read-back, or a transfer that did not end (M/:
+		 * "firmware upload failed in DDR50; retrying at high speed").  A refused NVRAM or
+		 * an image too large is not the link's fault, and gets no second try.  The chip is
+		 * marked, the link goes back, and the upload is done once more: a start never
+		 * fails because of DDR50 alone. */
+		w->ddr50_failed = true;
+		bp_invalidate(w);
+		if (host_high_speed_again(w) != DTV_CYW43455_OK) {
+			/* Said in host_high_speed_again: the link is in no known mode, and the
+			 * upload could not have gone on from there either way. */
+			return rc;
+		}
+		logv(w, "link: high speed (DDR50 failed: the upload's read-back)");
+		rc = firmware_upload(w, binary, binary_bytes, nvram_text, nvram_text_bytes, mac);
+	}
 	if (rc != DTV_CYW43455_OK) {
 		return rc;
 	}
@@ -5832,6 +6156,11 @@ int dtv_cyw43455_restart(struct dtv_cyw43455 *w, const char *country)
 	copy(address, w->mac, sizeof(address));
 	(void)card_off(w);
 	link_forget(w);
+	/* A link that failed in traffic, though it had passed its test: at high speed from here to
+	 * the restart of the machine, as Project Malum's driver.  Three failures in a row would
+	 * leave a board without Wi-Fi that high speed serves. */
+	w->ddr50_failed = w->ddr50_failed || w->ddr50_lost;
+	w->ddr50_lost = false;
 	rc = host_init(w);
 	if (rc == DTV_CYW43455_OK) {
 		rc = chip_identify(w);

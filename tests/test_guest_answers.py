@@ -1,7 +1,7 @@
 """The probes of ``tests/guest`` whose answers a Mac gives, run again on a Mac of macOS 27.
 
-The same programs run on the board (``docs/patches.md``, 0250, 0251, 0254, 0256 and 0257), and what
-they say there is compared with the same files.
+The same programs run on the board (``docs/patches.md``, 0250, 0251, 0254, 0256, 0257, 0259 and
+0260), and what they say there is compared with the same files.
 """
 
 from __future__ import annotations
@@ -13,7 +13,13 @@ from pathlib import Path
 import pytest
 
 GUEST = Path(__file__).parent / "guest"
-PROBES = ("work_interval_guest", "new_syscalls_guest", "vfs_names_guest", "wait_owner_guest")
+PROBES = (
+    "work_interval_guest",
+    "new_syscalls_guest",
+    "vfs_names_guest",
+    "wait_owner_guest",
+    "mac_rights_guest",
+)
 
 
 def lines(text: str) -> list[str]:

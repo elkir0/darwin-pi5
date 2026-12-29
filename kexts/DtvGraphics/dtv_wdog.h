@@ -13,10 +13,9 @@
  * own, has no floating point, no recursion and no VLA, and keeps its state in a struct the
  * caller owns.
  *
- * OFF BY DEFAULT: absent or 0 touches nothing.  No panic hook is registered: by default the
- * board stays on its panic so the author can read it; when dtvwatchdog=N is passed, a panic, a
- * frozen kernel or a dead scheduler stops feeding and the hardware counter resets the board
- * after N seconds by itself.
+ * Absent or 0 touches nothing.  With dtvwatchdog=N the counter is fed by a heartbeat from the timer's
+ * interrupt (dtv_wdog_beat()): a panic ends the heartbeat, a core that is stuck gives none, and one
+ * without any thread of the kernel for two minutes feeds no more.  The board starts again N seconds later.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -56,11 +55,14 @@ extern "C" {
 #define DTV_WDOG_TICKS_PER_SEC 65536u
 #define DTV_WDOG_MIN_SEC 5u
 #define DTV_WDOG_MAX_SEC 15u
+
+/* dtv_wdog_beat() stops feeding when no thread of the kernel has run for this long. */
+#define DTV_WDOG_STUCK_MS 120000u
 /* clang-format on */
 
 /*
- * What the core needs of the board.  None of these is called from a hard interrupt, and the
- * core never waits or sleeps.
+ * What the core needs of the board.  rd32, wr32 and now_ms are called from a hard interrupt too
+ * (dtv_wdog_beat()), log never is, and the core never waits or sleeps.
  */
 struct dtv_wdog_ops {
 	uint32_t (*rd32)(void *ctx, uint32_t off);
@@ -80,6 +82,10 @@ struct dtv_wdog_state {
 	uint32_t arm_ms;
 	uint32_t last_feed_ms;
 	uint32_t feeds;
+	uint32_t alive_ms;	/* when a thread of the kernel last ran: dtv_wdog_alive() */
+	bool stuck;		/* no thread ran for DTV_WDOG_STUCK_MS: the board is left to reset */
+	uint32_t max_feed_gap;	/* the longest time between two feeds, ms */
+	uint32_t max_alive_gap; /* the longest time between two dtv_wdog_alive(), ms */
 };
 
 /*
@@ -111,6 +117,17 @@ int dtv_wdog_arm(struct dtv_wdog_state *s, const struct dtv_wdog_ops *ops, void 
  * No-op returning DTV_WDOG_EINVAL if not armed.
  */
 int dtv_wdog_feed(struct dtv_wdog_state *s, uint32_t now_ms);
+
+/* A thread of the kernel ran: said by a thread call, as often as the caller likes. */
+void dtv_wdog_alive(struct dtv_wdog_state *s, uint32_t now_ms);
+
+/*
+ * The heartbeat, from a hard interrupt: feeds when feed_ms have passed since the last feed.  A
+ * busy kernel can keep a thread from running for seconds, not an interrupt, so the threads have
+ * DTV_WDOG_STUCK_MS: when none of them ran for so long the heartbeat feeds no more, for good, and
+ * the counter resets the board.  Returns whether it fed.
+ */
+bool dtv_wdog_beat(struct dtv_wdog_state *s, uint32_t now_ms);
 
 /*
  * Disarm the watchdog by writing DTV_WDOG_PASSWORD | DTV_WDOG_RSTC_RESET (0x5a000102) to RSTC.

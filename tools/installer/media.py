@@ -374,9 +374,20 @@ def _get(url: str) -> bytes:
         # the Python of the command line tools may have no certificates: curl has the system's
         try:
             return run([CURL, "-q", "--fail", "-sS", "--proto", "=https", url], what="curl")
-        except InstallError:
+        except InstallError as second:
+            failed = f"the key of the image could not be read from {KEY_HOST} ({error})"
+            # A certificate counts from one date to another: one that both refuse is most often a
+            # clock that is wrong (after Project Malum's a4e971b).  curl's 60 is that refusal.
+            if "certificate" in str(second).lower() or "(60)" in str(second):
+                raise InstallError(
+                    failed,
+                    hint=f"this Mac's clock says {time.strftime('%Y-%m-%d %H:%M')}: when that is "
+                    "wrong, set it (System Settings, General, Date & Time) and begin again; when "
+                    "it is right, something on this network answers in Apple's place",
+                    key="clock",
+                ) from None
             raise InstallError(
-                f"the key of the image could not be read from {KEY_HOST} ({error})",
+                failed,
                 hint="this step needs the network once, even with a restore image of your own",
             ) from None
 

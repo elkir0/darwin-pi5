@@ -11,6 +11,8 @@ import shutil
 import struct
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -102,6 +104,36 @@ def test_a_key_is_unwrapped_and_a_wrong_one_is_seen(tmp_path: Path) -> None:
         media.unwrap_key(
             server.read_bytes(), public(sender), wrapped[:-1] + bytes([wrapped[-1] ^ 1])
         )
+
+
+@pytest.mark.parametrize(
+    ("said", "key", "words"),
+    [
+        (
+            "curl: (60) SSL certificate problem: certificate is not yet valid",
+            "clock",
+            "clock says 20",
+        ),
+        ("curl: (6) Could not resolve host: wkms-public.apple.com", "", "needs the network once"),
+    ],
+)
+def test_a_wrong_clock_is_named_and_a_missing_network_too(
+    monkeypatch: pytest.MonkeyPatch, said: str, key: str, words: str
+) -> None:
+    """Python and then curl refuse: what the second one says is what the user is told to look at."""
+
+    def refuses(*_what: object, **_how: object) -> bytes:
+        raise urllib.error.URLError("refused")
+
+    def curl(*_what: object, **_how: object) -> bytes:
+        raise InstallError(f"curl failed (curl, 60):\n  {said}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuses)
+    monkeypatch.setattr(media, "run", curl)
+    with pytest.raises(InstallError, match="could not be read from") as error:
+        media._get(media.KEY_HOST + "x")
+    assert error.value.key == key
+    assert words in error.value.hint
 
 
 def test_ghash_of_the_standard() -> None:

@@ -288,6 +288,32 @@ static id<MTLTexture> over(IOSurfaceRef s)
 	return [[device newTextureWithDescriptor:shape iosurface:s plane:0] autorelease];
 }
 
+/* what QuartzCore asks for a layer, and what anybody asks for a surface of his own */
+static void check_drawable(void)
+{
+	IOSurfaceRef s = surface();
+	MTLTextureDescriptor *shape =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+							       width:WIDTH
+							      height:HEIGHT
+							   mipmapped:NO];
+	id<MTLTexture> of_a_layer;
+
+	check(![(DtvMetalTexture *)over(s) isDrawable],
+	      "a texture over somebody's surface is of no layer");
+	check([over(s) usage] == (MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+				  MTLTextureUsageRenderTarget),
+	      "a usage that was asked for is answered as it was");
+	shape.usage = MTLTextureUsageUnknown;
+	[shape setIsDrawable:YES];
+	of_a_layer = [[device newTextureWithDescriptor:shape iosurface:s plane:0] autorelease];
+	check([(DtvMetalTexture *)of_a_layer isDrawable],
+	      "the texture of a layer says so: Core Image draws upside down into another");
+	check([of_a_layer usage] == 0x17,
+	      "and with no usage asked for it may do anything: Core Image draws nothing into 0");
+	CFRelease(s);
+}
+
 /* a kernel that reads the texture (look) */
 static void encode_look(id<MTLCommandBuffer> work, id<MTLTexture> texture, id<MTLBuffer> out)
 {
@@ -806,6 +832,7 @@ int main(int argc, char **argv)
 			check_pipeline(library);
 		} else if (strcmp(argv[2], "surfaces") == 0) {
 			check_surfaces();
+			check_drawable();
 		} else if (strcmp(argv[2], "compute") == 0) {
 			check_compute(library);
 		} else if (strcmp(argv[2], "sampler") == 0) {
