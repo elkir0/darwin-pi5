@@ -1,15 +1,17 @@
 """Read the metadata of an APFS container in a file, and correct a few fields of it in place.
 
 A Mac lets a user attach a disk image, add volumes to it and copy files into them, all without
-root. Four things it does not let them do, and the root of macOS needs each:
+root. Five things it does not let them do, and a disk of macOS needs each:
 
 - the role ``xART`` of a volume (``diskutil`` has no such word for a user);
 - one volume *group* for System and Data (``diskutil`` refuses it on the unsealed System volume of a
   restore image, error -69624);
 - the owner of a file other than the user;
-- the flags of the super-user: ``restricted``, ``sunlnk``.
+- the flags of the super-user: ``restricted``, ``sunlnk``;
+- another UUID for a container and for a volume (``apfs.util -s`` wants an administrator): without
+  it two copies of one image are one disk to macOS.
 
-All four are fields of a fixed size, in blocks of 4,096 bytes that carry their own checksum. So
+All five are fields of a fixed size, in blocks of 4,096 bytes that carry their own checksum. So
 they are written here, in the file, once nothing has the image attached, and Apple's ``fsck_apfs``
 is asked afterwards whether the container is sound. No block is allocated, moved or freed.
 
@@ -71,6 +73,9 @@ ROLE_NAMES = {
 
 UNENCRYPTED = 0x1  # apfs_fs_flags
 SEALED = 0x20  # apfs_incompatible_features
+
+# in a container superblock: its UUID, and the place of its keybag (first block, count)
+_NX_UUID, _NX_KEYBAG = slice(0x48, 0x58), 0x510
 
 # offsets in a volume superblock
 _INCOMPATIBLE, _OMAP, _ROOT_TREE = 0x38, 0x80, 0x88
@@ -138,7 +143,7 @@ class Container:
         self.superblock = self._newest_superblock(first)
         self.xid: int = struct.unpack_from("<Q", self.superblock, 16)[0]
         self.block_count: int = struct.unpack_from("<Q", self.superblock, 40)[0]
-        self.uuid = str(uuid.UUID(bytes=self.superblock[72:88])).upper()
+        self.uuid = str(uuid.UUID(bytes=self.superblock[_NX_UUID])).upper()
 
     def read(self, number: int, *, check: bool = True) -> bytes:
         self.handle.seek(self.base + number * BLOCK)
@@ -169,6 +174,32 @@ class Container:
             if struct.unpack_from("<Q", block, 16) > struct.unpack_from("<Q", best, 16):
                 best = block
         return best
+
+    def set_uuid(self, new: str) -> None:
+        """Another UUID, in block 0 and in every superblock of the checkpoint area.
+
+        Every copy is looked at before the first is written: macOS may take any of them. The keybag
+        of a container is sealed with its UUID, so that one with a keybag is refused.
+        """
+        first = self.read(0)
+        count, _, start = struct.unpack_from("<IIQ", first, 0x68)
+        found = {0: first}
+        for number in range(start, start + count):
+            if self.read(number, check=False)[32:36] == NX_MAGIC:  # the others are checkpoint maps
+                found[number] = self.read(number)
+        if len(found) < 2:
+            raise ApfsError("no superblock in the checkpoint area of the container")
+        for number, block in found.items():
+            if block[_NX_UUID] != first[_NX_UUID]:
+                raise ApfsError(f"block {number} is the superblock of another container")
+            if any(struct.unpack_from("<QQ", block, _NX_KEYBAG)):
+                raise ApfsError("the container has a keybag, which is sealed with its UUID")
+        for number, block in found.items():
+            changed = bytearray(block)
+            changed[_NX_UUID] = uuid.UUID(new).bytes
+            self.write(number, changed)
+        self.superblock = self._newest_superblock(self.read(0))
+        self.uuid = str(uuid.UUID(bytes=self.superblock[_NX_UUID])).upper()
 
     # ---- trees ----
 
@@ -279,6 +310,11 @@ class Volume:
 
     def set_group(self, group: str) -> None:
         self._write_field(_GROUP, uuid.UUID(group).bytes)
+
+    def set_uuid(self, new: str) -> None:
+        """Another UUID; not for an encrypted volume, whose keys are bound to the one it has."""
+        self._readable()
+        self._write_field(_UUID, uuid.UUID(new).bytes)
 
     # ---- the file system tree ----
 

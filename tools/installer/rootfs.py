@@ -4,11 +4,12 @@
 Hardware. ``apfs_boot_util`` stops the start without xART, and waits half a minute for each of the
 others.
 
-``macOS``: an APFS clone of the image of Apple's System volume, never mounted and never changed;
-the volumes Data, Preboot and VM added to it by ``diskutil``; Data filled from Apple's own template
-(which is on the System volume), then with the files of the kit and the account; Preboot with the
-content of the two cryptexes. Then, the image detached, ``apfs.py`` writes what only root may:
-owners, flags, roles and the group of System and Data. ``fsck_apfs`` has the last word.
+``macOS``: an APFS clone of the image of Apple's System volume, never mounted, with UUIDs of its own
+for the container and for System, so that two disks of ours are two disks to macOS; the volumes
+Data, Preboot and VM added to it by ``diskutil``; Data filled from Apple's own template (which is on
+the System volume), then with the files of the kit and the account; Preboot with the content of the
+two cryptexes. Then, the image detached, ``apfs.py`` writes what only root may: owners, flags, roles
+and the group of System and Data. ``fsck_apfs`` has the last word.
 
 The lab did all this in five starts of a kernel under QEMU, as root there
 (``scripts/apfs-guest-pass.sh``).
@@ -150,6 +151,8 @@ def make_macos(
     part.chmod(0o644)
     os.truncate(part, size)
     with tempfile.TemporaryDirectory(prefix="dpi5-", dir=out.parent) as temporary:
+        say("   an identity of its own")
+        identity = give_identity(part)
         folder = Path(temporary)
         staged_list = folder / "launchd-list.plist" if launchd_list is not None else None
         with Attached(part) as disk:
@@ -161,7 +164,7 @@ def make_macos(
             data = _fill_data(kit, media, disk, folder, choices, staged_list)
             preboot = _fill_preboot(media, disk, folder, group)
         say("   owners, flags and the volume group")
-        identity = _write_what_root_writes(part, data, preboot, group)
+        disk_identity = _write_what_root_writes(part, data, preboot, group, identity)
         say("   fsck_apfs")
         check_apfs(part)
         if launchd_list is not None:
@@ -170,7 +173,21 @@ def make_macos(
             else:
                 launchd_list.unlink(missing_ok=True)
     part.replace(out)
-    return identity
+    return disk_identity
+
+
+def give_identity(image: Path) -> tuple[str, str]:
+    """New UUIDs for the container and for System, before the image is attached the first time.
+
+    Each disk is a clone of Apple's image and had its UUIDs. macOS looks a container up by the first
+    and the Pi finds its root by the second: with two disks of ours the start ended in a panic, or
+    could take the other's system (after Pectin's 3fe0705b, MIT, for the container).
+    """
+    own = str(uuid.uuid4()).upper(), str(uuid.uuid4()).upper()
+    with ImageFile(image, writable=True) as container:
+        container.volume(name=SYSTEM).set_uuid(own[1])
+        container.set_uuid(own[0])
+    return own
 
 
 def _write_what_root_writes(
@@ -178,8 +195,11 @@ def _write_what_root_writes(
     data: Mapping[int, apfs.InodeEdit],
     preboot: Mapping[int, apfs.InodeEdit],
     group: str,
+    own: tuple[str, str],
 ) -> DiskIdentity:
     with ImageFile(image, writable=True) as container:
+        if (container.uuid, container.volume(name=SYSTEM).uuid) != own:
+            raise InstallError("the image has not the identity that it was given")
         found = container.volume(name=DATA).uuid
         if found != group:  # Preboot has a folder of that name, and macOS looks for it
             raise InstallError(f"the Data volume is {found} in the image, and macOS said {group}")

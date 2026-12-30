@@ -2381,13 +2381,14 @@ history; it is how the next agent knows what was already tried.
   and Notes ends a program that has no folder. `bank_task_is_persona_adoption_allowed()` lets an Apple program without a persona take one on a
   Mac only, under `XNU_TARGET_OS_OSX`, which our build does not define. (To see it again without a new account: put `CoreSpotlight` of
   `~/Library/Metadata` and the group container of Notes in the trash with the Finder, restart at once, open Notes.)
-- **Q198 — why does `mds_stores` crash while the machine goes down?** Open (2026-12-29). Nineteen times since the evening of 28 December, in
-  75 restarts, with the kernels `w117` to `w124`; not once in the 8 restarts of our logs just before that, too few to tell. Signal 11 on
-  an address without sense, a second or two after launchd begins to end the services, always by the same twelve return addresses (`ContentIndex_catch_mach_exception_raise_identity_protected` in its own log). It did not
-  happen in the 14 restarts of `20261229-113444`, and did at three of the four restarts that followed three power cuts in the middle of heavy
-  writes: an index at work may be needed. Nothing is seen to be lost: search answers after the next start. Not known: whether a Mac does it
-  too, and which function it is (the addresses less the slide of the serial line: `0x18040bbfc`, called from `0x1855083fc`; place them with
-  `python -m tools.dyldcache place`, with the cache of 26B131).
+- **Q198 — why does `mds_stores` crash while the machine goes down?** Answered (2026-12-29): a fault of macOS's own, and a Mac has it too.
+  Seen nineteen times since the evening of 28 December, in 75 restarts. The service is told to end while it opens the indexes of several
+  volumes: `-[MDSSecureStore shutdown]` cancels its XPC connection, libxpc disposes of the connection's handler, and the block releases the
+  store it holds, which is gone already (`_xpc_connection_event_handler_dispose`, `_Block_release`, `objc_release`). It needs no restart:
+  with the index of a throwaway disk image of four volumes, stopped 0 to 60 ms after its start, 5 times in 42 on the Pi (macOS 27.2.1) and
+  9 in 40 on a Mac (M4, macOS 27.0.1), by the same functions at the same offsets. A restart soon after a start meets it, for the indexes
+  are still being opened. After a usual restart search answers; after dozens of such stops in a row macOS made the index anew. Nothing to
+  mend in our kernel.
 
 ## Bluetooth on the macOS 27 route (2026-12-24)
 

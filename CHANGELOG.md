@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### After Beta 05
+
+- **Fixed:** two disks of ours on one machine could stop the start with a panic ("boot task failure: mount-phase-1"): each was a copy of Apple's image, with the UUID of its container and of its System volume, and the Pi finds its system by the second. The installer gives each disk two of its own. Disks made with Beta 05 or before keep Apple's: connect one of them at a time, or one beside a newer disk (`tools/installer/apfs.py`, after Pectin's 3fe0705b; tried with two disks in the emulator).
+
 ### Beta 05
 
 - **Added:** the board starts again by itself when the kernel stops: 15 seconds after a panic or a core that is stuck, 2 minutes and 15 seconds when no thread of the kernel runs any more. It stood still until somebody cut the power (`dtvwatchdog=15`, kernel patch 0261, `kexts/README.md`; after Pectin and Project Malum). On the board: `m27-ssd-23`.

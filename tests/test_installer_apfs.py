@@ -108,6 +108,131 @@ def test_the_group_is_written_in_the_order_of_its_text(image: Path) -> None:
     assert struct.unpack_from("<H", image.read_bytes(), 5 * BLOCK + 0x3C4)[0] == 0
 
 
+# ---- an identity of its own ----
+
+NEW = "01020304-0506-0708-090A-0B0C0D0E0F10"
+NX_UUID = slice(0x48, 0x58)
+
+
+def blocks_of(path: Path) -> list[bytes]:
+    content = path.read_bytes()
+    return [content[place : place + BLOCK] for place in range(0, len(content), BLOCK)]
+
+
+def rewrite(path: Path, number: int, offset: int, data: bytes, *, seal: bool = True) -> None:
+    """Change one block of a container, its checksum made right unless a wrong one is wanted."""
+    content = bytearray(path.read_bytes())
+    block = content[number * BLOCK : (number + 1) * BLOCK]
+    block[offset : offset + len(data)] = data
+    if seal:
+        struct.pack_into("<Q", block, 0, apfs.checksum(block))
+    content[number * BLOCK : (number + 1) * BLOCK] = block
+    path.write_bytes(content)
+
+
+@pytest.mark.parametrize("before", [0, 3])
+def test_every_superblock_of_a_container_takes_the_new_uuid(tmp_path: Path, before: int) -> None:
+    path = tmp_path / "container"
+    path.write_bytes(bytes(before * BLOCK) + container())
+    # block 1 becomes a checkpoint map: it is of the area and it is no superblock
+    rewrite(path, before + 1, 32, b"\0\0\0\0")
+    old = blocks_of(path)
+    with ImageFile(path, base=before * BLOCK, writable=True) as found:
+        xid = found.xid
+        found.set_uuid(NEW)
+        assert found.uuid == NEW and found.xid == xid
+        assert found.superblock[NX_UUID] == bytes(range(1, 17))
+    new = blocks_of(path)
+    assert [n - before for n in range(len(old)) if old[n] != new[n]] == [0, 2]
+    for number in (before, before + 2):
+        assert struct.unpack_from("<Q", new[number])[0] == apfs.checksum(new[number])
+        assert new[number][NX_UUID] == bytes(range(1, 17))
+        assert new[number][8:0x48] + new[number][0x58:] == (
+            old[number][8:0x48] + old[number][0x58:]
+        )
+    with ImageFile(path, base=before * BLOCK) as found:
+        assert found.uuid == NEW and found.volume(name="Data").inode(FILE).uid == 501
+
+
+@pytest.mark.parametrize(
+    ("number", "offset", "data", "seal", "why"),
+    [
+        (2, 200, b"\1", False, "block 2 has a wrong checksum"),
+        (2, 0x48, b"\7", True, "block 2 is the superblock of another container"),
+        (2, 0x510, struct.pack("<QQ", 9, 1), True, "keybag"),
+        (0, 0x510, struct.pack("<QQ", 9, 1), True, "keybag"),
+    ],
+)
+def test_a_container_that_is_not_understood_keeps_its_uuid(
+    image: Path, number: int, offset: int, data: bytes, seal: bool, why: str
+) -> None:
+    rewrite(image, number, offset, data, seal=seal)
+    before = image.read_bytes()
+    with ImageFile(image, writable=True) as found, pytest.raises(ApfsError, match=why):
+        found.set_uuid(NEW)
+    assert image.read_bytes() == before
+
+
+def test_a_container_without_a_checkpoint_keeps_its_uuid(image: Path) -> None:
+    for number in (1, 2):
+        rewrite(image, number, 32, b"\0\0\0\0")
+    before = image.read_bytes()
+    with ImageFile(image, writable=True) as found, pytest.raises(ApfsError, match="no superblock"):
+        found.set_uuid(NEW)
+    assert image.read_bytes() == before
+
+
+def test_a_volume_takes_a_new_uuid_unless_it_is_encrypted(tmp_path: Path) -> None:
+    path = tmp_path / "container"
+    path.write_bytes(container())
+    old = blocks_of(path)
+    with ImageFile(path, writable=True) as found:
+        volume = found.volume(name="Data")
+        volume.set_uuid(NEW)
+        assert volume.uuid == NEW
+    new = blocks_of(path)
+    assert [n for n in range(len(old)) if old[n] != new[n]] == [5]
+    assert new[5][0xF0:0x100] == bytes(range(1, 17))
+    assert new[5][8:0xF0] + new[5][0x100:] == old[5][8:0xF0] + old[5][0x100:]
+    path.write_bytes(container(encrypted=True))
+    before = path.read_bytes()
+    with ImageFile(path, writable=True) as found, pytest.raises(ApfsError, match="encrypted"):
+        found.volume(name="Data").set_uuid(NEW)
+    assert path.read_bytes() == before
+
+
+def test_two_disks_of_one_image_are_not_twins(tmp_path: Path) -> None:
+    from tools.installer import rootfs
+
+    seen = {str(VOLUME_ID).upper()}
+    for name in ("one", "two"):
+        path = tmp_path / name
+        path.write_bytes(container(volume_name=rootfs.SYSTEM))
+        with ImageFile(path) as found:
+            seen.add(found.uuid)
+        own = rootfs.give_identity(path)
+        with ImageFile(path) as found:
+            assert own == (found.uuid, found.volume(name=rootfs.SYSTEM).uuid)
+        seen.update(own)
+    assert len(seen) == 2 + 4  # Apple's two, and two for each disk
+
+
+@pytest.mark.parametrize("place", [0, 1])
+def test_an_image_that_lost_its_identity_is_not_written(tmp_path: Path, place: int) -> None:
+    """``diskutil`` had the image in its hands between the two."""
+    from tools.installer import rootfs
+    from tools.installer.common import InstallError
+
+    path = tmp_path / "container"
+    path.write_bytes(container(volume_name=rootfs.SYSTEM))
+    own = list(rootfs.give_identity(path))
+    own[place] = NEW
+    before = path.read_bytes()
+    with pytest.raises(InstallError, match="identity"):
+        rootfs._write_what_root_writes(path, {}, {}, NEW, (own[0], own[1]))
+    assert path.read_bytes() == before
+
+
 @pytest.mark.skipif(
     sys.platform != "darwin" or not os.environ.get("INSTALLER_APPLE_TOOLS"),
     reason="attaches disk images: INSTALLER_APPLE_TOOLS=1 on a Mac",

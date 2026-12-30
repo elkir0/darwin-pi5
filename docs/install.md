@@ -195,6 +195,9 @@ folders made then are refused to their own programs in *strict*, which end again
 
 A newer version of the kit means making the disk again, which erases what you kept on it: there is no command that updates a disk yet.
 
+**Two disks on one Pi:** each disk that the installer makes has an identity of its own. Disks made with Beta 05 or before all have the same one: with
+two of them connected the start may stop. And an image written to two drives makes twins too: make one image for each drive.
+
 Reports are welcome, with the kit's version (in `BOOT/install.json`), the model of the Pi and of the drive.
 
 ## Taking everything away

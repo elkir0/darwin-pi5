@@ -287,7 +287,8 @@ def make(request: Request) -> Path:
     required = (macos, launchd_list) if need_list else (macos,)
     if state.done("macos", made_from, *required):
         known = state.steps["macos"]
-        say(f"   made already, with the account {known['account']!r} (--again makes them anew)")
+        say(f"   made already, with the account {known['account']!r}")
+        say("   (--again makes them anew: do it for another drive)")
         disk = DiskIdentity(**known["disk"])
     else:
         choices = choices or request.choices()

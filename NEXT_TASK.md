@@ -1,6 +1,29 @@
-# Next task — darwin-pi5 (2026-12-27, day)
+# Next task — darwin-pi5 (2026-12-29, night)
 
-> ## Next actions (`ROADMAP.md`, `HIL_JOURNAL.md`)
+> ## Where things stand
+>
+> Beta 05 is out (kernel `w124`, prelink `g1-sb92`, module `u103`, strict profile; `m27-ssd-22` to `-25`). After it, in this tree and in no
+> release yet: each disk that the installer makes has an identity of its own (`CHANGELOG.md`, "After Beta 05"). The board is turned off.
+>
+> ## Next actions
+>
+> 1. **Beta 06.** The identity of the disks is the reason for it: two disks of Beta 05 or before on one Pi may stop the start. Before it goes
+>    out: a kit from the public commit, a new disk in the emulator to `first boot: done`, and **the board started from a disk made by this
+>    application**: the last one that did was made by Beta 03's.
+> 2. **Never tried on the board, and somebody's hands are needed:** two disks at once (USB and NVMe), Photo Booth with a camera, a real USB
+>    stick, a board of 8 or 16 GB, an NVMe disk, a second monitor, a Mac set to a wrong date in front of the installer.
+> 3. **Known faults:** a restart takes 16 s before the kernel's end and macOS writes a `shutdown_stall` report each time (Q195); a mounted disk
+>    image has no icon on the desktop (Q193); a desktop that freezes while the kernel goes on is not started again; shared folders of Windows.
+> 4. **Ideas with a measure behind them:** what the Wi-Fi sends is held by some 145 µs a packet, so send several at a time; after a few failed
+>    starts go back to the start files of before (the firmware's `tryboot`), for a payload that stops early is mended on a Mac only today.
+> 5. **The bench:** `tools/bench/soak/soak.sh` counts the connections to the relay, which a board on Wi-Fi does not use, so every site is
+>    `site-fail`: count Safari's own. The restarts are to be judged from the order to stop on, not from the next start on: Q198 escaped us
+>    that way. The emulator's virtio driver sees one disk only: a second one goes on `--nvme-disk`.
+> 6. **The installer:** a command that updates a disk without erasing it; then Windows and Linux.
+> 7. **The neighbours**, read until the evening of 2026-12-29. Not looked into yet, at Project Malum: HDR films (#88), the view of a film's
+>    texture (#93), the other drives shown only once the startup drive is mounted (#100).
+>
+> ## The list of 2026-12-27, for the record (`ROADMAP.md`, `HIL_JOURNAL.md`)
 >
 > 0. **By hand, first:** plug a monitor on HDMI0 (the micro-HDMI port beside the USB-C power) while `m27-hw-297` runs, and read `dtv screen2:`; click in Pi Companion, its restart included; Then pair a Bluetooth keyboard and a mouse (a speaker is paired and plays, `m27-hw-289`); plug what is at hand on the USB ports with `dtvusb=apple sbc=0x800` (`m27-hw-251`: the whole desktop runs on Apple's own stack), a hub, a second disk, a sound card, then decide whether the everyday profile takes it: it reads as fast in large blocks and slower in small ones than ours. Then start a Pi from a disk made by the installer (`docs/install.md`). The next free numbers: patch 0246, lot `m27-hw-291`, update `u96`, trust cache `pi93`, prelink `g1-sb67`, kernel `w106`, Mesa patch 0033.
 > 1. **The strict profile is the usual start** (`strict.conf`, `m27-hw-281`): `set.sh` renders it with System Integrity Protection on. A new driver or module goes in by one start of the everyday profile first (`PROFILE=daily set.sh …`, `docs/boot-profiles.md`), for SIP refuses it. Left: the installer still starts *everyday* unless `--profile strict` is said; make *strict* its default once a disk that it made has started on a Pi in both (`docs/installer-factory.md`). As before: the relay and its list (`docs/web-access.md`), no account, no password.
