@@ -44,6 +44,7 @@ nav:
   - Compared with Pectin and Malum: compare.md
   - Status: status.md
   - The story of the kernel: articles/a-kernel-for-macos-27.md
+  - A Raspberry Pi found a bug in macOS: articles/a-pi-found-a-bug-in-macos.md
   - Start here:
       - Canonical facts: facts.md
       - Watching Pectin and Project Malum: neighbours-watch.md

@@ -25,9 +25,10 @@
 A program on our Pi kept freezing, even once our kernel followed Apple's own rule. With a closed kernel you would shrug. With this one we opened
 the file and read why: the kernel can call a thread to help, then send it away with nothing to do. Nobody comes back.
 
-Then we looked at a real Mac. **The same fault is in Apple's own kernel.**
+Then we looked at real Macs. **The same fault is in Apple's own kernel.** On a Mac with an M4 and macOS 27.0.1, a program of less than 90 lines that uses
+only Apple's public functions loses up to 7 of its 9 groups of queues in one minute. **[Try it on yours](docs/articles/a-pi-found-a-bug-in-macos.md).**
 
-| A small test, run again and again | Frozen for ever |
+| An older test, run again and again | Frozen for ever |
 |---|---|
 | A Mac with an M1, macOS 27.4 beta | 6 runs of 40 |
 | A Pi 5 with Project Malum, before our fix | 10 of 100 |

@@ -2370,6 +2370,10 @@ history; it is how the next agent knows what was already tried.
   a dozen; with "no guess beside a request" it did not in 14 (patch 0257). The words of macOS 27.2.1's kernel are the same at
   that place. The same test program was not stopped once in 484
   runs on a Mac (an M4, macOS 27.0.1).
+  Since 2026-12-31 a program with public functions only does it on that Mac: `tests/mac/queue_stop.c`, 5 and 7 groups of queues of
+  9 stopped in 60 s. Its queues stand on another queue: with one plain queue in each group, 37 million blocks and no stop. With the
+  guess taken out between libdispatch and the kernel (`kevent_id()` interposed), 0 of 9, twice; with the same interposer and the
+  guess left, 6 of 9 ([the page](articles/a-pi-found-a-bug-in-macos.md)).
 - **Q195 — why does a restart take 16 seconds before the kernel's end?** Open (2026-12-28). `com.apple.fskit.msdos`, which macOS
   starts for the FAT volume of the start files, takes 5 seconds to end; launchd calls that a stall after 2, and has a report made
   of every process that is left, 14 seconds of work here. Nothing is lost.
