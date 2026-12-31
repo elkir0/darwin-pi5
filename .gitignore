@@ -18,6 +18,7 @@ __pycache__/
 
 # Upstream XNU (fetched, never committed)
 third_party/xnu/
+third_party/lzfse/
 # Sources and libraries fetched or built to compile XNU without the KDK
 third_party/xnu-deps/
 # The same for xnu-12377 (the macOS 27 route), beside the frozen route's

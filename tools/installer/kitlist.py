@@ -20,6 +20,7 @@ MIT = "MIT"
 APSL = "APSL-2.0"
 APSL_MIT = "APSL-2.0 AND MIT"
 GPL = "GPL-2.0"
+LZFSE = "BSD-3-Clause"
 
 MACOS_VERSION, MACOS_BUILD = "27.2.1", "26B131"
 
@@ -78,6 +79,8 @@ INPUTS = (
         "scripts/build-board-types.sh",
         True,
     ),
+    # Apple's open-source lzfse, built once per platform the kit is made for: lib/<platform>/
+    Input("lzfse-lib", "build/lzfse", "scripts/build-lzfse.sh", True),
 )
 INPUT_NAMES = tuple(entry.name for entry in INPUTS)
 
@@ -166,6 +169,21 @@ BINARIES = (
     ),
     Item(f"{_APPS}/Pi Companion.app", "companion", "Pi Companion.app", DATA, MIT, folder=True),
     Item("licences/APPLE_LICENSE", "apsl", "", TEXT, APSL),
+    Item(
+        "lib/linux-x86_64/liblzfse.so", "lzfse-lib", "linux-x86_64/liblzfse.so", DATA, LZFSE, True
+    ),
+    Item(
+        "lib/linux-aarch64/liblzfse.so", "lzfse-lib", "linux-aarch64/liblzfse.so", DATA, LZFSE, True
+    ),
+    Item(
+        "lib/windows-x86_64/liblzfse.dll",
+        "lzfse-lib",
+        "windows-x86_64/liblzfse.dll",
+        DATA,
+        LZFSE,
+        True,
+    ),
+    Item("licences/LZFSE.txt", "lzfse-lib", "LZFSE.txt", TEXT, LZFSE),
 )
 
 FILES = (
@@ -252,10 +270,53 @@ PYTHON = (
     "tools/rootimage/account.py",
     "tools/rootimage/gptdisk.py",
     "tools/installer/*.py",
+    "tools/installer/hosts/*.py",
+    "tools/installer/apfswrite/*.py",  # the APFS writer, for a disk made without a Mac
 )
 PYTHON_FACTORY_ONLY = (
     "tools/installer/__main__.py",
     "tools/installer/kit.py",
     "tools/installer/kitlist.py",
     "tools/installer/refuse.py",
+)
+
+# What the installer's own modules carry, for THIRD_PARTY_LICENSES.md: the module, what it
+# ports or follows, the upstream and its licence. Each module's header says the same.
+PORTS = (
+    (
+        "tools/installer/media.py",
+        "the resumed download, the unwrapping of a key, the decryption",
+        "Cam396/ProjectMalum (install_media.py, fetch_macos27_rootfs.py, 8bb9bed)",
+        "MIT",
+    ),
+    (
+        "tools/installer/crypto.py",
+        "the EVP calls of AES-CTR",
+        "Cam396/ProjectMalum (aea.py, 8bb9bed)",
+        "MIT",
+    ),
+    (
+        "tools/installer/aea.py",
+        "the chain of clusters, the cursor, the keys and the MACs",
+        "Cam396/ProjectMalum (aea.py, ipsw_stream.py, 8bb9bed)",
+        "MIT",
+    ),
+    (
+        "tools/installer/lzfse.py",
+        "the call to lzfse_decode_buffer, the spare byte",
+        "Cam396/ProjectMalum (lzfse_decoder.py, 8bb9bed)",
+        "MIT",
+    ),
+    (
+        "tools/installer/lzfse.py",
+        "the library it loads, when the kit carries one",
+        "lzfse/lzfse",
+        "BSD-3-Clause",
+    ),
+    (
+        "tools/installer/lzfse_py.py",
+        "the stream framing, measured against libcompression",
+        "lzfse/lzfse (the format as published)",
+        "BSD-3-Clause",
+    ),
 )

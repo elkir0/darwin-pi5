@@ -29,6 +29,9 @@ from tools.adt.adt import (
     MANIFEST_PROPERTY_SLOTS,
     MAX_VNODES_PROP,
     OWNER_PREBOOT_UUID_PROP,
+    PANIC_LOG_NODE,
+    PANIC_LOG_PROP,
+    PANIC_LOG_SIZE,
     PCIE_ECAM_COMPATIBLE,
     PCIE_ECAM_NODE,
     PI5,
@@ -1090,6 +1093,59 @@ def test_the_apfs_route_says_that_this_board_has_no_system_configuration() -> No
     assert data[:4] == b"gfCS", "the magic 'SCfg', read as a little-endian word"
     entries = int.from_bytes(data[0x14:0x18], "little")
     assert entries == 0 and len(data) >= 0x18 + 20 * entries
+
+
+@pytest.mark.parametrize(
+    ("build", "board"), [(pi5_adt, PI5), (virt_adt, QEMU_VIRT)], ids=["pi5", "virt"]
+)
+def test_the_tree_carries_the_panic_log_the_loader_enables(
+    build: Callable[[], bytes], board: Board
+) -> None:
+    """Where XNU will write its panic log, and where the driver will find the copy.
+
+    XNU reads the "reg" of the node "pram" and /chosen/embedded-panic-log-size
+    (check_for_panic_log, pexpert/arm/pe_init.c), and tests nothing of them: with a "reg"
+    of zero it would map page 0 and clear a MiB there.  So the tree gives the node the
+    name PRAM, which XNU never looks up, and a "reg" of zero: the bootloader names it
+    pram and fills the "reg" once it has kept the RAM (bootloader/src/paniclog.c).  The
+    record of the copy, /chosen/dtv-panic-log, stays zero until the bootloader makes one.
+    """
+    tree = build()
+    assert read_prop(tree, "/pram", "reg") is None
+    assert read_prop(tree, "/PRAM", "name") == b"PRAM\0"
+    assert read_prop(tree, "/PRAM", "reg") == bytes(16)
+    # The node holds its name and its reg, and nothing else.
+    assert list(parse_tree(tree)[1][PANIC_LOG_NODE][0]) == ["name", "reg"]
+    assert parse_tree(tree)[1][PANIC_LOG_NODE][1] == {}
+    assert read_prop(tree, "/chosen", "embedded-panic-log-size") == u32(PANIC_LOG_SIZE)
+    assert PANIC_LOG_SIZE == 0x100000
+    assert read_prop(tree, "/chosen", PANIC_LOG_PROP) == bytes(16)
+
+
+def test_the_panic_log_s_node_comes_after_options() -> None:
+    """/options is the first child of the root after /chosen (AppleImage4 looks it up by
+    path); the node of the panic log follows it, before /cpus."""
+    _props, children = parse_tree(pi5_adt())
+    assert list(children)[:4] == ["product", "chosen", "options", PANIC_LOG_NODE]
+
+
+def test_the_panic_log_s_properties_are_the_last_of_chosen() -> None:
+    """Nothing that is written in place in /chosen lies behind them, and every optional
+    property that a boot asks for is still where its own test says."""
+    tree = build_adt(
+        PI5,
+        reserved_ranges=True,
+        utc_time=1765600000,
+        boot_uuid="9F1C2B7A-3D4E-4F50-8A6B-1C2D3E4F5A6B",
+    )
+    names = list(parse_tree(tree)[1]["chosen"][0])
+    assert names[-2:] == ["embedded-panic-log-size", PANIC_LOG_PROP]
+    assert names[names.index("random-seed") + 1 : names.index("random-seed") + 5] == [
+        "dtv-boot-utc",
+        "boot-uuid",
+        "reserved-ranges",
+        "embedded-panic-log-size",
+    ]
 
 
 def test_the_kernel_has_a_second_line_of_arguments_only_when_given_one() -> None:

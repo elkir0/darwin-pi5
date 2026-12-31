@@ -42,7 +42,7 @@ LDFLAGS := -T linker.ld -nostdlib -Wl,--build-id=none \
            -Wl,--no-warn-rwx-segments -Wl,--defsym=LOAD_ADDR=$(LOAD_ADDR)
 
 SRCS := src/start.S src/main.c src/adt.c src/boot.c src/counter.c src/entropy.c src/fdt.c \
-        src/lz4.c src/mmu.c src/pl011.c src/payload.c
+         src/lz4.c src/mmu.c src/nvram.c src/paniclog.c src/pl011.c src/payload.c
 OBJS := $(patsubst src/%,$(BUILD)/%.o,$(SRCS))
 HEADERS := $(wildcard include/*.h)
 

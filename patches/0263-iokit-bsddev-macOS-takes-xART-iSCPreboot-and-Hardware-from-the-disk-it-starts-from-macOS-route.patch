@@ -1,0 +1,132 @@
+From 1b9edd7a7dfc834426571ce1ba8c7c4e85e7d6a3 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 30 Dec 2026 15:39:03 -0400
+Subject: [PATCH] iokit/bsddev: macOS takes xART, iSCPreboot and Hardware from
+ the disk it starts from (macOS route)
+
+Each disk of ours has a partition of the type of a Mac's iBoot System Container, and apfs_boot_util takes the first that it
+finds: with two disks on a board, three starts in four mounted and wrote these volumes on the other disk (QEMU, virtio and
+NVMe). Once the root is known, and before launchd, those of the other disks get another Content Hint in the registry; so does
+each that is published later. Nothing is written on a disk. A root whose disk has none changes nothing. dtvisc=0 turns it off.
+
+The fault was found by Project Malum (88db789, MIT), which holds the other disks back instead.
+---
+ iokit/bsddev/IOKitBSDInit.cpp | 95 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 95 insertions(+)
+
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index abbf884..35ecb86 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -675,6 +675,98 @@ do_reboot:
+ 	return true;
+ }
+ 
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * One iBoot System Container (iSC) for macOS: that of the disk it starts from.
++ *
++ * A Mac has one partition of this type, on its internal disk, with the volumes xART, iSCPreboot and Hardware.
++ * macOS's apfs_boot_util takes the first that it finds, whatever the disk.  Each disk of ours has one: with two on a
++ * board, macOS started from the one and mounted, read and wrote these three volumes on the other, at three starts in
++ * four (two disks of the installer, virtio and NVMe under QEMU; Project Malum 88db789, MIT, found it first and holds
++ * the other disks back instead).
++ *
++ * Once the root is known, and before launchd runs, the partitions of this type on the other disks get another
++ * "Content Hint", the property that apfs_boot_util compares; so does each that comes later, before anybody can match it.
++ * Nothing is written on a disk.  A root whose own disk has no such partition (a disk image, the network) changes
++ * nothing.  dtvisc=0 leaves them all as they are.
++ */
++#define DTV_ISC_CONTENT       "69646961-6700-11AA-AA11-00306543ECAC"
++#define DTV_ISC_ASIDE         "darwin-pi5: the iSC of another disk"
++#define DTV_MEDIA_HINT_KEY    "Content Hint"
++#define DTV_MEDIA_CONTENT_KEY "Content"
++
++static IOLock *    dtv_isc_lock;
++static IOService * dtv_isc_root;        /* the block storage driver of the root's disk */
++static OSArray *   dtv_isc_waiting;     /* those of other disks, until the root's disk shows its own */
++static bool        dtv_isc_own;
++
++static IOService *
++dtv_storage_driver(IOService * service)
++{
++	while (service && !service->metaCast("IOBlockStorageDriver")) {
++		service = service->getProvider();
++	}
++	return service;
++}
++
++static void
++dtv_isc_set_aside(IOService * media)
++{
++	OSString * name = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
++
++	media->setProperty(DTV_MEDIA_HINT_KEY, DTV_ISC_ASIDE);
++	media->setProperty(DTV_MEDIA_CONTENT_KEY, DTV_ISC_ASIDE);
++	IOLog("dtv: isc: %s is the iSC of another disk, macOS does not take it\n", name ? name->getCStringNoCopy() : "a partition");
++}
++
++static bool
++dtv_isc_published(void * target __unused, void * ref __unused, IOService * media, IONotifier * notifier __unused)
++{
++	OSString * hint = OSDynamicCast(OSString, media->getProperty(DTV_MEDIA_HINT_KEY));
++
++	if (!hint || !hint->isEqualTo(DTV_ISC_CONTENT)) {
++		return true;
++	}
++	IOLockLock(dtv_isc_lock);
++	if (dtv_storage_driver(media) == dtv_isc_root) {
++		dtv_isc_own = true;
++		for (unsigned int i = 0; dtv_isc_waiting && i < dtv_isc_waiting->getCount(); i++) {
++			dtv_isc_set_aside((IOService *)dtv_isc_waiting->getObject(i));
++		}
++		OSSafeReleaseNULL(dtv_isc_waiting);
++	} else if (dtv_isc_own) {
++		dtv_isc_set_aside(media);
++	} else {
++		if (!dtv_isc_waiting) {
++			dtv_isc_waiting = OSArray::withCapacity(1);
++		}
++		if (dtv_isc_waiting) {
++			dtv_isc_waiting->setObject(media);
++		}
++	}
++	IOLockUnlock(dtv_isc_lock);
++	return true;
++}
++
++static void
++dtv_isc_of_the_root(IOService * root)
++{
++	int on = 1;
++
++	PE_parse_boot_argn("dtvisc", &on, sizeof(on));
++	dtv_isc_root = dtv_storage_driver(root);
++	if (!on || !dtv_isc_root || !(dtv_isc_lock = IOLockAlloc())) {
++		return;
++	}
++	dtv_isc_root->retain();
++	/* Those that are there are given to it now, on this thread; the next ones as each is registered, before a driver
++	 * or a program can match them. */
++	OSDictionary * media = IOService::serviceMatching("IOMedia");
++	IOService::addMatchingNotification(gIOFirstPublishNotification, media, &dtv_isc_published, NULL, NULL, 10000);
++	OSSafeReleaseNULL(media);
++}
++#endif /* the macOS route */
++
+ kern_return_t
+ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+     dev_t * root, u_int32_t * oflags )
+@@ -1015,6 +1107,9 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ iofrootx:
+ 
+ 	IOService::setRootMedia(service);
++#if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++	dtv_isc_of_the_root(service);
++#endif
+ 
+ 	if ((gIOKitDebug & (kIOLogDTree | kIOLogServiceTree | kIOLogMemory)) && !debugInfoPrintedOnce) {
+ 		IOService::getPlatform()->waitQuiet();
+-- 
+2.52.0
+

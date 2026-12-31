@@ -154,6 +154,18 @@ def _add_common(parser: argparse.ArgumentParser, mode: Mode) -> None:
         metavar="KEY=VALUE",
         help="recorded in the provenance header (e.g. endpointsecurity=neutralised)",
     )
+    parser.add_argument(
+        "--nvram",
+        type=Path,
+        metavar="FILE",
+        help="load FILE (nvram.bin of a disk's BOOT) behind the payload, as the Pi's firmware does",
+    )
+    parser.add_argument(
+        "--panic-log",
+        action="store_true",
+        help="give the payload an ADT with /chosen/reserved-ranges (pack --upper-bank), as a"
+        " disk's payload has it: the loader then keeps the panic log across a reset of the machine",
+    )
     parser.add_argument("--keep-ram", action="store_true", help="keep NAME.ram.img after the boot")
     parser.add_argument("--mem", type=int, default=mode.mem, help="guest RAM in GiB")
     parser.add_argument("--smp", type=int, default=4, help="guest CPUs")
@@ -514,7 +526,7 @@ def run_boot(args: argparse.Namespace, mode: Mode, image: Path | None) -> int:
             cmdline=line,
             phys_base=phys_base,
             mem=args.mem,
-            upper_bank=mode.ram_file,
+            upper_bank=mode.ram_file or args.panic_log,
             ramdisk_image=image if mode.embed_ramdisk else None,
             ramdisk_base=RAMDISK_BASE if mode.ram_file else None,
             ramdisk_size=size if mode.ram_file else None,
@@ -534,6 +546,9 @@ def run_boot(args: argparse.Namespace, mode: Mode, image: Path | None) -> int:
             pcie_ecam=usb_disk is not None or nvme_disk is not None or args.input or args.usb_bus,
         )
         run_capture(pack, cwd=REPO_ROOT)
+        if args.nvram is not None:  # as the firmware of the Pi joins the files of ramfsfile
+            with payload.open("ab") as joined:
+                joined.write(args.nvram.read_bytes())
         qemu = qemu_argv(
             loader=args.loader,
             payload=payload,

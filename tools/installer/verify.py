@@ -14,20 +14,26 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO
 
+from tools.adt.nvram import NVRAM_FILE_SIZE
 from tools.installer import apfs, fat32, gpt
 from tools.installer.apfs import BLOCK, SF_RESTRICTED, Container, Volume
 from tools.installer.boot import (
     CONFIG,
     DEVICE_TREE,
     LOADER,
+    NVRAM,
+    OWNED_BY_THE_DISK,
     RECORD,
     RECORD_FORMAT,
     check_payload,
     chosen_payload,
+    ramdisk_files,
 )
 from tools.installer.common import EXIT_CHECK, InstallError, human, run, say
 from tools.installer.diskimage import Attached
@@ -57,7 +63,11 @@ def _fail(text: str) -> InstallError:
 
 
 def check_boot(handle: BinaryIO, table: gpt.Table, report: Report) -> dict:
-    """BOOT against its own record; returns the record."""
+    """BOOT against its own record; returns the record.
+
+    ``nvram.bin`` is not asked for: a disk made before it existed has none, and starts without
+    the NVRAM kept from one start to the next.
+    """
     first = table.partitions[0]
     files = fat32.read_files(handle, first.offset)
     missing = [name for name in (CONFIG, LOADER, DEVICE_TREE, RECORD) if not files.get(name)]
@@ -73,14 +83,25 @@ def check_boot(handle: BinaryIO, table: gpt.Table, report: Report) -> dict:
     if record.get("format") != RECORD_FORMAT:
         raise _fail(f"BOOT: {RECORD} is of another version of the installer")
     for name, digest in listed.items():
-        if name == CONFIG:  # its owner may have chosen another profile there
+        if name in OWNED_BY_THE_DISK:
+            # config.txt: its owner may have chosen another profile there.  nvram.bin: macOS
+            # writes it as it runs (the driver DtvNvram), so its digest changes with use.
             continue
         if name not in files or hashlib.sha256(files[name]).hexdigest() != digest:
             raise _fail(f"BOOT: {name} is not what was written")
+    if NVRAM in files and len(files[NVRAM]) != NVRAM_FILE_SIZE:
+        raise _fail(f"BOOT: {NVRAM} has {len(files[NVRAM])} bytes, not {NVRAM_FILE_SIZE}")
     config = files[CONFIG].decode("utf-8", "replace")
     chosen = chosen_payload(config)
     if chosen not in files:
         raise _fail(f"config.txt names {chosen}, which BOOT does not have")
+    if NVRAM in listed and NVRAM not in files:
+        raise _fail(f"BOOT has no {NVRAM}: the NVRAM of macOS would not be kept")
+    for line in re.findall(r"^(#?)ramfsfile=(\S+)$", config, re.M):
+        # A disk made with nvram.bin must load it: a line that names the payload alone
+        # starts without the NVRAM of the disk, as a disk of before would.
+        if not line[0] and NVRAM in files and line[1] != ramdisk_files(chosen):
+            raise _fail(f"config.txt must name {NVRAM} behind the payload: ramfsfile={line[1]}")
     for profile in PROFILES.values():
         if profile.payload in files:
             if check_payload(files[profile.payload], config, profile.payload) != disk:
@@ -89,6 +110,8 @@ def check_boot(handle: BinaryIO, table: gpt.Table, report: Report) -> dict:
             size = human(len(files[profile.payload]))
             report(f"BOOT: {profile.payload} ({profile.name}{mark}), {size}")
     report(f"BOOT: {len(files)} files, the digests of the record are right")
+    if NVRAM in files:
+        report(f"BOOT: {NVRAM}: the NVRAM of macOS, {human(NVRAM_FILE_SIZE)}, which macOS writes")
     return record
 
 
@@ -171,7 +194,11 @@ def check_image(path: Path, report: Report = say) -> gpt.Table:
 
 
 def check_with_apple(path: Path, report: Report = say) -> None:
-    """Apple's own checks, that never repair (``-n``)."""
+    """Apple's own checks, that never repair (``-n``). Only a Mac has them: elsewhere our own
+    reading (``check_image``) is the check, and that is said."""
+    if sys.platform != "darwin":
+        report("Apple's fsck is only on a Mac: the disk is right by our own reading")
+        return
     with Attached(path, readonly=True) as disk:
         boot = disk.partition(gpt.EFI)
         run(["fsck_msdos", "-n", f"/dev/r{boot}"], what="fsck_msdos on BOOT")

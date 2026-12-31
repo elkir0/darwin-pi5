@@ -36,7 +36,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Protocol
+from typing import TYPE_CHECKING, BinaryIO, Protocol
 
 from tools.installer import gpt
 from tools.installer.common import (
@@ -50,6 +50,9 @@ from tools.installer.common import (
     run,
     say,
 )
+
+if TYPE_CHECKING:
+    from tools.installer.hosts import Host
 
 SMALLEST = 32 * 10**9
 HEAD = 1 << 20  # what comes before the first partition
@@ -80,10 +83,13 @@ class Drive:
     volumes: tuple[str, ...]
     refused: str = ""  # why it may not be written; empty when it may
     why: str = ""  # the word of the window for that reason (tools/window/README.md)
+    serial: str = ""
 
     @property
     def fingerprint(self) -> str:
-        text = "\n".join((self.device, self.name, str(self.size), self.bus, self.place))
+        text = "\n".join(
+            (self.device, self.name, str(self.size), self.bus, self.serial, self.place)
+        )
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     def line(self) -> str:
@@ -152,6 +158,7 @@ def list_drives(ask: Diskutil = diskutil, *, needed: int = 0) -> list[Drive]:
                 volumes,
                 refused,
                 why,
+                str(info.get("DeviceSerial") or "").strip(),
             )
         )
     return drives
@@ -180,9 +187,24 @@ def _why_not(device: str, info: dict, system: set[str], needed: int) -> tuple[st
     return "", ""
 
 
+def _normalize_device(device: str) -> str:
+    wanted = device.strip()
+    if wanted.startswith("/dev/"):
+        wanted = wanted[5:]
+        if re.fullmatch(r"rdisk\d+", wanted):
+            wanted = wanted[1:]
+        return wanted
+    if re.fullmatch(r"rdisk\d+", wanted):
+        return wanted[1:]
+    match = re.fullmatch(r"(?:\\\\\.\\)?PhysicalDrive(\d+)", wanted, re.IGNORECASE)
+    if match:
+        return f"PhysicalDrive{match.group(1)}"
+    return wanted
+
+
 def choose(device: str, drives: Sequence[Drive]) -> Drive:
     """The drive that the user named, or the reason why it is not one."""
-    wanted = device.removeprefix("/dev/").removeprefix("r")
+    wanted = _normalize_device(device)
     found = [drive for drive in drives if drive.device == wanted]
     if not found:
         raise InstallError(
@@ -198,6 +220,31 @@ def choose(device: str, drives: Sequence[Drive]) -> Drive:
             key=found[0].why,
         )
     return found[0]
+
+
+def find(
+    device: str,
+    fingerprint: str,
+    *,
+    needed: int = 0,
+    ask: Diskutil | None = None,
+    current_host: Host | None = None,
+) -> Drive:
+    """Read the drive again just before opening it and check its fingerprint."""
+    if ask is not None:
+        listed = list_drives(ask, needed=needed)
+    else:
+        from tools.installer import hosts
+
+        listed = (current_host or hosts.host()).list_drives(needed=needed)
+    drive = choose(device, listed)
+    if drive.fingerprint != fingerprint:
+        raise InstallError(
+            f"{drive.device} is now another drive ({drive.name}): nothing was written",
+            code=EXIT_REFUSED,
+            key="another-drive",
+        )
+    return drive
 
 
 def named(drive: Drive, name: str) -> None:
@@ -241,7 +288,7 @@ def copy(image: BinaryIO, target: BinaryIO, size: int) -> gpt.Table:
     if table.partitions[0].offset < HEAD:
         raise InstallError("the image begins before its first MiB", code=EXIT_CHECK)
     target.seek(0)
-    target.write(bytes(HEAD))
+    _write_all(target, bytes(HEAD))
     ((start, end),) = _spans(table)
     progress = Progress("writing", end - start)
     image.seek(start)
@@ -268,16 +315,40 @@ def copy(image: BinaryIO, target: BinaryIO, size: int) -> gpt.Table:
 def _write_all(target: BinaryIO, data: bytes) -> None:
     view = memoryview(data)
     while view:
-        view = view[target.write(view) :]
+        written = target.write(view)
+        if written is None or written <= 0:
+            raise InstallError("the drive stopped taking data (short write)", code=EXIT_CHECK)
+        view = view[written:]
+
+
+def _read_exact(stream: BinaryIO, length: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _sync(target: BinaryIO) -> None:
     target.flush()
-    os.fsync(target.fileno())
+    sync = getattr(target, "fsync", None)
+    if callable(sync):
+        sync()
+        return
+    from tools.installer import hosts
+
+    hosts.host().fsync(target)
 
 
 def read_back(image: BinaryIO, target: BinaryIO, table: gpt.Table) -> None:
     """Compare what the drive gives with the image, and read both copies of its table."""
+    drop_cache = getattr(target, "drop_cache", None)
+    if callable(drop_cache):
+        drop_cache()
     ((start, end),) = _spans(table)
     progress = Progress("reading back", end - start)
     image.seek(start)
@@ -285,7 +356,7 @@ def read_back(image: BinaryIO, target: BinaryIO, table: gpt.Table) -> None:
     place = start
     while place < end:
         length = min(CHUNK, end - place)
-        if image.read(length) != target.read(length):
+        if _read_exact(image, length) != _read_exact(target, length):
             raise InstallError(
                 f"the drive does not give back what was written, near byte {place}",
                 hint="write it again; a second time means a bad drive, cable or reader",
@@ -298,7 +369,7 @@ def read_back(image: BinaryIO, target: BinaryIO, table: gpt.Table) -> None:
         raise InstallError("the partition table of the drive is not right", code=EXIT_CHECK)
 
 
-def unmount(device: str, *, again: str = "run the same command again") -> None:
+def _unmount_mac(device: str, *, again: str = "run the same command again") -> None:
     """Take the drive from the Mac. Who still uses it is named, and the user may try again: the
     image is checked and the name of the drive typed already (Pectin, issue 62). Without a terminal
     there is nobody to ask (the engine of the window never asks): the error says what to do
@@ -319,9 +390,23 @@ def unmount(device: str, *, again: str = "run the same command again") -> None:
             raise InstallError("no answer: nothing was written", code=EXIT_USAGE) from None
 
 
-def eject(device: str) -> None:
+def _eject_mac(device: str) -> None:
     """Take the drive from the Mac once it is written: macOS would write on it otherwise."""
     run(["diskutil", "eject", device], what="ejecting the drive")
+
+
+def unmount(device: str, *, again: str = "run the same command again") -> None:
+    """Take the drive from the current host before writing."""
+    from tools.installer import hosts
+
+    hosts.host().unmount(device, again=again)
+
+
+def eject(device: str) -> bool:
+    """Eject the drive on the current host once it is written; False when it stays connected."""
+    from tools.installer import hosts
+
+    return hosts.host().eject(device)
 
 
 # ---- who opens the drive: root through sudo, or root through authopen ----
@@ -462,44 +547,52 @@ def write_on_drive(
     image: Path,
     device: str,
     fingerprint: str,
-    ask: Diskutil,
-    opener: Opener,
+    ask: Diskutil | None = None,
+    opener: Opener | None = None,
     *,
     path: str = "",
     unmount_first: Callable[[str], None] | None = unmount,
     stage: Callable[[str], None] = _nothing,
+    current_host: Host | None = None,
 ) -> None:
-    """Look at the drive again, have ``opener`` open ``path`` (``/dev/rdiskN`` when not said), write
-    it and read it back. ``stage`` is told ``write`` and ``read-back`` as they begin."""
+    """Look at the drive again, have ``opener`` (or ``host().open_for_writing``) open ``path``
+    (``host().path_of(device)`` when not said), write it and read it back. ``stage`` is told
+    ``write`` and ``read-back`` as they begin."""
+    from tools.installer import hosts
+
     size = image.stat().st_size
     stage("write")
-    drive = choose(device, list_drives(ask, needed=size))
-    if drive.fingerprint != fingerprint:
-        raise InstallError(
-            f"{device} is now another drive ({drive.name}): nothing was written",
-            code=EXIT_REFUSED,
-            key="another-drive",
-        )
-    if unmount_first is not None:
-        unmount_first(device)
-    with opener(path or f"/dev/r{device}") as target, image.open("rb") as source:
+    drive = find(device, fingerprint, needed=size, ask=ask, current_host=current_host)
+    if unmount_first is unmount and current_host is not None:
+        current_host.unmount(drive.device)
+    elif unmount_first is not None:
+        unmount_first(drive.device)
+    active_host = current_host
+    if opener is None or (not path and (ask is None or current_host is not None)):
+        active_host = current_host or hosts.host()
+    open_drive = opener if opener is not None else active_host.open_for_writing  # type: ignore[union-attr]
+    if path:
+        target_path = path
+    elif ask is not None and current_host is None:
+        target_path = f"/dev/r{drive.device}"
+    else:
+        target_path = active_host.path_of(drive.device)  # type: ignore[union-attr]
+    with open_drive(target_path) as target, image.open("rb") as source:
         # the number of the drive may have changed hands between the look and the opening
-        if choose(device, list_drives(ask, needed=size)).fingerprint != fingerprint:
-            raise InstallError(
-                f"{device} is now another drive: nothing was written",
-                code=EXIT_REFUSED,
-                key="another-drive",
-            )
+        find(device, fingerprint, needed=size, ask=ask, current_host=current_host)
         table = copy(source, target, drive.size)
         stage("read-back")
         read_back(source, target, table)
-    say(f"   {device}: written and read back")
+    say(f"   {drive.device}: written and read back")
 
 
 def write_as_root(
     image: Path, device: str, fingerprint: str, ask: Diskutil = diskutil, *, folder: str = "/dev"
 ) -> None:
     """What runs under ``sudo``: look at the drive again, then write it and read it back."""
+    if folder == "/dev" and sys.platform != "darwin":
+        write_on_drive(image, device, fingerprint)
+        return
     write_on_drive(
         image,
         device,

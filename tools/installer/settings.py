@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -242,7 +243,13 @@ def mac_zone() -> str:
 
 
 def mac_language() -> str:
-    """The first language of this Mac that has a region, as the installer writes it."""
+    """The first language of this computer that has a region, as the installer writes it."""
+    if sys.platform != "darwin":
+        import locale
+
+        given = os.environ.get("LANG") or (locale.getlocale()[0] or "")
+        match = LANGUAGE.match(given.split(".")[0].replace("_", "-"))
+        return match.group(0) if match else "en-US"
     try:
         text = run(["defaults", "read", "-g", "AppleLanguages"], what="defaults").decode()
     except InstallError:

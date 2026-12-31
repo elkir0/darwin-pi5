@@ -115,6 +115,23 @@ class Driver:
         assert found is not None, report
         return Result(int(found[1]), left)
 
+    def rename(self, tree: bytes, path_name: str, name: str) -> Result:
+        """adt_put_name on the node at ``path_name``: what it answered, and the tree as
+        it was left."""
+        path = self.directory / "tree.adt"
+        path.write_bytes(tree)
+        ran = subprocess.run(
+            [str(self.binary), str(path), "rename", path_name, name],
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        report, separator, left = ran.stdout.partition(b"tree:\n")
+        assert separator, ran.stdout
+        found = re.search(rb"^adt:     renamed (\d)$", report, re.M)
+        assert found is not None, report
+        return Result(int(found[1]), left)
+
 
 @pytest.fixture(scope="session")
 def driver(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Driver]:
@@ -125,6 +142,45 @@ def driver(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Driver]:
         compile_driver(path, directory)
         binary = str(path)
     yield Driver(Path(binary), directory)
+
+
+def test_a_node_is_renamed_in_place(driver: Driver) -> None:
+    """The panic log's node is named PRAM by the packer, a name XNU never looks up; the
+    loader names it pram once it has kept the RAM (bootloader/src/paniclog.c). Only the
+    four letters of the name move: the tree is the same length, and no other byte changes."""
+    tree = pi5_adt()
+    got = driver.rename(tree, "/PRAM", "pram")
+    assert got.revised == 1
+    assert len(got.tree) == len(tree)
+    assert read_prop(got.tree, "/PRAM", "reg") is None
+    assert read_prop(got.tree, "/pram", "reg") == bytes(16)
+    assert [i for i in range(len(tree)) if tree[i] != got.tree[i]] == [
+        tree.index(b"PRAM") + i for i in range(4)
+    ]
+
+
+def test_a_name_of_another_length_writes_nothing(driver: Driver) -> None:
+    """The tree keeps the length of every property and nothing moves: a longer or a
+    shorter name is refused, and the tree is byte for byte what it was."""
+    tree = pi5_adt()
+    for name in ("", "pra", "pramx", "pram ", "x" * 32):
+        got = driver.rename(tree, "/PRAM", name)
+        assert (got.revised, got.tree) == (0, tree), name
+
+
+def test_a_node_that_is_not_there_is_left_alone(driver: Driver) -> None:
+    """The tree of an older payload has no PRAM: nothing is written."""
+    tree = virt_adt().replace(b"PRAM\0", b"XRAM\0")
+    got = driver.rename(tree, "/PRAM", "pram")
+    assert (got.revised, got.tree) == (0, tree)
+
+
+def test_a_node_is_renamed_once(driver: Driver) -> None:
+    """The node is found by the name it has: after the rename, the old name is nobody's."""
+    tree = pi5_adt()
+    once = driver.rename(tree, "/PRAM", "pram")
+    twice = driver.rename(once.tree, "/PRAM", "pram")
+    assert (twice.revised, twice.tree) == (0, once.tree)
 
 
 def prop_span(tree: bytes, name: str) -> tuple[int, int]:

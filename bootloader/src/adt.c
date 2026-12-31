@@ -124,7 +124,7 @@ static const uint8_t *find(const uint8_t *adt, const char *path, const char *nam
 	return 0;
 }
 
-uint8_t *adt_prop(uint8_t *adt, const char *path, const char *name, int *len)
+const uint8_t *adt_prop_const(const uint8_t *adt, const char *path, const char *name, int *len)
 {
 	int length = 0;
 	const uint8_t *value = find(adt, path, name, &length);
@@ -132,7 +132,12 @@ uint8_t *adt_prop(uint8_t *adt, const char *path, const char *name, int *len)
 	if (value != 0 && len != 0) {
 		*len = length;
 	}
-	return (uint8_t *)value;
+	return value;
+}
+
+uint8_t *adt_prop(uint8_t *adt, const char *path, const char *name, int *len)
+{
+	return (uint8_t *)adt_prop_const(adt, path, name, len);
 }
 
 int adt_has_prop(const uint8_t *adt, const char *path, const char *name, int min_len)
@@ -174,6 +179,46 @@ int adt_put_u64_at(uint8_t *adt, const char *path, const char *name, unsigned in
 int adt_put_u32(uint8_t *adt, const char *path, const char *name, uint32_t value)
 {
 	return put_le(adt, path, name, 0, value, 4u);
+}
+
+/* Length of text. */
+static int text_length(const char *text)
+{
+	int length = 0;
+
+	while (text[length] != '\0') {
+		length++;
+	}
+	return length;
+}
+
+/*
+ * Gives a node another name, in place: the value of its "name" property,
+ * the NUL included, must be as long as the new name, for the tree keeps the
+ * length of every property and nothing moves. The node is looked up by the
+ * name it has, so adt_put_name(adt, "/PRAM", "pram") is done once. Returns 1
+ * when the name was written, 0 when nothing was: no such node, a name that
+ * is not a C string, or one of another length.
+ */
+int adt_put_name(uint8_t *adt, const char *path, const char *name)
+{
+	uint8_t *stored;
+	unsigned int i;
+	int len = 0;
+	int wanted;
+
+	stored = adt_prop(adt, path, "name", &len);
+	if (stored == 0 || len < 1 || stored[len - 1] != '\0') {
+		return 0;
+	}
+	wanted = text_length(name);
+	if (wanted + 1 != len || wanted == 0) {
+		return 0;
+	}
+	for (i = 0; i < (unsigned int)len; i++) {
+		stored[i] = (uint8_t)name[i];
+	}
+	return 1;
 }
 
 /*

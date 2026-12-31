@@ -14,30 +14,52 @@ and the group of System and Data. ``fsck_apfs`` has the last word.
 The lab did all this in five starts of a kernel under QEMU, as root there
 (``scripts/apfs-guest-pass.sh``).
 
+Elsewhere than a Mac, or with ``DTV_INSTALL_PORTABLE=1``, the same two containers are written by
+``tools.installer.apfswrite`` (a port of Project Malum's writer, MIT) into plain files: the same
+volumes, roles and group, the same files, owners and flags; Apple's System volume is copied block by
+block into the new container rather than cloned. What macOS's tools would have made is left as it
+is on a Mac.
+
 SPDX-License-Identifier: MIT
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import plistlib
 import shutil
+import sys
 import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from xml.parsers.expat import ExpatError
 
 from tools.installer import apfs, py39  # noqa: F401 -- py39 before the tools
 from tools.installer.apfs import BLOCK, SF_RESTRICTED, ImageFile
-from tools.installer.common import EXIT_CHECK, InstallError, human, need_free, run, say
+from tools.installer.apfswrite import read
+from tools.installer.apfswrite.write import ContainerWriter, Identity
+from tools.installer.common import (
+    CHUNK,
+    EXIT_CHECK,
+    InstallError,
+    Progress,
+    human,
+    make_room,
+    need_free,
+    run,
+    say,
+)
 from tools.installer.diskimage import Attached
 from tools.installer.filetree import Tree
 from tools.installer.kernel import DiskIdentity
 from tools.installer.media import Media
+from tools.installer.offline import OfflineTree
 
 SYSTEM, DATA, PREBOOT, VM = "Macintosh HD", "Macintosh HD - Data", "Preboot", "VM"
 ISC_VOLUMES = {
@@ -85,9 +107,19 @@ class Choices:
 # ---- iSC ----
 
 
-def make_isc(out: Path) -> None:
+def portable() -> bool:
+    """Whether our own writer makes the containers: elsewhere than a Mac, or when asked to."""
+    return os.environ.get("DTV_INSTALL_PORTABLE") == "1" or sys.platform != "darwin"
+
+
+def make_isc(out: Path, *, identity: Identity | None = None) -> None:
+    """The iSC container in ``out``, by macOS's tools or by ours (``portable()``)."""
     part = out.with_name(out.name + ".part")
     part.unlink(missing_ok=True)
+    if portable():
+        _make_isc_portable(part, identity)
+        part.replace(out)
+        return
     with part.open("wb") as handle:
         handle.truncate(ISC_SIZE)
     first, *others = ISC_VOLUMES
@@ -101,6 +133,67 @@ def make_isc(out: Path) -> None:
             container_file.volume(name=name).set_role(role)
     check_apfs(part)
     part.replace(out)
+
+
+def _make_isc_portable(part: Path, identity: Identity | None) -> None:
+    """The iSC by our writer: three empty volumes with their roles, in a file of 2 GiB."""
+    from tools.installer.apfswrite import isc
+
+    with part.open("w+b") as handle:
+        make_room(handle, isc.SIZE)
+        isc.write(handle, identity=identity or Identity(now=_now()))
+
+
+def _copy_used(source: Path, target: object, size: int) -> int:
+    """Copy the blocks in use of the container in ``source`` to the start of ``target``; returns the
+    first block after them.
+
+    A block that is free stays as it is in ``target``, a hole in a sparse file: on a 64 GB drive
+    that is most of the 14 GB of Apple's image. Only what is used is written, and how much is said.
+    """
+    with source.open("rb") as handle:
+        used = read.allocated(handle, source.stat().st_size)
+    behind = max((end for _, end in used), default=0)
+    if behind > size:
+        raise InstallError("the size is less than that of Apple's System volume")
+    total = sum(end - start for start, end in used)
+    say(f"   Apple's System volume, {human(total)} to copy in {len(used)} runs")
+    progress = Progress("copying the System volume", total)
+    with source.open("rb") as reader:
+        for start, end in used:
+            _copy_range(reader, target, start, end - start)
+            progress.add(end - start)
+    progress.end()
+    return behind // BLOCK
+
+
+def _copy_range(reader: object, target: object, start: int, length: int) -> None:
+    """``length`` bytes of ``reader`` from ``start`` to the same place of ``target``: with the
+    kernel's copy where Python has it (Linux), through memory otherwise."""
+    done = 0
+    if hasattr(os, "copy_file_range"):  # Linux: the two files share the blocks where they can
+        source, out = reader.fileno(), target.fileno()
+        try:
+            while done < length:
+                at = start + done
+                count = os.copy_file_range(source, out, length - done, at, at)
+                if not count:
+                    break
+                done += count
+        except OSError:  # not between these two file systems: what is left is read and written
+            pass
+        if done == length:
+            return
+    start, length = start + done, length - done
+    reader.seek(start)
+    left = length
+    while left:
+        chunk = reader.read(min(CHUNK, left))
+        if not chunk:
+            raise InstallError("the System volume ended before its size")
+        target.seek(start + length - left)
+        target.write(chunk)
+        left -= len(chunk)
 
 
 def _wait_for_container(disk: Attached) -> str:
@@ -136,8 +229,15 @@ def make_macos(
     size: int,
     choices: Choices,
     launchd_list: Path | None = None,
+    identity: Identity | None = None,
+    salt: bytes | None = None,
 ) -> DiskIdentity:
-    """Clone, grow, add, fill, detach, write the owners, check. ``out`` appears when it is right."""
+    """Clone, grow, add, fill, detach, write the owners, check. ``out`` appears when it is right.
+
+    ``identity`` (the UUIDs and the date) and ``salt`` (of the account's password) are for the
+    portable way only, where the same inputs give the same bytes; on a Mac the tools of macOS and
+    the password's own salt make every disk a disk of its own.
+    """
     size -= size % BLOCK
     if size < SMALLEST:
         raise InstallError(f"macOS needs {human(SMALLEST)} at least, not {human(size)}")
@@ -146,6 +246,19 @@ def make_macos(
     need_free(out.parent, 14 * 10**9, "making macOS's volumes")
     part = out.with_name(out.name + ".part")
     part.unlink(missing_ok=True)
+    if portable():
+        disk_identity = _make_macos_portable(
+            kit,
+            media,
+            part,
+            size=size,
+            choices=choices,
+            launchd_list=launchd_list,
+            identity=identity,
+            salt=salt,
+        )
+        part.replace(out)
+        return disk_identity
     say("   Apple's System volume, as a clone")
     run(["cp", "-c", str(media.system), str(part)], what="cloning the System volume")
     part.chmod(0o644)
@@ -174,6 +287,148 @@ def make_macos(
                 launchd_list.unlink(missing_ok=True)
     part.replace(out)
     return disk_identity
+
+
+def _now() -> int:
+    """The date of the files of a volume: given by ``SOURCE_DATE_EPOCH`` when it is set (seconds),
+    else the clock. In nanoseconds, as APFS keeps it."""
+    epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    return (int(epoch) * 10**9) if epoch else time.time_ns()
+
+
+def _make_macos_portable(
+    kit: Path,
+    media: Media,
+    part: Path,
+    *,
+    size: int,
+    choices: Choices,
+    launchd_list: Path | None = None,
+    identity: Identity | None = None,
+    salt: bytes | None = None,
+) -> DiskIdentity:
+    """The container of macOS by our writer, in ``part``: what ``make_macos`` asks of macOS's tools,
+    written directly.
+
+    Apple's System volume is copied into the start of the file, block by block and only the blocks
+    in use, then adopted; Data is filled from Apple's template read through the reader; Preboot
+    from the two cryptexes; VM is empty. ``fsck_apfs -n`` has the last word where there is a Mac.
+    """
+    blocks = size // BLOCK
+    with part.open("w+b") as handle, media.system.open("rb") as source:
+        # the image stays open for the whole making: the adopted volume and the template are read
+        # through it while the container is written
+        old = read.Container(source)
+        make_room(handle, size)
+        behind = _copy_used(media.system, handle, size)
+        system_volume = old.volumes[0]
+        identity = identity or Identity(now=_now())
+        # Data's UUID is the group of System and Data: macOS looks Preboot's folder up by it
+        group = identity.volume(DATA)
+        own = (str(identity.container).upper(), str(identity.volume(SYSTEM)).upper())
+        say("   an identity of its own")
+        writer = ContainerWriter(
+            handle,
+            0,
+            blocks,
+            first_free=behind,
+            xid=old.sb["next_xid"],
+            next_oid=old.sb["next_oid"],
+            identity=identity,
+        )
+        writer.adopt(system_volume, group, volume_id=identity.volume(SYSTEM))
+        with tempfile.TemporaryDirectory(prefix="dpi5-", dir=part.parent) as temporary:
+            folder = Path(temporary)
+            staged_list = folder / "launchd-list.plist" if launchd_list is not None else None
+            _fill_data_portable(kit, old, writer, folder, choices, staged_list, identity, salt)
+            _fill_preboot_portable(media, writer, identity)
+            writer.volume(VM, apfs.ROLE_VM, volume_id=identity.volume(VM))
+            free = writer.finish()
+            say(f"   {human(free * BLOCK)} free of {human(size)}")
+            writer.read_back()
+            if launchd_list is not None:
+                if staged_list is not None and staged_list.is_file():
+                    staged_list.replace(launchd_list)
+                else:
+                    launchd_list.unlink(missing_ok=True)
+    if sys.platform == "darwin":
+        say("   fsck_apfs")
+        check_apfs(part)
+    return DiskIdentity(own[1], str(identity.volume(PREBOOT)).upper(), str(group).upper())
+
+
+def _fill_data_portable(
+    kit: Path,
+    system: read.Container,
+    writer: ContainerWriter,
+    folder: Path,
+    choices: Choices,
+    launchd_list: Path | None,
+    identity: Identity,
+    salt: bytes | None = None,
+) -> None:
+    """Data, as ``_fill_data`` fills it on a Mac: Apple's template read from the image, the files
+    of the kit, the account and the settings."""
+    say("   Data: Apple's template")
+    volume = system.volume(name=SYSTEM)
+    tree = OfflineTree(now=identity.now, progress=_progress("Data"))
+    tree.copy_from((volume, volume.lookup(TEMPLATE)))
+    version = plistlib.loads(_read_file(volume, "System/Library/CoreServices/SystemVersion.plist"))
+    try:
+        picture = _read_file(volume, VOLUME_PICTURE)
+    except FileNotFoundError:
+        picture = None
+    if picture is not None:
+        tree.add_file("/.VolumeIcon.icns", picture)
+        tree.mark("/", "com.apple.FinderInfo", CUSTOM_ICON)
+    if launchd_list is not None:
+        make_launchd_list(Path(), kit, launchd_list, read=lambda guest: _read_file(volume, guest))
+    say("   Data: the files of the kit and the account")
+    add_kit_files(tree, kit)
+    # add_kit_files protects what is below the folder of the Metal bundle, not the folder: on a
+    # Mac it comes from Apple's template with its flag, here from the reader as the image has it,
+    # and verify asks the flag of the folder too whenever the kit has a bundle to put there.
+    if (kit / "guest" / GPU_BUNDLES.lstrip("/")).is_dir():
+        tree.add_folder(GPU_BUNDLES, flags=SF_RESTRICTED)
+    add_account(tree, kit, choices, version, folder, str(identity.volume("generateduid")), salt)
+    add_settings(tree, kit, choices)
+    tree.write(
+        writer, DATA, apfs.ROLE_DATA, volume_id=identity.volume(DATA), group=identity.volume(DATA)
+    )
+
+
+def _fill_preboot_portable(media: Media, writer: ContainerWriter, identity: Identity) -> None:
+    """Preboot, as ``_fill_preboot`` fills it on a Mac: the content of the cryptexes, protected.
+
+    The files are copied, each streamed from its image, not pointed at blocks inside the partition
+    as Project Malum does: that needs the cryptex's blocks marked used in the new container while
+    no extent of Preboot owns all of them, which was not proved sound with ``fsck_apfs`` here.
+    """
+    tree = OfflineTree(now=identity.now, progress=_progress("Preboot"))
+    # macOS names the folder with the Data volume's UUID in upper case, and looks for it so
+    tree.add_folder("/" + str(identity.volume(DATA)).upper())
+    with contextlib.ExitStack() as stack:  # the images stay open until the volume is written
+        for name, image in (("OS", media.system_cryptex), ("App", media.app_cryptex)):
+            if image is None:
+                continue
+            say(f"   Preboot: the cryptex {name}")
+            container = read.Container(stack.enter_context(image.open("rb")))
+            if len(container.volumes) != 1:
+                raise InstallError(f"{image.name}: {len(container.volumes)} volumes, 1 expected")
+            tree.add_folder("/Cryptexes")
+            tree.copy_from(
+                (container.volumes[0], read.ROOT_DIR),
+                to=f"/Cryptexes/{name}",
+                add_flags=SF_RESTRICTED,
+            )
+        tree.write(writer, PREBOOT, apfs.ROLE_PREBOOT, volume_id=identity.volume(PREBOOT))
+
+
+def _read_file(volume: read.Volume, guest: str) -> bytes:
+    """A small file of a volume in an image, read whole through the reader."""
+    from tools.installer.apfswrite import files
+
+    return files.load(volume, volume.lookup(guest)).contents()
 
 
 def give_identity(image: Path) -> tuple[str, str]:
@@ -220,23 +475,35 @@ def _progress(what: str) -> Callable[[int, int], None]:
     return show
 
 
-def make_launchd_list(system: Path, kit: Path, out: Path) -> bool:
+def make_launchd_list(
+    system: Path, kit: Path, out: Path, read: Callable[[str], bytes] | None = None
+) -> bool:
     """Extend Apple's launchd RemovableServices list with the kit's ``services.tsv``.
 
-    Missing file, unexpected form or insufficient room: warns in one line and leaves no file.
+    ``system`` is the System volume mounted (a folder), or ``read`` gives a file of it by its path
+    when the volume is only an image. Missing file, unexpected form or insufficient room: warns in
+    one line and leaves no file.
     """
     from tools import launchdlist
 
     out.unlink(missing_ok=True)
-    apples = system / launchdlist.PATH
-    if not apples.is_file():
+    if read is not None:
+        try:
+            apples = read(launchdlist.PATH)
+        except (OSError, InstallError, ValueError):
+            apples = None
+    else:
+        apples = (
+            (system / launchdlist.PATH).read_bytes()
+            if (system / launchdlist.PATH).is_file()
+            else None
+        )
+    if not apples:
         say(f"   warning: no {launchdlist.PATH} in the restore image; launchd's list is left out")
         return False
     services = kit / "guest" / LIBEXEC.lstrip("/") / "services.tsv"
     try:
-        made = launchdlist.extend(
-            apples.read_bytes(), launchdlist.labels(services.read_text(encoding="utf-8"))
-        )
+        made = launchdlist.extend(apples, launchdlist.labels(services.read_text(encoding="utf-8")))
     except (OSError, ValueError, ExpatError) as error:
         say(f"   warning: launchd's list left out ({error})")
         return False
@@ -278,16 +545,34 @@ def _fill_data(
     return tree.inode_edits()
 
 
+_ABOVE_GUEST = (PurePosixPath("guest"), PurePosixPath("."))
+
+
+def _kit_modes(kit: Path) -> dict[str, int]:
+    """The mode of each file of the kit, as its manifest says it.
+
+    Not what the computer says: Windows has no such bit and calls every file a program, and a kit
+    that Linux unpacked may have lost it. A program without it would not run on the Pi.
+    """
+    listed = json.loads((kit / "MANIFEST.json").read_text(encoding="utf-8"))["files"]
+    return {entry["path"]: int(entry["mode"], 8) for entry in listed}
+
+
 def add_kit_files(tree: Tree, kit: Path) -> None:
     """The programs of ours, at their places; the Metal bundle protected as macOS wants it."""
     root = kit / "guest"
-    for path in sorted(root.rglob("*")):
-        guest = "/" + path.relative_to(root).as_posix()
-        if path.is_dir():
+    modes = _kit_modes(kit)
+    listed = {PurePosixPath(name) for name in modes if name.startswith("guest/")}
+    # What the manifest does not name stays out: a computer leaves files of its own in a folder
+    # (._name of a Mac's copy, Thumbs.db, desktop.ini), and they would be in macOS's Library.
+    for name in sorted(listed.union(*(name.parents for name in listed)) - {*_ABOVE_GUEST}):
+        guest = "/" + name.relative_to("guest").as_posix()
+        path = root / name.relative_to("guest")
+        if name not in listed:
             if guest.startswith((f"{GPU_BUNDLES}/", BOARD_TYPES)):
                 tree.add_folder(guest, flags=SF_RESTRICTED)
             continue
-        mode = 0o755 if os.access(path, os.X_OK) else 0o644
+        mode = modes[name.as_posix()]
         protected = guest.startswith(f"{GPU_BUNDLES}/")
         # the same marks as Apple's own bundles there: the flag, and who may change them
         marks = {"com.apple.rootless": b"KernelExtensionManagement"} if protected else {}
@@ -296,9 +581,20 @@ def add_kit_files(tree: Tree, kit: Path) -> None:
 
 
 def add_account(
-    tree: Tree, kit: Path, choices: Choices, version: Mapping[str, str], folder: Path
+    tree: Tree,
+    kit: Path,
+    choices: Choices,
+    version: Mapping[str, str],
+    folder: Path,
+    generateduid: str = "",
+    salt: bytes | None = None,
 ) -> None:
-    """The user's account, an administrator, by ``tools.rootimage.account``."""
+    """The user's account, an administrator, by ``tools.rootimage.account``.
+
+    ``generateduid`` is the account's generated UUID and ``salt`` the 32 bytes its password is
+    salted with: both made at random when not given, as on a Mac, where every disk is a disk of
+    its own. The portable way can give them, so that the same inputs give the same bytes.
+    """
     from tools.rootimage.account import AccountConfig, AccountError, write_account
 
     config = AccountConfig(
@@ -320,10 +616,11 @@ def add_account(
             config,
             loginwindow_plist=lab / "loginwindow.plist" if choices.autologin else None,
             iterations=60000,
+            salt=salt,
         )
     except AccountError as error:
         raise InstallError(str(error), code=EXIT_CHECK) from None
-    identifier = str(uuid.uuid4()).upper()
+    identifier = generateduid.upper() or str(uuid.uuid4()).upper()
     record = f"/private/var/db/dslocal/nodes/Default/users/{choices.name}.plist"
     for guest, uid, gid, mode in report.entries:
         path = staging / guest.lstrip("/")
@@ -338,7 +635,7 @@ def add_account(
         tree.add_file(guest, content, uid=uid, gid=gid, mode=mode)
     shutil.rmtree(staging)
     group = "/private/var/db/dslocal/nodes/Default/groups/admin.plist"
-    members = plistlib.loads(Path(tree.path(group)).read_bytes())
+    members = plistlib.loads(tree.read(group))
     for key, value in (("users", choices.name), ("groupmembers", identifier)):
         members[key] = [*members.get(key, []), value]
     tree.add_file(group, plistlib.dumps(members, fmt=plistlib.FMT_BINARY), mode=0o600)

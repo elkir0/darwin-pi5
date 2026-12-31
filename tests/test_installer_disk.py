@@ -124,6 +124,11 @@ def test_config_txt_starts_the_chosen_profile(profile: str) -> None:
     text = boot.config_text(TEMPLATE, profile)
     assert boot.chosen_payload(text) == PROFILES[profile].payload
     assert text.count("ramfsfile=") == len(PROFILES)
+    # Each line loads the NVRAM of macOS behind the payload: the payload, a comma, the file.
+    for entry in PROFILES.values():
+        line = f"ramfsfile={entry.payload},{boot.NVRAM}"
+        assert text.count(line) == 1 and len(line) <= boot.LONGEST_LINE
+        assert boot.ramdisk_files(entry.payload) == f"{entry.payload},{boot.NVRAM}"
     assert boot.setting(text, "ramfsaddr") == "0x10000000"
     assert boot.setting(text, "pciex4_reset") == "0"
     assert boot.setting(text, "usb_max_current_enable") == "1"

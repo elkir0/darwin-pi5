@@ -5,6 +5,8 @@
 # ---- how macOS starts: keep ONE of these two lines without the "#" ----
 # payload-strict.bin  strict: Apple's own protections are on, the usual one
 # payload.bin         open: the same, but the system may be changed
+# Each line also loads nvram.bin behind the payload: the settings macOS keeps
+# in NVRAM, which stay from one start to the next. Keep it on the line.
 @RAMFSFILE@
 
 # ---- nothing to change below ----

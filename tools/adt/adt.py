@@ -211,6 +211,23 @@ SYSCFG_PROP = "syscfg-v2-data"
 SYSCFG_MAGIC = 0x53436667
 SYSCFG_HEADER_SIZE = 24
 
+# The panic log of the kernel.  XNU writes it where the "reg" of the node "pram" says, for the
+# bytes of /chosen/embedded-panic-log-size (check_for_panic_log, pexpert/arm/pe_init.c), and
+# clears it at its next start.  With the watchdog of the board (dtvwatchdog) a panic is followed
+# by a restart 15 s later, so the text is lost; the bootloader copies it to RAM the kernel never
+# uses (bootloader/src/paniclog.c), and the driver of the kext shows the copy as a disk macOS's
+# DumpPanic turns into a report (kexts/DtvGraphics/DtvPanicLog.cpp).
+#
+# The tree alone must have no effect.  XNU tests nothing of the two properties: with a "reg" of
+# zero it maps page 0 write-combined and clears a MiB there, under the firmware's own code.  So
+# the node is written under the name PRAM, which XNU never looks up, with a "reg" of zero; the
+# bootloader renames it "pram" and fills the "reg" once it has kept the RAM (2 MiB at
+# 0x7FE00000, bootloader/include/paniclog.h).  /chosen/dtv-panic-log, the address and the size
+# of the copy for the driver, is zero until the bootloader makes one.
+PANIC_LOG_NODE = "PRAM"
+PANIC_LOG_SIZE = 0x100000
+PANIC_LOG_PROP = "dtv-panic-log"
+
 
 def empty_syscfg() -> bytes:
     """A system configuration with no entry: magic, size, room, version, big-endian flag, count."""
@@ -1051,11 +1068,14 @@ def build_adt(
     ``dtv-boot-utc`` and before the optional properties below. The tree is as before
     without it.
 
-    ``/chosen`` carries the NVRAM of the boot: ``nvram-bank-size``, ``nvram-bank-count``,
-    ``nvram-current-bank``, ``nvram-proxy-data`` (one empty CHRP v2 bank of 16 KiB;
-    ``tools/adt/nvram.py``) and ``nvram-total-size``.  iBoot writes them in the tree of
-    every Mac, and XNU's ``IODTNVRAM`` reads four of them and panics without a valid
-    image; see the comment in the body.
+    ``/chosen`` carries the NVRAM of the boot: ``nvram-bank-size``, ``nvram-bank-count`` (2),
+    ``nvram-current-bank``, ``nvram-proxy-data`` (one empty CHRP v2 bank of 16 KiB),
+    ``nvram-total-size`` (32 KiB) and ``dtv-nvram-banks`` (the two banks, 32 KiB: one empty
+    and one blank), all from ``tools/adt/nvram.py``.  iBoot writes the first five in the
+    tree of every Mac, and XNU's ``IODTNVRAM`` reads four of them and panics without a valid
+    image; the sixth is ours, and the driver ``DtvNvram`` starts from it.  The bootloader
+    replaces what they carry with the banks of ``nvram.bin``, the file of the BOOT partition
+    (``bootloader/src/nvram.c``); see the comment in the body.
 
     ``/options`` is one node, right after ``/chosen``, carrying ``boot-args``: the same
     bytes as ``/chosen/boot-args``, NUL included.  iBoot builds the node on every boot,
@@ -1173,20 +1193,30 @@ def build_adt(
     chosen.prop("dram-size", u64(dram_size))
     chosen.prop("boot-args", cmdline)
 
-    # The NVRAM of the boot, next to the boot arguments: iBoot writes these five properties
-    # in the /chosen of every Mac.  With no /options node the kernel never entered
-    # IODTNVRAM; now that it has one, IOPlatformExpertDevice::createNVRAM() starts an
-    # IODTNVRAM of it, and IODTNVRAM::initImageFormat() (iokit/Kernel/IONVRAM.cpp) reads
-    # the size and the image of the banks there and panics "IONVRAMCHRPHandler creation
-    # failed" when they do not make one CHRP bank of that size -- the wall of the boots
-    # m27-g3-06 and m27-g3-07 (docs/open-questions.md, Q172).  IONVRAMCHRPHandler::init()
-    # fails, and the same panic follows, without any of nvram-bank-size, nvram-bank-count
-    # and nvram-current-bank (IODTNVRAMFormatHandler::getNVRAMProperties()), so all three
-    # go in; the image is one empty CHRP v2 bank of 16 KiB (tools/adt/nvram.py).  These are
-    # the keys of Project Malum's packer, which does the same (malum-xlate/nvram.py).
-    # nvram-total-size is no key of XNU's and it is written because iBoot writes it; the
-    # V3 handler's nvram-raw is left out, the V3 handler never being reached with a CHRP
-    # bank.  The kernel looks each of these up by name, so their order in the node is free.
+    # The NVRAM of the boot, next to the boot arguments: iBoot writes the first five
+    # properties in the /chosen of every Mac.  With no /options node the kernel never
+    # entered IODTNVRAM; now that it has one, IOPlatformExpertDevice::createNVRAM() starts an
+    # IODTNVRAM of it, and IODTNVRAM::initImageFormat() (iokit/Kernel/IONVRAM.cpp) reads the
+    # size and the image of the banks there and panics "IONVRAMCHRPHandler creation failed"
+    # when they do not make one CHRP bank of that size -- the wall of the boots m27-g3-06 and
+    # m27-g3-07 (docs/open-questions.md, Q172).  IONVRAMCHRPHandler::init() fails, and the
+    # same panic follows, without any of nvram-bank-size, nvram-bank-count and
+    # nvram-current-bank (IODTNVRAMFormatHandler::getNVRAMProperties()), so all three go in;
+    # the image, nvram-proxy-data, is ONE bank, one empty CHRP v2 bank of 16 KiB, which
+    # init() requires to be of the size of a bank.  These are the keys of Project Malum's
+    # packer, which does the same (malum-xlate/nvram.py).  nvram-total-size is no key of
+    # XNU's and it is written because iBoot writes it; the V3 handler's nvram-raw is left
+    # out, the V3 handler never being reached with a CHRP bank.  The kernel looks each of
+    # these up by name, so their order in the node is free.
+    #
+    # The sixth, dtv-nvram-banks, is ours: both banks, as iBoot keeps them, 32 KiB.  The
+    # bootloader copies here the banks of nvram.bin, the file of the BOOT partition
+    # (bootloader/src/nvram.c), with the newest whole one in nvram-proxy-data and its number
+    # in nvram-current-bank, and the driver DtvNvram serves macOS from this property and
+    # writes a change back to the file.  There are two banks so that the one that is not
+    # current is written first: a power cut while it is written leaves the other (see
+    # tools/adt/nvram.py).  The kernel reads none of this property; without it the driver is
+    # off and NVRAM lasts until the next restart, as before.
     for name, value in chosen_properties():
         chosen.prop(name, value)
     for name, value in CHOSEN_OF_APPLE_KEXTS:
@@ -1223,6 +1253,10 @@ def build_adt(
     if apfs_route:
         chosen.prop(BOOT_MANIFEST_HASH_PROP, bytes(BOOT_MANIFEST_HASH_LEN))
         chosen.prop(SYSCFG_PROP, empty_syscfg())
+    # The panic log (PANIC_LOG_NODE above): the last properties of /chosen.  The loader
+    # names the copy in dtv-panic-log when it has kept a log.
+    chosen.prop("embedded-panic-log-size", u32(PANIC_LOG_SIZE))
+    chosen.prop(PANIC_LOG_PROP, bytes(16))
     memory_map = chosen.child("memory-map")
     if ramdisk is not None:
         base, size = ramdisk
@@ -1247,6 +1281,12 @@ def build_adt(
     # /chosen/boot-args: one command line, copied as it is, its NUL included.
     options = root.child("options")
     options.prop("boot-args", cmdline)
+
+    # The panic log of the kernel: the node XNU will write it in (PANIC_LOG_NODE above), after
+    # /options, which AppleImage4 must find right after /chosen.  Its "reg" is zero until the
+    # bootloader fills it.
+    pram = root.child(PANIC_LOG_NODE)
+    pram.prop("reg", bytes(16))
 
     # /cpus: one node per core of the board, the boot CPU first (CPU_COMPATIBLE).
     cpus = root.child("cpus")

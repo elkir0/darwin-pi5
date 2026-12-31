@@ -1,27 +1,26 @@
-# Next task — darwin-pi5 (2026-12-29, night)
+# Next task — darwin-pi5 (2026-12-30, night)
 
 > ## Where things stand
 >
-> Beta 05 is out (kernel `w124`, prelink `g1-sb92`, module `u103`, strict profile; `m27-ssd-22` to `-25`). After it, in this tree and in no
-> release yet: each disk that the installer makes has an identity of its own (`CHANGELOG.md`, "After Beta 05"). The board is turned off.
+> Beta 06 is ready (kernel `w126`, prelink `g1-sb98`, module `u103`, strict profile; `m27-ssd-26` to `-30`): the settings of the NVRAM, the
+> report of a panic, the right small volumes with two disks, a disk made on Linux.
 >
 > ## Next actions
 >
-> 1. **Beta 06.** The identity of the disks is the reason for it: two disks of Beta 05 or before on one Pi may stop the start. Before it goes
->    out: a kit from the public commit, a new disk in the emulator to `first boot: done`, and **the board started from a disk made by this
->    application**: the last one that did was made by Beta 03's.
-> 2. **Never tried on the board, and somebody's hands are needed:** two disks at once (USB and NVMe), Photo Booth with a camera, a real USB
->    stick, a board of 8 or 16 GB, an NVMe disk, a second monitor, a Mac set to a wrong date in front of the installer.
-> 3. **Known faults:** a restart takes 16 s before the kernel's end and macOS writes a `shutdown_stall` report each time (Q195); a mounted disk
->    image has no icon on the desktop (Q193); a desktop that freezes while the kernel goes on is not started again; shared folders of Windows.
-> 4. **Ideas with a measure behind them:** what the Wi-Fi sends is held by some 145 µs a packet, so send several at a time; after a few failed
+> 1. **Never tried on the board, and somebody's hands are needed:** a disk made by the application of Beta 06, two disks at once (USB and NVMe),
+>    a real USB stick written from Linux, Photo Booth with a camera, a board of 8 or 16 GB, an NVMe disk, a second monitor.
+> 2. **Windows:** `tools/installer/hosts/windows.py` never ran on a real one. The kit has the library of LZFSE for x86-64 only.
+> 3. **Any change of what the board starts from is tried with power cuts on the board** (`m27-ssd-28`): the emulator cannot show what an SSD
+>    loses.
+> 4. **Known faults:** a restart takes 16 s before the kernel's end and macOS writes a `shutdown_stall` report each time (Q195); a mounted disk
+>    image has no icon on the desktop (Q193); a desktop that freezes while the kernel goes on is not started again; shared folders of Windows;
+>    `DtvNvram` says at each save which names it does not keep.
+> 5. **Ideas with a measure behind them:** what the Wi-Fi sends is held by some 145 µs a packet, so send several at a time; after a few failed
 >    starts go back to the start files of before (the firmware's `tryboot`), for a payload that stops early is mended on a Mac only today.
-> 5. **The bench:** `tools/bench/soak/soak.sh` counts the connections to the relay, which a board on Wi-Fi does not use, so every site is
->    `site-fail`: count Safari's own. The restarts are to be judged from the order to stop on, not from the next start on: Q198 escaped us
->    that way. The emulator's virtio driver sees one disk only: a second one goes on `--nvme-disk`.
-> 6. **The installer:** a command that updates a disk without erasing it; then Windows and Linux.
-> 7. **The neighbours**, read until the evening of 2026-12-29. Not looked into yet, at Project Malum: HDR films (#88), the view of a film's
->    texture (#93), the other drives shown only once the startup drive is mounted (#100).
+> 6. **The bench:** `tools/bench/soak/soak.sh` counts the connections to the relay, which a board on Wi-Fi does not use, so every site is
+>    `site-fail`: count Safari's own. The restarts are to be judged from the order to stop on, not from the next start on.
+> 7. **The installer:** a command that updates a disk without erasing it; a window for Linux and Windows.
+> 8. **The neighbours**, read until the afternoon of 2026-12-30: `docs/neighbours-watch.md`.
 >
 > ## The list of 2026-12-27, for the record (`ROADMAP.md`, `HIL_JOURNAL.md`)
 >

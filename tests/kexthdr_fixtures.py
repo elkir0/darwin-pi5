@@ -515,24 +515,61 @@ def scene(
     para_slots: Sequence[str] = PARA_SLOTS,
     metaclass: Mapping[str, Sequence[int]] | None = None,
     private_kernel_symbols: Sequence[str] = ("__ZN9IOServiceD1Ev",),
+    kernel_class: str | None = None,
+    kernel_class_slots: Sequence[str] | None = None,
+    kernel_class_unnamed: Sequence[int] = (),
 ) -> Scene:
     """Build the default collection and kernel, with any slot list or constructor replaced.
 
     A slot name of ``root_slots`` that starts with :data:`UNNAMED` is a kernel-entry function
     without a symbol.  ``metaclass`` replaces a class's ``MetaClass`` constructor words.  Our
     kernel defines every root function, those of ``private_kernel_symbols`` as non-external.
+
+    ``kernel_class`` makes one chain class a class of the kernel, as ``IONVRAMController`` is
+    and the classes of the kexts are not: its vtable is in the kernel entry of the collection,
+    and in our kernel too.  ``kernel_class_slots`` are its slots as our kernel has them (the
+    scene's list for the class when not given); the slots ``kernel_class_unnamed`` number are
+    placed in the kernel entry without a symbol, which does not export them.
     """
     words: dict[str, Sequence[int]] = {name: metaclass_words(size) for name, size in SIZES.items()}
     words.update(metaclass or {})
+    slots = {"Mfb": mfb_slots, "Legacy": legacy_slots, "Para": para_slots}
+    if kernel_class is not None and kernel_class not in slots:
+        raise ValueError(f"{kernel_class} is not a class of the scene")
+    # What the kernel entry of the collection shows: the class as the scene has it, with the
+    # slots it does not export marked UNNAMED.  What our kernel holds: kernel_class_slots.
+    entry_slots = (
+        {
+            kernel_class: [
+                UNNAMED + slot if index in kernel_class_unnamed else slot
+                for index, slot in enumerate(slots[kernel_class])
+            ]
+        }
+        if kernel_class is not None
+        else {}
+    )
+    in_kernel = (
+        {
+            kernel_class: list(
+                slots[kernel_class] if kernel_class_slots is None else kernel_class_slots
+            )
+        }
+        if kernel_class is not None
+        else {}
+    )
     root_functions = list(dict.fromkeys([*ROOT_SLOTS, *root_slots, DISPATCH, PURE]))
+    # The functions of the kernel class are placed in the kernel entry: those it does not
+    # export under a name that carries no symbol (UNNAMED), as the root's are.
+    class_functions = list(dict.fromkeys(name for names in entry_slots.values() for name in names))
     kernel_entry = EntrySpec(
         identifier="com.apple.kernel",
         kernel=True,
         functions=[
             *((name, [RET]) for name in root_functions),
+            *((name, [RET]) for name in class_functions),
             (metaclass_symbol("IOService"), words["IOService"]),
         ],
-        vtables=[("IOService", root_slots)],
+        vtables=[("IOService", root_slots), *entry_slots.items()],
     )
     family = functions_owned(
         [*mfb_slots, *legacy_slots, *para_slots],
@@ -545,7 +582,12 @@ def scene(
             (metaclass_symbol("Mfb"), words["Mfb"]),
             (metaclass_symbol("Legacy"), words["Legacy"]),
         ],
-        vtables=[("Mfb", mfb_slots), ("Legacy", legacy_slots)],
+        # The vtable of a class is in one entry only: the kernel's, when it is a kernel class.
+        vtables=[
+            (name, names)
+            for name, names in (("Mfb", mfb_slots), ("Legacy", legacy_slots))
+            if name not in in_kernel
+        ],
     )
     para_entry = EntrySpec(
         identifier="com.example.para",
@@ -556,20 +598,21 @@ def scene(
         vtables=[("Para", para_slots)],
     )
     kernel_slots = list(kernel_root_slots if kernel_root_slots is not None else ROOT_SLOTS)
-    kernel_functions = list(dict.fromkeys([*ROOT_SLOTS, *kernel_slots, DISPATCH, PURE]))
+    kernel_functions = list(
+        dict.fromkeys(
+            [*ROOT_SLOTS, *kernel_slots, DISPATCH, PURE, *in_kernel.get(kernel_class, ())]
+        )
+    )
+    if any(name.startswith(UNNAMED) for names in in_kernel.values() for name in names):
+        raise ValueError("our kernel names every function of its classes: no UNNAMED slot there")
     kernel = plain_kernel(
         [(name, name not in private_kernel_symbols) for name in kernel_functions],
-        [("IOService", kernel_slots)],
+        [("IOService", kernel_slots), *in_kernel.items()],
     )
     return Scene(
         collection=collection([kernel_entry, family_entry, para_entry]),
         kernel=kernel,
-        slots={
-            "IOService": tuple(root_slots),
-            "Mfb": tuple(mfb_slots),
-            "Legacy": tuple(legacy_slots),
-            "Para": tuple(para_slots),
-        },
+        slots={"IOService": tuple(root_slots), **{name: tuple(v) for name, v in slots.items()}},
     )
 
 

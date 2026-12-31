@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
-from tools.kexthdr.errors import ChainError, DemangleError, RootAbiError
+from tools.kexthdr.errors import ChainError, DemangleError, RootAbiError, VtableError
 from tools.kexthdr.symbols import (
     IDENTIFIER,
     Demangler,
@@ -142,6 +142,49 @@ def check_root_abi(collection: Vtable, kernel: Vtable) -> tuple[Vtable, RootChec
     return Vtable(collection.class_name, collection.address, tuple(merged)), check
 
 
+def kernel_vtable_of(kernel: MachO, class_name: str) -> Vtable | None:
+    """``class_name``'s vtable in our unstripped kernel, or ``None`` when the kernel has no such
+    class: the classes of the kexts are not in it."""
+    try:
+        return kernel_vtable(kernel, class_name)
+    except VtableError:
+        return None
+
+
+def name_from_kernel(collection: Vtable, kernel: Vtable) -> tuple[Vtable, list[dict[str, Any]]]:
+    """``(the collection's table with its unnamed slots named by our kernel's, those slots)``.
+
+    A class of the kernel itself (``IONVRAMController``, not a class of a kext) overrides
+    methods of its parent that the kernel entry of the collection does not export: their slots
+    have a target and no name, as the root's destructor has.  Our unstripped kernel names them.
+    A name is taken only where the two tables have as many slots and agree, name for name, on
+    every slot the collection names; our kernel's name is then kept for an unnamed slot, and
+    listed.  Any other difference raises :class:`ChainError`: the tables are not one class's.
+    """
+    who = collection.class_name
+    if len(kernel) != len(collection):
+        raise ChainError(
+            f"{who}'s vtable in our kernel has {len(kernel)} slots, the collection's "
+            f"{len(collection)}"
+        )
+    named: list[dict[str, Any]] = []
+    merged: list[Slot] = []
+    for theirs, ours in zip(collection.slots, kernel.slots, strict=True):
+        if set(ours.names) & set(theirs.names):
+            merged.append(theirs)
+        elif not ours.names:
+            raise ChainError(f"slot {theirs.index} of {who} ({theirs.label()}) has no symbol")
+        elif theirs.names:
+            raise ChainError(
+                f"slot {theirs.index} of {who}: our kernel {ours.label()}, the collection "
+                f"{theirs.label()}"
+            )
+        else:
+            named.append({"slot": theirs.index, "kernel_symbol": ours.symbol or ours.names[0]})
+            merged.append(Slot(index=theirs.index, target=theirs.target, names=ours.names))
+    return Vtable(who, collection.address, tuple(merged)), named
+
+
 def rebound_symbol(ours: Slot, theirs: Slot) -> tuple[str, str] | None:
     """``(reserved method, child's symbol)`` when the collection rebinds a padding slot.
 
@@ -241,6 +284,7 @@ class ChainClass:
     size_symbol: str
     root_overrides: list[dict[str, Any]] = field(default_factory=list)
     rebound: list[dict[str, Any]] = field(default_factory=list)
+    kernel_named: list[dict[str, Any]] = field(default_factory=list)
     declarations: int = 0
 
     def own_slots(self, root_length: int) -> list[int]:
@@ -461,6 +505,14 @@ def generate(
     kernel_root = kernel_vtable(kernel, root_name, kernel_path)
     root, root_check = check_root_abi(collection.vtable(root_name), kernel_root)
     vtables = [collection.vtable(name) for name in chain[1:]]
+    # A class of the kernel has its vtable in our kernel too: a slot its kernel entry does not
+    # name is named by our kernel (name_from_kernel).  A class of a kext is in the kernel's
+    # no more than its parent, and is read in the collection alone.
+    kernel_named: dict[str, list[dict[str, Any]]] = {}
+    for index, name in enumerate(chain[1:]):
+        in_kernel = kernel_vtable_of(kernel, name)
+        if in_kernel is not None and name != chain[0]:
+            vtables[index], kernel_named[name] = name_from_kernel(vtables[index], in_kernel)
     source = collection.vtable(pure_names_from) if pure_names_from else None
     explicit = dict(pure_name_symbols or {})
     every = [root, *vtables, *([source] if source else [])]
@@ -490,6 +542,7 @@ def generate(
                 size=size,
                 size_symbol=size_symbol,
                 rebound=rebound[chain[position]],
+                kernel_named=kernel_named.get(chain[position], []),
             )
         )
     pure_left = set(last.pure_slots())
@@ -576,9 +629,16 @@ def generate(
                 "size_symbol": item.size_symbol,
                 "root_overrides": item.root_overrides,
                 "rebound_padding_slots": item.rebound,
+                "kernel_named_slots": item.kernel_named,
                 "declarations": item.declarations,
             }
         )
+        for note in item.kernel_named:
+            symbol = note["kernel_symbol"]
+            summary.append(
+                f"  slot {note['slot']}: unnamed in the collection's kernel entry, named "
+                f"{demangled.get(symbol, symbol)} in our kernel"
+            )
         summary.append(
             f"{item.name}: vtable {item.vtable.address:#x}, {len(item.vtable)} slots "
             f"(new from {len(previous)}, own from {own[0] if own else '-'}), {len(pure)} pure, "
@@ -657,6 +717,8 @@ __all__ = [
     "check_prefix",
     "check_root_abi",
     "generate",
+    "kernel_vtable_of",
+    "name_from_kernel",
     "pure_name",
     "pure_name_from_symbol",
     "slot_name",

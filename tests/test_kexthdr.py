@@ -36,7 +36,7 @@ from tests.kexthdr_fixtures import (
 )
 from tools.kexthdr.__main__ import main
 from tools.kexthdr.errors import ChainError, DemangleError, KextError, MetaClassError, RootAbiError
-from tools.kexthdr.generate import Generation, generate
+from tools.kexthdr.generate import Generation, generate, name_from_kernel
 from tools.kexthdr.kext import KextBundle, compare
 from tools.kexthdr.symbols import (
     Demangler,
@@ -330,6 +330,116 @@ def test_child_slot_naming_another_class_is_refused() -> None:
 def test_child_vtable_shorter_than_its_parent_is_refused() -> None:
     with pytest.raises(ChainError, match="fewer than its parent"):
         build(legacy_slots=LEGACY_SLOTS[:10], pure_names_from=None)
+
+
+# --- a class of the kernel -----------------------------------------------------------------
+
+
+def test_an_unnamed_slot_of_a_kernel_class_is_named_by_our_kernel() -> None:
+    """A class of the kernel overrides methods its kernel entry does not export: the slot has
+    a target and no name, as the root's destructor has.  Our kernel names it, and the header
+    binds the slot to that function: the class's own override, not its parent's."""
+    result, collection = build(kernel_class="Legacy", kernel_class_unnamed=[2, 3])
+    legacy = collection.vtable("Legacy")
+    assert legacy.slots[2].label().startswith("<unnamed")
+    assert legacy.slots[3].label().startswith("<unnamed")
+    assert result.report["classes"][-1]["kernel_named_slots"] == [
+        {"slot": 2, "kernel_symbol": "__ZNK6Legacy12getMetaClassEv"},
+        {"slot": 3, "kernel_symbol": "__ZN6Legacy5startEP9IOService"},
+    ]
+    # The root's own rule is not concerned: its slot is named in this scene.
+    assert result.report["root"]["abi_check"]["accepted_unnamed"] == []
+    # start() is a root override, declared with the root's signature; getMetaClass() is
+    # declared by OSDeclareAbstractStructors, as for every class.
+    assert "virtual decltype(static_cast<IOService *>(nullptr)->start(" in result.header
+    assert any("named Legacy::start(IOService*) in our kernel" in line for line in result.summary)
+
+
+def test_a_kernel_class_whose_tables_agree_names_nothing() -> None:
+    result, _ = build(kernel_class="Legacy")
+    assert result.report["classes"][-1]["kernel_named_slots"] == []
+    plain, _ = build()
+    assert plain.header == result.header  # read as the same class of a kext would be
+
+
+def test_a_function_of_a_kernel_class_its_entry_does_not_export_is_named_too() -> None:
+    """The class's own method, unexported by its entry (IONVRAMController's sync() could be):
+    our kernel names it as well, and says so."""
+    result, _ = build(kernel_class="Legacy", kernel_class_unnamed=[12])
+    assert result.report["classes"][-1]["kernel_named_slots"] == [
+        {"slot": 12, "kernel_symbol": "__ZN6Legacy9new_firstEv"}
+    ]
+    assert "// slot 12: Legacy::new_first()" in result.header
+
+
+def test_a_kernel_class_our_kernel_names_differently_is_refused() -> None:
+    ours = list(LEGACY_SLOTS)
+    ours[4] = "__ZN6Legacy4stopEP9IOService"  # another method of the class at that slot
+    with pytest.raises(
+        ChainError, match=r"slot 4 of Legacy: our kernel .*4stop.*, the collection .*4stop"
+    ):
+        build(kernel_class="Legacy", kernel_class_slots=ours)
+
+
+def test_a_kernel_class_of_another_length_in_our_kernel_is_refused() -> None:
+    with pytest.raises(
+        ChainError, match="Legacy's vtable in our kernel has 10 slots, the collection's 15"
+    ):
+        build(kernel_class="Legacy", kernel_class_slots=LEGACY_SLOTS[:10])
+
+
+def test_a_slot_unnamed_in_both_is_refused() -> None:
+    """The rule needs a name: a slot that neither the collection's entry nor our kernel names
+    is refused, as it always was.  (Our kernel names every function of its classes, so the
+    scene cannot show it: the tables are built by hand.)"""
+    from tools.kexthdr.vtable import Slot, Vtable
+
+    def table(names: tuple[str, ...]) -> Vtable:
+        slots = tuple(
+            Slot(index=index, target=0x1000 + 8 * index, names=(name,) if name else ())
+            for index, name in enumerate(names)
+        )
+        return Vtable(class_name="Legacy", address=0x4000, slots=slots)
+
+    in_the_collection = table(("__ZN6LegacyD1Ev", "__ZN6LegacyD0Ev", ""))
+    in_our_kernel = table(("__ZN6LegacyD1Ev", "__ZN6LegacyD0Ev", ""))
+    with pytest.raises(ChainError, match="slot 2 of Legacy .* has no symbol"):
+        name_from_kernel(in_the_collection, in_our_kernel)
+
+
+def test_name_from_kernel_takes_a_name_only_where_the_tables_agree() -> None:
+    from tools.kexthdr.vtable import Slot, Vtable
+
+    def table(names: tuple[str | None, ...]) -> Vtable:
+        slots = tuple(
+            Slot(index=index, target=0x1000 + 8 * index, names=(name,) if name else ())
+            for index, name in enumerate(names)
+        )
+        return Vtable(class_name="Legacy", address=0x4000, slots=slots)
+
+    merged, named = name_from_kernel(
+        table(("__ZN6LegacyD1Ev", None, None, "__ZNK15OSMetaClassBase9isEqualToEPKS_")),
+        table(
+            (
+                "__ZN6LegacyD1Ev",
+                "__ZNK6Legacy12getMetaClassEv",
+                "__ZN6Legacy5startEP9IOService",
+                "__ZNK15OSMetaClassBase9isEqualToEPKS_",
+            )
+        ),
+    )
+    assert [slot.label() for slot in merged.slots] == [
+        "__ZN6LegacyD1Ev",
+        "__ZNK6Legacy12getMetaClassEv",
+        "__ZN6Legacy5startEP9IOService",
+        "__ZNK15OSMetaClassBase9isEqualToEPKS_",
+    ]
+    assert named == [
+        {"slot": 1, "kernel_symbol": "__ZNK6Legacy12getMetaClassEv"},
+        {"slot": 2, "kernel_symbol": "__ZN6Legacy5startEP9IOService"},
+    ]
+    # The collection's table is not changed: the names are in the merged one.
+    assert merged.address == 0x4000 and merged.slots[1].target == 0x1008
 
 
 # --- check ---------------------------------------------------------------------------------

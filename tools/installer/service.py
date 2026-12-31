@@ -191,7 +191,7 @@ class Tools:
     manifest: Callable[[Path], Mapping[str, object]] = image.read_manifest
     diskutil: drives.Diskutil = drives.diskutil
     unmount: Callable[..., None] = drives.unmount
-    eject: Callable[[str], None] = drives.eject
+    eject: Callable[[str], object] = drives.eject
     # the opener takes what runs just before macOS asks for the password
     opener: Callable[[Callable[[], None]], drives.Opener] = drives.Authopen
     make: Callable[[image.Request], Path] = image.make

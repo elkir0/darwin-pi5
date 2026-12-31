@@ -2,6 +2,7 @@
 #include "boot.h"
 #include "fdt.h"
 #include "mmu.h"
+#include "nvram.h"
 #include "payload.h"
 #include "pl011.h"
 
@@ -72,6 +73,7 @@ void loader_main(uint64_t dtb)
 	struct payload_info info;
 	struct fdt fdt;
 	struct fdt_region initrd;
+	int nvram_state = NVRAM_NONE;
 	const void *payload = (const void *)(uintptr_t)PAYLOAD_ADDR;
 	uint64_t region_size = PAYLOAD_MAX_SIZE;
 	uint64_t crc_ticks = 0u;
@@ -193,6 +195,19 @@ void loader_main(uint64_t dtb)
 			pl011_puts(PL011_BASE, "+");
 			pl011_put_hex(PL011_BASE, (uintptr_t)initrd.size);
 			pl011_puts(PL011_BASE, "\n");
+			/* The file that keeps the NVRAM of macOS, nvram.bin, is the last 32 KiB
+			 * of the region when the firmware loaded it behind the payload
+			 * (ramfsfile=payload.bin,nvram.bin).  It is taken off the region and
+			 * copied into the loader's own memory here, before the MMU is turned on
+			 * and before anything looks at what follows the payload: a region that
+			 * ends with the file is otherwise one with a "root" behind the payload
+			 * (fdt_initrd_root), and the LZ4 path unpacks over that ground.  The
+			 * copy is what the banks are read from when the ADT is built (boot.c).
+			 * Nothing of this moves the payload: the region only gets shorter. */
+			nvram_state = nvram_load(initrd.start, &initrd.size, &nvram);
+			if (nvram_state != NVRAM_NONE) {
+				region_size = initrd.size;
+			}
 		} else {
 			fdt_initrd_report(&fdt);
 		}
@@ -201,6 +216,8 @@ void loader_main(uint64_t dtb)
 		pl011_put_hex(PL011_BASE, (uintptr_t)dtb);
 		pl011_puts(PL011_BASE, "\n");
 	}
+	/* One line whether or not the firmware loaded a ramdisk. */
+	nvram_report(PL011_BASE, nvram_state, &nvram);
 
 	/* Enable EL1 MMU and caches now that /memory and reservations are known. */
 	if (mmu_enable(fdt_ok ? &fdt : 0, dtb, have_initrd ? &initrd : 0)) {
@@ -224,6 +241,12 @@ void loader_main(uint64_t dtb)
 		if (!payload_lz4_validate(payload, region_size, PAYLOAD_MAX_SIZE, &err,
 					  &crc_ticks)) {
 			load_fail(err);
+		}
+		/* The file of the NVRAM is off the region: the padding of the firmware goes
+		 * too, or what is left of a file that no bank tells any more: less than a root,
+		 * it would pass for one here (nvram.c). */
+		if (have_initrd) {
+			(void)nvram_trim(&initrd.size, container->total_size);
 		}
 		if (have_initrd && fdt_initrd_root(&initrd, container->total_size, &dummy_root)) {
 			load_fail("root image behind a compressed payload is not supported");
@@ -262,6 +285,11 @@ void loader_main(uint64_t dtb)
 	if (payload_validate_timed(payload, PAYLOAD_MAX_SIZE, &info, &raw_crc_ticks)) {
 		print_duration_ms("crc:     ", crc_ticks + raw_crc_ticks, cntfrq);
 		payload_print(&info);
+		/* The file of the NVRAM is off the region; what is left between the payload
+		 * and the end of it, less than a root, is the firmware's padding (nvram.c). */
+		if (have_initrd) {
+			(void)nvram_trim(&initrd.size, info.header->total_size);
+		}
 		boot_handoff(fdt_ok ? &fdt : 0, dtb, &info, have_initrd ? &initrd : 0);
 	} else if (unpacked_lz4) {
 		load_fail("unpacked payload is invalid");

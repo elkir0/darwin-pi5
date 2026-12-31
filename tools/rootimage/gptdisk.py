@@ -327,13 +327,28 @@ def plan_layout(
     )
 
 
+def _pread(fd: int, size: int, offset: int) -> bytes:
+    """``os.pread``, which Windows has not: there the place of the descriptor is moved."""
+    if hasattr(os, "pread"):
+        return os.pread(fd, size, offset)
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.read(fd, size)
+
+
+def _pwrite(fd: int, data: memoryview, offset: int) -> int:
+    if hasattr(os, "pwrite"):
+        return os.pwrite(fd, data, offset)
+    os.lseek(fd, offset, os.SEEK_SET)
+    return os.write(fd, data)
+
+
 def _pread_exact(fd: int, size: int, offset: int) -> bytes:
     """Read exactly ``size`` bytes from ``fd`` at ``offset``, handling short reads."""
     chunks: list[bytes] = []
     remaining = size
     pos = offset
     while remaining > 0:
-        data = os.pread(fd, remaining, pos)
+        data = _pread(fd, remaining, pos)
         if not data:
             raise GptDiskError(
                 f"unexpected end of file reading {size} bytes at offset {offset} "
@@ -351,7 +366,7 @@ def _pwrite_all(fd: int, data: bytes, offset: int) -> None:
     written = 0
     total = len(data)
     while written < total:
-        n = os.pwrite(fd, view[written:], offset + written)
+        n = _pwrite(fd, view[written:], offset + written)
         if n <= 0:
             raise OSError(errno.EIO, f"short write at offset {offset + written}")
         written += n

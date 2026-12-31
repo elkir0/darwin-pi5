@@ -20,6 +20,7 @@
  *   loader_fdt_host <tree.dtb> framebuffer <log> <ram-end> [<base> <window> <image-end>]
  *   loader_fdt_host <tree.dtb> fb-tree <ram-end> [<base> <window> <image-end>]
  *   loader_fdt_host - fb-placed <base> <width> <height> <stride> <ram-end> [<start> <size>...]
+ *   loader_fdt_host <tree.dtb> paniclog-ram
  *
  * log reads /chosen/log (fdt_bootloader_log); fb-log reads the framebuffer in
  * a log (fdt_fb_from_log) and prints what the loader would print; framebuffer
@@ -28,6 +29,9 @@
  * (fdt_fb_from_tree), placed as the loader places it; fb-placed is
  * fdt_framebuffer_placed alone. Each prints its result (-1 refused, 0 none,
  * 1 handed over) and the "fb:" line.
+ *
+ * paniclog-ram is fdt_paniclog_ram on the two MiB the loader keeps for the panic
+ * log: "paniclog ram: 1", or "paniclog ram: 0: <why>".
  *
  * withheld computes the window of the upper bank and the ranges the kernel
  * withholds (fdt_withheld), prints the end and the status, then the lines
@@ -325,6 +329,20 @@ static void report_withheld(const struct fdt *fdt, char **args)
 	fdt_withheld_report(&withheld);
 }
 
+/* Whether the two MiB of the panic log are RAM the firmware reserved nothing of. */
+static void report_paniclog_ram(const struct fdt *fdt)
+{
+	const char *refusal = "";
+
+	if (fdt_paniclog_ram(fdt, 0x7FE00000u, 0x200000u, &refusal)) {
+		pl011_puts(0, "paniclog ram: 1\n");
+	} else {
+		pl011_puts(0, "paniclog ram: 0: ");
+		pl011_puts(0, refusal);
+		pl011_puts(0, "\n");
+	}
+}
+
 int main(int argc, char **argv)
 {
 	struct fdt_region region;
@@ -404,6 +422,8 @@ int main(int argc, char **argv)
 		}
 	} else if (argc >= 8 && string_is(argv[2], "fb-placed")) {
 		report_placed(argv + 3);
+	} else if (argc == 3 && string_is(argv[2], "paniclog-ram")) {
+		report_paniclog_ram(ok ? &fdt : 0);
 	} else {
 		return 2;
 	}

@@ -118,6 +118,16 @@ int mmu_enable(const struct fdt *fdt, uint64_t dtb, const struct fdt_region *ini
 void mmu_record_dirty(uint64_t start, uint64_t size);
 
 /*
+ * Cleans and invalidates to PoC a range of RAM that was written by somebody
+ * else (the firmware, the kernel of the start before) and is about to be read
+ * with the caches on: as mmu_enable() does for the tree and the payload. A
+ * line another master left dirty reaches memory, a stale clean line of this
+ * core is dropped. Pages mapped Device are left alone. Nothing when the MMU
+ * is off.
+ */
+void mmu_invalidate(uint64_t start, uint64_t size);
+
+/*
  * Cleans and invalidates all kernel-visible and loader-written ranges to PoC,
  * disables MMU/caches, restores SCTLR/TCR/MAIR/TTBR0, invalidates I-cache and
  * EL1 TLBs, and jumps to entry_pa with x0 = args_pa.

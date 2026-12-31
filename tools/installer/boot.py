@@ -1,5 +1,11 @@
 """The BOOT partition: what the firmware of the Pi 5 reads, and the record of what the disk is.
 
+``nvram.bin`` is the NVRAM of macOS on the disk (``tools/adt/nvram.py``): the firmware loads it
+behind the payload (``ramfsfile=payload-strict.bin,nvram.bin``), the loader hands its banks to
+the kernel (``bootloader/src/nvram.c``) and the driver ``DtvNvram`` writes the changes of macOS
+back into it.  So macOS writes that file, as the owner may edit ``config.txt``: the record keeps
+a digest of what was written, and a change to either is no damage to the disk.
+
 SPDX-License-Identifier: MIT
 """
 
@@ -11,6 +17,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
+from tools.adt.nvram import NVRAM_FILE_SIZE, nvram_file
 from tools.installer import py39  # noqa: F401 -- before the tools
 from tools.installer.common import EXIT_CHECK, InstallError, sha256_file
 from tools.installer.kernel import PROFILES, DiskIdentity
@@ -22,6 +29,7 @@ CONFIG, LOADER, DEVICE_TREE, RECORD = (
     "bcm2712-rpi-5-b.dtb",
     "install.json",
 )
+NVRAM = "nvram.bin"  # the NVRAM of macOS, loaded by the firmware behind the payload
 RECORD_FORMAT = 1
 FIRMWARE_CEILING = 0x2EFEC200  # the firmware's own device tree (docs/facts.md)
 RAM_CEILING = 0x3F400000  # the framebuffer begins there
@@ -29,6 +37,14 @@ RAM_CEILING = 0x3F400000  # the framebuffer begins there
 # first disk lost ramfsaddr so, and started no kernel (docs/facts.md, "A long line of config.txt").
 LONGEST_LINE = 80
 CHOICE = re.compile(r"^(#?)ramfsfile=(\S+)$", re.M)
+# The files whose change is no damage, although the record holds a digest of them: the owner
+# may choose another way to start in config.txt, and macOS writes nvram.bin as it runs.
+OWNED_BY_THE_DISK = frozenset({CONFIG, NVRAM})
+
+
+def ramdisk_files(payload: str) -> str:
+    """What a ``ramfsfile`` line names: the payload, then the NVRAM behind it."""
+    return f"{payload},{NVRAM}"
 
 
 def config_text(template: str, profile: str) -> str:
@@ -36,7 +52,7 @@ def config_text(template: str, profile: str) -> str:
     if profile not in PROFILES:
         raise InstallError(f"no profile is called {profile!r} ({', '.join(PROFILES)})")
     lines = [
-        ("" if entry.name == profile else "#") + f"ramfsfile={entry.payload}"
+        ("" if entry.name == profile else "#") + f"ramfsfile={ramdisk_files(entry.payload)}"
         for entry in PROFILES.values()
     ]
     if template.count("@RAMFSFILE@") != 1:
@@ -49,8 +65,11 @@ def config_text(template: str, profile: str) -> str:
 
 
 def chosen_payload(config: str) -> str:
-    """The payload that a ``config.txt`` names: one line, not two."""
-    chosen = [name for mark, name in CHOICE.findall(config) if not mark]
+    """The payload that a ``config.txt`` names: one line, not two.
+
+    Each line names the NVRAM file behind the payload; only the payload is answered.
+    """
+    chosen = [name.split(",")[0] for mark, name in CHOICE.findall(config) if not mark]
     if len(chosen) != 1:
         raise InstallError(
             f"config.txt names {len(chosen)} payloads: exactly one line ramfsfile= must have no #",
@@ -82,6 +101,8 @@ def boot_files(
         "README.txt": folder / "README.txt",
         # macOS and Spotlight leave the partition alone when somebody looks into it on a Mac
         ".metadata_never_index": b"",
+        # the NVRAM of macOS as a new disk starts: one empty bank and one that was never written
+        NVRAM: nvram_file(),
     }
     for name, path in payloads.items():
         files[PROFILES[name].payload] = path
@@ -116,7 +137,8 @@ def check_payload(content: bytes, config: str, name: str) -> DiskIdentity:
     place = int(setting(config, "ramfsaddr") or "0", 0)
     if kernel_end + 0x10000 > place:
         problems.append(f"the kernel ends at {kernel_end:#x}, over the payload at {place:#x}")
-    if place + len(content) > FIRMWARE_CEILING:
+    # The file of the NVRAM is loaded right behind the payload, in the same ramdisk.
+    if place + len(content) + NVRAM_FILE_SIZE > FIRMWARE_CEILING:
         problems.append(f"the payload ends above the firmware's limit, {FIRMWARE_CEILING:#x}")
     if kernel_end > RAM_CEILING:
         problems.append("the kernel ends in the framebuffer")

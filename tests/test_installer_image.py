@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import plistlib
@@ -22,8 +23,9 @@ from tests.test_launchdlist import fake_rootless_plist
 from tests.test_payload import make_macho
 from tools import launchdlist
 from tools.adt.adt import blob_value
-from tools.installer import apfs, boot, cli, image, kernel, media, rootfs, verify
-from tools.installer.common import InstallError
+from tools.adt.nvram import NVRAM_FILE_SIZE, empty_bank, nvram_file
+from tools.installer import apfs, boot, cli, fat32, gpt, image, kernel, media, rootfs, verify
+from tools.installer.common import InstallError, human
 from tools.installer.kernel import DiskIdentity
 from tools.payload.payload import parse_payload
 
@@ -175,6 +177,228 @@ def test_a_download_goes_on_where_it_stopped(tmp_path: Path) -> None:
     assert [path.name for path in folder.iterdir()] == [media.IPSW_NAME]
 
 
+# ---- the download without curl: urllib, ranges, retries, a .part that goes on ----
+
+
+class FakeServer:
+    """``urlopen`` for one file. ``cuts``: how many bytes each answer gives before the connection
+    breaks, then the answers are whole; ``short``: the answer ends there for good;
+    ``ranges``: whether a Range is honoured (206) or ignored (200, the whole file)."""
+
+    def __init__(
+        self,
+        data: bytes,
+        *,
+        cuts: tuple[int, ...] = (),
+        short: int | None = None,
+        ranges: bool = True,
+    ) -> None:
+        self.data, self.cuts, self.short, self.ranges = data, list(cuts), short, ranges
+        self.asked: list[str] = []
+
+    def __call__(self, request: urllib.request.Request, timeout: int = 0) -> io.BytesIO:
+        asked = request.get_header("Range") or ""
+        self.asked.append(asked)
+        start = int(asked[6:-1]) if asked else 0
+        if not self.ranges:
+            start = 0
+        end = len(self.data) if self.short is None else self.short
+        body = self.data[start:end]
+        if self.cuts:
+            cut = self.cuts.pop(0)
+            if isinstance(cut, OSError):
+                raise urllib.error.URLError(cut)
+            body = body[:cut]
+        answer = io.BytesIO(body)
+        answer.status = 206 if (asked and self.ranges) else 200
+        first = start
+        answer.headers = {"Content-Range": f"bytes {first}-{len(self.data) - 1}/{len(self.data)}"}
+        return answer  # type: ignore[return-value]
+
+
+def without_curl(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(media, "curl", lambda: None)
+
+
+def test_without_curl_the_download_goes_by_urllib_with_ranges_and_a_part_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = bytes(range(256)) * 300  # 76,800 bytes
+    server = FakeServer(data)
+    monkeypatch.setattr(urllib.request, "urlopen", server)
+    without_curl(monkeypatch)
+    folder = tmp_path / "work"
+    folder.mkdir()
+    (folder / (media.IPSW_NAME + ".part")).write_bytes(data[:5000])
+    got = media.download_ipsw(folder, url="https://example.com/x", size=len(data))
+    assert got.read_bytes() == data
+    assert server.asked == ["bytes=5000-"]
+    assert [path.name for path in folder.iterdir()] == [media.IPSW_NAME]
+
+
+def test_a_connection_that_is_cut_is_made_again_and_the_download_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = bytes(range(256)) * 300
+    server = FakeServer(data, cuts=(1000, OSError("no route"), 5000))
+    monkeypatch.setattr(urllib.request, "urlopen", server)
+    monkeypatch.setattr(media.time, "sleep", lambda _seconds: None)
+    without_curl(monkeypatch)
+    got = media.download_ipsw(tmp_path, url="https://example.com/x", size=len(data))
+    assert got.read_bytes() == data
+    assert server.asked == ["bytes=0-", "bytes=1000-", "bytes=1000-", "bytes=6000-"]
+    said = capsys.readouterr().err
+    assert "connection lost (no route)" in said and "trying again" in said
+
+
+def test_a_download_that_ends_early_is_never_taken_for_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server says less and less, then nothing more: the file is not renamed, and the next
+    run goes on from what is there."""
+    data = bytes(range(256)) * 300
+    server = FakeServer(data, short=30000)
+    monkeypatch.setattr(urllib.request, "urlopen", server)
+    monkeypatch.setattr(media.time, "sleep", lambda _seconds: None)
+    without_curl(monkeypatch)
+    with pytest.raises(InstallError, match="stopped"):
+        media.download_ipsw(tmp_path, url="https://example.com/x", size=len(data))
+    part = tmp_path / (media.IPSW_NAME + ".part")
+    assert part.stat().st_size == 30000 and not (tmp_path / media.IPSW_NAME).exists()
+    server.short = None  # the server is whole again: the run goes on from 30000
+    got = media.download_ipsw(tmp_path, url="https://example.com/x", size=len(data))
+    assert got.read_bytes() == data and server.asked[-1] == "bytes=30000-"
+
+
+def test_a_server_that_ignores_ranges_cannot_resume_and_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = bytes(range(256)) * 300
+    server = FakeServer(data, ranges=False)
+    monkeypatch.setattr(urllib.request, "urlopen", server)
+    without_curl(monkeypatch)
+    (tmp_path / (media.IPSW_NAME + ".part")).write_bytes(data[:100])
+    with pytest.raises(InstallError, match="does not send a part"):
+        media.download_ipsw(tmp_path, url="https://example.com/x", size=len(data))
+    assert not (tmp_path / media.IPSW_NAME).exists()
+    # with nothing to resume, a server without ranges still gives the whole file
+    (tmp_path / (media.IPSW_NAME + ".part")).unlink()
+    server.asked.clear()
+    got = media.download_ipsw(tmp_path, url="https://example.com/x", size=len(data))
+    assert got.read_bytes() == data
+
+
+def test_a_download_whose_tool_says_done_but_is_short_is_not_renamed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The last guard: whatever did the download (curl exiting 0 early, a listener that lies),
+    a .part that is not the size is never taken for the restore image."""
+    data = bytes(range(256)) * 300
+    monkeypatch.setattr(media, "curl", lambda: "/usr/bin/curl")
+
+    def lying_pull(command: list[str], part: Path, size: int) -> int:
+        part.write_bytes(data[:20000])  # curl's own bar said done; it is not
+        return 0
+
+    monkeypatch.setattr(media, "_pull", lying_pull)
+    monkeypatch.setattr(media, "_pull_urllib", lying_pull)
+    with pytest.raises(InstallError, match="ended at"):
+        media.download_ipsw(tmp_path, url="https://example.com/x", size=len(data))
+    assert (tmp_path / (media.IPSW_NAME + ".part")).stat().st_size == 20000
+    assert not (tmp_path / media.IPSW_NAME).exists()
+
+
+def test_a_download_that_gives_up_is_an_error_not_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = bytes(range(256)) * 300
+    server = FakeServer(data, cuts=(OSError("down"),) * 10)
+    monkeypatch.setattr(urllib.request, "urlopen", server)
+    monkeypatch.setattr(media.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(media, "RETRIES", 2)
+    without_curl(monkeypatch)
+    with pytest.raises(InstallError, match="download stopped"):
+        media.download_ipsw(tmp_path, url="https://example.com/x", size=len(data))
+    assert not (tmp_path / media.IPSW_NAME).exists()
+
+
+def test_curl_is_found_by_its_name_where_it_is_not_at_its_mac_s_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On a Linux curl is /usr/bin/curl too, on Windows curl.exe elsewhere: by its name."""
+    monkeypatch.setattr(media.Path, "is_file", lambda self: False)
+    monkeypatch.setattr(media.shutil, "which", lambda name: f"/opt/bin/{name}")
+    assert media.tool("/usr/bin/curl") == "/opt/bin/curl"
+    assert media.curl() == "/opt/bin/curl"
+    monkeypatch.setattr(media.shutil, "which", lambda name: None)
+    assert media.curl() is None
+    assert media.tool("/usr/bin/openssl") is None
+
+
+# ---- the decryption: Apple's aea, or ours, or ours by DTV_INSTALL_PORTABLE ----
+
+
+def encrypted(tmp_path: Path, data: bytes) -> tuple[bytes, bytes]:
+    """An archive made here (the test's own builder) and its key."""
+    from tests.test_installer_aea import KEY, archive
+
+    return archive(data, pad=16), KEY
+
+
+def test_the_decryption_by_ours_gives_the_sha256_of_what_comes_out(tmp_path: Path) -> None:
+    data = os.urandom(20000)
+    packed, key = encrypted(tmp_path, data)
+    out = tmp_path / "image.part"
+    found = media._decrypt_ours(io.BytesIO(packed), len(packed), key, out, "x.dmg")
+    assert found == hashlib.sha256(data).hexdigest() and out.read_bytes() == data
+
+
+def test_a_changed_byte_of_an_image_is_an_install_error_that_names_it(tmp_path: Path) -> None:
+    data = os.urandom(20000)
+    packed, key = encrypted(tmp_path, data)
+    packed = bytearray(packed)
+    packed[12 + 21 + 144 + 100] ^= 1  # inside the first cluster's header
+    with pytest.raises(InstallError, match="x.dmg"):
+        media._decrypt_ours(
+            io.BytesIO(bytes(packed)), len(packed), key, tmp_path / "image.part", "x.dmg"
+        )
+
+
+def test_aea_is_apple_s_when_it_is_there_and_ours_when_portable_is_asked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On a Mac with its tools: Apple's. With DTV_INSTALL_PORTABLE=1: ours, everywhere."""
+    calls: list[str] = []
+    monkeypatch.setattr(media, "_decrypt_apple", lambda *a: calls.append("apple") or "a")
+    monkeypatch.setattr(media, "_decrypt_ours", lambda *a: calls.append("ours") or "o")
+    monkeypatch.setattr(media.Path, "is_file", lambda self: True)
+    monkeypatch.delenv(media.PORTABLE, raising=False)
+    assert media._decrypt(None, 0, b"", tmp_path / "x", "x") == "a" and calls == ["apple"]
+    monkeypatch.setenv(media.PORTABLE, "1")
+    assert media._decrypt(None, 0, b"", tmp_path / "x", "x") == "o" and calls[-1] == "ours"
+    monkeypatch.delenv(media.PORTABLE)
+    monkeypatch.setattr(media.Path, "is_file", lambda self: False)  # no /usr/bin/aea: a Linux
+    assert media._decrypt(None, 0, b"", tmp_path / "x", "x") == "o" and calls[-1] == "ours"
+    assert media.portable() is False
+
+
+@pytest.mark.skipif(not Path(media.AEA).exists(), reason="no /usr/bin/aea")
+def test_apple_s_aea_and_ours_give_the_same_bytes(tmp_path: Path) -> None:
+    """The same archive by both readers, on this Mac: the digest Apple's path computes is ours."""
+    from tests.test_installer_aea import apple_archive
+
+    data = os.urandom(60000)
+    packed, key = apple_archive(tmp_path, data)
+    theirs = tmp_path / "theirs"
+    theirs_p = tmp_path / "theirs.part"
+    found_apple = media._decrypt_apple(io.BytesIO(packed), len(packed), key, theirs_p, "x")
+    theirs_p.replace(theirs)
+    ours = tmp_path / "ours"
+    found_ours = media._decrypt_ours(io.BytesIO(packed), len(packed), key, ours, "x")
+    assert found_apple == found_ours == hashlib.sha256(data).hexdigest()
+    assert theirs.read_bytes() == ours.read_bytes() == data
+
+
 def test_the_manifest_of_another_macos_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "x.zip"
     with zipfile.ZipFile(path, "w") as archive:
@@ -293,6 +517,173 @@ def test_the_boot_files_carry_their_digests(tmp_path: Path) -> None:
     assert record["volumes"]["group"] == DISK.group and record["x"] == 1
     assert record["files"]["payload-strict.bin"] == hashlib.sha256(b"payload").hexdigest()
     assert set(record["files"]) == set(files) - {boot.RECORD}
+    # the NVRAM of macOS on this disk: a new file, one empty bank and a blank one
+    assert files[boot.NVRAM] == nvram_file()
+    assert record["files"][boot.NVRAM] == hashlib.sha256(nvram_file()).hexdigest()
+
+
+def boot_partition(
+    tmp_path: Path, profile: str = "strict", config_template: str | None = None
+) -> tuple[bytes, dict[str, bytes]]:
+    """A FAT32 partition with the BOOT of a disk in it, as compose() writes it.
+
+    Returns the partition and, of the files that are bytes, what each held when written.
+    ``before`` makes the disk of an installer that had no nvram.bin: its config.txt loads
+    none and its record names none.
+    """
+    folder = tmp_path / "boot"
+    folder.mkdir()
+    template = (
+        (ROOT / "configs/installer/config.txt").read_text()
+        if config_template is None
+        else config_template
+    )
+    (folder / "config.txt").write_text(template)
+    for name in (boot.LOADER, boot.DEVICE_TREE, "README.txt"):
+        (folder / name).write_bytes(b"the " + name.encode())
+    macho, _, _ = make_macho()
+    payloads = {}
+    for name, entry in kernel.PROFILES.items():
+        # A real payload of each profile, as the installer makes it (the fixture ``payload``).
+        (tmp_path / f"kernel-{name}").write_bytes(macho + name.encode())
+        (tmp_path / f"cache-{name}").write_bytes(struct.pack("<II", 1, 8) + bytes(24))
+        payloads[name] = tmp_path / f"payload-of-{name}"
+        kernel.make_payload(
+            payloads[name],
+            kernel=tmp_path / f"kernel-{name}",
+            cache=tmp_path / f"cache-{name}",
+            line=kernel.boot_line(entry, split=True),
+            sip_off=entry.sip_off,
+            disk=DISK,
+            when=1,
+        )
+    files = boot.boot_files(tmp_path, payloads, profile=profile, disk=DISK, record={"x": 1})
+    if config_template is not None:
+        # An installer of before: no file, and no digest of it in the record.
+        record = json.loads(files[boot.RECORD])
+        del record["files"][boot.NVRAM]
+        files[boot.RECORD] = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
+        del files[boot.NVRAM]
+    size = 512 * 1024 * 1024 // 4  # 128 MiB: one sector a cluster, as Microsoft's table says
+    disk = io.BytesIO(bytes(size))
+    fat32.write(disk, 0, size, files)
+    written = {name: content for name, content in files.items() if isinstance(content, bytes)}
+    return disk.getvalue(), written | {
+        entry.payload: payloads[name].read_bytes() for name, entry in kernel.PROFILES.items()
+    }
+
+
+def check_boot(partition: bytes) -> list[str]:
+    """What verify says of that BOOT; InstallError when it refuses it."""
+    messages: list[str] = []
+    sectors = len(partition) // 512
+    entry = gpt.Partition(gpt.EFI, "BOOT-DISK", 0, sectors - 1, "BOOT")
+    with io.BytesIO(partition) as handle:
+        verify.check_boot(handle, gpt.Table("THE-DISK", sectors, (entry,)), messages.append)
+    return messages
+
+
+def where(partition: bytes, name: str) -> tuple[int, int]:
+    """Where the file ``name`` is: its entry in the folder, and its first byte of content."""
+    entry = partition.index(fat32.short_name(name, set()))
+    first = struct.unpack_from("<H", partition, entry + 26)[0] | (
+        struct.unpack_from("<H", partition, entry + 20)[0] << 16
+    )
+    data = int(fat32.read_shape(io.BytesIO(partition), 0)["data"])
+    return entry, (data + first - 2) * 512
+
+
+def rewritten(partition: bytes, name: str, now: bytes) -> bytes:
+    """The partition after the file ``name`` was written over, in place, with ``now``.
+
+    No longer than it was: the file keeps its clusters and nothing else moves, as on a disk
+    when macOS or an editor saves a file.  The size in its entry follows.
+    """
+    entry, at = where(partition, name)
+    size = struct.unpack_from("<I", partition, entry + 28)[0]
+    assert len(now) <= size, (name, len(now), size)
+    out = partition[:at] + now + partition[at + len(now) :]
+    return out[: entry + 28] + struct.pack("<I", len(now)) + out[entry + 32 :]
+
+
+def test_the_boot_of_a_disk_carries_the_nvram_and_loads_it_behind_the_payload(
+    tmp_path: Path,
+) -> None:
+    """BOOT has nvram.bin, a new one, and its config.txt names it after the payload on the
+    line that starts; verify says so and nothing else."""
+    partition, files = boot_partition(tmp_path)
+    assert files[boot.NVRAM] == nvram_file()
+    config = files[boot.CONFIG].decode()
+    assert "ramfsfile=payload-strict.bin,nvram.bin\n" in config
+    assert "#ramfsfile=payload.bin,nvram.bin\n" in config
+    assert boot.chosen_payload(config) == "payload-strict.bin"
+    assert fat32.read_files(io.BytesIO(partition), 0)[boot.NVRAM] == nvram_file()
+    said = check_boot(partition)
+    strict = files["payload-strict.bin"]
+    assert f"BOOT: payload-strict.bin (strict, the one that starts), {human(len(strict))}" in said
+    assert f"BOOT: {boot.NVRAM}: the NVRAM of macOS, {human(NVRAM_FILE_SIZE)}, which macOS writes"
+    count = len(fat32.read_files(io.BytesIO(partition), 0))
+    assert said[-2] == f"BOOT: {count} files, the digests of the record are right"
+
+
+def test_verify_after_macos_wrote_its_nvram(tmp_path: Path) -> None:
+    """macOS writes nvram.bin as it runs.  verify does not call the disk damaged for that, as
+    it does not for config.txt when its owner chose another way to start; any other file that
+    changed is still seen, and so is a config.txt that no longer loads the NVRAM of the disk."""
+    partition, files = boot_partition(tmp_path)
+    # macOS saved its NVRAM: the file is 32 KiB still, and holds two written banks.
+    written = empty_bank(generation=2) + empty_bank(generation=3)
+    assert len(written) == NVRAM_FILE_SIZE and written != nvram_file()
+    said = check_boot(rewritten(partition, boot.NVRAM, written))
+    assert said[-1].endswith("which macOS writes"), said
+
+    # The owner moved the "#" to the open profile.
+    config = files[boot.CONFIG].decode()
+    other = config.replace("#ramfsfile=payload.bin,", "ramfsfile=payload.bin,").replace(
+        "\nramfsfile=payload-strict.bin,", "\n#ramfsfile=payload-strict.bin,"
+    )
+    assert len(other) == len(config) and other != config
+    said = check_boot(rewritten(partition, boot.CONFIG, other.encode()))
+    assert (
+        f"BOOT: payload.bin (open, the one that starts), {human(len(files['payload.bin']))}" in said
+    )
+
+    # What is neither of those: seen.
+    strict = files["payload-strict.bin"]
+    with pytest.raises(InstallError, match="payload-strict.bin is not what was written"):
+        check_boot(
+            rewritten(partition, "payload-strict.bin", strict[:-1] + bytes([strict[-1] ^ 1]))
+        )
+    with pytest.raises(InstallError, match="kernel8.img is not what was written"):
+        check_boot(rewritten(partition, boot.LOADER, b"THE KERNEL8.IMG"))
+    # A config.txt that no longer loads nvram.bin would start without the NVRAM of this disk.
+    lost = config.replace("ramfsfile=payload-strict.bin,nvram.bin", "ramfsfile=payload-strict.bin")
+    assert len(lost) == len(config) - len(",nvram.bin")
+    with pytest.raises(InstallError, match="must name nvram.bin behind the payload"):
+        check_boot(rewritten(partition, boot.CONFIG, lost.encode()))
+
+
+def test_an_nvram_bin_that_is_not_the_file_is_seen(tmp_path: Path) -> None:
+    """The driver writes whole banks into the clusters of a file of 32,768 bytes.  One of
+    another size is not it, and verify says so rather than trust the disk."""
+    partition, _ = boot_partition(tmp_path)
+    cut = rewritten(partition, boot.NVRAM, nvram_file()[:-512])
+    assert len(fat32.read_files(io.BytesIO(cut), 0)[boot.NVRAM]) == NVRAM_FILE_SIZE - 512
+    with pytest.raises(InstallError, match="nvram.bin has 32256 bytes, not 32768"):
+        check_boot(cut)
+
+
+def test_a_disk_made_before_the_nvram_file_still_verifies(tmp_path: Path) -> None:
+    """A disk of an installer that had no nvram.bin: its config.txt loads none and its record
+    names none.  verify accepts it as it is, and says nothing of the NVRAM."""
+    before = (ROOT / "configs/installer/config.txt").read_text()
+    before = "\n".join(line for line in before.split("\n") if "nvram.bin" not in line)
+    assert "nvram" not in before
+    partition, files = boot_partition(tmp_path, config_template=before)
+    assert boot.NVRAM not in files and boot.NVRAM not in json.loads(files[boot.RECORD])["files"]
+    said = check_boot(partition)
+    assert said[-1].endswith("digests of the record are right"), said
+    assert not any("NVRAM" in line for line in said), said
 
 
 # ---- the account and the settings ----
@@ -307,6 +698,9 @@ class FakeTree:
 
     def path(self, guest: str) -> str:
         return str(self.root / guest.lstrip("/"))
+
+    def read(self, guest: str) -> bytes:
+        return Path(self.path(guest)).read_bytes()
 
     def add_folder(self, guest: str, **more: int) -> None:
         Path(self.path(guest)).mkdir(parents=True, exist_ok=True)
@@ -396,7 +790,14 @@ def test_the_metal_bundle_is_protected_and_the_rest_is_not(data: FakeTree, tmp_p
         path.write_bytes(b"x")
     for exe in (metal, helper, app_bin):
         (tmp_path / "kit/guest" / exe).chmod(0o755)
-    rootfs.add_kit_files(data, tmp_path / "kit")  # type: ignore[arg-type]
+    kit = tmp_path / "kit"
+    listed = [
+        {"path": path.relative_to(kit).as_posix(), "mode": f"{path.stat().st_mode & 0o777:o}"}
+        for path in (kit / "guest").rglob("*")
+        if path.is_file()
+    ]
+    (kit / "MANIFEST.json").write_text(json.dumps({"files": listed}))
+    rootfs.add_kit_files(data, kit)  # type: ignore[arg-type]
     assert data.files["/" + metal] == {
         "mode": 0o755,
         "flags": rootfs.SF_RESTRICTED,

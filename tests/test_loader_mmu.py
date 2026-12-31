@@ -541,3 +541,60 @@ def test_unpack_addr_avoids_obstacles_and_refuses_when_full(mmu_host: Path, tmp_
 
     # If container is near end of Bank 0 and raw payload does not fit, returns 0.
     assert choose(0x3E00_0000, 0x0040_0000, 0x0200_0000) == 0
+
+
+def test_unpack_addr_never_lands_on_the_panic_log(mmu_host: Path, tmp_path: Path) -> None:
+    """The two MiB the loader keeps for the panic log (bootloader/include/paniclog.h) are
+    an obstacle for the unpacked payload, whether or not the start keeps one: a log the
+    kernel left there must reach the loader's copy whole, and the copy is made after the
+    unpack."""
+    dtb = tmp_path / "pi5-4gb.dtb"
+    dtb.write_bytes(pi5_fdt(4))
+
+    def choose(container: int, size: int, raw: int) -> int:
+        proc = subprocess.run(
+            [
+                str(mmu_host),
+                "unpack-addr",
+                str(dtb),
+                hex(PI5_FDT),
+                "0x0",
+                "0x0",
+                hex(container),
+                hex(size),
+                hex(raw),
+                "0x00200000",
+                "0x00254000",
+                hex(0x0300_0000),
+                hex(0x0700_0000),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return int(proc.stdout.strip(), 16)
+
+    # The two MiB the loader keeps (bootloader/include/paniclog.h), in the upper bank.
+    kept = 0x7FE0_0000
+    behind = kept + 0x20_0000
+    # A container of 0x1A0_0000 bytes at 0x7E00_0000 ends on a 2 MiB boundary: the
+    # candidate for the unpacked payload is 0x7FA0_0000, 4 MiB below the two MiB.
+    at = 0x7FA0_0000
+    container = (0x7E00_0000, 0x01A0_0000)
+    assert at + 0x40_0000 == kept
+
+    # A payload of 4 MiB that ends on their first byte touches none of them: it is
+    # unpacked there.
+    assert choose(*container, 0x0040_0000) == at
+    # One byte more: it goes behind them, to the next 2 MiB boundary.
+    assert choose(*container, 0x0040_0001) == behind
+    # A candidate begins on their first byte (a candidate is on a 2 MiB boundary, as
+    # the two MiB are, so it can begin nowhere else inside them): behind them, however
+    # small the payload. One that runs over them from below too.
+    assert choose(0x7E40_0000, 0x01A0_0000, 0x0000_0001) == behind
+    assert choose(0x7C00_0000, 0x01A0_0000, 0x0420_0000) == behind
+    # One that would end on their last byte.
+    assert choose(0x7C00_0000, 0x01A0_0000, 0x043F_FFFF) == behind
+    # Behind them it does not fit in the bank any more: 0, and main.c stops the start
+    # with "no room to unpack compressed payload".
+    assert choose(0x7C00_0000, 0x01A0_0000, 0x8240_0000) == 0

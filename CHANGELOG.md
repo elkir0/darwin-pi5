@@ -7,9 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### After Beta 05
+### Beta 06
 
 - **Fixed:** two disks of ours on one machine could stop the start with a panic ("boot task failure: mount-phase-1"): each was a copy of Apple's image, with the UUID of its container and of its System volume, and the Pi finds its system by the second. The installer gives each disk two of its own. Disks made with Beta 05 or before keep Apple's: connect one of them at a time, or one beside a newer disk (`tools/installer/apfs.py`, after Pectin's 3fe0705b; tried with two disks in the emulator).
+- **Fixed:** with two disks of ours on one board, macOS could mount and write three small volumes (xART, iSCPreboot, Hardware) of the disk that it had not started from: 3 starts in 4 in the emulator, none in 4 now (kernel patch 0263; found by Project Malum, 88db789).
+- **Added:** the settings that a Mac keeps in its NVRAM (Lockdown Mode, what `nvram` sets) are there after a restart: a file of 32 KB on `BOOT`, `nvram.bin`, which macOS writes and the firmware loads (`DtvNvram`, `bootloader/src/nvram.c`, kernel patch 0264, `docs/boot-flow.md`; the design is Pectin's 9648529). They were lost at each restart. What could change the next start (`boot-args`, `csr-active-config` and seven more names) is never stored, nor are the secrets that macOS puts there, the password of the Wi-Fi first. On the board: `m27-ssd-27`, and five power cuts of five in the middle of a save, `m27-ssd-29`.
+- **Added:** a report of a panic of the kernel is in `/Library/Logs/DiagnosticReports` after the restart, as on a Mac; it was on the serial port only (`DtvPanicLog`, `bootloader/src/paniclog.c`, `docs/install.md`, "After a crash"; after Pectin's ddc8073). It stays on the disk: nothing sends it. On the board: `m27-ssd-27`.
+- **Added:** the installer makes a disk on Linux and on Windows too, with no tool of Apple's: it opens the restore image, writes the APFS volumes and checks them itself (`tools/installer/hosts`, `aea.py`, `apfswrite`). On a Mac it goes on with Apple's own tools. A disk made on Debian 13 did its first start in the emulator; not tried with a real stick, nor on a real Windows (`docs/install.md`).
 
 ### Beta 05
 

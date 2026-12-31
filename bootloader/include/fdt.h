@@ -155,6 +155,17 @@ void fdt_withheld(const struct fdt *fdt, uint64_t base, uint64_t window, uint64_
 /* Prints the ranges of a widened window, one "fdt:     withheld 0xstart+0xsize"
  * line each, then their count and their pages; or the line of a refusal. */
 void fdt_withheld_report(const struct fdt_withheld *withheld);
+/* Copies one struct fdt_withheld into another, field by field. */
+void fdt_withheld_copy(struct fdt_withheld *to, const struct fdt_withheld *from);
+/*
+ * Whether a range of RAM, start for size bytes, may be kept for the panic
+ * log: every byte of it inside the /memory banks and none inside what the
+ * firmware reserved (/reserved-memory children and the memory reservation
+ * block, whatever the child says of itself). A tree that does not say all
+ * its banks, its reserved regions or its reservations is refused. 1 if so;
+ * else 0 and *refusal says why. fdt may be 0. No output.
+ */
+int fdt_paniclog_ram(const struct fdt *fdt, uint64_t start, uint64_t size, const char **refusal);
 /* Prints model, the cells in use, memory banks, reserved regions and
  * reservations on the UART, then what the kernel needs from the firmware:
  * /psci, the cpu nodes and the interrupt of the console. A node or a property

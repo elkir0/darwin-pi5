@@ -1,0 +1,62 @@
+From 2b065da4c9ab7b54b3eaae526831c0a823a552ed Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Wed, 30 Dec 2026 16:47:45 -0400
+Subject: [PATCH] iokit/arm: the controller of the NVRAM is handed to the NVRAM
+ service (macOS route)
+
+IODTPlatformExpert::registerNVRAMController() passes it to a member that its own processTopLevel() sets, and
+BCM2712PlatformExpert replaces that function (0217): IODTNVRAM never had a controller, and what was set in NVRAM was not saved.
+The service is looked up at /options instead.
+---
+ iokit/Kernel/arm/BCM2712PlatformExpert.cpp | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/iokit/Kernel/arm/BCM2712PlatformExpert.cpp b/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
+index e0ff98b..df04307 100644
+--- a/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
++++ b/iokit/Kernel/arm/BCM2712PlatformExpert.cpp
+@@ -20,6 +20,7 @@
+ 
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/IONVRAM.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
+ #include <machine/machine_routines.h>
+@@ -39,6 +40,7 @@ public:
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
+ 	void PMRegisterDevice(IOService *theNub, IOService *theDevice) APPLE_KEXT_OVERRIDE;
++	void registerNVRAMController(IONVRAMController *controller) APPLE_KEXT_OVERRIDE;
+ #endif
+ };
+ 
+@@ -116,6 +118,25 @@ BCM2712PlatformExpert::excludeList(void)
+ }
+ 
+ #if defined(DARWIN_TV_KEXT_ABI_MACOSX)
++/*
++ * The controller that keeps the NVRAM on the disk (DtvNvram, of our kext) is handed to the IODTNVRAM of
++ * /options, which saves through it.  IODTPlatformExpert does it with a member that its own processTopLevel()
++ * sets, and this class replaces that function: a value set in NVRAM was then never saved.
++ */
++void
++BCM2712PlatformExpert::registerNVRAMController(IONVRAMController *controller)
++{
++	IORegistryEntry *options = IORegistryEntry::fromPath("/options", gIODTPlane);
++	IODTNVRAM *nvram = OSDynamicCast(IODTNVRAM, options);
++
++	if (nvram != NULL) {
++		nvram->registerNVRAMController(controller);
++	}
++	OSSafeReleaseNULL(options);
++
++	super::registerNVRAMController(controller);
++}
++
+ /*
+  * Where a device joins the power tree.  IOPlatformExpert puts every one under the root domain, side by
+  * side; AppleARMPE looks for the nearest provider that is in the power plane.  Apple's USB stack needs
+-- 
+2.52.0
+

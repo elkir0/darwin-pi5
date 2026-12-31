@@ -1,4 +1,5 @@
-"""The empty CHRP NVRAM bank of ``/chosen`` (``tools/adt/nvram.py``) and its validation.
+"""The CHRP NVRAM banks of ``/chosen`` and of ``nvram.bin`` (``tools/adt/nvram.py``) and their
+validation.
 
 The readers reimplemented here are the ones of ``iokit/Kernel/IONVRAMCHRPHandler.cpp`` and
 ``IONVRAMV3Handler.cpp`` of the tree: ``validateNVRAMVersion()`` and ``chrp_checksum()``
@@ -6,6 +7,11 @@ for the header, ``adler32_with_version()`` for the adler, and the walk of
 ``unserializeImage()`` over the partitions.  A bank of this module's must pass them
 without a patch: a boot that does not ends in the panic ``IONVRAMCHRPHandler creation
 failed`` (m27-g3-06, m27-g3-07; docs/open-questions.md, Q172).
+
+Two banks are kept on the disk, in ``nvram.bin``, and written in turn (the file after Pectin's
+``platform/device-tree/nvram.py``, commit ``9648529``, MIT): the kernel is handed one in
+``nvram-proxy-data``, because ``IONVRAMCHRPHandler::init()`` requires the image to be of the size
+of one bank, and both in ``dtv-nvram-banks``, which the driver reads.
 """
 
 import struct
@@ -19,10 +25,12 @@ from tools.adt.nvram import (
     BANK_COUNT_PROP,
     BANK_HEADER_SIZE,
     BANK_SIZE_PROP,
+    BANKS_PROP,
     BLOCK_SIZE,
     CHRP_HEADER_SIZE,
     CURRENT_BANK_PROP,
     DEFAULT_SPEC,
+    NVRAM_FILE_SIZE,
     PROXY_DATA_PROP,
     SIG_HEADER,
     SIG_PARTITION,
@@ -31,6 +39,8 @@ from tools.adt.nvram import (
     chosen_properties,
     chrp_header,
     empty_bank,
+    empty_banks,
+    nvram_file,
 )
 
 # ``VARIABLE_STORE_SIGNATURE`` of ``IONVRAMV3Handler.cpp`` as the u32 its store header
@@ -71,6 +81,15 @@ def xnu_version(bank: bytes) -> str | None:
     return None
 
 
+def _chosen_names(tree: bytes) -> list[tuple[str, bytes]]:
+    """The properties of ``/chosen``, in the order the node holds them."""
+    from tools.adt.adt import _find_node, _node
+
+    node = _find_node(tree, ["chosen"])
+    assert node is not None
+    return _node(tree, node)[0]
+
+
 def xnu_partitions(bank: bytes, bank_size: int) -> dict[str, tuple[int, int]]:
     """The walk of ``unserializeImage()``: the (offset, size) of the two partitions."""
     found: dict[str, tuple[int, int]] = {}
@@ -87,11 +106,35 @@ def xnu_partitions(bank: bytes, bank_size: int) -> dict[str, tuple[int, int]]:
 
 
 def test_an_empty_bank_is_one_bank_of_the_spec() -> None:
+    """``nvram-proxy-data`` is one bank, whatever the count: ``IONVRAMCHRPHandler::init()`` wants
+    the length of the image to be the size of a bank, and panics the boot otherwise."""
     assert len(empty_bank()) == DEFAULT_SPEC.bank_size == 0x4000
-    assert len(empty_bank(NVRAMBootSpec(bank_count=2))) == 2 * 0x4000
-    # The image of a pair of banks is the bank twice, each with its own adler.
-    pair = empty_bank(NVRAMBootSpec(bank_count=2))
-    assert pair[:0x4000] == pair[0x4000:]
+    assert len(empty_bank(NVRAMBootSpec(bank_count=1))) == 0x4000
+    assert len(empty_bank(NVRAMBootSpec(bank_count=3))) == 0x4000
+    assert empty_bank(NVRAMBootSpec(bank_count=1)) == empty_bank()
+
+
+def test_a_new_file_is_one_empty_bank_and_one_blank() -> None:
+    """``nvram.bin`` on a new disk, and ``/chosen/dtv-nvram-banks`` as the packer writes it: two
+    banks, the first empty, the second all zeros, so that neither the kernel nor the loader
+    takes the second for one in use."""
+    assert DEFAULT_SPEC.bank_count == 2
+    assert NVRAM_FILE_SIZE == 32768
+    file = nvram_file()
+    assert len(file) == NVRAM_FILE_SIZE
+    assert file == empty_banks()
+    assert file[:0x4000] == empty_bank()
+    assert file[0x4000:] == bytes(0x4000)
+    assert xnu_version(file) == "chrp-v2"
+
+
+def test_the_file_of_a_disk_that_wrote_once_names_the_other_bank_current() -> None:
+    """After macOS saves, the bank that was blank holds the new generation: the newest whole
+    bank is the current one, and a third bank there is none."""
+    written = empty_bank() + empty_bank(generation=2)
+    assert len(written) == NVRAM_FILE_SIZE
+    assert xnu_version(written[0x4000:]) == "chrp-v2"
+    assert struct.unpack_from("<I", written, 0x4000 + 20)[0] == 2
 
 
 @pytest.mark.parametrize("version", ["chrp-v1", "chrp-v2"])
@@ -185,7 +228,7 @@ def test_the_packing_refuses_what_the_kernel_would_walk_off() -> None:
         empty_bank(NVRAMBootSpec(bank_size=0x4000, common_end=0x4000))
 
 
-def test_the_properties_of_chosen_are_the_five_of_iboot() -> None:
+def test_the_properties_of_chosen_are_the_five_of_iboot_and_ours() -> None:
     properties = chosen_properties()
 
     assert [name for name, _ in properties] == [
@@ -194,13 +237,15 @@ def test_the_properties_of_chosen_are_the_five_of_iboot() -> None:
         CURRENT_BANK_PROP,
         PROXY_DATA_PROP,
         TOTAL_SIZE_PROP,
+        BANKS_PROP,
     ]
     assert dict(properties) == {
         "nvram-bank-size": u32(0x4000),
-        "nvram-bank-count": u32(1),
+        "nvram-bank-count": u32(2),
         "nvram-current-bank": u32(0),
         "nvram-proxy-data": empty_bank(),
-        "nvram-total-size": u32(0x4000),
+        "nvram-total-size": u32(0x8000),
+        "dtv-nvram-banks": nvram_file(),
     }
 
 
@@ -216,25 +261,41 @@ def test_the_properties_of_chosen_are_the_five_of_iboot() -> None:
 def test_the_tree_carries_the_nvram_of_the_boot(build: Callable[[], bytes]) -> None:
     """/chosen: the five properties of the NVRAM, and an image the kernel accepts.
 
-    iBoot writes them in every tree of a Mac; with the node /options the kernel builds an
-    IODTNVRAM of the tree and IODTNVRAM::initImageFormat() reads the size and the image
-    there (iokit/Kernel/IONVRAM.cpp).  It panics IONVRAMCHRPHandler creation failed without
-    a bank of that size, and IONVRAMCHRPHandler::init() fails without the three u32 of the
-    banks (getNVRAMProperties()).
+    iBoot writes the first five in every tree of a Mac; with the node /options the kernel
+    builds an IODTNVRAM of the tree and IODTNVRAM::initImageFormat() reads the size and the
+    image there (iokit/Kernel/IONVRAM.cpp).  It panics IONVRAMCHRPHandler creation failed
+    without a bank of that size, and IONVRAMCHRPHandler::init() fails without the three u32
+    of the banks (getNVRAMProperties()).
+
+    The sixth, ``dtv-nvram-banks``, is ours: both banks, for the driver.  What the kernel
+    reads stays one bank, whichever the count says.
     """
     tree = build()
 
     bank_size = read_prop(tree, "/chosen", BANK_SIZE_PROP)
     image = read_prop(tree, "/chosen", PROXY_DATA_PROP)
+    banks = read_prop(tree, "/chosen", BANKS_PROP)
 
     assert bank_size == u32(0x4000)
-    assert read_prop(tree, "/chosen", BANK_COUNT_PROP) == u32(1)
+    count = struct.unpack("<I", read_prop(tree, "/chosen", BANK_COUNT_PROP))[0]
+    assert count == 2
     assert read_prop(tree, "/chosen", CURRENT_BANK_PROP) == u32(0)
-    assert read_prop(tree, "/chosen", TOTAL_SIZE_PROP) == u32(0x4000)
+    assert read_prop(tree, "/chosen", TOTAL_SIZE_PROP) == u32(0x4000 * count)
     assert image == empty_bank()
+    assert banks == nvram_file() == empty_bank() + bytes(0x4000)
 
-    # What the kernel asks of the image once it has read /chosen.
-    assert image is not None
-    assert struct.unpack("<I", bank_size)[0] == len(image)
+    # What the kernel asks of the image once it has read /chosen: ONE bank, of the size of
+    # a bank, whatever the count (IONVRAMCHRPHandler::init(): length == _bankSize).
+    assert image is not None and banks is not None
+    assert struct.unpack("<I", bank_size)[0] == len(image) == 0x4000
+    assert len(banks) == 0x4000 * count
     assert xnu_version(image) == "chrp-v2"
     assert xnu_partitions(image, len(image))["2system"][1] != 0  # a system partition
+    # Every whole bank of ours passes the kernel's header check; the blank one is not a bank.
+    assert xnu_version(banks[:0x4000]) == "chrp-v2"
+    assert banks[0x4000:] == bytes(0x4000)
+    assert xnu_version(banks[0x4000:]) is None
+    # The loader fills the three places in the node, never adds to it: each is there, once.
+    names = [name for name, _ in _chosen_names(tree)]
+    for wanted in (PROXY_DATA_PROP, BANKS_PROP, CURRENT_BANK_PROP):
+        assert names.count(wanted) == 1

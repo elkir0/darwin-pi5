@@ -22,7 +22,7 @@ from pathlib import Path
 from tools.installer import fat32, gpt
 from tools.installer.apfs import BLOCK
 from tools.installer.boot import BOOT_SIZE
-from tools.installer.common import InstallError
+from tools.installer.common import InstallError, make_room
 from tools.rootimage.gptdisk import copy_sparse_fd
 
 BOOT_NAME, ISC_NAME, MACOS_NAME = "BOOT", "iSC", "macOS"
@@ -65,7 +65,7 @@ def compose(
     out.parent.mkdir(parents=True, exist_ok=True)
     try:
         with part.open("w+b") as handle:
-            handle.truncate(table.sectors * gpt.SECTOR)
+            make_room(handle, table.sectors * gpt.SECTOR)
             first, second, third = table.partitions
             volume_id = uuid.UUID(first.guid).int & 0xFFFFFFFF
             fat32.write(

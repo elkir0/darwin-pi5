@@ -41,6 +41,11 @@
  * device of Apple's, and the firmware of these boards does not reserve its
  * ramdisk. So the root is withheld like the RAM that is no RAM, in
  * /chosen/reserved-ranges: the payload has to carry the property (Q37).
+ *
+ * The panic log of the kernel is kept the same way (paniclog.h): two MiB at
+ * PANICLOG_BASE are RAM the kernel withholds, the loader copies the log there
+ * before the kernel starts, and a payload whose ADT carries the property
+ * dtv-panic-log is told where. A start that cannot keep them goes on without.
  */
 
 #include "boot.h"
@@ -51,6 +56,8 @@
 #include "entropy.h"
 #include "fdt.h"
 #include "mmu.h"
+#include "nvram.h"
+#include "paniclog.h"
 #include "payload.h"
 #include "pl011.h"
 
@@ -67,6 +74,9 @@
 #define RANDOM_SEED_SIZE 256u
 /* /chosen/reserved-ranges: FDT_MAX_WITHHELD pairs of u64, (start, length). */
 #define RESERVED_RANGES_SIZE (FDT_MAX_WITHHELD * 16u)
+
+extern char __loader_start[];
+extern char __stack_top[];
 
 static void report(const char *label, uint64_t value)
 {
@@ -313,6 +323,9 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 	int have_root;
 	int len;
 	uint32_t i;
+	struct paniclog paniclog;
+	struct fdt_withheld kept;
+	int kept_by_paniclog = 0;
 
 	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
 	orig_cntfrq = cntfrq;
@@ -412,6 +425,40 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 	 * kernel's console will draw in it if the tree says where it is. */
 	fdt_framebuffer(fdt, ram_end, &withheld, &fb);
 
+	/* 1b. The panic log (paniclog.h): for a payload whose ADT carries the
+	 * property the copy is named in, the two MiB are kept when this start has
+	 * nothing in them, and withheld from the kernel when its window reaches
+	 * them. The pair is taken after the root's, which a start cannot do
+	 * without; none left, and there is no panic log. Nothing here stops a
+	 * start: an older payload carries neither property, and then one line. */
+	paniclog.status = PANICLOG_OFF;
+	paniclog.refusal = "";
+	if (paniclog_adt_has(info->adt, &paniclog.refusal) != 0) {
+		struct paniclog_boot boot;
+
+		boot.loader_start = (uint64_t)(uintptr_t)__loader_start;
+		boot.loader_end = (uint64_t)(uintptr_t)__stack_top;
+		boot.base = phys_base;
+		boot.image_end = top_of_kernel_data;
+		boot.ram_end = ram_end;
+		boot.payload_start = (uint64_t)(uintptr_t)payload;
+		boot.payload_size = header->total_size;
+		boot.dtb = dtb;
+		boot.dtb_size = fdt != 0 ? fdt->size : 0u;
+		boot.root.start = have_root ? root.start : 0u;
+		boot.root.size = have_root ? root.size : 0u;
+		boot.fb = &fb;
+		/* The ramdisk of the firmware, when it declared one: the payload's
+		 * container, and a root behind an uncompressed payload. */
+		boot.ramdisk.start = initrd != 0 ? initrd->start : 0u;
+		boot.ramdisk.size = initrd != 0 ? initrd->size : 0u;
+		paniclog_prepare(fdt, &boot, &withheld, &kept, &paniclog);
+		if (paniclog.status == PANICLOG_READY) {
+			fdt_withheld_copy(&withheld, &kept);
+			kept_by_paniclog = 1;
+		}
+	}
+
 	/* 2. The segments, then zero what the file does not provide.
 	 * Measured before counter_start() changes the Pi 5 counter prescaler. */
 	copy_start = virtual_counter();
@@ -484,6 +531,37 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 		}
 	}
 
+	/* The NVRAM of macOS as it was kept on the disk (nvram.c): the banks the loader took
+	 * off the ramdisk of the firmware go into the three properties of /chosen, in place,
+	 * before the kernel reads them.  Without a file, or with a tree that has not the
+	 * property of the driver, the tree keeps the empty bank it was packed with. */
+	(void)nvram_adt(adt, &nvram);
+
+	/* 3b. The panic log: the copy, then the kernel is told of it. What is
+	 * read is what the kernel of the start before wrote. XNU maps the panic
+	 * region write-combined (ml_io_map_wcomb), which for DRAM is
+	 * CACHE_ATTRINDX_WRITECOMB: no cache, buffered writes
+	 * (osfmk/arm64/proc_reg.h; wimg_to_pte of osfmk/arm/pmap/pmap.c). So
+	 * the log never sat in a data cache, and the kernel cleaned the region
+	 * to PoC and waited before anything restarted the board
+	 * (PE_sync_panic_buffers). No core has mapped these pages as cacheable
+	 * since: the kernel of the start before gave them to nobody
+	 * (patches/0039), and this loader touches them only here. A line a
+	 * core may have fetched on speculation is clean, and holds that same
+	 * memory: mmu_invalidate drops it all the same, before the first byte
+	 * is read. The copy is written through the cache, as everything else
+	 * here, and cleaned to PoC before the kernel starts (mmu_record_dirty,
+	 * then mmu_disable). */
+	if (kept_by_paniclog) {
+		mmu_invalidate((uint64_t)PANICLOG_BASE, PANICLOG_REGION_SIZE);
+		if (paniclog_keep((uint8_t *)(uintptr_t)PANICLOG_BASE,
+				  (uint8_t *)(uintptr_t)PANICLOG_COPY) != 0 &&
+		    paniclog_name_copy(adt, PANICLOG_COPY) != 0) {
+			paniclog.status = PANICLOG_KEPT;
+		}
+		mmu_record_dirty((uint64_t)PANICLOG_BASE, PANICLOG_REGION_SIZE);
+		paniclog_enable(adt);
+	}
 	if (have_root &&
 	    (adt_put_u64_at(adt, "/chosen/memory-map", "RAMDisk", 0, root.start) == 0 ||
 	     adt_put_u64_at(adt, "/chosen/memory-map", "RAMDisk", 1, root.size) == 0)) {
@@ -533,6 +611,7 @@ void boot_handoff(const struct fdt *fdt, uint64_t dtb, const struct payload_info
 	report("ram end: ", ram_end);
 	fdt_withheld_report(&withheld);
 	fdt_framebuffer_report(&fb);
+	paniclog_report(&paniclog);
 	report("adt:     ", adt_pa);
 	report("args:    ", args_pa);
 	if (have_root) {

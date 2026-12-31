@@ -12,7 +12,6 @@ SPDX-License-Identifier: MIT
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import importlib.util
 import io
 import json
@@ -20,10 +19,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from tools.installer import py39  # noqa: F401 -- before the tools
+from tools.installer import lzfse, py39  # noqa: F401 -- before the tools
 from tools.installer.common import EXIT_CHECK, EXIT_USAGE, InstallError, sha256_file
 
-COMPRESSION_LZFSE = 0x801
+COMPRESSION_ROOM = 256 << 20  # the kernel collection is 27 MB packed: its old room
 MH_MAGIC_64 = b"\xcf\xfa\xed\xfe"
 
 # the memory map of a payload on the Pi 5 (docs/network-boot.md, docs/facts.md)
@@ -81,7 +80,8 @@ def _der(blob: bytes, at: int) -> tuple[int, int, int]:
 
 
 def open_im4p(blob: bytes) -> bytes:
-    """The content of an IM4P, decompressed with macOS's own library when it is LZFSE."""
+    """The content of an IM4P, decompressed when it is LZFSE: by a library where there is one
+    (on a Mac, Apple's own ``libcompression``), else by the pure Python for a stored stream."""
     try:
         tag, at, length = _der(blob, 0)
         end = at + length
@@ -97,24 +97,12 @@ def open_im4p(blob: bytes) -> bytes:
     content = parts[3]
     if content[:3] != b"bvx":
         return content
-    library = ctypes.CDLL("/usr/lib/libcompression.dylib")
-    library.compression_decode_buffer.restype = ctypes.c_size_t
-    library.compression_decode_buffer.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_size_t,
-        ctypes.c_char_p,
-        ctypes.c_size_t,
-        ctypes.c_void_p,
-        ctypes.c_int,
-    ]
-    room = 256 << 20
-    target = ctypes.create_string_buffer(room)
-    got = library.compression_decode_buffer(
-        target, room, content, len(content), None, COMPRESSION_LZFSE
-    )
-    if got in (0, room):
-        raise InstallError("Apple's kernel collection does not decompress", code=EXIT_CHECK)
-    return ctypes.string_at(target, got)
+    try:
+        return lzfse.decode_stream(content, COMPRESSION_ROOM)
+    except InstallError as error:
+        raise InstallError(
+            f"Apple's kernel collection does not decompress ({error})", code=EXIT_CHECK
+        ) from None
 
 
 def open_collection(kit: Path, member: bytes, out: Path) -> None:

@@ -365,6 +365,14 @@ class Driver:
         value = int(found[1])
         return None if value == NO_CELLS else value
 
+    def paniclog_ram(self, tree: bytes) -> tuple[int, str]:
+        """Whether the two MiB the loader keeps for the panic log are RAM the
+        firmware reserved nothing of (fdt_paniclog_ram), and why not."""
+        text = self.run(tree, "paniclog-ram")
+        found = re.fullmatch(r"paniclog ram: ([01])(?:: (.*))?\n", text)
+        assert found is not None, text
+        return int(found[1]), found[2] or ""
+
     def withheld(
         self,
         tree: bytes,
@@ -1630,6 +1638,138 @@ def test_a_list_that_is_cut_short_gets_todays_window(driver: Driver) -> None:
         WITHHELD_TOO_MANY,
         ["fdt:     withheld refused: more than 8 ranges"],
     )
+
+
+# --- The RAM of the panic log: two MiB the kernel must never be given ---
+#
+# The loader keeps the kernel's panic log across a restart in two MiB at
+# 0x7FE00000 (bootloader/include/paniclog.h), which must be RAM in the
+# firmware's tree and reserved by nobody (fdt_paniclog_ram). What the start has
+# in them, and the pair the kernel withholds, is tests/test_loader_paniclog.py.
+
+PANICLOG = (0x7FE00000, 0x200000)
+
+
+@pytest.mark.parametrize(
+    ("banks", "ram"),
+    [
+        pytest.param(CARD_BANKS, True, id="the-bench-4-gb"),
+        pytest.param(NETWORK_BANKS, True, id="over-the-network-4-gb"),
+        pytest.param(((0x0, 0x3F800000), (0x40000000, 0x40000000)), True, id="2-gb"),
+        pytest.param(((0x0, 0x3F800000), (0x40000000, 0x80000000)), True, id="6-gb"),
+        pytest.param(((0x0, 0x3F800000), (0x40000000, 0x100000000)), True, id="8-gb"),
+        pytest.param(((0x0, 0x3F800000),), False, id="1-gb"),
+        pytest.param(((0x40000000, 0x3FE00000),), False, id="a-bank-a-page-too-short"),
+        pytest.param(((0x40000000, 0x3FDF0000),), False, id="two-pages-too-short"),
+    ],
+)
+def test_the_two_mib_of_the_panic_log_are_ram_by_the_banks(
+    driver: Driver, banks: tuple[Region, ...], ram: bool
+) -> None:
+    """Inside the upper bank of every board of 2 GB and more; no RAM on one of 1 GB,
+    where the tree has the first bank alone."""
+    if ram:
+        assert driver.paniclog_ram(bench_with(banks)) == (1, "")
+    else:
+        assert driver.paniclog_ram(bench_with(banks)) == (0, "part of it is no RAM")
+
+
+def test_the_two_mib_may_be_split_between_two_banks(driver: Driver) -> None:
+    """The banks meet inside them: each byte is in one of the two."""
+    banks = ((0x0, 0x3F800000), (0x40000000, 0x3FF00000), (0x7FF00000, 0x1000000))
+    assert driver.paniclog_ram(bench_with(banks)) == (1, "")
+
+
+def test_a_hole_inside_the_two_mib_is_no_ram(driver: Driver) -> None:
+    """A byte of the two MiB in no bank: the firmware keeps a page of its own there."""
+    banks = ((0x0, 0x3F800000), (0x40000000, 0x3FF00000), (0x7FF40000, 0x1000000))
+    assert driver.paniclog_ram(bench_with(banks)) == (0, "part of it is no RAM")
+
+
+def test_the_reservations_of_the_bench_leave_them_alone(driver: Driver) -> None:
+    """The two captures: atf@0 below the kernel, and the 55 bytes in the hole."""
+    for banks, reserved in (
+        (CARD_BANKS, LOGGED_RESERVED_REGIONS),
+        (NETWORK_BANKS, ((0x0, 0x80000), (0x3FD23240, 0x37), (0x0, 0x0))),
+    ):
+        assert driver.paniclog_ram(build(bench_tree(banks=banks, reserved=reserved))) == (1, "")
+
+
+@pytest.mark.parametrize("where", ["reserved", "memreserve"])
+@pytest.mark.parametrize(
+    "region",
+    [
+        pytest.param((0x7FE00000, 0x200000), id="covering"),
+        pytest.param((0x7FE00000, 0x37), id="the-first-bytes"),
+        pytest.param((0x7FFFFFFF, 1), id="the-last-byte"),
+        pytest.param((0x7FDFFFFF, 2), id="one-byte-each-side"),
+        pytest.param((0x7FD00000, 0x100000), id="ending-at-the-start"),
+        pytest.param((0x80000000, 0x1000), id="starting-at-the-end"),
+    ],
+)
+def test_a_reservation_sharing_a_byte_with_them_refuses(
+    driver: Driver, where: str, region: Region
+) -> None:
+    """A /reserved-memory child or an entry of the reservation block that touches
+    the two MiB, a byte at either edge as much as the middle. One that ends where
+    they begin, or begins where they end, shares nothing."""
+    shares = not (region[0] + region[1] <= PANICLOG[0] or region[0] >= 0x80000000)
+    tree = build(
+        bench_tree(banks=CARD_BANKS, reserved=(region,) if where == "reserved" else ()),
+        reservations=(region,) if where == "memreserve" else (),
+    )
+    got = driver.paniclog_ram(tree)
+    assert got == ((0, "the firmware reserved part of it") if shares else (1, ""))
+
+
+def test_a_reusable_pool_over_them_refuses(driver: Driver) -> None:
+    """A linux,cma pool says of itself that it is RAM the OS may use: the loader
+    takes it at its word for the MMU, not for the panic log."""
+    root = bench_tree(banks=CARD_BANKS, reserved=())
+    rmem = root.find("reserved-memory")
+    rmem.add(
+        Node(
+            "linux,cma",
+            {
+                "compatible": strings("shared-dma-pool"),
+                "reusable": b"",
+                "reg": reg(PANICLOG, size_cells=1),
+            },
+        )
+    )
+    assert driver.paniclog_ram(build(root)) == (0, "the firmware reserved part of it")
+
+
+def test_a_reservation_elsewhere_is_nothing(driver: Driver) -> None:
+    tree = build(
+        bench_tree(banks=CARD_BANKS, reserved=((0x70000000, 0x1234),)),
+        reservations=((0x1000000, 0x1000), (0x3FD233A0, 0x37)),
+    )
+    assert driver.paniclog_ram(tree) == (1, "")
+
+
+def test_without_a_tree_no_ram_is_kept(driver: Driver) -> None:
+    """No tree, or one that is no tree: the two MiB cannot be known for RAM."""
+    for tree in (b"", b"\0" * 40, b"not a device tree at all" * 100, build(bench_tree())[:39]):
+        assert driver.paniclog_ram(tree) == (0, "no tree")
+
+
+def test_a_tree_that_says_nothing_of_its_banks_refuses(driver: Driver) -> None:
+    """A tree with no /memory node; one whose list of banks is cut short at sixteen,
+    for a bank that was not read may be the one that is no RAM."""
+    assert driver.paniclog_ram(build(Node("", {}))) == (0, "the tree has no /memory bank")
+    step = 0x10000000
+    banks = tuple((n * step, step - (0x400000 if n else 0)) for n in range(16))
+    assert driver.paniclog_ram(bench_with(banks)) == (
+        0,
+        "the tree does not say all of its /memory banks",
+    )
+    # Fifteen banks are read whole: each is a page short of its 256 MiB, so a hole
+    # lies from 0x7fc00000 to the next bank at 4 GiB, and the two MiB are in it.
+    assert driver.paniclog_ram(bench_with(banks[:15])) == (0, "part of it is no RAM")
+    # Fifteen whole banks, the last ending at 4 GiB: the two MiB are RAM.
+    whole = ((0x0, 0x400000), *((n * step, step) for n in range(1, 15)))
+    assert driver.paniclog_ram(bench_with(whole)) == (1, "")
 
 
 def test_without_a_tree_the_window_is_the_payload_s(driver: Driver) -> None:

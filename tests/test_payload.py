@@ -1311,6 +1311,82 @@ def test_pack_command_refuses_a_bad_blob(
     assert "--blob needs the ADT built here" in capsys.readouterr().err
 
 
+def test_a_packed_payload_carries_the_panic_log_the_loader_enables() -> None:
+    """Every payload the packer builds carries where XNU will write its panic log and
+    where the driver will find the copy, as tools.adt.adt writes them (PANIC_LOG_NODE):
+    the node PRAM, which XNU never looks up, a "reg" of zero, the size of 1 MiB, and
+    the record of the copy at zero."""
+    for board, base in (("pi5", 0x03000000), ("virt", 0x43000000)):
+        image, _, _ = make_macho()
+        packed, header = build_payload(
+            image, board=board, phys_base=base, upper_bank=True, apfs_route=True
+        )
+        adt = packed[header.adt_offset : header.adt_offset + header.adt_size]
+        assert read_prop(adt, "/pram", "reg") is None
+        assert read_prop(adt, "/PRAM", "reg") == bytes(16)
+        assert read_prop(adt, "/chosen", "embedded-panic-log-size") == u32(0x100000)
+        assert read_prop(adt, "/chosen", "dtv-panic-log") == bytes(16)
+
+
+def test_the_loader_tells_a_packed_payload(tmp_path: Path) -> None:
+    """The loader's own code (bootloader/src/paniclog.c with its walker) on the ADT a
+    real payload carries: the tree can be told, the kernel is told where to write, the
+    driver where the copy is. An older payload's tree, without the properties, is told
+    nothing and stays as it is."""
+    cc = compiler()
+    program = tmp_path / "loader_paniclog_host"
+    built = subprocess.run(
+        [
+            cc,
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{ROOT / 'bootloader' / 'include'}",
+            str(ROOT / "tests" / "loader_paniclog_host.c"),
+            str(ROOT / "bootloader" / "src" / "paniclog.c"),
+            str(ROOT / "bootloader" / "src" / "fdt.c"),
+            str(ROOT / "bootloader" / "src" / "adt.c"),
+            "-o",
+            str(program),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr.decode(errors="replace")
+    image, _, _ = make_macho()
+    packed, header = build_payload(
+        image, board="pi5", phys_base=0x03000000, upper_bank=True, apfs_route=True
+    )
+    adt = packed[header.adt_offset : header.adt_offset + header.adt_size]
+    tree = tmp_path / "payload.adt"
+
+    def run(tree_bytes: bytes, *command: str) -> bytes:
+        tree.write_bytes(tree_bytes)
+        ran = subprocess.run([str(program), *command, str(tree)], capture_output=True, check=True)
+        return ran.stdout
+
+    def told(tree_bytes: bytes) -> tuple[str, bytes]:
+        report, separator, left = run(tree_bytes, "record").partition(b"tree:\n")
+        assert separator
+        return report.decode(), left
+
+    assert run(adt, "has") == b"has: 1\n"
+    report, left = told(adt)
+    assert report == "enable: 1\nnamed: 1\n"
+    assert read_prop(left, "/pram", "reg") == struct.pack("<QQ", 0x7FE00000, 0x100000)
+    assert read_prop(left, "/chosen", "dtv-panic-log") == struct.pack("<QQ", 0x7FF00000, 0x100000)
+    assert read_prop(left, "/chosen", "embedded-panic-log-size") == u32(0x100000)
+    assert read_prop(left, "/chosen", "reserved-ranges") == bytes(128)  # the loader's to fill
+    # The tree of a payload packed before the panic log: nothing is told.
+    older = adt.replace(b"dtv-panic-log\0", b"dtv-panic-loz\0")
+    assert run(older, "has") == b"has: 0: the payload carries no /chosen/dtv-panic-log\n"
+    report, left = told(older)
+    assert report == "enable: 1\nnamed: 0\n"
+    assert read_prop(left, "/pram", "reg") == struct.pack("<QQ", 0x7FE00000, 0x100000)
+    assert read_prop(left, "/chosen", "dtv-panic-loz") == bytes(16)
+
+
 def test_the_loader_walks_a_tree_with_a_blob(tmp_path: Path) -> None:
     """The bootloader's own walker (bootloader/src/adt.c, compiled unchanged) on the tree
     the packer built with a 700 KB blob: the blob is found whole and the properties around

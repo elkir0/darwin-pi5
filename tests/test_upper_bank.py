@@ -236,14 +236,22 @@ def test_the_pairs_are_read_as_the_kernel_reads_them() -> None:
     ]
     # A property too short to hold a pair withholds nothing.
     assert reserved_ranges(adt_with_pairs([], size=8)) == []
-    cut = bytearray(adt_with_pairs([NETWORK_BANK]))
-    struct.pack_into("<I", cut, cut.index(PROPERTY_HEADER) + 32, 12)
-    del cut[cut.index(PROPERTY_HEADER) + 36 + 12 :][:4]
-    assert reserved_ranges(bytes(cut)) == []
+    # 12 bytes, with or without a pair written in them: a pair is 16, so there is
+    # nothing to withhold; and the properties that follow it in /chosen are read
+    # as they were.
+    short = adt_with_pairs([], size=12)
+    assert reserved_ranges(short) == []
+    assert read_prop(short, "/chosen", "embedded-panic-log-size") == bytes.fromhex("00001000")
 
 
 def test_the_reader_ends_cleanly_on_a_tree_that_ends_inside_itself() -> None:
     adt = build_adt(PI5, reserved_ranges=True)
+    # A property whose length is cut while all its bytes stay: the walker goes
+    # on where it should not, and answers nothing rather than a pair.
+    cut = bytearray(adt_with_pairs([NETWORK_BANK]))
+    struct.pack_into("<I", cut, cut.index(PROPERTY_HEADER) + 32, 12)
+    del cut[cut.index(PROPERTY_HEADER) + 36 + 12 :][:4]
+    assert reserved_ranges(bytes(cut)) is None
     for cut in (0, 1, 8, 9, 40, len(adt) // 2, len(adt) - 1):
         assert read_prop(adt[:cut], "/chosen", "reserved-ranges") is None
     assert read_prop(b"\xff" * 64, "/chosen", "reserved-ranges") is None

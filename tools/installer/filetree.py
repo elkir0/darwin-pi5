@@ -132,6 +132,10 @@ class Tree:
             raise InstallError(f"{guest!r} is not a plain path of the volume")
         return os.path.join(self.root, *parts)
 
+    def read(self, guest: str) -> bytes:
+        """The content of a file that is already there (the installer reads back what it wrote)."""
+        return Path(self.path(guest)).read_bytes()
+
     def _copy_data(self, source: str | Path, target: str) -> None:
         """The content, without the mark of a download.
 

@@ -687,6 +687,59 @@ def test_run_boot_passes_sleep_disabled_to_the_payload_argv(
     assert seen["machine_identifier"] is False
 
 
+@pytest.mark.parametrize("wanted", [True, False])
+def test_run_boot_joins_the_nvram_and_asks_for_the_panic_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wanted: bool
+) -> None:
+    """--nvram goes behind the payload, as the firmware joins the files of ramfsfile;
+    --panic-log asks the ADT for the pairs that the loader withholds it with."""
+    import tools.qemuboot.__main__ as qemuboot_main
+
+    seen: dict[str, object] = {}
+
+    def fake_payload_argv(**kwargs: object) -> list[str]:
+        seen.update(kwargs)
+        return ["pack"]
+
+    class FakeBoot:
+        log = "t.log"
+
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+    work = tmp_path / "work"
+    monkeypatch.setattr(qemuboot_main, "payload_argv", fake_payload_argv)
+    monkeypatch.setattr(
+        qemuboot_main,
+        "run_capture",
+        lambda argv, *, cwd: (work / "payload-t.bin").write_bytes(b"payload"),
+    )
+    monkeypatch.setattr(
+        qemuboot_main, "machine_dtb", lambda work, mem, cpus=1: tmp_path / "machine.dtb"
+    )
+    monkeypatch.setattr(qemuboot_main, "qemu_argv", lambda **kwargs: ["qemu"])
+    monkeypatch.setattr(qemuboot_main, "build_meta", lambda **kwargs: ["meta"])
+    monkeypatch.setattr(qemuboot_main, "meta_bytes", lambda meta: b"")
+    monkeypatch.setattr(qemuboot_main, "Boot", FakeBoot)
+    monkeypatch.setattr(
+        qemuboot_main,
+        "drive",
+        lambda boot, **kwargs: SimpleNamespace(
+            events=[], markers=[], nbytes=0, elapsed=0.0, hit=True
+        ),
+    )
+    nvram = tmp_path / "nvram.bin"
+    nvram.write_bytes(b"banks")
+    line = ["mock", "t", "--kernel", "k", "--ramdisk", "r", "--work", str(work)]
+    line += ["--nvram", str(nvram), "--panic-log"] if wanted else []
+    assert qemuboot_main.run_boot(build_parser().parse_args(line), MOCK, tmp_path / "r") == 0
+    assert seen["upper_bank"] is wanted
+    assert (work / "payload-t.bin").read_bytes() == (b"payloadbanks" if wanted else b"payload")
+
+
 def test_payload_argv_max_vnodes_adds_only_its_option(tmp_path: Path) -> None:
     kernel = tmp_path / "kernel.macho"
     kernel.write_bytes(b"k")

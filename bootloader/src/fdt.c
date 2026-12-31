@@ -964,6 +964,23 @@ void fdt_withheld(const struct fdt *fdt, uint64_t base, uint64_t window, uint64_
 	out->status = FDT_WITHHELD_WIDENED;
 }
 
+/*
+ * Copies a struct fdt_withheld field by field: the loader is freestanding,
+ * and a copy of a struct is a memcpy it has not.
+ */
+void fdt_withheld_copy(struct fdt_withheld *to, const struct fdt_withheld *from)
+{
+	uint32_t i;
+
+	to->end = from->end;
+	to->count = from->count;
+	to->status = from->status;
+	for (i = 0; i < FDT_MAX_WITHHELD; i++) {
+		to->ranges[i].start = from->ranges[i].start;
+		to->ranges[i].size = from->ranges[i].size;
+	}
+}
+
 /* Prints "label: 0xstart+0xsize" lines; the first one gets the label. */
 static void report_regions(const char *label, const struct fdt_region *regions, int count)
 {
@@ -1048,6 +1065,83 @@ void fdt_withheld_report(const struct fdt_withheld *withheld)
 	pl011_puts(PL011_BASE, withheld->count == 1 ? " range, " : " ranges, ");
 	report_decimal((uint32_t)pages);
 	pl011_puts(PL011_BASE, " pages\n");
+}
+
+/*
+ * Whether a range of RAM may be kept for the panic log (fdt.h): every byte
+ * of it inside the /memory banks, and none inside what the firmware
+ * reserved, the /reserved-memory children and the memory reservation block
+ * alike. The tree may say less than it knows: a full list of banks or of
+ * reserved regions, or of reservations, is refused, since what it does not
+ * tell may be sitting on the range.
+ */
+int fdt_paniclog_ram(const struct fdt *fdt, uint64_t start, uint64_t size, const char **refusal)
+{
+	struct fdt_region banks[FDT_MAX_BANKS];
+	uint64_t cursor = start;
+	int count;
+	int i;
+
+	*refusal = "no tree";
+	if (fdt == 0 || fdt_root(fdt) < 0 || size == 0u || start + size < start) {
+		return 0;
+	}
+	*refusal = "the tree has no /memory bank";
+	count = fdt_memory_banks(fdt, banks, FDT_MAX_BANKS);
+	if (count == 0) {
+		return 0;
+	}
+	if (count == FDT_MAX_BANKS) {
+		*refusal = "the tree does not say all of its /memory banks";
+		return 0;
+	}
+	/* The banks that hold the range, from its start up: each must begin where
+	 * the last one ended inside it. */
+	while (cursor < start + size) {
+		int found = 0;
+
+		for (i = 0; i < count && found == 0; i++) {
+			uint64_t bank_start;
+			uint64_t bank_end;
+
+			region_bounds(&banks[i], &bank_start, &bank_end);
+			if (bank_start <= cursor && cursor < bank_end) {
+				cursor = bank_end;
+				found = 1;
+			}
+		}
+		if (found == 0) {
+			*refusal = "part of it is no RAM";
+			return 0;
+		}
+	}
+	*refusal = "the firmware reserved part of it";
+	count = fdt_reserved_regions(fdt, banks, FDT_MAX_BANKS);
+	if (count == FDT_MAX_BANKS) {
+		*refusal = "the tree does not say all of its /reserved-memory children";
+		return 0;
+	}
+	for (i = 0; i < count; i++) {
+		uint64_t reserved_start;
+		uint64_t reserved_end;
+
+		region_bounds(&banks[i], &reserved_start, &reserved_end);
+		if (reserved_start < start + size && start < reserved_end) {
+			return 0;
+		}
+	}
+	count = fdt_reserved(fdt, banks, FDT_MAX_BANKS);
+	if (count == FDT_MAX_BANKS) {
+		*refusal = "the tree does not say all of its memory reservations";
+		return 0;
+	}
+	for (i = 0; i < count; i++) {
+		if (banks[i].start < start + size && start < banks[i].start + banks[i].size) {
+			return 0;
+		}
+	}
+	*refusal = "";
+	return 1;
 }
 
 /* Effective cells of a node as "address/size" in decimal, or "absent". */

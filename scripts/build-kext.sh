@@ -12,8 +12,10 @@
 #   1. tools/kexthdr generate writes the C++ declarations of Apple's IOMobileFramebufferLegacy,
 #      IOAccelerator, IOEthernetController, IO80211Controller, IO80211InfraProtocol (the Wi-Fi
 #      card as macOS's own), IONetworkInterface/IOEthernetInterface,
-#      IOBlockStorageDevice, IOHIDDevice, IOHIDEventDriver, IOPCIHostBridge and
-#      IOSerialStreamSync/IORS232SerialStreamSync (the port of Bluetooth)
+#      IOBlockStorageDevice, IOHIDDevice, IOHIDEventDriver, IOPCIHostBridge,
+#      IOSerialStreamSync/IORS232SerialStreamSync (the port of Bluetooth) and
+#      IONVRAMController (the NVRAM kept on the disk: a class of the kernel, whose slot its
+#      kernel entry does not export is named from our kernel)
 #      into build/kexts/gen/ (read from the collection at build time, never committed);
 #      IOEthernetController's pure slot 362,
 #      getHardwareAddress(IOEthernetAddress*), which no Apple subclass of the collection
@@ -156,6 +158,12 @@ python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_S
     --chain IOService:IOPCIBridge:IOPCIHostBridge \
     --pure-names-from AppleVirtualPlatformPCIE \
     --output "$GEN/IOPCIHostBridge.h" --report "$GEN/IOPCIHostBridge.json"
+# The parent of DtvNvram, the NVRAM of macOS on the disk (kexts/DtvGraphics/DtvNvram.cpp): a
+# class of the kernel, 277 slots, read in the collection and in our kernel both.  Its slots
+# 272 to 274 (sync, select, eraseBank) are placeholders; its 275 and 276 (read, write) are pure.
+python3 -m tools.kexthdr generate --collection "$COLLECTION" --kernel "$KERNEL_SYMBOLS" \
+    --chain IOService:IONVRAMController \
+    --output "$GEN/IONVRAMController.h" --report "$GEN/IONVRAMController.json"
 
 # 2. Compile.  -nostdinc needs the SDK's TargetConditionals.h (copied into build/kexts/sdk)
 #    and third_party/xnu/EXTERNAL_HEADERS for stdint.h.  -Wno-c99-designator: the kernel's own
@@ -176,6 +184,13 @@ for dir in osfmk bsd iokit libkern libsa pexpert security; do
     COMMON_FLAGS+=(-I"$XNU_EXPORT_HDRS/$dir")
 done
 cp "$(xcrun --sdk macosx --show-sdk-path)/usr/include/TargetConditionals.h" "$SDK/TargetConditionals.h"
+# DtvNvram calls an IOMedia of Apple's: the SDK's own headers of the two classes, whose slots are those of the
+# collection (open 272, read 273, write 274, synchronize 284, getPreferredBlockSize 295, getSize 296: docs/facts.md).
+mkdir -p "$SDK/IOKit/storage"
+for header in IOMedia.h IOStorage.h; do
+    cp "$(xcrun --sdk macosx --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Headers/IOKit/storage/$header" \
+        "$SDK/IOKit/storage/$header"
+done
 
 # Every source of the kext's directory: a driver is a file (or a .cpp over a .c core that its host
 # tests compile too), nothing to add here but its line in the vtable checks of step 5.
@@ -222,6 +237,7 @@ for pair in \
     DtvAirStation:IO80211InfraProtocol \
     DtvVirtioBlock:IOBlockStorageDevice \
     DtvUSBBlock:IOBlockStorageDevice \
+    DtvPanicLog:IOBlockStorageDevice \
     DtvUSBHIDDevice:IOHIDDevice \
     DtvPowerButton:IOHIDDevice \
     DtvUSBHIDPointer:IOHIDEventDriver \
@@ -229,6 +245,7 @@ for pair in \
     DtvPCIBridge:IOPCIHostBridge \
     DtvFan:IOService \
     DtvHardwareReset:IOService \
+    DtvNvram:IONVRAMController \
     DtvHevc:IOService \
     DtvHevcUserClient:IOUserClient \
     DtvClock:IOService \

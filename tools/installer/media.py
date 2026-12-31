@@ -12,6 +12,10 @@ the decryption through macOS's ``aea`` follow Project Malum's ``install_media.py
 2026 cam396. The digests were first pinned by Pectin (https://github.com/Cosmo/pectin, 093ac1c),
 MIT, and measured again here on our own copy.
 
+Without Apple's tools (Linux, Windows; or ``DTV_INSTALL_PORTABLE=1`` anywhere) the same is done by
+``crypto`` (libcrypto, else ``openssl``), ``aea`` (ours) and ``lzfse``; the download goes by
+``curl`` wherever it is found, else by ``urllib`` with ranges. On a Mac, nothing changes.
+
 SPDX-License-Identifier: MIT
 """
 
@@ -24,6 +28,7 @@ import hmac
 import json
 import os
 import plistlib
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -37,6 +42,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from tools.installer import aea as aea_reader
+from tools.installer import crypto
 from tools.installer.common import (
     CHUNK,
     EXIT_CHECK,
@@ -68,6 +75,21 @@ AEA = "/usr/bin/aea"
 CURL = "/usr/bin/curl"
 KEY_HOST = "https://wkms-public.apple.com/"
 P256_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+PORTABLE = "DTV_INSTALL_PORTABLE"
+
+
+def portable() -> bool:
+    """Whether Apple's tools are left alone even where they are: the user said so."""
+    return os.environ.get(PORTABLE, "") == "1"
+
+
+def tool(path: str) -> str | None:
+    """A tool by its fixed path when it is there, else by its name on the ``PATH``; None when it
+    is nowhere (the Python of a kit may run on a Linux that has ``curl`` in ``/usr/bin`` only)."""
+    if Path(path).is_file():
+        return path
+    found = shutil.which(Path(path).name)
+    return found or None
 
 
 @dataclass(frozen=True)
@@ -192,8 +214,119 @@ def usual_folders(work: Path) -> list[Path]:
 def _curl_command(part: Path, url: str, *, quiet: bool) -> list[str]:
     """``curl``'s line: its own bar on a terminal; silent, with its errors, for a listener."""
     silent = ["--silent", "--show-error"] if quiet else []
-    command = [CURL, "-q", *silent, "--fail", "--location", "--proto", "=https,file"]
+    command = [curl() or CURL, "-q", *silent, "--fail", "--location", "--proto", "=https,file"]
     return [*command, "--retry", "5", "--continue-at", "-", "--output", str(part), url]
+
+
+def curl() -> str | None:
+    """``curl`` by its path on a Mac, by its name elsewhere, or None."""
+    return tool(CURL)
+
+
+RETRIES, PATIENCE = 5, 60.0  # of the download by urllib: attempts, seconds without a byte
+
+
+class _Remote:
+    """The file of a server, read from ``have`` on with range requests. A connection that is cut
+    is made again; a server that ignores ranges, or gives less than it says, ends the download
+    with an error, never with a short file taken for whole."""
+
+    def __init__(self, url: str, size: int, have: int) -> None:
+        self.url, self.size, self.place = url, size, have
+        self._response = None
+
+    def _connect(self) -> None:
+        request = urllib.request.Request(
+            self.url, headers={"User-Agent": "darwin-pi5-install", "Range": f"bytes={self.place}-"}
+        )
+        answer = urllib.request.urlopen(request, timeout=30)
+        partial = answer.status == 206 and str(answer.headers.get("Content-Range", "")).startswith(
+            f"bytes {self.place}-"
+        )
+        whole = answer.status == 200 and self.place == 0  # no ranges, nothing to resume: fine
+        if not (partial or whole):
+            answer.close()
+            raise InstallError(
+                f"{self.url.split('/')[2]} does not send a part of the file: the download "
+                "cannot go on where it was",
+                hint="delete the .part file and run again",
+            )
+        self._response = answer
+
+    def close(self) -> None:
+        if self._response is not None:
+            with contextlib.suppress(OSError):
+                self._response.close()
+        self._response = None
+
+    def read(self, count: int) -> bytes:
+        """The next ``count`` bytes of what is left; ``b""`` at the end of the file."""
+        if self.place >= self.size:
+            return b""
+        try:
+            if self._response is None:
+                self._connect()
+            data = self._response.read(min(count, self.size - self.place))
+        except urllib.error.HTTPError as error:
+            raise InstallError(f"HTTP {error.code} from {self.url.split('/')[2]}") from None
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            self.close()
+            raise OSError(str(getattr(error, "reason", error)) or type(error).__name__) from None
+        if data:
+            self.place += len(data)
+        return data  # type: ignore[no-any-return]
+
+
+def _pull_urllib(part: Path, url: str, size: int) -> int:
+    """``curl``'s exit code, for a download by ``urllib``: 0 when whole. What ``curl`` would say
+    is a warning, as before; a run that is stopped raises ``KeyboardInterrupt`` as it does."""
+    have = part.stat().st_size if part.exists() else 0
+    if have > size:
+        raise InstallError(f"{part} is longer than the restore image", hint="delete it, run again")
+    progress = Progress("downloading", size)
+    progress.done = have
+    remote = _Remote(url, size, have)
+    tries, pause = 0, 1.0
+    try:
+        with part.open("ab") as target:
+            while remote.place < size:
+                try:
+                    data = remote.read(CHUNK)
+                except OSError as error:
+                    tries += 1
+                    if tries > RETRIES:
+                        warn(f"{error}")
+                        return 56  # curl's CURLE_RECV_ERROR
+                    warn(f"connection lost ({error}), trying again in {pause:.0f} s")
+                    time.sleep(pause)
+                    pause = min(2 * pause, 30)
+                    remote = _Remote(url, size, remote.place)
+                    continue
+                if not data:
+                    # the answer ended before the file does: a cut looks exactly like that, so
+                    # the connection is made again at the same place, and counted like a loss
+                    if remote.place >= size:
+                        break
+                    tries += 1
+                    if tries > RETRIES:
+                        raise InstallError(
+                            f"the download stopped at {human(remote.place)} of {human(size)}",
+                            hint="run the same command to go on",
+                        )
+                    warn(
+                        f"the answer ended at {human(remote.place)}, trying again in {pause:.0f} s"
+                    )
+                    time.sleep(pause)
+                    pause = min(2 * pause, 30)
+                    remote = _Remote(url, size, remote.place)
+                    continue
+                tries, pause = 0, 1.0  # something came: the count starts again
+                target.write(data)
+                progress.add(len(data))
+    finally:
+        remote.close()
+        progress.end()
+    return 0 if remote.place >= size else 18  # curl's CURLE_PARTIAL_FILE
 
 
 def _pull(command: list[str], part: Path, size: int) -> int:
@@ -237,8 +370,9 @@ def download_ipsw(
     size: int = IPSW_SIZE,
     checking: Callable[[Path], None] = _check_part,
 ) -> Path:
-    """Download with macOS's ``curl``; a download that stopped goes on where it was. ``checking``
-    checks what came (the engine of the window gives one that says its stage first)."""
+    """Download with ``curl`` (found by name where it is not at its Mac's path), else with
+    ``urllib`` and ranges; a download that stopped goes on where it was. ``checking`` checks what
+    came (the engine of the window gives one that says its stage first)."""
     final = folder / IPSW_NAME
     if final.exists():
         check_ipsw(final)
@@ -252,9 +386,20 @@ def download_ipsw(
     if have < size:
         say(f"== downloading {human(size - have)} from {url.split('/')[2]} into {folder}")
         say("   it can be stopped (Ctrl-C) and goes on from there the next time")
-        command = _curl_command(part, url, quiet=hearing() is not None)
-        if _pull(command, part, size):
+        found = curl()
+        if found is not None:
+            command = _curl_command(part, url, quiet=hearing() is not None)
+            code = _pull(command, part, size)
+        else:
+            code = _pull_urllib(part, url, size)
+        if code:
             raise InstallError("the download stopped", hint="run the same command to go on")
+        got = part.stat().st_size if part.exists() else 0
+        if got != size:  # never a short file taken for whole
+            raise InstallError(
+                f"the download ended at {human(got)} of {human(size)}",
+                hint="run the same command to go on",
+            )
     if size == IPSW_SIZE:
         checking(part)
     part.replace(final)
@@ -268,7 +413,9 @@ def download_ipsw(
 
 
 def _openssl(*arguments: str, data: bytes | None = None) -> bytes:
-    return run([OPENSSL, *arguments], what=f"openssl {arguments[0]}", data=data)
+    """``openssl`` the program: at its Mac's path, or by its name (the tests and the program's way
+    of ``crypto`` both come here)."""
+    return run([tool(OPENSSL) or OPENSSL, *arguments], what=f"openssl {arguments[0]}", data=data)
 
 
 def key_request(header: bytes) -> tuple[str, bytes, bytes]:
@@ -338,30 +485,15 @@ def _ghash(key: bytes, content: bytes) -> int:
 
 
 def gcm_open(key: bytes, nonce: bytes, sealed: bytes) -> bytes:
-    """AES-256-GCM of a short message: ``openssl`` has the cipher, not the mode, on its line."""
-    content, tag = sealed[:-16], sealed[-16:]
-    counter = nonce + b"\0\0\0\1"
-    blocks = _openssl("enc", "-aes-256-ecb", "-nopad", "-K", key.hex(), data=bytes(16) + counter)
-    expected = _ghash(blocks[:16], content) ^ int.from_bytes(blocks[16:32], "big")
-    if not hmac.compare_digest(expected.to_bytes(16, "big"), tag):
-        raise InstallError("the key of the image does not authenticate", code=EXIT_CHECK)
-    start = (nonce + b"\0\0\0\2").hex()
-    return _openssl("enc", "-d", "-aes-256-ctr", "-K", key.hex(), "-iv", start, data=content)
+    """AES-256-GCM of a short message, by ``crypto``: the program on a Mac (it has the cipher,
+    not the mode, on its line), libcrypto elsewhere."""
+    return crypto.picked().gcm_open(key, nonce, sealed)
 
 
 def unwrap_key(private: bytes, sealed: bytes, wrapped: bytes) -> bytes:
-    if len(sealed) != 65 or sealed[0] != 4:
-        raise InstallError("the key of the image has another form", code=EXIT_CHECK)
-    with tempfile.TemporaryDirectory() as folder:
-        mine, other = Path(folder, "key.pem"), Path(folder, "other.pem")
-        mine.write_bytes(private)
-        text = base64.encodebytes(P256_PREFIX + sealed).decode()
-        other.write_text(f"-----BEGIN PUBLIC KEY-----\n{text}-----END PUBLIC KEY-----\n")
-        public = _openssl("pkey", "-in", str(mine), "-pubout", "-outform", "DER")
-        shared = _openssl("pkeyutl", "-derive", "-inkey", str(mine), "-peerkey", str(other))
-    if not public.startswith(P256_PREFIX) or len(shared) != 32:
-        raise InstallError("the server's key is not a P-256 key", code=EXIT_CHECK)
-    key, nonce = hpke_schedule(shared, sealed, public[len(P256_PREFIX) :])
+    """The key of an image: the server's key opens what it sealed for our public key."""
+    public, shared = crypto.picked().ecdh(private, sealed)
+    key, nonce = hpke_schedule(shared, sealed, public)
     return gcm_open(key, nonce, wrapped)
 
 
@@ -372,8 +504,14 @@ def _get(url: str) -> bytes:
             return answer.read()
     except (urllib.error.URLError, OSError) as error:
         # the Python of the command line tools may have no certificates: curl has the system's
+        found = curl()
+        if found is None:
+            raise InstallError(
+                f"the key of the image could not be read from {KEY_HOST} ({error})",
+                hint="this step needs the network once, even with a restore image of your own",
+            ) from None
         try:
-            return run([CURL, "-q", "--fail", "-sS", "--proto", "=https", url], what="curl")
+            return run([found, "-q", "--fail", "-sS", "--proto", "=https", url], what="curl")
         except InstallError as second:
             failed = f"the key of the image could not be read from {KEY_HOST} ({error})"
             # A certificate counts from one date to another: one that both refuse is most often a
@@ -396,6 +534,31 @@ def _get(url: str) -> bytes:
 
 
 def _decrypt(source: IO[bytes], total: int, key: bytes, out: Path, what: str) -> str:
+    """Through macOS's ``aea`` when it is there (and not ``DTV_INSTALL_PORTABLE=1``), else through
+    ours; both ways at once: the SHA-256 of what comes out."""
+    if not portable() and Path(AEA).is_file():
+        return _decrypt_apple(source, total, key, out, what)
+    return _decrypt_ours(source, total, key, out, what)
+
+
+def _decrypt_ours(source: IO[bytes], total: int, key: bytes, out: Path, what: str) -> str:
+    """Our reader (``aea.py``): a stream in, a file out, every cluster checked before a byte
+    of it is written. A wrong byte is an ``InstallError`` that names the image and the cluster."""
+    digest = hashlib.sha256()
+    with out.open("wb") as target:
+
+        def write(piece: bytes) -> None:
+            target.write(piece)
+            digest.update(piece)
+
+        try:
+            aea_reader.extract(source.read, key, write, name=what)
+        except OSError as error:
+            raise InstallError(f"{what}: {error}") from None
+    return digest.hexdigest()
+
+
+def _decrypt_apple(source: IO[bytes], total: int, key: bytes, out: Path, what: str) -> str:
     """Through macOS's ``aea``, both ways at once; the SHA-256 of what comes out."""
     # The key goes by a file that this user alone reads: a command line can be read by any user.
     with tempfile.TemporaryDirectory() as folder, out.open("wb") as target:

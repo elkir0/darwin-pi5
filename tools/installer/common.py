@@ -13,7 +13,7 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 CHUNK = 4 << 20
 
@@ -127,7 +127,7 @@ def run(
         done = subprocess.run(words, input=data, capture_output=True, cwd=cwd, env=env)
     except FileNotFoundError:
         raise InstallError(
-            f"{what}: {words[0]} is not on this Mac",
+            f"{what}: {words[0]} is not on this computer",
             hint="run `doctor` to see which tools are missing",
             code=EXIT_MISSING,
         ) from None
@@ -158,6 +158,29 @@ def need_free(folder: Path, size: int, what: str) -> None:
             hint="free some space, or give another folder with --work",
             code=EXIT_MISSING,
         )
+
+
+def make_room(handle: BinaryIO, size: int) -> None:
+    """Give a new file its size without writing it. Linux and macOS leave a hole; Windows does so
+    in a file that is marked sparse, and would take the whole size from the disk otherwise."""
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        handle.flush()
+        done = ctypes.c_uint32()
+        # FSCTL_SET_SPARSE; a file system that has no such files (exFAT) refuses it, and is right
+        ctypes.WinDLL("kernel32").DeviceIoControl(  # type: ignore[attr-defined]
+            ctypes.c_void_p(msvcrt.get_osfhandle(handle.fileno())),  # type: ignore[attr-defined]
+            0x000900C4,
+            None,
+            0,
+            None,
+            0,
+            ctypes.byref(done),
+            None,
+        )
+    handle.truncate(size)
 
 
 class Progress:

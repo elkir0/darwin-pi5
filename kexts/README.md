@@ -338,6 +338,47 @@ and the linked `build/kexts/DtvGraphics`.
   connector, on RP1's PWM1, regulated once a second on the firmware's temperature by Raspberry Pi OS's curve. Whatever is in
   doubt is full speed: a temperature that cannot be read, a driver that stops, a system that powers off. It publishes
   `temperature-millicelsius`, `fan-duty`, `fan-rpm` and `throttled`. After Project Malum's (MIT).
+- `DtvNvram` (`DtvNvram.cpp` over the core `dtv_nvram.c`; `dtvnvram=0` = off, absent or 1 = on; off too
+  without `/chosen/dtv-nvram-banks`): **the NVRAM of macOS is kept on the disk**, so that what it stores there
+  (Lockdown Mode, the values the `nvram` command sets) is there at the next start. It is an `IONVRAMController`,
+  as a flash chip's driver is: `IONVRAMController::registerService()` hands it to `IODTNVRAM`, which reads the
+  header of each bank through `select()` and `read()` (`IONVRAMCHRPHandler::setController()` ->
+  `findCurrentBank()`) and publishes the resource `IONVRAM`; a save of macOS is then `select()`, `eraseBank()`,
+  `write()` of the whole bank and `sync()` (`serializeVariables()`). The driver answers from memory: the two
+  banks that `bootloader/src/nvram.c` copied into `/chosen/dtv-nvram-banks` from `nvram.bin`, the 32 KiB file of
+  the FAT32 partition `BOOT` that the firmware loads behind the payload (`ramfsfile=payload-strict.bin,nvram.bin`).
+  What macOS changed is written back to the file by the core, through the BSD layer. The root is mounted from a
+  volume that `vfs_statfs()` names (`f_mntfromname`, `disk2s1`), on a disk that APFS makes for its container: the
+  driver goes up from it in the registry to the last `IOMedia` under the `IOBlockStorageDriver` (`disk0`), whose
+  first partition is `BOOT`. It is read and written as an `IOMedia` (`IOStorage::read()`, `write()`, `synchronize()`),
+  on a thread call of the driver's own; the core copies what is to be written under the lock, and writes the copy
+  under none. As long as there is no root it tries again. **Never through `/dev`**: macOS unmounts it before the last
+  save, and a device of it that a driver holds open stops `fskit_helper`, then the shutdown, for ever (two restarts of
+  two on the board, 2026-12-30). The partition is open for a read or a write only; a save waits while a person has
+  `BOOT` mounted. So USB, NVMe, virtio and a disk
+  behind Apple's own USB stack are all alike. Only whole sectors inside the clusters of `nvram.bin` are ever
+  written, and only once the file was found to hold the banks this start was handed: another disk's file, or one
+  replaced while macOS ran, is left alone for good. The bank that is not the current one is written first and
+  whole, then flushed (`VNOP_FSYNC`): a power cut at any moment leaves one whole bank. Saves in a burst are
+  written once a second; what is pending is written before a power off (`systemWillShutdown`), with a wait of at
+  most 5 s, so that a dead disk never holds the shutdown. Before the disk is found the changes wait in memory.
+  **The secrets are never kept** (`current-network` and `preferred-networks`, which hold the password of the Wi-Fi; the
+  tokens of Find My; the keys of the Bluetooth; the passcode blobs): a Mac has them in a chip, and `BOOT` is a FAT
+  partition that anybody who holds the disk reads. Nor are the names that could change the next start (`boot-args`,
+  `boot-command`, `security-mode`, the nonces, `csr-active-config`): all are taken out of a bank before it is stored, with
+  or without a GUID before the name, and out of the file of a version that kept them. The boot line of this machine is
+  its payload's, and root may set any NVRAM variable with SIP on (`IONVRAM.cpp`: `verifyPermission()` consults
+  `csr_check()` for the internal build bit alone). The log has one line at each change of state, prefix `dtv nvram: `, and never the value of a
+  variable. Its parent is a class of the kernel: the header `tools/kexthdr` generates names the slot its kernel
+  entry does not export (`getMetaClass`) from our kernel's own vtable. The core is C11 over a struct of ops,
+  tested on the host over a strict fake disk (`tests/dtv_nvram_host.c`): the banks as xnu reads them, the FAT32
+  volume at 1, 8 and 64 sectors a cluster, a file short, long, absent or of another disk, a write cut at every
+  sector boundary (a child process ended in the write), and the file replaced in five ways while macOS runs.
+  The image of the fake is read by the installer's own FAT32 reader, and the core finds the file in the image the
+  installer's own writer builds. On the board since 2026-12-30.
+  The hand-over needs kernel patch 0264: `IODTPlatformExpert::registerNVRAMController()` gives the controller to a
+  member that only Apple's own `processTopLevel()` sets, which the board's `BCM2712PlatformExpert` replaces. Without
+  it macOS reads what the file holds and writes nothing back ("No _nvramController").
 - `DtvHardwareReset` (`DtvHardwareReset.cpp` over the core `dtv_wdog.c`; `dtvwatchdog=N` with `N` in 5..15 s, absent or 0 = off and
   touches nothing; 15 in the daily and strict profiles): **the board starts again by itself when the kernel stops**, by the
   hardware watchdog of BCM2712's power manager at physical `0x107d200000` (`pm@7d200000`, mapped solely through
@@ -352,6 +393,21 @@ and the linked `build/kexts/DtvGraphics`.
   longest gaps seen. To read a panic on the screen: `dtvwatchdog=0`. For the bench only, `dtvwdogtest=1|2|3` stops the kernel
   on purpose after 120 s. After Pectin (`b831063`, `f1f70b5`) and Project Malum (`e01c4d8`), MIT; tested on the host over a
   fake time-running counter (`tests/dtv_wdog_host.c`) and on the board (`m27-ssd-23`).
+- `DtvPanicLog` (`DtvPanicLog.cpp` over the core `dtv_paniclog.c`; `dtvpaniclog=0` turns it off, absent or 1 leaves it
+  on): the **kernel's panic log kept across the restart**, as a report in `/Library/Logs/DiagnosticReports`. The
+  watchdog restarts the board 15 s after a panic, and the text on the serial port is lost. The bootloader copies the log
+  to RAM the kernel withholds (`bootloader/src/paniclog.c`) and names the copy in `/chosen/dtv-panic-log`; the driver
+  reads the copy once by its address and shows it as a read-only disk of 1 MiB that carries
+  `EmbeddedDeviceTypePanicLog`, the disk macOS's `DumpPanic` searches for. The disk is registered only once the kernel's
+  own wait for the startup disk is over (the media of the UUID in `/chosen/root-matching`, else what `rd=` names), on a
+  thread call: it never takes a disk number ahead of the startup disk and never delays the start. It is taken away 5 s
+  after it was read from its first byte to its last, since macOS cannot mount it. A start without a panic publishes
+  nothing. One line of `dtv paniclog: ` at each step. On the board since 2026-12-30. Tested on the host
+  (`tests/dtv_paniclog_host.c`). The header the core reads is checked against the kernel's own `debug.h` when the
+  kernel's sources are there (`DTV_XNU_SOURCE`), and the shell's vtable against Apple's `IOBlockStorageDevice` when the
+  collection and an unstripped kernel are named (`DTV_KEXT_COLLECTION`, `DTV_KERNEL_SYMBOLS`): both in
+  `tests/test_dtv_paniclog.py`, skipped with their reason otherwise. After Pectin (`ddc8073`), MIT; `docs/install.md`,
+  "After a crash".
 - `DtvClock` (`DtvClock.cpp` over the cores `dtv_clock.c` and `dtv_clockgov.c`; `dtvclock=1|2|3`, off without it): the ARM cores' clock through the
   VideoCore firmware's property tags. `dtvclock=1` logs one line of the ARM, V3D and CORE clocks (rate and measured), the
   temperature, the core voltage and the throttle word at the start and then every 10 s for 120 s. `dtvclock=2` also raises

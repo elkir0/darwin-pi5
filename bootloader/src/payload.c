@@ -6,6 +6,7 @@
 #include "fdt.h"
 #include "lz4.h"
 #include "mmu.h"
+#include "paniclog.h"
 #include "pl011.h"
 
 #include <stdint.h>
@@ -490,6 +491,12 @@ uint64_t payload_choose_unpack_addr(uint64_t container_addr, uint64_t container_
 	}
 
 	/* Collect every range the unpacked payload must avoid. */
+	/* The RAM of the panic log (paniclog.h), whether or not this start keeps
+	 * one: a log written there by the start before must reach the loader's copy
+	 * whole (bootloader/src/paniclog.c). */
+	obstacles[nobs].start = PANICLOG_BASE;
+	obstacles[nobs].size = PANICLOG_REGION_SIZE;
+	nobs++;
 	if (loader_end > loader_start) {
 		obstacles[nobs].start = loader_start;
 		obstacles[nobs].size = loader_end - loader_start;

@@ -661,6 +661,13 @@ void mmu_record_dirty(uint64_t start, uint64_t size)
 	g_dirty_count++;
 }
 
+void mmu_invalidate(uint64_t start, uint64_t size)
+{
+	if (g_mmu_enabled) {
+		dcache_civac_mapped(start, size);
+	}
+}
+
 int mmu_enable(const struct fdt *fdt, uint64_t dtb, const struct fdt_region *initrd)
 {
 	struct mmu_config cfg;

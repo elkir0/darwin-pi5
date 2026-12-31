@@ -35,7 +35,12 @@ their hooks into Apple's binary do not.
 
 | Project | Read up to | On | To do |
 |---|---|---|---|
-| Pectin | `5d751dd` | 2026-12-28 | the element of WPA2's message 2 (`dbb7979`) and the Bluetooth cancels (`a1ce291`); DDR50 for the Wi-Fi link, Malum's way; the board's picture in About This Mac (`1397328`); an NVMe disk behind a switch (issue 69, branch `project/nvme-behind-pcie-switch`); raw pointers in argument buffers (`3a504ca`); hardware cursor; request 73 |
-| Project Malum | `9e7ee669` | 2026-12-28 | nothing new since; its NVMe commands, several at once (`2f70a82d`, `783248d9`, `5e0acfd2`); see whether our `en0` carries `IOPrimaryInterface`; its `docs/WIFI_PERF.md`: DDR50 gave some 15 %, copies by words and no rest between frames more |
+| Pectin | `925e0e5` | 2026-12-30 | the HDMI signal cut when the screen sleeps (`b3dd4bb`); a frozen desktop started again (`f2f885c`); then as before: WPA2's message 2 (`dbb7979`), the Bluetooth cancels (`a1ce291`), the board's picture in About This Mac (`1397328`), an NVMe disk behind a switch (issue 69), raw pointers in argument buffers (`3a504ca`), the hardware cursor |
+| Project Malum | `add7cab` | 2026-12-30 | HDR and the wake by network (request 141), later; its NVMe commands, several at once (`2f70a82d`, `783248d9`, `5e0acfd2`); see whether our `en0` carries `IOPrimaryInterface` |
+
+Taken on 2026-12-30, into the version after Beta 05: the settings of the NVRAM on the disk and the report of a panic
+(Pectin `9648529`, `ddc8073`), and the three small volumes of the right disk (the finding of Malum `88db789`, another way).
+Pectin's pictures of incomplete windows (`b3ffb89`, `9530bb6`) are not ours to mend: its `tests/pi/window_pictures.m` passes on our
+board, 20 pictures of 20 the same with 1 layer and with 40.
 
 What was taken each time: `docs/research/`, the pages named after the two projects.

@@ -1,7 +1,8 @@
 # Making a disk: the installer
 
 This page is for somebody who wants to try macOS on a Raspberry Pi 5 and does not write programs.
-It takes an Apple silicon Mac, a drive with nothing on it that you need, and an evening.
+It takes an Apple silicon Mac (or [a computer with Linux](#on-linux-or-on-windows), new and less tried), a drive with nothing on it that you
+need, and an evening.
 
 !!! warning "Read this first"
 
@@ -38,7 +39,7 @@ Ethernet, the graphics chip, video and sound by HDMI, restart and shut down ([th
 
 ## What you need
 
-- A **Mac with Apple silicon**, macOS 14 or later, and about **100 GB free** (75 GB if the restore image is there already).
+- A **Mac with Apple silicon**, macOS 14 or later (without one: [Linux or Windows](#on-linux-or-on-windows)), and about **100 GB free** (75 GB if the restore image is there already).
 - The **restore image** of macOS 27.2.1, `UniversalMac_27.2.1_26B131_Restore.ipsw`, 25.6 GB. If you do not have it, the installer
   takes it from Apple's public server when you say so.
 - A **USB SSD of 64 GB or more** (a memory stick works in principle and is very slow).
@@ -143,6 +144,29 @@ whole drive, and that is the only thing done with it. The drive is written, read
 
 Count some 5 minutes on a fast SSD, and hours on a memory stick.
 
+## On Linux or on Windows
+
+No Mac is needed since this version: the installer opens the restore image, writes the volumes of macOS and checks them by
+itself, where on a Mac it uses Apple's own tools. The window is for the Mac only; here it is the Terminal and the same kit.
+
+!!! warning "Newer and less tried than the way of the Mac"
+
+    - **Linux**: a disk image was made whole on Debian 13 (arm64, in a virtual machine), read again on a Mac, where Apple's `fsck` found
+      nothing to say, and started in the emulator to the end of its first start. The writing of a drive was tried there on a virtual disk that the test called a
+      USB one: written, read back and equal, partition by partition. **Not tried with a real stick or SSD.**
+    - **Windows**: the code is there and is tested with a pretended Windows. **It has never run on a real one.** Look twice at the drive
+      that it names, and tell us how it went.
+    - No disk made this way was started on a board yet.
+
+What it takes: Python 3.9 or later, about 100 GB free on a disk of the computer, and the restore image, as above. On Windows take
+Python from [python.org](https://www.python.org/downloads/windows/).
+
+| | Linux | Windows |
+|---|---|---|
+| The commands | the same: `python3 darwin-pi5-install doctor`, then `ipsw`, `image`, `write` | the same with `py darwin-pi5-install` in place of `./darwin-pi5-install` |
+| Writing the drive | it asks for your password by `sudo` | open the Terminal by *Run as administrator* first; `doctor`, `ipsw` and `image` need no such right |
+| The drives offered | USB drives and card readers; never the disk of the system, one in use, or one inside the computer | the same |
+
 ## The Pi
 
 1. Take out the SD card, put the drive on a **blue** USB port, plug the screen in before the power.
@@ -162,6 +186,50 @@ The Pi 5 finds the drive with its factory settings. Its bootloader reads disks p
 NVMe, USB, again). **The installer never writes to the board's own memory (EEPROM)**, and nor does the disk. If you changed that
 order yourself, put USB (`4`) back in it.
 
+### After a crash
+
+When macOS itself stops (a *kernel panic*), the Pi starts again by itself about 15 seconds later.
+Since this version macOS writes a **crash report** at the next start, as on a Mac, and says in a window that
+your computer was restarted because of a problem. *Ignore* closes the window. *Report* offers to send the
+report to Apple, whose servers this kernel refuses: use the file below instead. Until you chose one of
+the two, the window comes back at each start; and after a power cut macOS may first ask whether to open your
+applications again, and goes on by itself after a minute.
+
+The report is a file in this folder of the disk:
+
+```text
+/Library/Logs/DiagnosticReports
+```
+
+The folder belongs to the administrator (`root`), so look in it from the Terminal:
+
+```sh
+sudo ls -lt /Library/Logs/DiagnosticReports
+```
+
+The newest file is the last report. To send it by hand, copy it to your desktop, then attach that copy
+to your message:
+
+```sh
+sudo cp "/Library/Logs/DiagnosticReports/NAME" ~/Desktop/
+```
+
+**The report stays on the disk and nothing in this kit ever sends it.** With the network guard of the
+*strict* and *everyday* ways to start (`dtvnet_open=2`, [boot profiles](boot-profiles.md)) the Pi
+cannot reach Apple's networks and cannot look up Apple's domains.
+
+Read the report before you show it to anybody. It holds what the kernel wrote when it stopped: the
+version of macOS, the line that says why, the backtrace of the thread that panicked, the **name of the
+program that panicked** with its process number, the list of the kernel's extensions, and a picture of
+what was running at that moment (a *stackshot*), which names the other processes. So it can say which
+programs you had open. If you do not want that in it, send only the first lines, up to the first
+backtrace.
+
+Only a kernel panic leaves such a report. If the power is cut, or the Pi freezes without a panic, there
+is none.
+
+The text of a panic is not on the screen: the last picture stays there until the Pi starts again.
+
 ### Strict or open
 
 The disk has both ways to start, and *strict* is the one to use. *Open* is for who adds something among the system's own files, a
@@ -175,6 +243,27 @@ other, and restart:
 #ramfsfile=payload.bin
 ramfsfile=payload-strict.bin
 ```
+
+### The file `nvram.bin`
+
+`BOOT` holds a small file, `nvram.bin` (32 KB), with the settings macOS keeps in NVRAM: Lockdown Mode, the
+startup disk, what the `nvram` command sets. macOS writes it while it runs, as on a Mac it would write a memory
+chip: **do not edit it, and leave it on the disk when you copy its files elsewhere.** The values belong to this
+disk and move with it to another board. The password of your Wi-Fi, which macOS puts there too on a Mac, is **not** written in it.
+
+The line `ramfsfile=` of `config.txt` loads it behind the payload: keep the `,nvram.bin` at the end of the line
+that has no `#`, or the settings stop being kept.
+
+**To reset these settings** (as "Reset NVRAM" does on a Mac): shut the Pi down, put the drive on another
+computer, mount the partition `BOOT` (`sudo diskutil mount disk4s1`, with your drive's number), and replace
+`nvram.bin` by an empty file of the same name:
+
+```sh
+python3 -c 'from tools.adt.nvram import nvram_file; open("/Volumes/BOOT/nvram.bin", "wb").write(nvram_file())'
+```
+
+Run it from the folder of the kit. The file it writes has one empty bank and one that was never used. Do not
+simply delete the file: macOS would start without NVRAM and keep nothing, as before this version.
 
 Beta 01 and Beta 02 had *everyday* in the place of *open*: stand-ins answered there for Apple's Sandbox, macOS kept the Wi-Fi off, and some
 folders made then are refused to their own programs in *strict*, which end again and again. If you used it, make the disk again.
@@ -192,6 +281,7 @@ folders made then are refused to their own programs in *strict*, which end again
 | `the drive does not give back what was written` | write it again; a second time means a bad drive, cable or hub |
 | The Pi's light blinks and nothing comes | the supply (5 A), the blue port, no SD card, another drive |
 | It starts, then stops on text or on black | take a picture. The debug connector (3 pins, 115200 baud) tells the whole story ([test rig](hardware/test-rig.md)) |
+| The screen freezes, then the Pi starts again | the kernel panicked. The report is on the disk after the start: [After a crash](#after-a-crash) |
 
 A newer version of the kit means making the disk again, which erases what you kept on it: there is no command that updates a disk yet.
 

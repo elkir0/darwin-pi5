@@ -1,6 +1,6 @@
 """``./darwin-pi5-install``: the command line of the kit (docs/install.md).
 
-    doctor        what this Mac has and lacks
+    doctor        what this computer has and lacks
     ipsw          find the restore image of macOS, or download it when you say so
     radio         check or download the Wi-Fi and Bluetooth chip's firmware
     image         make the disk image, from the restore image and your answers
@@ -28,7 +28,9 @@ from pathlib import Path
 
 from tools.installer import (
     drives,
+    hosts,
     image,
+    lzfse,
     media,
     py39,  # noqa: F401 -- before the tools
     radio,
@@ -40,6 +42,7 @@ from tools.installer import (
 from tools.installer.common import (
     EXIT_ERROR,
     EXIT_MISSING,
+    EXIT_REFUSED,
     EXIT_USAGE,
     KIT,
     TOOLS,
@@ -82,12 +85,21 @@ def doctor(options: argparse.Namespace) -> int:
         bad += good is False
         say({True: "  ok       ", False: "  missing  ", None: "  note     "}[good] + text)
 
-    say("This Mac")
-    tell(sys.platform == "darwin", f"macOS {platform.mac_ver()[0] or 'is not what runs here'}")
-    tell(platform.machine() == "arm64" or None, f"processor {platform.machine()} (Apple silicon)")
+    say("This computer")
+    if sys.platform == "darwin":
+        tell(True, f"macOS {platform.mac_ver()[0]}")
+        apple = platform.machine() == "arm64" or None
+        tell(apple, f"processor {platform.machine()} (Apple silicon)")
+        for name, place in TOOLS:
+            tell(os.access(place, os.X_OK), f"{name} ({place})")
+    else:
+        tell(True, f"{platform.system()} {platform.release()}, processor {platform.machine()}")
+        tell(True, "macOS is made without the tools of a Mac (experimental)")
+        for name in hosts.host().missing_tools():
+            tell(False, name)
+        fast = lzfse.library() is not None
+        tell(fast, "LZFSE decoder" + ("" if fast else ": install liblzfse1, or use a whole kit"))
     tell(True, f"Python {platform.python_version()}")
-    for name, place in TOOLS:
-        tell(os.access(place, os.X_OK), f"{name} ({place})")
     say("This kit")
     try:
         manifest = image.read_manifest(KIT)
@@ -362,7 +374,7 @@ def check_image(options: argparse.Namespace) -> int:
 
 
 def show_drives(_options: argparse.Namespace) -> int:
-    found = drives.list_drives()
+    found = hosts.host().list_drives()
     good = [drive for drive in found if not drive.refused]
     say("Drives that may be written:" if good else "No drive may be written.")
     for drive in good:
@@ -379,19 +391,42 @@ def write(options: argparse.Namespace) -> int:
         raise InstallError(f"{path} is not a file", code=EXIT_MISSING)
     say("== the image")
     verify.check_image(path, lambda line: say(f"   {line}"))
-    found = drives.list_drives(needed=path.stat().st_size)
+    here = hosts.host()
+    found = here.list_drives(needed=path.stat().st_size)
     device = options.drive
     if device is None:
         show_drives(options)
-        device = ask("Which one (disk…)? ").strip()
+        device = ask("Which one? ").strip()
     drive = drives.choose(device, found)
     if options.dry_run:
         say(f"would erase and write {drive.line()}")
         say(f"would write {human(path.stat().st_size)}, read it all back, and eject the drive")
         return 0
     drives.confirm(drive, ask, options.confirm_name)
-    say("macOS lets only root write to a whole drive: the next step asks for YOUR password on")
-    say("this Mac (sudo), and does nothing else as root than write this drive and read it back.")
+    if here.is_admin() and sys.platform != "darwin":
+        drives.write_as_root(path, drive.device, drive.fingerprint)
+    elif sys.platform == "win32":
+        raise InstallError(
+            "nothing was written: Windows lets only an administrator write to a whole drive",
+            hint=here.how_to_be_admin(),
+            code=EXIT_REFUSED,
+        )
+    else:
+        _write_by_sudo(path, drive)
+    pi = "put it on a blue USB port of the Pi, and power it on."
+    if drives.eject(drive.device):
+        say(f"{drive.name} is ready and ejected: {pi}")
+    else:
+        say(f"{drive.name} is ready, and still connected: wait until its light is still,")
+        say(f"unplug it, then {pi}")
+    return 0
+
+
+def _write_by_sudo(path: Path, drive: drives.Drive) -> None:
+    system = "macOS" if sys.platform == "darwin" else "Linux"
+    say(f"{system} lets only root write to a whole drive: the next step asks for YOUR password on")
+    say("this computer (sudo), and does nothing else as root than write this drive and read it")
+    say("back.")
     command = ["sudo", "--", sys.executable, "-I", str(KIT / "darwin-pi5-install"), "write-as-root"]
     done = os.spawnvp(
         os.P_WAIT, "sudo", [*command, str(path), drive.device, "--fingerprint", drive.fingerprint]
@@ -401,9 +436,6 @@ def write(options: argparse.Namespace) -> int:
             "the drive was not written whole: it does not start as it is",
             hint="run the same command again",
         )
-    drives.eject(drive.device)
-    say(f"{drive.name} is ready and ejected: put it on a blue USB port of the Pi, and power it on.")
-    return 0
 
 
 def write_as_root(options: argparse.Namespace) -> int:
@@ -442,7 +474,7 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--dry-run", action="store_true", help="say what would be done")
         return command
 
-    look = add("doctor", "what this Mac has and lacks", doctor)
+    look = add("doctor", "what this computer has and lacks", doctor)
     restore = add("ipsw", "find the restore image, or download it when you say so", ipsw)
     restore.add_argument("--download", action="store_true", help="from Apple's public server")
     wireless = add("radio", "check or download the Wi-Fi and Bluetooth firmware", radio_command)

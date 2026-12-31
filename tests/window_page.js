@@ -102,7 +102,7 @@
 		same($('facts').querySelectorAll('li').length, 5, 'five lines about this Mac');
 		same($('facts').querySelectorAll('.fact[data-state="bad"]').length, 0, 'nothing is wrong');
 		has($('facts').querySelectorAll('.fact')[2].querySelector('.fact-state').textContent, '27.5 GB', 'the size of the system of Apple');
-		has($('kit-line').textContent, '0.1.0-beta.5', 'the version of the kit');
+		has($('kit-line').textContent, '0.1.0-beta.6', 'the version of the kit');
 		same($('next').textContent, w('nav.continue'), 'the main button');
 		same($('next').disabled, false, 'and it may be pressed');
 		same($('back').hidden, true, 'no way back from the first step');

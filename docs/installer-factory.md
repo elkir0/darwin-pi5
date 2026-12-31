@@ -32,6 +32,7 @@ python -m tools.installer check dist/….zip                 # both refusals and
 | `display-keep` | `tools/guest-update/display-keep` |
 | `wifi-tool` | `scripts/build-wifi-tool.sh` |
 | `companion` | `scripts/build-companion.sh`: `dtv-companion-helper` (`/usr/local/libexec/dtv/`) and `Pi Companion.app` (`/Applications/`); its launchd job (`org.darwin-pi5.companion.plist`) comes from the repository |
+| `lzfse-lib` | `scripts/build-lzfse.sh`: Apple's open-source LZFSE for Linux (x86-64, arm64) and Windows (x86-64), at a pinned commit; a Mac has its own |
 | `apsl` | `APPLE_LICENSE` of the XNU sources: a binary of XNU travels with the whole text |
 
 Options worth knowing:

@@ -9,7 +9,11 @@ SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import sys
+import urllib.error
+import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,9 +91,33 @@ def have(folder: Path, *, files: Sequence[Firmware] | None = None) -> bool:
     return all(is_right(folder, entry) for entry in entries)
 
 
+def _fetch_by_python(entry: Firmware, part: Path) -> None:
+    """The same without ``curl``: at most the size that is known, and one byte more to see that
+    there is no more."""
+    request = urllib.request.Request(entry.url, headers={"User-Agent": "darwin-pi5-install"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as answer:
+            content = answer.read(entry.size + 1)
+    except (urllib.error.URLError, OSError) as error:
+        raise InstallError(
+            f"{entry.name}: download failed ({getattr(error, 'reason', error)})",
+            hint="check the network and run `radio --download` again, or give --radio-firmware DIR",
+            code=EXIT_MISSING,
+        ) from None
+    if len(content) > entry.size:
+        raise InstallError(
+            f"{entry.name}: larger than {entry.size} bytes; nothing was kept", code=EXIT_CHECK
+        )
+    part.write_bytes(content)
+
+
 def _fetch(entry: Firmware, part: Path) -> None:
+    curl = CURL if Path(CURL).is_file() else shutil.which("curl")
+    if curl is None and sys.platform != "darwin":
+        _fetch_by_python(entry, part)
+        return
     command = [
-        CURL,
+        curl or CURL,
         "-q",
         "-sS",
         "--fail",
@@ -108,7 +136,7 @@ def _fetch(entry: Firmware, part: Path) -> None:
         done = subprocess.run(command, capture_output=True)
     except FileNotFoundError:
         raise InstallError(
-            f"{entry.name}: {CURL} is not on this Mac",
+            f"{entry.name}: {CURL} is not on this computer",
             hint="run `doctor` to see which tools are missing, or give --radio-firmware DIR",
             code=EXIT_MISSING,
         ) from None
