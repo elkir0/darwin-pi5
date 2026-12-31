@@ -25,6 +25,7 @@ from tools.installer import (
     common,
     drives,
     gpt,
+    hosts,
     image,
     kit,
     media,
@@ -34,6 +35,7 @@ from tools.installer import (
     settings,
 )
 from tools.installer.common import InstallError
+from tools.installer.hosts.mac import MacHost
 
 ROOT = Path(__file__).resolve().parents[1]
 MIB = 1 << 20
@@ -1366,6 +1368,7 @@ def test_a_drive_in_use_without_a_terminal_says_what_to_do_next(
     def diskutil(*_arguments: object, **_more: object) -> subprocess.CompletedProcess[bytes]:
         return subprocess.CompletedProcess([], 1, b"", busy)
 
+    monkeypatch.setattr(hosts, "host", lambda *_: MacHost())  # diskutil's words, on any machine
     monkeypatch.setattr(drives.subprocess, "run", diskutil)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
     with pytest.raises(InstallError) as stopped:
@@ -1392,6 +1395,7 @@ def test_every_refusal_of_a_drive_has_its_word(monkeypatch: pytest.MonkeyPatch) 
         drives.named(good, "Good")
     assert refused.value.key == "another-name"
     seen: list[list[str]] = []
+    monkeypatch.setattr(hosts, "host", lambda *_: MacHost())
     monkeypatch.setattr(drives, "run", lambda command, **_more: seen.append(command))
     drives.eject("disk4")
     assert seen == [["diskutil", "eject", "disk4"]]

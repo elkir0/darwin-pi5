@@ -160,7 +160,9 @@ def test_a_restore_image_of_another_size_or_content_is_refused(
     media.check_ipsw(path)
     assert media.find_ipsw([tmp_path / "no", tmp_path]) == path
     assert media.is_checked(path, media.IPSW_SHA256)
+    date = path.stat().st_mtime_ns
     path.write_bytes(b"other!")  # the same size: the stamp must not vouch for it
+    os.utime(path, ns=(date + 10**9, date + 10**9))  # Linux's dates move by 4 ms steps
     assert not media.is_checked(path, media.IPSW_SHA256)
 
 
@@ -788,6 +790,7 @@ def test_the_metal_bundle_is_protected_and_the_rest_is_not(data: FakeTree, tmp_p
         path = tmp_path / "kit" / "guest" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")
+        path.chmod(0o644)  # whatever the umask is
     for exe in (metal, helper, app_bin):
         (tmp_path / "kit/guest" / exe).chmod(0o755)
     kit = tmp_path / "kit"

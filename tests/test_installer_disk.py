@@ -12,8 +12,9 @@ from pathlib import Path
 
 import pytest
 
-from tools.installer import boot, compose, drives, fat32, gpt
+from tools.installer import boot, compose, drives, fat32, gpt, hosts
 from tools.installer.common import InstallError, parse_size
+from tools.installer.hosts.mac import MacHost
 from tools.installer.kernel import MEASURES, PROFILES, boot_line
 
 MIB = 1 << 20
@@ -456,6 +457,7 @@ def test_a_drive_that_is_in_use_can_be_tried_again(
         calls.append(command)
         return answers[len(calls) - 1]
 
+    monkeypatch.setattr(hosts, "host", lambda *_: MacHost())  # diskutil's words, on any machine
     monkeypatch.setattr(drives.subprocess, "run", run)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr("builtins.input", questions.append)

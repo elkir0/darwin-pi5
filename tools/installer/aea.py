@@ -453,7 +453,7 @@ def read_key(path: Path) -> bytes:
     content = path.read_bytes()
     for prefix, decode in (("hex:", bytes.fromhex), ("base64:", base64.b64decode)):
         if content.startswith(prefix.encode()):
-            return decode(content[len(prefix) :].strip())
+            return decode(content[len(prefix) :].strip().decode("ascii"))
     return content
 
 

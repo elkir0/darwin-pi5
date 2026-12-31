@@ -270,7 +270,8 @@ def test_the_kit_s_libraries_are_looked_for_by_their_names(tmp_path, monkeypatch
     else:
         assert found == tmp_path / "lib" / lzfse.platform() / lzfse.PLATFORMS[lzfse.platform()]
         lzfse.reset()
-        assert lzfse.library() is not None  # falls through to the system's, or Apple's, or None
+        found = lzfse.library()  # passed over: the system's, or none and the pure Python
+        assert found is None or found.kind == "lzfse"
     assert set(lzfse.PLATFORMS) == {"linux-x86_64", "linux-aarch64", "windows-x86_64"}
 
 
