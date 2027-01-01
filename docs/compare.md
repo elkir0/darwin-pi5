@@ -11,7 +11,7 @@ Three projects run macOS 27 on a Raspberry Pi 5, without a virtual machine. They
 |---|---|---|---|
 | Kernel | **built from Apple's source**, 249 patches | Apple's binary, adapted | Apple's binary, adapted |
 | System Integrity Protection | **on** | off ([its setting](https://github.com/Cosmo/pectin/blob/76cb1c7/tools/prepare/26B131.json)) | off ([its page](https://github.com/Cam396/ProjectMalum/blob/9e7ee669/README.md#security)) |
-| Installer | [**beta**](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.6), **an application** for the Mac, or the Terminal; since Beta 06 on Linux too, tried in an emulator; started one Pi 5 | **yes**, one command | **yes**, one command, from a Mac or Linux |
+| Installer | [**beta**](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.7), **an application** for the Mac and, since Beta 07, for Windows; or the Terminal, on Linux too; a disk made on a Mac started one Pi 5, those of Windows and Linux an emulator | **yes**, one command | **yes**, one command, from a Mac or Linux |
 | Boards it ran on | one Pi 5, 4 GB | **Pi 5, CM5, Pi 500+** | Pi 5, 8 GB; a CM5 once |
 | Starts from | a USB disk | **USB, SD card, NVMe** | SD card, macOS then on it or on an NVMe disk |
 | Wi-Fi | **works, WPA2 and WPA3**, from macOS's menu | **works, WPA2 and WPA3, hidden networks** ¹ | **works, WPA2** |

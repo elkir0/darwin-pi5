@@ -110,6 +110,7 @@ TIMEZONES = (
 DEFAULTS = {"language": "fr-FR", "keyboard": "french", "timezone": "Europe/Paris", "hostname": "pi"}
 RADIO = {"have": False, "size": 734_003, "count": 4, "hosts": ("linux-firmware", "bluez-firmware")}
 FOLDER = "/Users/demo/darwin-pi5-work"
+WINDOWS_FOLDER = r"C:\Users\demo\darwin-pi5-work"
 IMAGE_NAME = "UniversalMac_27.2.1_26B131_Restore.ipsw"
 IMAGE_HOST = "updates.example.com"  # a name of nothing: all is invented
 
@@ -152,6 +153,48 @@ REFUSED = (
         "size": 30_064_771_072,
         "bus": "USB",
         "volumes": ("KINGSTON",),
+        "refused": ("too-small", "too small: 60 GB are needed"),
+    },
+)
+WINDOWS_WRITABLE = (
+    {
+        "device": "PhysicalDrive1",
+        "name": "Samsung SSD T7",
+        "size": 500_107_862_016,
+        "bus": "USB",
+        "volumes": ("E:",),
+    },
+    {
+        "device": "PhysicalDrive2",
+        "name": "SanDisk Ultra",
+        "size": 61_969_519_072,
+        "bus": "USB",
+        "volumes": (),
+    },
+)
+WINDOWS_REFUSED = (
+    {
+        "device": "PhysicalDrive0",
+        "name": "Samsung SSD 990 PRO",
+        "size": 1_024_827_758_592,
+        "bus": "NVMe",
+        "volumes": ("C:",),
+        "refused": ("system", "Windows runs from it"),
+    },
+    {
+        "device": "PhysicalDrive3",
+        "name": "Microsoft Virtual Disk",
+        "size": 128_849_018_880,
+        "bus": "Virtual",
+        "volumes": ("V:",),
+        "refused": ("not-physical", "not a physical disk"),
+    },
+    {
+        "device": "PhysicalDrive4",
+        "name": "Kingston DataTraveler",
+        "size": 30_064_771_072,
+        "bus": "USB",
+        "volumes": ("F:",),
         "refused": ("too-small", "too small: 60 GB are needed"),
     },
 )
@@ -198,6 +241,8 @@ class Fake:
 
     def __init__(self, options: argparse.Namespace) -> None:
         self.options = options
+        raw_system = os.environ.get("DTV_FAKE_SYSTEM", "").strip().lower()
+        self.system = raw_system if raw_system in ("mac", "windows", "linux") else ""
         self.free = options.free
         self.missing = list(options.missing)
         self.no_drive = options.no_drive
@@ -208,7 +253,7 @@ class Fake:
         self.worker: threading.Thread | None = None
 
     def drives(self, needed: int = 0) -> list[dict[str, Any]]:
-        """The drives of the invented Mac; one too small for what is needed is refused."""
+        """The drives of the invented computer; one too small for what is needed is refused."""
 
         def full(drive: dict[str, Any], why: tuple[str, str] | None) -> dict[str, Any]:
             refusal = None if why is None else problem(why[0], why[1])
@@ -217,20 +262,23 @@ class Fake:
         def too_small(drive: dict[str, Any]) -> bool:
             return drive["size"] < needed
 
-        writable = [] if self.no_drive else [full(drive, None) for drive in WRITABLE]
+        writable_list = WINDOWS_WRITABLE if self.system == "windows" else WRITABLE
+        refused_list = WINDOWS_REFUSED if self.system == "windows" else REFUSED
+        writable = [] if self.no_drive else [full(drive, None) for drive in writable_list]
         for drive in writable:
             if too_small(drive):
                 drive["refused"] = problem("too-small", f"too small: {needed} bytes are needed")
-        return writable + [full(drive, drive["refused"]) for drive in REFUSED]
+        return writable + [full(drive, drive["refused"]) for drive in refused_list]
 
     def needed(self) -> int:
         """The room still missing: the system of Apple when it is not here, and the disk."""
         return DISK_SIZE + SLACK + (0 if self.image else IMAGE_SIZE)
 
     def look(self) -> dict[str, Any]:
-        return {
-            "kit": {"version": "0.1.0-beta.6", "macos": "27.2.1", "build": "26B131"},
-            "mac": {"version": "15.3", "arm64": True},
+        is_windows = self.system == "windows"
+        result: dict[str, Any] = {
+            "kit": {"version": "0.1.0-beta.7", "macos": "27.2.1", "build": "26B131"},
+            "mac": None if is_windows else {"version": "15.3", "arm64": True},
             "missing": self.missing,
             "image": {"path": self.image, "checked": True} if self.image else None,
             "image_size": IMAGE_SIZE,
@@ -242,9 +290,28 @@ class Fake:
                 "count": RADIO["count"],
                 "hosts": list(RADIO["hosts"]),
             },
-            "room": {"free": self.free, "needed": self.needed(), "folder": FOLDER},
+            "room": {
+                "free": self.free,
+                "needed": self.needed(),
+                "folder": WINDOWS_FOLDER if is_windows else FOLDER,
+            },
             "disk_size": DISK_SIZE,
         }
+        if self.system:
+            result["system"] = self.system
+            if is_windows:
+                result["computer"] = {
+                    "name": "Windows 11",
+                    "version": "10.0.26100",
+                    "fit": True,
+                    "why": "",
+                }
+            elif self.system == "linux":
+                result["mac"] = None
+                result["computer"] = {"name": "Linux", "version": "", "fit": True, "why": ""}
+            else:
+                result["computer"] = {"name": "macOS", "version": "15.3", "fit": True, "why": ""}
+        return result
 
     def choices(self) -> dict[str, Any]:
         return {
@@ -316,7 +383,7 @@ class Fake:
                     return self.stopped(say)
                 say({"event": "stage", "key": stage})
                 say({"event": "log", "text": f"   {stage}: begun"})
-                if stage == "write":
+                if stage == "write" and self.system != "windows":
                     say({"event": "asks-password"})
                 length = SECONDS[stage] / self.options.speed
                 size = SIZES.get(stage, 0)
@@ -479,6 +546,10 @@ def serve(source: Any, sink: Any, args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     return serve(sys.stdin, sys.stdout, options(sys.argv[1:] if argv is None else argv))
 
 

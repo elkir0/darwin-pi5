@@ -53,6 +53,30 @@ EXAMPLE = {
 ZONEINFO = Path("/usr/share/zoneinfo")
 NOTHING: Mapping[str, str] = {}
 
+
+def zone_database() -> bool:
+    """Whether this computer has the zone database. Never on Windows, whatever ``C:\\usr`` has."""
+    return sys.platform != "win32" and ZONEINFO.is_dir()
+
+
+def zones() -> tuple[str, ...]:
+    """The names of the zone database, in order: ``Europe/Paris``, ``Etc/UTC``… Where the folder
+    of the database is not there (Windows), the list made on a Mac is given instead
+    (:data:`tools.installer.zones.ZONES`)."""
+    if not zone_database():
+        from tools.installer import zones as made
+
+        return made.ZONES
+    return tuple(timezones())
+
+
+def known_zone(zone: str) -> bool:
+    """Whether the zone database has this name: a file where it is, a name of the list elsewhere."""
+    if zone_database():
+        return (ZONEINFO / zone).is_file()
+    return zone in zones()
+
+
 # the languages of macOS that are the most usual, each as macOS names it in its own words
 LANGUAGES: tuple[tuple[str, str], ...] = (
     ("ar-EG", "العربية (مصر)"),
@@ -198,7 +222,7 @@ def check_settings(
     filled["keyboard"] = keyboard
     if keyboard not in rootfs.KEYBOARDS:
         wrong("keyboard", "unknown", f"no keyboard is called {keyboard!r}")
-    if zone is not None and zone and not (ZONEINFO / zone).is_file():
+    if zone is not None and zone and not known_zone(zone):
         wrong("timezone", "unknown", f"no time zone is called {zone!r}")
 
     for field in FLAG_FIELDS:
@@ -238,12 +262,25 @@ def usual_keyboard(language: str) -> str:
 
 
 def mac_zone() -> str:
+    """The zone of this computer, as the zone database names it. Windows has no zone database:
+    its host reads the name Windows keeps and gives it a name of the list."""
+    if sys.platform == "win32":
+        from tools.installer import hosts
+
+        zone = hosts.host().zone()
+        return zone if zone in zones() else "Etc/UTC"
     link = os.path.realpath("/etc/localtime")
     return link.split("zoneinfo/", 1)[1] if "zoneinfo/" in link else "Etc/UTC"
 
 
 def mac_language() -> str:
-    """The first language of this computer that has a region, as the installer writes it."""
+    """The first language of this computer that has a region, as the installer writes it.
+    Windows has no ``LANG``: its host asks the system."""
+    if sys.platform == "win32":
+        from tools.installer import hosts
+
+        found = LANGUAGE.match(hosts.host().language().replace("_", "-"))
+        return found.group(0) if found else "en-US"
     if sys.platform != "darwin":
         import locale
 
@@ -282,7 +319,10 @@ def languages(mac: str) -> list[dict[str, str]]:
 
 
 def timezones() -> list[str]:
-    """The names of the zone database of this Mac, in order: ``Europe/Paris``, ``Etc/UTC``…"""
+    """The names of the zone database of this Mac, in order: ``Europe/Paris``, ``Etc/UTC``… An
+    empty list where the folder of the database is not there (see :func:`zones`)."""
+    if not zone_database():  # Windows: zones() has the list made on a Mac
+        return []
     found = []
     for path in ZONEINFO.rglob("*"):
         try:

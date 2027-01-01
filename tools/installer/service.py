@@ -16,6 +16,7 @@ SPDX-License-Identifier: MIT
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import hashlib
 import importlib
@@ -35,8 +36,8 @@ import traceback
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from pathlib import Path
-from typing import BinaryIO, TextIO, cast
+from pathlib import Path, PureWindowsPath
+from typing import Any, BinaryIO, TextIO, cast
 from urllib.parse import urlsplit
 
 from tools.installer import (
@@ -44,6 +45,7 @@ from tools.installer import (
     compose,
     drives,
     gpt,
+    hosts,
     image,
     media,
     py39,  # noqa: F401 -- before the tools
@@ -65,14 +67,21 @@ from tools.installer.common import (
     human,
     run,
 )
+from tools.installer.hosts import FixedDrive, Host
 
 FOLDER = "window"  # the engine's own folder in WORK, apart from the steps of the command line
 IMAGE = "darwin-pi5.img"  # the image for a drive, in FOLDER
 MARK = "darwin-pi5.settings.json"  # beside IMAGE: the digest of what it was made from
 OPENED = "opened"  # where the restore image is opened, shared with the command line
+BOM = b"\xef\xbb\xbf"
 LIMIT = 1 << 20  # a line of the protocol is never over a megabyte
 LOG_SIZE = 60_000  # nor is the text of a log event, in characters
-GRACE = 5.0  # seconds between SIGTERM to the group of the job and SIGKILL
+GRACE = 5.0  # seconds between the stop of the job and its end for good
+WINDOWS = sys.platform == "win32"  # on Windows: no signal, no process group, no SIGHUP
+SYSTEMS = {  # what ``look`` says of the system it runs on (the word of the window)
+    "darwin": "mac",
+    "win32": "windows",
+}
 REQUESTS = ("look", "choices", "check", "drives", "start", "stop", "quit")
 MAKING = ("open", "kernel", "volumes", "disk")
 STAGE_OF = {  # the steps of image.make, by the name they tell, in the stages of the window
@@ -100,6 +109,9 @@ WEIGHTS: dict[str, int] = {
 }
 KEYS_BY_CODE = {EXIT_USAGE: "usage", EXIT_MISSING: "missing", EXIT_CHECK: "check"}
 GIVEN = "DARWIN_PI5_INSTALL_TOOLS"  # the tests only: "module:function" that gives a Tools
+WORK_OF_ENGINE = (
+    "DARWIN_PI5_INSTALL_WORK"  # the engine's work folder, to its jobs (no password there)
+)
 Writer = Callable[[str], None]  # one line of the protocol, without its end of line
 Spawner = Callable[[str, "queue.Queue[tuple[str, str]]", "Tools"], "Handle"]
 Hider = Callable[[str], str]
@@ -152,9 +164,59 @@ def _free(folder: Path) -> int:
     return shutil.disk_usage(existing(folder)).free
 
 
+WORK_NAME = "darwin-pi5-work"  # the folder of the work, in the home or at the root of a disk
+NO_WORK_FILE_SYSTEM = ("FAT32", "EXFAT")  # never a work folder: no file over 4 GB, no sparse file
+
+
+def work_folder(
+    needed: int,
+    home: Path,
+    fixed: Sequence[FixedDrive],
+    free: Callable[[Path], int] = _free,
+    there: Callable[[Path], bool] = Path.is_dir,
+) -> Path:
+    """Where the engine of the window keeps its work on Windows, where the disk of the home
+    folder is often nearly full. ``home`` is ``~/darwin-pi5-work`` and ``fixed`` what the host
+    says of the disks that have a letter. ``free`` and ``there`` look at the home folder.
+
+    ``home`` when its disk has the room or the folder is there already. Else the first fixed NTFS
+    disk that has a work folder of ours (one an engine made). Else the fixed NTFS disk with the
+    most room, if it has enough. Else ``home`` again: the room is short there, and ``look`` says
+    so as it always did. FAT32 and exFAT are never taken, and a sentence says why when one of
+    them has the room.
+    """
+    if free(home) >= needed or there(home):
+        return home
+    ours, best = None, None
+    for disk in fixed:
+        system = disk.system.upper()  # as Windows names it: ``NTFS``, ``FAT32``, ``exFAT``
+        if system in NO_WORK_FILE_SYSTEM:
+            if disk.free >= needed:
+                common.warn(
+                    f"{disk.letter} has room, but is {disk.system}: it cannot be the work folder, "
+                    "for its files cannot be over 4 GB and it has no sparse files"
+                )
+            continue
+        if system != "NTFS":
+            continue
+        folder = Path(disk.letter) / WORK_NAME
+        if ours is None and disk.ours:
+            ours = folder
+        if best is None or disk.free > best[1]:
+            best = (folder, disk.free)
+    if ours is not None:
+        return ours
+    if best is not None and best[1] >= needed:
+        return best[0]
+    return home
+
+
 def attached(under: Path, exactly: Sequence[Path] = ()) -> list[str]:
     """The whole disks of the images that ``hdiutil`` has attached from ``under``, or whose file
-    is one of ``exactly``: what a job that was stopped may have left."""
+    is one of ``exactly``: what a job that was stopped may have left. Nothing off a Mac: nothing
+    is attached there, and no command is run."""
+    if sys.platform != "darwin":
+        return []
     listed = plistlib.loads(run(["hdiutil", "info", "-plist"], what="hdiutil"))
     wanted = [path.resolve() for path in exactly]
     here = under.resolve()
@@ -171,6 +233,8 @@ def attached(under: Path, exactly: Sequence[Path] = ()) -> list[str]:
 
 def detach(device: str) -> None:
     """Take from the Mac an image that a stopped job left attached; forced when it resists."""
+    if sys.platform != "darwin":
+        return
     try:
         run(["hdiutil", "detach", device], what=f"detaching {device}")
     except InstallError:
@@ -184,7 +248,11 @@ def disk_size() -> int:
 
 @dataclass
 class Tools:
-    """What the engine and its jobs touch outside themselves; the tests give fakes."""
+    """What the engine and its jobs touch outside themselves; the tests give fakes.
+
+    On a Mac the drive goes by ``diskutil``, ``authopen`` and the functions above, as ever.
+    Elsewhere it goes by ``host``: the host layer of the system (``hosts.host()``) when nothing
+    is given, or the fake of a test."""
 
     kit: Path = KIT
     work: Path = WORK
@@ -208,16 +276,44 @@ class Tools:
     size: Callable[[], int] = disk_size  # the bytes of the image that will be written
     images: Callable[..., list[str]] = attached
     detach: Callable[[str], None] = detach
+    host: Host | None = None
 
     @classmethod
     def given(cls) -> Tools:
-        """The real ones, or those that the environment names (the fakes of a test, in a child)."""
+        """The real ones, or those that the environment names (the fakes of a test, in a child).
+        On Windows the real ones may keep their work on another disk than the home folder's
+        (:func:`work_folder`): the engine chooses it once, and its jobs take the folder the
+        engine names them (``WORK_OF_ENGINE``), for the room of a disk changes under them. The
+        command line has ``--work`` and is not concerned."""
         named = os.environ.get(GIVEN, "")
         if not named:
-            return cls()
+            tools = cls()
+            if WINDOWS:  # off Windows the work folder is the home's, as the command line's
+                chosen = os.environ.get(WORK_OF_ENGINE, "")
+                tools.work = (
+                    Path(chosen)
+                    if chosen
+                    else work_folder(
+                        needed(tools, image_here=True, source=None),
+                        tools.work,
+                        hosts.host().fixed_drives(),
+                        tools.free,
+                    )
+                )
+            return tools
         module, _, attribute = named.partition(":")
         given = getattr(importlib.import_module(module), attribute or "tools")
         return cast(Tools, given() if callable(given) else given)
+
+    def drives_host(self) -> Host | None:
+        """The host that lists, unmounts, opens and ejects the drives; ``None`` on a Mac, where
+        everything goes by ``diskutil`` and ``authopen`` exactly as before. A host that was given
+        (the fake of a test) is heard on every system: nothing gives one but a test."""
+        if self.host is not None:
+            return self.host
+        if sys.platform == "darwin":
+            return None
+        return hosts.host()
 
 
 # ---- the requests ----
@@ -372,11 +468,28 @@ def digest_of(start: Start, manifest: Mapping[str, object], size: int) -> str:
     )
 
 
+def drives_now(tools: Tools, needed: int) -> list[drives.Drive]:
+    """The drives as this computer lists them: by ``diskutil`` on a Mac, by the host elsewhere.
+    ``needed`` is the size of what will be written on one of them."""
+    here = tools.drives_host()
+    if here is None:
+        return drives.list_drives(tools.diskutil, needed=needed)
+    # Windows: the letter of the work folder (``E:``). Its disk is not one to erase: the image
+    # that would be written is on it.
+    letter = PureWindowsPath(tools.work).drive.upper()
+    return [
+        dataclasses.replace(drive, refused="the installer works on it", why="work")
+        if letter and not drive.refused and letter in drive.volumes
+        else drive
+        for drive in here.list_drives(needed)
+    ]
+
+
 def admit(start: Start, tools: Tools) -> None:
     """Refuse, before anything is done, what cannot be done."""
     if start.device:
-        drives_now = drives.list_drives(tools.diskutil, needed=tools.size())
-        found = [drive for drive in drives_now if drive.device == start.device]
+        found_now = drives_now(tools, tools.size())
+        found = [drive for drive in found_now if drive.device == start.device]
         if not found:
             raise InstallError(
                 f"no drive is called {start.device}",
@@ -616,6 +729,10 @@ def _work(start: Start, digest: str, emit: Emitter, tools: Tools) -> None:
         tools.make(request)
         if start.device:
             (folder / MARK).write_text(json.dumps({"digest": digest}) + "\n", encoding="utf-8")
+    here = tools.drives_host()
+    if start.device and here is not None:
+        _write_by_host(start, emit, tools, here, folder)
+        return
     if start.device:
 
         def opening(path: str) -> AbstractContextManager[BinaryIO]:
@@ -639,6 +756,22 @@ def _work(start: Start, digest: str, emit: Emitter, tools: Tools) -> None:
                 "eject it yourself before you unplug it"
             )
         _forget(folder)
+
+
+def _write_by_host(start: Start, emit: Emitter, tools: Tools, here: Host, folder: Path) -> None:
+    """The writing of a drive off a Mac, by the host of the system: it lists the drive again,
+    takes it from the system, opens it (as administrator on Windows, where the application is
+    started so: no password is asked here), writes it and reads it back. No ``diskutil`` and no
+    ``authopen`` are run."""
+    drives.write_on_drive(
+        start.out, start.device, start.fingerprint, stage=emit.enter, current_host=here
+    )
+    if not here.eject(start.device):
+        common.warn(
+            f"{start.device} is written and read back, and is still connected: wait until its "
+            "light is still, then unplug it"
+        )
+    _forget(folder)
 
 
 def _forget(folder: Path) -> None:
@@ -718,10 +851,196 @@ class Child(Handle):
         self.process.wait()
 
 
+class Kernel:
+    """The calls of ``kernel32`` that a job object needs, by ``ctypes``: ``argtypes`` and
+    ``restype`` declared, handles of 64 bits. The tests give one that calls nothing."""
+
+    CREATE_NO_WINDOW = 0x08000000  # creation flags of a process: a console program without a
+    CREATE_NEW_PROCESS_GROUP = 0x00000200  # console window, in a process group of its own (where
+    # Ctrl-C is disabled: the stop of the job goes by its line ``stop``, never by Ctrl-C)
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    PROCESS_SET_QUOTA = 0x0100  # what AssignProcessToJobObject asks of its process handle
+    PROCESS_TERMINATE = 0x0001
+
+    def __init__(self) -> None:
+        import ctypes  # Windows alone: imported here, so that the module imports elsewhere
+
+        self.ctypes = ctypes
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+
+        class BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                (name, ctypes.c_uint64)
+                for name in (
+                    "ReadOperationCount",
+                    "WriteOperationCount",
+                    "OtherOperationCount",
+                    "ReadTransferCount",
+                    "WriteTransferCount",
+                    "OtherTransferCount",
+                )
+            ]
+
+        class EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        self.EXTENDED = EXTENDED_LIMIT_INFORMATION
+        k32 = self.kernel32
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        k32.SetInformationJobObject.restype = ctypes.c_int
+        k32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+        ]
+        k32.AssignProcessToJobObject.restype = ctypes.c_int
+        k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k32.TerminateJobObject.restype = ctypes.c_int
+        k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    def _handle(self, job: int | None) -> Any:
+        assert job is not None
+        return self.ctypes.c_void_p(job)
+
+    def create_job(self) -> int | None:
+        """The handle of a new job, or ``None`` when Windows would not make one."""
+        return self.kernel32.CreateJobObjectW(None, None) or None
+
+    def set_kill_on_close(self, job: int | None) -> bool:
+        """Set ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` on the job."""
+        ctypes = self.ctypes
+        info = self.EXTENDED()
+        info.BasicLimitInformation.LimitFlags = Kernel.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        return bool(
+            self.kernel32.SetInformationJobObject(
+                self._handle(job),
+                Kernel.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+        )
+
+    def assign(self, job: int | None, process: subprocess.Popen[bytes]) -> bool:
+        """Put ``process`` in the job. A handle of the process is opened here, by its number,
+        with the two rights the call asks for (``PROCESS_SET_QUOTA`` and ``PROCESS_TERMINATE``):
+        the least it needs, and no private name of ``subprocess`` is read."""
+        ctypes = self.ctypes
+        handle = self.kernel32.OpenProcess(
+            Kernel.PROCESS_SET_QUOTA | Kernel.PROCESS_TERMINATE, 0, process.pid
+        )
+        if not handle:
+            return False
+        try:
+            return bool(
+                self.kernel32.AssignProcessToJobObject(self._handle(job), ctypes.c_void_p(handle))
+            )
+        finally:
+            self.kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+    def terminate(self, job: int | None) -> bool:
+        """End every process of the job."""
+        return bool(self.kernel32.TerminateJobObject(self._handle(job), 1))
+
+    def close(self, job: int) -> bool:
+        return bool(self.kernel32.CloseHandle(self.ctypes.c_void_p(job)))
+
+
+class JobObject:
+    """A job of Windows that holds the child of a ``start`` and all its own children (``curl``).
+    ``KILL_ON_JOB_CLOSE`` is set on it: when the engine dies its handle closes with it, and
+    every process of the job ends. The tests give a ``kernel`` that calls nothing."""
+
+    def __init__(self, kernel: Kernel) -> None:
+        self.kernel = kernel
+        handle = kernel.create_job()
+        if handle is None:
+            raise OSError("CreateJobObject failed: Windows made no job")
+        self.handle: int | None = handle
+
+    def limit(self) -> None:
+        """Ask that the end of the handle ends the job."""
+        if not self.kernel.set_kill_on_close(self.handle):
+            raise OSError("SetInformationJobObject failed")
+
+    def take(self, process: subprocess.Popen[bytes]) -> None:
+        """Put ``process`` in the job."""
+        if not self.kernel.assign(self.handle, process):
+            raise OSError("AssignProcessToJobObject failed")
+
+    def terminate(self) -> None:
+        """End every process of the job. May be asked again: the engine does so at each turn of
+        its loop until the child is gone."""
+        if self.handle is not None:
+            self.kernel.terminate(self.handle)
+
+    def close(self) -> None:
+        """The job is gone: its handle is let go."""
+        if self.handle is not None:
+            self.kernel.close(self.handle)
+            self.handle = None
+
+
+class WinChild(Child):
+    """The job as a child in a job of Windows: the line ``stop`` on its standard input ends it
+    (every ``finally`` of the steps runs), and the end of the job kills it and all that it
+    started."""
+
+    def __init__(self, process: subprocess.Popen[bytes], job: JobObject) -> None:
+        super().__init__(process)
+        self.job = job
+
+    def terminate(self) -> None:
+        assert self.process.stdin is not None
+        with contextlib.suppress(OSError, ValueError):  # gone already: the pipes ended
+            self.process.stdin.write(b"stop\n")
+            self.process.stdin.flush()
+
+    def kill(self) -> None:
+        with contextlib.suppress(OSError):
+            self.job.terminate()
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self.job.close()
+
+
 def spawn_child(line: str, events: queue.Queue[tuple[str, str]], tools: Tools) -> Handle:
-    """The job in a child of its own, by the Python that runs the engine: alone in its process
-    group, the request on its stdin (which stays open: its end is the engine's end), its events
-    on its stdout and its stray words on its stderr."""
+    """The job in a child of its own, by the Python that runs the engine: the request on its
+    stdin (which stays open: its end is the engine's end), its events on its stdout and its stray
+    words on its stderr. On a Mac and Linux it is alone in its process group, and a signal to
+    the group reaches all of it; on Windows, where there is neither, it is in a job object that
+    ends it and its own children with the engine."""
+    if WINDOWS:
+        return _spawn_windows(line, events, tools)
     process = subprocess.Popen(
         [sys.executable, "-I", "-B", "-c", PROGRAM, str(tools.kit), "job"],
         stdin=subprocess.PIPE,
@@ -734,9 +1053,59 @@ def spawn_child(line: str, events: queue.Queue[tuple[str, str]], tools: Tools) -
     process.stdin.write((line + "\n").encode("utf-8"))
     process.stdin.flush()
     child = Child(process)
-    for kind, pipe in (("event", process.stdout), ("log", process.stderr)):
-        threading.Thread(target=_pump, args=(pipe, kind, events, child), daemon=True).start()
+    _pumps(process, child, events)
     return child
+
+
+def _spawn_windows(line: str, events: queue.Queue[tuple[str, str]], tools: Tools) -> Handle:
+    """``spawn_child`` on Windows. The child is created running and put in its job just after:
+    the race is taken as it is, not closed by a suspended start (which needs the handle of the
+    child's main thread, that ``subprocess.Popen`` closes as soon as the child is launched). The
+    child's first act is to read one whole line of its standard input, and nothing is started
+    before that line is whole, so no grandchild is to be expected outside the job. The folder
+    of the work that the engine chose is said to the child in its environment: no password is
+    ever there."""
+    assert KERNEL is not None
+    job = JobObject(KERNEL)
+    job.limit()
+    try:
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", PROGRAM, str(tools.kit), "job"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(tools.kit),
+            env={**os.environ, WORK_OF_ENGINE: str(tools.work)},
+            creationflags=Kernel.CREATE_NO_WINDOW | Kernel.CREATE_NEW_PROCESS_GROUP,
+        )
+    except BaseException:
+        job.close()
+        raise
+    try:
+        job.take(process)
+        assert process.stdin is not None
+        process.stdin.write((line + "\n").encode("utf-8"))
+        process.stdin.flush()
+    except BaseException:
+        process.kill()  # outside the job, or not asked anything: it must not outlive this
+        process.wait()
+        job.close()
+        raise
+    child = WinChild(process, job)
+    _pumps(process, child, events)
+    return child
+
+
+def _pumps(
+    process: subprocess.Popen[bytes], child: Child, events: queue.Queue[tuple[str, str]]
+) -> None:
+    """The threads that read the child's two pipes into the engine's queue."""
+    for kind, pipe in (("event", process.stdout), ("log", process.stderr)):
+        assert pipe is not None
+        threading.Thread(target=_pump, args=(pipe, kind, events, child), daemon=True).start()
+
+
+KERNEL: Kernel | None = None  # set by ``serve`` on Windows; the tests give one that calls nothing
 
 
 def _pump(pipe: BinaryIO, kind: str, events: queue.Queue[tuple[str, str]], child: Child) -> None:
@@ -769,20 +1138,54 @@ def _stop(_number: int, _frame: object) -> None:
         raise Stopped()
 
 
+def _interrupt_main(number: signal.Signals) -> None:
+    """Simulate the signal ``number`` in the main thread, from the thread that watches the
+    engine's pipe: what Windows has instead of a signal to the job itself. The main thread runs
+    the handler of that signal at its next instruction, as after a real signal: ``_stop``, which
+    ``job`` sets, raises ``Stopped`` there. (Python 3.9 knows no number: it simulates SIGINT,
+    whose default raises ``KeyboardInterrupt``, that ``run_job`` takes as a stop too.)"""
+    import _thread
+
+    if sys.version_info >= (3, 10):  # noqa: UP036 -- a kit may run on 3.9
+        _thread.interrupt_main(number)
+    else:
+        _thread.interrupt_main()
+
+
+def _stop_asked() -> None:
+    """End the job as a ``stop`` does, from the thread that watches the engine's pipe. On a Mac
+    and on Linux the job signals itself and ``_stop`` raises where the work is. On Windows
+    ``os.kill`` with SIGTERM would end the process at once (``TerminateProcess``, says the
+    documentation of Python), and no ``finally`` would run: the main thread is interrupted
+    instead (``_interrupt_main``)."""
+    if not WINDOWS:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return
+    _interrupt_main(signal.SIGTERM)
+
+
 def _watch(wire: int, done: threading.Event) -> None:
-    """The engine's end is the job's: its pipe closes when it dies, killed or not."""
+    """The engine's end is the job's: its pipe closes when it dies, killed or not. On Windows the
+    engine writes the line ``stop`` on the pipe for a ``stop`` of the window: the job ends the
+    same way, and every ``finally`` runs. Elsewhere the engine writes nothing on it."""
     try:
-        while os.read(wire, 4096):
-            pass
+        while True:
+            piece = os.read(wire, 4096)
+            if not piece:
+                break
+            if WINDOWS and b"stop" in piece:
+                break
     except OSError:
         pass
     if not done.is_set():
-        os.kill(os.getpid(), signal.SIGTERM)
+        _stop_asked()
 
 
 def job(wire: int, write: Writer, *, tools: Tools | None = None) -> int:
     """What the child runs: the request is the first line of ``wire``, and the end of ``wire``
-    (the engine's end) ends the job."""
+    (the engine's end) ends the job. On Windows the line ``stop`` on ``wire`` ends it too. The
+    handler of SIGTERM is set on every system: on Windows the watcher simulates that signal in
+    the main thread, and the handler is what raises ``Stopped`` there."""
     with os.fdopen(os.dup(wire), "rb") as pipe:
         line = pipe.readline(LIMIT + 1)
     if not line.endswith(b"\n"):
@@ -798,7 +1201,10 @@ def job(wire: int, write: Writer, *, tools: Tools | None = None) -> int:
         code = 130
     finally:
         done.set()
-        os.close(wire)
+        if not WINDOWS:
+            # On Windows the C library makes a close wait for the read that ``_watch`` is in, and
+            # that read ends with the engine: the job would never end. Its own end closes the pipe.
+            os.close(wire)
     return code
 
 
@@ -897,8 +1303,11 @@ class Engine:
 
     def read_requests(self, stdin: BinaryIO) -> None:
         """One line of the input at a time; the end of it is a ``quit`` without an answer."""
+        first = True
         while True:
             line = stdin.readline(LIMIT + 1)
+            if first:  # .NET may begin the pipe with the mark of UTF-8 (a Windows set to it)
+                line, first = line.removeprefix(BOM), False
             if not line:
                 self.queue.put(("eof", ""))
                 return
@@ -983,9 +1392,20 @@ class Engine:
         macos = cast(Mapping[str, str], manifest["macos"])
         found = tools.find_ipsw(places(tools))
         found = found if found is not None and found.is_file() else None
-        hosts = sorted({urlsplit(entry.url).netloc for entry in radio.FILES})
-        mac = ["macOS"] if sys.platform != "darwin" else []
-        missing = mac + [name for name, place in TOOLS if not os.access(place, os.X_OK)]
+        here = tools.drives_host()
+        if here is None:  # a Mac: as ever
+            system = SYSTEMS["darwin"]
+            mac: dict[str, object] | None = {
+                "version": platform.mac_ver()[0],
+                "arm64": platform.machine() == "arm64",
+            }
+            missing: list[str] = [name for name, place in TOOLS if not os.access(place, os.X_OK)]
+            computer = hosts.host().computer().said()
+        else:
+            system = "windows" if WINDOWS else SYSTEMS.get(sys.platform, "linux")
+            mac = None
+            missing = list(here.missing_tools())
+            computer = here.computer().said()
         image_info: dict[str, object] | None = None
         if found is not None:
             image_info = {"path": str(found), "checked": tools.checked(found)}
@@ -995,7 +1415,9 @@ class Engine:
                 "macos": macos["version"],
                 "build": macos["build"],
             },
-            "mac": {"version": platform.mac_ver()[0], "arm64": platform.machine() == "arm64"},
+            "system": system,
+            "computer": computer,
+            "mac": mac,
             "missing": missing,
             "image": image_info,
             "image_size": media.IPSW_SIZE,
@@ -1005,7 +1427,7 @@ class Engine:
                 "have": tools.radio_here(tools.work / "radio"),
                 "size": radio.TOTAL_SIZE,
                 "count": len(radio.FILES),
-                "hosts": hosts,
+                "hosts": sorted({urlsplit(entry.url).netloc for entry in radio.FILES}),
             },
             "room": {
                 "free": tools.free(tools.work),
@@ -1020,7 +1442,7 @@ class Engine:
         return {
             "defaults": defaults,
             "keyboards": list(rootfs.KEYBOARDS),
-            "timezones": settings.timezones(),
+            "timezones": list(settings.zones()),
             "languages": settings.languages(defaults["language"]),
         }
 
@@ -1034,12 +1456,12 @@ class Engine:
         wanted = document.get("needed", self.tools.size())
         if isinstance(wanted, bool) or not isinstance(wanted, int) or wanted < 0:
             raise Bad("'needed' is not a number of bytes")
-        listed = []
-        for drive in drives.list_drives(self.tools.diskutil, needed=wanted):
+        drives_out = []
+        for drive in drives_now(self.tools, wanted):
             refusal: dict[str, str] | None = None
             if drive.refused:
                 refusal = {"key": drive.why, "text": drive.refused}
-            listed.append(
+            drives_out.append(
                 {
                     "device": drive.device,
                     "name": drive.name,
@@ -1050,7 +1472,7 @@ class Engine:
                     "refused": refusal,
                 }
             )
-        return {"drives": listed}
+        return {"drives": drives_out}
 
     def _start(self, document: Mapping[str, object], text: str) -> dict[str, object]:
         if self.job is not None or self.leaving:
@@ -1183,7 +1605,12 @@ class Engine:
 
 @contextlib.contextmanager
 def _signals() -> Iterator[None]:
-    """SIGTERM, SIGINT and SIGHUP end the engine as ``quit`` does: its job is stopped first."""
+    """SIGTERM, SIGINT and SIGHUP end the engine as ``quit`` does: its job is stopped first.
+    Windows has no SIGHUP, and nothing sends SIGTERM to a console process there: its engine ends
+    by the end of its standard input, which is watched always."""
+    if WINDOWS:
+        yield
+        return
     numbers = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     before = {number: signal.getsignal(number) for number in numbers}
     for number in numbers:
@@ -1209,24 +1636,26 @@ def _writer(stream: TextIO) -> Writer:
 
 def kept_stdout() -> Writer:
     """The real standard output, kept for the protocol alone: from now on ``sys.stdout`` and fd 1
-    are standard error, so that nothing stray (a print, a child) can mix with the protocol."""
+    are standard error, so that nothing stray (a print, a child) can mix with the protocol. Lines
+    end with ``\\n`` alone on every system."""
     real = os.dup(1)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
-    return _writer(os.fdopen(real, "w", encoding="utf-8", buffering=1))
+    return _writer(os.fdopen(real, "w", encoding="utf-8", buffering=1, newline="\n"))
 
 
 def job_streams() -> tuple[int, Writer]:
     """For the child: the descriptor of the pipe from the engine, and the writer of its events.
     From then on the child's fd 0 is ``/dev/null`` (its own children must not read the engine's
-    pipe), and its fd 1 and ``sys.stdout`` are standard error: the engine makes logs of it."""
+    pipe), and its fd 1 and ``sys.stdout`` are standard error: the engine makes logs of it. Lines
+    end with ``\\n`` alone on every system (``nul`` is the null device of Windows)."""
     events, wire = os.dup(1), os.dup(0)
     os.dup2(2, 1)
     null = os.open(os.devnull, os.O_RDONLY)
     os.dup2(null, 0)
     os.close(null)
     sys.stdout = sys.stderr
-    return wire, _writer(os.fdopen(events, "w", encoding="utf-8", buffering=1))
+    return wire, _writer(os.fdopen(events, "w", encoding="utf-8", buffering=1, newline="\n"))
 
 
 def serve(
@@ -1238,6 +1667,9 @@ def serve(
 ) -> int:
     """The engine: reads the requests of ``stdin`` until ``quit`` or its end, and answers on
     ``out``; the job of a ``start`` is started by ``spawn`` and never outlives the engine."""
+    global KERNEL
+    if WINDOWS and KERNEL is None:
+        KERNEL = Kernel()  # the job objects of the children
     engine = Engine(out, tools if tools is not None else Tools.given(), spawn)
     threading.Thread(target=engine.read_requests, args=(stdin,), daemon=True).start()
     if threading.current_thread() is threading.main_thread():

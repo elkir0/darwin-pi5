@@ -54,6 +54,25 @@ HINTED = {
 # The keys of the errors that are ours: the contract does not name them.
 OWN_ERRORS = ("no-engine", "engine-gone", "unknown", "password2")
 STATES = ("todo", "here", "done", "bad")
+VARIANT = re.compile(r"@(windows|linux)$")
+# Keys whose text on Windows still speaks of the Pi's Mac or of macOS as the installed system.
+WINDOWS_MAC_ALLOWED = {"w3.pi"}
+WINDOWS_MACOS_ALLOWED = {
+    "step.2",
+    "w1.what",
+    "w1.kit",
+    "w1.honest",
+    "w3.language.help",
+    "w4.erase.body",
+    "w4.erase.body.empty",
+    "error.volumes",
+    "stage.volumes",
+    "stage.volumes.now",
+}
+WINDOWS_FORBIDDEN = re.compile(
+    r"\b(?:finder|sudo|terminal|system settings|réglages système|xcode-select)\b",
+    re.I,
+)
 
 
 def words(language: str) -> dict[str, str]:
@@ -241,8 +260,58 @@ def test_every_key_used_exists_and_none_is_unused() -> None:
     assert not {key for key in used if key.endswith(".") or "+" in key}, "a key not counted"
     for language in LANGUAGES:
         known = set(words(language))
-        assert used - known == set(), f"{language}: used, and without words"
-        assert known - used == set(), f"{language}: words nobody shows"
+        plain = {key for key in known if not VARIANT.search(key)}
+        variants = known - plain
+        assert {VARIANT.sub("", key) for key in variants} <= plain, (
+            f"{language}: variant without plain key"
+        )
+        assert used - plain == set(), f"{language}: used, and without words"
+        assert plain - used == set(), f"{language}: words nobody shows"
+
+
+def test_windows_variants_exist_in_both_languages_and_keep_places() -> None:
+    english, french = (words(language) for language in LANGUAGES)
+    en_variants = {key for key in english if key.endswith("@windows")}
+    fr_variants = {key for key in french if key.endswith("@windows")}
+    assert en_variants == fr_variants
+    assert len(en_variants) >= 20
+    for language, table in (("en", english), ("fr", french)):
+        for key in sorted(en_variants):
+            base = key.removesuffix("@windows")
+            assert base in table, f"{language}: {key} has no plain key"
+            assert sorted(PLACE.findall(table[key])) == sorted(PLACE.findall(table[base])), (
+                f"{language}: {key} places differ from {base}"
+            )
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_windows_words_do_not_speak_of_a_mac(language: str) -> None:
+    table = words(language)
+    for key in sorted(table):
+        if VARIANT.search(key):
+            continue
+        text = table.get(f"{key}@windows", table[key])
+        if key not in WINDOWS_MAC_ALLOWED:
+            assert not re.search(r"\bmac\b", text, re.I), f"{language}: {key} -> {text}"
+        if key not in WINDOWS_MACOS_ALLOWED:
+            assert not re.search(r"\bmacos\b", text, re.I), f"{language}: {key} -> {text}"
+        assert not WINDOWS_FORBIDDEN.search(text), f"{language}: {key} -> {text}"
+
+
+def test_mac_words_are_unchanged() -> None:
+    english, french = (words(language) for language in LANGUAGES)
+    assert english["w1.mac"] == "This Mac"
+    assert french["w1.mac"] == "Ce Mac"
+    assert "Apple silicon" in english["w1.fact.mac.ok"]
+    assert "Puce Apple" in french["w1.fact.mac.ok"]
+    assert "Finder" in english["error.in-use.hint"]
+    assert "Finder" in french["error.in-use.hint"]
+    assert "System Settings" in english["error.clock.hint"]
+    assert "Réglages Système" in french["error.clock.hint"]
+    assert "Terminal" in english["missing.no-python.detail"]
+    assert "Terminal" in french["missing.no-python.detail"]
+    assert english["error.system"] == "It is this Mac's own drive."
+    assert french["error.system"] == "C’est le disque de ce Mac."
 
 
 def test_a_sentence_for_each_error_and_stage_of_the_contract() -> None:

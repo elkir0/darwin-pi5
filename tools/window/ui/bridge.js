@@ -11,6 +11,10 @@
 
 	var nativeSend =
 		window.shell && typeof window.shell.send === 'function' ? window.shell.send.bind(window.shell) : null;
+	var nativeSystem =
+		window.shell && typeof window.shell.system === 'string' && window.shell.system
+			? window.shell.system
+			: null;
 
 	var query = {};
 	try {
@@ -82,6 +86,15 @@
 			}
 			return;
 		}
+		if (object.event === 'engine-gone') {
+			// Nobody is left to answer what the engine was asked: a request that waits for ever
+			// would keep the list of the drives, or the start, waiting with it.
+			Object.keys(pending).forEach(function (id) {
+				if (pending[id].engine) {
+					settle(id, { error: { key: 'engine-gone', text: '', hint: '' } });
+				}
+			});
+		}
 		if (object.event) {
 			listeners.forEach(function (listener) {
 				listener(object);
@@ -115,6 +128,7 @@
 					resolve(answer.path !== undefined ? answer.path : answer);
 				}
 			};
+			pending[id].engine = do_.indexOf('shell.') !== 0;
 			send(line);
 		});
 	}
@@ -160,6 +174,9 @@
 		loadDemo();
 	}
 	window.shell = { send: send, receive: receive };
+	if (nativeSystem !== null) {
+		window.shell.system = nativeSystem;
+	}
 	window.Bridge = {
 		kind: kind,
 		whenReady: whenReady,

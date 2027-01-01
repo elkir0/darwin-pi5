@@ -9,9 +9,9 @@
 		return document.getElementById(id);
 	}
 
-	function w(key) {
+	function w(key, sys) {
 		var language = document.documentElement.getAttribute('lang');
-		return window.WORDS[language][key];
+		return window.Logic.word(window.WORDS, language, sys || 'mac', key);
 	}
 
 	var failed = 0;
@@ -102,7 +102,7 @@
 		same($('facts').querySelectorAll('li').length, 5, 'five lines about this Mac');
 		same($('facts').querySelectorAll('.fact[data-state="bad"]').length, 0, 'nothing is wrong');
 		has($('facts').querySelectorAll('.fact')[2].querySelector('.fact-state').textContent, '27.5 GB', 'the size of the system of Apple');
-		has($('kit-line').textContent, '0.1.0-beta.6', 'the version of the kit');
+		has($('kit-line').textContent, '0.1.0-beta.7', 'the version of the kit');
 		same($('next').textContent, w('nav.continue'), 'the main button');
 		same($('next').disabled, false, 'and it may be pressed');
 		same($('back').hidden, true, 'no way back from the first step');
@@ -460,12 +460,122 @@
 		same($('next').textContent, w('w1.again'), 'with the way to look again');
 		same($('notice').textContent, w('error.no-engine'), 'and the reason, in our words');
 		same($('facts').querySelectorAll('.fact[data-state="bad"]').length, 1, 'the state of this Mac could not be read');
+		same($('pane-1').querySelector('[data-i18n="w1.mac"]').textContent, 'This Mac', 'Mac words by default');
+	}
+
+	// Without a shell and without ?demo, ?system=windows is ignored: Mac words stay.
+	function aloneWinQuery() {
+		settle();
+		same($('pane-1').querySelector('[data-i18n="w1.mac"]').textContent, 'This Mac', 'system query ignored without demo');
+		same($('facts').querySelector('.fact-name').textContent, 'This Mac', 'look fact says This Mac');
+	}
+
+	// On Windows with fit=true: PC words, no tools fact when nothing is missing, Windows drives, no asks-password.
+	function winRoad() {
+		settle();
+		same(title(), w('step.1', 'windows'), 'the first step');
+		same($('pane-1').querySelector('[data-i18n="w1.mac"]').textContent, 'This PC', 'heading says This PC');
+		has($('needs').querySelectorAll('li')[3].textContent, 'this PC', 'time need says this PC');
+		var facts = $('facts').querySelectorAll('.fact');
+		same(facts.length, 4, 'four facts on Windows when no tools are missing');
+		same(facts[0].getAttribute('data-state'), 'done', 'computer is fit');
+		same(facts[0].querySelector('.fact-name').textContent, 'System', 'label is System');
+		has(facts[0].querySelector('.fact-state').textContent, 'Windows 11', 'names Windows 11');
+		same($('facts').querySelectorAll('.fact[data-state="bad"]').length, 0, 'nothing is wrong');
+		same($('w1-actions').hidden, true, 'guide hidden when fit');
+		same($('next').textContent, w('nav.continue', 'windows'), 'Continue is shown');
+
+		click($('next'));
+		settle();
+		has($('file-text').textContent, 'this PC', 'file hint says this PC');
+		click($('next'));
+		settle();
+		same($('m-keyboard').textContent, w('w3.keyboard.help', 'windows'), 'keyboard help does not say this Mac');
+		type('full_name', 'Marie Dupont');
+		type('password', 'abcd');
+		type('password2', 'abcd');
+		click($('next'));
+		settle();
+
+		var cards = $('drives').querySelectorAll('.card');
+		same(cards.length, 2, 'two writable Windows drives');
+		has(cards[0].querySelector('.meta').textContent, 'PhysicalDrive1', 'Windows device name');
+		has(cards[0].querySelector('.holds').textContent, 'E:', 'Windows drive letter');
+		same($('refused').querySelector('.why').textContent, 'It is the drive that Windows runs from.', 'Windows system drive reason');
+
+		click(drive(1));
+		settle();
+		eraseChosenDrive();
+		var announced = false;
+		for (var waited = 0; waited < 2500; waited += 20) {
+			Dom.advance(20);
+			drainMicrotasks();
+			announced = announced || !$('asks-password').hidden;
+		}
+		same(announced, false, 'asks-password is never shown on Windows');
+		Dom.advance(20000);
+		drainMicrotasks();
+		same($('done-ok').hidden, false, 'completed on Windows');
+	}
+
+	function winFrench() {
+		settle();
+		same(document.documentElement.getAttribute('lang'), 'fr', 'French on Windows');
+		same($('pane-1').querySelector('[data-i18n="w1.mac"]').textContent, 'Ce PC', 'heading says Ce PC');
+		has($('needs').querySelectorAll('li')[3].textContent, 'ce PC', 'time need says ce PC');
+		var facts = $('facts').querySelectorAll('.fact');
+		same(facts.length, 4, 'four facts on Windows in French');
+		same(facts[0].querySelector('.fact-name').textContent, 'Système', 'label is Système');
+		has(facts[0].querySelector('.fact-state').textContent, 'Windows 11', 'names Windows 11');
+	}
+
+	function winOld() {
+		settle();
+		var bad = $('facts').querySelectorAll('.fact[data-state="bad"]');
+		same(bad.length, 1, 'one bad fact for old Windows');
+		has(bad[0].querySelector('.fact-state').textContent, 'Windows 10', 'names Windows 10');
+		has(bad[0].querySelector('.fact-fix').textContent, '1903', 'asks for version 1903');
+		same($('w1-actions').hidden, false, 'guide offered');
+		same($('next').textContent, w('w1.again', 'windows'), 'blocked: Check again');
+	}
+
+	function winArch() {
+		settle();
+		var bad = $('facts').querySelectorAll('.fact[data-state="bad"]');
+		same(bad.length, 1, 'one bad fact for non-64-bit PC');
+		has(bad[0].querySelector('.fact-state').textContent, '64-bit', 'explains 64-bit');
+		has(bad[0].querySelector('.fact-fix').textContent, '64-bit', 'asks for 64-bit PC');
+		same($('w1-actions').hidden, false, 'guide offered');
+		same($('next').textContent, w('w1.again', 'windows'), 'blocked: Check again');
+	}
+
+	function winNotAdmin() {
+		settle();
+		var bad = $('facts').querySelectorAll('.fact[data-state="bad"]');
+		same(bad.length, 1, 'one bad fact for not-admin');
+		has(bad[0].querySelector('.fact-state').textContent, 'administrator', 'mentions administrator');
+		has(bad[0].querySelector('.fact-fix').textContent, 'Yes', 'tells to answer Yes');
+		has(bad[0].querySelector('.fact-fix').textContent, 'Windows', 'mentions Windows prompt');
+		same($('w1-actions').hidden, false, 'guide offered');
+		same($('next').textContent, w('w1.again', 'windows'), 'blocked: Check again');
+	}
+
+	function winTools() {
+		settle();
+		var facts = $('facts').querySelectorAll('.fact');
+		same(facts.length, 5, 'tools fact shown on Windows when a tool is missing');
+		var bad = $('facts').querySelectorAll('.fact[data-state="bad"]');
+		same(bad.length, 1, 'one bad fact for missing tool');
+		same(bad[0].querySelector('.fact-name').textContent, 'Tools', 'label is Tools, not Apple');
+		has(bad[0].querySelector('.fact-state').textContent, 'python3', 'names missing tool');
+		same($('next').textContent, w('w1.again', 'windows'), 'blocked: Check again');
 	}
 
 	var roads = {
 		road: road,
 		found: found,
 		alone: alone,
+		'alone-win-query': aloneWinQuery,
 		fail: failWrite,
 		file: makeFile,
 		unplug: unplug,
@@ -475,6 +585,12 @@
 		system: systemFrench,
 		keys: keys,
 		stop: stop,
+		'win-road': winRoad,
+		'win-fr': winFrench,
+		'win-old': winOld,
+		'win-arch': winArch,
+		'win-not-admin': winNotAdmin,
+		'win-tools': winTools,
 	};
 
 	if (!roads[SCENARIO]) {

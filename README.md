@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.6"><strong>Download the beta</strong></a> ·
+  <a href="https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.7"><strong>Download the beta</strong></a> ·
   <a href="#change-macos-in-an-afternoon">Change the kernel</a> ·
   <a href="#come-and-build-it-with-us"><strong>Join in</strong></a> ·
   <a href="docs/what-works.md">What works</a> ·
@@ -65,7 +65,7 @@ to make a part of it theirs**, and a first-time contributor is as welcome as a k
 | **an NVMe drive** | [try the driver that no real disk has met](https://github.com/elkir0/darwin-pi5/issues/12) |
 | **a taste for assembly** | [make JavaScript's whole numbers fast](https://github.com/elkir0/darwin-pi5/issues/14): one missing instruction, a big win |
 | **GPU or Mesa knowledge** | help Apple's shaders run on the Pi: [compiler and Metal driver](tools/gpu/) |
-| **Linux, or Windows** | make a disk without a Mac: [new, and nobody has done it with a real drive yet](docs/install.md#on-linux-or-on-windows) |
+| **a Windows PC, or Linux** | make a disk without a Mac: [new, and nobody has done it with a real drive yet](docs/install.md#on-a-windows-pc) |
 
 Not sure where you fit? [Say hello](https://github.com/elkir0/darwin-pi5/discussions). Code written with AI is fine here, as long as you can explain it:
 [how we work](CONTRIBUTING.md).
@@ -85,9 +85,9 @@ sound · USB drives · `.dmg` files.
 
 ## Install it
 
-You need an Apple silicon Mac with 100 GB free (or, new and less tried, [a computer with Linux](docs/install.md#on-linux-or-on-windows)), a Pi 5 and a USB SSD of 64 GB or more. **The SSD is erased.**
+You need an Apple silicon Mac or, new and less tried, [a Windows PC](docs/install.md#on-a-windows-pc) or [Linux](docs/install.md#on-linux-or-on-windows), with 100 GB free, a Pi 5 and a USB SSD of 64 GB or more. **The SSD is erased.**
 
-1. [Download **darwin-pi5 Installer**](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.6) and open it.
+1. [Download **darwin-pi5 Installer**](https://github.com/elkir0/darwin-pi5/releases/tag/v0.1.0-beta.7) and open it.
 2. Choose the drive, your account and your language. It takes macOS from Apple (25.6 GB).
 3. Move the SSD to the Pi and plug in the power.
 

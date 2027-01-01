@@ -1,15 +1,17 @@
-# Next task — darwin-pi5 (2026-12-30, night)
+# Next task — darwin-pi5 (2026-12-31)
 
 > ## Where things stand
 >
-> Beta 06 is ready (kernel `w126`, prelink `g1-sb98`, module `u103`, strict profile; `m27-ssd-26` to `-30`): the settings of the NVRAM, the
-> report of a panic, the right small volumes with two disks, a disk made on Linux.
+> Beta 07 is Beta 06 on the Pi (kernel `w126`, prelink `g1-sb98`, module `u103`, strict profile; `m27-ssd-26` to `-30`) with an application
+> for Windows (`tools/window/windows`, `docs/installer-factory.md`).
 >
 > ## Next actions
 >
-> 1. **Never tried on the board, and somebody's hands are needed:** a disk made by the application of Beta 06, two disks at once (USB and NVMe),
->    a real USB stick written from Linux, Photo Booth with a camera, a board of 8 or 16 GB, an NVMe disk, a second monitor.
-> 2. **Windows:** `tools/installer/hosts/windows.py` never ran on a real one. The kit has the library of LZFSE for x86-64 only.
+> 1. **Never tried on the board, and somebody's hands are needed:** a disk made by the application of Beta 06 or 07, two disks at once (USB and
+>    NVMe), a real USB drive written from Windows or from Linux, Photo Booth with a camera, a board of 8 or 16 GB, an NVMe disk, a second monitor.
+> 2. **Windows:** tried on one Windows 11, in a virtual machine. Left: a real PC, Windows 10, an ARM processor (the kit has the library of
+>    LZFSE for x86-64 only), a signature. On a Mac, an engine that ended is not started again by the window, as it is on Windows
+>    (`tools/window/mac/InstallerWindow.swift`): the window has to be opened again.
 > 3. **Any change of what the board starts from is tried with power cuts on the board** (`m27-ssd-28`): the emulator cannot show what an SSD
 >    loses.
 > 4. **Known faults:** a restart takes 16 s before the kernel's end and macOS writes a `shutdown_stall` report each time (Q195); a mounted disk
@@ -19,7 +21,7 @@
 >    starts go back to the start files of before (the firmware's `tryboot`), for a payload that stops early is mended on a Mac only today.
 > 6. **The bench:** `tools/bench/soak/soak.sh` counts the connections to the relay, which a board on Wi-Fi does not use, so every site is
 >    `site-fail`: count Safari's own. The restarts are to be judged from the order to stop on, not from the next start on.
-> 7. **The installer:** a command that updates a disk without erasing it; a window for Linux and Windows.
+> 7. **The installer:** a command that updates a disk without erasing it; a window for Linux.
 > 8. **The neighbours**, read until the afternoon of 2026-12-30: `docs/neighbours-watch.md`.
 >
 > ## The list of 2026-12-27, for the record (`ROADMAP.md`, `HIL_JOURNAL.md`)

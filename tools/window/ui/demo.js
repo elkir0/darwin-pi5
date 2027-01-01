@@ -7,8 +7,12 @@
 //     tools/window/ui/index.html?demo=no-room      not enough room on this Mac
 //     tools/window/ui/index.html?demo=unplug        a drive goes away while it is chosen
 //     tools/window/ui/index.html?demo=found         the system of Apple is already on this Mac
+//     tools/window/ui/index.html?demo=old&system=windows        Windows is too old
+//     tools/window/ui/index.html?demo=arch&system=windows       not a 64-bit PC
+//     tools/window/ui/index.html?demo=not-admin&system=windows  not run as administrator
 //
-// with `&step=4` to open on a step, `&lang=fr` for French and `&speed=4` to go faster.
+// with `&step=4` to open on a step, `&lang=fr` for French, `&system=windows` for a PC and
+// `&speed=4` to go faster.
 // Everything here is invented. The build does not copy this file into the application.
 // SPDX-License-Identifier: MIT
 window.DemoEngine = (function () {
@@ -27,58 +31,126 @@ window.DemoEngine = (function () {
 	var HOSTNAME = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 	var RESERVED = ['root', 'daemon', 'nobody', 'admin', 'guest', 'wheel', 'staff', 'shared'];
 
-	function drives(scenario) {
-		var list = [
-			{
-				device: 'disk4', name: 'Samsung SSD T7', size: 500107862016, bus: 'USB', fingerprint: 'disk4|Samsung SSD T7|500107862016|USB|0',
-				volumes: ['T7', 'BACKUP'], refused: null,
-			},
-			{
-				device: 'disk5', name: 'SanDisk Ultra', size: 61969519072, bus: 'USB', fingerprint: 'disk5|SanDisk Ultra|61969519072|USB|1',
-				volumes: [], refused: null,
-			},
-		];
-		var refused = [
-			{
-				device: 'disk2', name: 'APPLE SSD AP1024Z', size: 1024827758592, bus: 'Apple Fabric', fingerprint: 'disk2',
-				volumes: ['Macintosh HD', 'Recovery'], refused: { key: 'system', text: 'macOS runs from it' },
-			},
-			{
-				device: 'disk6', name: 'VMware Virtual Disk', size: 128849018880, bus: 'Virtual', fingerprint: 'disk6',
-				volumes: ['VM'], refused: { key: 'not-physical', text: 'not a physical disk' },
-			},
-			{
-				device: 'disk7', name: 'Kingston DataTraveler', size: 30064771072, bus: 'USB', fingerprint: 'disk7',
-				volumes: ['KINGSTON'], refused: { key: 'too-small', text: 'too small: 60 GB are needed' },
-			},
-		];
+	function drives(scenario, win) {
+		var list = win
+			? [
+					{
+						device: 'PhysicalDrive1', name: 'Samsung SSD T7', size: 500107862016, bus: 'USB',
+						fingerprint: 'PhysicalDrive1|Samsung SSD T7|500107862016|USB|0',
+						volumes: ['E:'], refused: null,
+					},
+					{
+						device: 'PhysicalDrive2', name: 'SanDisk Ultra', size: 61969519072, bus: 'USB',
+						fingerprint: 'PhysicalDrive2|SanDisk Ultra|61969519072|USB|1',
+						volumes: [], refused: null,
+					},
+				]
+			: [
+					{
+						device: 'disk4', name: 'Samsung SSD T7', size: 500107862016, bus: 'USB',
+						fingerprint: 'disk4|Samsung SSD T7|500107862016|USB|0',
+						volumes: ['T7', 'BACKUP'], refused: null,
+					},
+					{
+						device: 'disk5', name: 'SanDisk Ultra', size: 61969519072, bus: 'USB',
+						fingerprint: 'disk5|SanDisk Ultra|61969519072|USB|1',
+						volumes: [], refused: null,
+					},
+				];
+		var refused = win
+			? [
+					{
+						device: 'PhysicalDrive0', name: 'Samsung SSD 990 PRO', size: 1024827758592, bus: 'NVMe',
+						fingerprint: 'PhysicalDrive0',
+						volumes: ['C:'], refused: { key: 'system', text: 'Windows runs from it' },
+					},
+					{
+						device: 'PhysicalDrive3', name: 'Microsoft Virtual Disk', size: 128849018880, bus: 'Virtual',
+						fingerprint: 'PhysicalDrive3',
+						volumes: ['V:'], refused: { key: 'not-physical', text: 'not a physical disk' },
+					},
+					{
+						device: 'PhysicalDrive4', name: 'Kingston DataTraveler', size: 30064771072, bus: 'USB',
+						fingerprint: 'PhysicalDrive4',
+						volumes: ['F:'], refused: { key: 'too-small', text: 'too small: 60 GB are needed' },
+					},
+				]
+			: [
+					{
+						device: 'disk2', name: 'APPLE SSD AP1024Z', size: 1024827758592, bus: 'Apple Fabric',
+						fingerprint: 'disk2',
+						volumes: ['Macintosh HD', 'Recovery'], refused: { key: 'system', text: 'macOS runs from it' },
+					},
+					{
+						device: 'disk6', name: 'VMware Virtual Disk', size: 128849018880, bus: 'Virtual',
+						fingerprint: 'disk6',
+						volumes: ['VM'], refused: { key: 'not-physical', text: 'not a physical disk' },
+					},
+					{
+						device: 'disk7', name: 'Kingston DataTraveler', size: 30064771072, bus: 'USB',
+						fingerprint: 'disk7',
+						volumes: ['KINGSTON'], refused: { key: 'too-small', text: 'too small: 60 GB are needed' },
+					},
+				];
 		return scenario === 'no-drive' ? refused : list.concat(refused);
 	}
 
 	function create(receive, query) {
 		var scenario = query.demo || 'ok';
 		var speed = Number(query.speed) > 0 ? Number(query.speed) : 1;
+		var rawSystem = window.shell && window.shell.system ? window.shell.system : query.system;
+		var sys = window.Logic ? window.Logic.system(rawSystem) : rawSystem === 'windows' ? 'windows' : 'mac';
+		var win = sys === 'windows';
 		var timers = [];
 		var working = false;
 		var stopped = false;
 		var asked = 0; // the drives were looked at that many times: the SanDisk goes away after the first
-		// A file of Apple's system: found on this Mac at the start (?demo=found), or chosen in the window.
-		var image = scenario === 'found' ? '/Users/demo/Downloads/UniversalMac_27.2.1_26B131_Restore.ipsw' : null;
+		// A file of Apple's system: found on this computer at the start (?demo=found), or chosen in the window.
+		var defaultImage = win
+			? 'C:\\Users\\demo\\Downloads\\UniversalMac_27.2.1_26B131_Restore.ipsw'
+			: '/Users/demo/Downloads/UniversalMac_27.2.1_26B131_Restore.ipsw';
+		var defaultSave = win
+			? 'C:\\Users\\demo\\darwin-pi5-work\\darwin-pi5.img'
+			: '/Users/demo/darwin-pi5-work/darwin-pi5.img';
+		var image = scenario === 'found' ? defaultImage : null;
 		var radioHave = false;
+
+		function computer() {
+			if (!win) {
+				var arm64 = scenario !== 'arch';
+				return { name: 'macOS', version: '15.3', fit: arm64, why: arm64 ? '' : 'arch' };
+			}
+			if (scenario === 'old') {
+				return { name: 'Windows 10', version: '10.0.17134', fit: false, why: 'old' };
+			}
+			if (scenario === 'arch') {
+				return { name: 'Windows 10', version: '10.0.19045', fit: false, why: 'arch' };
+			}
+			if (scenario === 'not-admin') {
+				return { name: 'Windows 11', version: '10.0.26100', fit: false, why: 'not-admin' };
+			}
+			return { name: 'Windows 11', version: '10.0.26100', fit: true, why: '' };
+		}
 
 		function look() {
 			var free = scenario === 'no-room' ? 42000000000 : 183000000000;
 			var needed = scenario === 'no-room' ? 86000000000 : image ? 60000000000 : 86000000000;
 			return {
-				kit: { version: '0.1.0-beta.6', macos: '27.2.1', build: '26B131' },
-				mac: { version: '15.3', arm64: true },
+				kit: { version: '0.1.0-beta.7', macos: '27.2.1', build: '26B131' },
+				system: sys,
+				computer: computer(),
+				mac: win ? null : { version: '15.3', arm64: scenario !== 'arch' },
 				missing: scenario === 'missing-tools' ? ['python3'] : [],
 				image: image ? { path: image, checked: true } : null,
 				image_size: 27487790694,
 				image_name: 'UniversalMac_27.2.1_26B131_Restore.ipsw',
 				image_host: 'updates.example.com',
 				radio: { have: radioHave, size: 734003, count: 4, hosts: ['linux-firmware', 'bluez-firmware'] },
-				room: { free: free, needed: needed, folder: '/Users/demo/darwin-pi5-work' },
+				room: {
+					free: free,
+					needed: needed,
+					folder: win ? 'C:\\Users\\demo\\darwin-pi5-work' : '/Users/demo/darwin-pi5-work',
+				},
 				disk_size: 60006349952,
 			};
 		}
@@ -135,7 +207,7 @@ window.DemoEngine = (function () {
 			var target = request.target || {};
 			if (target.kind === 'drive') {
 				var found = null;
-				drives('ok').forEach(function (drive) {
+				drives('ok', win).forEach(function (drive) {
 					if (drive.device === target.device) {
 						found = drive;
 					}
@@ -174,7 +246,7 @@ window.DemoEngine = (function () {
 							return;
 						}
 						receive({ event: 'stage', key: key });
-						if (key === 'write') {
+						if (key === 'write' && !win) {
 							receive({ event: 'asks-password' });
 						}
 						receive({ event: 'log', text: '   ' + key + ': begun' });
@@ -255,10 +327,10 @@ window.DemoEngine = (function () {
 						break;
 					case 'drives':
 						asked += 1;
-						var listed = drives(scenario);
+						var listed = drives(scenario, win);
 						if (scenario === 'unplug' && asked > 1) {
 							listed = listed.filter(function (drive) {
-								return drive.device !== 'disk5';
+								return drive.device !== (win ? 'PhysicalDrive2' : 'disk5');
 							});
 						}
 						answer = { id: id, ok: true, result: { drives: listed } };
@@ -273,11 +345,11 @@ window.DemoEngine = (function () {
 						quit(id);
 						return;
 					case 'shell.pick-image':
-						answer = { id: id, path: '/Users/demo/Downloads/UniversalMac_27.2.1_26B131_Restore.ipsw' };
+						answer = { id: id, path: defaultImage };
 						image = answer.path;
 						break;
 					case 'shell.pick-save':
-						answer = { id: id, path: '/Users/demo/darwin-pi5-work/darwin-pi5.img' };
+						answer = { id: id, path: defaultSave };
 						break;
 					case 'shell.open':
 						return;

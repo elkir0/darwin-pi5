@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Beta 07
+
+Nothing changes on the Pi: the kernel, the drivers, the loader and the GPU module are those of Beta 06.
+
+- **Added:** an application for Windows 10 and 11 (64-bit Intel or AMD), with the same window as on a Mac and nothing to install: `darwin-pi5-Installer-windows.zip` (`tools/window/windows`, C# on .NET Framework 4.8 and WebView2; `scripts/build-installer-exe.sh`; `docs/install.md`, "On a Windows PC"). Its engine ends with its window, whatever ends the window.
+- **Fixed:** the installer's code for Windows, written for Beta 06 without one, could not make a disk on a real Windows: libcrypto was looked for in the wrong folder, the empty parts of a disk image were written out (tens of GB), and the list of the time zones was empty. It finds a work folder with enough room by itself, and never offers the drive that holds it (`tools/installer/hosts/windows.py`, `common.py`, `crypto.py`, `zones.py`).
+- **Fixed:** on Windows, no program or setting that another one left in the environment is taken by the installer, which runs there as an administrator (`media.py`, `EngineLink.cs`).
+- **Fixed:** in the window, a question asked to an engine that has just ended waited for ever; it is now answered with the reason (`tools/window/ui/bridge.js`).
+- **Fixed:** on a Mac that is very busy, the installer could stop just after it opened an image, for `diskutil` did not list it yet: it is asked again for a few seconds (`tools/installer/diskimage.py`).
+- **Fixed:** a key of a restore image given in a text file was refused before Python 3.14 (`tools/installer/aea.py`); the installer itself never reads one.
+- **Added:** a page and a test for any Mac about a fault of macOS's own kernel, which our kernel does not have since patch 0257 (`docs/articles/a-pi-found-a-bug-in-macos.md`, `tests/mac/try.sh`, Q196).
+
 ### Beta 06
 
 - **Fixed:** two disks of ours on one machine could stop the start with a panic ("boot task failure: mount-phase-1"): each was a copy of Apple's image, with the UUID of its container and of its System volume, and the Pi finds its system by the second. The installer gives each disk two of its own. Disks made with Beta 05 or before keep Apple's: connect one of them at a time, or one beside a newer disk (`tools/installer/apfs.py`, after Pectin's 3fe0705b; tried with two disks in the emulator).

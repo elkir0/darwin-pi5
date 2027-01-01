@@ -90,7 +90,7 @@ def test_an_encrypted_volume_and_what_is_no_container_are_refused(tmp_path: Path
     path.write_bytes(bytes(BLOCK * 4))
     with pytest.raises(ApfsError, match="no APFS container"), ImageFile(path):
         pass
-    with pytest.raises(ApfsError, match="not a file"), ImageFile(Path("/dev/null")):
+    with pytest.raises(ApfsError, match="not a file"), ImageFile(Path(os.devnull)):
         pass
 
 

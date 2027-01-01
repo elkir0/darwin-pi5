@@ -9,14 +9,16 @@ SPDX-License-Identifier: MIT
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shutil
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import BinaryIO
 
-from tools.installer import drives
+from tools.installer import drives, settings
 from tools.installer.common import EXIT_USAGE, InstallError
+from tools.installer.hosts import Computer, FixedDrive
 
 
 class MacSystem:
@@ -32,6 +34,8 @@ class MacSystem:
         geteuid: Callable[[], int] | None = None,
         which: Callable[[str], str | None] = shutil.which,
         fsync: Callable[[int], None] = os.fsync,
+        machine: Callable[[], str] | None = None,
+        mac_version: Callable[[], str] | None = None,
     ) -> None:
         self.diskutil = diskutil
         self.unmount = drives._unmount_mac if unmount is None else unmount
@@ -40,6 +44,8 @@ class MacSystem:
         self.geteuid = (lambda: os.geteuid()) if geteuid is None else geteuid
         self.which = which
         self.fsync = fsync
+        self.machine = machine or platform.machine
+        self.mac_version = mac_version or (lambda: platform.mac_ver()[0])
 
 
 class MacHost:
@@ -89,3 +95,18 @@ class MacHost:
 
     def missing_tools(self) -> list[str]:
         return [] if self.system.which("diskutil") else ["diskutil"]
+
+    def computer(self) -> Computer:
+        """macOS, with Apple silicon or not: a disk may be made and written on a Mac of 64 bits
+        only, and Apple silicon is the only 64-bit Mac there is."""
+        arm64 = self.system.machine() == "arm64"
+        return Computer("macOS", self.system.mac_version(), arm64, "" if arm64 else "arch")
+
+    def zone(self) -> str:
+        return settings.mac_zone()
+
+    def language(self) -> str:
+        return settings.mac_language()
+
+    def fixed_drives(self) -> list[FixedDrive]:
+        return []

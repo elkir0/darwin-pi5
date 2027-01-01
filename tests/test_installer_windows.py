@@ -216,6 +216,21 @@ class FakeWin32System(Win32System):
         self._handles: dict[int, tuple[str, Any]] = {}
         self._next_handle = 1000
         self.events: list[str] = []
+        # What the engine of the window asks of the computer: Windows 11 on an Intel PC, run by
+        # an administrator, whose user is in Guadeloupe and reads French.
+        self.version: tuple[int, int, int, int] = (10, 0, 26100, 0)
+        self.processor = "AMD64"
+        self.time_zone = "SA Western Standard Time"
+        self.geo = "GP"
+        self.icu: dict[tuple[str, str], str] = {
+            ("SA Western Standard Time", "GP"): "America/Guadeloupe",
+            ("Romance Standard Time", "FR"): "Europe/Paris",
+            ("UTC", "GP"): "Etc/UTC",
+            ("UTC", ""): "Etc/UTC",
+        }
+        self.locale = "fr_GP"
+        self.drives_fixed: list[tuple[str, int, str]] = [("C:\\", 512 * GB, "NTFS")]
+        self.ours: set[str] = set()  # the letters whose disk has a work folder of an engine
 
     def add_disk(self, disk: FakeDisk) -> FakeDisk:
         self.disks[disk.number] = disk
@@ -415,6 +430,33 @@ class FakeWin32System(Win32System):
     def is_admin(self) -> bool:
         return self.admin
 
+    # ---- what the engine of the window asks (tests/test_installer_service_windows.py) ----
+
+    def windows_version(self) -> tuple[int, int, int, int]:
+        return self.version
+
+    def time_zone_key_name(self) -> str:
+        return self.time_zone
+
+    def machine(self) -> str:
+        return self.processor
+
+    def region(self) -> str:
+        return self.geo
+
+    def icu_zone(self, windows_zone: str, region: str) -> str:
+        self.events.append(f"icu:{windows_zone}:{region}")
+        return self.icu.get((windows_zone, region), "")
+
+    def user_locale(self) -> str:
+        return self.locale
+
+    def fixed_drives(self) -> list[tuple[str, int, str]]:
+        return list(self.drives_fixed)
+
+    def work_folder_of_ours(self, letter: str) -> bool:
+        return letter in self.ours
+
 
 def base_windows_pc() -> FakeWin32System:
     """Windows 11 laptop: NVMe Disk 0 (C:\\Windows) + USB SSD Disk 1 (E:\\)."""
@@ -501,6 +543,7 @@ def test_win32_binary_struct_parsers() -> None:
 
     gpt_spaces = parse_drive_layout_ex(pack_drive_layout_gpt([GPT_STORAGE_SPACES_GUID]))
     assert gpt_spaces.is_storage_spaces and not gpt_spaces.is_dynamic
+    assert len(gpt_spaces.identity) == 32 and len(mbr_ldm.identity) == 8
 
 
 # ---- Machine scenarios ----
@@ -923,3 +966,18 @@ def test_windows_drive_swapped_between_choice_and_opening_writes_nothing(
     with pytest.raises(InstallError, match="another drive"):
         drives.write_on_drive(image, "PhysicalDrive1", chosen.fingerprint, current_host=host)
     assert sys_fake.any_writes() == 0
+
+
+def test_two_sticks_of_one_model_without_a_serial_are_two_drives() -> None:
+    """One was taken out during the hours of the work, and its twin put in: the same words of
+    the drive, the same number. The partition table is what tells them apart."""
+    seen = []
+    for table in (b"\x11" * 16, b"\x22" * 16, b"\x11" * 16):
+        system = base_windows_pc()
+        system.disks[1].serial = ""
+        layout = bytearray(pack_drive_layout_gpt([]))
+        layout[8:24] = table
+        system.disks[1].layout = bytes(layout)
+        (stick,) = (d for d in WindowsHost(system).list_drives() if d.device == "PhysicalDrive1")
+        seen.append(stick.fingerprint)
+    assert seen[0] != seen[1] and seen[0] == seen[2]

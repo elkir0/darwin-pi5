@@ -4,6 +4,7 @@ the restore image and the volumes, whose own tests are beside this one."""
 from __future__ import annotations
 
 import os
+import sys
 import urllib.request
 from pathlib import Path
 
@@ -107,8 +108,8 @@ def test_the_radio_without_curl(monkeypatch, tmp_path) -> None:
 
 
 def test_without_pread_the_place_is_moved(monkeypatch, tmp_path) -> None:
-    monkeypatch.delattr("os.pread")
-    monkeypatch.delattr("os.pwrite")
+    monkeypatch.delattr("os.pread", raising=False)  # Windows has none
+    monkeypatch.delattr("os.pwrite", raising=False)
     path = tmp_path / "file"
     with path.open("w+b") as handle:
         make_room(handle, 100)
@@ -117,6 +118,38 @@ def test_without_pread_the_place_is_moved(monkeypatch, tmp_path) -> None:
     assert path.stat().st_size == 100
 
 
+def on_the_disk(path: Path) -> int:
+    """The bytes that a file takes on the disk, its holes left out."""
+    if sys.platform != "win32":
+        return path.stat().st_blocks * 512
+    import ctypes
+
+    size = ctypes.WinDLL("kernel32").GetCompressedFileSizeW
+    size.restype, high = ctypes.c_uint32, ctypes.c_uint32()
+    low = size(str(path), ctypes.byref(high))
+    return (high.value << 32) + low
+
+
+def test_room_is_made_without_writing_it(tmp_path: Path) -> None:
+    """60 GB in no time and no place, and what was there stays: on a real Windows, ``truncate``
+    wrote them all, and a disk image took its whole size."""
+    path = tmp_path / "file"
+    with path.open("w+b") as handle:
+        handle.write(b"abc")
+        make_room(handle, 60 << 30)
+        assert handle.tell() == 3
+        handle.seek(50 << 30)
+        handle.write(b"far")
+        make_room(handle, 58 << 30)
+    with path.open("rb") as handle:
+        assert handle.read(4) == b"abc\0"
+        handle.seek(50 << 30)
+        assert handle.read(4) == b"far\0"
+    assert path.stat().st_size == 58 << 30
+    assert on_the_disk(path) < 1 << 28
+
+
+@pytest.mark.skipif(not hasattr(os, "pread"), reason="no os.pread: this is not a Unix")
 @pytest.mark.parametrize("stops", ["never", "at once", "midway", "refused"])
 def test_the_copy_of_linux_and_what_it_leaves(monkeypatch, tmp_path, stops: str) -> None:
     """``os.copy_file_range`` as Linux has it (this Mac has none): the order of its arguments, a

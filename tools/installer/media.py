@@ -31,6 +31,7 @@ import plistlib
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -53,6 +54,7 @@ from tools.installer.common import (
     hearing,
     human,
     need_free,
+    no_window,
     run,
     say,
     warn,
@@ -85,7 +87,16 @@ def portable() -> bool:
 
 def tool(path: str) -> str | None:
     """A tool by its fixed path when it is there, else by its name on the ``PATH``; None when it
-    is nowhere (the Python of a kit may run on a Linux that has ``curl`` in ``/usr/bin`` only)."""
+    is nowhere (the Python of a kit may run on a Linux that has ``curl`` in ``/usr/bin`` only).
+
+    On Windows only a program of the system's own folder is taken: the installer runs there as
+    administrator, and ``C:\\usr`` or a folder of the ``PATH`` may be made by anybody."""
+    if sys.platform == "win32":
+        from tools.installer.hosts.windows import Win32System
+
+        folder = Path(Win32System().windows_directory()) / "System32"
+        found = folder / f"{Path(path).name}.exe"
+        return str(found) if found.is_file() else None
     if Path(path).is_file():
         return path
     found = shutil.which(Path(path).name)
@@ -331,7 +342,9 @@ def _pull_urllib(part: Path, url: str, size: int) -> int:
 
 def _pull(command: list[str], part: Path, size: int) -> int:
     """``curl``'s exit code. On a terminal it shows its own bar; to a listener the size of what is
-    there is told twice a second, and what ``curl`` complained about is a warning."""
+    there is told twice a second, and what ``curl`` complained about is a warning. The wait for
+    ``curl`` is made of short looks, so that a stop of the job (Ctrl-C, or on Windows the
+    interrupt of its main thread) is seen at once, and ``curl`` is ended with it."""
     if hearing() is None:
         code = subprocess.run(command).returncode
         if code:
@@ -340,7 +353,11 @@ def _pull(command: list[str], part: Path, size: int) -> int:
     progress = Progress("downloading", size)
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(
-            command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+            creationflags=no_window(),
         )
         try:
             while process.poll() is None:

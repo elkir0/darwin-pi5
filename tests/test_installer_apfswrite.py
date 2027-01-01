@@ -24,6 +24,7 @@ from tools.installer.apfswrite import files, isc, read, write
 from tools.installer.apfswrite.files import IFDIR, IFLNK, IFREG, File, Stream
 from tools.installer.apfswrite.read import BLOCK
 from tools.installer.apfswrite.write import ContainerWriter, Identity, queue_limits
+from tools.installer.common import make_room
 
 macos = pytest.mark.skipif(sys.platform != "darwin", reason="fsck_apfs and hdiutil are macOS's")
 ODD = 790_001  # neither a whole number of space manager chunks nor of MiB
@@ -253,7 +254,7 @@ def used_blocks(writer: ContainerWriter) -> set[int]:
 
 def write_sample(path: Path, blocks: int = ODD + 256, offset: int = 256 * BLOCK) -> ContainerWriter:
     with path.open("w+b") as handle:
-        handle.truncate(blocks * BLOCK)
+        make_room(handle, blocks * BLOCK)
         writer = ContainerWriter(handle, offset, ODD, identity=identity())
         writer.volume("Data", write.DATA, sample(), group=SEED)
         writer.volume("VM", write.VM)
@@ -302,7 +303,7 @@ def test_the_same_inputs_give_the_same_bytes(tmp_path: Path) -> None:
 def test_the_date_and_the_uuids_are_given_not_taken(tmp_path: Path) -> None:
     path = tmp_path / "image"
     with path.open("w+b") as handle:
-        handle.truncate(ODD * BLOCK)
+        make_room(handle, ODD * BLOCK)
         writer = ContainerWriter(handle, 0, ODD, identity=Identity(now=42))
         writer.volume("Data", write.DATA)
         writer.finish()
@@ -317,7 +318,7 @@ def test_the_date_and_the_uuids_are_given_not_taken(tmp_path: Path) -> None:
 def test_nothing_points_at_an_unfinished_container(tmp_path: Path) -> None:
     path = tmp_path / "image"
     with path.open("w+b") as handle:
-        handle.truncate(ODD * BLOCK)
+        make_room(handle, ODD * BLOCK)
         old = ContainerWriter(handle, 0, ODD, xid=900, identity=identity())  # what was there before
         old.volume("Old", write.DATA)
         old.finish()
@@ -367,7 +368,7 @@ def test_name_hashes_are_what_macos_writes() -> None:
 def test_refuses_what_it_cannot_do(tmp_path: Path) -> None:
     path = tmp_path / "image"
     with path.open("w+b") as handle:
-        handle.truncate(ODD * BLOCK)
+        make_room(handle, ODD * BLOCK)
         for blocks in (write.MIN_BLOCKS - 1, write.MAX_BLOCKS + 1):
             with pytest.raises(read.ReadError):
                 ContainerWriter(handle, 0, blocks, identity=identity())
@@ -393,7 +394,7 @@ OLD = 600_000
 def make_system(path: Path) -> None:
     """A stand-in for Apple's image: one volume with files, spread over the container."""
     with path.open("w+b") as handle:
-        handle.truncate(OLD * BLOCK)
+        make_room(handle, OLD * BLOCK)
         old = ContainerWriter(handle, 0, OLD, xid=40, identity=identity())
         root = sample()
         new_file(root, "Extensions", None, IFDIR | 0o755)
@@ -415,7 +416,7 @@ def test_a_volume_adopted_from_a_copy(tmp_path: Path) -> None:
     with source.open("rb") as handle:
         before = flat(files.load(read.Container(handle).volumes[0]))
     with target.open("w+b") as handle:
-        handle.truncate(ODD * BLOCK)
+        make_room(handle, ODD * BLOCK)
         copy_used(source, handle)
         old_container = read.Container(handle)
         system = old_container.volumes[0]
@@ -454,7 +455,7 @@ def test_adopt_unchanged(tmp_path: Path) -> None:
     with path.open("rb") as handle:
         before = flat(files.load(read.Container(handle).volumes[0]))
     with path.open("r+b") as handle:
-        handle.truncate((OLD + 10_000) * BLOCK)  # the container is grown behind the image
+        make_room(handle, (OLD + 10_000) * BLOCK)  # the container is grown behind the image
         system = read.Container(handle).volumes[0]
         writer = ContainerWriter(handle, 0, OLD + 10_000, OLD, 41, identity(), 2048)
         writer.adopt(system, SEED)
@@ -468,7 +469,7 @@ def test_adopt_refuses_a_name_that_exists(tmp_path: Path) -> None:
     path = tmp_path / "image"
     make_system(path)
     with path.open("r+b") as handle:
-        handle.truncate((OLD + 10_000) * BLOCK)
+        make_room(handle, (OLD + 10_000) * BLOCK)
         system = read.Container(handle).volumes[0]
         writer = ContainerWriter(handle, 0, OLD + 10_000, OLD, 41, identity(), 2048)
         with pytest.raises(
@@ -481,7 +482,7 @@ def test_adopt_refuses_numbers_that_would_be_used_again(tmp_path: Path) -> None:
     path = tmp_path / "image"
     make_system(path)
     with path.open("r+b") as handle:
-        handle.truncate((OLD + 10_000) * BLOCK)
+        make_room(handle, (OLD + 10_000) * BLOCK)
         system = read.Container(handle).volumes[0]
         with pytest.raises(read.ReadError, match="used again"):
             ContainerWriter(handle, 0, OLD + 10_000, OLD, 1, identity(), 2048).adopt(system, SEED)
@@ -511,7 +512,7 @@ def test_flipped_bytes_are_noticed(tmp_path: Path) -> None:
 def test_the_isc_has_its_three_volumes_and_roles(tmp_path: Path) -> None:
     path = tmp_path / "isc"
     with path.open("w+b") as handle:
-        handle.truncate(isc.SIZE)
+        make_room(handle, isc.SIZE)
         free = isc.write(handle, identity=identity())
     assert 0 < free < isc.SIZE // BLOCK
     recount(path)
@@ -529,7 +530,7 @@ def test_big_containers_are_laid_out(tmp_path: Path, size: int) -> None:
     path = tmp_path / "big"
     blocks = size * 10**9 // BLOCK
     with path.open("w+b") as handle:
-        handle.truncate(blocks * BLOCK)
+        make_room(handle, blocks * BLOCK)
         writer = ContainerWriter(handle, 0, blocks, identity=identity())
         writer.volume("Data", write.DATA, sample())
         free = writer.finish()
@@ -561,7 +562,7 @@ def test_fsck_apfs_says_ok(tmp_path: Path, size: int | None) -> None:
     path = tmp_path / "image"
     blocks = (size * 10**9 // BLOCK) if size else ODD
     with path.open("w+b") as handle:
-        handle.truncate(blocks * BLOCK)
+        make_room(handle, blocks * BLOCK)
         writer = ContainerWriter(handle, 0, blocks, identity=identity())
         writer.volume("Data", write.DATA, sample(), group=SEED)
         writer.volume("VM", write.VM)
@@ -584,7 +585,7 @@ def test_fsck_apfs_says_ok_of_the_isc(tmp_path: Path) -> None:
 
     path = tmp_path / "isc"
     with path.open("w+b") as handle:
-        handle.truncate(isc.SIZE)
+        make_room(handle, isc.SIZE)
         isc.write(handle, identity=identity())
     with Attached(path, readonly=True) as disk:
         done = subprocess.run(

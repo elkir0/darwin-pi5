@@ -37,6 +37,12 @@ from tools.installer import (
 from tools.installer.common import InstallError
 from tools.installer.hosts.mac import MacHost
 
+# The Windows engine's own tests are in test_installer_service_windows.py, which imports from here.
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the engine as a Mac and a Linux run it: signals, process groups, a Mac's disks",
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 MIB = 1 << 20
 WHOLE = ["download", "check", "open", "kernel", "volumes", "disk", "write", "read-back"]

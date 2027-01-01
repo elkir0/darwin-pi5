@@ -26,7 +26,7 @@ from tools.installer.apfs import BLOCK, SF_RESTRICTED, ImageFile
 from tools.installer.apfswrite import files, read, write
 from tools.installer.apfswrite.files import IFDIR, IFREG, File, Stream
 from tools.installer.apfswrite.write import ContainerWriter
-from tools.installer.common import InstallError
+from tools.installer.common import InstallError, make_room
 from tools.installer.diskimage import Attached
 from tools.installer.filetree import QUARANTINE, Tree
 
@@ -59,7 +59,7 @@ def apple_volume(
     mounted ``-nobrowse``. Detached and unmounted on leaving, also when the test fails."""
     image = folder / f"{name.lower()}.img"
     with image.open("wb") as handle:
-        handle.truncate(blocks * BLOCK)
+        make_room(handle, blocks * BLOCK)
     attached = Attached(image)
     with attached as disk:
         shell("newfs_apfs", "-v", name, f"/dev/{disk.whole}")
@@ -100,13 +100,13 @@ def make_source(mount: Path, folder: Path, *, ten_gb: bool = True) -> None:
     (mount / "empty-folder").mkdir()
     if ten_gb:
         with open(mount / "sparse", "wb") as handle:  # a hole, a block, a hole, the end
-            handle.truncate(BIG)
+            make_room(handle, BIG)
             handle.seek(5 << 30)
             handle.write(b"mark")
             handle.seek(BIG - 5)
             handle.write(b"tail!")
     with open(mount / "small-sparse", "wb") as handle:  # 1 GiB, with a hole in the middle
-        handle.truncate(1 << 30)
+        make_room(handle, 1 << 30)
         handle.seek(1 << 29)
         handle.write(b"middle")
     origin = folder / "origin"  # compressed, as a download is stored
@@ -202,7 +202,7 @@ def test_a_tree_copied_both_ways_gives_back_what_was_put_in(tmp_path: Path) -> N
         container.volume(name="Data").edit_inodes(edits)
     # way two: offline, through the reader, into our own container
     with second.open("w+b") as handle, image.open("rb") as reader:
-        handle.truncate(SIZE)
+        make_room(handle, SIZE)
         writer = ContainerWriter(handle, 0, SIZE // BLOCK, identity=identity())
         tree = offline.OfflineTree(now=NOW)
         tree.copy_from((read.Container(reader).volume(name="Source"), read.ROOT_DIR))
@@ -365,7 +365,7 @@ def test_owners_flags_and_marks_are_written_in_the_records(tmp_path: Path) -> No
     origin.write_bytes(b"a file of the host")
     path = tmp_path / "image"
     with path.open("w+b") as handle:
-        handle.truncate(SIZE)
+        make_room(handle, SIZE)
         writer = ContainerWriter(handle, 0, SIZE // BLOCK, identity=identity())
         tree = offline.OfflineTree(now=NOW)
         tree.add_folder("/private/var/db", uid=0, gid=0, mode=0o700)
@@ -400,7 +400,7 @@ def test_copy_from_a_folder_of_an_image(tmp_path: Path) -> None:
     flags and dates as they are, and ``add_flags`` on everything below."""
     source = tmp_path / "source"
     with source.open("w+b") as handle:
-        handle.truncate(SIZE)
+        make_room(handle, SIZE)
         writer = ContainerWriter(handle, 0, SIZE // BLOCK, identity=identity())
         root = File(IFDIR | 0o755, now=NOW)
         template = File(IFDIR | 0o755, now=NOW)
@@ -416,7 +416,7 @@ def test_copy_from_a_folder_of_an_image(tmp_path: Path) -> None:
         writer.finish()
     target = tmp_path / "target"
     with source.open("rb") as reader, target.open("w+b") as handle:
-        handle.truncate(SIZE)
+        make_room(handle, SIZE)
         volume = read.Container(reader).volume(name="System")
         tree = offline.OfflineTree(now=NOW)
         tree.add_folder("/Users")
@@ -440,7 +440,7 @@ def test_copy_from_a_folder_of_an_image(tmp_path: Path) -> None:
 def test_copy_from_refuses_a_name_that_is_already_there(tmp_path: Path) -> None:
     source = tmp_path / "source"
     with source.open("w+b") as handle:
-        handle.truncate(SIZE)
+        make_room(handle, SIZE)
         writer = ContainerWriter(handle, 0, SIZE // BLOCK, identity=identity())
         root = File(IFDIR | 0o755, now=NOW)
         root.children[b"file\0"] = (File(IFREG | 0o644, b"x", now=NOW), NOW)  # type: ignore[index]
@@ -473,7 +473,7 @@ def _write_tree(path: Path, folder: Path) -> None:
     origin = folder / "origin"
     origin.write_bytes(b"a file of the host")
     with path.open("w+b") as handle:
-        handle.truncate(SIZE)
+        make_room(handle, SIZE)
         writer = ContainerWriter(handle, 0, SIZE // BLOCK, identity=identity())
         tree = offline.OfflineTree(now=NOW)
         tree.add_folder("/a/b", mode=0o750)

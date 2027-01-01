@@ -159,6 +159,50 @@ var Logic = (function () {
 		return /^fr\b/i.test(String(tag || '')) ? 'fr' : 'en';
 	}
 
+	var SYSTEMS = { mac: true, windows: true, linux: true };
+
+	// The system this window runs on: only the three known names, Mac otherwise.
+	function system(value) {
+		return typeof value === 'string' && Object.prototype.hasOwnProperty.call(SYSTEMS, value) ? value : 'mac';
+	}
+
+	function own(object, key) {
+		return !!(object && Object.prototype.hasOwnProperty.call(object, key));
+	}
+
+	// A word from the tables: the variant of this system first, then the plain key; English as fallback.
+	function lookup(words, lang, sys, key) {
+		var current = own(words, lang) ? words[lang] : null;
+		var english = own(words, 'en') ? words.en : null;
+		var variant = sys ? key + '@' + sys : '';
+		if (variant && own(current, variant)) {
+			return current[variant];
+		}
+		if (own(current, key)) {
+			return current[key];
+		}
+		if (variant && own(english, variant)) {
+			return english[variant];
+		}
+		if (own(english, key)) {
+			return english[key];
+		}
+		return null;
+	}
+
+	function word(words, lang, sys, key, args) {
+		var text = lookup(words, lang, sys, key);
+		if (text === null) {
+			text = key;
+		}
+		if (args) {
+			text = text.replace(/\{(\w+)\}/g, function (whole, name) {
+				return Object.prototype.hasOwnProperty.call(args, name) ? String(args[name]) : whole;
+			});
+		}
+		return text;
+	}
+
 	var BYTES_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
 	var BYTES_NAMES = {
 		en: { B: 'B', KB: 'KB', MB: 'MB', GB: 'GB', TB: 'TB' },
@@ -213,6 +257,9 @@ var Logic = (function () {
 		keepChoice: keepChoice,
 		repairStep: repairStep,
 		language: language,
+		system: system,
+		lookup: lookup,
+		word: word,
 		bytes: bytes,
 		clock: clock,
 		stageIndex: stageIndex,

@@ -15,14 +15,16 @@ import ctypes
 import errno
 import io
 import os
+import platform
 import re
+import shutil
 import struct
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
-from tools.installer import drives, gpt
+from tools.installer import drives, gpt, settings
 from tools.installer.common import (
     EXIT_CHECK,
     EXIT_REFUSED,
@@ -30,6 +32,7 @@ from tools.installer.common import (
     InstallError,
     human,
 )
+from tools.installer.hosts import Computer, FixedDrive
 
 # Win32 access, sharing, creation and file flags (winnt.h / winbase.h)
 GENERIC_READ = 0x80000000
@@ -107,6 +110,8 @@ BUS_TYPE_NVME = 17
 BUS_TYPE_SCM = 18
 BUS_TYPE_UFS = 19
 
+OUTSIDE = (BUS_TYPE_UNKNOWN, BUS_TYPE_1394, BUS_TYPE_USB, BUS_TYPE_SD, BUS_TYPE_MMC)
+
 BUS_NAMES: dict[int, str] = {
     BUS_TYPE_UNKNOWN: "Unknown",
     BUS_TYPE_SCSI: "SCSI",
@@ -141,6 +146,11 @@ STORAGE_PROPERTY_QUERY_DEVICE = struct.pack("<III", 0, 0, 0)
 MAX_PHYSICAL_DRIVES = 64
 ALIGNED_CHUNK = 4 << 20
 LAYOUT_ROOM = 48 + 144 * 256  # a table has 128 partitions at most
+
+OLDEST_WINDOWS = (10, 0, 18362)  # 1903: the first with .NET Framework 4.8 and icu.dll
+WINDOWS_11_BUILD = 22000
+BITS64 = ("AMD64", "ARM64")  # what platform.machine() says on a 64-bit Windows
+NO_WORK_FILE_SYSTEM = ("FAT32", "EXFAT")  # no file over 4 GB on FAT32, no sparse file on either
 
 
 # ---- binary Win32 struct parsers ----
@@ -181,6 +191,7 @@ class DriveLayoutInfo:
     style: int
     is_dynamic: bool
     is_storage_spaces: bool
+    identity: str = ""  # of the partition table: the GUID of a GPT disk, the signature of an MBR
 
 
 def _read_c_string(buf: bytes, offset: int) -> str:
@@ -255,6 +266,8 @@ def parse_drive_layout_ex(buf: bytes) -> DriveLayoutInfo:
     if len(buf) < 48:
         return DriveLayoutInfo(style=-1, is_dynamic=False, is_storage_spaces=False)
     style, count = struct.unpack_from("<II", buf, 0)
+    length = {PARTITION_STYLE_MBR: 4, PARTITION_STYLE_GPT: 16}.get(style, 0)
+    identity = buf[8 : 8 + length].hex()
     is_dynamic = False
     is_spaces = False
     for index in range(count):
@@ -272,7 +285,7 @@ def parse_drive_layout_ex(buf: bytes) -> DriveLayoutInfo:
                 is_dynamic = True
             elif part_guid == GPT_STORAGE_SPACES_GUID:
                 is_spaces = True
-    return DriveLayoutInfo(style=style, is_dynamic=is_dynamic, is_storage_spaces=is_spaces)
+    return DriveLayoutInfo(style, is_dynamic, is_spaces, identity)
 
 
 # ---- aligned buffer allocation and RawIOBase ----
@@ -716,6 +729,20 @@ class Win32System:
             pass
         return found
 
+    def time_zone_key_name(self) -> str:
+        """``TimeZoneKeyName`` of ``HKLM\\SYSTEM\\CurrentControlSet\\Control\\TimeZoneInformation``
+        (``SA Western Standard Time``), or nothing."""
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            path = r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation"
+            where = winreg.HKEY_LOCAL_MACHINE  # type: ignore[attr-defined]
+            with winreg.OpenKey(where, path) as key:  # type: ignore[attr-defined]
+                value, _ = winreg.QueryValueEx(key, "TimeZoneKeyName")  # type: ignore[attr-defined]
+        except (OSError, TypeError):
+            return ""
+        return str(value).strip()
+
     def is_admin(self) -> bool:
         try:
             shell32 = ctypes.WinDLL("shell32", use_last_error=True)  # type: ignore[attr-defined]
@@ -723,6 +750,116 @@ class Win32System:
             return bool(shell32.IsUserAnAdmin())
         except (AttributeError, OSError):
             return False
+
+    # ---- what the engine of the window asks of this computer ----
+
+    def windows_version(self) -> tuple[int, int, int, int]:
+        """``sys.getwindowsversion()``: (major, minor, build, and 1 when it is a server)."""
+        import sys
+
+        found = sys.getwindowsversion()  # type: ignore[attr-defined]
+        return found.major, found.minor, found.build, int(found.product_type != 1)
+
+    def machine(self) -> str:
+        """``platform.machine()``: ``AMD64``, ``ARM64``… (the processor the Python runs on)."""
+        return platform.machine()
+
+    def region(self) -> str:
+        """The region of the user as Windows names it (``GP`` for Guadeloupe), or nothing."""
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        except (AttributeError, OSError):
+            return ""
+        kernel32.GetUserDefaultGeoName.restype = ctypes.c_int
+        kernel32.GetUserDefaultGeoName.argtypes = [ctypes.c_wchar_p, ctypes.c_int]
+        buffer = ctypes.create_unicode_buffer(8)
+        if kernel32.GetUserDefaultGeoName(buffer, len(buffer)):
+            return buffer.value.strip().upper()
+        return ""
+
+    def icu_zone(self, windows_zone: str, region: str) -> str:
+        """The name of the zone database for a zone of Windows, by the system's ``icu.dll``
+        (Windows 10 1903 and later); nothing when it cannot be said. The zone and the answer are
+        text of 16 bits, the region is not: ``const char *`` in ``ucal.h``."""
+        try:
+            folder = os.path.join(self.windows_directory(), "System32")
+            icu = ctypes.WinDLL(os.path.join(folder, "icu.dll"))  # type: ignore[attr-defined]
+            get_id = icu.ucal_getTimeZoneIDForWindowsID
+        except (AttributeError, OSError):
+            return ""
+        get_id.restype = ctypes.c_int32
+        get_id.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_wchar_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        output = ctypes.create_unicode_buffer(64)
+        status = ctypes.c_int32(0)
+        given = region.encode("ascii", "ignore") or None
+        length = get_id(windows_zone, -1, given, output, len(output), ctypes.byref(status))
+        # a status above 0 is an error, below 0 a remark
+        return output.value if status.value <= 0 and 0 < length < len(output) else ""
+
+    def user_locale(self) -> str:
+        """The locale of the user as Windows names it (``fr-FR``, ``fr_GP``)."""
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        except (AttributeError, OSError):
+            return ""
+        kernel32.GetUserDefaultLocaleName.restype = ctypes.c_int
+        kernel32.GetUserDefaultLocaleName.argtypes = [ctypes.c_wchar_p, ctypes.c_int]
+        buffer = ctypes.create_unicode_buffer(85)
+        if kernel32.GetUserDefaultLocaleName(buffer, len(buffer)):
+            return buffer.value
+        return ""
+
+    def fixed_drives(self) -> list[tuple[str, int, str]]:
+        """``[(letter, free bytes, file system)]`` of the drives with a letter that are fixed
+        (``GetDriveTypeW`` = 3: a disk inside the computer, or a USB one that is not a stick), by
+        the order of their letters."""
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        except (AttributeError, OSError):
+            return []
+        kernel32.GetLogicalDrives.restype = ctypes.c_uint32
+        kernel32.GetDriveTypeW.restype = ctypes.c_uint32
+        kernel32.GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+        kernel32.GetVolumeInformationW.restype = ctypes.c_int
+        kernel32.GetVolumeInformationW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+        ]
+        mask = kernel32.GetLogicalDrives()
+        found = []
+        for index in range(26):
+            if not mask >> index & 1:
+                continue
+            letter = f"{chr(ord('A') + index)}:\\"
+            if kernel32.GetDriveTypeW(letter) != 3:
+                continue
+            try:
+                free = shutil.disk_usage(letter).free
+            except OSError:
+                free = 0
+            system = ctypes.create_unicode_buffer(32)
+            if not kernel32.GetVolumeInformationW(letter, None, 0, None, None, None, system, 32):
+                continue
+            found.append((letter, free, system.value.upper()))
+        return found
+
+    def work_folder_of_ours(self, letter: str) -> bool:
+        """Whether a ``darwin-pi5-work`` folder that an engine made is at the root of ``letter``
+        (the engine's own folder ``window`` is in it)."""
+        return os.path.isdir(os.path.join(letter, "darwin-pi5-work", "window"))
 
     def physical_drive_numbers(self) -> list[int]:
         r"""Probe ``\\.\PhysicalDrive0..63`` and return existing disk numbers."""
@@ -941,9 +1078,9 @@ class WindowsHost:
             or layout.is_storage_spaces
             or "storage space" in f"{descriptor.vendor} {descriptor.product}".lower()
         ):
-            return "Storage Spaces disk", "in-use"
+            return "Storage Spaces disk", "managed"
         if disk_num in multi_disk or layout.is_dynamic:
-            return "dynamic disk", "in-use"
+            return "dynamic disk", "managed"
 
         if descriptor.bus_type in (BUS_TYPE_VIRTUAL, BUS_TYPE_FILE_BACKED_VIRTUAL):
             return "not a physical disk (virtual)", "not-physical"
@@ -1019,7 +1156,8 @@ class WindowsHost:
             bus = BUS_NAMES.get(descriptor.bus_type, f"Bus{descriptor.bus_type}")
             place = (
                 f"disk={dev_num.device_number};bus={descriptor.bus_type};"
-                f"rev={descriptor.revision};rm={int(descriptor.removable)}"
+                f"rev={descriptor.revision};rm={int(descriptor.removable)};"
+                f"table={layout.identity}"  # two sticks of one model, without a serial number
             )
             result.append(
                 drives.Drive(
@@ -1028,7 +1166,7 @@ class WindowsHost:
                     size=geometry.disk_size,
                     bus=bus,
                     place=place,
-                    volumes=tuple(mounts),
+                    volumes=tuple(_volume_drive_letter(m) or m for m in mounts),
                     refused=refused,
                     why=why,
                     serial=descriptor.serial,
@@ -1191,3 +1329,55 @@ class WindowsHost:
 
     def missing_tools(self) -> list[str]:
         return []
+
+    def computer(self) -> Computer:
+        """Windows 10 or 11 by its build number (22000 and later is 11; a server says so), fit
+        from 10.0.18362, 64-bit, and run by an administrator."""
+        major, minor, build, server = self.system.windows_version()
+        if server:
+            name = "Windows Server"
+        else:
+            name = "Windows 11" if build >= WINDOWS_11_BUILD else "Windows 10"
+        version = f"{major}.{minor}.{build}"
+        if (major, minor, build) < OLDEST_WINDOWS:
+            return Computer(name, version, False, "old")
+        if self.system.machine() not in BITS64:
+            return Computer(name, version, False, "arch")
+        if not self.system.is_admin():
+            return Computer(name, version, False, "not-admin")
+        return Computer(name, version, True)
+
+    def zone(self) -> str:
+        """The zone of Windows as the zone database names it: ``TimeZoneKeyName`` of the registry
+        (``SA Western Standard Time``), given to ICU with the region of the user (``GP``), which
+        answers ``America/Guadeloupe``. ``Etc/UTC`` when nothing can be read."""
+        key = self.system.time_zone_key_name()
+        found = self.system.icu_zone(key, self.system.region()) if key else ""
+        if not found and key:
+            found = self.system.icu_zone(key, "")  # the zone alone, for a region ICU does not know
+        return found or "Etc/UTC"
+
+    def language(self) -> str:
+        """The locale of the user as the installer names a language (``fr_GP`` gives ``fr-GP``);
+        nothing when Windows says none."""
+        given = self.system.user_locale().replace("_", "-").split(".")[0]
+        found = settings.LANGUAGE.match(given)
+        return found.group(0) if found else ""
+
+    def fixed_drives(self) -> list[FixedDrive]:
+        """The disks inside the computer that have a letter. Windows calls a USB disk fixed too:
+        it is left out, for it may be the one to erase, or be gone tomorrow; so is a disk that
+        does not say its bus. ``ours`` says that a ``darwin-pi5-work`` folder of an engine is at
+        the root of the disk (its own folder ``window`` is in it)."""
+        return [
+            FixedDrive(letter, free, system, self.system.work_folder_of_ours(letter))
+            for letter, free, system in self.system.fixed_drives()
+            if self._inside(letter)
+        ]
+
+    def _inside(self, letter: str) -> bool:
+        numbers = self._disk_numbers_for_path("\\\\.\\" + letter.rstrip("\\"))
+        found = [self._inspect_disk(number) for number in numbers]
+        return bool(found) and all(
+            disk is not None and disk[0].bus_type not in OUTSIDE for disk in found
+        )

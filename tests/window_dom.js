@@ -642,7 +642,7 @@
 
 	// The page is read once; its scripts are loaded by hand after this, in the order of the page.
 	var document = new Document();
-	parse(document, readFile(global.PAGE + '/index.html'));
+	parse(document, readFile(global.PAGE + '/' + (global.PAGE_FILE || 'index.html')));
 	document.documentElement = document.querySelector('html');
 	document.head = document.querySelector('head');
 	document.body = document.querySelector('body');

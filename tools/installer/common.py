@@ -121,10 +121,13 @@ def run(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> bytes:
-    """Run a command, return what it prints, or raise with its last lines."""
+    """Run a command, return what it prints, or raise with its last lines. Without a window of
+    its own on Windows (see :func:`no_window`)."""
     words = [os.fspath(word) for word in command]
     try:
-        done = subprocess.run(words, input=data, capture_output=True, cwd=cwd, env=env)
+        done = subprocess.run(
+            words, input=data, capture_output=True, cwd=cwd, env=env, creationflags=no_window()
+        )
     except FileNotFoundError:
         raise InstallError(
             f"{what}: {words[0]} is not on this computer",
@@ -160,27 +163,35 @@ def need_free(folder: Path, size: int, what: str) -> None:
         )
 
 
-def make_room(handle: BinaryIO, size: int) -> None:
-    """Give a new file its size without writing it. Linux and macOS leave a hole; Windows does so
-    in a file that is marked sparse, and would take the whole size from the disk otherwise."""
-    if sys.platform == "win32":
-        import ctypes
-        import msvcrt
+def no_window() -> int:
+    """What ``creationflags`` of a child of ours is given. Windows gives a console program
+    started by a program without a console (the window of the installer) a black window of its
+    own: ``CREATE_NO_WINDOW`` keeps it away. Elsewhere the flags are refused, and ``0`` is
+    nothing."""
+    if sys.platform != "win32":
+        return 0
+    return 0x08000000  # CREATE_NO_WINDOW
 
-        handle.flush()
-        done = ctypes.c_uint32()
-        # FSCTL_SET_SPARSE; a file system that has no such files (exFAT) refuses it, and is right
-        ctypes.WinDLL("kernel32").DeviceIoControl(  # type: ignore[attr-defined]
-            ctypes.c_void_p(msvcrt.get_osfhandle(handle.fileno())),  # type: ignore[attr-defined]
-            0x000900C4,
-            None,
-            0,
-            None,
-            0,
-            ctypes.byref(done),
-            None,
-        )
-    handle.truncate(size)
+
+def make_room(handle: BinaryIO, size: int) -> None:
+    """Give a new file its size without writing it. Linux and macOS leave a hole. Windows does so
+    in a file that is marked sparse, and only when its own call sets the end: ``truncate`` is there
+    a function of the C library that writes zeros up to the new end, all of them on the disk."""
+    if sys.platform != "win32":
+        handle.truncate(size)
+        return
+    import ctypes
+    import msvcrt
+
+    handle.flush()
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    file = ctypes.c_void_p(msvcrt.get_osfhandle(handle.fileno()))  # type: ignore[attr-defined]
+    done, end = ctypes.c_uint32(), ctypes.c_int64(size)
+    # FSCTL_SET_SPARSE; a file system that has no such files (exFAT) refuses it, and is right
+    kernel32.DeviceIoControl(file, 0x000900C4, None, 0, None, 0, ctypes.byref(done), None)
+    # FileEndOfFileInfo: the place in the file does not move, as with truncate
+    if not kernel32.SetFileInformationByHandle(file, 6, ctypes.byref(end), 8):
+        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
 
 
 class Progress:

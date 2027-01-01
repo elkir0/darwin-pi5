@@ -11,12 +11,14 @@ from __future__ import annotations
 import plistlib
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from tools.installer.common import InstallError, run, warn
 
 RAW = "diskimage-class=CRawDiskImage"
 SYNTHESIZED = "EF57347C-0000-11AA-AA11-00306543ECAC"  # the disk that stands for a container
+TRIES = 15  # a second apart
 
 
 class Attached:
@@ -86,28 +88,37 @@ class Attached:
             raise InstallError(f"{self.path.name}: {len(found)} partitions of type {names[0]}")
         return found[0]
 
+    def _listed(self, container: str, wanted: Callable[[dict], bool]) -> list[dict]:
+        """The APFS containers that ``diskutil`` lists and that are ``wanted``. A Mac that is very
+        busy may know nothing yet of an image that was just attached: it is asked again."""
+        command = ["diskutil", "apfs", "list", "-plist"] + ([container] if container else [])
+        for attempt in range(TRIES):
+            listed = plistlib.loads(run(command, what="diskutil"))
+            if found := [entry for entry in listed.get("Containers", []) if wanted(entry)]:
+                return found
+            if attempt + 1 < TRIES:
+                time.sleep(1)
+        return []
+
     def container(self) -> str:
         """The disk that macOS makes for the only APFS container of the image."""
-        listed = plistlib.loads(run(["diskutil", "apfs", "list", "-plist"], what="diskutil"))
-        found = [
-            entry["ContainerReference"]
-            for entry in listed["Containers"]
+
+        def ours(entry: dict) -> bool:
             # a container of another disk, on its way out, is listed without its stores
-            for store in entry.get("PhysicalStores", [])
-            if store["DeviceIdentifier"] == self.whole
-            or store["DeviceIdentifier"].startswith(f"{self.whole}s")
-        ]
+            stores = [store["DeviceIdentifier"] for store in entry.get("PhysicalStores", [])]
+            return any(name == self.whole or name.startswith(f"{self.whole}s") for name in stores)
+
+        found = self._listed("", ours)
         if len(found) != 1:
             raise InstallError(f"{self.path.name}: {len(found)} APFS containers, 1 expected")
-        return found[0]
+        return found[0]["ContainerReference"]
 
     def volumes(self) -> list[dict]:
         """What ``diskutil`` says of each volume of the container."""
-        container = self.container()
-        listed = plistlib.loads(
-            run(["diskutil", "apfs", "list", "-plist", container], what="diskutil")
-        )
-        return listed["Containers"][0]["Volumes"]
+        found = self._listed(self.container(), lambda entry: "Volumes" in entry)
+        if len(found) != 1:
+            raise InstallError(f"{self.path.name}: macOS does not list its volumes")
+        return found[0]["Volumes"]
 
     def volume(self, name: str) -> str:
         found = [entry["DeviceIdentifier"] for entry in self.volumes() if entry["Name"] == name]

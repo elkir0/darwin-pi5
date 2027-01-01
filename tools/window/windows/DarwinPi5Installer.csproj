@@ -1,0 +1,86 @@
+<!-- DarwinPi5Installer.csproj: the shell of the window for Windows 10 (1903 or later) and Windows
+11: .NET Framework 4.8, Windows Forms, WebView2, 64 bits. It is built on a Mac, on Linux or on
+Windows by scripts/build-installer-exe.sh, from the two packages of build/nuget and nothing
+downloaded. Warnings are errors. SPDX-License-Identifier: MIT -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Platforms>x64</Platforms>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <AssemblyName>darwin-pi5 Installer</AssemblyName>
+    <RootNamespace>DarwinPi5.Installer</RootNamespace>
+    <Product>darwin-pi5 Installer</Product>
+    <Company>darwin-pi5 contributors</Company>
+    <Copyright>MIT License, the darwin-pi5 contributors</Copyright>
+    <NeutralLanguage>en</NeutralLanguage>
+
+    <!-- The same sources give the same bytes: no path of who built it, no number of a commit. -->
+    <Deterministic>true</Deterministic>
+    <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+
+    <!-- The reference assemblies of .NET Framework 4.8 are given by the build (the package
+         microsoft.netframework.referenceassemblies.net48, opened under build/): the small package
+         that wraps them is not asked for. TargetFrameworkRootPath is the folder that holds
+         .NETFramework/, which holds v4.8/. -->
+    <AutomaticallyUseReferenceAssemblyPackages>false</AutomaticallyUseReferenceAssemblyPackages>
+    <TargetFrameworkRootPath>$(ReferenceAssemblies)</TargetFrameworkRootPath>
+    <NoStdLib>true</NoStdLib>
+    <EnableFrameworkPathOverride>false</EnableFrameworkPathOverride>
+
+    <!-- Nothing is compiled, embedded or copied that the project does not name. -->
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
+    <EnableDefaultNoneItems>false</EnableDefaultNoneItems>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+
+    <!-- The window: its manifest (administrator, the dpi of each screen, the long paths), its
+         icon, and its configuration beside the program. -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>installer.ico</ApplicationIcon>
+    <Win32Icon>installer.ico</Win32Icon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The assemblies of the framework, by their name: nothing of the folder of the user. -->
+    <Reference Include="mscorlib" />
+    <Reference Include="System" />
+    <Reference Include="System.Core" />
+    <Reference Include="System.Drawing" />
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Web.Extensions" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The only package: the control that shows a page, and the loader that goes with it. Its
+         folder of sources is nuget.config, beside this file. -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The icon of the window, by a name of its own: without it, the name begins with the
+         namespace, and the window does not find it. ApplicationIcon is that of the file alone. -->
+    <EmbeddedResource Include="installer.ico" LogicalName="installer.ico" />
+    <Compile Include="Program.cs" />
+    <Compile Include="MainWindow.cs" />
+    <Compile Include="EngineLink.cs" />
+    <Compile Include="Core.cs" />
+    <Compile Include="Native.cs" />
+    <Compile Include="Words.cs" />
+    <None Include="app.manifest" />
+    <None Include="App.config" />
+    <None Include="nuget.config" />
+  </ItemGroup>
+
+</Project>

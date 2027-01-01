@@ -1,0 +1,39 @@
+darwin-pi5 Installer for Windows
+================================
+
+Read this if the window did not open.
+
+1. Take everything out of the ZIP first. Right-click the ZIP file, choose "Extract All", then open
+   "darwin-pi5 Installer" in the new folder. Opened from inside the ZIP, the program is alone,
+   without its parts, and cannot start.
+
+2. Double-click "darwin-pi5 Installer" in that folder.
+
+3. Windows says that the publisher is unknown: the program is not signed. Choose "More info",
+   then "Run anyway". Then it asks to let the program make changes to your device: choose "Yes".
+
+4. Keep the folder as it is: the program needs the "app" folder beside it.
+
+The licences are in app\licences. The program is under the MIT License (the darwin-pi5
+contributors).
+
+
+darwin-pi5 Installer pour Windows
+=================================
+
+Lisez ceci si la fenêtre ne s’est pas ouverte.
+
+1. Sortez d’abord tout du fichier ZIP. Faites un clic droit sur le fichier ZIP, choisissez
+   « Tout extraire », puis ouvrez « darwin-pi5 Installer » dans le nouveau dossier. Lancé depuis
+   l’intérieur du ZIP, le programme est seul, sans ses parties, et ne peut pas démarrer.
+
+2. Double-cliquez sur « darwin-pi5 Installer » dans ce dossier.
+
+3. Windows dit que l’éditeur est inconnu : le programme n’est pas signé. Choisissez
+   « Plus d’infos », puis « Exécuter quand même ». Il demande alors d’autoriser le programme à
+   apporter des modifications à votre appareil : choisissez « Oui ».
+
+4. Laissez le dossier tel qu’il est : le programme a besoin du dossier « app » à côté de lui.
+
+Les licences sont dans app\licences. Le programme est sous la licence MIT (les contributeurs de
+darwin-pi5).

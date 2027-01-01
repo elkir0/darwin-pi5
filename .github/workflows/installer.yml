@@ -1,7 +1,8 @@
 name: installer
 
 # What of the installer can be built without a Mac: the loader, the tools, the documentation, and a partial kit,
-# checked and kept as an artifact of the run. It publishes nothing (docs/installer-factory.md).
+# checked and kept as an artifact of the run; and its tests on a real Windows. It publishes nothing
+# (docs/installer-factory.md).
 
 on:
   workflow_dispatch:
@@ -46,3 +47,17 @@ jobs:
           path: dist/*-partial.zip*
           if-no-files-found: error
           retention-days: 14
+
+  windows:
+    name: tests on Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: pip install "pytest>=8"
+      - name: Test the installer
+        shell: bash
+        run: python -m pytest -q tests/test_installer*.py

@@ -31,7 +31,8 @@ def _library() -> crypto.Crypto | None:
 LIB = _library()
 needs_library = pytest.mark.skipif(LIB is None, reason="no libcrypto that loads here")
 needs_program = pytest.mark.skipif(media.tool(crypto.OPENSSL) is None, reason="no openssl program")
-WAYS = [PROGRAM] + ([LIB] if LIB is not None else [])
+WAYS = [PROGRAM] if media.tool(crypto.OPENSSL) is not None or LIB is None else []
+WAYS += [LIB] if LIB is not None else []
 by_name = pytest.mark.parametrize("way", WAYS, ids=lambda way: way.kind)
 
 
@@ -174,6 +175,7 @@ def test_aes_256_gcm_opens_what_the_standard_sealed(
         way.gcm_open(key, iv, message[:7])
 
 
+@needs_program
 def test_a_library_without_gcm_still_opens_one_by_the_program(lib: crypto.Crypto) -> None:
     """The way is asked what it can do, not assumed: a library with no GCM (a Mac's Python 3.9
     has a LibreSSL) gives GCM to the program and keeps CTR."""
@@ -274,7 +276,8 @@ def test_on_a_mac_the_program_is_first_and_elsewhere_the_library(
     on_mac = crypto.sys.platform == "darwin"
     assert crypto.picked().kind == ("program" if on_mac or LIB is None else "library")
     assert crypto.pick(program=True).kind == "program"
-    monkeypatch.setattr(crypto.sys, "platform", "linux")
+    if on_mac:
+        monkeypatch.setattr(crypto.sys, "platform", "linux")
     crypto.reset()
     assert crypto.picked().kind == ("library" if LIB is not None else "program")
     crypto.reset()
@@ -289,6 +292,21 @@ def test_the_library_is_never_taken_by_a_bare_name_on_a_mac() -> None:
         assert all("libcrypto." in place for place in places)
 
 
+def test_on_windows_the_library_is_the_one_beside_python(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """In ``DLLs`` of the Python that runs, or beside ``python.exe``: never one of the ``PATH``."""
+    (tmp_path / "DLLs").mkdir()
+    for name in ("DLLs/libcrypto-3-x64.dll", "DLLs/libssl-3-x64.dll", "libcrypto-3.dll"):
+        (tmp_path / name).write_bytes(b"")
+    monkeypatch.setattr(crypto.sys, "platform", "win32")
+    monkeypatch.setattr(crypto.sys, "executable", str(tmp_path / "python.exe"))
+    assert crypto._candidates() == [  # noqa: SLF001 -- the module's own
+        str(tmp_path / "DLLs" / "libcrypto-3-x64.dll"),
+        str(tmp_path / "libcrypto-3.dll"),
+    ]
+
+
 def test_the_probe_decides_gcm_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
     """With the probe refusing, a library still loads for CTR and ECDH, and says it has no GCM."""
     monkeypatch.setattr(crypto, "_probe_gcm", lambda _lib: False)
@@ -300,6 +318,7 @@ def test_the_probe_decides_gcm_and_nothing_else(monkeypatch: pytest.MonkeyPatch)
     pytest.skip("no libcrypto that loads here")
 
 
+@needs_program
 def test_by_the_library_a_key_never_reaches_a_command_line(
     lib: crypto.Crypto, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -9,7 +9,6 @@ SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 import sys
 import urllib.error
@@ -25,6 +24,7 @@ from tools.installer.common import (
     InstallError,
     human,
     need_free,
+    no_window,
     say,
     sha256_file,
 )
@@ -112,7 +112,9 @@ def _fetch_by_python(entry: Firmware, part: Path) -> None:
 
 
 def _fetch(entry: Firmware, part: Path) -> None:
-    curl = CURL if Path(CURL).is_file() else shutil.which("curl")
+    from tools.installer.media import tool
+
+    curl = tool(CURL)
     if curl is None and sys.platform != "darwin":
         _fetch_by_python(entry, part)
         return
@@ -133,7 +135,7 @@ def _fetch(entry: Firmware, part: Path) -> None:
         entry.url,
     ]
     try:
-        done = subprocess.run(command, capture_output=True)
+        done = subprocess.run(command, capture_output=True, creationflags=no_window())
     except FileNotFoundError:
         raise InstallError(
             f"{entry.name}: {CURL} is not on this computer",

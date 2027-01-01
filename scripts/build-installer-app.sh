@@ -49,21 +49,8 @@ APP="$OUT/$NAME.app"
 shopt -s nullglob
 
 # words.js: the words of every language of ui/words, in one file that a page of file:// can read.
-# JSON is part of JavaScript: the files are put side by side, nothing is read or written otherwise.
-words_js() {
-	local out=$1
-	{
-		echo -n "window.WORDS = {"
-		local first=1 file
-		for file in "$UI"/words/*.json; do
-			[[ $first -eq 0 ]] && echo -n ","
-			first=0
-			echo -n "\"$(basename "$file" .json)\":"
-			cat "$file"
-		done
-		echo "};"
-	} >"$out"
-}
+# It is made as the build for Windows makes it: by the same small script.
+WORDS="$(dirname "$0")/installer-words.sh"
 
 # The window: its page, its style, its scripts. `demo.js` stays out of the application.
 copy_ui() {
@@ -75,7 +62,7 @@ copy_ui() {
 		[[ $name == words.js ]] && continue # made here, never from the sources
 		cp "$file" "$dest/"
 	done
-	words_js "$dest/words.js"
+	"$WORDS" "$UI" "$dest/words.js"
 }
 
 if [[ -n $ui_only ]]; then

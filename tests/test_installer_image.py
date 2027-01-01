@@ -26,6 +26,7 @@ from tools.adt.adt import blob_value
 from tools.adt.nvram import NVRAM_FILE_SIZE, empty_bank, nvram_file
 from tools.installer import apfs, boot, cli, fat32, gpt, image, kernel, media, rootfs, verify
 from tools.installer.common import InstallError, human
+from tools.installer.hosts import windows
 from tools.installer.kernel import DiskIdentity
 from tools.payload.payload import parse_payload
 
@@ -36,6 +37,7 @@ DISK = DiskIdentity(
     "2729E29D-0000-4E4B-89CF-6E5159EA36B6",
 )
 openssl = pytest.mark.skipif(not Path(media.OPENSSL).exists(), reason="no /usr/bin/openssl")
+needs_shell = pytest.mark.skipif(not Path("/bin/sh").exists(), reason="no /bin/sh")
 
 
 # ---- the restore image ----
@@ -324,16 +326,30 @@ def test_a_download_that_gives_up_is_an_error_not_a_file(
     assert not (tmp_path / media.IPSW_NAME).exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="there only a program of System32 is taken")
 def test_curl_is_found_by_its_name_where_it_is_not_at_its_mac_s_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """On a Linux curl is /usr/bin/curl too, on Windows curl.exe elsewhere: by its name."""
+    """On a Linux curl may be elsewhere than in /usr/bin: by its name."""
     monkeypatch.setattr(media.Path, "is_file", lambda self: False)
     monkeypatch.setattr(media.shutil, "which", lambda name: f"/opt/bin/{name}")
     assert media.tool("/usr/bin/curl") == "/opt/bin/curl"
     assert media.curl() == "/opt/bin/curl"
     monkeypatch.setattr(media.shutil, "which", lambda name: None)
     assert media.curl() is None
+    assert media.tool("/usr/bin/openssl") is None
+
+
+def test_on_windows_a_tool_is_the_system_s_or_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The installer is an administrator there, and anybody may make ``C:\\usr\\bin``."""
+    (tmp_path / "System32").mkdir()
+    (tmp_path / "System32" / "curl.exe").write_bytes(b"")
+    monkeypatch.setattr(media.sys, "platform", "win32")
+    monkeypatch.setattr(media.shutil, "which", lambda name: f"C:\\anybody\\{name}")
+    monkeypatch.setattr(windows.Win32System, "windows_directory", lambda _self: str(tmp_path))
+    assert media.curl() == str(tmp_path / "System32" / "curl.exe")
     assert media.tool("/usr/bin/openssl") is None
 
 
@@ -790,12 +806,10 @@ def test_the_metal_bundle_is_protected_and_the_rest_is_not(data: FakeTree, tmp_p
         path = tmp_path / "kit" / "guest" / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x")
-        path.chmod(0o644)  # whatever the umask is
-    for exe in (metal, helper, app_bin):
-        (tmp_path / "kit/guest" / exe).chmod(0o755)
     kit = tmp_path / "kit"
-    listed = [
-        {"path": path.relative_to(kit).as_posix(), "mode": f"{path.stat().st_mode & 0o777:o}"}
+    programs = {(kit / "guest" / name) for name in (metal, helper, app_bin)}
+    listed = [  # the manifest says the modes: a kit that Windows has unpacked has lost them
+        {"path": path.relative_to(kit).as_posix(), "mode": "755" if path in programs else "644"}
         for path in (kit / "guest").rglob("*")
         if path.is_file()
     ]
@@ -1137,12 +1151,14 @@ def test_the_starter_of_the_kit_runs(tmp_path: Path) -> None:
         assert done.returncode == 0 and "list-drives" in done.stdout
 
 
+@needs_shell
 def test_the_first_start_script_is_the_guest_s_and_does_nothing_elsewhere() -> None:
     script = ROOT / "configs/installer/firstboot.sh"
     done = subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True)
     assert done.returncode == 0 and done.stdout == ""
 
 
+@needs_shell
 @pytest.mark.parametrize("console", ["heard", "taken away"])
 def test_the_first_start_is_done_though_nobody_hears_it(tmp_path: Path, console: str) -> None:
     """macOS takes /dev/console from the job when the login window comes: its words then fail, and

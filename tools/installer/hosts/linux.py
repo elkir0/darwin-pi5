@@ -18,6 +18,7 @@ import errno
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import stat
@@ -26,7 +27,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from tools.installer import drives, gpt
+from tools.installer import drives, gpt, settings
 from tools.installer.common import (
     EXIT_CHECK,
     EXIT_REFUSED,
@@ -35,6 +36,7 @@ from tools.installer.common import (
     human,
     warn,
 )
+from tools.installer.hosts import Computer, FixedDrive
 
 # Linux <linux/fs.h> ioctl requests for block devices.
 BLKRRPART = 0x125F  # _IO(0x12, 95) -- re-read partition table
@@ -152,6 +154,12 @@ class LinuxSystem:
 
     def which(self, name: str) -> str | None:
         return shutil.which(name)
+
+    def machine(self) -> str:
+        return platform.machine()
+
+    def release(self) -> str:
+        return platform.release()
 
 
 class LinuxDrive(io.RawIOBase):
@@ -977,3 +985,20 @@ class LinuxHost:
         if not self.system.which("umount") and not self.system.which("udisksctl"):
             missing.append("umount")
         return missing
+
+    def computer(self) -> Computer:
+        """Linux, by its kernel; 64-bit or not by its processor (``x86_64``, ``aarch64``)."""
+        machine = self.system.machine()
+        bits64 = machine in ("x86_64", "aarch64", "arm64", "ppc64le", "riscv64", "s390x")
+        return Computer("Linux", self.system.release(), bits64, "" if bits64 else "arch")
+
+    def zone(self) -> str:
+        """The zone of this computer, as the defaults of the command line already read it
+        (``/etc/localtime``): no second reading of the system."""
+        return settings.mac_zone()
+
+    def language(self) -> str:
+        return settings.mac_language()
+
+    def fixed_drives(self) -> list[FixedDrive]:
+        return []

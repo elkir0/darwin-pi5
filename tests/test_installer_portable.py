@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_installer_apfswrite import NOW, recount
+from tests.test_installer_elsewhere import on_the_disk
 from tests.test_launchdlist import fake_rootless_plist
 from tools import launchdlist
 from tools.installer import apfs, rootfs, verify
@@ -34,7 +35,7 @@ from tools.installer.apfs import BLOCK, SF_RESTRICTED, ImageFile
 from tools.installer.apfswrite import files, isc, write
 from tools.installer.apfswrite.files import IFDIR, IFREG, File
 from tools.installer.apfswrite.write import ContainerWriter, Identity
-from tools.installer.common import InstallError
+from tools.installer.common import InstallError, make_room
 from tools.installer.kernel import DiskIdentity
 from tools.installer.media import Media
 from tools.installer.offline import OfflineTree
@@ -91,7 +92,7 @@ def make_fake_media(where: Path) -> Media:
     where.mkdir(parents=True, exist_ok=True)
     system = where / "os.dmg"
     with system.open("w+b") as handle:
-        handle.truncate(SMALL)
+        make_room(handle, SMALL)
         writer = ContainerWriter(handle, 0, SMALL // BLOCK, xid=9, identity=identity(7))
         root = File(IFDIR | 0o755, now=NOW)
         library = folder(folder(root, "System"), "Library")
@@ -126,7 +127,7 @@ def make_fake_media(where: Path) -> Media:
         writer.finish()
     cryptex = where / "system-cryptex.dmg"
     with cryptex.open("w+b") as handle:
-        handle.truncate(SMALL)
+        make_room(handle, SMALL)
         writer = ContainerWriter(handle, 0, SMALL // BLOCK, identity=identity(9))
         root = File(IFDIR | 0o755, now=NOW)  # the root is what Preboot grafts under /Cryptexes/OS
         new_file(folder(root, "System"), "a-file", b"in the cryptex" * 100)
@@ -158,10 +159,9 @@ def make_kit(where: Path) -> Path:
     (preferences / "com.example.lab.plist").write_bytes(plistlib.dumps({"lab": True}))
     (lab / "loginwindow.plist").write_bytes(plistlib.dumps({"AutoLoginUser": "marie"}))
     files = [path for path in sorted((where / "guest").rglob("*")) if path.is_file()]
-    listed_files = [
-        {"path": path.relative_to(where).as_posix(), "mode": f"{path.stat().st_mode & 0o777:o}"}
-        for path in files
-    ]
+    modes = {f"guest{path}": mode for path, _uid, _gid, mode, _flags in verify.DATA_FILES}
+    names = [path.relative_to(where).as_posix() for path in files]
+    listed_files = [{"path": name, "mode": f"{modes.get(name, 0o644):o}"} for name in names]
     (where / "MANIFEST.json").write_text(json.dumps({"files": listed_files}))
     return where
 
@@ -239,7 +239,7 @@ def test_make_macos_by_our_writer_against_a_fake_media(tmp_path: Path) -> None:
     disk = make_macos(media, out, identity(3))
     assert isinstance(disk, DiskIdentity)
     assert out.stat().st_size == SIZE - SIZE % BLOCK  # rounded down to a block, as on a Mac
-    assert out.stat().st_blocks * 512 < 4 * SMALL  # the free space stayed a hole
+    assert on_the_disk(out) < 4 * SMALL  # the free space stayed a hole
     recount(out)
     with ImageFile(out) as ours:
         volumes = {v.name: v for v in ours.volumes()}

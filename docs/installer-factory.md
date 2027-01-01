@@ -64,6 +64,20 @@ scripts/build-installer-app.sh --kit dist/unpacked/darwin-pi5-installer-<version
   the name of its holder in the application: the author has not decided.
 - To see the window with invented drives and nothing written: start the application's program with `DTV_INSTALLER_ENGINE=$PWD/tools/window/fake_engine.py` in its environment.
 
+## Making the application for Windows
+
+The same window and engine, packaged in a ZIP (`darwin-pi5-Installer-windows.zip`, with its `.sha256`).
+
+```sh
+scripts/app-python.py --system windows ARCHIVE build/app-python-windows
+scripts/build-installer-exe.sh --kit dist/unpacked/darwin-pi5-installer-<version> --python build/app-python-windows --packages build/nuget
+```
+
+- It needs the .NET SDK, on a Mac or on Linux.
+- The Python archive and the two NuGet packages (`microsoft.web.webview2` `1.0.4443.33`,
+  `microsoft.netframework.referenceassemblies.net48` `1.0.3`, placed in `build/nuget`) are taken by hand.
+- The result is not signed.
+
 ## What may be in a kit
 
 `tools/installer/kitlist.py` is the list, file by file, with the licence of each. A file that it does not have stops the factory, even in
@@ -145,7 +159,8 @@ with which macOS would talk to Apple's servers by itself.
 ## In GitHub Actions
 
 `.github/workflows/installer.yml` runs by hand and on tags `v*`. It builds the loader, runs the tests and the documentation, makes the kit
-with `--partial`, checks it again as a stranger would, and keeps it as an artifact of the run. It cannot build XNU, the kext or the Metal
+with `--partial`, checks it again as a stranger would, and keeps it as an artifact of the run. The tests of the installer run on
+Windows too. It cannot build XNU, the kext or the Metal
 bundle, and it **publishes nothing**: a release is made by a person, from a complete kit made on a Mac.
 
 ## Before a first publication

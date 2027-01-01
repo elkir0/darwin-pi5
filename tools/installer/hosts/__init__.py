@@ -11,12 +11,40 @@ from __future__ import annotations
 
 import sys
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, BinaryIO, Protocol
 
 from tools.installer.common import EXIT_USAGE, InstallError
 
 if TYPE_CHECKING:
     from tools.installer.drives import Drive
+
+
+@dataclass(frozen=True)
+class Computer:
+    """What the installer's window says of this computer: the name of its system and its version
+    (as ``10.0.26100`` on Windows), whether a disk may be made and written there, and the word of
+    the window when not: ``old`` (a Windows before 10.0.18362), ``arch`` (not 64-bit) or
+    ``not-admin``."""
+
+    name: str
+    version: str
+    fit: bool
+    why: str = ""
+
+    def said(self) -> dict[str, object]:
+        return {"name": self.name, "version": self.version, "fit": self.fit, "why": self.why}
+
+
+@dataclass(frozen=True)
+class FixedDrive:
+    """A disk of Windows that has a letter (``C:\\``) and is inside the computer. What the choice
+    of the work folder needs of it."""
+
+    letter: str
+    free: int  # bytes
+    system: str  # ``NTFS``, ``FAT32``, ``exFAT``…
+    ours: bool = False  # it has a ``darwin-pi5-work`` folder that an engine made
 
 
 class Host(Protocol):
@@ -41,6 +69,15 @@ class Host(Protocol):
     def how_to_be_admin(self) -> str: ...
 
     def missing_tools(self) -> list[str]: ...
+
+    def computer(self) -> Computer: ...
+
+    def zone(self) -> str: ...
+
+    def language(self) -> str: ...
+
+    # The fixed disks that have a letter (Windows alone; empty elsewhere), for the work folder.
+    def fixed_drives(self) -> list[FixedDrive]: ...
 
 
 def host(platform: str | None = None) -> Host:

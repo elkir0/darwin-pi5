@@ -158,8 +158,8 @@ def _candidates() -> list[str]:
     """Where the library may be, in the order of the brief."""
     places: list[str] = []
     if sys.platform == "win32":
-        beside = Path(sys.executable)
-        for folder in (beside, beside / "DLLs"):
+        beside = Path(sys.executable).parent
+        for folder in (beside / "DLLs", beside):
             if folder.is_dir():
                 for name in sorted(os.listdir(folder)):
                     if name.lower().startswith("libcrypto-3") and name.lower().endswith(".dll"):
@@ -431,6 +431,12 @@ class Crypto:
         return public[len(P256_PREFIX) :], shared
 
     def openssl(self, *arguments: str, data: bytes | None = None) -> bytes:
+        if sys.platform == "win32":  # none in Windows, and none is taken from elsewhere
+            raise InstallError(
+                "the libcrypto of this Python was not found",
+                hint="extract the whole ZIP again, or take Python from python.org",
+                code=EXIT_MISSING,
+            )
         return run([OPENSSL, *arguments], what=f"openssl {arguments[0]}", data=data)
 
 

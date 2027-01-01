@@ -31,6 +31,13 @@
 	var LANGUAGES = ['en', 'fr'];
 
 	var lang = 'en';
+	var sys = L.system(
+		window.shell && window.shell.system
+			? window.shell.system
+			: B.kind === 'demo'
+				? query.system
+				: null
+	);
 	var driveTimer = null;
 	var clockTimer = null;
 	var refreshing = false;
@@ -70,18 +77,11 @@
 	// ---- words -------------------------------------------------------------------------
 
 	function has(key) {
-		return !!(WORDS && WORDS[lang] && Object.prototype.hasOwnProperty.call(WORDS[lang], key));
+		return L.lookup(WORDS, lang, sys, key) !== null;
 	}
 
 	function t(key, args) {
-		var table = (WORDS && WORDS[lang]) || {};
-		var text = has(key) ? table[key] : (WORDS && WORDS.en && WORDS.en[key]) || key;
-		if (args) {
-			text = text.replace(/\{(\w+)\}/g, function (whole, name) {
-				return Object.prototype.hasOwnProperty.call(args, name) ? String(args[name]) : whole;
-			});
-		}
-		return text;
+		return L.word(WORDS, lang, sys, key, args);
 	}
 
 	function bytes(count) {
@@ -255,9 +255,41 @@
 		return node;
 	}
 
+	function computerFit(look) {
+		if (look.computer) {
+			return !!look.computer.fit;
+		}
+		return !!(look.mac && look.mac.arm64);
+	}
+
+	function computerFact(look) {
+		var computer = look.computer;
+		if (!computer || look.mac) {
+			var version = look.mac ? String(look.mac.version) : '';
+			var silicon = computer ? !!computer.fit : !!(look.mac && look.mac.arm64);
+			return silicon
+				? fact('done', t('w1.fact.mac'), t('w1.fact.mac.ok', { version: version }))
+				: fact('bad', t('w1.fact.mac'), t('w1.fact.mac.bad', { version: version }), t('w1.fact.mac.fix'));
+		}
+		var values = { name: computer.name || '' };
+		if (computer.fit) {
+			return fact('done', t('w1.fact.mac'), t('w1.fact.computer.ok', values));
+		}
+		if (computer.why === 'old') {
+			return fact('bad', t('w1.fact.mac'), t('w1.fact.computer.old', values), t('w1.fact.computer.old.fix'));
+		}
+		if (computer.why === 'arch') {
+			return fact('bad', t('w1.fact.mac'), t('w1.fact.computer.arch', values), t('w1.fact.computer.arch.fix'));
+		}
+		if (computer.why === 'not-admin') {
+			return fact('bad', t('w1.fact.mac'), t('w1.fact.computer.not-admin'), t('w1.fact.computer.not-admin.fix'));
+		}
+		return fact('bad', t('w1.fact.mac'), t('w1.fact.computer.bad', values), t('w1.fact.computer.bad.fix'));
+	}
+
 	function blocked() {
 		var look = state.look;
-		return !look || !look.mac || !look.mac.arm64 || (look.missing && look.missing.length > 0);
+		return !look || !computerFit(look) || (look.missing && look.missing.length > 0);
 	}
 
 	function renderWelcome() {
@@ -277,22 +309,17 @@
 			facts.appendChild(fact('bad', t('w1.fact.look'), t('w1.fact.look.none')));
 			return;
 		}
-		var wrong = false;
-		var version = look.mac ? String(look.mac.version) : '';
-		var silicon = !!(look.mac && look.mac.arm64);
-		wrong = wrong || !silicon;
-		facts.appendChild(
-			silicon
-				? fact('done', t('w1.fact.mac'), t('w1.fact.mac.ok', { version: version }))
-				: fact('bad', t('w1.fact.mac'), t('w1.fact.mac.bad', { version: version }), t('w1.fact.mac.fix'))
-		);
+		var wrong = !computerFit(look);
+		facts.appendChild(computerFact(look));
 		var missing = look.missing || [];
 		wrong = wrong || missing.length > 0;
-		facts.appendChild(
-			missing.length === 0
-				? fact('done', t('w1.fact.tools'), t('w1.fact.tools.ok'))
-				: fact('bad', t('w1.fact.tools'), t('w1.fact.tools.bad', { names: missing.join(', ') }), t('w1.fact.tools.fix'))
-		);
+		if (sys !== 'windows' || missing.length > 0) {
+			facts.appendChild(
+				missing.length === 0
+					? fact('done', t('w1.fact.tools'), t('w1.fact.tools.ok'))
+					: fact('bad', t('w1.fact.tools'), t('w1.fact.tools.bad', { names: missing.join(', ') }), t('w1.fact.tools.fix'))
+			);
+		}
 		if (look.image && look.image.path) {
 			var found = t('w1.fact.image.ok', { name: look.image_name || look.image.path });
 			if (!look.image.checked) {

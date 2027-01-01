@@ -5,6 +5,7 @@ core of the Swift shell on the host, and the words as the build makes them. No w
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -153,6 +154,37 @@ same(Logic.clock(59.9), '0:59', 'under a second');
 same(Logic.stageIndex(stages, 'b'), 1, 'the place of a stage');
 same(Logic.stageIndex(stages, 'zz'), -1, 'not there');
 same(Logic.stageIndex([], 'a'), -1, 'no stages');
+// System detection and system-specific word lookup.
+same(Logic.system('mac'), 'mac', 'mac');
+same(Logic.system('windows'), 'windows', 'windows');
+same(Logic.system('linux'), 'linux', 'linux');
+same(Logic.system(''), 'mac', 'empty defaults to mac');
+same(Logic.system(undefined), 'mac', 'undefined defaults to mac');
+same(Logic.system('freebsd'), 'mac', 'unknown system defaults to mac');
+same(Logic.system('Windows'), 'mac', 'case mismatch defaults to mac');
+same(Logic.system('toString'), 'mac', 'prototype key defaults to mac');
+var sampleWords = {
+	en: {
+		'a': 'Mac {n}',
+		'a@windows': 'PC {n}',
+		'b': 'Both',
+		'only-en': 'Mac EN',
+		'only-en@windows': 'PC EN',
+	},
+	fr: {
+		'a': 'Mac FR {n}',
+		'a@windows': 'PC FR {n}',
+		'b': 'Les deux',
+	},
+};
+same(Logic.word(sampleWords, 'en', 'mac', 'a', {n: 1}), 'Mac 1', 'plain key on mac');
+same(Logic.word(sampleWords, 'en', 'windows', 'a', {n: 1}), 'PC 1', 'variant on windows');
+same(Logic.word(sampleWords, 'fr', 'windows', 'a', {n: 2}), 'PC FR 2', 'French variant on windows');
+same(Logic.word(sampleWords, 'fr', 'windows', 'b'), 'Les deux', 'falls back to plain key');
+same(Logic.word(sampleWords, 'fr', 'windows', 'only-en'), 'PC EN', 'falls back to English variant');
+same(Logic.word(sampleWords, 'fr', 'mac', 'only-en'), 'Mac EN', 'falls back to English plain');
+same(Logic.word(sampleWords, 'en', 'windows', 'missing.key'), 'missing.key', 'unknown returns key');
+same(Logic.lookup(sampleWords, 'en', 'windows', 'missing.key'), null, 'lookup unknown is null');
 if (failures === 0) {
 	print('window_logic: all tests passed');
 } else {
@@ -175,6 +207,13 @@ ROADS = [
     ("stop", "?demo&step=4&speed=8", "en-US"),
     ("found", "?demo=found&speed=8", "en-US"),
     ("alone", "", "en-US"),
+    ("alone-win-query", "?system=windows", "en-US"),
+    ("win-road", "?demo&system=windows&speed=8", "en-US"),
+    ("win-fr", "?demo&system=windows&lang=fr&speed=8", "en-US"),
+    ("win-old", "?demo=old&system=windows&speed=8", "en-US"),
+    ("win-arch", "?demo=arch&system=windows&speed=8", "en-US"),
+    ("win-not-admin", "?demo=not-admin&system=windows&speed=8", "en-US"),
+    ("win-tools", "?demo=missing-tools&system=windows&speed=8", "en-US"),
 ]
 
 
@@ -224,6 +263,237 @@ def test_the_page_walks_its_roads(
     assert run.returncode == 0, run.stdout + run.stderr
     assert f"window_page: {road} ok" in run.stdout
     assert "FAIL" not in run.stdout
+
+
+@pytest.mark.skipif(not JSC.is_file(), reason="JavaScriptCore's jsc is macOS's")
+def test_what_a_dead_engine_was_asked_fails_and_the_shell_still_answers(
+    tmp_path: Path, built: Path
+) -> None:
+    """A request that waited for ever kept the list of the drives waiting with it."""
+    boot = tmp_path / "boot.js"
+    boot.write_text(
+        f'var PAGE = "{built}";\nvar QUERY = "";\nvar NAVIGATOR = "en-US";\n'
+        "var sent = [], told = [];\n"
+        'var shell = { system: "windows", send: function (line) { sent.push(line); } };\n',
+        encoding="utf-8",
+    )
+    check = tmp_path / "check.js"
+    check.write_text(
+        "window.Bridge.onEvent(function (event) { told.push(event.event); });\n"
+        "window.Bridge.request('drives')"
+        ".then(null, function (e) { told.push('drives ' + e.key); });\n"
+        "window.Bridge.request('shell.pick-image')"
+        ".then(function (path) { told.push(path); });\n"
+        "var pick = sent[sent.length - 1].id;\n"
+        "window.shell.receive({ event: 'engine-gone', code: 1 });\n"
+        "drainMicrotasks();\n"
+        "window.shell.receive({ id: pick, path: 'C:/a.ipsw' });\n"
+        "drainMicrotasks();\n"
+        "print(told.join('|'));\n",
+        encoding="utf-8",
+    )
+    scripts = [built / name for name in ("words.js", "logic.js", "bridge.js")]
+    run = subprocess.run(
+        [
+            str(JSC),
+            str(boot),
+            str(ROOT / "tests" / "window_dom.js"),
+            *map(str, scripts),
+            str(check),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert run.stdout.strip() == "engine-gone|drives engine-gone|C:/a.ipsw"
+
+
+@pytest.mark.skipif(not JSC.is_file(), reason="JavaScriptCore's jsc is macOS's")
+def test_shell_system_wins_over_default_on_index(tmp_path: Path, built: Path) -> None:
+    """When the shell sets window.shell.system = 'windows', index.html uses Windows words."""
+    boot = tmp_path / "boot.js"
+    boot.write_text(
+        f'var PAGE = "{built}";\n'
+        'var QUERY = "";\n'
+        'var NAVIGATOR = "en-US";\n'
+        "var sent = [];\n"
+        'var shell = { system: "windows", send: function (line) { sent.push(line); } };\n',
+        encoding="utf-8",
+    )
+    check = tmp_path / "check.js"
+    check.write_text(
+        "drainMicrotasks();\n"
+        "var pane = document.getElementById('pane-1');\n"
+        "var h2 = pane.querySelector('[data-i18n=\"w1.mac\"]').textContent;\n"
+        "if (window.shell.system !== 'windows') throw new Error('shell.system lost');\n"
+        "if (h2 !== 'This PC') throw new Error('got ' + h2);\n"
+        "print('shell_system: ok');\n",
+        encoding="utf-8",
+    )
+    run = subprocess.run(
+        [
+            str(JSC),
+            str(boot),
+            str(ROOT / "tests" / "window_dom.js"),
+            str(built / "words.js"),
+            str(built / "logic.js"),
+            str(built / "bridge.js"),
+            str(built / "app.js"),
+            str(check),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "shell_system: ok" in run.stdout
+
+
+@pytest.mark.skipif(not JSC.is_file(), reason="JavaScriptCore's jsc is macOS's")
+@pytest.mark.parametrize(
+    ("query", "expected_text", "expected_detail_part"),
+    [
+        ("?why=no-python", "This Mac has no Python 3.9 or later.", "Terminal"),
+        ("?why=no-python&system=windows", "This application is not whole.", "ZIP"),
+        ("?why=no-kit&system=windows", "A part of this application is missing.", "Extract All"),
+        (
+            "?why=no-kit&system=windows&lang=fr",
+            "Il manque une partie de cette application.",
+            "Extraire tout",
+        ),
+        ("?why=no-python&system=bogus", "This Mac has no Python 3.9 or later.", "Terminal"),
+    ],
+)
+def test_missing_page_speaks_for_the_system(
+    tmp_path: Path, built: Path, query: str, expected_text: str, expected_detail_part: str
+) -> None:
+    boot = tmp_path / "boot.js"
+    boot.write_text(
+        f'var PAGE = "{built}";\n'
+        'var PAGE_FILE = "missing.html";\n'
+        f'var QUERY = "{query}";\n'
+        'var NAVIGATOR = "en-US";\n',
+        encoding="utf-8",
+    )
+    check = tmp_path / "check.js"
+    check.write_text(
+        "print(document.getElementById('missing-text').textContent);\n"
+        "print(document.getElementById('missing-detail').textContent);\n",
+        encoding="utf-8",
+    )
+    run = subprocess.run(
+        [
+            str(JSC),
+            str(boot),
+            str(ROOT / "tests" / "window_dom.js"),
+            str(built / "words.js"),
+            str(built / "logic.js"),
+            str(built / "missing.js"),
+            str(check),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    text, detail = run.stdout.strip().split("\n")
+    assert text == expected_text
+    assert expected_detail_part in detail
+
+
+def test_fake_engine_plays_windows() -> None:
+    env = dict(os.environ)
+    env.pop("FAKE_ENGINE_OPTIONS", None)
+    env["DTV_FAKE_SYSTEM"] = "windows"
+    proc = subprocess.Popen(
+        [sys.executable, str(WINDOW / "fake_engine.py"), "serve", "--speed", "8"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    try:
+        requests = [
+            {"id": 1, "do": "look"},
+            {"id": 2, "do": "drives", "needed": 60_006_349_952},
+        ]
+        for req in requests:
+            proc.stdin.write((json.dumps(req) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+        raw_look = proc.stdout.readline()
+        assert raw_look.endswith(b"\n") and not raw_look.endswith(b"\r\n")
+        look = json.loads(raw_look.decode("utf-8"))["result"]
+        assert look["system"] == "windows"
+        assert look["mac"] is None
+        assert look["computer"] == {
+            "name": "Windows 11",
+            "version": "10.0.26100",
+            "fit": True,
+            "why": "",
+        }
+
+        raw_drives = proc.stdout.readline()
+        assert raw_drives.endswith(b"\n") and not raw_drives.endswith(b"\r\n")
+        drives = json.loads(raw_drives.decode("utf-8"))["result"]["drives"]
+        writable = [drive for drive in drives if drive["refused"] is None]
+        assert writable[0]["device"] == "PhysicalDrive1"
+        assert writable[0]["volumes"] == ["E:"]
+
+        target = {
+            "kind": "drive",
+            "device": writable[0]["device"],
+            "fingerprint": writable[0]["fingerprint"],
+            "name": writable[0]["name"],
+        }
+        start_req = {
+            "id": 3,
+            "do": "start",
+            "image": {"from": "apple"},
+            "radio": True,
+            "settings": {
+                "name": "marie",
+                "full_name": "Marie",
+                "password": "abcd",
+                "hostname": "pi",
+                "language": "en-US",
+                "keyboard": "us",
+                "timezone": "Etc/UTC",
+                "autologin": False,
+                "second_screen": False,
+                "local_network": False,
+            },
+            "target": target,
+        }
+        proc.stdin.write((json.dumps(start_req) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+
+        start_ans = json.loads(proc.stdout.readline().decode("utf-8"))
+        assert start_ans["ok"] is True
+        events = []
+        while True:
+            raw = proc.stdout.readline()
+            assert raw.endswith(b"\n") and not raw.endswith(b"\r\n")
+            event = json.loads(raw.decode("utf-8"))
+            events.append(event)
+            if event.get("event") == "finished":
+                break
+        assert events[-1]["ok"] is True
+        assert all(event.get("event") != "asks-password" for event in events)
+
+        proc.stdin.write((json.dumps({"id": 4, "do": "quit"}) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        proc.stdin.close()
+        assert proc.wait(timeout=15) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def swiftc() -> list[str] | None:

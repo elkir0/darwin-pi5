@@ -1,9 +1,11 @@
-// missing.js: the words of missing.html, from words.js: why (`no-python`, `no-kit`, `no-start`) and
-// the language, both given by the shell in the address. SPDX-License-Identifier: MIT
+// missing.js: the words of missing.html, from words.js: why (`no-python`, `no-kit`, `no-start`),
+// the language and the system, given by the shell in `window.shell.system` or in the address.
+// SPDX-License-Identifier: MIT
 (function () {
 	'use strict';
 
 	var WORDS = window.WORDS;
+	var L = window.Logic;
 	var query = {};
 	try {
 		new URLSearchParams(window.location.search).forEach(function (value, key) {
@@ -13,15 +15,14 @@
 		query = {};
 	}
 
-	var lang = query.lang || (window.navigator.language || '');
-	lang = /^fr\b/i.test(lang) ? 'fr' : 'en';
+	var lang = L.language(query.lang || window.navigator.language);
 	if (!WORDS || !WORDS[lang]) {
 		lang = 'en';
 	}
-	var table = (WORDS && WORDS[lang]) || {};
+	var sys = L.system(window.shell && window.shell.system ? window.shell.system : query.system);
 
 	function t(key) {
-		return Object.prototype.hasOwnProperty.call(table, key) ? table[key] : key;
+		return L.word(WORDS, lang, sys, key);
 	}
 
 	document.documentElement.setAttribute('lang', lang);
