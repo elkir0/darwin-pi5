@@ -120,9 +120,8 @@ def host_binary(tmp_path_factory: pytest.TempPathFactory) -> Path | None:
     assert done.returncode == 0, done.stdout + done.stderr
     warnings = [line for line in (done.stdout + done.stderr).splitlines() if "warning" in line]
     assert warnings == [], f"the compiler said:\n{warnings}"
-    binary = folder / "out" / "WindowHost"
-    if sys.platform == "win32":
-        binary = binary.with_suffix(".exe")
+    # the library, which `dotnet` starts: the program beside it looks for .NET in one folder alone
+    binary = folder / "out" / "WindowHost.dll"
     assert binary.is_file(), sorted(path.name for path in (folder / "out").iterdir())
     return binary
 
@@ -133,7 +132,7 @@ def test_the_core_and_the_link_on_the_host(host_binary: Path | None) -> None:
     its last line, even when a child holds the pipe or the engine ignores `stop`."""
     if host_binary is None:
         pytest.skip("dotnet is not here")
-    done = run([str(host_binary), str(UI)], env=DOTNET_ENVIRONMENT, timeout=180)
+    done = run(["dotnet", str(host_binary), str(UI)], env=DOTNET_ENVIRONMENT, timeout=180)
     assert done.returncode == 0, done.stdout + done.stderr
     assert "window_host: all tests passed" in done.stdout
     # the words were read and the link was run on a child: neither was passed over

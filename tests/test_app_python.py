@@ -22,6 +22,7 @@ def script() -> ModuleType:
     spec = importlib.util.spec_from_file_location("app_python", SCRIPT)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # its dataclasses look for it there, before Python 3.14
     spec.loader.exec_module(module)
     return module
 

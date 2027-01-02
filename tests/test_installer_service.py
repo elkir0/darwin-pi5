@@ -37,10 +37,11 @@ from tools.installer import (
 from tools.installer.common import InstallError
 from tools.installer.hosts.mac import MacHost
 
-# The Windows engine's own tests are in test_installer_service_windows.py, which imports from here.
+# Off a Mac the engine goes by the host of the system, and not by the diskutil imitated here: its
+# tests are in test_installer_service_windows.py, for every system, which imports from here.
 pytestmark = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="the engine as a Mac and a Linux run it: signals, process groups, a Mac's disks",
+    sys.platform != "darwin",
+    reason="the engine as a Mac runs it: diskutil, hdiutil, authopen",
 )
 
 ROOT = Path(__file__).resolve().parents[1]

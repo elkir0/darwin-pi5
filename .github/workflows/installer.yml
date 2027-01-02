@@ -52,6 +52,9 @@ jobs:
     name: tests on Windows
     runs-on: windows-latest
     steps:
+      # the name of one patch is longer than Git for Windows writes by itself
+      - name: Let Git write long names
+        run: git config --system core.longpaths true
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
